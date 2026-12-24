@@ -175,7 +175,7 @@ index f98db91..9f25c50 100644
 +        ],
 +    )
 diff --git a/services/user-service/src/domain/erasure.py b/services/user-service/src/domain/erasure.py
-index d80c1af..dab0809 100644
+index 9afab2b..c7e5692 100644
 --- a/services/user-service/src/domain/erasure.py
 +++ b/services/user-service/src/domain/erasure.py
 @@ -27,16 +27,19 @@ Stores:
@@ -252,9 +252,9 @@ index d80c1af..dab0809 100644
 +    services: dict[str, ServiceCompletion | None]
 +
  
- class StoreErasureError(Exception):
-     """A store could not be erased. The text is the type of the cause only."""
-@@ -84,6 +122,8 @@ def build_user_data_erasure(
+ def _by_uuid(delete: Callable[[UUID], Awaitable[int]]) -> Callable[[str], Awaitable[int]]:
+     """The deleter as the orchestrator calls it: with the user id as text. It logs a failure by its type only."""
+@@ -77,6 +115,8 @@ def build_user_data_erasure(
      preferences_repository: UserPreferencesRepository,
      *,
      account_token_repository: AccountTokenRepository | None = None,
@@ -263,7 +263,7 @@ index d80c1af..dab0809 100644
  ) -> UserDataErasure:
      """Build a :class:`UserDataErasure` with the user-service PHI stores registered.
  
-@@ -91,6 +131,8 @@ def build_user_data_erasure(
+@@ -84,6 +124,8 @@ def build_user_data_erasure(
          user_repository: Repository owning the ``clinician_patient_assignments`` table.
          preferences_repository: Repository owning the ``user_preferences`` table.
          account_token_repository: Repository owning the ``account_tokens`` table.
@@ -272,14 +272,14 @@ index d80c1af..dab0809 100644
  
      Returns:
          A configured orchestrator; drive it via ``erase(user_id)`` inside ``acting_as_user(user_id)``.
-@@ -105,4 +147,8 @@ def build_user_data_erasure(
-     erasure.register("clinician_assignments", _without_error_text(user_repository.delete_assignments_for_user))
+@@ -98,4 +140,8 @@ def build_user_data_erasure(
+     erasure.register("clinician_assignments", _by_uuid(user_repository.delete_assignments_for_user))
      if account_token_repository is not None:
-         erasure.register("account_tokens", _without_error_text(account_token_repository.delete_for_user))
+         erasure.register("account_tokens", _by_uuid(account_token_repository.delete_for_user))
 +    if oauth_account_repository is not None:
-+        erasure.register("oauth_accounts", _without_error_text(oauth_account_repository.delete_for_user))
++        erasure.register("oauth_accounts", _by_uuid(oauth_account_repository.delete_for_user))
 +    if erase_events is not None:
-+        erasure.register("event_tables", _without_error_text(erase_events))
++        erasure.register("event_tables", _by_uuid(erase_events))
      return erasure
 diff --git a/services/user-service/src/domain/service.py b/services/user-service/src/domain/service.py
 index ca13c90..c13dcf4 100644

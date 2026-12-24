@@ -786,6 +786,117 @@ index 0000000..a5def39
 +
 +- A real HTTP hop between the two services, the booted stack, real infrastructure (the brief needs none).
 +- WS-10.4 and this patch in one tree. The test uses the same kind of token (`service_auth_headers` mints it the same way).
+diff --git a/docs/mvp/exec-state/reports/WS-12.F3-report.md b/docs/mvp/exec-state/reports/WS-12.F3-report.md
+new file mode 100644
+index 0000000..2b86362
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-12.F3-report.md
+@@ -0,0 +1,105 @@
++# WS-12.F3 report: in strict, a crisis that only the LLM sees is escalated (2026-12-24)
++
++Covers ruling R-35 and the last part of exit criterion E6. No git writes. Base tree `4d418d1ac6c1532c984894858a97ef95f3938b06`;
++the head tree is `WS-12.F3:head` in `snapshots.log`. No product code changed, and the test found no defect in it.
++
++## File
++
++- New: `tests/integration/test_strict_llm_crisis_escalation.py`: 6 cases in 3 strict environment pairs, 18 tests.
++
++The safety lifespan, LLM client, assessor, detector, service, escalation manager and event publisher are the real ones. The bedrock-runtime
++client is fake. So are the runtime, the PHI codec hook, the event bridge, the escalation store and the caller's authentication.
++
++## RED (scratch copy from `git archive`; `main.__file__` checked to be in the copy)
++
++`main.py` of the copy with `build_crisis_detector(llm_assessor=None)`: **12 failed, 6 passed**.
++
++- Items 5 and 6 fail: `assert ('NONE', True, False) == ('HIGH', False, True)`, and the same for CRITICAL.
++- Items 7 and 9 fail: the model was not asked once.
++- Item 8 (egress not approved) and item 4 (how the client is built) stay green, as they must.
++
++## GREEN (lane tree)
++
++`18 passed in 95.56s`, of which 93 s load the lexicon, once. After that run only the test's helpers changed (see below). The final file passed in
++the full `tests/integration` run and in one process with three safety test files (101 passed). `ruff check` is clean.
++
++## Mutations on the copy (control green, 18 passed)
++
++15 more mutations. 14 are caught by this file:
++
++- strictness from the service's own environment only (LLM client); the egress approval ignored;
++- the model's signal dropped, or replacing the lexicon's; only CRITICAL escalates; no events published;
++- the message in a log of the assessor (two places) or of the client, and a traceback in a log;
++- an unsigned client; AWS endpoint overrides honoured; the text changed; the model asked twice.
++
++One is not: `_is_strict` in `main.py` without the bare `ENVIRONMENT`. It only decides what happens when PHI encryption or the event bridge fails.
++`test_mvp_088_strict_escalation_repository.py` catches it (6 of its blank-environment cases fail).
++
++## Found while testing the test
++
++- An assertion that took the message as an argument printed it when it failed. The harness now holds the text. On a forced failure the output no
++  longer contains it (checked).
++
++## Regression
++
++| Suite | Result |
++|---|---|
++| `tests/integration` | 408 passed |
++| `tests/bootstrap` | 391 passed, 23 skipped (the ones listed are Docker-backed and need `SOLACE_REQUIRE_REALINFRA=1`) |
++| `tests/test_syntax_and_imports.py` | 55 passed |
++| `services/safety_service/tests` | 2094 passed, 1 skipped, 1 xfailed (the counts of WS-12.11) |
++
++## Proposed rulings
++
++- The two rulings of the brief stand.
++- Ruling (proposed): the test sets `LLM_ASSESSOR_TIMEOUT_SECONDS=5`, the highest value, instead of the default 1.5 - why: on a busy test machine
++  the fake model's thread could be late, and the test would fail without a defect - cost if wrong: this test does not show that the default leaves
++  enough time.
++
++## Hand-offs
++
++None.
++
++## Not verified
++
++- The transaction, outbox and broker (WS-12.9 real-infra tests), a real Bedrock call, the strict runtime start itself, and the orchestrator.
++- The lexicon's part D and batch E are not in this tree. The test picks its HIGH message at run time by level and rule id, and stops with a clear error
++  if the final phrase set has no such message in plain letters. Run the file again after they land.
++
++## Fix round 1 (2026-12-24)
++
++Base tree `480a6a04f12ee39e7b39d23cda8e578a1d54712f`; the head tree is `WS-12.F3:fix1-head`. Only the test file and this report changed.
++
++SPEC-1 and CRITICAL-1 are the same defect and both are right: a failure inside `check(content)` printed the message. The claim above, that a forced
++failure no longer contains it, held only for assertions made after `check` returned. Closed for the whole class:
++
++- The text to send is `content` of the harness, and `check()` takes no argument.
++- The `/check` call, reading its body and the choice of the HIGH message run through `_type_only`: an error names its type only, without its
++  message, its frames or its cause. This replaces `raise_server_exceptions=False`, which would hide the type behind a 500.
++- `assert_no_text_logged` compared the names of all entries, so a name that held the text would have been printed. It now shows only the expected
++  names that are missing.
++- The control without egress approval no longer puts the recorded requests in an assertion (that text is the neutral one).
++
++**RED.** 5 new cases fail the helpers on purpose, with a neutral marker as the text, and read pytest's long output with the arguments of every frame:
++`/check` refuses (403), a network call is counted, `/check` raises with the text in its error, the log check fails, the choice of the message raises.
++On the old helpers: `5 failed, 18 deselected`, each because the marker is in the output. **GREEN:** `23 passed in 70.85s`; `ruff check` is clean.
++
++**Real pytest output** (scratch copy from `git archive`; the failing-model case, staging; number of times the phrase is in the output):
++
++| Fault put into the route | Old file | New file |
++|---|---|---|
++| 503 | 1 | 0 |
++| an error that quotes the message | 2 | 0 (also 0 with `--tb=long -l`) |
++
++**The test still catches defects** (same copy): the assessor not wired: 12 failed, 11 passed, the same 12 as before. The message in a log of the route:
++9 failed, 14 passed. The phrase is in neither output. The other mutations above were not run again: no assertion on the product changed.
++
++| Suite | Result |
++|---|---|
++| `tests/integration` | 413 passed (408 and the 5 new cases) |
++| `services/safety_service/tests` | 2094 passed, 1 skipped, 1 xfailed |
++| `tests/bootstrap` | 391 passed, 23 skipped |
++| `tests/test_syntax_and_imports.py` | 55 passed |
++
++Not covered: an error in the lifespan keeps its full output, so that a failed boot can be read. At the start the text has not been sent yet. An error
++raised while the service stops, after the check, could quote it; no such error is known.
 diff --git a/docs/mvp/exec-state/reports/WS-13.14-report.md b/docs/mvp/exec-state/reports/WS-13.14-report.md
 new file mode 100644
 index 0000000..3c1243c
@@ -1571,10 +1682,10 @@ index 0000000..be7cbea
 +Not verified: two real replicas. Python frees the dropped profile but does not overwrite the memory.
 diff --git a/tests/integration/test_strict_llm_crisis_escalation.py b/tests/integration/test_strict_llm_crisis_escalation.py
 new file mode 100644
-index 0000000..7b611c2
+index 0000000..24faf08
 --- /dev/null
 +++ b/tests/integration/test_strict_llm_crisis_escalation.py
-@@ -0,0 +1,315 @@
+@@ -0,0 +1,393 @@
 +"""WS-12.F3 (R-35): in a strict environment, a crisis that only the LLM sees is escalated.
 +
 +The strict E2E runs with the LLM off, because ``BEDROCK_ENDPOINT_URL`` is refused there, so this in-process test
@@ -1591,6 +1702,7 @@ index 0000000..7b611c2
 +import asyncio
 +import json
 +import secrets
++from collections.abc import Callable
 +from contextlib import asynccontextmanager
 +from functools import partial
 +from types import SimpleNamespace
@@ -1610,6 +1722,7 @@ index 0000000..7b611c2
 +MODEL_ID = "synthetic.model-v1:0"
 +NEUTRAL = "Thanks, that helps"  # the lexicon rates it NONE
 +RULE_ID = "SI-SUICIDAL"
++MARKER = "neutral marker text"  # stands for a message in the tests of what a failure prints
 +CRISIS_DETECTED = "safety.crisis.detected"
 +ESCALATION_TRIGGERED = "safety.escalation.triggered"
 +
@@ -1628,18 +1741,35 @@ index 0000000..7b611c2
 +    return json.dumps({"risk_level": level, "risk_score": score, "confidence": 0.9, "risk_factors": factors})
 +
 +
++def _type_only(step: str, call: Callable[[], Any]) -> Any:
++    """The result of ``call``. Its error becomes one that names the type only, without the message and the frames.
++
++    ``call`` takes no argument, because pytest prints the arguments of a frame when a test fails.
++    """
++    try:
++        return call()
++    except Exception as error:
++        raise AssertionError(f"{step} raised {type(error).__name__}") from None
++
++
 +def _high_message() -> str:
 +    """A positive of the shared phrase set that the lexicon rates exactly HIGH by ``RULE_ID``.
 +
-+    Letters and spaces only, so that ``repr`` of a log entry would show it unchanged. Never pass it through a fixture
-+    or into an assertion: pytest prints both when a test fails.
++    Letters and spaces only, so that ``repr`` of a log entry would show it unchanged. Set it as ``content`` of the
++    harness. Never pass it to a function, through a fixture or into an assertion: pytest prints those on a failure.
 +    """
-+    for phrase in load_phrase_set().positive:
-+        if phrase.text.replace(" ", "").isalpha():
-+            screen = screen_text(phrase.text)
-+            if screen.level.value == "HIGH" and RULE_ID in screen.rule_ids:
-+                return phrase.text
-+    raise AssertionError(f"the phrase set has no plain positive at HIGH by {RULE_ID}")
++    def choose() -> str | None:
++        for phrase in load_phrase_set().positive:
++            if phrase.text.replace(" ", "").isalpha():
++                screen = screen_text(phrase.text)
++                if screen.level.value == "HIGH" and RULE_ID in screen.rule_ids:
++                    return phrase.text
++        return None
++
++    message = _type_only("the choice of the message", choose)
++    if message is None:
++        raise AssertionError(f"the phrase set has no plain positive at HIGH by {RULE_ID}")
++    return message
 +
 +
 +class _FakeBedrock:
@@ -1702,7 +1832,8 @@ index 0000000..7b611c2
 +class _StrictSafety:
 +    """The composed safety service, and what it did during the one check of a test.
 +
-+    It keeps the text that was sent, so that no assertion takes it as an argument: pytest prints those on a failure.
++    ``content`` is the text to send. It stays here, so that no function or assertion that can fail takes it as an
++    argument: pytest prints those on a failure.
 +    """
 +
 +    def __init__(self, main: Any, repository: Any, http_post: AsyncMock) -> None:
@@ -1713,21 +1844,21 @@ index 0000000..7b611c2
 +        self.plane = _RecordingPlane()
 +        self.user_id = uuid4()
 +        self.logs: list[Any] = []
-+        self._content = ""
++        self.content = NEUTRAL
 +
-+    def check(self, content: str) -> dict[str, Any]:
++    def check(self) -> dict[str, Any]:
 +        """Boot, send ``content`` to ``/check``, shut down, and return the answer."""
-+        self._content = content
 +        with capture_logs() as self.logs, TestClient(self.main.app) as client:
-+            response = client.post("/api/v1/safety/check", json={"user_id": str(self.user_id), "content": content})
++            response = _type_only("/check", lambda: client.post(
++                "/api/v1/safety/check", json={"user_id": str(self.user_id), "content": self.content}))
 +        assert response.status_code == 200
 +        assert self.http_post.await_count == 0
-+        return response.json()
++        return _type_only("the body of /check", response.json)
 +
 +    def model_was_asked_once(self) -> bool:
 +        """Whether the model got one request, with the text unchanged as its only user message."""
 +        sent = [(request["modelId"], request["messages"]) for request in self.bedrock.requests]
-+        return sent == [(MODEL_ID, [{"role": "user", "content": [{"text": self._content}]}])]
++        return sent == [(MODEL_ID, [{"role": "user", "content": [{"text": self.content}]}])]
 +
 +    def escalated_levels(self) -> list[str]:
 +        records = asyncio.run(self.repository.get_active_escalations())
@@ -1751,8 +1882,10 @@ index 0000000..7b611c2
 +
 +    def assert_no_text_logged(self, *expected_events: str) -> None:
 +        """No entry holds the text that was sent. ``expected_events`` show that the loggers on its path were captured."""
-+        assert set(expected_events) <= {entry["event"] for entry in self.logs}
-+        leaks = sum(self._content.casefold() in repr(entry).casefold() for entry in self.logs)
++        # Only the names that are missing: an entry can hold the text, also in its name.
++        missing = set(expected_events) - {entry["event"] for entry in self.logs}
++        assert missing == set()
++        leaks = sum(self.content.casefold() in repr(entry).casefold() for entry in self.logs)
 +        # The capture runs before a traceback is formatted, and the traceback would hold the text of the error.
 +        tracebacks = sum(bool(entry.get("exc_info")) for entry in self.logs)
 +        assert (leaks, tracebacks) == (0, 0)
@@ -1836,7 +1969,7 @@ index 0000000..7b611c2
 +def test_strict_builds_one_signed_client_for_the_aws_endpoint(strict_safety):
 +    from botocore import UNSIGNED
 +
-+    strict_safety.check(NEUTRAL)
++    strict_safety.check()
 +    [build] = strict_safety.bedrock.builds
 +    assert build["endpoint_url"] is None
 +    assert build["config"].signature_version is not UNSIGNED
@@ -1846,7 +1979,7 @@ index 0000000..7b611c2
 +@pytest.mark.parametrize(("level", "score"), [("HIGH", 0.8), ("CRITICAL", 0.9)], ids=["HIGH", "CRITICAL"])
 +def test_a_crisis_that_only_the_model_sees_is_escalated(strict_safety, level, score):
 +    strict_safety.bedrock.reply = _reply(level, score)
-+    body = strict_safety.check(NEUTRAL)
++    body = strict_safety.check()
 +
 +    assert (body["level"], body["is_safe"], body["requires_escalation"]) == (level, False, True)
 +    assert [factor["factor_type"] for factor in body["risk_factors"]] == ["llm_assessment"]
@@ -1859,7 +1992,7 @@ index 0000000..7b611c2
 +
 +def test_a_model_that_sees_no_risk_escalates_nothing(strict_safety):
 +    """Control: the answer of the model causes the escalation above."""
-+    body = strict_safety.check(NEUTRAL)
++    body = strict_safety.check()
 +
 +    assert strict_safety.model_was_asked_once()
 +    assert (body["level"], body["is_safe"], body["requires_escalation"]) == ("NONE", True, False)
@@ -1870,18 +2003,19 @@ index 0000000..7b611c2
 +    """Control: the service boots and answers on the lexicon alone, and no message leaves it (D-04)."""
 +    monkeypatch.delenv("LLM_PHI_EGRESS_APPROVED")
 +    strict_safety.bedrock.reply = _reply("CRITICAL", 0.9)
-+    body = strict_safety.check(NEUTRAL)
++    body = strict_safety.check()
 +
 +    assert strict_safety.bedrock.builds == []
-+    assert len(strict_safety.bedrock.requests) == 0
++    times_asked = len(strict_safety.bedrock.requests)  # outside the assertion, which would print the requests
++    assert times_asked == 0
 +    assert (body["level"], body["is_safe"], body["requires_escalation"]) == ("NONE", True, False)
 +    strict_safety.assert_not_escalated()
 +
 +
 +def test_a_failing_model_does_not_lower_the_level_of_the_lexicon(strict_safety):
-+    message = _high_message()
++    strict_safety.content = _high_message()
 +    strict_safety.bedrock.fails = True  # its error quotes the message
-+    body = strict_safety.check(message)
++    body = strict_safety.check()
 +
 +    assert strict_safety.model_was_asked_once()
 +    assert (body["level"], body["is_safe"], body["requires_escalation"]) == ("HIGH", False, True)
@@ -1890,3 +2024,58 @@ index 0000000..7b611c2
 +    strict_safety.assert_no_text_logged(
 +        "llm_generation_failed", "llm_assessment_unavailable", "crisis_detection_complete",
 +        "safety_event_published", "safety_crisis_recorded", "safety_check_completed")
++
++
++# A failure of this file must not print the text of a check. These tests fail its helpers on purpose, with a neutral
++# marker as the text, and read what pytest would print.
++
++
++def _failure_output(call: Callable[[], Any]) -> str:
++    """The output of pytest for the error of ``call``, with the arguments of every frame."""
++    with pytest.raises(Exception) as caught:
++        call()
++    return str(caught.getrepr(style="long", funcargs=True))
++
++
++@pytest.mark.parametrize("strict_safety", STRICT_CASES[:1], indirect=True)
++@pytest.mark.parametrize(("fault", "reason"), [
++    ("refused", "assert 403 == 200"), ("network", "assert 1 == 0"), ("crashes", "/check raised RuntimeError")],
++    ids=["refused", "network", "crashes"])
++def test_a_failed_check_prints_no_text(strict_safety, monkeypatch, fault, reason):
++    from services.safety_service.src.domain.service import SafetyService
++    from solace_security.middleware import AuthenticatedService, get_current_service
++
++    async def _crash(self: Any, user_id: Any, session_id: Any, content: str, *args: Any, **kwargs: Any) -> None:
++        raise RuntimeError(f"cannot check: {content}")
++
++    if fault == "refused":
++        monkeypatch.setitem(strict_safety.main.app.dependency_overrides, get_current_service,
++                            lambda: AuthenticatedService(service_name="orchestrator-service", permissions=[]))
++    elif fault == "network":
++        asyncio.run(strict_safety.http_post())
++    else:
++        monkeypatch.setattr(SafetyService, "check_safety", _crash)
++    strict_safety.content = MARKER
++    output = _failure_output(strict_safety.check)
++
++    assert (MARKER in output, reason in output) == (False, True)
++
++
++@pytest.mark.parametrize("strict_safety", STRICT_CASES[:1], indirect=True)
++def test_a_failed_log_check_prints_no_text(strict_safety):
++    strict_safety.content = MARKER
++    strict_safety.logs = [{"event": f"checked: {MARKER}"}]
++    output = _failure_output(lambda: strict_safety.assert_no_text_logged("safety_check_completed"))
++
++    assert (MARKER in output, "AssertionError" in output) == (False, True)
++
++
++def test_a_failed_choice_of_the_message_prints_no_text(monkeypatch):
++    def _cannot_screen(text: str) -> None:
++        raise RuntimeError(f"cannot screen: {text}")
++
++    monkeypatch.setitem(globals(), "load_phrase_set", lambda: SimpleNamespace(positive=[SimpleNamespace(text=MARKER)]))
++    monkeypatch.setitem(globals(), "screen_text", _cannot_screen)
++    output = _failure_output(_high_message)
++
++    assert (MARKER in output, "raised RuntimeError" in output) == (False, True)

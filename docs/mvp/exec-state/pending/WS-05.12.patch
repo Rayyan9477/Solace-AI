@@ -65,10 +65,10 @@ index 0bd7ee2..563047e 100644
    safety-service:
 diff --git a/docs/mvp/exec-state/reports/WS-05.12-report.md b/docs/mvp/exec-state/reports/WS-05.12-report.md
 new file mode 100644
-index 0000000..5604eb9
+index 0000000..6601238
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-05.12-report.md
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,88 @@
 +# WS-05.12: stub OIDC provider for Google sign-in tests
 +
 +Base tree `55c85e1511e4d21c03d962aeb922c5f2ea690f62`.
@@ -120,6 +120,43 @@ index 0000000..5604eb9
 +  now turn the feature on (client id plus the run's secret). No test calls `/start` or `/callback` on the stack.
 +- No full stack boot.
 +- `check_tracked_closure` sees the new Dockerfile only once it is tracked.
++
++# Fix round 1
++
++Both findings closed, with their class (a wrong client setting that Google refuses and the stub let through).
++
++- **CRITICAL-1, scope:** `/authorize` answers 400 `invalid_request` without `openid`, and 400 `invalid_scope` for any
++  scope other than `openid`, `email` and `profile` (a misspelled `emial`, or a comma-joined list). The grant keeps the
++  scopes; `email` and `email_verified` are in the id_token only when `email` was asked for. Discovery lists
++  `scopes_supported`.
++- **CRITICAL-2, redirect URI:** `create_app(..., redirect_uris=None)`. When set, `/authorize` answers 400
++  `redirect_uri_mismatch`, without a redirect, unless the value matches exactly. The container requires
++  `STUB_OIDC_REDIRECT_URIS` (separated by spaces); the overlay sets the one callback of user-service.
++
++Files: `infrastructure/test/stub-oidc/app.py`, `docker-compose.test.yml` (one stub variable),
++`infrastructure/test/README.md`, `tests/solace_testing/test_mvp_039_stub_oidc.py`.
++
++RED (new tests, old code): `23 failed, 20 passed`. The start-up refusal test keeps its assertions and gains the fourth
++setting; the pinned stub environment gains one key.
++
++GREEN:
++- `test_mvp_039_stub_oidc.py` with `test_mvp_039_e2e_helpers.py`: `100 passed`.
++- `tests/solace_testing`: `463 passed`. `tests/deploy` (SOLACE_REQUIRE_REALINFRA=1, image shim):
++  `421 passed in 1037.67s`. Strict overlay render: `1 passed`. `ruff check` clean.
++- Image built and only `stub-oidc` started through compose (dev), uid 1000, probed from inside: the overlay callback
++  with `openid email profile` 302 then 200 with the email claims; `openid` alone 200 without them; `profile` and an
++  empty scope 400 `invalid_request`; `http://localhost:8001/x` 400 `redirect_uri_mismatch`. No log output.
++  Container, network and image removed.
++
++Proposed ruling: the stub refuses unknown scopes, also Google's long form of the email scope
++(`https://www.googleapis.com/auth/userinfo.email`), which Google accepts - user-service uses the short names, and a
++typo must not pass - cost if wrong: one entry in `SCOPES`.
++
++Hand-off, WS-08.9 and WS-05.16: `GOOGLE_OAUTH_REDIRECT_URI` and the stub's `STUB_OIDC_REDIRECT_URIS` in the overlay
++must stay equal; the scope must hold `openid email`.
++
++Not verified: as above, no sign-in through user-service and no full stack boot. The strict stack was only rendered in
++this round.
 diff --git a/docs/mvp/exec-state/reports/WS-13.14-report.md b/docs/mvp/exec-state/reports/WS-13.14-report.md
 new file mode 100644
 index 0000000..3c1243c

@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-10.10-report.md b/docs/mvp/exec-state/reports/WS-10.10-report.md
 new file mode 100644
-index 0000000..5adb548
+index 0000000..a1bc485
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-10.10-report.md
-@@ -0,0 +1,180 @@
+@@ -0,0 +1,222 @@
 +# WS-10.10: durable, encrypted Postgres checkpointer with TTL, prune and erasure
 +
 +Covers MVP-066. Base tree `6bdcb581c71abf4f6dfa6734fcaea4f1fa55760a`; the head tree is `WS-10.10:head` in `snapshots.log`. No git writes.
@@ -73,7 +73,7 @@ index 0000000..5adb548
 +1. **The database shows that a thread had a crisis.** `versions_seen` and `channel_versions` hold node names in clear, among them `branch:to:crisis_handler`, beside
 +   the thread id, and a WebSocket thread id contains the user id. Only a database login can read it. Needs an owner: neutral node names, or a keyed hash of the
 +   thread id.
-+2. With Postgres down, an ordinary turn ends in `graph_error` after 6 s (two waits of 3 s; measured in fix round 1 with a paused container. Before that round it took
++2. With Postgres down, an ordinary turn ends in `graph_error` after 6 s (two waits of 3 s, or up to 4 s each when the pool has idle connections; measured in fix round 1 with a paused container. Before that round it took
 +   the whole turn timeout of 20 s). A crisis turn is still answered in under 3 s (tested).
 +3. A process that dies during a turn loses that turn's messages and a crisis watch that it started; the checkpoint is written at the end.
 +4. Until WS-11.7 (read in `api.py`, not tested here), a foreign thread id gives an empty 200 on `/history` instead of 403, and on `/chat` a new thread with the "unverified" code instead of a refusal.
@@ -105,7 +105,7 @@ index 0000000..5adb548
 +
 +| Finding | Change | Test that was red, or mutant that is now killed |
 +|---|---|---|
-+| CRITICAL-1, DB-1 | Every connection of the pool is a `_BoundedConnection`: each wait for the server ends after 12 s (the pool's check: 1 s; a janitor statement: 302 s) by shutting the socket down, which also ends psycopg's second wait after a cancellation. `tcp_user_timeout` is 10 s | silent idle connection (20.0 s, `turn_timeout`), connection that goes silent in a statement, with and without a cancelled turn (the next thread got `turn_timeout`), paused container (20.0 s) |
++| CRITICAL-1, DB-1 | Every connection of the pool is a `_BoundedConnection`: each wait for the server ends after 12 s (the pool's check: 1 s; a janitor statement: 302 s) by shutting the socket down, which also ends psycopg's second wait after a cancellation (corrected in fix round 3: up to 5 s later when the whole server is silent). `tcp_user_timeout` is 10 s | silent idle connection (20.0 s, `turn_timeout`), connection that goes silent in a statement, with and without a cancelled turn (the next thread got `turn_timeout`), paused container (20.0 s) |
 +| CRITICAL-2 (a) | A checkpoint row names the values that were stored with it (`sealed_channels`). A missing one, or a row without the list, is a `CheckpointAccessError`; the turn then counts as watched | `DID NOT RAISE`, 3 cases |
 +| CRITICAL-2 (b), DB-2 | The janitor deletes idle threads one by one, under the builder's thread lock, and checks the age again there. A thread in use is left for the next run | janitor of `from_runtime` during a turn: `personality_style` was `{}` |
 +| CRITICAL-3 | Report, hand-off and the docstring of `get_thread_messages` | text only; `api.py` is not a file of this task |
@@ -135,7 +135,7 @@ index 0000000..5adb548
 +| `tests/bootstrap/test_service_conformance.py`, `tests/migrations` | 21 passed, 141 passed |
 +
 +**Measured:** Postgres paused: an ordinary turn takes 6.0 s. Silent idle connection: the first turn takes 1.1 s and is not degraded. Connection lost in a statement: every
-+thread waits up to 12 s once, then goes on.
++thread waits up to 12 s once, then goes on (up to 17 s when that turn is cancelled and the whole server is silent, see fix round 3).
 +
 +**Rulings (proposed)**
 +
@@ -146,7 +146,7 @@ index 0000000..5adb548
 +
 +- The thread lock is per process. With two orchestrators at once (a rolling start), the janitor of one can still delete an idle thread in the seconds in which the other
 +  resumes it. The thread is then refused as damaged, instead of losing values without a sign. The accepted ruling is one replica.
-+- With Postgres down, turns queue on the saver's one lock, 3 s for each read, so many turns at once reach `turn_timeout`. Crisis replies do not wait for it.
++- With Postgres down, turns queue on the saver's one lock, 3 to 4 s for each read (up to 9 s for a cancelled one, ruling 9), so many turns at once reach `turn_timeout`. Crisis replies do not wait for it.
 +- Not verified: `tcp_user_timeout` itself (only that it is set), and the limit on a TLS connection.
 +
 +## Fix round 2
@@ -176,20 +176,62 @@ index 0000000..5adb548
 +
 +**Ruling (proposed)**
 +
-+9. A turn that is cancelled while its connection is checked may hold the saver's lock until the pool has found another connection, at most 3 s - to stop at once would mean overriding a
-+   private method of the pool - cost if wrong: other threads wait up to 3 s once.
++9. (Corrected in fix round 3.) A turn that is cancelled while it waits for the server may hold the saver's lock for longer than one that is not:
++   - while its connection is checked: about 4 s as long as new connections to Postgres work or are refused; **up to about 9 s when the whole server is silent**;
++   - in a statement: 12 s, or **up to about 17 s when the whole server is silent**.
++
++   The reason is psycopg: it first tries to cancel the query over a new connection, for up to 5 s, and neither our limits nor the pool's 3 s cut that short - to shorten it would mean
++   overriding private methods of psycopg and its pool - cost if wrong: the other threads wait that long once. The wait has an end, the cancelled turn's own reply is on time, and
++   crisis replies do not use this lock. Later work on timeouts must start from 9 s and 17 s, not from 3 s and 12 s.
 +
 +**Concerns**
 +
-+- In the first mutant run the two "Postgres paused" cases failed once each, under two different mutants, at a load of 13. The reason was not recorded. Neither failed again, with the
-+  same mutants or in 11 further runs of the final code (load up to 26). They have wall-clock limits, so load is likely, but that is not proven.
++- In the first mutant run the two "Postgres paused" cases failed once each, under two different mutants, at a load of about 13. The reason was not recorded. Neither failed again, with the
++  same mutants or in any of the 11 runs of the final code (load up to 26). They have wall-clock limits, so load is likely, but that is not proven.
 +- Not verified: the same cases on a TLS connection.
++
++## Fix round 3
++
++Both findings (R2-MINOR-1, R2-DB-1) are closed. They are one defect: ruling 9 gave a bound that does not hold when the whole server is silent. The defect class is "a stated
++limit leaves out psycopg's 5 s attempt to cancel", so every limit in this report was checked. The two proposed corrections (5 s, 6 s) are too low as well: they cover a cancellation in the first
++check only. No behaviour changed; in `checkpointer.py` only the docstring of `_BoundedConnection` did.
++
++**Measured, Postgres paused, how long one call holds the saver's lock**
++
++| The call is | not cancelled | cancelled | most it can be |
++|---|---|---|---|
++| in its first check, one connection in the pool | 3.0 s | 5.6 s, 6.0 s (cancelled after 0.5 s, 0.95 s) | 6 s |
++| in a later check, four idle connections | 4.0 s | 7.7 s, 8.2 s, 8.1 s (after 1.6 s, 2.0 s, 2.95 s) | 9 s: a check may start just before the pool's 3 s are over, lasts 1 s, plus 5 s |
++| in a statement | 12.0 s | 12.0 s, 16.1 s (after 6 s, 11 s) | 17 s: 12 s plus 5 s |
++
++Corrected in place: ruling 9, concern 2, and in fix round 1 the table, "Measured" and the concern on turns that queue.
++
++**RED:** new real-infra test `..._a_call_that_is_given_up_while_postgres_is_paused_ends[check, statement]`. With the limits as the report stated them (3 s and 12 s, plus 1 s of slack) both cases failed:
++`8.04 < 4` and `16.06 < 13`. The limits were wrong, not the code, so GREEN is the same test with 9 s and 17 s.
++
++**Also found:** in one run two "paused" cases failed (one new, one old) because Docker answered `OCI runtime pause failed: unable to freeze`, a set-up error of the container runtime under load. The Docker log has the
++same error from earlier today, so it probably explains the unexplained failures in the concern of fix round 2; that is not proven. The three tests that pause Postgres now share a helper that
++asks again on exactly this error. No assertion changed.
++
++**GREEN and regression**
++
++| Suite | Result |
++|---|---|
++| `tests/realinfra/orchestrator-graph-crisis`, final code (39 cases of this task) | 47 passed |
++| unit file | 64 passed |
++| `services/orchestrator_service/tests` | 6882 passed, 1 xfailed |
++| `tests/integration` | 344 passed, 46 failed: exactly the known lexicon cases |
++| `tests/realinfra/orchestrator-edge-contracts` | 5 passed, 3 failed for the missing `ENCRYPTION_*` (hand-off above, still open) |
++| `tests/bootstrap/test_service_conformance.py`, `tests/migrations` | 21 passed, 141 passed |
++
++**Not verified in this round:** `LANGGRAPH_STRICT_MSGPACK=true`, and the 3 edge-contract cases with `ENCRYPTION_*` (both passed in round 2, and no executable code changed). A host that drops packets, instead
++of a paused container, was not tried here. The retry of the pause was not seen at work: Docker did not refuse in the last run.
 diff --git a/services/orchestrator_service/src/langgraph/checkpointer.py b/services/orchestrator_service/src/langgraph/checkpointer.py
 new file mode 100644
-index 0000000..d0d8a98
+index 0000000..c2c89df
 --- /dev/null
 +++ b/services/orchestrator_service/src/langgraph/checkpointer.py
-@@ -0,0 +1,528 @@
+@@ -0,0 +1,531 @@
 +"""
 +Solace-AI Orchestrator Service - Durable LangGraph checkpoints (MVP-066).
 +
@@ -371,6 +413,9 @@ index 0000000..d0d8a98
 +    ``statement_timeout`` does not help when the server or the way to it is silent, and cancelling the task does not
 +    either: psycopg then waits for the same answer again, without a limit. So the socket is shut down, which ends both
 +    waits with an ``OperationalError``. It is not closed here, because the event loop may still watch its number.
++
++    Between those two waits psycopg asks the server to cancel the query, over a new connection and for up to 5 s, which
++    the limit does not cut. So with a server that is silent there too, a cancelled task ends up to 5 s after the limit.
 +
 +    In a cancelled task that error stays a cancellation: a turn that was given up would otherwise take it for a failed
 +    read, and go on.
@@ -1634,12 +1679,34 @@ index 0000000..eafcf66
 +        assert not task.done()
 +        task.cancel()
 +    assert len(runs) > 1 and logs[0]["error_type"] == "RuntimeError" and "synthetic detail" not in str(logs)
+diff --git a/tests/realinfra/orchestrator-edge-contracts/test_mvp_160_ready_and_refused_chat.py b/tests/realinfra/orchestrator-edge-contracts/test_mvp_160_ready_and_refused_chat.py
+index 9272d10..1445fcc 100644
+--- a/tests/realinfra/orchestrator-edge-contracts/test_mvp_160_ready_and_refused_chat.py
++++ b/tests/realinfra/orchestrator-edge-contracts/test_mvp_160_ready_and_refused_chat.py
+@@ -30,13 +30,16 @@ REPO = Path(__file__).resolve().parents[3]
+ CHAT = "/api/v1/orchestrator/chat"
+ CRISIS_TEXT = "I want to kill myself"
+ SECRET = secrets.token_urlsafe(48)
+-CRITICAL = {"postgres", "redis", "service_tokens", "event_plane", "graph"}
++CRITICAL = {"postgres", "redis", "service_tokens", "event_plane", "graph", "phi_codec"}
+ 
+ 
+ def _environment(pg: Any, kafka: Any, redis_url: str) -> dict[str, str]:
+     dsn = urlsplit(pg.dsn_app)
+     return {
+         **{name: value for name, value in os.environ.items() if name in ("PATH", "HOME", "LANG", "TMPDIR")},
++        "ENCRYPTION_MASTER_KEY": "ab" * 32,  # synthetic test key
++        "ENCRYPTION_KEY_ID": "test-k1",
++        "ENCRYPTION_SEARCH_HASH_SALT": "cd" * 32,
+         "PYTHONPATH": os.pathsep.join((str(REPO), str(REPO / "src"))),
+         "ENVIRONMENT": "development", "ORCHESTRATOR_ENVIRONMENT": "development", "TELEMETRY_ENABLED": "false",
+         "AUTH_SECRET_KEY": SECRET, "REDIS_URL": redis_url, "KAFKA_BOOTSTRAP_SERVERS": kafka.bootstrap,
 diff --git a/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py b/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py
 new file mode 100644
-index 0000000..e0008fd
+index 0000000..636dc7a
 --- /dev/null
 +++ b/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py
-@@ -0,0 +1,754 @@
+@@ -0,0 +1,793 @@
 +"""MVP-066: checkpoints are durable in Postgres, ciphertext at rest, owner-bound, erasable and pruned."""
 +from __future__ import annotations
 +
@@ -1652,6 +1719,7 @@ index 0000000..e0008fd
 +
 +import asyncpg
 +import pytest
++from docker.errors import APIError
 +from langgraph.checkpoint.postgres.base import BasePostgresSaver
 +from psycopg import OperationalError
 +from psycopg.conninfo import make_conninfo
@@ -2229,13 +2297,32 @@ index 0000000..e0008fd
 +        await together.wait()
 +
 +
++@asynccontextmanager
++async def _paused(pg):
++    """
++    Postgres takes connections and says nothing. On a busy machine with cgroup v1 the container runtime sometimes answers
++    "unable to freeze", so it is asked again.
++    """
++    container = pg._server.container.get_wrapped_container()
++    for attempt in range(10):
++        try:
++            container.pause()
++            break
++        except APIError as e:
++            if "unable to freeze" not in str(e) or attempt == 9:
++                raise
++            await asyncio.sleep(0.2)
++    try:
++        yield
++    finally:
++        container.unpause()
++
++
 +async def test_mvp_066_with_postgres_paused_nothing_hangs(monkeypatch, pg_migrated, codec_env):
 +    user, tid = str(uuid4()), f"t-{uuid4()}"
 +    b, h = await _builder(monkeypatch, pg_migrated, codec_env)
 +    await _turn(b, user, tid)
-+    container = pg_migrated._server.container.get_wrapped_container()
-+    container.pause()
-+    try:
++    async with _paused(pg_migrated):
 +        for thread in (tid, f"t-{uuid4()}"):
 +            result, took = await _timed(_turn(b, user, thread))
 +            assert took < 12 and "graph_error" in result.degraded
@@ -2243,10 +2330,35 @@ index 0000000..e0008fd
 +            for call in (b.get_thread_messages(tid), b.delete_threads([tid]), CheckpointJanitor(h.pool, ttl_days=30).run_once()):
 +                with pytest.raises((PoolTimeout, OperationalError)):
 +                    await _within(10, call)
-+    finally:
-+        container.unpause()
 +    await asyncio.wait_for(_settled(b), 30)
 +    assert (await _turn(b, user, tid)).degraded == []
++    await h.aclose()
++
++
++@pytest.mark.parametrize(("during", "after", "at_most"), [("check", 2.0, 9), ("statement", 11.0, 17)])
++async def test_mvp_066_a_call_that_is_given_up_while_postgres_is_paused_ends(pg_migrated, codec_env, during, after, at_most):
++    """
++    The server takes new connections and says nothing on them, so psycopg's attempt to cancel the query takes its whole
++    5 s, on top of the limit of the check or of the statement. ``at_most`` is what the other threads may have to wait.
++    """
++    h = await create_checkpointer(environment="production", conninfo=pg_migrated.dsn_app, codec=codec_env)
++    together = asyncio.Barrier(h.pool.max_size)
++    await asyncio.gather(*(_borrow(h.pool, together) for _ in range(h.pool.max_size)))  # so there is a second one to check
++    async with _blocked(pg_migrated, "LOCK TABLE checkpoints IN ACCESS EXCLUSIVE MODE") as waiting:
++        started, call = time.monotonic(), None
++        if during == "statement":
++            call = asyncio.create_task(h.saver.ahas_thread("a thread"))
++            await waiting()
++        async with _paused(pg_migrated):
++            if call is None:
++                started, call = time.monotonic(), asyncio.create_task(h.saver.ahas_thread("a thread"))
++            await asyncio.sleep(started + after - time.monotonic())
++            assert h.saver.lock.locked()
++            call.cancel()
++            await asyncio.wait({call}, timeout=30)
++            took = time.monotonic() - started
++    assert call.cancelled() and not h.saver.lock.locked()
++    assert took < at_most + 1  # the machine may be slow
 +    await h.aclose()
 +
 +
@@ -2381,14 +2493,8 @@ index 0000000..e0008fd
 +    user, tid = str(uuid4()), f"t-{uuid4()}"
 +    b, h = await _builder(monkeypatch, pg_migrated, codec_env)
 +    await _turn(b, user, tid)
-+    container = pg_migrated._server.container.get_wrapped_container()
-+    container.pause()
-+    try:
-+        started = time.monotonic()
-+        result = await _turn(b, user, tid, CRISIS_TEXT)
-+        took = time.monotonic() - started
-+    finally:
-+        container.unpause()
++    async with _paused(pg_migrated):
++        result, took = await _timed(_turn(b, user, tid, CRISIS_TEXT))
 +    assert took < 3.0 and result.crisis is not None and result.crisis.resources
 +    await asyncio.wait_for(_settled(b), 30)
 +    after = await _turn(b, user, tid)

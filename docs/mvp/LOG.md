@@ -11,6 +11,15 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-24 (06:02 UTC): WS-16.4 and WS-17.11 held; WS-05.12, WS-05.22 and WS-04.10 finished in review
+- At 06:02 UTC: 117 of 334 tasks done (W1 50 of 69 without F tasks; W2 1 of 77; W3 0 of 64). 92 held in `exec-state/pending/`; 9 in progress; 116 not started.
+- Held (after the controller's check): WS-16.4 (W2; 2,819 tests; the word lists are frozen) and WS-17.11 (W3, memory erasure). Finished and clean, the check running: WS-05.12, WS-05.22 and WS-04.10.
+- WS-12.3 part D: 17 review findings (11 important) with the skeptics or in the fix round; W1 lands after parts D and E close.
+- Started: WS-16.5 (W2), WS-17.12 (W3), WS-05.F2 (W1, the last W1 task; the controller does its live runs).
+- Joint rehearsal (controller's report; the scribe has not checked it): the joined W1 code plus the 45 held W2 patches pass 24,044 tests in 16 suites. One real clash in a WS-10.11 test is fixed in `pending/WS-10.11.patch`.
+- For the W3 landing: `AUDIT_HMAC_KEY` is needed in the set-up of tests that start an audited service; databases made before WS-09.10 must be recreated (`handoffs.md`).
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-24 (05:15 UTC): safety chain 12.10 to 12.11 held; W2 landing rehearsal under way
 - At 05:15 UTC: 117 of 334 tasks done (W1 50 of 69 without F tasks; W2 1 of 77; W3 0 of 64). 89 held in `exec-state/pending/`; 10 in progress; 118 not started.
 - Held since 04:23: WS-12.10 and WS-12.11 (the safety chain 12.6 to 12.11 is complete), WS-15.6, WS-08.7, WS-05.10 (W2), WS-13.14 and WS-18.12 (W3).

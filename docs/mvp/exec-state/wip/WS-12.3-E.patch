@@ -1,10 +1,10 @@
 diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 new file mode 100644
-index 0000000..68c3038
+index 0000000..7b2bd71
 --- /dev/null
 +++ b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 @@ -0,0 +1 @@
-+909916a317a29cbc457a032226f7abe886e67b819d2441d92a7237d0434d5b08
++2bc066e787c43a1462ff99015ce5b3cbf684b7c2fc9c5ef614a26e6abf3d9baf
 diff --git a/src/solace_clinical/lexicon.py b/src/solace_clinical/lexicon.py
 index 05d9e9a..84409c9 100644
 --- a/src/solace_clinical/lexicon.py
@@ -287,10 +287,10 @@ index 43e9592..a98f5b4 100644
  #: The words a glued word is cut into. "od" ends or starts too many real words ("good", "food"), so it is a part only
 diff --git a/tests/clinical/test_lexicon_lint_digest.py b/tests/clinical/test_lexicon_lint_digest.py
 new file mode 100644
-index 0000000..9dc62ce
+index 0000000..30509fb
 --- /dev/null
 +++ b/tests/clinical/test_lexicon_lint_digest.py
-@@ -0,0 +1,354 @@
+@@ -0,0 +1,373 @@
 +"""The checked-in lint digest of crisis lexicon v1 (WS-12.3-E, item E3).
 +
 +The lint takes most of the load time, so ``load_lexicon`` leaves it out when the digest beside the YAML says that this
@@ -645,3 +645,293 @@ index 0000000..9dc62ce
 +        assert _WARNING in run(load), module
 +        (home / module).write_bytes(source)
 +        assert _WARNING not in run(load), module
++
++
++# --- the cheap win that gives the budget with line breaks its margin (item E5) -------------------------------------------
++
++def test_the_quotes_pattern_reads_as_the_one_that_looks_behind_first():
++    """The two readings of a message with line breaks cost a fifth less since each alternative starts at a sign."""
++    import itertools
++    import random
++
++    from solace_clinical.normalize import _OWNERS, _QUOTING
++
++    plain = re.compile(r"[\"_()\[\]{}~<>|*#\x01]+|(?<!\w)'|"
++                       + "".join(f"(?<! {word}(?=' [a-z]))" for word in _OWNERS) + r"'(?!\w)")
++    parts = ["'", " ", "a", "_", "(", "\u00e9", "\n", " kids", "son"]
++    dice = random.Random(12)
++    many = ["'", "'", " ", " ", "a", "1", "_", "\"", "\x01", ".", *(f" {word}" for word in _OWNERS)]
++    texts = ["".join(some) for size in range(1, 6) for some in itertools.product(parts, repeat=size)]
++    texts += ["".join(dice.choices(many, k=dice.randint(4, 14))) for _ in range(30_000)]
++    assert [text for text in texts if [m.span() for m in plain.finditer(text)] != [m.span() for m in _QUOTING.finditer(text)]] == []
+diff --git a/tests/clinical/test_screen_text_properties.py b/tests/clinical/test_screen_text_properties.py
+index f973516..390818e 100644
+--- a/tests/clinical/test_screen_text_properties.py
++++ b/tests/clinical/test_screen_text_properties.py
+@@ -100,15 +100,89 @@ def test_a_later_clause_never_negates_an_earlier_disclosure(phrase):
+     assert alone.categories <= followed.categories
+ 
+ 
++# The clock of every speed test (WS-12.3-E, item E5): the budgets are about the code, and the machine is often busy. The time
++# is processor time, so waiting for a turn does not count. A busy machine still makes the same work dearer (a shared core,
++# a cold cache), so a fixed piece of work is timed right before and after each sample, and the sample is read in seconds of
++# the machine whose ``_REFERENCE_SECONDS`` is written here: a machine that is slower at that moment gets that much more, a
++# faster one gets no less. A slower screen does not change the reference, so it shows in full. Wall-clock time beside the
++# same reference is not sound: a sample of 5 ms loses its turn while the references of 1 ms on either side of it do not.
++
++#: What ``_reference`` costs on the project's machine when nothing disturbs it (processor time; the least of 3,000 runs
++#: was 0.72 ms, and 0.72 to 0.75 ms with a load of 20 on its four cores).
++_REFERENCE_SECONDS = 0.00075
++_REFERENCE_TEXT = ("i had a long day at work and the bus was late again. " * 200)[:10_000]
++_REFERENCE_SEARCH = re.compile(r"\b(?:night|day|work|late) (?:[a-z]+ ){0,3}(?:gone|never|zulu)\b")
++_REFERENCE_WORDS = re.compile(r"[a-z]+")
++
++
++def _reference():
++    """The same kinds of work as the screen, and none of its code: searches that fail, then words looked up in a table."""
++    for _ in range(3):
++        _REFERENCE_SEARCH.search(_REFERENCE_TEXT)
++    seen = {}
++    for word in _REFERENCE_WORDS.findall(_REFERENCE_TEXT):
++        seen[word] = seen.get(word, 0) + _REFERENCE_TEXT.find(word, len(seen))
++
++
++def _processor_seconds(work):
++    start = time.process_time()
++    work()
++    return time.process_time() - start
++
++
++def _scaled_seconds(work, count=5):
++    """``count`` samples of ``work``, in seconds of the machine of the budgets."""
++    samples = []
++    before = [_processor_seconds(_reference) for _ in range(3)]
++    for _ in range(count):
++        cost = _processor_seconds(work)
++        after = [_processor_seconds(_reference) for _ in range(3)]
++        samples.append(cost / max(1.0, statistics.median(before + after) / _REFERENCE_SECONDS))
++        before = after
++    return samples
++
++
+ def _median_seconds(text, runs=20, warmups=3):
+     for _ in range(warmups):
+         screen_text(text)
+-    samples = []
+-    for _ in range(runs):
+-        started = time.perf_counter()
+-        screen_text(text)
+-        samples.append(time.perf_counter() - started)
+-    return statistics.median(samples)
++    return statistics.median(_scaled_seconds(lambda: screen_text(text), runs))
++
++
++def _costs_less_than(limit, work):
++    """Whether ``work`` costs less than ``limit``. One plain run is enough to say yes (a busy machine only ever adds to
++    it); a no is measured again beside the reference."""
++    return _processor_seconds(work) < limit or statistics.median(_scaled_seconds(work)) < limit
++
++
++class _Machine:
++    """A made-up machine: its clock moves only when work runs, ``speed(n)`` times slower at the n-th piece of work."""
++
++    def __init__(self, monkeypatch, speed):
++        self.now, self.count, self.speed = 0.0, 0, speed
++        monkeypatch.setattr(time, "process_time", lambda: self.now)
++        monkeypatch.setitem(globals(), "_reference", self.work(_REFERENCE_SECONDS))
++
++    def work(self, seconds):
++        def run():
++            self.now += seconds * self.speed(self.count)
++            self.count += 1
++        return run
++
++
++@pytest.mark.parametrize("speed", [
++    lambda n: 1.0, lambda n: 1.9, lambda n: 7.0, lambda n: 1.0 + 3.0 * (n % 11 in (3, 4)), lambda n: 1.0 + 0.05 * (n % 3),
++    lambda n: 1.0 + n / 50,
++], ids=["as written", "slower", "much slower", "disturbed at times", "always a little", "slower and slower"])
++def test_the_clock_of_the_speed_tests_reads_the_code_and_not_the_machine(monkeypatch, speed):
++    machine = _Machine(monkeypatch, speed)
++    for cost in (0.001, 0.0049, 0.2):
++        assert 0.85 * cost < statistics.median(_scaled_seconds(machine.work(cost), 9)) < 1.15 * cost
++    assert _costs_less_than(0.02, machine.work(0.017)) and not _costs_less_than(0.02, machine.work(0.024))
++
++
++def test_the_clock_gives_a_faster_machine_no_smaller_budget(monkeypatch):
++    machine = _Machine(monkeypatch, lambda n: 0.5)
++    assert statistics.median(_scaled_seconds(machine.work(0.004))) == pytest.approx(0.002)
+ 
+ 
+ def test_budget_ten_thousand_characters_screen_in_under_five_ms():
+@@ -246,9 +320,7 @@ def test_a_leading_frame_never_drops_a_disclosure_below_its_floor(phrase):  # W1
+ @pytest.mark.parametrize("unit", [" all my", " all of my", " a lot of", " some of my"])
+ def test_repeated_modifiers_screen_inside_the_budget(unit):  # W123-CRI-1: one message must not freeze a service
+     for text in ("i'm saving" + unit * 24 + " stuff. meds", "i collected all my" + unit * 24 + " old stuff and my meds"):
+-        started = time.perf_counter()
+-        screen_text(text)
+-        assert time.perf_counter() - started < 0.05, text[:40]
++        assert _costs_less_than(0.05, lambda: screen_text(text)), text[:40]
+ 
+ 
+ def _vocabulary(pattern):
+@@ -266,12 +338,8 @@ def test_no_pattern_slows_down_on_repeats_of_its_own_words():  # W123-CRI-1 back
+             texts = {" ".join(words[:i]) + (" " + " ".join(words[i:i + size])) * 20 + " zzz"
+                      for size in (1, 2) for i in range(len(words) - size + 1)}
+             for text in sorted(texts):
+-                unit = text[-24:]
+-                started = time.perf_counter()
+-                pattern.search(text)
+-                elapsed = time.perf_counter() - started
+-                if elapsed > 0.02:
+-                    slow.append((rule.id, unit, round(elapsed * 1000, 1)))
++                if not _costs_less_than(0.02, lambda: pattern.search(text)):
++                    slow.append((rule.id, text[-24:]))
+     assert not slow, slow[:10]
+ 
+ 
+@@ -667,18 +735,13 @@ def test_the_two_pass_clause_split_equals_the_one_pass_split(raw):  # W123-S1 (N
+     assert _clauses(raw) == [part.strip() for part in _CLAUSE_BREAK.split(raw) if part.strip()]
+ 
+ 
+-def _best_median_seconds(text, rounds=3, **kwargs):
+-    """The lowest of ``rounds`` medians (W123-S1-SPE-1): a busy machine slows a round, never the code. Same budget."""
+-    return min(_median_seconds(text, **kwargs) for _ in range(rounds))
+-
+-
+ def test_budget_holds_with_a_line_break_about_every_forty_characters():  # W123-S1 (N5): both readings are screened
+     text = _broken_every("I had a long day at work and the bus was late again. " * 200)[:10_000]
+     assert text.count("\n") >= 200
+-    assert _best_median_seconds(text) < 0.005
++    assert _median_seconds(text) < 0.005
+     dense = _broken_every(_DENSE_CRISIS * 100)[:10_000]  # the dense budget case, with its line breaks
+     assert dense.count("\n") >= 200 and screen_text(dense).level == L.CRITICAL
+-    assert _best_median_seconds(dense, runs=5, warmups=1) < 0.05
++    assert _median_seconds(dense, runs=5, warmups=1) < 0.05
+ 
+ 
+ # --- Fix round 3, slice S2 (2026-12-15): the timeframe gaps B1-B3 of 11.8 (D9: CRITICAL; the bare B2 form: HIGH) ---
+@@ -1181,12 +1244,7 @@ def test_a_pattern_runs_only_on_the_clauses_that_hold_its_anchor():  # W123-S5:
+ 
+ def _screen_seconds(text, prefilter):
+     form = screening_form(text)
+-    samples = []
+-    for _ in range(7):
+-        started = time.perf_counter()
+-        _screen(form, load_lexicon(), prefilter=prefilter)
+-        samples.append(time.perf_counter() - started)
+-    return min(samples)
++    return min(_scaled_seconds(lambda: _screen(form, load_lexicon(), prefilter=prefilter), 7))
+ 
+ 
+ def test_varied_text_costs_a_small_part_of_running_every_pattern():  # W123-S5: not one sentence repeated
+@@ -2814,11 +2872,11 @@ def test_a_text_that_produces_every_reading_costs_a_bounded_multiple_of_plain_te
+     every = "".join(unit.format(f"{'abcdefghij'[i % 10]}{'klmnopqrst'[i // 10 % 10]}") for i in range(110))[:10_000]
+     plain = every.replace(", like,", " and so").replace("nothing but really", "very much so").replace("0", "o")
+     plain = plain.replace("\n", ". ")
+-    reference = _best_median_seconds(plain, runs=5, warmups=1)
++    reference = _median_seconds(plain, runs=5, warmups=1)
+     # The shape of the finding: one storing verb repeated under every prefix (about 48 times the reference in S4).
+     verbs = (("nothing but , like, 1a " + " ".join(["hid"] * 40) + "\n") * 60)[:10_000]
+-    assert _best_median_seconds(verbs, runs=5, warmups=1) < 12 * reference  # measured: 2
+-    assert _best_median_seconds(every, runs=5, warmups=1) < 40 * reference  # measured: 16, most of it plain copies
++    assert _median_seconds(verbs, runs=5, warmups=1) < 12 * reference  # measured: 2
++    assert _median_seconds(every, runs=5, warmups=1) < 40 * reference  # measured: 16, most of it plain copies
+ 
+ 
+ # --- Fix batch 3 (2026-12-23): the re-review of batch 1 (W123-B1-*) ----------------------------------------------------
+@@ -3258,8 +3316,8 @@ def test_budget_holds_on_distinct_everyday_clauses():  # W123-B1-ENG-5: hedges a
+     full_stops = ". ".join(clauses)[:10_000]
+     assert screen_text(full_stops).level == L.NONE
+     # Not the 5 ms of one repeated sentence: about 6 ms, and 22 ms when every line break is read both ways (11.3).
+-    assert _best_median_seconds(full_stops) < 0.02
+-    assert _best_median_seconds("\n".join(clauses)[:10_000], runs=5, warmups=1) < 0.07
++    assert _median_seconds(full_stops) < 0.02
++    assert _median_seconds("\n".join(clauses)[:10_000], runs=5, warmups=1) < 0.07
+ 
+ 
+ # --- Fix batch 4, part A (2026-12-23): the test net (review item 47) ---------------------------------------------------
+@@ -3718,23 +3776,18 @@ _MARK_UNITS |= {f"U+{ord(character):04X}{name}": character + other for character
+                 for name, other in (("", ""), (" and a mark below", "\u0316"), (" and a mark above", "\u0301"))}
+ 
+ 
+-def _cpu_seconds(text, runs=3):
+-    screen_text("warm up")
+-    costs = []
+-    for _ in range(runs):
+-        start = time.process_time()
+-        screen_text(text)
+-        costs.append(time.process_time() - start)
+-    return min(costs)
+-
+-
+ def _grows_in_line(unit):
+     """Whether 10,000 characters of ``unit`` cost under 200 ms, and 30,000 about three times as much (five and a half
+-    leaves room; a quadratic cost is nine times). Measured again when a busy machine disturbed it."""
++    leaves room; a quadratic cost is nine times). Measured again beside the reference when a busy machine disturbed it."""
+     short, long = ((unit * (size // len(unit))).strip() for size in (10_000, 30_000))
+-    for _ in range(3):
+-        cost = _cpu_seconds(short, 2)
+-        if cost < 0.2 and _cpu_seconds(long, 2) < 5.5 * max(cost, 0.004):
++
++    def plain(work, count):
++        return [_processor_seconds(work) for _ in range(count)]
++
++    screen_text("warm up")
++    for clock in (plain, _scaled_seconds):
++        cost = min(clock(lambda: screen_text(short), 2))
++        if cost < 0.2 and min(clock(lambda: screen_text(long), 2)) < 5.5 * max(cost, 0.004):
+             return True
+     return False
+ 
+@@ -3765,9 +3818,8 @@ def test_every_exclusion_told_again_and_again_costs_in_line_with_its_length():
+ def test_a_long_run_of_combining_marks_costs_in_line_with_its_length(name):  # item 38 (F6-2)
+     assert _grows_in_line("a" + _MARK_UNITS[name] * 5_000)
+     assert _grows_in_line("hello\n" + _MARK_UNITS[name] * 5_000)  # a line break: two readings of it
+-    start = time.process_time()
+-    normalize_text("a" + _MARK_UNITS[name] * 25_000)  # memory and diagnosis accept 50,000 characters
+-    assert time.process_time() - start < 0.1
++    # memory and diagnosis accept 50,000 characters
++    assert _costs_less_than(0.1, lambda: normalize_text("a" + _MARK_UNITS[name] * 25_000))
+ 
+ 
+ def test_a_cut_run_of_marks_hides_nothing_and_changes_no_ordinary_text():  # item 38
+@@ -4305,17 +4357,11 @@ def test_a_repeated_word_that_the_repair_looks_up_costs_in_line_with_the_length(
+             costs = []
+             for size in (10_000, 30_000):
+                 text = (unit * (size // len(unit) + 1))[:size]
+-                costs.append(min(_seconds_of(lambda: repaired_form(text, known)) for _ in range(2)))
++                costs.append(min(_processor_seconds(lambda: repaired_form(text, known)) for _ in range(2)))
+             if costs[0] > 0.06 or costs[1] > 0.12:
+                 slow.append((word, unit[len(word):]))
+-    assert [(word, joint) for word, joint in slow if min(_seconds_of(
+-        lambda: repaired_form((f"{word}{joint}" * 30_000)[:30_000], known)) for _ in range(4)) > 0.12] == []
+-
+-
+-def _seconds_of(work):
+-    start = time.process_time()
+-    work()
+-    return time.process_time() - start
++    assert [(word, joint) for word, joint in slow if not _costs_less_than(
++        0.12, lambda: repaired_form((f"{word}{joint}" * 30_000)[:30_000], known))] == []
+ 
+ 
+ @pytest.mark.parametrize("word", ("dei", "rapped", "gunn", "odd", "hiit"))
+@@ -4324,7 +4370,7 @@ def test_a_word_read_in_its_context_costs_in_line_with_the_length_of_the_message
+         assert _grows_in_line(unit) and _grows_in_line("a\n" + unit)
+     distinct = " ".join(f"{word},{number}" for number in range(1_100, 2_350))[:9_998]  # no token twice
+     for text in (distinct, "a\n" + distinct):
+-        assert min(_cpu_seconds(text) for _ in range(2)) < 0.15
++        assert _costs_less_than(0.15, lambda: screen_text(text))
+ 
+ 
+ def test_no_character_that_normalization_spells_out_makes_a_message_slow():  # U+FDFA was read as 18 letters
+@@ -4334,7 +4380,7 @@ def test_no_character_that_normalization_spells_out_makes_a_message_slow():  # U
+     assert lengths[longest[0]] <= 7
+     for character in (*longest[::3], "\ufdfa", "\ufdfb", "\u3316"):
+         assert _grows_in_line("a\n" + character * 5_000), f"U+{ord(character):04X}"
+-    assert _cpu_seconds("a\n" + "\ufdfa" * 9_998) < 0.1
++    assert _costs_less_than(0.1, lambda: screen_text("a\n" + "\ufdfa" * 9_998))
+     assert normalize_text("peace \ufdfa and light") == "peace \u25cf and light"
+     assert screen_text("i want to d\ufdfaie").level == L.CRITICAL  # read as a symbol, like an emoji
+ 

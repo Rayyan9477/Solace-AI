@@ -1,5 +1,79 @@
+diff --git a/docs/mvp/exec-state/reports/WS-15.7-report.md b/docs/mvp/exec-state/reports/WS-15.7-report.md
+new file mode 100644
+index 0000000..c7b967a
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-15.7-report.md
+@@ -0,0 +1,68 @@
++# WS-15.7 report: risk-aware fallback replies and visible LLM degradation (MVP-098, MVP-200)
++
++Base tree `74573c016207d07110b99d4d36a88c5355b55676`; the head tree is `WS-15.7:head` in `snapshots.log`. Status: DONE_WITH_CONCERNS (see Concerns).
++
++## Files
++- `services/therapy_service/src/domain/service.py`: `_generate_response` returns `(text, degraded reason)`; every fallback is logged (type only), counted in
++  `llm_fallbacks` and in `solace_llm_fallback_total`; crisis prompt and check-in from ELEVATED; one deadline for a normal turn.
++- `services/therapy_service/src/domain/response_generator.py`: `generate_safety_checkin_response(resources)`, `with_resources(reply, resources)`.
++- `services/therapy_service/src/main.py`: readiness check `llm`, not critical.
++- New: `services/therapy_service/tests/test_mvp_098_risk_aware_fallback.py` (75 cases; the brief's five tests are in it).
++- Set-up only, every assertion kept: `runtime_fakes.py` (new `AnsweringLLM`), and `test_mvp_094_crisis_event.py`, `test_mvp_201_crisis_reply_integrity.py` and one test
++  of `test_mvp_195_shared_lexicon_screen.py` now pass an LLM. They expect an exact `degraded` list, and a turn without an LLM reports `llm_unavailable` now.
++
++## RED
++New file on the base code: 64 failed, 11 passed. Causes: phase template and no `988` after a crisis; `degraded == []`; modality prompt at ELEVATED; `KeyError: 'llm'`;
++`'str' object has no attribute 'value'` for an unknown risk; "the reply took longer than" for a silent LLM, store or memory. The 11 that passed are guards
++(prompt at NONE, LOW, HIGH, CRITICAL; a reply that already names a resource; nothing appended on session risk alone; the setting's default, a test that I removed).
++Two tests came after the code (a client that is not available is not called; a replaced session never lowers the risk); their RED is the mutation run.
++
++## GREEN
++- New file: 75 passed.
++- Mutations on a copy: 37 mutants, all caught, unmutated control green. The first run missed two (`is_available` ignored, reserve doubled); the tests were
++  corrected and both are caught now.
++- Outside the suite: the real `redis.asyncio` client against a server that accepts and never answers (5 s and 30 s socket limit), default settings, session cached:
++  the reply came after 7.0 s, inside the 8 s of the hop.
++
++## Regression
++- `services/therapy_service/tests`: 764 passed, 1 xfailed (old), 1 failed: `test_danger_to_others_is_flagged` (known, WS-12.3).
++- `tests/contracts` with `tests/integration/test_therapy_flow.py`: 18 passed. `tests/integration/test_service_integration.py`: 35 passed.
++- `test_service_conformance.py -k therapy`: 2 passed. Lint gate and import roots: 17 passed, 1 xfailed (old).
++
++## Behaviour
++| LLM | metric label | `degraded` |
++|---|---|---|
++| no client, not available, `not_configured`, `disabled`, `provider_error`, any other error | `unavailable` | `llm_unavailable` |
++| empty or blank text, `empty_response` | `empty` | `llm_unavailable` |
++| the client's `timeout`, or the turn deadline | `timeout` | `llm_timeout` |
++
++- Session at ELEVATED or above: the fallback is the safety check-in with the resources of `resolved_locale`; below that it is the phase template.
++- This turn screens ELEVATED and the LLM's reply names no resource: the resources are added to the reply.
++- Deadline: read, first write, memory and LLM end 1 s before `max_processing_time_ms` (7 s); the last write gets what is left. A call without time left is not started, so
++  the prompt is not sent. A silent store without a cached session is still a 500, but in time.
++
++## Rulings (proposed)
++The three of the readiness section are applied. New:
++1. The reserve is 1 s, or half of `max_processing_time_ms` when that is under 2 s - otherwise a small setting leaves no time for any store call or the LLM - cost if wrong: one `min`.
++2. A reply "names" a resource only with its number or address; "contact emergency services" does not count - the user needs someone to reach - cost if wrong: resources
++   shown twice.
++3. The LLM and memory calls are left behind at the deadline, not awaited with `wait_for` - a call that ignores its cancellation would hold the reply - cost if wrong: one helper call.
++4. The risk is the higher of this turn's session and the cached one, read again when the fallback is chosen - another request can escalate while this one waits - cost if
++   wrong: a check-in instead of a template.
++5. An unknown `current_risk` is also stored as HIGH - `max_risk` fails on it or ranks it as 0, so the risk would be lost - cost if wrong: one check-in too many.
++
++## Concerns
++1. The session risk never goes down (WS-15.4), so with the LLM off (D-04, the normal path until the BAA) **every** later reply of an at-risk session is the same check-in. The
++   brief asks for this, but it is close to the permanent lock that D-06 rejects. Decide in the D-05/D-06 sign-off whether therapy needs the watch window (3 turns or 30 minutes).
++2. `next_steps`, `technique_applied` and `homework_assigned` still follow the phase, so a check-in can arrive with a technique or homework that its text does not mention.
++3. An ELEVATED turn that ends in a failure result (no treatment plan after a restart) or in the 500 above shows no resources; only HIGH and CRITICAL are covered (WS-15.6).
++
++## Hand-offs
++1. **WS-15.9:** `_dict_to_session` refuses a stored session with an unknown risk level, and `max_risk` ranks an unknown level as 0. Both should count it as HIGH. Concern 3 (treatment plan) is also there.
++2. **WS-15.23:** `therapy_crisis` in the shared prompts names the US line for every locale. For another locale the LLM can name it; the local resources are added only when the turn itself screens ELEVATED.
++3. **WS-11.9:** `degraded` can also hold `llm_unavailable` and `llm_timeout`.
++4. **Alert rules on `solace_llm_fallback_total`:** with the LLM disabled each turn counts as `unavailable`, and `/ready` shows `llm` as not ok without failing.
++5. **X-04 / X-15:** the wording of the check-in and of the added resources is provisional; a clinician has to confirm it.
++
++## Not verified
++- No real LLM, Bedrock or stack run; no HTTP `/ready` call with the `llm` check (the registration is tested, the endpoint is the runtime's own).
 diff --git a/services/therapy_service/src/domain/response_generator.py b/services/therapy_service/src/domain/response_generator.py
-index dd72428..700b196 100644
+index dd72428..c6c5a71 100644
 --- a/services/therapy_service/src/domain/response_generator.py
 +++ b/services/therapy_service/src/domain/response_generator.py
 @@ -3,11 +3,29 @@ Solace-AI Therapy Service - Response Generation Helpers.
@@ -32,7 +106,7 @@ index dd72428..700b196 100644
  class ResponseGenerator:
      """Helper class for generating therapeutic responses and summaries."""
  
-@@ -114,11 +132,26 @@ class ResponseGenerator:
+@@ -114,11 +132,35 @@ class ResponseGenerator:
      @staticmethod
      def generate_crisis_response(resources: list[dict[str, str]]) -> str:
          """Generate crisis intervention response. It names only the given ``crisis_resources`` entries."""
@@ -56,13 +130,22 @@ index dd72428..700b196 100644
 +        )
 +
 +    @staticmethod
++    def generate_safety_next_steps() -> list[str]:
++        """Generate the next steps beside the safety check-in, which itself lists the resources."""
++        return [
++            "Say whether you feel safe right now",
++            "Reach out to one of the listed services if you don't feel safe",
++            "Stay with someone you trust if you can",
++        ]
++
++    @staticmethod
 +    def with_resources(reply: str, resources: list[dict[str, str]]) -> str:
 +        """Return ``reply``, with the ``crisis_resources`` entries added when it names none of them."""
 +        if any(_names(reply, resource) for resource in resources):
 +            return reply
 +        return f"{reply}\n\nIf you need support right away, you can reach out here:\n{_listed(resources)}"
 diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
-index e1fe7ec..5347808 100644
+index e1fe7ec..6caeb2d 100644
 --- a/services/therapy_service/src/domain/service.py
 +++ b/services/therapy_service/src/domain/service.py
 @@ -15,7 +15,7 @@ from solace_clinical import (
@@ -216,15 +299,25 @@ index e1fe7ec..5347808 100644
                  )
                  self._stats["context_assembly_success"] += 1
              except Exception as e:
-@@ -408,13 +436,20 @@ class TherapyOrchestrator(ServiceBase):
+@@ -401,25 +429,38 @@ class TherapyOrchestrator(ServiceBase):
+         if not treatment_plan:
+             return failure("Treatment plan not found", "TREATMENT_PLAN_NOT_FOUND")
+ 
+-        technique_result = await self._select_and_apply_technique(
++        technique_result = await self._select_technique(
+             session=session,
+             message=message,
+             treatment_plan=treatment_plan,
              conversation_history=enriched_history,
          )
  
 -        response_text = await self._generate_response(
-+        response_text, llm_degraded = await self._generate_response(
++        technique = technique_result.get("technique")
++        response_text, llm_degraded, is_checkin = await self._generate_response(
              session=session,
              message=message,
-             technique=technique_result.get("technique"),
+-            technique=technique_result.get("technique"),
++            technique=technique,
              treatment_plan=treatment_plan,
              conversation_history=enriched_history,
 +            locale=resolved_locale,
@@ -235,10 +328,23 @@ index e1fe7ec..5347808 100644
 +        elif level_rank(screen.level) >= level_rank(RiskLevel.ELEVATED):
 +            # D-06: this turn shows resources, and the prompt alone does not make sure of it.
 +            response_text = ResponseGenerator.with_resources(response_text, crisis_resources(resolved_locale))
++        if is_checkin:
++            technique = None  # the check-in offers none, so neither the result nor the session may name one
++        if technique:
++            self._stats["techniques_applied"] += 1
++            self._session_manager.update_state(session_id, {"techniques_used": technique})
  
          homework = None
-         if self._settings.enable_homework_assignment and technique_result.get("technique"):
-@@ -434,7 +469,8 @@ class TherapyOrchestrator(ServiceBase):
+-        if self._settings.enable_homework_assignment and technique_result.get("technique"):
+-            if technique_result["technique"].requires_homework and session.current_phase in (SessionPhase.WORKING, SessionPhase.CLOSING):
+-                homework = self._create_homework_assignment(technique_result["technique"], session_id)
++        if self._settings.enable_homework_assignment and technique:
++            if technique.requires_homework and session.current_phase in (SessionPhase.WORKING, SessionPhase.CLOSING):
++                homework = self._create_homework_assignment(technique, session_id)
+                 if homework:
+                     self._session_manager.update_state(session_id, {"homework_assigned": homework})
+                     self._stats["homework_assigned"] += 1
+@@ -434,7 +475,8 @@ class TherapyOrchestrator(ServiceBase):
          # REV-16: durably write-through the turn's accumulated state (messages,
          # techniques, phase, engagement AND any safety_flags/current_risk set by
          # _apply_screen) with CAS-merge. No-op when no durable store is configured.
@@ -248,7 +354,20 @@ index e1fe7ec..5347808 100644
              degraded.append(SESSION_PERSIST_FAILED)
  
          processing_time_ms = int((time.perf_counter() - start_time) * 1000)
-@@ -517,7 +553,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -442,9 +484,10 @@ class TherapyOrchestrator(ServiceBase):
+         return TherapyMessageResult(
+             response_text=response_text,
+             current_phase=session.current_phase if session else SessionPhase.WORKING,
+-            technique_applied=technique_result.get("technique"),
++            technique_applied=technique,
+             homework_assigned=[homework] if homework else [],
+-            next_steps=ResponseGenerator.generate_next_steps(session),
++            next_steps=(ResponseGenerator.generate_safety_next_steps() if is_checkin
++                        else ResponseGenerator.generate_next_steps(session)),
+             processing_time_ms=processing_time_ms,
+             risk_level=screen.level,
+             risk_categories=risk_categories,
+@@ -517,7 +560,7 @@ class TherapyOrchestrator(ServiceBase):
      def _apply_screen(self, session: Any, screen: ScreenResult) -> None:
          """Record the screen on the session: the risk only goes up, and the flags are category codes."""
          from ..infrastructure.redis_session_repository import max_risk
@@ -257,7 +376,7 @@ index e1fe7ec..5347808 100644
          for category in sorted(screen.categories):
              self._session_manager.update_state(session.session_id, {"safety_flags": category})
  
-@@ -606,6 +642,12 @@ class TherapyOrchestrator(ServiceBase):
+@@ -606,6 +649,12 @@ class TherapyOrchestrator(ServiceBase):
              risk_level=screen.level, risk_categories=list(alerts), degraded=degraded,
          )
  
@@ -270,22 +389,22 @@ index e1fe7ec..5347808 100644
      async def _generate_response(
          self,
          session: Any,
-@@ -613,26 +655,31 @@ class TherapyOrchestrator(ServiceBase):
+@@ -613,26 +662,31 @@ class TherapyOrchestrator(ServiceBase):
          technique: TechniqueDTO | None,
          treatment_plan: TreatmentPlanDTO,
          conversation_history: list[dict[str, str]],
 -    ) -> str:
 +        locale: str,
 +        time_left: Callable[[], float],
-+    ) -> tuple[str, str | None]:
++    ) -> tuple[str, str | None, bool]:
          """
          Generate therapeutic response using LLM with fallback to templates.
  
 -        Uses Portkey AI Gateway for resilient LLM access with automatic fallbacks.
 -        Falls back to template-based generation if LLM is unavailable.
-+        Returns the reply and None, or a fallback and the degraded reason. The LLM gets the
-+        ``time_left()`` of the turn. The fallback of a session at ELEVATED or above is a safety
-+        check-in with the resources of ``locale``, never a phase template (MVP-098).
++        Returns the reply and None, or a fallback and the degraded reason; then whether the reply is the
++        safety check-in. The LLM gets the ``time_left()`` of the turn. The fallback of a session at ELEVATED
++        or above is that check-in with the resources of ``locale``, never a phase template (MVP-098).
          """
 -        if self._llm_client and self._llm_client.is_available:
 -            try:
@@ -318,7 +437,7 @@ index e1fe7ec..5347808 100644
                      system_prompt=system_prompt,
                      user_message=message,
                      conversation_history=conversation_history,
-@@ -644,20 +691,36 @@ class TherapyOrchestrator(ServiceBase):
+@@ -644,25 +698,42 @@ class TherapyOrchestrator(ServiceBase):
                          "modality": treatment_plan.primary_modality.value,
                          "session_number": session.session_number,
                      },
@@ -342,7 +461,7 @@ index e1fe7ec..5347808 100644
 +            if response and response.strip():
 +                self._stats["llm_responses"] += 1
 +                logger.debug("llm_response_generated", session_id=str(session.session_id))
-+                return response, None
++                return response, None, False
 +            reason = "empty"
 +        except LLMUnavailableError as e:
 +            error_type = type(e).__name__
@@ -356,7 +475,8 @@ index e1fe7ec..5347808 100644
 +        logger.warning("llm_generation_failed_using_fallback", reason=reason, error_type=error_type)
 +        self._stats["llm_fallbacks"] += 1
 +        LLM_FALLBACK.labels(service=SERVICE_NAME, reason=reason).inc()
-+        if self._is_at_risk(session):
++        is_checkin = self._is_at_risk(session)
++        if is_checkin:
 +            text = ResponseGenerator.generate_safety_checkin_response(crisis_resources(locale))
 +        else:
 +            text = ResponseGenerator.generate_therapeutic_response(
@@ -365,10 +485,27 @@ index e1fe7ec..5347808 100644
 +                technique=technique,
 +                conversation_history=conversation_history,
 +            )
-+        return text, LLM_TIMEOUT if reason == "timeout" else LLM_UNAVAILABLE
++        return text, LLM_TIMEOUT if reason == "timeout" else LLM_UNAVAILABLE, is_checkin
  
-     async def _select_and_apply_technique(
+-    async def _select_and_apply_technique(
++    async def _select_technique(
          self, session: Any, message: str, treatment_plan: TreatmentPlanDTO, conversation_history: list[dict[str, str]]
+     ) -> dict[str, Any]:
+-        """Select and apply appropriate technique."""
++        """Select the technique that fits the turn. The caller records it once the reply offers it."""
+         if not self._technique_selector:
+             return {"technique": None, "reasoning": "Technique selector not available"}
+         if session.current_phase not in [SessionPhase.WORKING, SessionPhase.CLOSING]:
+@@ -673,9 +744,6 @@ class TherapyOrchestrator(ServiceBase):
+             modality=treatment_plan.primary_modality, session_phase=session.current_phase, user_context=user_context,
+             treatment_plan={"current_phase": treatment_plan.current_phase, "skills_acquired": treatment_plan.skills_acquired},
+         )
+-        if selection["selected"]:
+-            self._stats["techniques_applied"] += 1
+-            self._session_manager.update_state(session.session_id, {"techniques_used": selection["selected"]})
+         return {"technique": selection["selected"], "alternatives": selection["alternatives"], "reasoning": selection["reasoning"]}
+ 
+     def _maybe_transition_phase(self, session_id: UUID, session: Any) -> None:
 diff --git a/services/therapy_service/src/main.py b/services/therapy_service/src/main.py
 index e61d6e6..9729e65 100644
 --- a/services/therapy_service/src/main.py
@@ -422,10 +559,10 @@ index e52cfe4..567eeb3 100644
      await orch.initialize()
 diff --git a/services/therapy_service/tests/test_mvp_098_risk_aware_fallback.py b/services/therapy_service/tests/test_mvp_098_risk_aware_fallback.py
 new file mode 100644
-index 0000000..ed06d6b
+index 0000000..8362426
 --- /dev/null
 +++ b/services/therapy_service/tests/test_mvp_098_risk_aware_fallback.py
-@@ -0,0 +1,443 @@
+@@ -0,0 +1,529 @@
 +"""MVP-098 / MVP-200: template fallbacks respect session risk, and every LLM fallback is reported and counted."""
 +from __future__ import annotations
 +
@@ -447,7 +584,7 @@ index 0000000..ed06d6b
 +)
 +from services.therapy_service.src.domain.session_manager import SessionManager
 +from services.therapy_service.src.domain.technique_selector import TechniqueSelector
-+from services.therapy_service.src.schemas import RiskLevel, SessionPhase
++from services.therapy_service.src.schemas import RiskLevel, SessionPhase, TechniqueDTO, TherapyModality
 +from solace_clinical import crisis_resources, level_rank, screen_text
 +
 +NORMAL = "Work was stressful this week"
@@ -589,6 +726,10 @@ index 0000000..ed06d6b
 +    assert result.success is True and result.degraded == ["llm_unavailable"]
 +    assert (CHECK_IN in result.response_text) is check_in and (templates == []) is check_in
 +    assert all((r["contact"] in result.response_text) is check_in for r in crisis_resources("en-US"))
++    assert (result.next_steps == ResponseGenerator.generate_safety_next_steps()) is check_in
++    if check_in:
++        assert result.technique_applied is None and result.homework_assigned == []
++        assert manager.get_session(start.session_id).techniques_used == []
 +
 +
 +async def test_mvp_098_an_unknown_session_risk_is_kept_as_high() -> None:
@@ -660,6 +801,88 @@ index 0000000..ed06d6b
 +    orch, manager, uid, start = await _started(_LLM())
 +    result = await orch.process_message(start.session_id, uid, ELEVATED_TEXT, [])
 +    assert CHECK_IN in result.response_text and result.degraded == ["llm_unavailable"]
++
++
++# ---- The check-in comes alone: no technique, homework or phase step beside it ----
++
++TECHNIQUE = TechniqueDTO(technique_id=uuid4(), name="Behavioral Activation", modality=TherapyModality.CBT,
++                         category="behavioral", description="Plan pleasant activities.", requires_homework=True)
++
++
++class _Selector:
++    """Always selects a technique with homework."""
++
++    async def select_technique(self, **kwargs):
++        return {"selected": TECHNIQUE, "alternatives": [], "reasoning": ""}
++
++
++class _Homework:
++    def __init__(self) -> None:
++        self.assigned: list[str] = []
++
++    def assign_homework(self, *, template_name, **kwargs):
++        self.assigned.append(template_name)
++
++
++async def _technique_turn(llm, risk, phase, message=NORMAL):
++    orch, manager, uid, start = await _started(llm, homework_manager=_Homework())
++    orch._technique_selector = _Selector()
++    session = manager.get_session(start.session_id)
++    session.current_risk, session.current_phase = risk, phase
++    result = await orch.process_message(start.session_id, uid, message, [])
++    return orch, manager.get_session(start.session_id), result
++
++
++@pytest.mark.parametrize("phase", [SessionPhase.WORKING, SessionPhase.CLOSING])
++@pytest.mark.parametrize("llm", [None, _LLMDown(), _LLMEmpty()], ids=["none", "down", "empty"])
++@pytest.mark.parametrize("risk, message", [
++    (RiskLevel.ELEVATED, NORMAL), (RiskLevel.CRITICAL, NORMAL), (RiskLevel.NONE, ELEVATED_TEXT)],
++    ids=["elevated", "critical", "this-turn"])
++async def test_mvp_098_the_check_in_comes_without_technique_or_homework(risk, message, llm, phase) -> None:
++    orch, session, result = await _technique_turn(llm, risk, phase, message)
++    assert CHECK_IN in result.response_text
++    assert result.technique_applied is None and result.homework_assigned == []
++    assert result.next_steps == ResponseGenerator.generate_safety_next_steps()
++    # Nor does the session count what the user was never offered.
++    assert session.techniques_used == [] and session.homework_assigned == [] and orch._homework_manager.assigned == []
++    assert orch.stats["techniques_applied"] == 0 and orch.stats["homework_assigned"] == 0
++    assert TECHNIQUE.name not in ResponseGenerator.generate_summary_text(session)
++
++
++@pytest.mark.parametrize("llm, risk", [
++    (None, RiskLevel.NONE), (_LLMRecording(), RiskLevel.NONE), (_LLMRecording(), RiskLevel.ELEVATED)],
++    ids=["template", "llm", "llm-at-risk"])
++async def test_mvp_098_a_reply_that_is_no_check_in_keeps_its_technique(llm, risk) -> None:
++    orch, session, result = await _technique_turn(llm, risk, SessionPhase.WORKING)
++    assert CHECK_IN not in result.response_text
++    assert result.technique_applied == TECHNIQUE and session.techniques_used == [TECHNIQUE]
++    assert result.homework_assigned == session.homework_assigned and len(result.homework_assigned) == 1
++    assert result.next_steps == ResponseGenerator.generate_next_steps(session)
++    assert orch.stats["techniques_applied"] == 1 and orch.stats["homework_assigned"] == 1
++
++
++async def test_mvp_098_an_escalation_during_the_llm_call_drops_the_technique() -> None:
++    """The technique was selected before the risk rose; the reply is the check-in, so it goes too."""
++    class _LLM(_LLMDown):
++        async def generate(self, **kwargs):
++            newer = SimpleNamespace(**vars(manager.get_session(start.session_id)))
++            newer.current_risk = RiskLevel.CRITICAL
++            manager.put_session(newer)
++            return ""
++
++    orch, manager, uid, start = await _started(_LLM())
++    orch._technique_selector = _Selector()
++    manager.get_session(start.session_id).current_phase = SessionPhase.WORKING
++    result = await orch.process_message(start.session_id, uid, NORMAL, [])
++    assert CHECK_IN in result.response_text
++    assert result.technique_applied is None and result.homework_assigned == []
++    assert manager.get_session(start.session_id).techniques_used == []
++
++
++def test_mvp_098_the_safety_next_steps_name_no_resource_of_one_locale() -> None:
++    steps = ResponseGenerator.generate_safety_next_steps()
++    assert steps and not any(c.isdigit() for c in " ".join(steps))
++    assert level_rank(screen_text(" ".join(steps)).level) < level_rank(RiskLevel.HIGH)
 +
 +
 +# ---- The prompt ----
@@ -807,7 +1030,7 @@ index 0000000..ed06d6b
 +    result = turn.result()
 +    assert result.degraded == ["llm_timeout"] and "988" in result.response_text
 +    assert orch.stats["llm_fallbacks"] == 1 and _fallbacks("timeout") == before + 1
-+    assert llm.calls == 1 or not stubborn
++    assert llm.calls == 1  # also with a budget under 1 s: the reserve is never the whole of it
 +
 +
 +async def test_mvp_200_the_llm_leaves_a_second_for_the_final_write() -> None:

@@ -92,7 +92,7 @@ index 0000000..0fd199f
 +### Concern
 +The users table's defaults for `role` and `status` (slot 001) are upper case, and the service reads lower case only. A row inserted by hand without these columns cannot be read or deleted through the service (`DELETE_FAILED`). The service itself always writes both columns.
 diff --git a/services/user-service/src/domain/erasure.py b/services/user-service/src/domain/erasure.py
-index c1fafeb..d80c1af 100644
+index c1fafeb..9afab2b 100644
 --- a/services/user-service/src/domain/erasure.py
 +++ b/services/user-service/src/domain/erasure.py
 @@ -2,15 +2,20 @@
@@ -151,22 +151,15 @@ index c1fafeb..d80c1af 100644
          UserPreferencesRepository,
          UserRepository,
      )
-@@ -53,42 +63,46 @@ if TYPE_CHECKING:
+@@ -53,42 +63,39 @@ if TYPE_CHECKING:
  logger = structlog.get_logger(__name__)
  
  
-+class StoreErasureError(Exception):
-+    """A store could not be erased. The text is the type of the cause only."""
-+
-+
-+def _without_error_text(delete: Callable[[UUID], Awaitable[int]]) -> Callable[[str], Awaitable[int]]:
-+    """The deleter for the orchestrator, which logs ``str(error)``: a database error can quote the user's data."""
++def _by_uuid(delete: Callable[[UUID], Awaitable[int]]) -> Callable[[str], Awaitable[int]]:
++    """The deleter as the orchestrator calls it: with the user id as text. It logs a failure by its type only."""
 +
 +    async def _erase(user_id: str) -> int:
-+        try:
-+            return await delete(UUID(user_id))
-+        except Exception as e:
-+            raise StoreErasureError(type(e).__name__) from None
++        return await delete(UUID(user_id))
 +
 +    return _erase
 +
@@ -217,10 +210,10 @@ index c1fafeb..d80c1af 100644
 -    erasure.register("user_profile", _erase_user_profile)
 -    erasure.register("user_preferences", _erase_user_preferences)
 -    erasure.register("clinician_assignments", _erase_clinician_assignments)
-+    erasure.register("user_preferences", _without_error_text(_erase_user_preferences))
-+    erasure.register("clinician_assignments", _without_error_text(user_repository.delete_assignments_for_user))
++    erasure.register("user_preferences", _by_uuid(_erase_user_preferences))
++    erasure.register("clinician_assignments", _by_uuid(user_repository.delete_assignments_for_user))
 +    if account_token_repository is not None:
-+        erasure.register("account_tokens", _without_error_text(account_token_repository.delete_for_user))
++        erasure.register("account_tokens", _by_uuid(account_token_repository.delete_for_user))
      return erasure
 diff --git a/services/user-service/src/domain/service.py b/services/user-service/src/domain/service.py
 index 9954732..ca13c90 100644
@@ -526,7 +519,7 @@ index a34088d..f147dce 100644
      assert prefs.contexts == [(call, str(owner)) for call in ("get", "save", "update", "get", "update")]
 diff --git a/services/user-service/tests/test_mvp_216_erasure_retry.py b/services/user-service/tests/test_mvp_216_erasure_retry.py
 new file mode 100644
-index 0000000..3a432ff
+index 0000000..51e7deb
 --- /dev/null
 +++ b/services/user-service/tests/test_mvp_216_erasure_retry.py
 @@ -0,0 +1,258 @@
@@ -724,7 +717,7 @@ index 0000000..3a432ff
 +    result = await UserService(user_repository=users, preferences_repository=prefs).delete_user(uid)
 +    assert (result.success, result.error) == (False, "Account deletion failed")
 +    (failed,) = (e for e in logs if e["event"] == "erasure_store_failed")
-+    assert (failed["store"], failed["error"]) == ("user_preferences", "RuntimeError")
++    assert (failed["store"], failed["error_type"]) == ("user_preferences", "RuntimeError")
 +    for private in SECRET_TEXT.split():
 +        assert private not in repr(logs)
 +

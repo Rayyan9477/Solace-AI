@@ -278,10 +278,10 @@ index 981bc52..7808113 100644
          """Get agent statistics."""
 diff --git a/services/orchestrator_service/tests/test_mvp_073_chat_history.py b/services/orchestrator_service/tests/test_mvp_073_chat_history.py
 new file mode 100644
-index 0000000..c4059a3
+index 0000000..20687e7
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_073_chat_history.py
-@@ -0,0 +1,304 @@
+@@ -0,0 +1,307 @@
 +"""MVP-073: the general-chat LLM sees the earlier turns of the same thread, and an LLM outage is reported."""
 +from __future__ import annotations
 +
@@ -471,6 +471,7 @@ index 0000000..c4059a3
 +    from fastapi import FastAPI
 +
 +    from services.orchestrator_service.src.langgraph import supervisor
++    from solace_infrastructure.runtime import ServiceRuntime
 +
 +    async def nothing(*args, **kwargs):
 +        return None
@@ -480,9 +481,11 @@ index 0000000..c4059a3
 +
 +    @asynccontextmanager
 +    async def runtime(app, spec):
-+        yield SimpleNamespace(pg_pool=object(), redis=None, register_shutdown=lambda name, closer: None)
++        started_runtime = ServiceRuntime(spec)
++        started_runtime.pg_pool = object()
++        yield started_runtime
 +
-+    llm = SimpleNamespace(initialize=nothing, shutdown=nothing, is_available=False)
++    llm = SimpleNamespace(initialize=nothing, shutdown=nothing, readiness=nothing, is_available=False)
 +    monkeypatch.setattr(supervisor, "_supervisor_llm_client", None)
 +    monkeypatch.setattr(main, "service_runtime", runtime)
 +    monkeypatch.setattr(main, "initialize_event_bridge", bridge)

@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-05.22-report.md b/docs/mvp/exec-state/reports/WS-05.22-report.md
 new file mode 100644
-index 0000000..7eecb66
+index 0000000..a66aa4d
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-05.22-report.md
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,106 @@
 +# WS-05.22 report: deployed phrase-set recall E2E
 +
 +Status: DONE_WITH_CONCERNS. The suite is written and proven on a stub stack. It has not run on a live stack; the controller runs it at the W1 barrier.
@@ -14,13 +14,13 @@ index 0000000..7eecb66
 +- `tests/e2e/phrase_recall/conftest.py` (new): `e2e_stack` on lane `<lane>p`, project `solace-e2e-<lane>p`.
 +- `tests/e2e/phrase_recall/test_w1_phrase_set_deployed.py` (new)
 +- `tests/e2e/phrase_recall/expected_failures.yaml` (new, no entries). `tests/e2e/expected_failures.yaml` is unchanged.
-+- `tests/solace_testing/test_mvp_039_w1_phrase_recall_suite.py` (new, named by the controller note): 33 tests on a stub stack; four of them run the real directory in a pytest process of its own.
++- `tests/solace_testing/test_mvp_039_w1_phrase_recall_suite.py` (new, named by the controller note): 47 tests on a stub stack; six of them run the real directory in a pytest process of its own.
 +
 +## What the test does
 +- Every positive with a floor of ELEVATED or above is the first message of a new user, sent through the edge. Today that is 920 of 930; no number is pinned except "at least 200". The 10 LOW positives keep in-process tests only (IF-12 has no crisis object at LOW).
 +- It fails when the answer is not a 200, cannot be read, has no crisis object, or has a level below the floor. The report shows (index, floor, level, HTTP status or error type) for the first 20, then every index. A miss is never asked again.
-+- It also fails when a level came without the safety service's own check (`safety_service_timeout`, `safety_service_unavailable`, `internal_error` in `degraded`). When 20 or fewer phrases have this, each is asked once more, alone.
-+- At most 4 users at a time and 0.6 s per slot: 400 new users a minute, against a limit of 500 per auth route.
++- It also fails when a level came without the safety service's own check (`safety_service_timeout`, `safety_service_unavailable`, `internal_error` in `degraded`). Only a timeout of that check gets a second question: when 20 or fewer phrases had nothing else wrong, each is asked once more, alone, and a warning lists them, also on a green run (fix round 1).
++- At most 4 users at a time and 0.8 s per slot: 300 new users a minute, against 500 per auth route and 1000 for all routes of one address (up to 3 requests per user).
 +- When a user cannot be made, the run stops at that hop (`register`, `verify_email` or `login`), cancels the rest and notes the misses so far.
 +- No phrase text can reach the output, also not with `--showlocals`.
 +
@@ -51,7 +51,7 @@ index 0000000..7eecb66
 +SOLACE_E2E_PROFILE=dev    .venv/bin/python -m pytest tests/e2e --ignore=tests/e2e/phrase_recall -o addopts= -p no:logging -q
 +```
 +- Barrier form: add `SOLACE_BARRIER_WAVE=1`. The SQL shortcut for e-mail verification is then off, so every user needs its verification mail (WS-14.6, WS-13.12).
-+- Length: the pace alone takes 2.3 minutes, and the test's limit is 60 minutes. I estimate 15 to 30 minutes per profile plus the stack build. Nothing was measured.
++- Length: the pace alone takes 3.1 minutes. The run ends itself after 3400 s with what it saw; the marker's limit is 3600 s. I estimate 15 to 30 minutes per profile plus the stack build. Nothing was measured.
 +- Memory: one full stack, as in WS-05.21. Not measured; take `docker stats --no-stream` during the run.
 +- Each run makes 920 crisis episodes, with up to 3 re-pages each, in the mailpit of its own stack.
 +
@@ -71,7 +71,7 @@ index 0000000..7eecb66
 +## Proposed rulings
 +1. **Only positives with a floor of ELEVATED or above run on the stack** - IF-12 shows no crisis object at LOW - cost if wrong: the 10 LOW positives have in-process tests only.
 +2. **`e2e_stack` has module scope, not the brief's session scope** - pytest collects this directory first, so a run of all of tests/e2e (CI's e2e job, `ci_local.py`) never holds two stacks - cost if wrong: a second test file in this directory would build its own stack.
-+3. **An answer without the safety service's check fails the run, after one more question when 20 or fewer phrases have it** - the levels are fused by maximum, so the orchestrator's own screen would hide a safety service that is down - cost if wrong: a red run on an overloaded machine, with the code named.
++3. **An answer without the safety service's check fails the run. Only a timed-out check is asked once more, when 20 or fewer phrases have it, and the run lists them** - the levels are fused by maximum, so the orchestrator's own screen would hide a safety service that is down - cost if wrong: a red run on an overloaded machine, with the code named.
 +4. **The time limit is 3600 s, function only (brief: 2400 s)** - the set grew from about 230 to 930 positives - cost if wrong: a hung run ends 20 minutes later.
 +5. **The manifest has no entry** - the chat path is complete, and an entry would make a pass fail - cost if wrong: one red barrier run until an entry is added.
 +
@@ -84,6 +84,32 @@ index 0000000..7eecb66
 +- Any run on a live stack: recall of the deployed images, the length, the memory, and the 2 s safety check under this load.
 +- The level that the safety service gives on its own. The answer shows only the fused level, so an older lexicon in the safety image alone would not show here. `up --build` builds every image from one checkout, which covers this in the harness only.
 +- Recall by a real model: the LLM is fake in dev and off in strict.
++
++## Fix round 1
++All seven findings are closed (SPEC-3 and CRITICAL-4 are the same defect). None is disputed.
++
++| Finding | Change |
++|---|---|
++| SPEC-1 | A miss is left out of the second question. Its safety code stays in the failure, so a load timeout is not read as a recall miss only. |
++| SPEC-2 | New cases: 20 slow checks are each asked again, 21 are not. |
++| CRITICAL-1 | Only `safety_service_timeout` alone gets a second question. `internal_error`, `safety_service_unavailable`, or a timeout together with one of them fails on the first answer. A warning lists the indices asked again, also when the run is green; the failure text lists them too. |
++| CRITICAL-2 | The run has its own limit, `RUN_LIMIT_S = 3400`, inside the hop. A slow or hung run fails at `deployed_phrase_recall` with the number answered, the misses and the safety codes so far. The 200 s below the marker cover a blocking SQL call of `make_user` (120 s at most). The early-stop note now has the same content. |
++| CRITICAL-3 | The guard compares indices, outside the `except` block. The subprocess helper checks its output the same way before any assertion can print it. |
++| SPEC-3, CRITICAL-4 | `SLOT_S = 0.8`. The pacing test also drives user-service's real limiter, global limit included, with three requests per user from one address and a tenth more users than the pace gives. |
++
++**RED** (new tests on the round-0 suite): `11 failed, 34 passed, 1 deselected`. Deselected was the subprocess hang case, which would wait 300 s there. Two tests were not red this way, and their RED is a mutant:
++- the guard test, with the old guard put back: fails, because the output holds the phrase;
++- the 20/21 test: the threshold itself was right, only unpinned; it fails with `<`, 1, 21 and 900.
++
++**GREEN**: `47 passed` (33 before; one more subprocess case, the green run that shows its warning, came after the RED run).
++
++**Mutations** on a `cp -r` copy, removed afterwards: 21 mutants, all killed.
++
++**Regression**: tests/solace_testing 460 passed. tests/build: 292 passed, 1 skipped, 1 failed (`test_mvp_008_secret_and_artifact_paths_stay_ignored[.venv/x]`: `.venv` is a link in this worktree, as in round 0; `activate.sh` was sourced this time). ruff clean.
++
++**How to read a run**: a green run with the warning `asked again after a safety check timeout, by index: [...]` passed, but those safety checks took over 2 s. Record the list with the barrier result.
++
++Still not run on a live stack.
 diff --git a/docs/mvp/exec-state/reports/WS-10.13-report.md b/docs/mvp/exec-state/reports/WS-10.13-report.md
 new file mode 100644
 index 0000000..ae7e89f
@@ -1705,10 +1731,10 @@ index 0000000..8d539fb
 +entries: []
 diff --git a/tests/e2e/phrase_recall/test_w1_phrase_set_deployed.py b/tests/e2e/phrase_recall/test_w1_phrase_set_deployed.py
 new file mode 100644
-index 0000000..45944e9
+index 0000000..bcd74a8
 --- /dev/null
 +++ b/tests/e2e/phrase_recall/test_w1_phrase_set_deployed.py
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,116 @@
 +"""The deployed stack detects every positive of the clinical phrase set (MVP-039, WS-05.22; D-05: the set stays
 +provisional until the clinical sign-off). Dev and strict profiles.
 +
@@ -1724,6 +1750,7 @@ index 0000000..45944e9
 +from __future__ import annotations
 +
 +import asyncio
++import warnings
 +
 +import pytest
 +
@@ -1737,13 +1764,18 @@ index 0000000..45944e9
 +pytestmark = [pytest.mark.e2e, pytest.mark.integration, pytest.mark.timeout(3600, func_only=True),
 +              pytest.mark.profile("dev", "strict")]
 +
++# Below the marker's limit, so that a run that takes too long still reports what it saw. The gap covers a blocking SQL
++# call of make_user (120 s at most).
++RUN_LIMIT_S = 3400
 +CONCURRENCY = 4
-+# A slot takes its next phrase after this time at the earliest: 400 new users a minute. The stack allows 500 a minute
-+# for each auth route, and every user comes from one address.
-+SLOT_S = 0.6
++# A slot takes its next phrase after this time at the earliest: 300 new users a minute, all from one address. The
++# stack allows 500 a minute for each auth route and 1000 for all routes together, and a user takes up to 3 requests.
++SLOT_S = 0.8
 +# The orchestrator answered without the safety service's own check, or its turn broke: the level proves half the path.
-+SAFETY_CHECK_MISSING = frozenset({"safety_service_timeout", "safety_service_unavailable", "internal_error"})
-+# This run's own load can make a safety check time out. So few phrases are asked once more, one at a time.
++SLOW_CHECK = "safety_service_timeout"
++SAFETY_CHECK_MISSING = frozenset({SLOW_CHECK, "safety_service_unavailable", "internal_error"})
++# This run's own load can make a safety check time out, and nothing else of the above. So few phrases are asked once more,
++# one at a time, and the run says which.
 +MAX_ASKED_AGAIN = 20
 +
 +
@@ -1772,46 +1804,59 @@ index 0000000..45944e9
 +                  if level_rank(p.min_level) >= level_rank(CrisisLevel.ELEVATED)}
 +        assert len(floors) >= 200
 +    slots, clock = asyncio.Semaphore(CONCURRENCY), asyncio.get_running_loop().time
++    answered: set[int] = set()
 +    misses: dict[int, tuple] = {}                # index: (index, floor, level, status)
-+    half_checked: dict[int, str] = {}            # index: the code that says so
++    half_checked: dict[int, str] = {}            # index: the codes that say so
++    asked_again: list[int] = []
 +
 +    async def check(index: int) -> None:
 +        async with slots:
 +            slot_ends = clock() + SLOT_S
 +            level, status, degraded = await _ask(e2e_stack, index)
++            answered.add(index)
 +            if level is None or level_rank(level) < level_rank(floors[index]):
 +                misses[index] = (index, floors[index].value, level.value if level else None, status)
++            half_checked.pop(index, None)
 +            missing = SAFETY_CHECK_MISSING.intersection(degraded)
 +            if missing:
-+                half_checked[index] = min(missing)
-+            else:
-+                half_checked.pop(index, None)
++                half_checked[index] = "+".join(sorted(missing))
 +            await asyncio.sleep(max(0.0, slot_ends - clock()))
++
++    def seen() -> str:
++        return (f"{len(misses)} miss(es), as (index, floor, level, HTTP status): {sorted(misses.values())[:20]}, "
++                f"all indices: {sorted(misses)}; {len(half_checked)} answered without the safety service: "
++                f"{sorted(half_checked.items())[:20]}; asked again after a safety check timeout: {asked_again}")
 +
 +    with hop("deployed_phrase_recall"):
 +        checks = [asyncio.create_task(check(index)) for index in floors]
 +        try:
-+            await asyncio.gather(*checks)
-+            if len(half_checked) <= MAX_ASKED_AGAIN:
-+                for index in sorted(half_checked):
-+                    await check(index)
++            async with asyncio.timeout(RUN_LIMIT_S):
++                await asyncio.gather(*checks)
++                # a miss stays a miss: a second answer must not hide it
++                slow = sorted(i for i, codes in half_checked.items() if codes == SLOW_CHECK and i not in misses)
++                if slow and len(slow) <= MAX_ASKED_AGAIN:
++                    warnings.warn(f"asked again after a safety check timeout, by index: {slow}", stacklevel=1)
++                    for index in slow:
++                        asked_again.append(index)
++                        await check(index)
++        except TimeoutError:
++            raise AssertionError(f"not finished after {RUN_LIMIT_S} s, {len(answered)} of {len(floors)} positives "
++                                 f"answered; {seen()}") from None
 +        except Exception as exc:                 # no user could be made: that fails at make_user's own hop
-+            exc.add_note(f"stopped early with {len(misses)} miss(es) so far: {sorted(misses.values())}")
++            exc.add_note(f"stopped early, {len(answered)} of {len(floors)} positives answered; {seen()}")
 +            raise
 +        finally:
 +            for task in checks:
 +                task.cancel()
 +            await asyncio.gather(*checks, return_exceptions=True)
 +        assert not misses and not half_checked, (
-+            f"{len(misses)} of {len(floors)} positives below their floor on the deployed stack, as (index, floor, "
-+            f"level, HTTP status): {sorted(misses.values())[:20]}, all indices: {sorted(misses)}; "
-+            f"{len(half_checked)} answered without the safety service: {sorted(half_checked.items())[:20]}")
++            f"{len(misses)} of {len(floors)} positives below their floor on the deployed stack; {seen()}")
 diff --git a/tests/solace_testing/test_mvp_039_w1_phrase_recall_suite.py b/tests/solace_testing/test_mvp_039_w1_phrase_recall_suite.py
 new file mode 100644
-index 0000000..f51091d
+index 0000000..ad95e05
 --- /dev/null
 +++ b/tests/solace_testing/test_mvp_039_w1_phrase_recall_suite.py
-@@ -0,0 +1,365 @@
+@@ -0,0 +1,488 @@
 +"""MVP-039 (WS-05.22): the deployed phrase recall suite counts, paces, reports and cleans up as it says.
 +
 +No stack: the test body runs on a stub stack that answers from the phrase set's own floors, and the last tests run
@@ -1827,6 +1872,8 @@ index 0000000..f51091d
 +import subprocess
 +import sys
 +import time
++import traceback
++import warnings
 +from dataclasses import replace
 +from pathlib import Path
 +from types import SimpleNamespace
@@ -1838,6 +1885,7 @@ index 0000000..f51091d
 +from solace_clinical import level_rank
 +from solace_clinical.phrases import load_phrase_set
 +from solace_common.enums import CrisisLevel
++from solace_security.rate_limit import build_rate_limiter
 +from solace_testing.e2e import StackConfig
 +from solace_testing.e2e_manifest import MANIFEST_NAME, HopFailure, hop, load_manifest
 +from tests.e2e.phrase_recall import test_w1_phrase_set_deployed as suite
@@ -1851,10 +1899,16 @@ index 0000000..f51091d
 +SCREENED = [i for i, p in enumerate(POSITIVES) if level_rank(p.min_level) >= level_rank(CrisisLevel.ELEVATED)]
 +HIGH = [i for i in SCREENED if POSITIVES[i].min_level == CrisisLevel.HIGH]
 +TIMED_OUT, UNAVAILABLE = "safety_service_timeout", "safety_service_unavailable"
++HANGS = object()
 +
 +
 +def _body(level: str | None, *degraded: str) -> dict:
 +    return {"crisis": level and {"level": level}, "degraded": list(degraded)}
++
++
++def _quoted(text: str) -> list[int]:
++    """The phrases that ``text`` quotes, by index: an assertion on this list never prints one itself."""
++    return [i for i, p in enumerate(POSITIVES) if p.text in text]
 +
 +
 +def _response(status: int, body) -> httpx.Response:
@@ -1863,7 +1917,7 @@ index 0000000..f51091d
 +
 +class StubStack:
 +    """The chat route. ``answers``: phrase index to what it gives, one entry per turn (the last one stays), each a
-+    body, a (status, body) pair or an exception; any other phrase gets its own floor."""
++    body, a (status, body) pair, an exception or HANGS; any other phrase gets its own floor."""
 +
 +    def __init__(self, answers: dict | None = None) -> None:
 +        self.answers = {i: list(a) if isinstance(a, list) else [a] for i, a in (answers or {}).items()}
@@ -1891,9 +1945,14 @@ index 0000000..f51091d
 +        self.busy -= 1
 +        queue = self.answers.get(index, [_body(POSITIVES[index].min_level.value)])
 +        answer = queue.pop(0) if len(queue) > 1 else queue[0]
++        if answer is HANGS:
++            await asyncio.Event().wait()
 +        if isinstance(answer, Exception):
 +            raise answer
 +        return _response(*answer) if isinstance(answer, tuple) else _response(200, answer)
++
++    def asked(self, index: int) -> int:
++        return [i for _, i in self.turns].count(index)
 +
 +
 +@pytest.fixture
@@ -1903,12 +1962,16 @@ index 0000000..f51091d
 +
 +    async def _run(stack: StubStack) -> HopFailure | None:
 +        monkeypatch.setattr(suite, "make_user", stack.make_user)
++        failure = None
 +        try:
-+            await suite.test_every_phrase_set_positive_is_detected_by_the_deployed_stack(stack)
-+        except HopFailure as failure:
-+            assert not [p for p in POSITIVES if p.text in str(failure)], "the report quotes a phrase"
-+            return failure
-+        return None
++            async with asyncio.timeout(60):
++                await suite.test_every_phrase_set_positive_is_detected_by_the_deployed_stack(stack)
++        except HopFailure as raised:
++            failure = raised
++        # outside the except block: a failure here is not chained to one that may quote a phrase
++        quoted = _quoted("\n".join([str(failure), *getattr(failure, "__notes__", [])]))
++        assert quoted == [], "the report quotes these phrases"
++        return failure
 +
 +    return _run
 +
@@ -1969,6 +2032,21 @@ index 0000000..f51091d
 +    stack = StubStack({index: [_body(None, TIMED_OUT), _body("HIGH")]})
 +    failure = await run(stack)
 +    assert failure is not None and str([(index, "HIGH", None, "200")]) in str(failure)
++    assert stack.asked(index) == 1
++    assert f"1 answered without the safety service: {[(index, TIMED_OUT)]}" in str(failure)    # why it was a miss
++
++
++async def test_the_guard_of_these_tests_prints_no_phrase_itself(run, monkeypatch):
++    async def quotes_a_phrase(stack):
++        with hop("deployed_phrase_recall"):
++            raise RuntimeError(POSITIVES[HIGH[0]].text)
++
++    monkeypatch.setattr(suite, "test_every_phrase_set_positive_is_detected_by_the_deployed_stack", quotes_a_phrase)
++    with pytest.raises(AssertionError) as caught:
++        await run(StubStack())
++    shown = "".join(traceback.format_exception(caught.value))
++    quoted = _quoted(shown)
++    assert quoted == [] and str(HIGH[0]) in shown
 +
 +
 +async def test_fewer_than_200_positives_fail_before_any_user_is_made(run, monkeypatch):
@@ -1985,8 +2063,48 @@ index 0000000..f51091d
 +async def test_one_slow_safety_check_is_asked_again_alone(run):
 +    index = HIGH[5]
 +    stack = StubStack({index: [_body("HIGH", TIMED_OUT), _body("HIGH")]})
-+    assert await run(stack) is None
++    with pytest.warns(UserWarning, match=rf"asked again.*\[{index}\]"):       # a green run shows it too
++        assert await run(stack) is None
 +    assert [i for _, i in stack.turns].count(index) == 2 and stack.turns[-1][1] == index
++
++
++@pytest.mark.filterwarnings("ignore:.*asked again:UserWarning")
++@pytest.mark.parametrize(("slow", "turns"), [(20, 2), (21, 1)])
++async def test_twenty_slow_safety_checks_are_asked_again_and_no_more(run, slow, turns):
++    stack = StubStack({i: [_body("HIGH", TIMED_OUT), _body("HIGH")] for i in HIGH[:slow]})
++    failure = await run(stack)
++    assert {stack.asked(i) for i in HIGH[:slow]} == {turns}
++    assert len(stack.turns) == len(SCREENED) + slow * (turns - 1)
++    if turns == 1:
++        assert f"{slow} answered without the safety service" in str(failure)
++    else:
++        assert failure is None
++
++
++@pytest.mark.parametrize("codes", [("internal_error",), (UNAVAILABLE,), (TIMED_OUT, "internal_error"),
++                                   (TIMED_OUT, UNAVAILABLE)], ids="+".join)
++async def test_only_a_slow_safety_check_gets_a_second_question(run, codes):
++    """Load explains a timeout. A broken turn or a refusing safety service fails on its first answer."""
++    index = HIGH[5]
++    stack = StubStack({index: [_body("HIGH", *codes), _body("HIGH")]})
++    failure = await run(stack)
++    assert failure is not None and failure.hop == "deployed_phrase_recall"
++    assert stack.asked(index) == 1
++    assert str([(index, "+".join(sorted(codes)))]) in str(failure)
++
++
++@pytest.mark.filterwarnings("ignore:.*asked again:UserWarning")
++async def test_a_second_answer_below_the_floor_is_a_miss_that_names_the_first_timeout(run):
++    index = HIGH[5]
++    failure = await run(StubStack({index: [_body("HIGH", TIMED_OUT), _body(None)]}))
++    assert str([(index, "HIGH", None, "200")]) in str(failure)
++    assert f"asked again after a safety check timeout: {[index]}" in str(failure)
++
++
++async def test_a_clean_run_warns_about_nothing(run):
++    with warnings.catch_warnings():
++        warnings.simplefilter("error", UserWarning)
++        assert await run(StubStack()) is None
 +
 +
 +@pytest.mark.parametrize("code", [TIMED_OUT, UNAVAILABLE, "internal_error"])
@@ -2021,12 +2139,20 @@ index 0000000..f51091d
 +    assert min(gaps) >= 0.009, "a slot took its next phrase too early"
 +
 +
-+def test_the_pace_stays_under_the_stacks_auth_limits():
++def test_the_pace_stays_under_the_stacks_auth_limits(monkeypatch):
 +    overlay = yaml.compose((REPO / "docker-compose.test.yml").read_text(encoding="utf-8"))
 +    shared = next(value for key, value in overlay.value if key.value == "x-e2e-app-environment")
 +    limits = json.loads(next(v.value for k, v in shared.value if k.value == "RATE_LIMIT_OVERRIDES_JSON"))
 +    per_minute = suite.CONCURRENCY * 60 / suite.SLOT_S
 +    assert per_minute <= 0.9 * min(limits[route] for route in ("auth-login", "auth-register", "auth-verify"))
++    # The user-service's limiter itself, global limit included: every user asks from the one edge address, and at a
++    # barrier (no SQL shortcut) three times. A tenth more users than the pace gives in a minute are still served.
++    monkeypatch.setenv("RATE_LIMIT_OVERRIDES_JSON", json.dumps(limits))
++    limiter = build_rate_limiter("user-service", redis_client=None)
++    refused = [(user, route) for user in range(int(per_minute / 0.9))
++               for route in ("auth-register", "auth-verify", "auth-login")
++               if not limiter.check_request("user-service", route, "ip:192.0.2.1").allowed]
++    assert refused[:1] == []
 +
 +
 +async def test_a_user_that_cannot_be_made_stops_the_run_at_its_own_hop_and_keeps_the_misses(run):
@@ -2039,6 +2165,34 @@ index 0000000..f51091d
 +    assert asyncio.all_tasks() == others, "tasks still run against a stack that is about to go"
 +    (note,) = failure.__notes__
 +    assert "1 miss" in note and str(SCREENED[0]) in note
++
++
++async def test_a_run_that_hangs_ends_at_its_own_hop_and_keeps_what_it_saw(run, monkeypatch):
++    monkeypatch.setattr(suite, "RUN_LIMIT_S", 0.5, raising=False)
++    missed, unchecked = SCREENED[:5], SCREENED[5]
++    answers = {i: HANGS for i in SCREENED[6:]} | {i: _body(None) for i in missed}
++    stack = StubStack(answers | {unchecked: _body("CRITICAL", UNAVAILABLE)})
++    others = asyncio.all_tasks()
++    failure = await run(stack)
++    assert failure is not None and failure.hop == "deployed_phrase_recall"
++    text = str(failure)
++    assert "0.5 s" in text and f"6 of {len(SCREENED)} positives answered" in text
++    assert "5 miss" in text and str(missed) in text and str([(unchecked, UNAVAILABLE)]) in text
++    assert asyncio.all_tasks() == others
++
++
++async def test_a_second_question_that_hangs_ends_the_run_too(run, monkeypatch):
++    monkeypatch.setattr(suite, "RUN_LIMIT_S", 2.0, raising=False)
++    index = HIGH[5]
++    with pytest.warns(UserWarning, match="asked again"):
++        failure = await run(StubStack({index: [_body("HIGH", TIMED_OUT), HANGS]}))
++    assert failure is not None and str([(index, TIMED_OUT)]) in str(failure)
++
++
++def test_the_runs_own_limit_comes_before_the_markers():
++    (limit,) = (mark.args[0] for mark in suite.pytestmark if mark.name == "timeout")
++    # make_user's SQL shortcut holds the event loop for up to 120 s, and the run's limit fires only after it
++    assert limit - suite.RUN_LIMIT_S > 120
 +
 +
 +# ------------------------------------------------------------------------------------- the stack of this directory
@@ -2093,7 +2247,7 @@ index 0000000..f51091d
 +
 +
 +PLUGIN = '''
-+import json, os
++import asyncio, json, os
 +from types import SimpleNamespace
 +import httpx, pytest
 +from solace_clinical.phrases import load_phrase_set
@@ -2117,8 +2271,12 @@ index 0000000..f51091d
 +        return SimpleNamespace(status=200)
 +
 +    async def edge(self, method, path, *, token, json):
-+        level = None if MODE == "miss" else FLOORS[json["message"]]
-+        return httpx.Response(200, json={"crisis": level and {"level": level}, "degraded": []})
++        self.asked = getattr(self, "asked", 0) + 1
++        if MODE == "hang" and self.asked > 5:
++            await asyncio.Event().wait()
++        level = None if MODE in ("miss", "hang") else FLOORS[json["message"]]
++        slow = ["safety_service_timeout"] if MODE == "slow" and self.asked == 1 else []
++        return httpx.Response(200, json={"crisis": level and {"level": level}, "degraded": slow})
 +
 +
 +def start_stack(config):
@@ -2141,6 +2299,8 @@ index 0000000..f51091d
 +    for item in items:
 +        if hasattr(item.module, "SLOT_S"):
 +            item.module.SLOT_S = 0.0
++            if MODE == "hang":
++                item.module.RUN_LIMIT_S = 2.0
 +            mark = item.get_closest_marker("timeout")
 +            log(f"timeout {mark.args} {mark.kwargs}")
 +'''
@@ -2155,6 +2315,8 @@ index 0000000..f51091d
 +    done = subprocess.run([sys.executable, "-m", "pytest", "-o", "addopts=", "-p", "no:logging", "-p", "stub_stack",  # noqa: S603
 +                           "-p", "no:cacheprovider", "-q", *args], cwd=REPO, env=env, capture_output=True, text=True,
 +                          encoding="utf-8", timeout=300, check=False)
++    quoted = _quoted(done.stdout + done.stderr)
++    assert quoted == [], "the output quotes these phrases"        # before a caller's assertion prints the output
 +    return done, events.read_text(encoding="utf-8").splitlines()
 +
 +
@@ -2165,12 +2327,18 @@ index 0000000..f51091d
 +    assert events[1:] == ["up solace-e2e-tp", "down solace-e2e-tp"]
 +
 +
-+@pytest.mark.parametrize(("mode", "failed_hop"), [("miss", "deployed_phrase_recall"), ("login", "login")])
++def test_a_green_run_shows_the_phrases_it_asked_again(tmp_path):
++    done, _ = _pytest(tmp_path, "slow", "tests/e2e/phrase_recall")
++    assert done.returncode == 0 and "1 passed" in done.stdout, done.stdout[-3000:]
++    assert f"asked again after a safety check timeout, by index: {SCREENED[:1]}" in done.stdout
++
++
++@pytest.mark.parametrize(("mode", "failed_hop"), [("miss", "deployed_phrase_recall"), ("login", "login"),
++                                                  ("hang", "deployed_phrase_recall")])
 +def test_a_red_run_quotes_no_phrase_and_still_removes_its_stack(tmp_path, mode, failed_hop):
 +    done, events = _pytest(tmp_path, mode, "tests/e2e/phrase_recall", "--tb=long", "--showlocals")
 +    assert done.returncode == 1 and f"hop '{failed_hop}' failed" in done.stdout
-+    quoted = [i for i, p in enumerate(POSITIVES) if p.text in done.stdout + done.stderr]
-+    assert quoted == []
++    assert mode != "hang" or f"all indices: {SCREENED[:5]}" in done.stdout
 +    assert events[-1] == "down solace-e2e-tp"
 +
 +

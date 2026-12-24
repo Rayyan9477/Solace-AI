@@ -73,6 +73,105 @@ index d42b5ee..110d7ca 100644
  ### `POST /api/v1/auth/logout`
  
  Needs an access token. Ends the session of that token; the user's other devices stay logged in. Answer: `204`.
+diff --git a/docs/mvp/exec-state/reports/WS-08.8-report.md b/docs/mvp/exec-state/reports/WS-08.8-report.md
+new file mode 100644
+index 0000000..8d16a3b
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-08.8-report.md
+@@ -0,0 +1,93 @@
++# WS-08.8 report: POST /auth/reauth and a re-authenticated DELETE /users/me (MVP-229)
++
++Status: DONE_WITH_CONCERNS (one red test that was red before this task; see Regression). Base tree
++`4a66f14b396e5627a47f24c6c294bfe47bb5f8a6`; the head tree is the `WS-08.8:head` checkpoint in `snapshots/snapshots.log`.
++
++## What changed (paths under `services/user-service`)
++- `src/infrastructure/jwt_service.py`: `TokenType.REAUTH`, `REAUTH_TOKEN_TTL_SECONDS`, `create_reauth_token`, `verify_reauth_token` (returns `ReauthClaim(jti, expires_at)`), `ReauthPurposeMismatch`. The signing part of `_generate_token` is now `_sign`.
++- `src/auth.py`: `FailureCounter`, `InMemoryFailureCounter`, `RedisFailureCounter` (INCR and EXPIRE NX in one MULTI), `StepUpGuard`.
++- `src/api_auth.py`: `POST /auth/reauth`; `DELETE /users/me` needs `X-Reauth-Token`, answers 202 with `erasure_request_id`, 404 `USER_NOT_FOUND` or 503 `ERASURE_INCOMPLETE`.
++- `src/api_deps.py`, `src/identity_wiring.py`, `src/main.py`: `get_step_up_guard`, the wiring, the state field.
++- `docs/api/auth.md`: both sections.
++- Tests: new `tests/test_mvp_229_reauth_and_account_deletion.py` (51); `tests/identity_testkit.py` (guard, counter, `reauth_headers`).
++- **`tests/test_mvp_212_session_bound_refresh.py`: the readiness section says that no test covers the route, but this file has 6 that do.** They send the reauth token now. Assertions that changed because the contract changed:
++  - 204 is 202; 400 is 503 `ERASURE_INCOMPLETE` or 404 `USER_NOT_FOUND`;
++  - a failed revocation after an erasure is 202 with one ERROR line, no longer 503 (accepted ruling 2). That every device still ends is asserted as before;
++  - the tests of the three 503 messages now check that a failed deletion keeps its own answer and is not called a finished one;
++  - "another store failed" now asserts that the session stays, because since WS-14.15 the account is then still there;
++  - `publish_user_deleted` is gone since WS-14.16, so its case is replaced by "the last step was stored, but its answer was lost".
++
++  Five cases of this file were already red at the base for the last two reasons; they are green now.
++
++## RED
++`test_mvp_229_...`: 51 failed. A bare access token deleted the account (204), `/auth/reauth` was 404, and the token functions, counters and guard did not exist.
++
++## GREEN
++51 passed; `test_mvp_212_...` 88 passed; `test_mvp_217_auth_contract_doc.py` passed.
++
++40 mutants on a copy (now deleted); the unchanged copy passed. 38 were killed at once.
++- One survived because no test read the reason given to `delete_user`; an assertion was added and kills it.
++- One has no effect: without the explicit check for a missing `sid` in the DELETE route, the comparison in `verify_reauth_token` refuses the request.
++
++On a real Redis 7 (throwaway script, container removed): 20 parallel counts gave 1 to 20; the end is set once and is set again when it is missing; of 5 parallel claims one was `rotate`.
++
++## Regression
++| Suite | Result |
++|---|---|
++| `services/user-service/tests` | 1258 passed, 1 failed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| real infra `identity-auth-mfa` | 13 passed |
++| real infra `accounts-roster-consent-erasure` | 161 passed |
++| `tests/solace_security` (rate limits, malformed claims), `tests/build/test_mvp_212_realinfra_tier_collects.py` | 103 passed |
++
++The failure is `test_mvp_216_erasure_retry.py::test_mvp_216_a_store_error_is_logged_by_type_and_never_by_its_text`. It fails the same way on the committed HEAD
++without this task: it reads `failed["error"]`, and WS-14.13 renamed that log field to `error_type` in `src/solace_infrastructure/gdpr/erasure.py`. Not my file, not changed.
++
++## Proposed rulings (beyond the accepted ones in W3-readiness)
++1. The token is claimed in the rotation store only; its id is not also written to the blacklist - the claim is the atomic step, and two stores for one decision could disagree - cost if wrong: one write.
++2. When a deletion fails but the account is gone or cannot be read, the sessions still end (the brief says "only on success") - WS-08.4 decided this and has tests for it; nobody could end them later. An account that is known to be there keeps its sessions - cost if wrong: one extra login.
++3. `ACCOUNT_UNAVAILABLE` from reauth also ends this session, as the same code does in refresh - so an access token left over from a deletion whose revocation failed dies there - cost if wrong: one call.
++4. A locked account can reauthenticate - guessing passwords at the login must not stop the owner's deletion - cost if wrong: one condition.
++5. A Google re-authentication does not clear the count of wrong passwords - otherwise guessing could go on around it for five minutes - cost if wrong: one line.
++6. An RS256 issuer refuses a reauth token signed with the shared HS256 secret, also while legacy access tokens are accepted - every backend container holds that secret - cost if wrong: a reauth during the switch has to be repeated.
++7. New code `PASSWORD_REQUIRED` (400) for a password session that sends no password - the readiness section asks for a 400 and names no code - cost if wrong: one name.
++8. `erasure_request_id` is `null` when there is no fan-out (development); strict refuses such a deletion before it erases - cost if wrong: none.
++
++## Hand-offs
++- Closes (from WS-08.3) for WS-08.8, and (from WS-14.16) WS-08.8.
++- WS-14.13 or WS-14.15: `test_mvp_216_erasure_retry.py` must read `error_type` (see Regression).
++- WS-08.17: in `/auth/reauth` an enrolled user must not get through with the password alone, nor with the Google path alone. Count wrong codes in the same `StepUpGuard`.
++- WS-08.20 and any other route that takes a `sensitive` token: call `verify_reauth_token`, then claim it with `rotation_store.consume(...)` and go on only if `kind == "rotate"`. Verifying does not use it up.
++- WS-08.10: `/auth/reauth` returns a token, so it needs `Cache-Control: no-store` too.
++- WS-08.14: log events `reauth_failed`, `reauth_session_ended`, `account_deletion_refused` and `erased_account_sessions_not_revoked` mark the places for audit rows.
++- WS-05.15 and WS-05.16: `DELETE /users/me` needs a reauth first and answers 202.
++- WS-11.15: `docs/API-HANDOFF.md` does not list `/auth/reauth` or the deletion.
++- Owner of the alert rules: `erased_account_sessions_not_revoked` (ERROR) has no alert.
++
++## Not verified
++- No full stack, no boot from an image, no browser. Google was the test kit's stand-in.
++- The two routes ran on in-memory stores (sessions also on fakeredis); on a real Redis only the counter and the claim were run.
++- Wrong passwords sent at the same moment are each checked before they are counted, so a burst can try more than five; the limit of 10 a minute bounds it.
++- mypy was not run. Ruff: new notes are UP017 (`timezone.utc`, the style of these files) and N818 for `ReauthPurposeMismatch` (the brief's name).
++
++## Fix round 1
++Both findings are about missing tests; the code was right, so no file in `src` changed. All changes are in `tests/test_mvp_229_reauth_and_account_deletion.py`
++(51 tests before, 59 now). RED is therefore shown against wrong code on a copy (deleted since); the unchanged copy passed all 59.
++
++- **R0-SPEC-1, closed:** `..._the_session_of_an_unverified_account_goes_on_only_outside_strict`. In test and development reauth is 200 and the session stays.
++  With `ENVIRONMENT=staging`, and with only `USER_SERVICE_ENV=production`, it is 401 `ACCOUNT_UNAVAILABLE` and the session is revoked.
++  The same condition in `POST /auth/refresh` was not pinned by `test_mvp_212_...` or `test_mvp_213_...` either, so the test runs on both routes.
++- **R0-SPEC-2, closed:** the wiring test asserts `890 < ttl <= 900`.
++
++| Wrong code | Failed tests |
++|---|---|
++| no exception for unverified accounts (reauth / refresh) | 2 / 2 |
++| no strict half (reauth / refresh) | 2 / 2 |
++| only the bare `ENVIRONMENT` decides (reauth / refresh) | 1 / 1 |
++| window of 60 s / 3600 s | 1 / 1 |
++
++The other limits of the task were pinned already: 4 or 6 wrong passwords, a longer or shorter life of the token, and a Google window of 60 or 900 s each fail at least one test.
++
++Regression: `services/user-service/tests` 1266 passed, 1 failed (the same `test_mvp_216_erasure_retry.py` case as above, not mine);
++`tests/bootstrap/test_service_conformance.py` 21 passed; real infra `identity-auth-mfa` 13 passed, `accounts-roster-consent-erasure` 161 passed.
++The last three ran before the refresh cases were added to the test file. No container was left behind.
 diff --git a/docs/mvp/exec-state/reports/WS-10.13-report.md b/docs/mvp/exec-state/reports/WS-10.13-report.md
 new file mode 100644
 index 0000000..ae7e89f
@@ -2533,10 +2632,10 @@ index e144e0d..1766d3c 100644
  @STORES
 diff --git a/services/user-service/tests/test_mvp_229_reauth_and_account_deletion.py b/services/user-service/tests/test_mvp_229_reauth_and_account_deletion.py
 new file mode 100644
-index 0000000..b156384
+index 0000000..38554c5
 --- /dev/null
 +++ b/services/user-service/tests/test_mvp_229_reauth_and_account_deletion.py
-@@ -0,0 +1,685 @@
+@@ -0,0 +1,710 @@
 +"""MVP-229: irreversible erasure needs a fresh, single-use, purpose-bound re-authentication."""
 +from __future__ import annotations
 +
@@ -2954,6 +3053,31 @@ index 0000000..b156384
 +        assert (await c.post(LOGOUT, headers=bearer(tokens["access_token"]))).status_code == 401
 +
 +
++@pytest.mark.parametrize("route", [REAUTH, REFRESH], ids=["reauth", "refresh"])
++@pytest.mark.parametrize("own, bare, goes_on", [
++    (None, "test", True), (None, "development", True), (None, "staging", False), ("production", "test", False)])
++async def test_mvp_229_the_session_of_an_unverified_account_goes_on_only_outside_strict(monkeypatch, route, own, bare,
++                                                                                        goes_on):
++    """The login lets such an account in during development, so its session must work there, and nowhere else."""
++    monkeypatch.setenv("ENVIRONMENT", "test")
++    monkeypatch.delenv("USER_SERVICE_ENV", raising=False)
++    app, state = build_identity_app()
++    await seed_user(state, status=AccountStatus.PENDING_VERIFICATION, verified=False)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        monkeypatch.setenv("ENVIRONMENT", bare)
++        if own is not None:
++            monkeypatch.setenv("USER_SERVICE_ENV", own)
++        body = {"password": PASSWORD} if route == REAUTH else {"refresh_token": tokens["refresh_token"]}
++        r = await c.post(route, headers=bearer(tokens["access_token"]), json=body)
++        after = await c.post(LOGOUT, headers=bearer(tokens["access_token"]))
++    if goes_on:
++        assert r.status_code == 200 and after.status_code == 204
++        assert r.json()["reauth_token" if route == REAUTH else "access_token"]
++    else:
++        assert _error(r) == (401, "ACCOUNT_UNAVAILABLE") and after.status_code == 401
++
++
 +async def test_mvp_229_a_locked_account_can_still_reauthenticate():
 +    """Whoever guesses passwords at the login must not be able to stop the owner's deletion."""
 +    app, state = build_identity_app()
@@ -3189,7 +3313,7 @@ index 0000000..b156384
 +    sid = uuid4()
 +    assert await state.step_up_guard.record_failure(sid) is False
 +    assert await client.get(f"stepup_fail:{sid}") == "1"
-+    assert 0 < await client.ttl(f"stepup_fail:{sid}") <= 900
++    assert 890 < await client.ttl(f"stepup_fail:{sid}") <= 900  # 15 minutes
 +    assert [await state.step_up_guard.record_failure(sid) for _ in range(4)] == [False, False, False, True]
 +    assert await state.session_revoker.is_revoked(sid)
 +

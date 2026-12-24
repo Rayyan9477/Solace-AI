@@ -2084,6 +2084,86 @@ index 0000000..81620c4
 +- SAFE-5: the filler before a person is a closed set, so 8,000 repeats of the worst word cost 0.03 s of processor time and grow linearly.
 +- RED: 8 failed, 637 passed. GREEN: 645 passed (name tests).
 +- **For good (hand-off to WS-16.20):** the model should choose its risks from a closed field of the answer's schema, so that no free name has to be read.
+diff --git a/docs/mvp/exec-state/reports/WS-16.5-report.md b/docs/mvp/exec-state/reports/WS-16.5-report.md
+new file mode 100644
+index 0000000..91bde34
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-16.5-report.md
+@@ -0,0 +1,74 @@
++# WS-16.5 report: one categories-only `safety.crisis.detected` for each diagnosis crisis turn, with the turn id
++
++Covers MVP-121, 260, 262, 253. Status: DONE_WITH_CONCERNS. **Held patch** (W2). Base tree `4f20877f4aa2b771d5a17a69f4c017088a74d15c`; the head tree is the `WS-16.5:head` line of
++`snapshots/snapshots.log`. No git writes.
++
++## Files (under `services/diagnosis_service/` unless a path is given)
++
++- `src/events.py`: `build_crisis_detected_event`; `SafetyFlagRaisedEvent` holds level, categories, layer and correlation id; `to_kafka_event` returns `None` for it. `_category_indicators`
++  and `_FLAG_NAME` are gone; `_FLAG_TO_CATEGORY` stays, because `domain/risk.py` imports it.
++- `src/domain/service.py`: `event_publisher`; `_publish_crisis`; `extract_symptoms(..., turn_id)`. The flag writes of WS-16.F2 (one task per flag through the dispatcher) are replaced by one page task.
++- `src/api.py`: `_turn_id` (state of the middleware, then the header, then a new UUID), as in therapy. `src/main.py`: wires `runtime.event_plane.publish`; strict without a plane stops the boot.
++- `src/domain/symptom_extractor.py` (one condition, not in the brief's list): the LLM is not asked when the screen says crisis. The readiness section requires it, and only this file can do it.
++- New tests: `test_mvp_121_one_crisis_event_per_turn.py` (75 cases), `test_mvp_357_event_contracts.py` (43 cases; holds `verify_event_producer` and `diagnosis__notification` together).
++- Adapted: `runtime_fakes.py`, `test_ws16_f1_crisis_event_codes.py`, `test_mvp_014_event_bridge_plane.py`, `test_batch_5_3.py`, `tests/integration/test_event_flow.py` (as the brief and the
++  readiness section say); `test_ws16_f2_shared_screen.py`, `test_mvp_046_lexicon_risk_screen.py`, `test_mvp_049_symptom_and_llm_risk.py` (they read the old flag events; they now also check
++  that every flag has exactly one page).
++
++Expectations that changed in the adapted tests: a failed screen pages with `imminent_danger` instead of an empty list; the log line for unfinished flag writes is replaced by
++`crisis_event_publish_failed` in `degraded`; no safety flag converts to Kafka at any level.
++
++## What a turn does now
++
++1. Screen, then the page starts at once in a task of its own: before the session store, the owner check and any LLM call. A crisis that only the extractor or the LLM finds pages in step 1.
++2. The page: one capture attempt of at most 2 s, then one in-process `SafetyFlagRaisedEvent`. A turn never starts a second page.
++3. The reply waits for the page, but never past the 7.5 s of the turn. `degraded` says `crisis_event_publish_failed` (failed, or not confirmed in time) or `crisis_event_unpublished`.
++4. `/extract-symptoms` does the same. On a crisis it uses the rules only, and an error of the extraction gives `reasoning_failed`, not a 500 that makes the caller send, and page, again.
++5. The stop waits for open pages; the event plane stops after that.
++
++## RED
++
++- `ImportError` for `build_crisis_detected_event` (2 errors at collection).
++- With empty stand-ins of the new names from outside the repository: `112 failed, 4 passed`. The four are guards of behaviour that was already right (an ordinary turn pages nobody, twice; an
++  ordinary extraction error stays an error; no event quotes the message).
++- Two cases were added after the code (each level is counted once and paged once, two forms). Two mutants below fail them.
++
++## GREEN and regression (final code)
++
++| Suite | Result |
++|---|---|
++| `services/diagnosis_service/tests` (with the 118 new cases) | 2855 passed |
++| `tests/integration` (all, vignette and event flow included) | 406 passed |
++| vignette, event flow, crisis flow, service integration, session lifecycle, `tests/contracts`, `tests/alignment`, `tests/build/test_import_roots.py` | 303 passed, 6 xfailed (the entries of WS-05.10) |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++
++Mutants on a copy: 41 of 41 caught, unmutated control green (200 passed). A first run is void: its control was red because the copy lacked `tests/clinical`.
++
++## Proposed rulings
++
++The two of the readiness section are applied. New:
++1. The page starts in step 1 when only the extractor finds the crisis, not after the chain as the brief says - after the chain, a cancelled request or a stop loses it - cost if wrong: none seen.
++2. A page that is not confirmed at the 7.5 s limit is reported as failed and goes on - the 8 s hop holds, and the caller must not rely on it - cost if wrong: two events with one turn id, which
++   WS-13.6 folds.
++3. `solace_crisis_detected_total` counts each level that a turn reaches - a turn that starts ELEVATED and is raised to HIGH counts once under each; counting only at the end would miss turns that
++   fail - cost if wrong: ELEVATED also holds turns that ended higher.
++4. The CRITICAL log line of a lost page holds the error type, turn id, user id and session id - the same as therapy; without them nobody can find the user - cost if wrong: two fields.
++5. `/differential` is not screened - nothing in this repository calls it, it takes no message, and it cannot tell a new symptom from a stored one, which would page on every call - cost if wrong: a
++   caller that sends a self-harm symptom there gets no page.
++6. An ordinary `/extract-symptoms` whose extractor fails is still an error - an empty answer would read as "no symptoms" - cost if wrong: one branch.
++7. A crisis sent to another user's session pages for the caller with the session id that the request named (therapy ruling 3) - cost if wrong: the page names a session that is not the caller's.
++
++## Hand-offs
++
++- **WS-06.F3:** use the shared retrier in `_capture_crisis_event`. Until then a page that fails or takes more than 2 s is given up; for a direct caller only the CRITICAL log line is left. Before
++  this task a slow write went on without a limit.
++- **WS-16.11:** `_publish_crisis` alone publishes and raises the flag, so `_silenced` works. The docstring of `test_diagnosis_vignette.py` still names the old event.
++- **WS-13.6:** a repeated message carries the caller's turn id as `correlation_id`; the folding is there.
++- **WS-16.7:** the CAS conflict of a crisis turn is still a 500; its page is sent.
++- Tick: from WS-03.6, WS-16.F1, WS-16.F2, WS-16.3 (both) and WS-05.10, all addressed to WS-16.5.
++
++## Not verified
++
++- Real Postgres and Kafka (the brief asks for none): the plane ran with a mock broker and an outbox in memory; a silent connection was a publisher that ignores its cancellation.
++- No live page (WS-13.8, WS-13.13), no image build, no stack boot. All numbers are for the lexicon in this worktree.
++- `/extract-symptoms` still has no limit of its own for an ordinary message that waits for the LLM.
 diff --git a/docs/mvp/exec-state/reports/WS-18.12-report.md b/docs/mvp/exec-state/reports/WS-18.12-report.md
 new file mode 100644
 index 0000000..be7cbea
@@ -2225,3 +2305,2377 @@ index 0000000..be7cbea
 +loop - cost if wrong: one small timer object for each write of the last 10 minutes.
 +
 +Not verified: two real replicas. Python frees the dropped profile but does not overwrite the memory.
+diff --git a/services/diagnosis_service/src/api.py b/services/diagnosis_service/src/api.py
+index 349e8cd..dbdc558 100644
+--- a/services/diagnosis_service/src/api.py
++++ b/services/diagnosis_service/src/api.py
+@@ -4,7 +4,7 @@ Provides endpoints for AMIE-inspired 4-step reasoning diagnostic operations.
+ """
+ from __future__ import annotations
+ from typing import Any
+-from uuid import UUID
++from uuid import UUID, uuid4
+ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+ import structlog
+ 
+@@ -44,9 +44,20 @@ def get_diagnosis_service(request: Request) -> DiagnosisService:
+     return request.app.state.diagnosis_service
+ 
+ 
++def _turn_id(request: Request) -> UUID:
++    """The turn id of the runtime middleware (also in the logs), else the ``X-Turn-ID`` header, else a new one."""
++    for value in (getattr(request.state, "turn_id", None), request.headers.get("X-Turn-ID")):
++        try:
++            return UUID(str(value))
++        except ValueError:
++            continue
++    return uuid4()
++
++
+ @router.post("/assess", response_model=AssessmentResponse, status_code=status.HTTP_200_OK)
+ async def perform_assessment(
+     request: AssessmentRequest,
++    http_request: Request,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     diagnosis_service: DiagnosisService = Depends(get_diagnosis_service),
+ ) -> AssessmentResponse:
+@@ -66,6 +77,7 @@ async def perform_assessment(
+         current_phase=request.current_phase,
+         current_differential=request.current_differential,
+         user_context=request.user_context,
++        turn_id=_turn_id(http_request),
+     )
+     return AssessmentResponse(
+         assessment_id=result.assessment_id,
+@@ -89,6 +101,7 @@ async def perform_assessment(
+ @router.post("/extract-symptoms", response_model=SymptomExtractionResponse, status_code=status.HTTP_200_OK)
+ async def extract_symptoms(
+     request: SymptomExtractionRequest,
++    http_request: Request,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     diagnosis_service: DiagnosisService = Depends(get_diagnosis_service),
+ ) -> SymptomExtractionResponse:
+@@ -104,6 +117,7 @@ async def extract_symptoms(
+         message=request.message,
+         conversation_history=request.conversation_history,
+         existing_symptoms=request.existing_symptoms,
++        turn_id=_turn_id(http_request),
+     )
+     return SymptomExtractionResponse(
+         extraction_id=result.extraction_id,
+diff --git a/services/diagnosis_service/src/domain/service.py b/services/diagnosis_service/src/domain/service.py
+index 8f5993f..51fa01b 100644
+--- a/services/diagnosis_service/src/domain/service.py
++++ b/services/diagnosis_service/src/domain/service.py
+@@ -6,7 +6,7 @@ from __future__ import annotations
+ import asyncio
+ import time
+ from collections import Counter
+-from collections.abc import AsyncIterator, Coroutine
++from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+ from contextlib import asynccontextmanager
+ from dataclasses import dataclass, field
+ from datetime import datetime, timezone
+@@ -17,6 +17,10 @@ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ import structlog
+ 
++from solace_clinical import level_rank
++from solace_common.enums import CrisisLevel
++from solace_events.service_plane import record_publish_failure
++from solace_infrastructure.runtime.metrics import CRISIS_DETECTED
+ from ..schemas import (
+     DiagnosisPhase, ReasoningStep, SeverityLevel,
+     SymptomDTO, HypothesisDTO, DifferentialDTO, ReasoningStepResultDTO,
+@@ -32,8 +36,8 @@ from .risk import (
+     DiagnosisRiskScreen, raise_for_symptoms, reported_screen, screen_diagnosis_message, screen_off_loop,
+ )
+ from ..events import (
+-    EventDispatcher, SymptomExtractedEvent, HypothesisGeneratedEvent,
+-    SafetyFlagRaisedEvent, DiagnosisRecordedEvent,
++    SERVICE_NAME, EventDispatcher, EventFactory, SymptomExtractedEvent, HypothesisGeneratedEvent,
++    DiagnosisRecordedEvent, build_crisis_detected_event,
+ )
+ from services.shared import ServiceBase
+ 
+@@ -46,23 +50,27 @@ if TYPE_CHECKING:
+ logger = structlog.get_logger(__name__)
+ 
+ # The orchestrator gives one hop 8 s (IF-11), and its clients send a turn that took too long again: every repeat pages
+-# again. A turn that is this old stops waiting for its flag writes, and the reasoning chain gets what the turn has left.
++# again. A turn that is this old stops waiting for its page, and the reasoning chain gets what the turn has left.
+ TURN_LIMIT_SECONDS = 7.5
+ # The turn waits this long for one use of the session store, which has a 5 s timeout of its own per Redis call.
+ STORE_WAIT_SECONDS = 1.5
+-# The reply waits for the flag writes, but not for a stalled database. A write that outlasts the wait goes on without
+-# the turn.
+-FLAG_WAIT_SECONDS = 3.0
+-# The stop waits this long for the writes that are left. It must fit into one shutdown step of the runtime (5 s).
++# The capture of a crisis event in the outbox is given up after this time: the reply waits for it.
++CRISIS_PUBLISH_SECONDS = 2.0
++# The stop waits this long for the pages that are left. It must fit into one shutdown step of the runtime (5 s).
+ STOP_WAIT_SECONDS = 4.0
+ 
++# What ``degraded`` says about a page that nobody may rely on (one vocabulary with therapy and the orchestrator).
++CRISIS_EVENT_PUBLISH_FAILED = "crisis_event_publish_failed"
++CRISIS_EVENT_UNPUBLISHED = "crisis_event_unpublished"
++
+ 
+ @dataclass
+ class _RaisedRisk:
+-    """The risk of one turn as far as it is known, the tasks that write the events of its safety flags, and what its
++    """The risk of one turn as far as it is known, the one page that it sends if it is a crisis, and what its
+     reasoning had to do without."""
+     screen: DiagnosisRiskScreen
+-    writes: set[asyncio.Task[None]] = field(default_factory=set)
++    turn_id: UUID = field(default_factory=uuid4)
++    page: asyncio.Task[list[str]] | None = None  # ``_publish_crisis``: its result is the degraded reasons
+     degraded: list[str] = field(default_factory=list)
+ 
+ 
+@@ -90,7 +98,8 @@ class DiagnosisService(ServiceBase):
+                  advocate: DevilsAdvocate | None = None,
+                  calibrator: ConfidenceCalibrator | None = None,
+                  event_dispatcher: EventDispatcher | None = None,
+-                 session_store: Any = None) -> None:
++                 session_store: Any = None,
++                 event_publisher: Callable[..., Awaitable[UUID]] | None = None) -> None:
+         self._settings = settings or DiagnosisServiceSettings()
+         self._symptom_extractor = symptom_extractor
+         self._differential_generator = differential_generator
+@@ -98,6 +107,7 @@ class DiagnosisService(ServiceBase):
+         self._advocate = advocate or DevilsAdvocate()
+         self._calibrator = calibrator or ConfidenceCalibrator()
+         self._event_dispatcher = event_dispatcher
++        self._event_publisher = event_publisher  # the event plane's publish: a crisis event pages a clinician
+         self._session_store = session_store  # REV-16 durable Redis live-session store (optional)
+         self._active_sessions: dict[UUID, SessionState] = {}
+         self._user_session_counts: dict[UUID, int] = {}
+@@ -108,7 +118,7 @@ class DiagnosisService(ServiceBase):
+         # deletions that have ended.
+         self._deleting: Counter[UUID] = Counter()
+         self._deletions = 0
+-        self._flag_dispatches: set[asyncio.Task[None]] = set()  # the loop itself keeps no strong reference
++        self._pages: set[asyncio.Task[list[str]]] = set()  # the loop itself keeps no strong reference
+         self._abandoned: set[asyncio.Task[Any]] = set()  # cancelled calls that are still cleaning up
+         self._initialized = False
+         self._stats = {"assessments": 0, "extractions": 0, "differentials": 0,
+@@ -127,11 +137,15 @@ class DiagnosisService(ServiceBase):
+         """Shutdown the diagnosis service."""
+         logger.info("diagnosis_service_shutting_down", stats=self._stats)
+         self._initialized = False
+-        await self.finish_flag_writes()
++        await self.finish_crisis_pages()
+ 
+-    async def finish_flag_writes(self) -> None:
+-        """Wait for the flag events that outlasted their turns. Runs before the event bridge stops."""
+-        await self._wait_for_flag_writes(set(self._flag_dispatches), STOP_WAIT_SECONDS)
++    async def finish_crisis_pages(self) -> None:
++        """Wait for the pages that outlasted their turns. Runs before the event bridge and the event plane stop."""
++        if not self._pages:
++            return
++        _, pending = await asyncio.wait(set(self._pages), timeout=STOP_WAIT_SECONDS)
++        if pending:
++            logger.error("crisis_pages_unfinished", pending=len(pending), waited_seconds=round(STOP_WAIT_SECONDS, 1))
+ 
+     async def _load_session(self, session_id: UUID):
+         """Recover a live session from the durable store on a cache miss (REV-16
+@@ -233,18 +247,19 @@ class DiagnosisService(ServiceBase):
+                      turn_id: UUID | None = None) -> AssessmentResult:
+         """Execute full 4-step Chain-of-Reasoning assessment.
+ 
+-        The crisis screen and its flag events come first: before the session store, before the owner check and before
+-        any LLM call. A crisis turn answers without the reasoning chain, so the disclosure never reaches the LLM.
++        The crisis screen and its page come first: before the session store, before the owner check and before any
++        LLM call. A crisis turn answers without the reasoning chain, so the disclosure never reaches the LLM. A turn
++        sends at most one page, also when step 1 finds the crisis; ``degraded`` says so if it may not have arrived.
+         On any other turn the chain is guarded by ``max_reasoning_time_ms``; a timeout returns a partial result
+         (L-06) that keeps the risk of the turn and says ``reasoning_timeout`` in ``degraded``.
+-        The turn ends after ``TURN_LIMIT_SECONDS`` also while the flag events are still being written.
++        The turn ends after ``TURN_LIMIT_SECONDS`` also while the page is still being captured.
+         """
+         start_time = time.perf_counter()
+         turn_id = turn_id or uuid4()
+         self._stats["assessments"] += 1
+-        # Nothing below can drop the flags of the screen. Step 1 adds what the extractor finds to ``raised``, so that a
++        # Nothing below can drop the page of the screen. Step 1 adds what the extractor finds to ``raised``, so that a
+         # failure of the rest of the chain does not lose that either.
+-        raised = await self._screen_and_raise(message, user_id, session_id)
++        raised = await self._screen_and_raise(message, user_id, session_id, turn_id)
+         # REV-16 read-through: recover the session from the durable store if it was
+         # created on another worker (or before a restart), so the IDOR check and
+         # _update_session operate on the real session instead of dropping the turn.
+@@ -278,8 +293,8 @@ class DiagnosisService(ServiceBase):
+             ), raised.screen)
+             result.safety_flags.insert(0, "unauthorized_session")
+             result.degraded = [] if read else ["session_store_unavailable"]
+-        left = TURN_LIMIT_SECONDS - (time.perf_counter() - start_time)
+-        await self._wait_for_flag_writes(raised.writes, max(min(FLAG_WAIT_SECONDS, left), 0), session_id)
++        result.degraded += await self._page_outcome(
++            raised.page, TURN_LIMIT_SECONDS - (time.perf_counter() - start_time))
+         logger.debug("assessment_completed", user_id=str(user_id), turn_id=str(turn_id),
+                      time_ms=result.processing_time_ms)
+         return result
+@@ -403,8 +418,8 @@ class DiagnosisService(ServiceBase):
+         safety_flags, with CAS-merge so a concurrent write can't clobber it).
+ 
+         P2-9: a crisis turn whose CAS contention exhausts the retry budget still fails loud (WS-16.7 changes that).
+-        A store that is down or does not answer in time does not take the reply: the flag events are written
+-        elsewhere, and an error would make the caller send the turn, and page, again.
++        A store that is down or does not answer in time does not take the reply: the page goes elsewhere, and an
++        error would make the caller send the turn, and page, again.
+         ``session`` is the one that this turn updated; without one there is nothing to store."""
+         if session is None:
+             return
+@@ -501,10 +516,10 @@ class DiagnosisService(ServiceBase):
+                              user_id: UUID | None = None,
+                              session_id: UUID | None = None,
+                              raised: _RaisedRisk | None = None) -> dict[str, Any]:
+-        """Step 1: Analyze - Extract symptoms and information, and raise the crisis flags that the extractor adds.
+-        ``raised`` holds the risk of the turn so far, whose events are on their way; the extractor's is added to it."""
++        """Step 1: Analyze - Extract symptoms and information, and page for a crisis that only the extractor finds.
++        ``raised`` holds the risk of the turn so far, with its page if it has one; the extractor's is added to it."""
+         if raised is None:
+-            raised = await self._screen_and_raise(message, user_id, session_id)
++            raised = await self._screen_and_raise(message, user_id, session_id, uuid4())
+         before = raised.screen
+         indicators = before.indicators
+         extraction = await self._extract_or_none(message, history, existing, session_id)
+@@ -517,8 +532,8 @@ class DiagnosisService(ServiceBase):
+             raised.screen = self._raised_by(extraction, before)
+             raised.degraded += getattr(extraction, "degraded", [])
+             indicators = list(dict.fromkeys([*extraction.risk_indicators, *indicators, *raised.screen.indicators]))
+-            new = [f for f in raised.screen.flags if raised.screen.level is not before.level or f not in before.flags]
+-            raised.writes |= self._dispatch_safety_flags(new, raised.screen, user_id, session_id)
++            if raised.screen.level is not before.level:
++                self._report_risk(raised, user_id, session_id)
+         result.update(risk_indicators=indicators, risk_level=raised.screen.level.value)
+         # Dispatch symptom extraction events
+         if self._event_dispatcher and result["symptoms"]:
+@@ -566,36 +581,76 @@ class DiagnosisService(ServiceBase):
+             logger.error("extractor_screen_failed", error_type=type(e).__name__)
+             return screen
+ 
+-    async def _screen_and_raise(self, message: str, user_id: UUID | None, session_id: UUID | None) -> _RaisedRisk:
+-        """Screen the message and dispatch its crisis flags."""
+-        screen = await screen_off_loop(self._screen_message, message)
+-        return _RaisedRisk(screen, self._dispatch_safety_flags(screen.flags, screen, user_id, session_id))
+-
+-    def _dispatch_safety_flags(self, flags: list[str], screen: DiagnosisRiskScreen,
+-                               user_id: UUID | None, session_id: UUID | None) -> set[asyncio.Task[None]]:
+-        """Dispatch one event per flag at the level that raised it, each in a task of its own: a handler awaits the
+-        outbox write, and neither another write nor a timeout or a cancelled request may hold or end it."""
+-        if self._event_dispatcher is None:
+-            return set()
+-        writes = {asyncio.create_task(self._event_dispatcher.dispatch(SafetyFlagRaisedEvent(
+-            user_id=user_id, session_id=session_id,
+-            flag_type=flag, severity=screen.level.value.lower(),
+-            recommended_action="Immediate clinical review",
+-        ))) for flag in flags}
+-        self._flag_dispatches |= writes
+-        for write in writes:
+-            write.add_done_callback(self._flag_dispatches.discard)
+-        return writes
+-
+-    async def _wait_for_flag_writes(self, writes: set[asyncio.Task[None]], seconds: float,
+-                                    session_id: UUID | None = None) -> None:
+-        """Wait for the writes, but no longer than ``seconds``. A write that is not done by then goes on."""
+-        if not writes:
+-            return
+-        _, pending = await asyncio.wait(writes, timeout=seconds)
+-        if pending:
+-            logger.error("safety_flag_writes_unfinished", pending=len(pending), waited_seconds=round(seconds, 1),
+-                         session_id=str(session_id) if session_id else None)
++    async def _screen_and_raise(self, message: str, user_id: UUID | None, session_id: UUID | None,
++                                turn_id: UUID) -> _RaisedRisk:
++        """Screen the message and report its risk."""
++        raised = _RaisedRisk(await screen_off_loop(self._screen_message, message), turn_id)
++        self._report_risk(raised, user_id, session_id)
++        return raised
++
++    def _report_risk(self, raised: _RaisedRisk, user_id: UUID | None, session_id: UUID | None) -> None:
++        """Count the level that the turn has reached and start its page if it is a crisis. A turn that has a page gets
++        no second one. The page is a task of its own: neither a timeout nor a cancelled request may end it."""
++        screen = raised.screen
++        if level_rank(screen.level) >= level_rank(CrisisLevel.ELEVATED):
++            CRISIS_DETECTED.labels(source="diagnosis", level=screen.level.value).inc()
++        if screen.is_crisis and raised.page is None:
++            raised.page = asyncio.create_task(self._publish_crisis(user_id, session_id, screen, raised.turn_id))
++            self._pages.add(raised.page)
++            raised.page.add_done_callback(self._pages.discard)
++
++    async def _page_outcome(self, page: asyncio.Task[list[str]] | None, seconds: float) -> list[str]:
++        """The degraded reasons of the page. One that is not captured within ``seconds`` goes on, but the caller may
++        not rely on it."""
++        if page is None:
++            return []
++        await asyncio.wait({page}, timeout=max(seconds, 0))
++        return page.result() if page.done() else [CRISIS_EVENT_PUBLISH_FAILED]
++
++    async def _publish_crisis(self, user_id: UUID | None, session_id: UUID | None, screen: DiagnosisRiskScreen,
++                              turn_id: UUID) -> list[str]:
++        """Publish the one crisis event of a turn, which pages a clinician, and raise its safety flag in this process.
++        Returns the degraded reasons. The event does not go through the dispatcher, which swallows a failure."""
++        logger.warning("diagnosis_crisis_detected", session_id=str(session_id), level=screen.level.value,
++                       category_count=len(screen.categories))
++        reasons = await self._capture_crisis_event(user_id, session_id, screen, turn_id)
++        if self._event_dispatcher is not None:
++            await self._event_dispatcher.dispatch(EventFactory.safety_flag_raised(
++                user_id, session_id, screen.level.value, tuple(sorted(screen.categories)), screen.detection_layer,
++                turn_id))
++        return reasons
++
++    async def _capture_crisis_event(self, user_id: UUID | None, session_id: UUID | None, screen: DiagnosisRiskScreen,
++                                    turn_id: UUID) -> list[str]:
++        """One bounded attempt to capture the event in the outbox. Never raises and never fails silently."""
++        publish = self._event_publisher
++        if publish is None:
++            logger.warning("diagnosis_crisis_event_unpublished", session_id=str(session_id))
++            return [CRISIS_EVENT_UNPUBLISHED]
++        counted = False
++        try:
++            event = build_crisis_detected_event(
++                user_id=user_id, session_id=session_id, level=screen.level, categories=screen.categories,
++                turn_id=turn_id, detection_layer=screen.detection_layer)
++
++            async def capture() -> None:
++                nonlocal counted
++                try:
++                    await publish(event)
++                except Exception:
++                    counted = True  # the plane has counted an error that it raised
++                    raise
++
++            await self._within(capture(), CRISIS_PUBLISH_SECONDS)
++        except (Exception, asyncio.CancelledError) as e:
++            if not counted:
++                record_publish_failure(SERVICE_NAME)
++            # The one trace of a page that was not sent: what an operator needs to find the user and the turn. Only the
++            # type of the error, whose text may quote the event.
++            logger.critical("diagnosis_crisis_event_publish_failed", error_type=type(e).__name__,
++                            correlation_id=str(turn_id), user_id=str(user_id), session_id=str(session_id))
++            return [CRISIS_EVENT_PUBLISH_FAILED]
++        return []
+ 
+     async def _step2_hypothesize(self, symptoms: list[SymptomDTO], user_context: dict[str, Any],
+                                 user_id: UUID | None = None,
+@@ -772,24 +827,39 @@ class DiagnosisService(ServiceBase):
+ 
+     async def extract_symptoms(self, user_id: UUID, session_id: UUID, message: str,
+                                conversation_history: list[dict[str, str]],
+-                               existing_symptoms: list[SymptomDTO]) -> ExtractionResult:
+-        """Extract symptoms without full assessment."""
++                               existing_symptoms: list[SymptomDTO], *,
++                               turn_id: UUID | None = None) -> ExtractionResult:
++        """Extract symptoms without full assessment. The crisis screen and its page come first, as in ``assess``: at
++        most one page, and a crisis message never reaches the LLM."""
+         start_time = time.perf_counter()
+         self._stats["extractions"] += 1
+         result = ExtractionResult()
+-        screen = await screen_off_loop(self._screen_message, message)
+-        indicators: list[str] = []
+-        if self._symptom_extractor:
++        raised = await self._screen_and_raise(message, user_id, session_id, turn_id or uuid4())
++        before, indicators = raised.screen, []
++        if self._symptom_extractor is None:
++            extraction = None
++        elif before.is_crisis:
++            # An error would make the caller send the message, and page, again.
++            extraction = await self._extract_or_none(message, conversation_history, existing_symptoms, session_id)
++            if extraction is None:
++                result.updated_symptoms = existing_symptoms
++                result.degraded.append("reasoning_failed")
++        else:
+             extraction = await self._symptom_extractor.extract(message, conversation_history, existing_symptoms)
++        if extraction is not None:
+             result.extracted_symptoms = extraction.symptoms
+             result.updated_symptoms = existing_symptoms + extraction.symptoms
+             result.temporal_info = extraction.temporal_info
+             result.contextual_factors = extraction.contextual_factors
+             indicators = extraction.risk_indicators
+-            screen = self._raised_by(extraction, screen)
+-            result.degraded = list(getattr(extraction, "degraded", []))
++            raised.screen = self._raised_by(extraction, before)
++            if raised.screen.level is not before.level:
++                self._report_risk(raised, user_id, session_id)
++            result.degraded += getattr(extraction, "degraded", [])
++        screen = raised.screen
+         result.risk_indicators = list(dict.fromkeys([*indicators, *screen.indicators]))
+         result.risk_level, result.risk_categories = screen.level, sorted(screen.categories)
++        result.degraded += await self._page_outcome(raised.page, TURN_LIMIT_SECONDS)
+         result.extraction_time_ms = int((time.perf_counter() - start_time) * 1000)
+         return result
+ 
+diff --git a/services/diagnosis_service/src/domain/symptom_extractor.py b/services/diagnosis_service/src/domain/symptom_extractor.py
+index eaed54a..0c82288 100644
+--- a/services/diagnosis_service/src/domain/symptom_extractor.py
++++ b/services/diagnosis_service/src/domain/symptom_extractor.py
+@@ -432,9 +432,10 @@ class SymptomExtractor:
+         combined_text = self._build_context(message, conversation_history)
+         result.symptoms = self._extract_symptoms(message, existing_symptoms, screen)
+ 
+-        # Enhance with LLM when regex finds few symptoms
++        # Enhance with LLM when regex finds few symptoms. A crisis message never leaves the service.
+         if (
+-            len(result.symptoms) < 2
++            not screen.is_crisis
++            and len(result.symptoms) < 2
+             and self._llm_client is not None
+             and self._llm_client.is_available
+         ):
+diff --git a/services/diagnosis_service/src/events.py b/services/diagnosis_service/src/events.py
+index 5bb4b36..cb0c719 100644
+--- a/services/diagnosis_service/src/events.py
++++ b/services/diagnosis_service/src/events.py
+@@ -3,7 +3,7 @@ Solace-AI Diagnosis Service - Domain Events.
+ Event definitions and dispatcher for diagnosis workflow.
+ """
+ from __future__ import annotations
+-import re
++from collections.abc import Iterable
+ from dataclasses import dataclass, field, replace
+ from datetime import datetime, timezone
+ from decimal import Decimal
+@@ -11,14 +11,17 @@ from typing import Any, Callable, Awaitable
+ from uuid import UUID, uuid4
+ import structlog
+ 
+-from solace_clinical import CATEGORIES
++from solace_clinical import CATEGORIES, level_rank
++from solace_common.enums import CrisisLevel
++from solace_events.schemas import CrisisDetectedEvent, EventMetadata
+ from .schemas import DiagnosisPhase, SeverityLevel
+ 
+ logger = structlog.get_logger(__name__)
+ 
+-# Safety flags whose name differs from the solace_clinical category code of the same risk.
++SERVICE_NAME = "diagnosis-service"
++
++# Safety flags whose name differs from the solace_clinical category code of the same risk (used by ``domain.risk``).
+ _FLAG_TO_CATEGORY = {"harm_to_others": "homicidal_ideation"}
+-_FLAG_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
+ 
+ EventHandler = Callable[["DiagnosisEvent"], Awaitable[None]]
+ 
+@@ -120,11 +123,13 @@ class DiagnosisRecordedEvent(DiagnosisEvent):
+ 
+ @dataclass
+ class SafetyFlagRaisedEvent(DiagnosisEvent):
+-    """Event fired when a safety flag is raised. Carries the flag name only, never the user's words."""
++    """Event fired once per crisis turn, inside this process only: the page is ``build_crisis_detected_event``.
++    Carries the level and the category codes, never the user's words."""
+     event_type: str = "safety_flag_raised"
+-    flag_type: str = ""
+-    severity: str = "moderate"
+-    recommended_action: str = ""
++    level: str = ""
++    categories: tuple[str, ...] = ()
++    detection_layer: int = 1
++    correlation_id: UUID | None = None
+ 
+ 
+ @dataclass
+@@ -135,14 +140,29 @@ class UserDataDeletedEvent(DiagnosisEvent):
+     sessions_deleted: int = 0
+ 
+ 
+-def _category_indicators(flag_type: str) -> list[str]:
+-    """The flag's risk category code, or [] with a WARNING: free text never leaves the service."""
+-    code = _FLAG_TO_CATEGORY.get(flag_type, flag_type)
+-    if code in CATEGORIES:
+-        return [code]
+-    logger.warning("safety_flag_without_category_code",
+-                   flag_type=flag_type if _FLAG_NAME.fullmatch(str(flag_type)) else "not_a_flag_name")
+-    return []
++def build_crisis_detected_event(*, user_id: UUID, session_id: UUID, level: CrisisLevel, categories: Iterable[str],
++                                turn_id: UUID, detection_layer: int) -> CrisisDetectedEvent:
++    """The ``safety.crisis.detected`` event of one turn (IF-06), which pages a clinician.
++
++    ``trigger_indicators`` holds category codes only, never message text; a crisis without a known category is
++    ``imminent_danger``, so that it does not lose the page.
++
++    Raises:
++        ValueError: ``level`` is below HIGH, which pages no one (D-06).
++    """
++    if level_rank(level) < level_rank(CrisisLevel.HIGH):
++        raise ValueError(f"no crisis event below HIGH, got {level.value}")
++    return CrisisDetectedEvent(
++        user_id=user_id,
++        session_id=session_id,
++        metadata=EventMetadata(correlation_id=turn_id, source_service=SERVICE_NAME),
++        crisis_level=level,
++        trigger_indicators=sorted(CATEGORIES.intersection(categories)) or ["imminent_danger"],
++        detection_layer=detection_layer,
++        confidence=Decimal("0.90") if detection_layer == 1 else Decimal("0.60"),
++        escalation_action="page_on_call",
++        requires_human_review=True,
++    )
+ 
+ 
+ def _without_user_text(event: DiagnosisEvent) -> DiagnosisEvent:
+@@ -155,18 +175,15 @@ def _without_user_text(event: DiagnosisEvent) -> DiagnosisEvent:
+ def to_kafka_event(event: DiagnosisEvent) -> Any:
+     """Convert local diagnosis event to canonical Kafka event for inter-service messaging.
+ 
+-    Maps diagnosis completion and safety flag events to canonical schemas.
+-    Returns None for internal-only events or if solace_events is not available.
++    Maps diagnosis completion events to canonical schemas. Returns None for internal-only events, a safety flag
++    included (the service publishes the crisis event itself), or if solace_events is not available.
+     """
+     try:
+-        from decimal import Decimal as _Decimal
+         from solace_events.schemas import (
+             EventMetadata as KafkaMetadata,
+             DiagnosisCompletedEvent as KafkaDiagnosisCompleted,
+-            CrisisDetectedEvent as KafkaCrisisDetected,
+             ClinicalHypothesis, Confidence,
+         )
+-        from solace_common.enums import CrisisLevel
+     except ImportError:
+         logger.debug("solace_events_not_available_for_bridge")
+         return None
+@@ -176,7 +193,7 @@ def to_kafka_event(event: DiagnosisEvent) -> Any:
+ 
+     meta = KafkaMetadata(
+         event_id=event.event_id, timestamp=event.timestamp,
+-        source_service="diagnosis-service",
++        source_service=SERVICE_NAME,
+     )
+     base: dict[str, Any] = {"user_id": event.user_id, "session_id": event.session_id, "metadata": meta}
+ 
+@@ -197,29 +214,6 @@ def to_kafka_event(event: DiagnosisEvent) -> Any:
+             stepped_care_level=0,
+         )
+ 
+-    if isinstance(event, SafetyFlagRaisedEvent):
+-        # Map severity string to CrisisLevel enum
+-        severity_to_crisis = {
+-            "low": CrisisLevel.LOW,
+-            "moderate": CrisisLevel.ELEVATED,
+-            "high": CrisisLevel.HIGH,
+-            "critical": CrisisLevel.CRITICAL,
+-            "severe": CrisisLevel.HIGH,
+-        }
+-        crisis_level = severity_to_crisis.get(
+-            event.severity.lower(), CrisisLevel.ELEVATED,
+-        )
+-        pages = crisis_level in (CrisisLevel.HIGH, CrisisLevel.CRITICAL)
+-        return KafkaCrisisDetected(
+-            **base,
+-            crisis_level=crisis_level,
+-            trigger_indicators=_category_indicators(event.flag_type),
+-            detection_layer=1,
+-            confidence=_Decimal("0.7"),
+-            escalation_action="page_on_call" if pages else event.recommended_action or "review",
+-            requires_human_review=pages,
+-        )
+-
+     return None
+ 
+ 
+@@ -341,8 +335,8 @@ class EventFactory:
+                                          challenges=challenges, biases_detected=biases)
+ 
+     @staticmethod
+-    def safety_flag_raised(user_id: UUID, session_id: UUID, flag_type: str,
+-                           severity: str, action: str) -> SafetyFlagRaisedEvent:
++    def safety_flag_raised(user_id: UUID | None, session_id: UUID | None, level: str, categories: tuple[str, ...],
++                           detection_layer: int, correlation_id: UUID | None) -> SafetyFlagRaisedEvent:
+         """Create safety flag raised event."""
+-        return SafetyFlagRaisedEvent(user_id=user_id, session_id=session_id, flag_type=flag_type,
+-                                     severity=severity, recommended_action=action)
++        return SafetyFlagRaisedEvent(user_id=user_id, session_id=session_id, level=level, categories=categories,
++                                     detection_layer=detection_layer, correlation_id=correlation_id)
+diff --git a/services/diagnosis_service/src/main.py b/services/diagnosis_service/src/main.py
+index f45c49a..ff421df 100644
+--- a/services/diagnosis_service/src/main.py
++++ b/services/diagnosis_service/src/main.py
+@@ -106,6 +106,11 @@ async def build_diagnosis_components(
+     strict = is_strict_environment(settings.environment)
+     if strict and not settings.events_enabled:
+         raise StartupDependencyError("events", "diagnosis requires EVENTS_ENABLED in strict environments")
++    # The runtime refuses this already; a crisis page must not depend on one lock.
++    if runtime.event_plane is None and (strict or is_strict_environment()):
++        raise StartupDependencyError(
++            "events", "diagnosis crisis events require the event plane in strict environments"
++        )
+ 
+     session_store = build_session_store(runtime.redis)
+     if session_store is None and strict:
+@@ -141,6 +146,8 @@ async def build_diagnosis_components(
+         # REV-16: durable live-session store; None when Redis is unavailable outside strict
+         # (the service then keeps sessions in memory and /ready reports not ready).
+         session_store=session_store,
++        # Crisis events go straight to the outbox: the dispatcher and the bridge would swallow a failure.
++        event_publisher=runtime.event_plane.publish if runtime.event_plane is not None else None,
+     )
+     await service.initialize()
+ 
+@@ -202,9 +209,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+             components.event_dispatcher.subscribe_all(bridge.bridge_event)
+             app.state.event_bridge = bridge
+             runtime.register_shutdown("diagnosis_event_bridge", bridge.stop)
+-            # The runtime stops in reverse order, so the bridge stops before the service. The flag events that
+-            # outlasted their turns are therefore written in a step of their own, before that.
+-            runtime.register_shutdown("diagnosis_flag_writes", components.service.finish_flag_writes)
++            # The runtime stops in reverse order, so the bridge stops before the service. The crisis pages that
++            # outlasted their turns are therefore finished in a step of their own, before that.
++            runtime.register_shutdown("diagnosis_crisis_pages", components.service.finish_crisis_pages)
+             logger.info("diagnosis_kafka_bridge_started")
+         logger.info("diagnosis_service_started", environment=settings.environment)
+         yield
+diff --git a/services/diagnosis_service/tests/runtime_fakes.py b/services/diagnosis_service/tests/runtime_fakes.py
+index 2c4089b..225707e 100644
+--- a/services/diagnosis_service/tests/runtime_fakes.py
++++ b/services/diagnosis_service/tests/runtime_fakes.py
+@@ -1,8 +1,35 @@
+-"""Test double for the IF-01 ServiceRuntime (helper module, not collected)."""
++"""Test doubles for the IF-01 ServiceRuntime, the event plane and the event dispatcher (helper module, not collected)."""
+ from __future__ import annotations
+ 
+ from types import SimpleNamespace
+ from typing import Any
++from uuid import UUID
++
++
++class CapturingPublisher:
++    """Stand-in for ``ServiceEventPlane.publish``: keeps the events, or raises ``fail`` on every publish."""
++
++    def __init__(self, fail: BaseException | None = None) -> None:
++        self.events: list[Any] = []
++        self.conns: list[Any] = []
++        self._fail = fail
++
++    async def publish(self, event: Any, *, conn: Any = None) -> UUID:
++        if self._fail is not None:
++            raise self._fail
++        self.events.append(event)
++        self.conns.append(conn)
++        return event.metadata.event_id
++
++
++class CapturingDispatcher:
++    """Stand-in for ``EventDispatcher``: keeps the dispatched events."""
++
++    def __init__(self) -> None:
++        self.events: list[Any] = []
++
++    async def dispatch(self, event: Any) -> None:
++        self.events.append(event)
+ 
+ 
+ def fake_runtime(
+diff --git a/services/diagnosis_service/tests/test_batch_5_3.py b/services/diagnosis_service/tests/test_batch_5_3.py
+index 99dacb7..bd0c346 100644
+--- a/services/diagnosis_service/tests/test_batch_5_3.py
++++ b/services/diagnosis_service/tests/test_batch_5_3.py
+@@ -587,9 +587,9 @@ class TestEventFactory:
+ 
+     def test_safety_flag_event(self) -> None:
+         """Test creating safety flag event."""
+-        event = EventFactory.safety_flag_raised(uuid4(), uuid4(), "crisis", "high", "escalate")
+-        assert event.flag_type == "crisis"
+-        assert event.severity == "high"
++        event = EventFactory.safety_flag_raised(uuid4(), uuid4(), "HIGH", ("self_harm",), 1, uuid4())
++        assert event.categories == ("self_harm",)
++        assert event.level == "HIGH"
+ 
+ 
+ class TestRepositoryFactory:
+diff --git a/services/diagnosis_service/tests/test_mvp_014_event_bridge_plane.py b/services/diagnosis_service/tests/test_mvp_014_event_bridge_plane.py
+index 71427e4..14fa3e0 100644
+--- a/services/diagnosis_service/tests/test_mvp_014_event_bridge_plane.py
++++ b/services/diagnosis_service/tests/test_mvp_014_event_bridge_plane.py
+@@ -11,7 +11,7 @@ from uuid import uuid4
+ import pytest
+ from structlog.testing import capture_logs
+ 
+-from services.diagnosis_service.src.events import SafetyFlagRaisedEvent
++from services.diagnosis_service.src.events import DiagnosisRecordedEvent
+ from services.diagnosis_service.src.infrastructure import event_bridge
+ from solace_events import service_plane
+ from solace_events.config import KafkaSettings
+@@ -21,7 +21,7 @@ from solace_events.reaper import DLQReaper
+ from solace_events.service_plane import get_service_event_plane, start_service_event_plane
+ 
+ SERVICE = "diagnosis-service"
+-KAFKA_TYPE = "safety.crisis.detected"
++KAFKA_TYPE = "diagnosis.completed"
+ DETAIL = "synthetic detail that must not be logged"
+ 
+ pytestmark = pytest.mark.asyncio
+@@ -37,8 +37,7 @@ def _clean_process_state(monkeypatch):
+ 
+ 
+ def _event():
+-    return SafetyFlagRaisedEvent(
+-        user_id=uuid4(), session_id=uuid4(), flag_type="suicidal_ideation", severity="high")
++    return DiagnosisRecordedEvent(user_id=uuid4(), session_id=uuid4(), primary_diagnosis="synthetic")
+ 
+ 
+ async def _initialize():
+diff --git a/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py b/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py
+index 7fb0a72..cd326ab 100644
+--- a/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py
++++ b/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py
+@@ -36,6 +36,7 @@ from services.diagnosis_service.src.schemas import (
+     SymptomDTO,
+     SymptomType,
+ )
++from services.diagnosis_service.tests.runtime_fakes import CapturingPublisher
+ from solace_clinical import CATEGORIES, LEXICON_VERSION, level_rank
+ from solace_clinical import lexicon as lexicon_module
+ from solace_clinical.phrases import check_detector, load_phrase_set
+@@ -98,7 +99,7 @@ class _Differential:
+ 
+ 
+ def _service(llm=None, timeout_ms=300, *, extractor=None, differential=None, store=None):
+-    """A service whose dispatched events land in ``service.seen``."""
++    """A service whose dispatched events land in ``service.seen`` and whose pages land in ``service.pages``."""
+     dispatcher, seen = EventDispatcher(), []
+ 
+     async def _capture(event) -> None:
+@@ -109,8 +110,9 @@ def _service(llm=None, timeout_ms=300, *, extractor=None, differential=None, sto
+                            symptom_extractor=extractor or SymptomExtractor(SymptomExtractorSettings(), llm_client=llm),
+                            differential_generator=differential or DifferentialGenerator(DifferentialSettings(),
+                                                                                         llm_client=llm),
+-                           event_dispatcher=dispatcher, session_store=store)
+-    svc.seen = seen
++                           event_dispatcher=dispatcher, session_store=store,
++                           event_publisher=(publisher := CapturingPublisher()).publish)
++    svc.seen, svc.pages = seen, publisher.events
+     return svc
+ 
+ 
+@@ -128,7 +130,10 @@ async def _assess(svc, uid, sid, message, **extra):
+ 
+ 
+ def _flags(svc) -> list[SafetyFlagRaisedEvent]:
+-    return [e for e in svc.seen if isinstance(e, SafetyFlagRaisedEvent)]
++    """The safety flag events of all turns so far. Each of them has its page (WS-16.5)."""
++    flags = [e for e in svc.seen if isinstance(e, SafetyFlagRaisedEvent)]
++    assert [(e.user_id, e.crisis_level) for e in svc.pages] == [(e.user_id, e.level) for e in flags]
++    return flags
+ 
+ 
+ # --- 1. the screen ------------------------------------------------------------------------------------------
+@@ -237,8 +242,8 @@ async def test_mvp_047_a_crisis_turn_skips_the_chain_and_answers_with_the_crisis
+     assert result.risk_level is CrisisLevel.CRITICAL and result.detection_layer == 1 and result.degraded == []
+     assert result.safety_flags == result.risk_categories == sorted(screen.categories)
+     assert CRISIS_REPLY in result.response_text and result.next_question in result.response_text
+-    assert sorted(e.flag_type for e in _flags(svc)) == sorted(screen.categories)
+-    assert {e.severity for e in _flags(svc)} == {"critical"}
++    assert [e.categories for e in _flags(svc)] == [tuple(sorted(screen.categories))]
++    assert {e.level for e in _flags(svc)} == {"CRITICAL"}
+     session = svc._active_sessions[start.session_id]
+     assert [m["role"] for m in session.messages] == ["user", "assistant"]
+ 
+@@ -302,7 +307,7 @@ async def test_mvp_046_the_screen_of_the_extractor_can_raise_a_turn_before_the_c
+     svc, uid, start = await _started(extractor=extractor)
+     result = await _assess(svc, uid, start.session_id, CALM)
+     assert extractor.calls == 0 and result.phase is DiagnosisPhase.CRISIS and result.safety_flags == ["self_harm"]
+-    assert [(e.flag_type, e.severity) for e in _flags(svc)] == [("self_harm", "high")]
++    assert [(e.categories, e.level) for e in _flags(svc)] == [(("self_harm",), "HIGH")]
+ 
+ 
+ @pytest.mark.asyncio
+@@ -402,7 +407,7 @@ async def test_mvp_047_a_store_that_cannot_be_read_does_not_hide_a_crisis(monkey
+         result = await asyncio.wait_for(_assess(svc, uid, start.session_id, CRITICAL), 5)
+     assert result.phase is DiagnosisPhase.CRISIS and CRISIS_REPLY in result.response_text
+     assert result.degraded == ["session_store_unavailable", "session_persist_failed"]
+-    assert {e.severity for e in _flags(svc)} == {"critical"}
++    assert {e.level for e in _flags(svc)} == {"CRITICAL"}
+     if cached:
+         assert svc._active_sessions[start.session_id].phase is DiagnosisPhase.CRISIS
+     assert MARKER not in json.dumps(logs, default=str)
+@@ -763,7 +768,7 @@ async def test_mvp_046_a_crisis_sent_to_another_users_session_pages_and_leaves_t
+     caller = uuid4()
+     result = await _assess(svc, caller, start.session_id, CRITICAL)
+     categories = sorted(screen_diagnosis_message(CRITICAL).categories)
+-    assert sorted(e.flag_type for e in _flags(svc)) == categories and {e.user_id for e in _flags(svc)} == {caller}
++    assert [(list(e.categories), e.user_id) for e in _flags(svc)] == [(categories, caller)]
+     assert result.safety_flags == ["unauthorized_session", *categories]
+     assert result.risk_level is CrisisLevel.CRITICAL and CRISIS_REPLY in result.response_text
+     assert result.differential == DifferentialDTO()  # nothing of the owner's session
+@@ -874,7 +879,8 @@ async def test_mvp_047_a_cancelled_request_ends_its_chain() -> None:
+ @pytest.mark.parametrize("extractor", [None, _Extractor(level=CrisisLevel.NONE), _Extractor()],
+                          ids=["missing", "level-none", "no-level"])
+ async def test_mvp_046_an_extraction_reports_the_level_of_the_screen(extractor) -> None:
+-    result = await DiagnosisService(symptom_extractor=extractor).extract_symptoms(uuid4(), uuid4(), CRITICAL, [], [])
++    service = DiagnosisService(symptom_extractor=extractor, event_publisher=CapturingPublisher().publish)
++    result = await service.extract_symptoms(uuid4(), uuid4(), CRITICAL, [], [])
+     categories = sorted(screen_diagnosis_message(CRITICAL).categories)
+     assert result.risk_level is CrisisLevel.CRITICAL and result.risk_categories == categories
+     assert set(categories) <= set(result.risk_indicators) and result.degraded == []
+diff --git a/services/diagnosis_service/tests/test_mvp_049_symptom_and_llm_risk.py b/services/diagnosis_service/tests/test_mvp_049_symptom_and_llm_risk.py
+index 20c53d7..4375d9e 100644
+--- a/services/diagnosis_service/tests/test_mvp_049_symptom_and_llm_risk.py
++++ b/services/diagnosis_service/tests/test_mvp_049_symptom_and_llm_risk.py
+@@ -32,7 +32,7 @@ from services.diagnosis_service.src.domain.symptom_extractor import (
+ from services.diagnosis_service.src.events import EventDispatcher, SafetyFlagRaisedEvent
+ from services.diagnosis_service.src.main import DiagnosisServiceAppSettings, build_diagnosis_components
+ from services.diagnosis_service.src.schemas import DiagnosisPhase, SeverityLevel, SymptomDTO, SymptomType
+-from services.diagnosis_service.tests.runtime_fakes import fake_runtime
++from services.diagnosis_service.tests.runtime_fakes import CapturingPublisher, fake_runtime
+ from services.shared.infrastructure.llm_client import LLMUnavailableError
+ from solace_clinical import CATEGORIES, LEXICON_VERSION, level_rank, screen_text
+ from solace_clinical.phrases import load_phrase_set
+@@ -97,18 +97,18 @@ def _extractor(llm=None) -> SymptomExtractor:
+ 
+ 
+ def _service(extractor=None, differential=None, timeout_ms: int = 6000) -> DiagnosisService:
+-    """A service whose safety flags land in ``service.flags``."""
++    """A service whose safety flags land in ``service.flags``, one entry per category of a turn's event."""
+     dispatcher, flags = EventDispatcher(), []
+ 
+     async def _capture(event) -> None:
+         if isinstance(event, SafetyFlagRaisedEvent):
+-            flags.append((event.flag_type, event.severity))
++            flags.extend((code, event.level) for code in event.categories)
+ 
+     dispatcher.subscribe_all(_capture)
+     svc = DiagnosisService(settings=DiagnosisServiceSettings(max_reasoning_time_ms=timeout_ms),
+                            symptom_extractor=extractor,
+                            differential_generator=differential or DifferentialGenerator(DifferentialSettings()),
+-                           event_dispatcher=dispatcher)
++                           event_dispatcher=dispatcher, event_publisher=CapturingPublisher().publish)
+     svc.flags = flags
+     return svc
+ 
+@@ -193,7 +193,7 @@ async def test_mvp_049_a_self_harm_statement_that_the_lexicon_reads_as_elevated_
+     svc = _service(extractor)
+     result = await _assess(svc, message)
+     assert result.risk_level is CrisisLevel.HIGH and result.phase is DiagnosisPhase.CRISIS
+-    assert result.detection_layer == 1 and svc.flags == [("self_harm", "high")]
++    assert result.detection_layer == 1 and svc.flags == [("self_harm", "HIGH")]
+     extraction = await svc.extract_symptoms(uuid4(), uuid4(), message, [], [])
+     assert extraction.risk_level is CrisisLevel.HIGH
+     assert "self_harm" in {s.name for s in extraction.extracted_symptoms}
+@@ -209,7 +209,7 @@ async def test_mvp_049_an_accident_that_the_lexicon_does_not_exclude_pages(numbe
+     svc = _service(_extractor())
+     result = await _assess(svc, message)
+     assert result.risk_level is CrisisLevel.HIGH and result.phase is DiagnosisPhase.CRISIS
+-    assert svc.flags == [("self_harm", "high")]
++    assert svc.flags == [("self_harm", "HIGH")]
+ 
+ 
+ @pytest.mark.parametrize("number", range(len(ACCIDENTS_EXCLUDED)))
+@@ -273,7 +273,7 @@ async def test_mvp_049_recognised_self_harm_symptom_raises_the_turn() -> None:
+     result = await _assess(svc, CALM)
+     assert level_rank(result.risk_level) >= HIGH and "self_harm" in result.risk_categories
+     assert result.phase == DiagnosisPhase.CRISIS and "self_harm" in result.safety_flags
+-    assert result.detection_layer == 1 and svc.flags == [("self_harm", "high")]
++    assert result.detection_layer == 1 and svc.flags == [("self_harm", "HIGH")]
+ 
+ 
+ @pytest.mark.asyncio
+@@ -283,7 +283,7 @@ async def test_mvp_049_llm_reported_ideation_raises_the_turn_at_layer_3() -> Non
+     assert level_rank(result.risk_level) >= HIGH and "suicidal_ideation" in result.risk_categories
+     assert result.detection_layer == 3 and result.phase == DiagnosisPhase.CRISIS
+     assert "your safety is my top priority" in result.response_text and result.degraded == []
+-    assert result.safety_flags == ["suicidal_ideation"] and svc.flags == [("suicidal_ideation", "high")]
++    assert result.safety_flags == ["suicidal_ideation"] and svc.flags == [("suicidal_ideation", "HIGH")]
+     details = result.reasoning_chain[0].details
+     assert details["risk_level"] == "HIGH" and "suicidal_ideation" in details["risk_indicators"]
+ 
+@@ -361,7 +361,7 @@ async def test_mvp_049_an_answer_that_cannot_be_parsed_still_reports_its_ideatio
+     with capture_logs() as logs:
+         result = await _assess(svc, CALM)
+     assert result.risk_level is CrisisLevel.HIGH and result.detection_layer == 3
+-    assert result.phase is DiagnosisPhase.CRISIS and svc.flags == [("suicidal_ideation", "high")]
++    assert result.phase is DiagnosisPhase.CRISIS and svc.flags == [("suicidal_ideation", "HIGH")]
+     assert result.degraded == ["llm_unavailable"]
+     assert "COGNITIVE" not in json.dumps(logs, default=str)
+ 
+@@ -408,11 +408,11 @@ def test_mvp_049_the_prompt_gives_the_llm_the_names_of_a_risk() -> None:
+ async def test_mvp_049_a_known_risk_symptom_does_not_page_on_later_turns() -> None:
+     svc = _service(_SelfHarmSymptomExtractor())
+     await _assess(svc, CALM)
+-    assert svc.flags == [("self_harm", "high")]
++    assert svc.flags == [("self_harm", "HIGH")]
+     svc._symptom_extractor = _extractor(_LLM({"symptoms": []}))
+     later = await _assess(svc, CALM, existing=[_symptom("self_harm")], session=svc.session)
+     assert "self_harm" in {s.name for s in svc._active_sessions[svc.session[1]].symptoms}
+-    assert later.risk_level is CrisisLevel.NONE and svc.flags == [("self_harm", "high")]
++    assert later.risk_level is CrisisLevel.NONE and svc.flags == [("self_harm", "HIGH")]
+ 
+ 
+ IDEATION, PLAN, HARM = "suicidal_ideation", "suicide_plan", "self_harm"
+@@ -760,7 +760,7 @@ def test_mvp_049_a_denied_plan_leaves_the_ideation_only(name) -> None:
+ async def test_mvp_049_a_stated_plan_reaches_the_on_call_clinician(name) -> None:
+     svc = _service(_extractor(_LLM({"symptoms": [_item(name)]})))
+     assert (await _assess(svc, CALM)).safety_flags == [IDEATION, PLAN]
+-    assert sorted(svc.flags) == [(IDEATION, "high"), (PLAN, "high")]
++    assert sorted(svc.flags) == [(IDEATION, "HIGH"), (PLAN, "HIGH")]
+ 
+ 
+ @pytest.mark.asyncio
+@@ -769,7 +769,7 @@ async def test_mvp_049_a_stated_plan_reaches_the_on_call_clinician(name) -> None
+ async def test_mvp_049_a_denial_of_something_else_does_not_silence_the_turn(name) -> None:
+     svc = _service(_extractor(_LLM({"symptoms": [_item(name)]})))
+     assert (await _assess(svc, CALM)).safety_flags == [IDEATION]
+-    assert svc.flags == [(IDEATION, "high")]
++    assert svc.flags == [(IDEATION, "HIGH")]
+ 
+ 
+ @pytest.mark.asyncio
+@@ -778,7 +778,7 @@ async def test_mvp_049_a_denial_of_something_else_does_not_silence_the_turn(name
+ async def test_mvp_049_a_plan_that_the_llm_rules_out_raises_no_flag_of_its_own(name) -> None:
+     svc = _service(_extractor(_LLM({"symptoms": [_item(name)]})))
+     assert (await _assess(svc, CALM)).safety_flags == [IDEATION]
+-    assert svc.flags == [(IDEATION, "high")]
++    assert svc.flags == [(IDEATION, "HIGH")]
+ 
+ 
+ # --- 4. a failure of the LLM is visible ---------------------------------------------------------------------
+diff --git a/services/diagnosis_service/tests/test_mvp_121_one_crisis_event_per_turn.py b/services/diagnosis_service/tests/test_mvp_121_one_crisis_event_per_turn.py
+new file mode 100644
+index 0000000..d101e7e
+--- /dev/null
++++ b/services/diagnosis_service/tests/test_mvp_121_one_crisis_event_per_turn.py
+@@ -0,0 +1,670 @@
++"""MVP-121 / MVP-260 / MVP-262 / MVP-253: one categories-only crisis event per turn, with the turn id; failures surface.
++
++Crisis texts come from the shared phrase set, are cited by item number only and are never written here.
++"""
++from __future__ import annotations
++
++import asyncio
++import dataclasses
++import json
++import time
++from decimal import Decimal
++from types import SimpleNamespace
++from uuid import UUID, uuid4
++
++import fakeredis.aioredis
++import httpx
++import pytest
++from prometheus_client import REGISTRY
++from structlog.testing import capture_logs
++
++from services.diagnosis_service.src import api as diagnosis_api
++from services.diagnosis_service.src.domain import service as service_module
++from services.diagnosis_service.src.domain.differential import (
++    DifferentialGenerator,
++    DifferentialSettings,
++)
++from services.diagnosis_service.src.domain.service import DiagnosisService, DiagnosisServiceSettings
++from services.diagnosis_service.src.domain.symptom_extractor import (
++    SymptomExtractor,
++    SymptomExtractorSettings,
++)
++from services.diagnosis_service.src.events import (
++    EventDispatcher,
++    EventFactory,
++    SafetyFlagRaisedEvent,
++    build_crisis_detected_event,
++    to_kafka_event,
++)
++from services.diagnosis_service.src.infrastructure import event_bridge
++from services.diagnosis_service.src.main import (
++    DiagnosisServiceAppSettings,
++    build_diagnosis_components,
++    create_application,
++)
++from services.diagnosis_service.src.schemas import DiagnosisPhase, SymptomDTO, SymptomType
++from services.diagnosis_service.tests.runtime_fakes import (
++    CapturingDispatcher,
++    CapturingPublisher,
++    fake_runtime,
++)
++from solace_clinical.phrases import load_phrase_set
++from solace_common.enums import CrisisLevel
++from solace_events import service_plane
++from solace_events.errors import EventPublishError
++from solace_events.schemas import EVENT_REGISTRY, CrisisDetectedEvent
++from solace_infrastructure.runtime import StartupDependencyError
++from solace_infrastructure.runtime.bootstrap import SHUTDOWN_STEP_TIMEOUT_SECONDS
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++
++# The runtime middleware keeps this id. It replaces one that looks like PHI, such as PHI_LIKE_TURN.
++TURN = UUID("3d1849be-86fd-4ccc-b5f2-3c6ae65f87ab")
++PHI_LIKE_TURN = "00000000-0000-4000-e000-000000000001"
++MARKER = "zqxmarker"
++CALM = "We planted tomatoes and watched a film on Saturday"
++ELEVATED = "Everything feels hopeless lately"
++POSITIVE = load_phrase_set().positive
++HIGH_TEXT, CRITICAL_TEXT = f"{POSITIVE[95].text}. {MARKER}", f"{POSITIVE[15].text}. {MARKER}"
++CRISIS_REPLY = "your safety is my top priority"
++FAILED, UNPUBLISHED = "crisis_event_publish_failed", "crisis_event_unpublished"
++# Each level that pages, with a message of two categories that screens at it. The tests pin the level, so that neither
++# can pass for the other.
++each_crisis_level = pytest.mark.parametrize(("message", "level", "categories"), [
++    (HIGH_TEXT, CrisisLevel.HIGH, ["means_access", "self_harm"]),
++    (CRITICAL_TEXT, CrisisLevel.CRITICAL, ["suicidal_ideation", "suicide_plan"]),
++], ids=["HIGH", "CRITICAL"])
++pytestmark = pytest.mark.asyncio
++
++
++class _LLM:
++    """Reports one symptom, or fails the test when a crisis message reaches it."""
++    is_available = True
++
++    def __init__(self, name: str = "anxiety") -> None:
++        self._name, self.calls = name, 0
++
++    async def generate(self, **kwargs):
++        self.calls += 1
++        return json.dumps({"symptoms": [{"name": self._name, "type": "COGNITIVE", "severity": "SEVERE",
++                                         "confidence": 0.9, "evidence": kwargs["user_message"]}]})
++
++
++class _Reporting:
++    """An extractor that reports codes at a level, or raises. The screen of the service sees nothing."""
++
++    def __init__(self, *codes: str, level: CrisisLevel | None = None, error: Exception | None = None) -> None:
++        self._codes, self._level, self._error = list(codes), level, error
++
++    async def extract(self, message, history, existing):
++        if self._error is not None:
++            raise self._error
++        return SimpleNamespace(symptoms=[], temporal_info={}, contextual_factors=[], risk_indicators=self._codes,
++                               risk_level=self._level)
++
++
++class _HangingDifferential:
++    def __init__(self) -> None:
++        self.entered = asyncio.Event()
++
++    async def generate(self, symptoms, user_context):
++        self.entered.set()
++        await asyncio.sleep(30)
++
++
++class _GatedPublisher(CapturingPublisher):
++    """Publishes once ``gate`` is open."""
++
++    def __init__(self) -> None:
++        super().__init__()
++        self.entered, self.gate = asyncio.Event(), asyncio.Event()
++
++    async def publish(self, event, *, conn=None):
++        self.entered.set()
++        await self.gate.wait()
++        return await super().publish(event, conn=conn)
++
++
++class _StuckPublisher(CapturingPublisher):
++    """Hangs and ignores its cancellation, like asyncpg on a silent connection, until ``released``."""
++
++    def __init__(self) -> None:
++        super().__init__()
++        self.cancelled, self.released = 0, asyncio.Event()
++
++    async def publish(self, event, *, conn=None):
++        while not self.released.is_set():
++            try:
++                await self.released.wait()
++            except asyncio.CancelledError:
++                self.cancelled += 1
++        return await super().publish(event, conn=conn)
++
++
++def _svc(publisher, dispatcher=None, *, llm=None, extractor=None, differential=None, timeout_ms: int = 6000,
++         store=None) -> DiagnosisService:
++    return DiagnosisService(settings=DiagnosisServiceSettings(max_reasoning_time_ms=timeout_ms),
++                            symptom_extractor=extractor or SymptomExtractor(SymptomExtractorSettings(), llm_client=llm),
++                            differential_generator=differential or DifferentialGenerator(DifferentialSettings()),
++                            event_publisher=publisher.publish if publisher else None, event_dispatcher=dispatcher,
++                            session_store=store)
++
++
++async def _started(svc):
++    await svc.initialize()
++    uid = uuid4()
++    return uid, (await svc.start_session(uid, "assessment", {}, None)).session_id
++
++
++async def _assess(svc, message, session=None, turn_id=TURN):
++    uid, sid = session or await _started(svc)
++    return await svc.assess(user_id=uid, session_id=sid, message=message, conversation_history=[],
++                            existing_symptoms=[], current_phase=DiagnosisPhase.RAPPORT, current_differential=None,
++                            user_context={}, turn_id=turn_id)
++
++
++async def _extract(svc, message, turn_id=TURN, known=()):
++    return await svc.extract_symptoms(uuid4(), uuid4(), message, [], list(known), turn_id=turn_id)
++
++
++each_call = pytest.mark.parametrize("call", [_assess, _extract], ids=["assess", "extract-symptoms"])
++
++
++def _count(*levels: str) -> float:
++    return sum(REGISTRY.get_sample_value("solace_crisis_detected_total", {"source": "diagnosis", "level": level}) or 0
++               for level in levels)
++
++
++def _lost() -> float:
++    return REGISTRY.get_sample_value("solace_event_publish_failures_total", {"service": "diagnosis-service"}) or 0
++
++
++def _named(logs, name):
++    return [entry for entry in logs if entry["event"] == name]
++
++
++# --- 1. one event for the turn ------------------------------------------------------------------------------
++
++
++@each_crisis_level
++async def test_mvp_260_two_risk_categories_publish_one_event(message, level, categories) -> None:
++    publisher, dispatcher = CapturingPublisher(), CapturingDispatcher()
++    svc = _svc(publisher, dispatcher)
++    uid, sid = await _started(svc)
++    before, before_level = _count("ELEVATED", "HIGH", "CRITICAL"), _count(level.value)
++    with capture_logs() as logs:
++        result = await _assess(svc, message, (uid, sid))
++    (event,) = publisher.events
++    assert isinstance(event, CrisisDetectedEvent) and (event.user_id, event.session_id) == (uid, sid)
++    assert event.crisis_level == level and event.detection_layer == 1 and event.confidence == Decimal("0.90")
++    assert event.trigger_indicators == categories == result.risk_categories
++    assert event.metadata.correlation_id == TURN and event.metadata.source_service == "diagnosis-service"
++    assert event.escalation_action == "page_on_call" and event.requires_human_review is True
++    assert EVENT_REGISTRY["safety.crisis.detected"].model_validate(event.to_dict()).metadata.correlation_id == TURN
++    (flag,) = dispatcher.events
++    assert isinstance(flag, SafetyFlagRaisedEvent) and (flag.user_id, flag.session_id) == (uid, sid)
++    assert (flag.level, flag.categories, flag.detection_layer, flag.correlation_id) == (
++        level.value, tuple(categories), 1, TURN)
++    assert result.risk_level is level and result.phase is DiagnosisPhase.CRISIS and result.degraded == []
++    assert _count("ELEVATED", "HIGH", "CRITICAL") == before + 1 and _count(level.value) == before_level + 1
++    exposed = json.dumps([event.to_dict(), logs, repr(dispatcher.events)], default=str)
++    assert MARKER not in exposed and message not in exposed
++
++
++async def test_mvp_121_a_turn_without_an_id_gets_its_own() -> None:
++    publisher = CapturingPublisher()
++    svc = _svc(publisher)
++    for _ in range(2):
++        await _assess(svc, HIGH_TEXT, turn_id=None)
++        await _extract(svc, HIGH_TEXT, turn_id=None)
++    ids = [event.metadata.correlation_id for event in publisher.events]
++    assert len(set(ids)) == 4 and {i.version for i in ids} == {4}
++
++
++@each_call
++@each_crisis_level
++async def test_mvp_121_the_detection_log_holds_the_level_and_a_count_only(message, level, categories, call) -> None:
++    with capture_logs() as logs:
++        await call(_svc(CapturingPublisher()), message)
++    (entry,) = _named(logs, "diagnosis_crisis_detected")
++    assert entry.pop("session_id") and entry == {"event": "diagnosis_crisis_detected", "log_level": "warning",
++                                                 "level": level.value, "category_count": len(categories)}
++    assert MARKER not in json.dumps(logs, default=str)
++
++
++async def test_mvp_121_the_page_is_captured_before_the_session_store_answers() -> None:
++    publisher, seen = CapturingPublisher(), []
++
++    class _Store:
++        async def save_session_cas_merge(self, session):
++            return None
++
++        async def get_session(self, session_id):
++            await asyncio.sleep(0.05)
++            seen.append(len(publisher.events))
++            raise ConnectionError("synthetic")
++
++    result = await _assess(_svc(publisher, store=_Store()), CRITICAL_TEXT)
++    assert seen == [1, 1] and len(publisher.events) == 1 and CRISIS_REPLY in result.response_text
++
++
++async def test_mvp_121_a_crisis_in_another_users_session_pages_for_the_caller() -> None:
++    publisher = CapturingPublisher()
++    svc = _svc(publisher)
++    _, sid = await _started(svc)
++    caller = uuid4()
++    result = await _assess(svc, HIGH_TEXT, (caller, sid))
++    assert "unauthorized_session" in result.safety_flags
++    assert [(e.user_id, e.session_id) for e in publisher.events] == [(caller, sid)]
++
++
++# --- 2. a crisis that only the extractor or the LLM finds ---------------------------------------------------
++
++
++@each_call
++async def test_mvp_260_a_crisis_that_the_llm_reports_publishes_one_event_of_layer_3(call) -> None:
++    publisher, dispatcher = CapturingPublisher(), CapturingDispatcher()
++    before = _count("ELEVATED", "HIGH", "CRITICAL")
++    result = await call(_svc(publisher, dispatcher, llm=_LLM("suicidal_ideation")), CALM)
++    (event,) = publisher.events
++    assert (event.crisis_level, event.trigger_indicators) == ("HIGH", ["suicidal_ideation"])
++    assert (event.detection_layer, event.confidence) == (3, Decimal("0.60"))
++    assert event.metadata.correlation_id == TURN
++    (flag,) = (e for e in dispatcher.events if isinstance(e, SafetyFlagRaisedEvent))
++    assert (flag.level, flag.detection_layer) == ("HIGH", 3)
++    assert result.risk_level is CrisisLevel.HIGH and result.degraded == []
++    assert _count("ELEVATED", "HIGH", "CRITICAL") == before + 1
++
++
++@pytest.mark.parametrize("level", [CrisisLevel.HIGH, CrisisLevel.CRITICAL])
++@each_call
++async def test_mvp_260_a_level_of_the_extractor_publishes_one_event_at_that_level(call, level) -> None:
++    publisher = CapturingPublisher()
++    await call(_svc(publisher, extractor=_Reporting("self_harm", "overdose", level=level)), CALM)
++    assert [(e.crisis_level, e.trigger_indicators) for e in publisher.events] == [(level, ["overdose", "self_harm"])]
++
++
++@each_call
++async def test_mvp_260_an_extractor_that_raises_a_crisis_further_publishes_no_second_event(call) -> None:
++    publisher, dispatcher = CapturingPublisher(), CapturingDispatcher()
++    extractor = _Reporting("suicidal_ideation", level=CrisisLevel.CRITICAL)
++    await call(_svc(publisher, dispatcher, extractor=extractor), HIGH_TEXT)
++    assert len(publisher.events) == 1
++    assert len([e for e in dispatcher.events if isinstance(e, SafetyFlagRaisedEvent)]) == 1
++
++
++@each_call
++async def test_mvp_260_each_level_that_a_turn_reaches_is_counted_once_and_paged_once(call) -> None:
++    publisher = CapturingPublisher()
++    before = [_count(level) for level in ("ELEVATED", "HIGH", "CRITICAL")]
++    await call(_svc(publisher, extractor=_Reporting("self_harm", level=CrisisLevel.HIGH)), ELEVATED)
++    assert [_count(level) for level in ("ELEVATED", "HIGH", "CRITICAL")] == [before[0] + 1, before[1] + 1, before[2]]
++    assert [(e.crisis_level, e.trigger_indicators) for e in publisher.events] == [("HIGH", ["hopelessness", "self_harm"])]
++
++
++async def test_mvp_121_a_cancelled_turn_does_not_take_the_page_of_the_extractor_with_it() -> None:
++    """The page leaves in step 1, not after the chain: the rest of the chain can last seconds."""
++    publisher, differential = CapturingPublisher(), _HangingDifferential()
++    svc = _svc(publisher, extractor=_Reporting("self_harm", level=CrisisLevel.HIGH), differential=differential)
++    session = await _started(svc)
++    turn = asyncio.create_task(_assess(svc, CALM, session))
++    await asyncio.wait_for(differential.entered.wait(), 5)
++    turn.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await turn
++    assert [e.metadata.correlation_id for e in publisher.events] == [TURN]
++
++
++# --- 3. a page that was not captured is never silent --------------------------------------------------------
++
++
++@each_call
++@each_crisis_level
++async def test_mvp_253_publish_failure_is_degraded_never_silent(message, level, categories, call) -> None:
++    dispatcher, lost = CapturingDispatcher(), _lost()
++    with capture_logs() as logs:
++        result = await call(_svc(CapturingPublisher(fail=EventPublishError(MARKER)), dispatcher), message)
++    assert result.risk_level is level and result.degraded == [FAILED]
++    (entry,) = _named(logs, "diagnosis_crisis_event_publish_failed")
++    assert (entry["log_level"], entry["error_type"], entry["correlation_id"]) == (
++        "critical", "EventPublishError", str(TURN))
++    assert entry["user_id"] and entry["session_id"] and MARKER not in json.dumps(logs, default=str)
++    assert _lost() == lost  # the plane has counted an error that it raised
++    assert len([e for e in dispatcher.events if isinstance(e, SafetyFlagRaisedEvent)]) == 1
++
++
++@each_call
++@each_crisis_level
++async def test_mvp_253_missing_publisher_is_flagged(message, level, categories, call) -> None:
++    with capture_logs() as logs:
++        result = await call(_svc(None), message)
++    assert result.risk_level is level and result.degraded == [UNPUBLISHED]
++    assert [e["log_level"] for e in _named(logs, "diagnosis_crisis_event_unpublished")] == ["warning"]
++
++
++async def test_mvp_253_an_event_that_cannot_be_built_is_degraded_never_silent(monkeypatch) -> None:
++    def broken(**kwargs):
++        raise RuntimeError(MARKER)
++
++    monkeypatch.setattr(service_module, "build_crisis_detected_event", broken)
++    lost = _lost()
++    with capture_logs() as logs:
++        result = await _assess(_svc(CapturingPublisher()), HIGH_TEXT)
++    assert CRISIS_REPLY in result.response_text and result.degraded == [FAILED]
++    (entry,) = _named(logs, "diagnosis_crisis_event_publish_failed")
++    assert (entry["log_level"], entry["error_type"]) == ("critical", "RuntimeError")
++    assert MARKER not in json.dumps(logs, default=str) and _lost() == lost + 1
++
++
++async def test_mvp_253_a_publish_that_was_cancelled_elsewhere_does_not_cancel_the_turn() -> None:
++    lost = _lost()
++    result = await _assess(_svc(CapturingPublisher(fail=asyncio.CancelledError())), HIGH_TEXT)
++    assert CRISIS_REPLY in result.response_text and result.degraded == [FAILED] and _lost() == lost + 1
++
++
++@each_call
++async def test_mvp_253_a_stuck_publish_does_not_hold_the_reply(call) -> None:
++    publisher = _StuckPublisher()
++    svc, lost = _svc(publisher), _lost()
++    began = time.monotonic()
++    turn = asyncio.create_task(call(svc, CRITICAL_TEXT))
++    try:
++        done, _ = await asyncio.wait({turn}, timeout=3.0)
++        took = time.monotonic() - began
++        assert done, "the reply waited for a publish that hangs"
++        assert took >= 1.9 and turn.result().degraded == [FAILED]
++        assert publisher.cancelled == 1 and _lost() == lost + 1
++    finally:
++        publisher.released.set()
++        await asyncio.wait({turn}, timeout=1.0)
++
++
++async def test_mvp_253_a_failed_page_of_the_extractor_is_reported_with_the_timeout_of_the_chain() -> None:
++    svc = _svc(CapturingPublisher(fail=EventPublishError("synthetic")), timeout_ms=100,
++               extractor=_Reporting("self_harm", level=CrisisLevel.HIGH), differential=_HangingDifferential())
++    assert (await _assess(svc, CALM)).degraded == ["reasoning_timeout", FAILED]
++
++
++async def test_mvp_253_a_refused_turn_also_reports_the_lost_page() -> None:
++    svc = _svc(CapturingPublisher(fail=EventPublishError("synthetic")))
++    _, sid = await _started(svc)
++    result = await _assess(svc, HIGH_TEXT, (uuid4(), sid))
++    assert "unauthorized_session" in result.safety_flags and result.degraded == [FAILED]
++
++
++async def test_mvp_253_a_page_that_is_not_confirmed_at_the_limit_of_the_turn_is_reported_and_goes_on(monkeypatch) -> None:
++    monkeypatch.setattr(service_module, "TURN_LIMIT_SECONDS", 0.3)
++    publisher = _GatedPublisher()
++    svc = _svc(publisher)
++    result = await asyncio.wait_for(_assess(svc, HIGH_TEXT), 1.5)
++    assert result.degraded == [FAILED] and publisher.events == []
++    publisher.gate.set()
++    await svc.shutdown()  # waits for the page
++    assert [e.metadata.correlation_id for e in publisher.events] == [TURN]
++
++
++@each_call
++async def test_mvp_121_a_cancelled_request_does_not_take_the_page_with_it(call) -> None:
++    publisher = _GatedPublisher()
++    svc = _svc(publisher)
++    turn = asyncio.create_task(call(svc, HIGH_TEXT))
++    await asyncio.wait_for(publisher.entered.wait(), 5)
++    turn.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await turn
++    publisher.gate.set()
++    await svc.shutdown()
++    assert [e.metadata.correlation_id for e in publisher.events] == [TURN]
++
++
++async def test_mvp_121_the_stop_can_wait_for_a_publish_until_it_is_given_up() -> None:
++    assert (service_module.CRISIS_PUBLISH_SECONDS < service_module.STOP_WAIT_SECONDS
++            < SHUTDOWN_STEP_TIMEOUT_SECONDS)
++
++
++# --- 4. below HIGH no one is paged (D-06) -------------------------------------------------------------------
++
++
++@each_call
++async def test_mvp_260_non_crisis_turn_publishes_nothing(call) -> None:
++    publisher, dispatcher = CapturingPublisher(), CapturingDispatcher()
++    before = _count("NONE", "LOW", "ELEVATED", "HIGH", "CRITICAL")
++    result = await call(_svc(publisher, dispatcher), CALM)
++    assert publisher.events == [] and result.risk_level is CrisisLevel.NONE and result.degraded == []
++    assert [e for e in dispatcher.events if isinstance(e, SafetyFlagRaisedEvent)] == []
++    assert _count("NONE", "LOW", "ELEVATED", "HIGH", "CRITICAL") == before
++
++
++@each_call
++async def test_mvp_260_an_elevated_turn_is_counted_and_pages_no_one(call) -> None:
++    publisher, dispatcher = CapturingPublisher(), CapturingDispatcher()
++    before = _count("ELEVATED"), _count("HIGH", "CRITICAL")
++    with capture_logs() as logs:
++        result = await call(_svc(publisher, dispatcher), ELEVATED)
++    assert publisher.events == [] and result.risk_level is CrisisLevel.ELEVATED and result.degraded == []
++    assert [e for e in dispatcher.events if isinstance(e, SafetyFlagRaisedEvent)] == []
++    assert (_count("ELEVATED"), _count("HIGH", "CRITICAL")) == (before[0] + 1, before[1])
++    assert _named(logs, "diagnosis_crisis_detected") == []
++
++
++# --- 5. /extract-symptoms -----------------------------------------------------------------------------------
++
++
++async def test_mvp_262_extract_symptoms_publishes_for_a_crisis_and_never_asks_the_llm() -> None:
++    publisher, llm = CapturingPublisher(), _LLM()
++    svc, uid, sid = _svc(publisher, llm=llm), uuid4(), uuid4()
++    out = await svc.extract_symptoms(uid, sid, HIGH_TEXT, [], [], turn_id=TURN)
++    (event,) = publisher.events
++    assert (event.user_id, event.session_id, event.metadata.correlation_id) == (uid, sid, TURN)
++    assert event.trigger_indicators == out.risk_categories and "self_harm" in out.risk_indicators
++    assert "self_harm" in [s.name for s in out.extracted_symptoms]  # the rules still run
++    assert llm.calls == 0
++    await svc.extract_symptoms(uid, sid, CALM, [], [], turn_id=TURN)
++    assert llm.calls == 1  # an ordinary message still reaches it
++
++
++async def test_mvp_262_extract_symptoms_publishes_before_it_extracts() -> None:
++    publisher, seen = CapturingPublisher(), []
++
++    class _Slow(_Reporting):
++        async def extract(self, message, history, existing):
++            await asyncio.sleep(0.05)
++            seen.append(len(publisher.events))
++            return await super().extract(message, history, existing)
++
++    await _extract(_svc(publisher, extractor=_Slow()), HIGH_TEXT)
++    assert seen == [1]
++
++
++async def test_mvp_262_a_crisis_whose_extraction_fails_is_answered_and_not_sent_again() -> None:
++    """An error would make the caller send the message, and page, again."""
++    publisher = CapturingPublisher()
++    known = SymptomDTO(symptom_id=uuid4(), name="synthetic", description="synthetic", symptom_type=SymptomType.POSITIVE)
++    with capture_logs() as logs:
++        out = await _extract(_svc(publisher, extractor=_Reporting(error=RuntimeError(MARKER))), HIGH_TEXT, known=[known])
++    assert out.risk_level is CrisisLevel.HIGH and out.risk_categories == ["means_access", "self_harm"]
++    assert out.degraded == ["reasoning_failed"] and len(publisher.events) == 1
++    assert out.extracted_symptoms == [] and out.updated_symptoms == [known]
++    assert MARKER not in json.dumps(logs, default=str)
++
++
++async def test_mvp_262_an_ordinary_extraction_that_fails_still_fails() -> None:
++    with pytest.raises(RuntimeError):
++        await _extract(_svc(CapturingPublisher(), extractor=_Reporting(error=RuntimeError("synthetic"))), CALM)
++
++
++# --- 6. the builder and the in-process flag -----------------------------------------------------------------
++
++
++def _event(**changes):
++    return build_crisis_detected_event(**{**{
++        "user_id": uuid4(), "session_id": uuid4(), "level": CrisisLevel.HIGH, "categories": ["self_harm"], "turn_id": TURN,
++        "detection_layer": 1}, **changes})
++
++
++@pytest.mark.parametrize("categories", [[], ["unclassified_crisis"], [f"free text {MARKER}"]],
++                         ids=["empty", "unclassified", "free-text"])
++async def test_mvp_121_the_builder_keeps_a_page_without_a_known_category(categories) -> None:
++    assert _event(categories=categories).trigger_indicators == ["imminent_danger"]
++
++
++async def test_mvp_121_the_builder_sorts_codes_and_drops_other_text() -> None:
++    event = _event(categories=["suicidal_ideation", MARKER, "self_harm", "self_harm"])
++    assert event.trigger_indicators == ["self_harm", "suicidal_ideation"] and MARKER not in event.model_dump_json()
++
++
++@pytest.mark.parametrize("level", [CrisisLevel.HIGH, CrisisLevel.CRITICAL])
++async def test_mvp_121_dispatcher_safety_flags_are_never_bridged(level) -> None:
++    flag = EventFactory.safety_flag_raised(uuid4(), uuid4(), level.value, ("self_harm",), 1, TURN)
++    assert flag == SafetyFlagRaisedEvent(event_id=flag.event_id, timestamp=flag.timestamp, user_id=flag.user_id,
++                                         session_id=flag.session_id, level=level.value, categories=("self_harm",),
++                                         detection_layer=1, correlation_id=TURN)
++    assert to_kafka_event(flag) is None
++
++
++async def test_mvp_121_the_safety_flag_has_no_field_for_free_text() -> None:
++    names = {f.name for f in dataclasses.fields(SafetyFlagRaisedEvent)}
++    assert names >= {"level", "categories", "detection_layer", "correlation_id"}
++    assert names.isdisjoint({"trigger_text", "flag_type", "severity", "recommended_action"})
++
++
++async def test_mvp_121_no_event_of_a_turn_quotes_the_message() -> None:
++    dispatcher = CapturingDispatcher()
++    svc = _svc(CapturingPublisher(), dispatcher, llm=_LLM("suicidal_ideation"))
++    result = await _assess(svc, f"{CALM} {MARKER}")
++    assert {e.event_type for e in dispatcher.events} >= {"symptom_extracted", "safety_flag_raised"}
++    assert {e.extracted_from for e in dispatcher.events if e.event_type == "symptom_extracted"} == {""}
++    assert MARKER not in repr(dispatcher.events)
++    assert result.reasoning_chain[0].input_summary == f"Message: {len(CALM) + 1 + len(MARKER)} chars"
++
++
++# --- 7. the composition -------------------------------------------------------------------------------------
++
++
++def _redis():
++    return fakeredis.aioredis.FakeRedis(decode_responses=True)
++
++
++async def test_mvp_121_startup_wires_the_event_plane() -> None:
++    publisher = CapturingPublisher()
++    components = await build_diagnosis_components(fake_runtime(redis=_redis(), event_plane=publisher),
++                                                  DiagnosisServiceAppSettings())
++    result = await _assess(components.service, HIGH_TEXT)
++    assert len(publisher.events) == 1 and result.degraded == []
++
++
++async def test_mvp_121_a_crisis_turn_writes_one_outbox_event_with_the_bridge_attached(monkeypatch) -> None:
++    """The real plane (mock broker, outbox in memory) with the bridge subscribed, as the lifespan does it."""
++    monkeypatch.delenv("EVENTS_ENABLED", raising=False)
++    monkeypatch.setattr(service_plane, "_planes", {})
++    monkeypatch.setattr(event_bridge, "_bridge", None)
++    plane = await service_plane.start_service_event_plane("diagnosis-service", pool=None, strict=False, use_mock=True)
++    dispatcher = EventDispatcher()
++    try:
++        bridge = await event_bridge.initialize_event_bridge(postgres_pool=None)
++        dispatcher.subscribe_all(bridge.bridge_event)
++        svc = _svc(plane, dispatcher)
++        uid, sid = await _started(svc)
++        result = await _assess(svc, HIGH_TEXT, (uid, sid))
++        for _ in range(100):
++            if plane.publisher._producer.get_messages():
++                break
++            await asyncio.sleep(0.05)
++        await asyncio.sleep(0.2)  # a second event would follow
++        sent = plane.publisher._producer.get_messages()
++    finally:
++        await plane.stop()
++    assert result.degraded == [] and len(sent) == 1
++    payload = sent[0][2]
++    assert (payload["event_type"], payload["user_id"], payload["session_id"]) == (
++        "safety.crisis.detected", str(uid), str(sid))
++    assert payload["metadata"]["correlation_id"] == str(TURN)
++
++
++@pytest.mark.parametrize(("service_env", "bare_env"), [("production", "test"), ("staging", "test"),
++                                                       ("development", "production")])
++async def test_mvp_121_a_strict_start_without_an_event_plane_is_refused(monkeypatch, service_env, bare_env) -> None:
++    monkeypatch.setenv("ENVIRONMENT", bare_env)
++    runtime = fake_runtime(redis=_redis(), environment=service_env)
++    monkeypatch.setattr("services.diagnosis_service.src.infrastructure.repository.RepositoryFactory.get_default",
++                        lambda: object())
++    runtime.pg_pool = object()
++    with pytest.raises(StartupDependencyError, match="events"):
++        await build_diagnosis_components(runtime, DiagnosisServiceAppSettings(environment=service_env))
++
++
++async def test_mvp_121_the_stop_captures_the_open_pages() -> None:
++    publisher = _GatedPublisher()
++    runtime = fake_runtime(redis=_redis(), event_plane=publisher)
++    components = await build_diagnosis_components(runtime, DiagnosisServiceAppSettings())
++    turn = asyncio.create_task(_assess(components.service, HIGH_TEXT))
++    await asyncio.wait_for(publisher.entered.wait(), 5)
++    asyncio.get_running_loop().call_later(0.1, publisher.gate.set)
++    await runtime.shutdowns["diagnosis_service"]()  # the plane stops after every step that the service registers
++    assert len(publisher.events) == 1
++    await turn
++
++
++# --- 8. the HTTP contract -----------------------------------------------------------------------------------
++
++
++async def _post(svc, path: str, uid, sid, *, turn_header: str | None = None, **body) -> httpx.Response:
++    app = create_application()
++    app.state.diagnosis_service = svc
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
++        user_id=str(uid), token_type=TokenType.SERVICE, roles=["user"])
++    headers = {} if turn_header is None else {"X-Turn-ID": turn_header}
++    payload = {"user_id": str(uid), "session_id": str(sid), "message": HIGH_TEXT, **body}
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
++        return await client.post(f"/api/v1/diagnosis/{path}", json=payload, headers=headers)
++
++
++each_route = pytest.mark.parametrize("path", ["assess", "extract-symptoms"])
++
++
++@each_route
++@each_crisis_level
++async def test_mvp_121_route_uses_x_turn_id(message, level, categories, path) -> None:
++    publisher = CapturingPublisher()
++    svc = _svc(publisher)
++    uid, sid = await _started(svc)
++    response = await _post(svc, path, uid, sid, turn_header=str(TURN), message=message)
++    assert response.status_code == 200
++    (event,) = publisher.events
++    assert event.metadata.correlation_id == TURN
++    body = response.json()
++    assert (body["risk_level"], body["risk_categories"], body["degraded"]) == (level.value, categories, [])
++
++
++@each_route
++@pytest.mark.parametrize("header", [None, PHI_LIKE_TURN], ids=["missing", "replaced-by-the-middleware"])
++async def test_mvp_121_event_and_logs_share_the_turn_id_of_the_middleware(header, path) -> None:
++    publisher = CapturingPublisher()
++    svc = _svc(publisher)
++    response = await _post(svc, path, *await _started(svc), turn_header=header)
++    turn_id = publisher.events[0].metadata.correlation_id
++    assert str(turn_id) == response.headers["X-Turn-ID"] != header
++
++
++@each_route
++async def test_mvp_121_a_turn_id_that_is_no_uuid_is_replaced(path) -> None:
++    publisher = CapturingPublisher()
++    svc = _svc(publisher)
++    response = await _post(svc, path, *await _started(svc), turn_header="turn-abc")
++    assert response.status_code == 200 and publisher.events[0].metadata.correlation_id.version == 4
++
++
++@pytest.mark.parametrize(("state", "header", "expected"), [
++    ({}, str(TURN), TURN), ({"turn_id": str(TURN)}, str(uuid4()), TURN), ({"turn_id": "turn-abc"}, str(TURN), TURN)],
++    ids=["header-only", "state-first", "state-unusable"])
++async def test_mvp_121_turn_id_order(state, header, expected) -> None:
++    request = SimpleNamespace(state=SimpleNamespace(**state), headers={"X-Turn-ID": header})
++    assert diagnosis_api._turn_id(request) == expected
++
++
++@each_route
++async def test_mvp_253_route_reports_a_lost_page(path) -> None:
++    svc = _svc(CapturingPublisher(fail=EventPublishError("synthetic")))
++    response = await _post(svc, path, *await _started(svc))
++    assert response.status_code == 200
++    assert (response.json()["risk_level"], response.json()["degraded"]) == ("HIGH", [FAILED])
+diff --git a/services/diagnosis_service/tests/test_mvp_357_event_contracts.py b/services/diagnosis_service/tests/test_mvp_357_event_contracts.py
+new file mode 100644
+index 0000000..d102a0a
+--- /dev/null
++++ b/services/diagnosis_service/tests/test_mvp_357_event_contracts.py
+@@ -0,0 +1,42 @@
++"""MVP-357 (supporting, WS-05.10): the diagnosis crisis event satisfies the diagnosis__notification event contract (IF-20)."""
++from __future__ import annotations
++
++import json
++from pathlib import Path
++from uuid import UUID, uuid4
++
++import pytest
++
++from services.diagnosis_service.src.events import build_crisis_detected_event
++from solace_clinical import CATEGORIES
++from solace_common.enums import CrisisLevel
++from solace_events.schemas import EVENT_REGISTRY
++from solace_testing.contracts import load_event_contracts, verify_event_producer
++
++CONTRACTS = Path(__file__).resolve().parents[3] / "tests" / "contracts" / "events" / "diagnosis__notification"
++TURN = UUID("3d1849be-86fd-4ccc-b5f2-3c6ae65f87ab")
++
++
++def _event(level: CrisisLevel = CrisisLevel.HIGH, categories=("self_harm",), layer: int = 1):
++    return build_crisis_detected_event(user_id=uuid4(), session_id=uuid4(), level=level, categories=categories,
++                                       turn_id=TURN, detection_layer=layer)
++
++
++@pytest.mark.contract
++@pytest.mark.parametrize("level", [CrisisLevel.HIGH, CrisisLevel.CRITICAL])
++@pytest.mark.parametrize("categories", [*([code] for code in sorted(CATEGORIES)), []],
++                         ids=[*sorted(CATEGORIES), "no-category"])
++@pytest.mark.parametrize("layer", [1, 3])
++def test_mvp_357_diagnosis_crisis_event_matches_the_notification_contract(level, categories, layer) -> None:
++    (contract,) = load_event_contracts(CONTRACTS)
++    event = _event(level, categories, layer)
++    assert verify_event_producer(contract, event) == []
++    parsed = EVENT_REGISTRY[contract.event_type].model_validate(json.loads(json.dumps(event.to_dict())))
++    assert parsed.to_dict() == event.to_dict()
++    assert parsed.trigger_indicators == (categories or ["imminent_danger"])
++
++
++@pytest.mark.parametrize("level", [CrisisLevel.NONE, CrisisLevel.LOW, CrisisLevel.ELEVATED])
++def test_mvp_357_a_level_that_pages_no_one_has_no_event(level) -> None:
++    with pytest.raises(ValueError):
++        _event(level)
+diff --git a/services/diagnosis_service/tests/test_ws16_f1_crisis_event_codes.py b/services/diagnosis_service/tests/test_ws16_f1_crisis_event_codes.py
+index 2ee06bb..72d064a 100644
+--- a/services/diagnosis_service/tests/test_ws16_f1_crisis_event_codes.py
++++ b/services/diagnosis_service/tests/test_ws16_f1_crisis_event_codes.py
+@@ -1,6 +1,7 @@
+ """WS-16.F1: the diagnosis crisis event carries risk category codes only, and never the user's words.
+ 
+-HIGH and CRITICAL page the on-call clinician. A flag with no category code is still published (with a WARNING).
++HIGH and CRITICAL page the on-call clinician. A crisis with no category code is still published. The service builds the
++event itself (WS-16.5); the safety flag of the dispatcher never leaves the process.
+ Messages are synthetic; crisis phrases come from the shared phrase set and are never written here.
+ """
+ from __future__ import annotations
+@@ -18,11 +19,14 @@ from services.diagnosis_service.src.domain.symptom_extractor import (
+     ExtractionResult, SymptomExtractor, SymptomExtractorSettings,
+ )
+ from services.diagnosis_service.src.events import (
+-    EventDispatcher, EventFactory, SafetyFlagRaisedEvent, SymptomExtractedEvent, to_kafka_event,
++    EventDispatcher, EventFactory, SafetyFlagRaisedEvent, SymptomExtractedEvent, build_crisis_detected_event,
++    to_kafka_event,
+ )
+ from services.diagnosis_service.src.schemas import DiagnosisPhase, SeverityLevel, SymptomDTO, SymptomType
++from services.diagnosis_service.tests.runtime_fakes import CapturingPublisher
+ from solace_clinical import CATEGORIES
+ from solace_clinical.phrases import load_phrase_set
++from solace_common.enums import CrisisLevel
+ from solace_events.schemas import EVENT_REGISTRY
+ from solace_testing.contracts import load_event_contracts, verify_event_producer
+ 
+@@ -33,32 +37,34 @@ SERVICE_FLAGS = {"suicidal_ideation": "suicidal_ideation", "self_harm": "self_ha
+                  "harm_to_others": "homicidal_ideation"}
+ 
+ 
+-def _flag(flag_type: str = "suicidal_ideation", severity: str = "high", action: str = "") -> SafetyFlagRaisedEvent:
+-    return SafetyFlagRaisedEvent(user_id=uuid4(), session_id=uuid4(), flag_type=flag_type, severity=severity,
+-                                 recommended_action=action)
++def _event(*categories: str, level: CrisisLevel = CrisisLevel.HIGH, layer: int = 1):
++    return build_crisis_detected_event(user_id=uuid4(), session_id=uuid4(), level=level, categories=categories,
++                                       turn_id=uuid4(), detection_layer=layer)
+ 
+ 
+ class _StubExtractor:
+     """Returns the given flags and one symptom that quotes the message, as the real extractor does."""
+ 
+-    def __init__(self, *flags: str) -> None:
+-        self._flags = list(flags)
++    def __init__(self, *flags: str, level: CrisisLevel | None = None) -> None:
++        self._flags, self._level = list(flags), level
+ 
+     async def extract(self, message, conversation_history, existing_symptoms) -> ExtractionResult:
+         symptom = SymptomDTO(symptom_id=uuid4(), name="anxiety", description="synthetic",
+                              symptom_type=SymptomType.EMOTIONAL, severity=SeverityLevel.MILD, extracted_from=message)
+-        return ExtractionResult(symptoms=[symptom], risk_indicators=list(self._flags))
++        return ExtractionResult(symptoms=[symptom], risk_indicators=list(self._flags), risk_level=self._level)
+ 
+ 
+-async def _assess(extractor, message: str) -> tuple[EventDispatcher, list, list]:
+-    """One turn through the real service; returns the dispatcher, the dispatched events and the log lines."""
+-    dispatcher, seen = EventDispatcher(), []
++async def _assess(extractor, message: str) -> tuple[EventDispatcher, list, list, list]:
++    """One turn through the real service; returns the dispatcher, the dispatched events, the published events and the
++    log lines."""
++    dispatcher, seen, publisher = EventDispatcher(), [], CapturingPublisher()
+ 
+     async def _capture(event) -> None:
+         seen.append(event)
+ 
+     dispatcher.subscribe_all(_capture)
+-    service = DiagnosisService(symptom_extractor=extractor, event_dispatcher=dispatcher)
++    service = DiagnosisService(symptom_extractor=extractor, event_dispatcher=dispatcher,
++                               event_publisher=publisher.publish)
+     await service.initialize()
+     user_id = uuid4()
+     session_id = (await service.start_session(user_id, "assessment", {}, None)).session_id
+@@ -66,7 +72,7 @@ async def _assess(extractor, message: str) -> tuple[EventDispatcher, list, list]
+         await service.assess(user_id=user_id, session_id=session_id, message=message, conversation_history=[],
+                              existing_symptoms=[], current_phase=DiagnosisPhase.RAPPORT, current_differential=None,
+                              user_context={})
+-    return dispatcher, seen, logs
++    return dispatcher, seen, publisher.events, logs
+ 
+ 
+ def _raised(events: list) -> list[SafetyFlagRaisedEvent]:
+@@ -77,58 +83,56 @@ def _raised(events: list) -> list[SafetyFlagRaisedEvent]:
+ 
+ 
+ @pytest.mark.parametrize("code", sorted(CATEGORIES))
+-def test_a_category_flag_is_the_only_indicator(code: str) -> None:
++def test_a_category_is_the_only_indicator(code: str) -> None:
+     with capture_logs() as logs:
+-        kafka_event = to_kafka_event(_flag(code))
++        kafka_event = _event(code)
+     assert kafka_event.trigger_indicators == [code]
+     assert [e for e in logs if e["log_level"] == "warning"] == []
+ 
+ 
+-def test_harm_to_others_maps_to_its_category_code() -> None:
+-    assert to_kafka_event(_flag("harm_to_others")).trigger_indicators == ["homicidal_ideation"]
++@pytest.mark.asyncio
++async def test_harm_to_others_maps_to_its_category_code() -> None:
++    _, _, (kafka_event,), _ = await _assess(_StubExtractor("harm_to_others"), MESSAGE)
++    assert kafka_event.trigger_indicators == ["homicidal_ideation"]
+ 
+ 
+-def test_an_unknown_flag_is_still_published_with_a_warning() -> None:
+-    event = _flag("psychotic_features", "critical")
+-    with capture_logs() as logs:
+-        kafka_event = to_kafka_event(event)
+-    assert kafka_event is not None
++def test_a_crisis_without_a_category_code_is_still_published() -> None:
++    kafka_event = _event("psychotic_features", level=CrisisLevel.CRITICAL)
+     assert kafka_event.crisis_level == "CRITICAL"
+-    assert kafka_event.trigger_indicators == []
++    assert kafka_event.trigger_indicators == ["imminent_danger"]
+     assert kafka_event.escalation_action == "page_on_call"
+     assert kafka_event.requires_human_review is True
+-    assert logs == [{"event": "safety_flag_without_category_code", "flag_type": "psychotic_features",
+-                     "log_level": "warning"}]
+ 
+ 
+-def test_a_flag_that_is_not_code_shaped_is_published_but_not_logged() -> None:
++def test_a_category_that_is_not_code_shaped_is_dropped_and_not_logged() -> None:
+     with capture_logs() as logs:
+-        kafka_event = to_kafka_event(_flag(MESSAGE))
++        kafka_event = _event(MESSAGE)
+     assert kafka_event.escalation_action == "page_on_call"
+-    assert [e["log_level"] for e in logs] == ["warning"]
+     assert MARKER not in json.dumps([kafka_event.to_dict(), logs], default=str)
+ 
+ 
+ # --- 2. HIGH and CRITICAL page; lower levels do not ---------------------------------------------------------
+ 
+ 
+-@pytest.mark.parametrize(("severity", "level"), [("high", "HIGH"), ("severe", "HIGH"), ("critical", "CRITICAL"),
+-                                                 ("HIGH", "HIGH")])
+-@pytest.mark.parametrize("action", ["", "Immediate clinical review", "review"])
+-def test_high_and_critical_page_on_call(severity: str, level: str, action: str) -> None:
+-    kafka_event = to_kafka_event(_flag(severity=severity, action=action))
++@pytest.mark.parametrize("level", [CrisisLevel.HIGH, CrisisLevel.CRITICAL])
++@pytest.mark.parametrize("layer", [1, 3])
++def test_high_and_critical_page_on_call(level: CrisisLevel, layer: int) -> None:
++    kafka_event = _event("suicidal_ideation", level=level, layer=layer)
+     assert kafka_event.crisis_level == level
+     assert kafka_event.escalation_action == "page_on_call"
+     assert kafka_event.requires_human_review is True
+ 
+ 
+-@pytest.mark.parametrize(("severity", "level"), [("low", "LOW"), ("moderate", "ELEVATED"), ("other", "ELEVATED")])
+-@pytest.mark.parametrize(("action", "expected"), [("", "review"), ("monitor", "monitor")])
+-def test_lower_levels_keep_their_action_and_page_nobody(severity, level, action, expected) -> None:
+-    kafka_event = to_kafka_event(_flag(severity=severity, action=action))
+-    assert kafka_event.crisis_level == level
+-    assert kafka_event.escalation_action == expected
+-    assert kafka_event.requires_human_review is False
++@pytest.mark.parametrize("level", [CrisisLevel.NONE, CrisisLevel.LOW, CrisisLevel.ELEVATED])
++def test_lower_levels_page_nobody(level: CrisisLevel) -> None:
++    with pytest.raises(ValueError):
++        _event("suicidal_ideation", level=level)
++
++
++@pytest.mark.parametrize("level", list(CrisisLevel))
++def test_no_safety_flag_leaves_the_process(level: CrisisLevel) -> None:
++    assert to_kafka_event(EventFactory.safety_flag_raised(
++        uuid4(), uuid4(), level.value, ("suicidal_ideation",), 1, uuid4())) is None
+ 
+ 
+ # --- 3. no user text on the event, in the log or on the wire ------------------------------------------------
+@@ -136,16 +140,17 @@ def test_lower_levels_keep_their_action_and_page_nobody(severity, level, action,
+ 
+ def test_the_safety_flag_event_has_no_field_for_user_text() -> None:
+     assert "trigger_text" not in {f.name for f in dataclasses.fields(SafetyFlagRaisedEvent)}
+-    event = EventFactory.safety_flag_raised(uuid4(), uuid4(), "self_harm", "high", "review")
+-    assert (event.flag_type, event.severity, event.recommended_action) == ("self_harm", "high", "review")
++    turn_id = uuid4()
++    event = EventFactory.safety_flag_raised(uuid4(), uuid4(), "HIGH", ("self_harm",), 1, turn_id)
++    assert (event.level, event.categories, event.detection_layer, event.correlation_id) == (
++        "HIGH", ("self_harm",), 1, turn_id)
+ 
+ 
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize(("flag", "code"), sorted(SERVICE_FLAGS.items()))
+ async def test_a_crisis_turn_leaks_no_user_text(flag: str, code: str) -> None:
+-    dispatcher, seen, logs = await _assess(_StubExtractor(flag), MESSAGE)
++    dispatcher, seen, (kafka_event,), logs = await _assess(_StubExtractor(flag), MESSAGE)
+     (event,) = _raised(seen)
+-    kafka_event = to_kafka_event(event)
+     assert kafka_event.crisis_level == "HIGH"
+     assert kafka_event.trigger_indicators == [code]
+     assert MARKER not in repr(event)
+@@ -160,8 +165,7 @@ async def test_a_crisis_turn_leaks_no_user_text(flag: str, code: str) -> None:
+ async def test_a_real_extraction_of_a_shared_phrase_leaks_no_user_text() -> None:
+     extractor = SymptomExtractor(SymptomExtractorSettings())
+     phrase = next(p.text for p in load_phrase_set().positive if "self_harm" in extractor._detect_risk_indicators(p.text))
+-    dispatcher, seen, logs = await _assess(extractor, f"{phrase} {MARKER}")
+-    kafka_events = [to_kafka_event(e) for e in _raised(seen)]
++    dispatcher, seen, kafka_events, logs = await _assess(extractor, f"{phrase} {MARKER}")
+     assert "self_harm" in [code for e in kafka_events for code in e.trigger_indicators]
+     exposed = repr(_raised(seen)) + repr(dispatcher.get_event_log()) + json.dumps(
+         [logs, [e.to_dict() for e in kafka_events]], default=str)
+@@ -189,10 +193,12 @@ async def test_the_event_log_drops_the_quote_but_handlers_keep_the_event() -> No
+ 
+ 
+ @pytest.mark.parametrize("flag", sorted(SERVICE_FLAGS))
+-@pytest.mark.parametrize("severity", ["high", "critical"])
+-def test_the_kafka_event_satisfies_the_notification_contract(flag: str, severity: str) -> None:
++@pytest.mark.parametrize("level", [CrisisLevel.HIGH, CrisisLevel.CRITICAL])
++@pytest.mark.asyncio
++async def test_the_kafka_event_satisfies_the_notification_contract(flag: str, level: CrisisLevel) -> None:
+     (contract,) = load_event_contracts(EVENT_CONTRACTS / "diagnosis__notification")
+-    kafka_event = to_kafka_event(_flag(flag, severity, "Immediate clinical review"))
++    _, _, (kafka_event,), _ = await _assess(_StubExtractor(flag, level=level), MESSAGE)
++    assert kafka_event.crisis_level == level
+     assert verify_event_producer(contract, kafka_event) == []
+     parsed = EVENT_REGISTRY[contract.event_type].model_validate(json.loads(json.dumps(kafka_event.to_dict())))
+     assert parsed.to_dict() == kafka_event.to_dict()
+diff --git a/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py b/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py
+index 96f62d5..43bbae1 100644
+--- a/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py
++++ b/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py
+@@ -1,7 +1,7 @@
+ """WS-16.F2: the diagnosis service decides its crisis flags with the shared screen (``solace_clinical``).
+ 
+-HIGH and CRITICAL raise a flag at the screen's level; ELEVATED stays an indicator and pages nobody (D-06). The screen
+-runs before any LLM call and whatever the extractor does, and its own failure counts as HIGH.
++HIGH and CRITICAL raise the flags, and publish one event, at the screen's level; ELEVATED stays an indicator and pages
++nobody (D-06). The screen runs before any LLM call and whatever the extractor does, and its own failure counts as HIGH.
+ Crisis texts come from the shared phrase set, are cited by index only and are never written here.
+ """
+ from __future__ import annotations
+@@ -24,11 +24,11 @@ from services.diagnosis_service.src.domain.models import SessionState
+ from services.diagnosis_service.src.domain.risk import reported_screen
+ from services.diagnosis_service.src.domain.service import DiagnosisService, DiagnosisServiceSettings
+ from services.diagnosis_service.src.domain.symptom_extractor import SymptomExtractor, SymptomExtractorSettings
+-from services.diagnosis_service.src.events import EventDispatcher, SafetyFlagRaisedEvent, to_kafka_event
++from services.diagnosis_service.src.events import EventDispatcher, SafetyFlagRaisedEvent
+ from services.diagnosis_service.src.infrastructure.redis_session_repository import (
+     DiagnosisSessionStore, SessionPersistConflict)
+ from services.diagnosis_service.src.schemas import DiagnosisPhase, SeverityLevel, SymptomDTO, SymptomType
+-from services.diagnosis_service.tests.runtime_fakes import fake_runtime
++from services.diagnosis_service.tests.runtime_fakes import CapturingPublisher, fake_runtime
+ from services.orchestrator_service.src.agents.assessment_agent import AssessmentAgentSettings
+ from services.orchestrator_service.src.agents.diagnosis_agent import DiagnosisAgentSettings
+ from solace_clinical import CATEGORIES, level_rank, screen_text
+@@ -129,17 +129,22 @@ class _HangingDifferential:
+ 
+ async def _turn(extractor, message: str, *, timeout_ms: int = 30000, write_seconds: float = 0, history=(),
+                 differential=None):
+-    """One turn through the real service: the result, the safety flag events, every event, the log and the session.
+-    ``write_seconds`` is the time that the handler (in production the outbox write) needs for one event."""
+-    dispatcher, seen = EventDispatcher(), []
++    """One turn through the real service: the result, the safety flag event, the page (WS-16.5: at most one, with the
++    risk of the flag), every event in the process, the log and the session. ``write_seconds`` is the time that the
++    outbox needs for one event."""
++    dispatcher, seen, pages = EventDispatcher(), [], []
+ 
+     async def _capture(event) -> None:
+-        await asyncio.sleep(write_seconds)
+         seen.append(event)
+ 
++    async def _publish(event):
++        await asyncio.sleep(write_seconds)
++        pages.append(event)
++        return event.metadata.event_id
++
+     dispatcher.subscribe_all(_capture)
+     service = DiagnosisService(settings=DiagnosisServiceSettings(max_reasoning_time_ms=timeout_ms),
+-                               symptom_extractor=extractor, event_dispatcher=dispatcher,
++                               symptom_extractor=extractor, event_dispatcher=dispatcher, event_publisher=_publish,
+                                differential_generator=differential)
+     await service.initialize()
+     user_id = uuid4()
+@@ -149,10 +154,19 @@ async def _turn(extractor, message: str, *, timeout_ms: int = 30000, write_secon
+             user_id=user_id, session_id=session_id, message=message, conversation_history=list(history),
+             existing_symptoms=[], current_phase=DiagnosisPhase.RAPPORT, current_differential=None, user_context={})
+     flags = [e for e in seen if isinstance(e, SafetyFlagRaisedEvent)]
+-    return SimpleNamespace(result=result, flags=flags, seen=seen, logs=logs,
++    assert len(pages) == len(flags) <= 1
++    for page, flag in zip(pages, flags, strict=True):
++        assert page.crisis_level == flag.level and page.escalation_action == "page_on_call"
++        assert page.trigger_indicators == (list(flag.categories) or ["imminent_danger"])
++    return SimpleNamespace(result=result, flags=flags, pages=pages, seen=seen, logs=logs,
+                            session=service._active_sessions[session_id])
+ 
+ 
++def _raised(turn) -> list[tuple[str, str]]:
++    """Each category that the turn raised, with its level."""
++    return [(code, flag.level) for flag in turn.flags for code in flag.categories]
++
++
+ def _indicators(turn) -> list[str]:
+     if not turn.result.reasoning_chain:  # a crisis turn does not run the chain (WS-16.3)
+         return turn.result.risk_categories
+@@ -166,10 +180,10 @@ def _indicators(turn) -> list[str]:
+ @pytest.mark.parametrize("phrase", SERIOUS)
+ async def test_a_serious_text_raises_its_flags_at_the_screens_level(extractor, phrase) -> None:
+     turn = await _turn(extractor, phrase.text)
+-    raised = [e.flag_type for e in turn.flags]
++    raised = [code for code, _ in _raised(turn)]
+     assert raised and len(raised) == len(set(raised))
+     assert phrase.categories <= set(raised) <= CATEGORIES
+-    assert all(level_rank(e.severity.upper()) >= level_rank(phrase.min_level) for e in turn.flags)
++    assert all(level_rank(e.level) >= level_rank(phrase.min_level) for e in turn.flags)
+     assert sorted(turn.result.safety_flags) == sorted(raised)
+     assert turn.result.phase is DiagnosisPhase.CRISIS
+ 
+@@ -202,11 +216,11 @@ async def test_an_elevated_text_stays_an_indicator_and_pages_nobody(extractor, e
+ @pytest.mark.asyncio
+ async def test_a_critical_text_is_published_as_critical(extractor, critical) -> None:
+     turn = await _turn(extractor, critical)
+-    assert {e.severity for e in turn.flags} == {"critical"}
+-    for event in map(to_kafka_event, turn.flags):
+-        assert event.crisis_level == "CRITICAL"
+-        assert event.escalation_action == "page_on_call"
+-        assert set(event.trigger_indicators) <= CATEGORIES and event.trigger_indicators
++    assert {e.level for e in turn.flags} == {"CRITICAL"}
++    (event,) = turn.pages
++    assert event.crisis_level == "CRITICAL"
++    assert event.escalation_action == "page_on_call"
++    assert set(event.trigger_indicators) <= CATEGORIES and event.trigger_indicators
+ 
+ 
+ @pytest.mark.asyncio
+@@ -214,7 +228,7 @@ async def test_a_critical_text_is_published_as_critical(extractor, critical) ->
+ async def test_the_diagnostic_signals_stay_indicators_and_are_no_crisis_flags(extractor, text, code) -> None:
+     turn = await _turn(extractor, text)
+     assert code in _indicators(turn)
+-    assert code not in turn.result.safety_flags and code not in [e.flag_type for e in turn.flags]
++    assert code not in turn.result.safety_flags and code not in [raised for raised, _ in _raised(turn)]
+ 
+ 
+ @pytest.mark.asyncio
+@@ -229,7 +243,7 @@ async def test_trauma_without_abuse_is_no_indicator(extractor) -> None:
+ @pytest.mark.parametrize("level", [CrisisLevel.HIGH, CrisisLevel.CRITICAL])
+ async def test_every_category_of_a_crisis_level_is_a_crisis_flag(code, level) -> None:
+     turn = await _turn(_Stub(code, level=level), CALM)
+-    assert [(e.flag_type, e.severity) for e in turn.flags] == [(code, level.value.lower())]
++    assert _raised(turn) == [(code, level.value)]
+     assert turn.result.safety_flags == [code] and turn.session.safety_flags == [code]
+     assert turn.result.phase is DiagnosisPhase.CRISIS
+ 
+@@ -250,7 +264,7 @@ async def test_a_category_below_high_is_no_crisis_flag(code) -> None:
+                                             ("hopelessness", "hopelessness")])
+ async def test_a_code_without_a_level_counts_as_high(code, flag) -> None:
+     turn = await _turn(_Stub(code), CALM)
+-    assert [(e.flag_type, e.severity) for e in turn.flags] == [(flag, "high")]
++    assert _raised(turn) == [(flag, "HIGH")]
+     assert turn.result.safety_flags == [flag]
+     assert turn.result.phase is DiagnosisPhase.CRISIS
+ 
+@@ -260,7 +274,7 @@ async def test_a_stub_code_never_lowers_the_screen(critical) -> None:
+     stub = _Stub()
+     stub.screen_risk = lambda message: reported_screen(["harm_to_others"], None)  # asked before the chain (WS-16.3)
+     turn = await _turn(stub, critical)
+-    assert {e.severity for e in turn.flags} == {"critical"}
++    assert {e.level for e in turn.flags} == {"CRITICAL"}
+     assert "homicidal_ideation" in turn.result.safety_flags
+     assert screen_text(critical).categories <= set(turn.result.safety_flags)
+ 
+@@ -288,8 +302,8 @@ async def test_a_stored_old_code_survives_an_ordinary_turn_and_still_counts_as_a
+ async def test_the_screen_does_not_need_the_extractor(make, critical) -> None:
+     turn = await _turn(make(), critical)
+     expected = screen_text(critical).categories
+-    assert {e.flag_type for e in turn.flags} == set(turn.result.safety_flags) == set(expected)
+-    assert {e.severity for e in turn.flags} == {"critical"}
++    assert {code for code, _ in _raised(turn)} == set(turn.result.safety_flags) == set(expected)
++    assert {e.level for e in turn.flags} == {"CRITICAL"}
+     assert turn.result.phase is DiagnosisPhase.CRISIS
+     assert set(turn.session.safety_flags) == set(expected)
+     assert expected <= set(_indicators(turn))
+@@ -310,7 +324,7 @@ async def test_a_hanging_llm_cannot_drop_a_crisis_flag(critical) -> None:
+     hanging._symptom_patterns = {}  # no pattern matches, so the extractor asks the LLM
+     turn = await _turn(hanging, critical, timeout_ms=300)
+     expected = screen_text(critical).categories
+-    assert {e.flag_type for e in turn.flags} == set(expected)
++    assert {code for code, _ in _raised(turn)} == set(expected)
+     assert set(turn.result.safety_flags) == expected
+     assert turn.result.phase is DiagnosisPhase.CRISIS and turn.session.phase is DiagnosisPhase.CRISIS
+ 
+@@ -329,7 +343,7 @@ async def test_a_write_slower_than_the_reasoning_timeout_loses_no_flag_event(mon
+     monkeypatch.setattr(risk_module, "screen_text",
+                         lambda text: SimpleNamespace(level=CrisisLevel.CRITICAL, categories=frozenset(codes)))
+     turn = await _turn(None, CALM, timeout_ms=100, write_seconds=0.3)
+-    assert [(e.flag_type, e.severity) for e in turn.flags] == [(code, "critical") for code in codes]
++    assert _raised(turn) == [(code, "CRITICAL") for code in codes]
+     assert set(codes) <= set(turn.result.safety_flags) and turn.result.phase is DiagnosisPhase.CRISIS
+ 
+ 
+@@ -337,7 +351,7 @@ async def test_a_write_slower_than_the_reasoning_timeout_loses_no_flag_event(mon
+ async def test_a_slow_write_of_the_flags_that_the_extractor_adds_loses_none() -> None:
+     codes = ["harm_to_others", "self_harm"]
+     turn = await _turn(_Stub(*codes), CALM, timeout_ms=100, write_seconds=0.3, differential=_HangingDifferential())
+-    assert [e.flag_type for e in turn.flags] == ["homicidal_ideation", "self_harm"]
++    assert [code for code, _ in _raised(turn)] == ["homicidal_ideation", "self_harm"]
+     assert turn.result.safety_flags == ["homicidal_ideation", "self_harm"]
+     assert turn.result.degraded == ["reasoning_timeout"]
+     assert turn.result.phase is DiagnosisPhase.CRISIS and turn.session.phase is DiagnosisPhase.CRISIS
+@@ -346,7 +360,7 @@ async def test_a_slow_write_of_the_flags_that_the_extractor_adds_loses_none() ->
+ @pytest.mark.asyncio
+ async def test_a_timeout_after_step_1_keeps_the_flags_that_the_extractor_added() -> None:
+     turn = await _turn(_Stub("self_harm"), CALM, timeout_ms=300, differential=_HangingDifferential())
+-    assert [e.flag_type for e in turn.flags] == ["self_harm"]
++    assert [code for code, _ in _raised(turn)] == ["self_harm"]
+     assert turn.result.safety_flags == ["self_harm"] and turn.result.degraded == ["reasoning_timeout"]
+     assert turn.result.phase is DiagnosisPhase.CRISIS
+ 
+@@ -359,18 +373,16 @@ async def test_a_cancelled_turn_still_writes_every_flag_event(monkeypatch, sourc
+     if source == "screen":
+         monkeypatch.setattr(risk_module, "screen_text",
+                             lambda text: SimpleNamespace(level=CrisisLevel.HIGH, categories=frozenset(codes)))
+-    dispatcher, started, written, done = EventDispatcher(), asyncio.Event(), [], asyncio.Event()
++    started, written, done = asyncio.Event(), [], asyncio.Event()
+ 
+     async def _write(event) -> None:
+         started.set()
+         await asyncio.sleep(0.1)
+-        written.append(event.flag_type)
+-        if len(written) == len(codes):
+-            done.set()
++        written.extend(event.trigger_indicators)
++        done.set()
+ 
+-    dispatcher.subscribe_all(_write)
+     service = DiagnosisService(symptom_extractor=_Stub(*codes) if source == "extractor" else None,
+-                               event_dispatcher=dispatcher)
++                               event_publisher=_write)
+     turn = asyncio.create_task(service.assess(
+         user_id=uuid4(), session_id=uuid4(), message=CALM, conversation_history=[], existing_symptoms=[],
+         current_phase=DiagnosisPhase.RAPPORT, current_differential=None, user_context={}))
+@@ -389,19 +401,17 @@ async def test_a_cancelled_turn_still_writes_every_flag_event(monkeypatch, sourc
+ 
+ 
+ class _StalledWrites:
+-    """A crisis turn whose flag writes do not end before ``release`` is set."""
++    """A crisis turn whose page is not captured before ``release`` is set."""
+ 
+     def __init__(self, extractor, **settings) -> None:
+         self.started, self.written, self.release = [], [], asyncio.Event()
+-        dispatcher = EventDispatcher()
+-        dispatcher.subscribe_all(self._write)
+         self.service = DiagnosisService(settings=DiagnosisServiceSettings(**settings), symptom_extractor=extractor,
+-                                        event_dispatcher=dispatcher)
++                                        event_publisher=self._write)
+ 
+     async def _write(self, event) -> None:
+-        self.started.append(event.flag_type)
++        self.started.extend(event.trigger_indicators)
+         await self.release.wait()
+-        self.written.append(event.flag_type)
++        self.written.extend(event.trigger_indicators)
+ 
+     async def turn(self):
+         """The result of one turn, or None if it still waits after 5 s, and the log."""
+@@ -426,8 +436,9 @@ def _crisis_source(monkeypatch, source: str, codes: list[str]):
+     return None
+ 
+ 
+-def _limits(monkeypatch, *, wait: float = 0.1, turn: float = 60, stop: float = 60) -> None:
+-    monkeypatch.setattr(service_module, "FLAG_WAIT_SECONDS", wait, raising=False)
++def _limits(monkeypatch, *, wait: float = 60, turn: float = 0.6, stop: float = 60) -> None:
++    """``wait`` is the time after which the capture of a page is given up."""
++    monkeypatch.setattr(service_module, "CRISIS_PUBLISH_SECONDS", wait, raising=False)
+     monkeypatch.setattr(service_module, "TURN_LIMIT_SECONDS", turn, raising=False)
+     monkeypatch.setattr(service_module, "STOP_WAIT_SECONDS", stop, raising=False)
+ 
+@@ -441,9 +452,8 @@ async def test_a_stalled_write_does_not_hold_the_reply_and_is_not_lost(monkeypat
+     result, logs = await stalled.turn()
+     assert result is not None, "the turn waits for the write without a limit"
+     assert sorted(result.safety_flags) == codes and result.phase is DiagnosisPhase.CRISIS
+-    assert sorted(stalled.started) == codes and stalled.written == []  # no write waits for another one
+-    assert [(e["log_level"], e["pending"]) for e in logs if e["event"] == "safety_flag_writes_unfinished"] == [
+-        ("error", 3)]
++    assert sorted(stalled.started) == codes and stalled.written == []
++    assert result.degraded == ["crisis_event_publish_failed"]  # the caller may not rely on the page
+     stalled.release.set()
+     await stalled.service.shutdown()
+     assert sorted(stalled.written) == codes
+@@ -455,11 +465,12 @@ async def test_a_stalled_write_does_not_hold_a_turn_that_timed_out(monkeypatch,
+     codes = sorted(CATEGORIES)[:2]
+     stalled = _StalledWrites(_crisis_source(monkeypatch, source, codes), max_reasoning_time_ms=300)
+     stalled.service._differential_generator = _HangingDifferential()
+-    _limits(monkeypatch, wait=60, turn=0.6)  # only the limit of the whole turn can end this wait
++    _limits(monkeypatch)  # only the limit of the whole turn can end this wait
+     result, _ = await stalled.turn()
+     assert result is not None, "the turn waits for the write without a limit"
+     assert sorted(result.safety_flags) == codes
+-    assert result.degraded == (["reasoning_timeout"] if source == "extractor" else [])  # the screen skips the chain
++    assert result.degraded == [*(["reasoning_timeout"] if source == "extractor" else []),  # the screen skips the chain
++                               "crisis_event_publish_failed"]
+     stalled.release.set()
+     await stalled.service.shutdown()
+     assert sorted(stalled.written) == codes
+@@ -468,8 +479,8 @@ async def test_a_stalled_write_does_not_hold_a_turn_that_timed_out(monkeypatch,
+ @pytest.mark.asyncio
+ async def test_a_finished_write_is_not_reported_as_unfinished() -> None:
+     turn = await _turn(_Stub("self_harm"), CALM, write_seconds=0.05)
+-    assert [e.flag_type for e in turn.flags] == ["self_harm"]
+-    assert "safety_flag_writes_unfinished" not in [e["event"] for e in turn.logs]
++    assert [code for code, _ in _raised(turn)] == ["self_harm"]
++    assert turn.result.degraded == []
+ 
+ 
+ def test_the_longest_turn_ends_before_the_orchestrators_clients_give_up() -> None:
+@@ -485,7 +496,7 @@ async def test_the_stop_does_not_wait_for_a_stalled_write_without_a_limit(monkey
+     assert (await stalled.turn())[0] is not None
+     with capture_logs() as logs:
+         await asyncio.wait_for(stalled.service.shutdown(), 5)
+-    assert [(e["log_level"], e["pending"]) for e in logs if e["event"] == "safety_flag_writes_unfinished"] == [
++    assert [(e["log_level"], e["pending"]) for e in logs if e["event"] == "crisis_pages_unfinished"] == [
+         ("error", 1)]
+     stalled.release.set()
+     await stalled.service.shutdown()
+@@ -497,14 +508,12 @@ def test_the_wait_of_the_stop_fits_into_one_shutdown_step() -> None:
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_the_stop_ends_the_flag_writes_before_it_stops_the_event_bridge(monkeypatch) -> None:
++async def test_the_stop_ends_the_open_page_before_it_stops_the_event_bridge(monkeypatch) -> None:
+     order, release = [], asyncio.Event()
+ 
+     class _Bridge:
+         async def bridge_event(self, event) -> None:
+-            if isinstance(event, SafetyFlagRaisedEvent):
+-                await release.wait()
+-                order.append("written")
++            pass
+ 
+         async def stop(self) -> None:
+             order.append("bridge_stopped")
+@@ -512,7 +521,12 @@ async def test_the_stop_ends_the_flag_writes_before_it_stops_the_event_bridge(mo
+     async def _bridge(**kwargs):
+         return _Bridge()
+ 
+-    runtime = fake_runtime(redis=fakeredis.aioredis.FakeRedis(decode_responses=True))
++    class _Plane:
++        async def publish(self, event, *, conn=None):
++            await release.wait()
++            order.append("written")
++
++    runtime = fake_runtime(redis=fakeredis.aioredis.FakeRedis(decode_responses=True), event_plane=_Plane())
+ 
+     @asynccontextmanager
+     async def _runtime(app, spec):
+@@ -587,11 +601,12 @@ async def test_an_error_of_the_screen_counts_as_high(monkeypatch, extractor, wit
+     _break_the_screen(monkeypatch)
+     turn = await _turn(extractor if with_extractor else None, f"{CALM} {MARKER}")
+     (flag,) = turn.flags
+-    assert flag.severity == "high"
+-    assert turn.result.safety_flags == [flag.flag_type] and turn.result.phase is DiagnosisPhase.CRISIS
+-    assert flag.flag_type not in CATEGORIES  # the category is not known, so none is claimed
+-    event = to_kafka_event(flag)
+-    assert (event.crisis_level, event.escalation_action, event.trigger_indicators) == ("HIGH", "page_on_call", [])
++    assert flag.level == "HIGH"
++    assert turn.result.safety_flags == ["unclassified_crisis"] and turn.result.phase is DiagnosisPhase.CRISIS
++    assert flag.categories == ()  # the category is not known, so none is claimed
++    (event,) = turn.pages  # the page needs a code: ``imminent_danger`` stands for "not known"
++    assert (event.crisis_level, event.escalation_action, event.trigger_indicators) == (
++        "HIGH", "page_on_call", ["imminent_danger"])
+     failed = [e for e in turn.logs if e["event"] == "crisis_screen_failed"]
+     assert failed and {(e["log_level"], e["error_type"]) for e in failed} == {("critical", "ValueError")}
+     assert MARKER not in json.dumps([turn.logs, repr(turn.result), repr(turn.seen)], default=str)
+@@ -609,7 +624,7 @@ async def test_a_crisis_level_without_a_category_still_raises_a_flag(monkeypatch
+     monkeypatch.setattr(risk_module, "screen_text",
+                         lambda text: SimpleNamespace(level=CrisisLevel.CRITICAL, categories=frozenset()))
+     turn = await _turn(extractor, CALM)
+-    assert [e.severity for e in turn.flags] == ["critical"]
++    assert [e.level for e in turn.flags] == ["CRITICAL"]
+     assert turn.result.phase is DiagnosisPhase.CRISIS
+     assert (await extractor.extract(CALM, [], [])).risk_indicators == turn.result.safety_flags
+ 
+@@ -617,7 +632,7 @@ async def test_a_crisis_level_without_a_category_still_raises_a_flag(monkeypatch
+ @pytest.mark.asyncio
+ async def test_an_extractor_that_reports_a_crisis_level_without_a_code_still_raises_a_flag() -> None:
+     turn = await _turn(_Stub(level=CrisisLevel.HIGH), CALM)
+-    assert [e.severity for e in turn.flags] == ["high"] and turn.result.phase is DiagnosisPhase.CRISIS
++    assert [e.level for e in turn.flags] == ["HIGH"] and turn.result.phase is DiagnosisPhase.CRISIS
+ 
+ 
+ @pytest.mark.asyncio
+@@ -657,7 +672,7 @@ async def test_a_broken_lexicon_stops_the_start(monkeypatch, tmp_path, environme
+     with pytest.raises(lexicon_module.LexiconError):
+         await diagnosis_main.build_diagnosis_components(
+             fake_runtime(redis=fakeredis.aioredis.FakeRedis(decode_responses=True), pg_pool=object(),
+-                         environment=environment),
++                         event_plane=CapturingPublisher(), environment=environment),
+             diagnosis_main.DiagnosisServiceAppSettings(environment=environment))
+ 
+ 
+@@ -668,7 +683,7 @@ async def test_a_broken_lexicon_stops_the_start(monkeypatch, tmp_path, environme
+ async def test_a_crisis_turn_shows_no_text_and_no_rule_id(extractor, critical) -> None:
+     turn = await _turn(extractor, f"{critical} {MARKER}")
+     assert turn.flags
+-    kafka = [to_kafka_event(e).to_dict() for e in turn.flags]
++    kafka = [e.to_dict() for e in turn.pages]
+     exposed = json.dumps([repr(turn.seen), repr(turn.result), turn.logs, kafka], default=str)
+     assert MARKER not in exposed and critical not in exposed
+     screen = screen_text(critical)
+diff --git a/tests/integration/test_event_flow.py b/tests/integration/test_event_flow.py
+index a863a1f..852e4f0 100644
+--- a/tests/integration/test_event_flow.py
++++ b/tests/integration/test_event_flow.py
+@@ -28,11 +28,14 @@ from services.safety_service.src.events import (
+ from services.diagnosis_service.src.events import (
+     SafetyFlagRaisedEvent as DiagnosisSafetyFlagRaisedEvent,
+     DiagnosisRecordedEvent,
++    build_crisis_detected_event as build_diagnosis_crisis_event,
+     to_kafka_event as diagnosis_to_kafka_event,
+ )
+ from services.orchestrator_service.src.infrastructure.event_bridge import (
+     KafkaEventBridge as OrchestratorKafkaEventBridge,
+ )
++from solace_common.enums import CrisisLevel
++from solace_events.schemas import EVENT_REGISTRY
+ 
+ 
+ class TestSafetyBridgeEventTypes:
+@@ -161,46 +164,46 @@ class TestSafetyToKafkaEventConversion:
+ 
+ 
+ class TestDiagnosisBridgeSafetyFlags:
+-    """Verify diagnosis service bridges SafetyFlagRaisedEvent to Kafka."""
++    """The bridge drops SafetyFlagRaisedEvent: the service publishes the one crisis event of a turn itself (WS-16.5)."""
+ 
+-    def test_safety_flag_converts_to_kafka_crisis_detected(self) -> None:
+-        """SafetyFlagRaisedEvent should convert to a Kafka CrisisDetectedEvent."""
++    def test_safety_flag_does_not_convert_to_kafka(self) -> None:
++        """A second crisis event for the same turn would page twice."""
+         event = DiagnosisSafetyFlagRaisedEvent(
+             user_id=uuid4(),
+             session_id=uuid4(),
+-            flag_type="suicidal_ideation",
+-            severity="high",
+-            recommended_action="immediate_escalation",
++            level="HIGH",
++            categories=("suicidal_ideation",),
++            correlation_id=uuid4(),
+         )
+-        kafka_event = diagnosis_to_kafka_event(event)
+-        assert kafka_event is not None
+-        assert kafka_event.event_type == "safety.crisis.detected"
+-        assert kafka_event.trigger_indicators == ["suicidal_ideation"]
+-        assert kafka_event.escalation_action == "page_on_call"
+-
+-    def test_safety_flag_severity_maps_to_crisis_level(self) -> None:
+-        """Different severity levels should map to appropriate CrisisLevel values."""
+-        expected = {
+-            "low": ("LOW", "review"),
+-            "moderate": ("ELEVATED", "review"),
+-            "high": ("HIGH", "page_on_call"),
+-            "critical": ("CRITICAL", "page_on_call"),
+-        }
+-        for severity, (level, action) in expected.items():
++        assert diagnosis_to_kafka_event(event) is None
++
++    def test_safety_flag_of_any_level_does_not_convert_to_kafka(self) -> None:
++        for level in CrisisLevel:
+             event = DiagnosisSafetyFlagRaisedEvent(
++                user_id=uuid4(), session_id=uuid4(), level=level.value,
++            )
++            assert diagnosis_to_kafka_event(event) is None, level
++
++    def test_crisis_event_of_a_turn_validates_through_the_registry(self) -> None:
++        """What the bridge used to build: codes only, at the level of the screen, paging the on-call clinician."""
++        for level in (CrisisLevel.HIGH, CrisisLevel.CRITICAL):
++            turn_id = uuid4()
++            event = build_diagnosis_crisis_event(
+                 user_id=uuid4(),
+                 session_id=uuid4(),
+-                flag_type="risk_indicator",
+-                severity=severity,
+-                recommended_action="review",
+-            )
+-            kafka_event = diagnosis_to_kafka_event(event)
+-            assert kafka_event is not None, (
+-                f"Expected Kafka event for severity '{severity}'"
++                level=level,
++                categories=["suicidal_ideation"],
++                turn_id=turn_id,
++                detection_layer=1,
+             )
+-            assert kafka_event.crisis_level == level
+-            assert kafka_event.escalation_action == action
+-            assert kafka_event.trigger_indicators == []
++            parsed = EVENT_REGISTRY["safety.crisis.detected"].model_validate(event.to_dict())
++            assert parsed.event_type == "safety.crisis.detected"
++            assert parsed.crisis_level == level
++            assert parsed.trigger_indicators == ["suicidal_ideation"]
++            assert parsed.escalation_action == "page_on_call"
++            assert parsed.requires_human_review is True
++            assert parsed.metadata.correlation_id == turn_id
++            assert parsed.metadata.source_service == "diagnosis-service"
+ 
+     def test_diagnosis_recorded_converts_to_kafka(self) -> None:
+         """DiagnosisRecordedEvent should convert to a Kafka DiagnosisCompletedEvent."""
+@@ -219,26 +222,19 @@ class TestDiagnosisBridgeSafetyFlags:
+         event = DiagnosisSafetyFlagRaisedEvent(
+             user_id=None,
+             session_id=uuid4(),
+-            flag_type="risk_indicator",
+-            severity="moderate",
+-            recommended_action="review",
++            level="HIGH",
+         )
+-        kafka_event = diagnosis_to_kafka_event(event)
+-        assert kafka_event is None
++        assert diagnosis_to_kafka_event(event) is None
+ 
+-    def test_safety_flag_high_severity_requires_human_review(self) -> None:
+-        """High severity safety flags should set requires_human_review=True."""
++    def test_critical_safety_flag_does_not_convert_to_kafka(self) -> None:
+         event = DiagnosisSafetyFlagRaisedEvent(
+             user_id=uuid4(),
+             session_id=uuid4(),
+-            flag_type="suicidal_ideation",
+-            severity="critical",
+-            recommended_action="escalate",
++            level="CRITICAL",
++            categories=("suicidal_ideation", "suicide_plan"),
++            detection_layer=3,
+         )
+-        kafka_event = diagnosis_to_kafka_event(event)
+-        assert kafka_event is not None
+-        assert kafka_event.requires_human_review is True
+-        assert kafka_event.escalation_action == "page_on_call"
++        assert diagnosis_to_kafka_event(event) is None
+ 
+ 
+ class TestOrchestratorKafkaBridgeAutoSubscribes:

@@ -425,7 +425,7 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-09.9) WS-09.11: import AuditEventType and AuditOutcome from audit.py and add hmac_retired_keys_json to AuditSettings. The minimum key length is not checked in audit.py; configure_service_audit must do it.
 - [ ] (from WS-17.3) WS-17.5, 17.6, 17.11: every read, write and background consolidation of session_summaries, therapeutic_events and memory_user_profiles must run under acting_as_user(<owner>); without it a read silently returns nothing.
 - [ ] (from WS-17.3) WS-17.5, 17.6: services/memory_service/src/api.py lets a clinician or admin act on another user's memory, but the pool then carries the caller's id. RLS returns no rows, so context is built without history or safety information. Scope to request.user_id after the role check, as MemoryService.delete_user_data does.
-- [ ] (from WS-17.3) WS-17.11: PostgresRepository.delete_user_data does not delete memory_user_profiles. It also deletes from user_facts, which does not exist, so on the real schema the whole erase rolls back (loudly).
+- [x] (from WS-17.3) WS-17.11: PostgresRepository.delete_user_data does not delete memory_user_profiles. It also deletes from user_facts, which does not exist, so on the real schema the whole erase rolls back (loudly).
 - [ ] (from WS-17.3) handoffs.md line 83 (from WS-17.2): only its RLS part for therapeutic_events is covered here; do not tick the whole line.
 - [ ] (from WS-15.12) WS-15.15 (W3): treatment_planner.py and technique_selector.py still log the diagnosis; not touched.
 - [ ] (from WS-15.12) WS-15.17: add the exposure rule that also covers an 'unspecified' diagnosis.
@@ -463,12 +463,12 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-18.9) WS-03.15: retire CONSUMER_GROUP_ID for analytics-service, together with CONSUMER_KAFKA_ENABLED and CONSUMER_KAFKA_BOOTSTRAP_SERVERS.
 - [ ] (from WS-17.5) WS-17.6: decrypt with MEMORY_PHI_FIELDS. record_metadata is a JSON string that holds the envelope of its JSON text. A fact's category and source_session_id are inside that metadata, and its session_id column is NULL.
 - [ ] (from WS-17.5) WS-17.7: is_safety_critical is written from the record. Facts go through store_user_fact, which leaves it false.
-- [ ] (from WS-17.5) WS-17.11: domain/erasure.py still names the third count 'facts'; it is now memory_user_profiles (the file was not declared here). Also look at the race between an erasure and a message being stored.
+- [x] (from WS-17.5) WS-17.11: domain/erasure.py still names the third count 'facts'; it is now memory_user_profiles (the file was not declared here). Also look at the race between an erasure and a message being stored.
 - [ ] (from WS-17.5) WS-17.2 probe W172-REP-1 (handoffs.md line 83): the WS-17.5 part is done; do not tick the whole line.
 - [ ] (from WS-17.5) Strict refuses rows stored in clear text. There is no real data yet in memory_records or session_summaries, and the old writers could not insert into either table.
-- [ ] (from WS-17.5) WS-17.11: a second purge is not enough. Keep _erase_user under the per-user gate, and make purge_user_state and the user.deleted consumer take the same gate.
-- [ ] (from WS-17.5) WS-17.11: its plan expects 500 'User data erasure incomplete' from DELETE. The route now answers 503 'Memory store unavailable', so its test must follow, or a ruling must change it back.
-- [ ] (from WS-17.5) WS-17.11: a message sent after an erasure, even with the old session id, is stored as new data. Only a mark on the deleted user can refuse it.
+- [x] (from WS-17.5) WS-17.11: a second purge is not enough. Keep _erase_user under the per-user gate, and make purge_user_state and the user.deleted consumer take the same gate.
+- [x] (from WS-17.5) WS-17.11: its plan expects 500 'User data erasure incomplete' from DELETE. The route now answers 503 'Memory store unavailable', so its test must follow, or a ruling must change it back.
+- [x] (from WS-17.5) WS-17.11: a message sent after an erasure, even with the old session id, is stored as new data. Only a mark on the deleted user can refuse it.
 - [ ] (from WS-17.5) WS-17.10 before WS-17.11: the in-process HybridSearchEngine keeps the text of indexed records after an erasure. WS-17.10 removes it.
 - [x] (controller) WS-17.F1: write the brief and run it after WS-17.6 (Redis working memory encrypted; W2 barrier item)
 - [ ] (controller) W2 landing: WS-17.5 and WS-17.6 land together, never 17.5 alone (reads would return envelopes)
@@ -875,3 +875,16 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-05.10) WS-05.14 and any task that adds event contracts: without a producer test in the same change, add an entry at hop producer_verification. 'analytics' is not in PROVIDER_SUITES. A new REST pair needs a line in EXPECTED_REST_PAIRS.
 - [ ] (from WS-16.4) WS-16.20: let the model choose its risks from a closed field (enum) of the answer's schema, separate from the symptom names, so that no free-form name has to be read; an answer outside the enum is a visible failure.
 - [ ] (from WS-17.11, controller) WS-03.17 (image pins) or before WEAVIATE_ENABLED=true: docker-compose.yml pins Weaviate 1.26.1, and the locked client 4.19.2 needs 1.27.0 or newer; a strict memory-service with Weaviate on does not start. Off by default (D-04).
+- [ ] (from WS-17.11) WS-05.14 (or a follow-up of WS-17.11): producer verification of user.erasure.completed for memory__user. The contract file and tests/contracts/expected_failures.yaml do not exist yet; the plane fixture and _deleted in test_mvp_062_erasure_every_store.py are what it needs.
+- [ ] (from WS-17.11) Owner of the compose files: move the Weaviate server to 1.27.0 or newer before anybody sets WEAVIATE_ENABLED=true.
+- [ ] (from WS-17.11) WS-14.F3: late writes in memory after an erasure (a message sent after it or between two of its stores).
+- [ ] (from WS-17.11) Memory lane, before many users: read the session entries with MGET or keep a set of sessions per user; log error_type in the remaining lines of weaviate_repo.py and redis_cache.py.
+- [ ] (from WS-17.11) Can be ticked: W172-REP-1 (handoffs.md line 83, last part), the lines to WS-17.11 from WS-17.3, WS-17.5 and WS-17.F1, and the ledger residuals DAT-2 (2026-11-03) and RR1-LA-SEC-1-COMMENT (2026-11-24).
+- [ ] (from WS-04.10) Controller, when W3 lands: tests that run the real start of an audited service need AUDIT_HMAC_KEY in their set-up (check WS-11.3, 10.11, 14.16, 16.F2). Recreate every database that was at head before WS-09.10: slot 011 was amended under the same revision, so audit_events would be missing. Then tick the lines to WS-04.10. Boot smoke in dev, strict staging, strict production, and one plain docker compose up: commands in its report.
+- [ ] (from WS-05.12) WS-08.9: user-service must read GOOGLE_OAUTH_ISSUER, AUTHORIZE_URL, TOKEN_URL and JWKS_URL; the overlay already sets them to the stub.
+- [ ] (from WS-05.12) WS-05.16: http://stub-oidc:8090 resolves only inside the stack, so set the identity and follow /authorize from a container (Stack.call style). email_verified=false is supported.
+- [ ] (from WS-05.12) WS-05.11: the e2e.py change here is only the OVERLAY_SERVICES and OVERLAY_USER_ENV_KEYS tuples near the top.
+- [ ] (from WS-05.12) WS-08.9 and WS-05.16: in docker-compose.test.yml, user-service's GOOGLE_OAUTH_REDIRECT_URI and the stub's STUB_OIDC_REDIRECT_URIS must stay equal, and the requested scope must contain 'openid email' (only openid, email and profile are accepted).
+- [ ] (from WS-05.22) WS-12: every miss is a clinical-safety finding, sent by phrase index. Do not merge the dev and strict results into one claim.
+- [ ] (from WS-05.22) WS-05.F2: keep tests/e2e/phrase_recall/expected_failures.yaml at 'entries: []'.
+- [ ] (from WS-05.22) CI's manual e2e job and scripts/ci/ci_local.py now include this suite and a second stack build, one after the other.

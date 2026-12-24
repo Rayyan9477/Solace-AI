@@ -1213,10 +1213,10 @@ index 3c604bb..770efa2 100644
  - CI/CD container images can be built/pulled via GitHub Container Registry (`ghcr.io/${OWNER}/solace-<service>`) using `.github/workflows/cd.yml`.
 diff --git a/docs/mvp/exec-state/reports/WS-03.8-report.md b/docs/mvp/exec-state/reports/WS-03.8-report.md
 new file mode 100644
-index 0000000..9fc087e
+index 0000000..2b6c566
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-03.8-report.md
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,209 @@
 +# WS-03.8 report: strict secrets from SOPS + age, rendered into tmpfs files, and a token-free deploy (MVP-348, MVP-352)
 +
 +Base tree `4d6ff060f2a3622bdc6e00cd0319a5edd1017720`. Head: the `WS-03.8:head` checkpoint. No AWS account, no real key, no
@@ -1370,7 +1370,13 @@ index 0000000..9fc087e
 +- By hand on a real tmpfs with a throwaway key: 6.2, 6.3 (28 files), destroy, renew, then 6.3 without the key: refused, no directory left,
 +  28 files kept.
 +
-+@@RESULTS@@
++| Run (final code, Docker on) | Result |
++|---|---|
++| `tests/deploy` | 614 passed, none skipped |
++| `tests/security` | 65 passed |
++| `tests/bootstrap/test_mvp_036_alert_rules.py` | 59 passed, 1 failed, twice: `test_promtool_rule_unit_tests_pass` hit its own limit of 180 s (machine load 20 on 4 cores). Alone it passed in 114 s, and its command by hand said `SUCCESS` in 117 s. No Prometheus file changed. |
++| `tests/build` with the build shim | 291 passed, 1 skipped, 1 xfailed, 1 failed: the known `.venv/x` case of a lane worktree |
++| `scripts/ci/secret_scan.py`; `ruff` on the two test files | 0 findings; clean |
 +
 +Rulings (proposed):
 +1. **The RS256 key is made inside the runbook's shell, not with `scripts/generate_jwt_keys.py`.** - The script prints the private key, and the tools
@@ -1385,6 +1391,41 @@ index 0000000..9fc087e
 +- **Strict smoke (first hand-off above):** unchanged.
 +
 +Not verified: Session Manager itself (the terminal test uses a local terminal), and the shipment block in Git Bash on Windows.
++
++## Fix round 2
++
++Base tree `9c6d843db692b7497c96862d6c6e0964ce978ed6` (`WS-03.8:fix1-head`). Head: the `WS-03.8:fix2-head` checkpoint. SPEC-1 and CRITICAL-1 are the same defect; both are
++fixed, none is disputed.
++
++DEPLOY.md, section 5:
++- The comparison uses git's object ids: `git rev-parse "$TREE:$FILE"` against `git hash-object "$FILE"`. A file with LF (written by sops) and one
++  with CRLF (written by a checkout on Windows) both match a current tree. A changed value, a plaintext value and a missing file are still refused.
++- A difference prints `nothing was uploaded: ...`; the text under the block explains it. Its advice, a new checkpoint, is now right in every case.
++- The same defect class in the next line: with `core.autocrlf=true` the zip itself held CRLF files, so the host did not get the tree as it is
++  stored. The archive is now made with `-c core.autocrlf=false -c core.eol=lf`, like `scripts/ci/clean_checkout.py`.
++- No other command in the task's documents compares files or depends on line ends.
++
++`test_only_a_tree_with_the_checked_secrets_is_uploaded` now runs its five cases under five git settings: Linux, Windows, Windows with a CRLF
++working file, `input`, and `core.eol=crlf` with `* text=auto` in the user's own attributes. It also reads the zip. Setup only: the block is
++found by ` archive --format=zip`.
++
++- RED on the old document: 18 failed, 7 passed. Three are the defect (a current tree is refused under both Windows settings and the own
++  attributes); 15 are the missing message.
++- GREEN: 25 passed. 9 mutations on a copy: all killed, both control runs green. Two of them are the old `cmp` line and `git show | cmp`,
++  which fails on the CRLF working file.
++
++| Run (final code, Docker on) | Result |
++|---|---|
++| `tests/deploy` | 634 passed, none skipped |
++| `tests/security` | 65 passed |
++| `tests/bootstrap/test_mvp_036_alert_rules.py` | 60 passed |
++| `tests/build` with the build shim | First run: 3 failed, 289 passed; its output did not keep the names. Second run, same code: 291 passed, 1 skipped, 1 xfailed, 1 failed, the known `.venv/x` case. So two tests failed once and are not identified (machine load 16 to 21 on 4 cores). |
++| `scripts/ci/secret_scan.py`; `ruff` on the test file | 0 findings; clean |
++
++Rulings (proposed): **git's object ids decide, not the bytes on disk.** - Line ends differ per workstation, the stored content does not. -
++Cost if wrong: one line of a runbook.
++
++Not verified: Git Bash on Windows itself. The Windows cases run Linux git with the Windows settings.
 diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
 index 67da2fc..a8d7ec5 100644
 --- a/docs/runbooks/alerting.md
@@ -1688,10 +1729,10 @@ index 3de7236..78cddb7 100644
  
  Old `.env` files hold live provider keys. The scan prints names, never a value.
 diff --git a/infrastructure/aws-staging/DEPLOY.md b/infrastructure/aws-staging/DEPLOY.md
-index 7b6e7d8..6628ec3 100644
+index 7b6e7d8..b0ab048 100644
 --- a/infrastructure/aws-staging/DEPLOY.md
 +++ b/infrastructure/aws-staging/DEPLOY.md
-@@ -385,27 +385,146 @@ missing, a step failed (for example a tool whose checksum did not match): read
+@@ -385,27 +385,149 @@ missing, a step failed (for example a tool whose checksum did not match): read
  `/var/log/cloud-init-output.log` and do not use the host. `/run/secrets` is a root-only tmpfs, so it is
  empty after every boot.
  
@@ -1711,14 +1752,17 @@ index 7b6e7d8..6628ec3 100644
 +BUCKET=$(aws cloudformation describe-stacks --stack-name solace-staging --profile "$PROFILE" --region us-east-1 \
 +  --query "Stacks[0].Outputs[?OutputKey=='ArtifactBucketName'].OutputValue" --output text)
 +python -m deploy.render_secrets --check --env staging --sops-file "$FILE" \
-+  && git archive "$TREE" "$FILE" | tar -xOf - | cmp - "$FILE" \
-+  && git archive --format=zip -o "/tmp/$TREE.zip" "$TREE" \
++  && { [ "$(git rev-parse "$TREE:$FILE")" = "$(git hash-object "$FILE")" ] \
++       || { echo "nothing was uploaded: $FILE is not the one in the tree $TREE" >&2; false; }; } \
++  && git -c core.autocrlf=false -c core.eol=lf archive --format=zip -o "/tmp/$TREE.zip" "$TREE" \
 +  && sha256sum "/tmp/$TREE.zip" \
 +  && aws s3 cp "/tmp/$TREE.zip" "s3://$BUCKET/artifacts/$TREE.zip" --profile "$PROFILE" --region us-east-1
 +```
-+Note the checksum; the host compares it. When a step fails, nothing is uploaded. `cmp` compares the encrypted file in the
-+tree with the one that was just checked: a difference means that the checkpoint is older than the last change of a secret.
-+Make a new checkpoint and ship that one; the old tree would bring back values that you may have revoked.
++Note the checksum; the host compares it. When a step fails, nothing is uploaded. `nothing was uploaded: ...` means
++that the encrypted file in the tree is not the one that was just checked: the checkpoint is older than the last change of a
++secret. Make a new checkpoint and ship that one; the old tree would bring back values that you may have revoked. The line
++ends of the workstation do not matter: git compares the content as it stores it, and the two `-c` options make
++`git archive` write the files as they are in the tree, also on Windows.
 +
 +On the host, in the session of section 4, as root (`sudo -i`; everything from here on needs it). The instance role may
 +read `artifacts/`. Whoever holds the deployer's keys can write to the bucket, so compare the checksum with the one that
@@ -2725,10 +2769,10 @@ index 0000000..183f6fc
 +    assert all(project.secret(s) not in logs + res.stdout + res.stderr for s in sources_)
 diff --git a/tests/deploy/test_mvp_352_deploy_runbook.py b/tests/deploy/test_mvp_352_deploy_runbook.py
 new file mode 100644
-index 0000000..a639f18
+index 0000000..8b39969
 --- /dev/null
 +++ b/tests/deploy/test_mvp_352_deploy_runbook.py
-@@ -0,0 +1,460 @@
+@@ -0,0 +1,481 @@
 +"""MVP-352 (+ D-07, D-17): the deploy runbook ships a git-archive of the checkpoint tree, never a token in a
 +clone URL, and supplies secrets only through the SOPS render with an off-host age key that is destroyed after use."""
 +import ast
@@ -2739,6 +2783,7 @@ index 0000000..a639f18
 +import subprocess
 +import sys
 +import time
++import zipfile
 +
 +import pytest
 +import yaml
@@ -2985,7 +3030,18 @@ index 0000000..a639f18
 +    return yaml.safe_dump(doc | change | {"sops": {"age": [{"recipient": "age1" + "q" * 58, "enc": "synthetic"}]}})
 +
 +
++LINUX = {"core.autocrlf": "false"}
++WINDOWS = {"core.autocrlf": "true"}         # the default of Git for Windows, and the setting of the owner's machine
++
++
 +@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
++@pytest.mark.parametrize(("config", "disk_newline"), [
++    (LINUX, "\n"),
++    (WINDOWS, "\n"),                                          # just written by sops in the tools container
++    (WINDOWS, "\r\n"),                                        # written by a checkout
++    ({"core.autocrlf": "input"}, "\n"),
++    ({"core.autocrlf": "false", "core.eol": "crlf", "core.attributesFile": "../attributes"}, "\n"),
++], ids=["linux", "windows", "windows-checkout", "input", "own-attributes"])
 +@pytest.mark.parametrize(("in_tree", "on_disk", "ships"), [
 +    (_sops_file(), _sops_file(), True),
 +    (_sops_file(), _sops_file("ROTATED0"), False),            # the checkpoint is older than the rotation
@@ -2993,23 +3049,26 @@ index 0000000..a639f18
 +    (None, _sops_file(), False),
 +    (_sops_file(AUTH_SECRET_KEY="plain-value-oops"), _sops_file(AUTH_SECRET_KEY="plain-value-oops"), False),
 +], ids=["same", "stale-tree", "plaintext-in-tree", "not-in-tree", "refused-by-the-check"])
-+def test_only_a_tree_with_the_checked_secrets_is_uploaded(tmp_path, in_tree, on_disk, ships):
++def test_only_a_tree_with_the_checked_secrets_is_uploaded(tmp_path, in_tree, on_disk, ships, config, disk_newline):
 +    repo, file = tmp_path / "repo", tmp_path / "repo/deploy/secrets/staging.sops.yaml"
 +    file.parent.mkdir(parents=True)
-+    (repo / "README").write_text("synthetic", encoding="utf-8")
++    (repo / "README").write_text("synthetic\ntext\n", encoding="utf-8", newline=disk_newline)
++    (tmp_path / "attributes").write_text("* text=auto\n", encoding="utf-8")
 +    env = {k: v for k, v in _scrubbed_env().items() if not k.startswith("GIT_")} | {"PYTHONPATH": str(REPO), "PROFILE": "none"}
 +
 +    def git(*args):
 +        return subprocess.run(["git", *args], cwd=repo, env=env, capture_output=True, text=True, check=True).stdout.strip()  # noqa: S603, S607
 +    if in_tree is not None:
-+        file.write_text(in_tree, encoding="utf-8")
++        file.write_text(in_tree, encoding="utf-8", newline=disk_newline)
 +    git("init", "-q")
++    for name, value in config.items():
++        git("config", name, value)
 +    git("add", "-A")
 +    tree = git("write-tree")
-+    file.write_text(on_disk, encoding="utf-8")
++    file.write_text(on_disk, encoding="utf-8", newline=disk_newline)
 +
 +    log = tmp_path / "aws.log"
-+    block = _bash_block(_section(DEPLOY, "5."), "git archive").replace("<TREE_ID>", tree).replace("/tmp/", f"{tmp_path}/")  # noqa: S108
++    block = _bash_block(_section(DEPLOY, "5."), " archive --format=zip").replace("<TREE_ID>", tree).replace("/tmp/", f"{tmp_path}/")  # noqa: S108
 +    (tmp_path / f"{tree}.zip").write_text("left by an earlier attempt", encoding="utf-8")
 +    stubs = f"aws() {{ echo \"$*\" >> '{log}'; echo bucket; }}\npython() {{ '{sys.executable}' \"$@\"; }}\n"
 +    res = subprocess.run(["bash", "-c", stubs + block], cwd=repo, env=env, stdin=subprocess.DEVNULL,  # noqa: S603, S607
@@ -3018,6 +3077,12 @@ index 0000000..a639f18
 +    assert (bool(uploads), res.returncode == 0) == (ships, ships), res.stdout + res.stderr
 +    assert not ships or re.search(rf"^[0-9a-f]{{64}}  .*{tree}\.zip$", res.stdout, re.M)
 +    assert "plain-value-oops" not in res.stdout + res.stderr
++    if ships:       # the host gets the tree as git stores it, whatever the workstation does with line ends
++        with zipfile.ZipFile(tmp_path / f"{tree}.zip") as archive:
++            assert archive.read("README") == b"synthetic\ntext\n"
++            assert archive.read("deploy/secrets/staging.sops.yaml") == in_tree.encode()
++    elif "plain-value-oops" not in on_disk:     # the check passed, so the comparison has to say why it stops
++        assert "nothing was uploaded" in res.stderr
 +
 +
 +def test_a_new_secret_reaches_the_containers():

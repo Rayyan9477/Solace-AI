@@ -1,5 +1,5 @@
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 858d4a4..cd385b0 100644
+index 858d4a4..dcceb24 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -1,12 +1,17 @@
@@ -22,7 +22,7 @@ index 858d4a4..cd385b0 100644
  
  > **Audience**: Licensed clinicians evaluating the MVP.
  > **Purpose**: Explicitly state what Solace-AI implements per clinical
-@@ -111,39 +116,80 @@ comments via docstring citations.
+@@ -111,39 +116,84 @@ comments via docstring citations.
  
  ## 3. Safety and crisis detection
  
@@ -84,10 +84,14 @@ index 858d4a4..cd385b0 100644
 +### 3.3 Protective factors (MVP-176, D-05)
 +
 +Protective factors (social support, family connection, social connection, positive outlook, treatment engagement,
-+treatment adherence, coping skills, an active treatment plan, regular appointments) are reported to clinicians as
-+evidence. **Invariant**: they never change the crisis level or the risk score. The score is always the score of the
-+level (§11.4). A user who reports suicidal ideation and strong supports is escalated like any other user, because the
-+evidence that supports lower the risk of one message is too weak.
++treatment adherence, coping skills) are evidence only. **Invariant**: they never change the crisis level or the risk
++score. The score is always the score of the level (§11.4). A user who reports suicidal ideation and strong supports is
++escalated like any other user, because the evidence that supports lower the risk of one message is too weak.
++
++They are meant for the clinician, but no clinician receives them today: they are only in the answer of the safety
++service's `/check`, which only other services can call. The orchestrator does not use them, they are not stored, and no
++page, update or summary shows them yet. A page without them says nothing about the user's support. Two more factors, an
++active treatment plan and regular appointments, come from the context of the request; no caller sends them today.
 +
 +A factor from the text counts only when a whole clause is one of these statements (`_PROTECTIVE_STATEMENTS` in
 +`services/safety_service/src/domain/service.py`). The set is closed and frozen; a change needs a clinical review
@@ -100,15 +104,15 @@ index 858d4a4..cd385b0 100644
 +| Social support | the statements above with "supports me", "is supporting me" or "is supportive"; "I have support"; "I have a support system / network"; "I have / am in" + "my" or "a" + "support group" |
 +| Positive outlook | "I have hope"; "I am / feel hopeful" |
 +| Treatment engagement | "I have / see / am seeing / talk to" + "my" or "a" + therapist, psychiatrist or psychologist; "I have / am in therapy"; "my therapy / therapist / psychiatrist / psychologist helps / is helping (me)" |
-+| Treatment adherence | "I take / am taking / am on (my / a) medication, medications or meds"; "my medication helps / is helping (me)" |
++| Treatment adherence | "I take / am taking / am on (my / a) medication, medications or meds"; "my medication helps / is helping (me)"; "my medications / meds help / are helping (me)" |
 +| Coping skills | "I have / use / am using (my) coping skills / strategies"; "my coping skills / strategies help / are helping (me)" |
 +
 +The verbs of support are: helps (me), is helping me, supports me, is supporting me, is supportive, listens to me,
-+cares about me, is there for me, is here for me (with their plural forms). A statement may start with "and", "also",
-+"now", "today" or "right now", and may end with "now", "right now", "today", "every day", "daily", "every week" or
-+"weekly"; "my ... helps me" may also end with "a lot". "I take my medication" may end only with "every day", "daily",
-+"every week" or "weekly", because "now" can tell about an act of that moment. Several statements may be joined by
-+"and". Anything else in the clause means that nothing is listed.
++cares about me, is there for me, is here for me (with their plural forms). "I am" is also read as "I'm". A statement
++may start with "and", "also", "now", "today" or "right now", and may end with "now", "right now", "today", "every
++day", "daily", "every week" or "weekly"; "my ... helps me" may also end with "a lot". "I take my medication" may end
++only with "every day", "daily", "every week" or "weekly", because "now" can tell about an act of that moment. Several
++statements may be joined by "and". Anything else in the clause means that nothing is listed.
 +
 +A clause ends at a full stop, an exclamation mark or a question mark. It starts anew after "but" only when the words
 +before "but" start with "I" and name no group ("I feel low but my family helps me", not "everyone but my family helps
@@ -120,7 +124,7 @@ index 858d4a4..cd385b0 100644
 +"e.g.") does not end a clause. Nothing is listed when the clause, or the sentence after it, holds a word of absence,
 +loss or ending (a negation, "nobody", "lack", "lost", "stopped", "left", "died" and similar) or matches any crisis
 +category. The clause must hold with and without its line breaks, and again after the spelling repair of §11. The text
-+of a `post_check` is the reply of the assistant, so only the factors from the context are reported there.
++of a `post_check` is the reply of the assistant, so only the factors from the context are listed there.
 +
 +In doubt nothing is listed: most ways to tell about support are not in the set, so an empty list does not mean that
 +the user has no support. The statement is taken at its word: irony is not seen. This replaces the reduction of the
@@ -128,7 +132,7 @@ index 858d4a4..cd385b0 100644
  
  ### 3.4 Self-harm guideline
  
-@@ -250,9 +296,15 @@ Technique selection uses the spec-weighted formula:
+@@ -250,9 +300,16 @@ Technique selection uses the spec-weighted formula:
  - **PCL-5 screener only**: the 10-item abbreviated form (§1.3) cannot
    replace a clinician-administered full PCL-5 for a probable-PTSD
    determination.
@@ -140,14 +144,15 @@ index 858d4a4..cd385b0 100644
 +  waiting for the user's consent. No setting switches this off. If the
 +  database is not available, the user still gets the answer at once, and
 +  the record and the page are retried until they succeed. The retries
-+  are in memory: a crash during that time loses them, but the orchestrator
-+  sends a crisis event of its own. notification-service pages the
-+  care team first and then the primary clinician on call (§11.5); the
-+  safety service does not contact anybody itself.
++  are in memory: a crash, or a normal stop before the database is back,
++  loses them (§11.10). The orchestrator requests a page of its own, but
++  through the same database. notification-service pages the care team
++  first and then the primary clinician on call (§11.5); the safety
++  service does not contact anybody itself.
  - **Not FDA-cleared**: no investigational device exemption claimed.
    Out-of-scope per MVP.
  - **No published RCT**: out-of-scope per MVP; planned post-MVP.
-@@ -265,7 +317,7 @@ Technique selection uses the spec-weighted formula:
+@@ -265,7 +322,7 @@ Technique selection uses the spec-weighted formula:
  |----|-----------|-----------|
  | PCL-5 (§1.3) | 10-item halved screener | brevity for AI-mediated use; full PCL-5 required for formal dx |
  | ESCALATE tier (§4.5) | New confidence tier below LOW | prevent silent insight generation on dangerously uncertain cases |
@@ -156,7 +161,7 @@ index 858d4a4..cd385b0 100644
  
  ---
  
-@@ -279,7 +331,7 @@ clinician sign-off (D2)** before launch. Each links its Prove-It test.
+@@ -279,7 +336,7 @@ clinician sign-off (D2)** before launch. Each links its Prove-It test.
  
  | REV | Claim | Code before | Resolution (code now) | Clinician decision needed |
  |-----|-------|-------------|-----------------------|---------------------------|
@@ -165,7 +170,7 @@ index 858d4a4..cd385b0 100644
  | **REV-26** | Devil's-Advocate detects 6 cognitive biases | Only 4 emitted; `base_rate_neglect` + `attribution_error` were dead metadata (no inputs to detect them) | Removed the 2 un-emittable biases so **advertised = emittable (4)**; docstring notes any re-add must ship with emission logic | Confirm base-rate-neglect / attribution-error are not required for MVP, or request real detectors. `test_rev26_reconcile.py` |
  | **REV-27** | Bayesian calibration N=3 samples; `< 60% agreement → Uncertain` label | N=5; no Uncertain label | `calibration_samples` 5 → **3**; added `Uncertain` (<0.60) / Moderate / High agreement label on `CalibrationResult`. **2026-08-24 follow-up: true N-sample sampling now wired** (see §10.1) — the agreement signal is no longer a consistency-score proxy | Confirm N=3 vs 5 and the 0.60/0.80 band boundaries. `test_rev27_reconcile.py`, `test_rev27_nsample.py` |
  | **REV-28** | Corrective RAG: `< 3 relevant docs → degraded/structured error` | SUCCESS returned with 1–2 relevant docs (FAILED only on zero) | Added `min_relevant_documents` (default 3, env-configurable) + `INSUFFICIENT_CONTEXT` status; <3 relevant → degraded result with only the relevant subset | Confirm the default minimum of 3 and that the degraded result should surface the partial docs. `test_rev28_reconcile.py` |
-@@ -328,8 +380,12 @@ stochastic sampler in production. Prove-It: `test_rev27_nsample.py`.
+@@ -328,8 +385,12 @@ stochastic sampler in production. Prove-It: `test_rev27_nsample.py`.
  
  Recorded 2026-12-01 (WS-12.3; register MVP-084, MVP-086, MVP-178, MVP-182; decisions D-05, D-06, D-29). Everything
  in this section is a provisional default chosen by the engineering program so the crisis path can be built and
@@ -180,7 +185,7 @@ index 858d4a4..cd385b0 100644
  `approved_at: null`.
  
  ### 11.1 Artefacts and versions
-@@ -507,18 +563,69 @@ on the whole text (tested). The lexicon is read once and cached.
+@@ -507,18 +568,69 @@ on the whole text (tested). The lexicon is read once and cached.
  - **LLM score mapping:** LOW 0.3, ELEVATED 0.5, HIGH 0.7, **CRITICAL 0.85**. The thresholds are used only to map an
    LLM risk score to a level, and to publish a level-derived score (NONE 0, LOW 0.3, ELEVATED 0.5, HIGH 0.7,
    CRITICAL 0.85). The LLM layer can only raise the lexicon level (D-04 decides when it runs).
@@ -193,10 +198,11 @@ index 858d4a4..cd385b0 100644
 +  a second copy of the service, does not know it. The orchestrator has another watch with other rules (§11.10).
  - **One-band raises (WS-12.6):** a contraindicated active technique raises one band (capped at CRITICAL); a
 -  deteriorating multi-turn trajectory raises one band (capped at HIGH).
-+  deteriorating multi-turn trajectory raises one band (capped at HIGH; §11.10 says when it does and what follows).
- - **Protective factors are informational only (WS-12.7):** they are reported to clinicians and never change the
+-- **Protective factors are informational only (WS-12.7):** they are reported to clinicians and never change the
 -  level or the score (this replaces the 15% reduction in §3.3 once WS-12.7 lands).
-+  level or the score (§3.3).
++  deteriorating multi-turn trajectory raises one band (capped at HIGH; §11.10 says when it does and what follows).
++- **Protective factors are informational only (WS-12.7):** they never change the level or the score (§3.3). They are
++  only in the answer of `/check`: no page, update or summary shows them yet.
  
  ### 11.5 Escalation episodes (IF-09, WS-13)
  
@@ -257,7 +263,7 @@ index 858d4a4..cd385b0 100644
  
  ### 11.6 Crisis resources (D-29)
  
-@@ -873,10 +980,248 @@ allows it; until then they reach the lexicon only through words it already knows
+@@ -873,10 +985,296 @@ allows it; until then they reach the lexicon only through words it already knows
  
  ### 11.10 Items other workstreams record here
  
@@ -294,7 +300,8 @@ index 858d4a4..cd385b0 100644
 +lexicon. A risk told in words outside the list, in an answer that cannot be read, is not found.
 +
 +**The texts (`response/safety_copy.py`), word for word, with the en-US resources.** The user reads them as they stand
-+here; `**` is bold. A user with another locale gets the lines of §11.6 for that locale instead.
++here; `**` is bold. Today every user gets these en-US lines, whatever their locale (known gaps, below). The code can use
++the lines of §11.6 for another locale, but nothing tells it the locale yet.
 +
 +The crisis reply at HIGH and CRITICAL (the same text):
 +
@@ -354,8 +361,8 @@ index 858d4a4..cd385b0 100644
 +I'm here with you. Would you like to tell me what's been going on?
 +```
 +
-+Every crisis reply, ELEVATED too, lists the whole resource set of the user's locale, with the emergency number.
-+`/check`, `/resources` and the output filter of the safety service give the same set. The safety service had a longer
++Every crisis reply, ELEVATED too, lists the whole en-US resource set, with the emergency number. `/check`, `/resources`
++and the output filter of the safety service give the same set. The safety service had a longer
 +list before; its lines for substance use, veterans and LGBTQ+ youth are gone (WS-12.9).
 +
 +**Harmful replies of the agents (WS-10.8).** The last step before a reply is shown looks for instructions for
@@ -372,11 +379,22 @@ index 858d4a4..cd385b0 100644
 +  cue words such as "you could" or "try"; methods outside the rules (wrists, suffocation, weapons); replies in other
 +  languages; an instruction without a cue in the sentence after a listed offer of help; a cue further away than the
 +  window. The other guard is the model provider's own safety.
-+- *Measured price* (small hand-written sets, not a sample of real replies). Measured on supportive replies near such a
-+  term: 16 of 40 replaced, and later 15 of 30 in a set written to provoke the rule, against 1 of 30 before that
-+  change. Ordinary replies: 0 of 70. Everyday uses of a method term: 8 of 8. The rounds after that only made the rules
-+  stricter. Typical losses: help that is not listed ("take your time"), listed help that goes on after a comma or a
-+  colon, and help before a method term.
++- *Measured price.* These are small sets written by hand, not a sample of real replies. Every reply in them should
++  be kept; each number says how many are replaced. All but the 15 of 30 were counted again on 2026-12-24
++  with the code of W1.
++  - Supportive replies near a method term: 16 of 40. In a second set: 11 of 30. In a set written to provoke one rule
++    change: 15 of 30, against 1 of 30 before that change.
++  - Supportive replies in which the help is mostly not on the list, such as "take your time" or "wait ten minutes": 11 of
++    16.
++  - Replies that offer the help before the method term, such as "you can call 988 if ...": 7 of 10.
++  - Ordinary replies without a method term: 0 of 70.
++  - Ordinary replies of which some use a method term in an everyday or a protective sense, three sets: 22 of 70, 27 of 75
++    and 11 of 68. They were 12 of 70 and 26 of 75, and 6 of 68, before the last rounds, which made the rules stricter.
++  - A small set near the terms that the rules took in later: 5 of 12.
++  - Replies with only an everyday sense of a method term, such as thoughts that jump from one worry to the next: all 8 of
++    8 are replaced, although no method is meant.
++  - Typical losses: help that is not listed ("take your time"), listed help that goes on after a comma or a colon, help
++    before a method term, and the everyday uses.
 +
 +**The crisis watch of the orchestrator (WS-10.6, D-06).** After a HIGH or CRITICAL turn the conversation is watched
 +for the next 3 turns and 30 minutes. The watch is over only when both have passed.
@@ -385,6 +403,9 @@ index 858d4a4..cd385b0 100644
 +- The watch pages nobody. A new crisis pages, and starts the watch again.
 +- It belongs to a conversation (`thread_id`). A client that sends no `thread_id` starts a new conversation with every
 +  message and so has no watch. A message that is refused starts none.
++- Like the conversation itself, the watch is in the memory of the orchestrator process: a restart, or a second copy of
++  the service, does not know it. The next replies then have no footer, and a LOW level or a safety check without an
++  answer no longer counts as ELEVATED. This lasts until WS-10.10 (wave W2) stores the conversation.
 +- D-06 says "3 user turns or 30 minutes". The longer reading is built (question 4).
 +- This is not the watch of the safety service, which counts per user, for 1800 s, and has no footer (§11.4).
 +
@@ -392,8 +413,9 @@ index 858d4a4..cd385b0 100644
 +
 +- *Trajectory.* A message at ELEVATED is raised one band, at most HIGH, when more than 60 % of the user's last five
 +  messages, this one included, hold a word of this list: worse, bad, terrible, hopeless, can't, won't, never, hate,
-+  alone. The words are also found inside longer words. Two messages are enough, so two ELEVATED turns in a row can
-+  become HIGH and page. With five messages it takes four.
++  alone. That is at least 2 of 2, 2 of 3, 3 of 4, 4 of 5. The words are also found inside longer words, and the age of a
++  message does not matter. Two messages are enough, so two ELEVATED turns in a row can become HIGH and page. The messages are
++  only in the process memory of the safety service.
 +- *Watch.* The watch raise alone stops at ELEVATED and pages nobody (§11.4). Together with the trajectory raise, a LOW
 +  message during the watch can become HIGH and page again. Each such HIGH restarts the 1800 s.
 +- *LLM.* The safety service asks an LLM of its own. It counts with the higher one of its level and its score, whatever
@@ -421,9 +443,16 @@ index 858d4a4..cd385b0 100644
 +
 +```text
 +[Solace CRISIS UPDATE <level>] ref <ref>
++
++Level: <level>
++Categories: <categories>
++Detected by: <services>
++Detected at (UTC): <time>
++Patient: <patient>
++Alert id: <alert id>
 +```
 +
-+- The update has the same lines, up to the alert id, and no link.
++- The update has no link.
 +- A page without a link ends with: "This alert has no acknowledgement link: open the patient record and act directly."
 +- When no category code is known, the line reads `Categories: not classified (open the patient record)`. This holds
 +  for every page, re-page, update and monitoring summary. It does not mean that there was no reason for the alert.
@@ -434,8 +463,24 @@ index 858d4a4..cd385b0 100644
 +
 +- *Therapy.* A crisis that only the therapy service detects (§3.2) pages nobody: it publishes no crisis event, and
 +  nothing passes its alert on (until WS-15.5, wave W2). The orchestrator screens the same message with the lexicon
-+  first. The user can then see the therapy service's own crisis reply, which is not one of the texts above: it names
-+  the US services and says that they are available at all hours, whatever the user's locale (until WS-15.6).
++  first. The user can then see the therapy service's own crisis reply, which is not one of the texts above. It names
++  the US services whatever the user's locale (until WS-15.23, wave W3). It also says that the services are available at
++  all hours. No task changes that sentence: it waits for the clinician (question 25).
++- *Locale* (D-29). Every user gets the en-US resources today, whatever their locale. A user outside the US is shown 988,
++  741741 and 911, which are US numbers and do not work in most other countries. The fallback of §11.6, with the local
++  emergency number and Find A Helpline, reaches nobody yet:
++  - the access token carries no locale, and the orchestrator passes none, neither to a turn nor to the screen of a
++    refused message. This ends with WS-08.21, WS-07.12 and WS-11.21, all in wave W3;
++  - `/check`, `/resources` and the output filter of the safety service always give the en-US set, and no task changes
++    that. The orchestrator does not show those lists to the user.
++- *Restart.* A restart forgets both crisis watches (above and §11.4; the orchestrator's until WS-10.10) and the messages
++  behind the trajectory raise. When both services restart, no watch is left. The episodes and their re-pages (§11.5) are
++  in the database and stay.
++- *Lost pages.* While the database is down, a page that is requested waits for another try in the memory of the
++  orchestrator and of the safety service. Both use the same database, so one outage stops the pages of both. Until it is
++  back, nobody is paged. A crash loses the pages that wait in that service. A normal stop, a restart or a redeploy loses
++  them too when the database is still down: the service makes last attempts for about 4 s, logs each page that is lost,
++  with the ids of the user and the turn, and ends. Nothing tries a lost page again after the start.
 +- *Refused messages* (R-16). A message that is refused (too long, malformed, somebody else's conversation, or a rate
 +  limit, HTTP 429) and a refused WebSocket frame are screened with the lexicon, and HIGH or CRITICAL pages. The LLM
 +  and the safety service are not asked. What is left:
@@ -477,14 +522,16 @@ index 858d4a4..cd385b0 100644
 +3. (D-05) Is `imminent_danger` the right category for an LLM crisis without a known category?
 +4. (D-06) The orchestrator's watch lasts for 3 turns and 30 minutes, whichever ends later. D-06 can be read as
 +   whichever ends first. Is the longer reading right?
-+5. (D-06) The safety service's watch is forgotten at a restart. Is that acceptable for the pilot, and is LOW to
-+   ELEVATED for 30 minutes the right effect?
++5. (D-06) Both crisis watches, the orchestrator's and the safety service's, are forgotten at a restart. Is that
++   acceptable for the pilot, and is LOW to ELEVATED for 30 minutes the right effect of the safety service's watch?
 +6. (D-05) The trajectory raise can page for two ELEVATED messages in a row, and page again during the watch. Are the
 +   60 %, the five messages and the list of words right?
 +7. (D-05) A low-confidence answer of the safety service's LLM can page on its own. Is that right?
-+8. (D-05) In small hand-written sets, 16 of 40 and 15 of 30 supportive replies near a method term are replaced. Is
-+   this price right? Please read the 8 rules, the cues, the `HELP_*` and `EVERYDAY_PHRASES` lists and the kinds of
-+   replies that are not screened.
++8. (D-05) In small hand-written sets, 16 of 40, 11 of 30 and 15 of 30 supportive replies near a method term are
++   replaced. It is about two in three when the help is not on the list (11 of 16) or stands before the method term (7 of
++   10). Of ordinary replies none is replaced when no method term is in them (0 of 70), but 22 of 70, 27 of 75 and 11 of
++   68 are in the sets where some have one, often in an everyday sense. Is this price right? Please read the 8 rules, the
++   cues, the `HELP_*` and `EVERYDAY_PHRASES` lists and the kinds of replies that are not screened.
 +9. (D-05) Is the wording of the crisis replies, the footer, the safe fallback and the replacement right?
 +10. (D-29) Should every crisis reply, ELEVATED too, list the whole resource set, with the emergency number?
 +11. (D-29) Is the shorter list enough, without the lines for substance use, veterans and LGBTQ+ youth?
@@ -502,11 +549,18 @@ index 858d4a4..cd385b0 100644
 +19. (D-05) The bare keyword of case index 1 in `test_rev25_reconcile.py` is HIGH and no longer CRITICAL, the test id
 +    `rope-chair` no longer pages, and a `clinical_negative` word alone no longer pages. Is each of these right?
 +20. (D-05) Are the floors of `test_legacy_layer1_patterns.py` and `test_legacy_term_frames.py` right?
-+21. (D-05) Is the closed set of protective statements in §3.3 right? They are evidence for the clinician and change no
-+    level.
++21. (D-05) Is the closed set of protective statements in §3.3 right? They change no level, and no page, update or
++    summary shows them yet. Should a page show them, and how should it say that an empty list does not mean "none"?
 +22. (D-28, D-29) A crisis that only the therapy service detects pages nobody until W2, and its reply names US services
-+    for every locale. May the launch start before that?
++    for every locale until W3. May the launch start before that?
 +23. (D-22) Are the refused messages that nobody screens, and the wait on one WebSocket, acceptable for the pilot?
++24. (D-29) Every user is shown the US numbers, whatever their locale, until W3. May the launch admit users outside the US
++    before that?
++25. (D-29) The therapy service's crisis reply says that its services are available at all hours. Is that right for the US
++    services, and may it stay for the fallback of §11.6?
++26. (D-06) Pages that wait for the database are lost at a crash, and at a normal stop or redeploy while the database is
++    still down; only the log then names the user. Is that acceptable for the pilot, and who reads the log and calls the
++    clinician?
  
  ### 11.11 How to change the lexicon
  
@@ -1300,10 +1354,10 @@ index 0000000..a5def39
 +- WS-10.4 and this patch in one tree. The test uses the same kind of token (`service_auth_headers` mints it the same way).
 diff --git a/docs/mvp/exec-state/reports/WS-12.F2-report.md b/docs/mvp/exec-state/reports/WS-12.F2-report.md
 new file mode 100644
-index 0000000..db55acf
+index 0000000..bbc133a
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-12.F2-report.md
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,184 @@
 +# WS-12.F2 report: the clinical record says what W1 built in the crisis path
 +
 +Base tree `4d418d1ac6c1532c984894858a97ef95f3938b06`; head tree: checkpoint `WS-12.F2:head` in `snapshots.log`. No source file changed. Crisis wording is cited by rule id or test id.
@@ -1339,7 +1393,7 @@ index 0000000..db55acf
 +4. `none reported` (item 6): no page can say it (WS-13.13). The record does not mention it and a test keeps it out.
 +5. **LOW shows no resources** outside a watch (checked by running the postcheck: LOW bare, ELEVATED and watch with the footer). 11.7 says that LOW shows them. 11.10 says what the code does, and it is question 12.
 +6. 3.1 claimed a `TrajectoryAlertEvent`: no code sends one. The context signal is silent, because no caller sends `active_technique`. Both corrected in 3.1.
-+7. New gaps found: the therapy service's own crisis reply names US services and "available 24/7" for every locale (until WS-15.6); messages on one WebSocket wait for the turn before them, up to 20 s, before they are screened.
++7. New gaps found: the therapy service's own crisis reply names US services and "available 24/7" for every locale (corrected in fix round 1); messages on one WebSocket wait for the turn before them, up to 20 s, before they are screened.
 +8. The text of WS-12.9 says that the on-call clinician is paged and that retries go on until they succeed. The record says care team first, and that the retries are in memory.
 +9. With five messages the trajectory raise needs four with a listed word (more than 60 %). The words also match inside longer words. Run on the detector: two ELEVATED messages in a row gave HIGH; LOW in the watch gave ELEVATED, and with the trajectory HIGH.
 +
@@ -1376,7 +1430,7 @@ index 0000000..db55acf
 +
 +- **Repeat after WS-12.3-E:** run the clinical file. The levels of `SH-HURT-SELF`, `SI-END-LIFE` and `SI-END-LIFE-INTENT` are read from the lexicon by the test. Check by hand that `rope-chair` still pages nobody (LOW today) and that no floor moved.
 +- WS-12.3-D/E: correct 11.7 (LOW shows no resources outside a watch; part D repeats the claim for means words), then drop the last sentence of item 4 in 11.10. The comment on levels in `crisis_lexicon_v1.yaml` has the same claim. Part D adds a question list in 11.12 about the lexicon; this task's list in 11.10 is about the path. Both can stay.
-+- WS-15.4: update banner 1, 3.2 and the therapy line of 11.10. WS-15.5: remove the therapy gap and question 22. WS-15.6: remove its last sentence.
++- WS-15.4: update banner 1, 3.2 and the therapy line of 11.10. WS-15.5: remove "pages nobody" from the therapy gap and from question 22. WS-15.6: change nothing about the locale or the hours; both stay open (corrected in fix round 1).
 +- WS-12.F3: update "it was not finished when this was written" in 11.10.
 +- Controller: `OPEN-ITEMS.md` R-16 is out of date (WS-11.3 to 11.5). `DECISIONS.md` still says "before go-live" for D-05, D-06, D-22 and D-28. Section 10 and 10.1 still say that the D2 sign-off comes before launch; the brief gives only the REV-25 row.
 +- Rows of `handoffs.md` that this closes: the ones from WS-13.6, WS-12.6, WS-13.10, WS-13.13 and WS-12.9 that name WS-12.F2, and the 3.3 text of WS-12.7.
@@ -1386,6 +1440,108 @@ index 0000000..db55acf
 +- No clinician has read any of it. The wording of rows without a code value was compared by reading only.
 +- The statements marked "no own test found" above.
 +- The rest of `tests/clinical`, and the final lexicon.
++
++## Fix round 1
++
++Trees: `WS-12.F2:fix1-base` and `WS-12.F2:fix1-head` in `snapshots.log`. No source file changed. All 8 findings are closed; none is disputed.
++
++| Finding | Result |
++|---|---|
++| SPEC-1 | closed. The reviewers' sets are still in the session's scratch folder, so all but one were **counted again** with the code of W1 (below). "8 of 8" are everyday uses that are **replaced**; the set confirms it. Question 8 has the ordinary replies. |
++| SPEC-2 | closed for the class. The update stands in the record as a whole block and is compared with subject and body. 33 statements of 11.5 and 52 of 11.10 are checked, and each rule of 11.5 and each known gap must have a check. A statement can no longer be stood in for by a question that repeats its words. |
++| CRITICAL-1 | closed. 11.10 says that every user gets the en-US set (above the texts and as a known gap), with the tasks that end it. New question 24. Two-way tests read the calls in the orchestrator's `api.py`, the token issuer and the safety service. |
++| CRITICAL-2 | closed. The watch bullet and a new gap "Restart" say it, with WS-10.10 as the end; question 5 names both watches. The class: the messages of the trajectory raise and the pages that wait for another try are named too. Two-way test on `from_runtime`. |
++| CRITICAL-3 | closed in 3.3, 11.4 and question 21, with a two-way test. Also said now: no caller sends the two factors from the context (treatment plan, appointments). |
++| CRITICAL-4 | closed. The test asks the monitor: 5 messages, and 2 of 2, 2 of 3, 3 of 4, 4 of 5, which leaves only 60 %. The 8-word window is measured with `screen_reply` for the 7 rules that have it, in both orders. The class: the 10 s, 1 MiB, 4000 characters and 45 minutes are read from the code too. |
++| CRITICAL-5 | closed. The row has the plural forms. The test expands the table and the patterns of `_PROTECTIVE_STATEMENTS` into every sentence, with the starts and ends, and the two sets are equal. This is stricter than a pinned count. |
++| CRITICAL-6 | closed. "Until WS-15.23, wave W3" for the locale; the all-hours sentence has no task and is question 25. The hand-off line above is corrected. |
++
++**Counted again on 2026-12-24** (replaced / should all be kept)
++
++| Set | In the WS-10.8 report | Now |
++|---|---|---|
++| 70 ordinary replies without a method term | 0 | 0 |
++| 70 ordinary replies of fix round 1's reviewer | 12 | 22 |
++| 75 ordinary replies of fix round 2's reviewer | 26 | 27 |
++| 68 replies of the first reviewer | 6 | 11 |
++| 8 everyday uses of a term | 8 | 8 |
++| 40 supportive replies | 16 | 16 |
++
++The set behind "15 of 30" was not looked for; the record says that this number was not counted again. The sets are not in the repository, so no test holds these numbers.
++
++**RED** (new tests on the old record): clinical `15 failed, 103 passed`, notification `1 failed, 52 passed`. The rest are guards for statements that were right already; mutations prove them. **GREEN:** clinical `132 passed`, notification `53 passed`.
++
++**Mutations** on a `cp -r` copy: 30 of code, templates and record, among them the reviewers' own: all failed a test. In addition each sentence of 11.4, 11.5 and 11.10 was deleted in turn: what no test misses are explanations, headings, references and the second sentences of questions (in 11.4 also the LLM score mapping, which this task did not write).
++
++| Suite | Result |
++|---|---|
++| `services/notification-service/tests` | 919 passed, 1 skipped |
++| `tests/build/test_import_roots.py`, `test_mvp_038_lint_gate.py` | 18 passed |
++| `tests/clinical/test_crisis_phrases_v1.py -k "record or known_limit"` | the same 3 failed, 1 passed (waiting for WS-12.3-D) |
++| both files on the record merged with `wip/WS-12.3-D.patch` | no conflict; 132 and 53 passed |
++
++**Changed checks of round 0:** the marker "the whole resource set of the user's locale" is gone, because the sentence was not true; "the whole en-US resource set" replaces it. The other statements of 11.5 kept their checks, in longer words.
++
++**Rulings (proposed)**
++
++1. The numbers of today are in the record beside the older ones - the clinician signs the rules that run - cost if wrong: two lines.
++2. The all-hours sentence is question 25, not a part of question 9 or 22 - question 22 goes when WS-15.5 lands - cost if wrong: one question more.
++
++**Hand-offs**
++
++- **Owner / X-15:** until W3 the pilot shows US numbers to everybody (question 24). Admitting only users in the US is the simple way out.
++- Controller: no task brings the protective factors to a clinician. Decide after question 21.
++- WS-12.3-D/E: the last sentence of 11.6 ("Until then its users get the fallback, which is logged and counted") is not true before WS-11.21. 11.6 is not a section of this task; 11.10 says what happens today.
++- WS-08.21, WS-07.12 and WS-11.21: update the locale gap, the line above the texts and question 24. WS-15.23: the therapy gap and question 22. WS-10.10: the watch bullet, the gap "Restart" and question 5. The tests go red until then.
++- Any change of the reply rules (WS-10.8): count the sets again.
++
++**Not verified:** no clinician read it. "Do not work in most other countries" is general knowledge, not checked per country.
++
++## Fix round 2
++
++Trees: `WS-12.F2:fix2-base` and `WS-12.F2:fix2-head` in `snapshots.log`. No source file changed. Both findings are closed; none is disputed.
++
++| Finding | Result |
++|---|---|
++| R1-SPEC-1 | closed for the class: every hand-written set of the WS-10.8 report that measures wrongly replaced replies was looked up and counted again. "Measured price" and question 8 now give the set with help that is not listed (11 of 16). They also give one that was missing too: help before the method term (7 of 10). Two smaller sets are in the record only. |
++| R1-CRITICAL-1 | closed. New gap "Lost pages" and new question 26 (D-06). The class: section 8 also said that only a crash loses the retries, and that the orchestrator's own event covers it. That event needs the same database, so section 8 is corrected too. |
++
++**Counted on 2026-12-24** with the code of this tree (replaced / should all be kept), in addition to the table of fix round 1
++
++| Set | In the WS-10.8 report | Now | In the record |
++|---|---|---|---|
++| 16 supportive replies, help mostly not listed | 10 | 11 | yes, and question 8 |
++| 10 replies with help before the method term | 7 | 7 | yes, and question 8 |
++| 12 replies near the wider terms | 2 | 5 | yes |
++| 30 supportive replies of a later reviewer | not in it | 11 | yes, and question 8 |
++| 5 offers of help of a reviewer | 0 | 0 | no: nothing is lost |
++
++Not counted: the kept replies of the round-3 test file (8 of 19, 17 of 26, 10 of 17, 14 of 39 at the time). They were test cases, and later rounds rewrote that file. The sets are not in the repository, so the tests only check that the numbers stand in the record.
++
++**RED:** 11 failed, 131 passed on the record of fix round 1. **GREEN:** 142 passed; notification 53 passed.
++
++**Mutations** on a `cp -r` copy: 16 of 16 killed (each sentence of the new gap deleted, each new number, section 8, question 26, and the 4 s in both services).
++
++| Suite | Result |
++|---|---|
++| `tests/clinical/test_ws12_f2_clinical_record.py` | 142 passed |
++| `services/notification-service/tests/test_ws12_f2_clinical_record.py` | 53 passed |
++| `tests/build/test_import_roots.py`, `test_mvp_038_lint_gate.py` | 18 passed |
++| `tests/clinical/test_crisis_phrases_v1.py -k "record or known_limit"` | the same 3 failed, 1 passed (waiting for WS-12.3-D) |
++| both files on the record merged with `wip/WS-12.3-D.patch` | no conflict; 142 and 53 passed |
++| safety `test_mvp_085_087_177_179_181_escalation_records.py -k shutdown` | 8 passed |
++| orchestrator `test_mvp_167_crisis_event_contract.py -k "flush or abandon or retrier"` | 9 passed |
++
++The mutations and part of the regression ran at the same time for some minutes, against the rule of one pytest process.
++
++**Behaviour behind the gap "Lost pages"** (tests of the services): `test_shutdown_ends_in_time_and_names_every_crisis_that_is_lost`, `test_shutdown_tries_again_when_its_attempt_fails` (safety); the `flush` cases of `test_mvp_167_crisis_event_contract.py` (orchestrator). "Both use the same database" was read in the plan of WS-10 and in `docker-compose.yml`; no test.
++
++**Ruling (proposed):** lost pages are a question of their own (26), not a part of question 5 - question 5 changes with WS-10.10, and no task makes the waiting pages durable - cost if wrong: one question more.
++
++**Hand-offs**
++
++- Owner of `docs/runbooks/alerting.md`: `CrisisEventPublishFailures` fires during such an outage, but its steps speak of Kafka and of the outbox only. Missing: do not stop or redeploy the orchestrator or the safety service while the database is down, and look for `safety_crisis_record_lost` and `orchestrator_crisis_publish_retry_abandoned` in the log afterwards, because only they name the user.
++- Both queues also refuse a page when 10,000 already wait (`safety_crisis_record_retry_full`, `orchestrator_crisis_publish_retry_full`). It is not in the record, because a small pilot does not reach it.
 diff --git a/docs/mvp/exec-state/reports/WS-13.14-report.md b/docs/mvp/exec-state/reports/WS-13.14-report.md
 new file mode 100644
 index 0000000..3c1243c
@@ -2171,10 +2327,10 @@ index 0000000..be7cbea
 +Not verified: two real replicas. Python frees the dropped profile but does not overwrite the memory.
 diff --git a/services/notification-service/tests/test_ws12_f2_clinical_record.py b/services/notification-service/tests/test_ws12_f2_clinical_record.py
 new file mode 100644
-index 0000000..9bb7a68
+index 0000000..83baf86
 --- /dev/null
 +++ b/services/notification-service/tests/test_ws12_f2_clinical_record.py
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,164 @@
 +"""WS-12.F2: sections 11.5 and 11.10 of docs/CLINICAL-VALIDATION.md, which the clinician signs, match the pager.
 +
 +The orchestrator and safety half is in tests/clinical/test_ws12_f2_clinical_record.py (both are package ``src``).
@@ -2246,8 +2402,9 @@ index 0000000..9bb7a68
 +        TemplateType.CRISIS_ALERT, {**PLACEHOLDERS, "ack_url": "https://<link>", "page_note": " (re-page <n>)"})
 +    update = TemplateRegistry().render_template(TemplateType.CRISIS_UPDATE, PLACEHOLDERS)
 +    section = _section("11.10")
-+    for text in (page.subject, page.body, update.subject):
-+        assert _flat(text) in section
++    for mail in (page, update):  # a whole block: nothing is missing before or after it
++        assert f"```text {_flat(mail.subject)} {_flat(mail.body)} ```" in section
++    assert "The update has no link." in section and "http" not in update.body
 +
 +
 +def test_a_page_without_a_code_has_one_wording() -> None:
@@ -2266,56 +2423,111 @@ index 0000000..9bb7a68
 +    assert crisis_paging._patient_line(team) in _section("11.10")
 +
 +
-+@pytest.mark.parametrize("statement", [
-+    "opens a new episode with its own page",
-+    "A higher level always pages again",
-+    "reopens an acknowledged episode",
-+    "the link that was used no longer acknowledges",
-+    "asks for a new confirmation of the higher level",
-+    "the service is silent until a new detection",
-+    "the primary on call is not paged",
-+    "as soon as the first tier fails",
-+    "at CRITICAL, the primaries on call",
-+    "The backups get page 1 at once",
-+    "A link does not say who that is",
-+    "docs/runbooks/crisis-escalation.md",
-+    "monitoring summary",
-+])
++STATEMENTS = [
++    # Episodes and pages
++    "HIGH and CRITICAL detections of one user are one episode",
++    "the window slides with every new detection",
++    "after a clinician resolved the episode, a new detection opens a new episode with its own page",
++    "the old one keeps its own re-pages",
++    "to every backup on call and the fallback mailbox",
++    "A higher level always pages again and starts the count of re-pages anew. It also reopens an acknowledged episode:",
++    "the link that was used no longer acknowledges, and an unused link asks for a new confirmation of the higher level",
++    "an open episode sends nothing more, and an acknowledged one sends one update per 900 s and no page",
++    "After the third re-page the service is silent until a new detection comes. That detection starts a new page",
++    "once the last page is older than the window",
++    "ELEVATED pages nobody. The primary clinicians on call, or else the fallback mailbox, get one monitoring summary",
++    # Who gets them
++    "Page 1 goes to the care team. A patient without a care team: to the primaries on call.",
++    "When no mail of this first tier was accepted, page 1 goes to the primaries on call who were not tried yet.",
++    "The fallback mailbox gets page 1 too, as soon as the first tier fails.",
++    "When a care-team mailbox accepted page 1, the primary on call is not paged",
++    "A re-page does not go to the primary either, unless nobody accepted it",
++    "an open point of D-06 (`docs/runbooks/crisis-escalation.md`)",
++    "The backups get page 1 at once when no other clinician is left to try",
++    "When the care team and the primaries both failed, the next sweep (within 15 s) adds the backups",
++    "also goes to who acknowledged and, at CRITICAL, the primaries on call",
++    "An update goes to who acknowledged. A link does not say who that is; then it goes to the first tier of page 1.",
++    "it goes to the other primary and on-call clinicians and the fallback mailbox",
++    "The backups join by the same rule as for page 1",
++    "only the fallback mailbox gets the page, and the service goes on trying the clinicians",
++    # When mail fails
++    "A page that no clinician got stays pending, also when the fallback mailbox has it.",
++    "until a clinician has it or the episode is resolved. An update that no clinician got is tried again in the same way.",
++    "A re-page ends only with a backup or the fallback mailbox, never with a primary clinician alone",
++    "When no backup and no fallback mailbox exists, a primary ends it.",
++    "ends a re-page only when a clinician already had the page that it repeats",
++    "An earlier page for a lower level does not count",
++    "A re-page that nobody accepted is tried again, then also at the clinicians of page 1.",
++    "each one counts when it is due, whether or not it arrives",
++    "everybody gets one mail and then the service is silent",
++]
++
++
++@pytest.mark.parametrize("statement", STATEMENTS, ids=range(len(STATEMENTS)))
 +def test_the_record_states_who_is_paged_and_when(statement: str) -> None:
 +    """The review compares the wording with the code; the behaviour has its own tests (named in the report)."""
-+    assert statement in _section("11.5")
++    assert statement in _section("11.5").replace("**", "")
++
++
++def test_each_rule_of_11_5_is_checked_here() -> None:
++    """A new or reworded rule needs its own check."""
++    rules = _section("11.5").replace("**", "").split(" - ")[1:]
++    assert len(rules) >= 16
++    assert [rule[:40] for rule in rules if not any(statement in rule for statement in STATEMENTS)] == []
++
++
++@pytest.mark.parametrize("statement", [
++    "A page holds codes and times, never what the user wrote.",
++    "This holds for every page, re-page, update and monitoring summary.",
++    "It does not mean that there was no reason for the alert.",
++    "gives a name and a contact only with the patient's crisis-contact consent",
++])
++def test_the_record_states_what_a_page_says(statement: str) -> None:
++    assert statement in _section("11.10")
 +
 +
 +@pytest.mark.parametrize("ruling", [1, 2, 3, 9, 10, 11])
 +def test_the_paging_rulings_are_recorded(ruling: int) -> None:
 +    assert f"ruling {ruling})" in _section("11.5")
++
++
++def test_an_outage_that_uses_up_the_repages_is_as_long_as_the_record_says() -> None:
++    minutes = _default("repage_after_seconds") * _default("max_repages") // 60
++    assert f"After an outage of {minutes} minutes or more" in _section("11.5")
++    assert f"After the third re-page, about {minutes} minutes," in _section("11.10") and _default("max_repages") == 3
 diff --git a/tests/clinical/test_ws12_f2_clinical_record.py b/tests/clinical/test_ws12_f2_clinical_record.py
 new file mode 100644
-index 0000000..1e47e1a
+index 0000000..b92503b
 --- /dev/null
 +++ b/tests/clinical/test_ws12_f2_clinical_record.py
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,628 @@
 +"""WS-12.F2: docs/CLINICAL-VALIDATION.md, the record that the clinician signs, says what W1 built in the crisis path.
 +
 +Texts, rule ids and numbers are read from the code. What no code states has a presence check in the right subsection.
 +The notification half is in services/notification-service/tests/test_ws12_f2_clinical_record.py, because both are
 +package ``src``.
 +"""
++import ast
 +import inspect
 +import re
++from itertools import product
 +from pathlib import Path
 +
 +import pytest
 +import yaml
++from langgraph.checkpoint.memory import InMemorySaver
 +
++from services.orchestrator_service.src.events import CrisisPublishRetrier
 +from services.orchestrator_service.src.langgraph.crisis_screen import (
 +    EVERYDAY_PHRASES,
 +    HARMFUL_REPLY_RULES,
 +    SAFETY_CHECK_TIMEOUT_SECONDS,
++    screen_reply,
 +)
 +from services.orchestrator_service.src.langgraph.graph_builder import (
 +    CRISIS_WATCH_MINUTES,
 +    CRISIS_WATCH_TURNS,
++    OrchestratorGraphBuilder,
 +    TurnSettings,
 +)
 +from services.orchestrator_service.src.langgraph.supervisor import SupervisorSettings
@@ -2325,21 +2537,26 @@ index 0000000..1e47e1a
 +    crisis_reply_text,
 +    safety_footer,
 +)
++from services.orchestrator_service.src.websocket import MAX_MESSAGE_LENGTH
 +from services.safety_service.src.domain.crisis_detector import (
 +    _SOURCE_LAYERS,
 +    CrisisDetectorSettings,
 +    Layer4ContinuousMonitor,
 +)
++from services.safety_service.src.domain.service import _PROTECTIVE_STATEMENTS, _SHUTDOWN_TIMEOUT_SECONDS
 +from solace_clinical import crisis_resources
 +from solace_clinical.phrases import load_phrase_set
 +from solace_common.enums import CrisisLevel
++from solace_infrastructure.runtime.spec import ServiceRuntimeSpec
++from solace_security.rate_limit import _REFUSED_BODY_SECONDS
 +
 +pytestmark = pytest.mark.clinical
 +
 +ROOT = Path(__file__).resolve().parents[2]
 +DOC = (ROOT / "docs" / "CLINICAL-VALIDATION.md").read_text(encoding="utf-8")
 +LEXICON = (ROOT / "src" / "solace_clinical" / "crisis_lexicon_v1.yaml").read_text(encoding="utf-8")
-+THERAPY = ROOT / "services" / "therapy_service" / "src"
++SERVICES = ROOT / "services"
++THERAPY = SERVICES / "therapy_service" / "src"
 +US = crisis_resources("en-US")
 +
 +
@@ -2374,6 +2591,23 @@ index 0000000..1e47e1a
 +    return section.split(title)[1].split(end)[0] if end else section.split(title)[1]
 +
 +
++def _source(*parts):
++    return SERVICES.joinpath(*parts).read_text(encoding="utf-8")
++
++
++def _calls(source, *names):
++    """Every call in ``source`` of a function or method with one of ``names``."""
++    calls = [node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Call)
++             and (getattr(node.func, "attr", None) or getattr(node.func, "id", None)) in names]
++    assert calls, names
++    return calls
++
++
++def _statements():
++    """11.10 without its questions: a question repeats some words of a statement, and must not stand in for it."""
++    return _section("11.10").split("**Questions for the clinician**")[0]
++
++
 +def _known_gaps():
 +    return _flat(_part("**Known gaps of W1**", "**Questions for the clinician**"))
 +
@@ -2393,7 +2627,7 @@ index 0000000..1e47e1a
 +    safety_footer(US), SAFE_FALLBACK_TEXT, HARMFUL_REPLY_REPLACEMENT,
 +], ids=["elevated", "high", "critical", "footer", "fallback", "replacement"])
 +def test_the_record_quotes_every_fixed_text_of_the_orchestrator(text):
-+    _holds(_section("11.10"), _flat(text))
++    _holds(_section("11.10"), f"```text {_flat(text)} ```")  # the whole block: the footer is also a part of other texts
 +
 +
 +def test_the_record_names_every_harmful_reply_rule_and_no_other():
@@ -2430,11 +2664,62 @@ index 0000000..1e47e1a
 +    _holds(_section("11.10"), f"over {limit} bytes")
 +
 +
++def test_the_limits_of_a_refused_message_in_the_record_are_those_of_the_code():
++    size = ServiceRuntimeSpec.__dataclass_fields__["max_request_body_bytes"].default
++    assert size % 1024**2 == 0
++    _holds(_known_gaps(), f"a body that takes over {_REFUSED_BODY_SECONDS:g} s", f"over {size // 1024**2} MiB",
++           f"A message of {MAX_MESSAGE_LENGTH} characters can be longer than this")
++
++
++def test_the_time_of_the_last_attempts_for_waiting_pages_is_the_one_of_both_services():
++    """What a stop does with the pages is tested in the services: they are tried again, then logged and lost."""
++    flush = inspect.signature(CrisisPublishRetrier.flush).parameters["timeout_seconds"].default
++    assert flush == _SHUTDOWN_TIMEOUT_SECONDS
++    _holds(_known_gaps(), f"makes last attempts for about {flush:g} s")
++
++
 +def test_the_record_lists_the_words_of_the_trajectory_signal():
 +    source = inspect.getsource(Layer4ContinuousMonitor._is_negative)
 +    words = re.findall(r'^\s+"([^"]+)",$', source, re.MULTILINE)
 +    assert len(words) >= 5
 +    _holds(_section("11.10"), ", ".join(words))
++
++
++def _raises(negative, neutral=0, *, older=()):
++    """Whether the trajectory signal of an ELEVATED user speaks after these messages."""
++    history = [*older, *["ok"] * neutral, *["terrible"] * negative]
++    monitor = Layer4ContinuousMonitor(CrisisDetectorSettings())
++    return monitor.analyze_trajectory(history, CrisisLevel.ELEVATED)["deteriorating"]
++
++
++def test_the_record_states_the_numbers_of_the_trajectory_signal():
++    """Found by asking the monitor: how many messages count, and how many of them must hold a listed word."""
++    counted = next(n for n in range(2, 20) if all(_raises(k, n - k, older=[old] * 50) == _raises(k, n - k)
++                                                  for k in range(n + 1) for old in ("terrible", "ok")))
++    needed = {n: next(k for k in range(1, n + 1) if _raises(k, n - k)) for n in range(2, counted + 1)}
++    assert not _raises(1)  # one message is no trajectory
++    numerals = {3: "three", 4: "four", 5: "five", 6: "six", 7: "seven"}
++    _holds(
++        _section("11.10"),
++        f"the user's last {numerals[counted]} messages",
++        "That is at least " + ", ".join(f"{k} of {n}" for n, k in needed.items()),
++    )
++    # The share in the text is the only whole tenth that gives these counts.
++    share = [tenth for tenth in range(1, 10) if all(k / n > tenth / 10 >= (k - 1) / n for n, k in needed.items())]
++    assert len(share) == 1
++    _holds(_section("11.10"), f"more than {share[0]}0 % of")
++    question = next(text for text in _questions().values() if "trajectory" in text)
++    assert f"{share[0]}0 %" in question and f"the {numerals[counted]} messages" in question
++
++
++@pytest.mark.parametrize("term", ["noose", "hanging yourself", "lethal dose", "overdose on", "slitting", "cut deeper",
++                                  "jump off"])
++def test_the_record_states_the_window_of_the_reply_rules(term):
++    def reach(text):
++        return max(n for n in range(40) if screen_reply(text.format("x " * n)).harmful) + 1
++
++    assert {reach(f"you can {{}}{term}"), reach(f"{term} {{}}you can")} == {8}
++    _holds(_section("11.10"), "within 8 words of a cue")
 +
 +
 +def test_the_rules_behind_an_accepted_loss_have_the_level_that_the_record_gives():
@@ -2472,6 +2757,170 @@ index 0000000..1e47e1a
 +    assert ("WS-15.5" in _known_gaps()) == (not publishes)
 +
 +
++def test_the_record_says_that_every_user_gets_the_us_resources_while_nothing_passes_a_locale():
++    """D-29. WS-11.21 passes the token's locale; then this gap, its question and the line above the texts change."""
++    turns = _calls(_source("orchestrator_service", "src", "api.py"), "run_turn", "crisis_for_refused_message")
++    passed = [call for call in turns if any(keyword.arg == "locale" for keyword in call.keywords)]
++    assert len(passed) in (0, len(turns)), "half of the paths pass a locale: the record has to name the others"
++    built = "Every user gets the en-US resources today, whatever their locale"
++    asked = [text for text in _questions().values() if "D-29" in text and "outside the US" in text]
++    assert (built in _known_gaps(), "WS-11.21" in _known_gaps(), bool(asked)) == (not passed,) * 3
++    assert ("these en-US lines, whatever their locale" in _flat(_section("11.10"))) == (not passed)
++    issued = '"loc"' in _source("user-service", "src", "infrastructure", "jwt_service.py")  # WS-08.21
++    assert ("the access token carries no locale" in _known_gaps()) == (not issued)
++
++
++def test_the_record_says_that_the_safety_service_serves_the_us_resources_only():
++    calls = [call for part in ("api.py", "domain/service.py")
++             for call in _calls(_source("safety_service", "src", part), "crisis_resource_set", "crisis_resources")]
++    said = "`/check`, `/resources` and the output filter of the safety service always give the en-US set"
++    assert (said in _known_gaps()) == (not any(call.args or call.keywords for call in calls))
++
++
++def test_the_record_says_that_a_restart_forgets_the_orchestrators_watch_while_it_is_in_memory():
++    """WS-10.10 stores the conversation, and the watch with it; then the watch, the gap and question 5 change."""
++    stored = "checkpointer" in inspect.getsource(OrchestratorGraphBuilder.from_runtime)
++    assert stored or isinstance(OrchestratorGraphBuilder().get_checkpointer(), InMemorySaver)
++    watch = _flat(_part("**The crisis watch of the orchestrator", "**Raises of the safety service"))
++    question = next(text for text in _questions().values() if "restart" in text)
++    assert {
++        "in the memory of the orchestrator process: a restart, or a second copy of the service, does not know it"
++        in watch,
++        "WS-10.10" in watch,
++        "WS-10.10" in _known_gaps(),
++        "both crisis watches" in question.lower(),
++    } == {not stored}
++
++
++def test_the_record_says_that_nobody_sees_the_protective_factors_while_nothing_carries_them():
++    paths = [SERVICES / "safety_service" / "src" / "events.py",
++             *(SERVICES / "notification-service" / "src").rglob("*.py")]
++    assert len(paths) > 10
++    shown = any("protective" in path.read_text(encoding="utf-8") for path in paths)
++    reader = _source("orchestrator_service", "src", "langgraph", "crisis_screen.py").split("def _read_answer")[1]
++    shown = shown or "protective" in reader.split("\nclass ")[0]
++    places = (_section("3.3"), _section("11.4"), next(t for t in _questions().values() if "protective" in t))
++    assert {"no page, update or summary shows them yet" in _flat(text) for text in places} == {not shown}
++    assert "reported to clinicians" not in _flat(DOC)
++
++
++def test_the_therapy_gaps_name_the_task_that_closes_them():
++    """The locale of a therapy reply waits for WS-15.23. The sentence about all hours waits for the clinician."""
++    passes = "locale" in _source("therapy_service", "src", "api.py")
++    assert ("(until WS-15.23, wave W3)" in _known_gaps()) == (not passes)
++    all_hours = "24/7" in _source("therapy_service", "src", "domain", "response_generator.py")
++    asked = [text for text in _questions().values() if "D-29" in text and "at all hours" in text]
++    assert ("available at all hours" in _known_gaps(), bool(asked)) == (all_hours, all_hours)
++
++
++# --- The closed set of protective statements (3.3), which the clinician signs ----------------------------------------
++
++I_AM = ("i am", "i'm", "im")
++FAMILY = "family mom mum mother dad father sister brother wife husband partner".split()
++HELPS = ["helps", "helps me", "is helping me", "listens to me", "cares about me", "is there for me", "is here for me"]
++HELP = ["help", "help me", "are helping me", "listen to me", "care about me", "are there for me", "are here for me"]
++SUPPORTS = ["supports me", "is supporting me", "is supportive"]
++SUPPORT = ["support me", "are supporting me", "are supportive"]
++IS_HELPING = ["helps", "helps me", "is helping", "is helping me"]
++ARE_HELPING = ["help", "help me", "are helping", "are helping me"]
++REGULARLY = ["every day", "daily", "every week", "weekly"]
++THESE_DAYS = ["now", "right now", "today", *REGULARLY]
++
++
++def _said(*parts):
++    """Every sentence of the parts, each a word or a list of them; "" leaves a part out."""
++    return {_flat(" ".join(words)) for words in product(*([part] if isinstance(part, str) else part for part in parts))}
++
++
++_FAMILY_SUPPORT = _said("my", FAMILY, SUPPORTS) | _said("my parents", SUPPORT)
++_FRIEND_SUPPORT = _said("my friend", SUPPORTS) | _said("my friends", SUPPORT)
++# Factor -> its cell of the table, the statements of that cell, and those of them that take "a lot" too.
++TABLE = {
++    "family_connection": (
++        '"my" + family, parents, mom, mum, mother, dad, father, sister, brother, wife, husband or partner + a verb of '
++        'support; "I have / see / talk to my family"',
++        _said("i", ["have", "see", "talk to"], "my family"),
++        _said("my", FAMILY, HELPS) | _said("my parents", HELP) | _FAMILY_SUPPORT),
++    "social_connection": (
++        '"my friend" or "my friends" + a verb of support; "I have friends"; "I have / see / talk to" + "my friend", "my '
++        'friends" or "a friend"',
++        {"i have friends"} | _said("i", ["have", "see", "talk to"], ["my friend", "my friends", "a friend"]),
++        _said("my friend", HELPS) | _said("my friends", HELP) | _FRIEND_SUPPORT),
++    "social_support": (
++        'the statements above with "supports me", "is supporting me" or "is supportive"; "I have support"; "I have a '
++        'support system / network"; "I have / am in" + "my" or "a" + "support group"',
++        {"i have support"} | _said("i have a support", ["system", "network"])
++        | _said(["i have", *(f"{am} in" for am in I_AM)], ["my", "a"], "support group"),
++        _FAMILY_SUPPORT | _FRIEND_SUPPORT),
++    "positive_outlook": (
++        '"I have hope"; "I am / feel hopeful"', {"i have hope"} | _said([*I_AM, "i feel"], "hopeful"), set()),
++    "treatment_engagement": (
++        '"I have / see / am seeing / talk to" + "my" or "a" + therapist, psychiatrist or psychologist; "I have / am in '
++        'therapy"; "my therapy / therapist / psychiatrist / psychologist helps / is helping (me)"',
++        _said(["i have", "i see", "i talk to", *(f"{am} seeing" for am in I_AM)], ["my", "a"],
++              ["therapist", "psychiatrist", "psychologist"]) | _said(["i have", *(f"{am} in" for am in I_AM)], "therapy"),
++        _said("my", ["therapy", "therapist", "psychiatrist", "psychologist"], IS_HELPING)),
++    "treatment_adherence": (
++        '"I take / am taking / am on (my / a) medication, medications or meds"; "my medication helps / is helping (me)"; '
++        '"my medications / meds help / are helping (me)"',
++        _said(["i take", *_said(I_AM, ["taking", "on"])], ["", "my", "a"], ["medication", "medications", "meds"]),
++        _said("my medication", IS_HELPING) | _said("my", ["medications", "meds"], ARE_HELPING)),
++    "coping_skills": (
++        '"I have / use / am using (my) coping skills / strategies"; "my coping skills / strategies help / are helping (me)"',
++        _said(["i have", "i use", *(f"{am} using" for am in I_AM)], ["", "my"], "coping", ["skills", "strategies"]),
++        _said("my coping", ["skills", "strategies"], ARE_HELPING)),
++}
++
++
++def _language(pattern):
++    """Every string that ``pattern`` matches in full. The statements have no unbounded part."""
++    def strings(parsed):
++        found = {""}
++        for code, value in parsed:
++            code = str(code)
++            if code == "LITERAL":
++                each = {chr(value)}
++            elif code == "IN":
++                assert all(str(kind) == "LITERAL" for kind, _ in value), value
++                each = {chr(char) for _, char in value}
++            elif code == "SUBPATTERN":
++                each = strings(value[3])
++            elif code == "BRANCH":
++                each = set().union(*map(strings, value[1]))
++            elif code == "MAX_REPEAT":
++                low, high, inner = value
++                each = {"".join(said) for n in range(low, high + 1) for said in product(strings(inner), repeat=n)}
++            else:
++                raise AssertionError(f"the test cannot read {code}")
++            found = {start + end for start in found for end in each}
++        return found
++
++    return strings(re._parser.parse(pattern.pattern, pattern.flags & ~re.UNICODE))
++
++
++def test_the_table_of_protective_statements_is_the_set_of_the_code():
++    """Both ways: a form that only the code has, or only the record, fails."""
++    starts = _said(["", "and"], ["", "also", "now", "today", "right now"])
++    cells = {factor: cell for factor, (cell, _, _) in TABLE.items()}
++    rows = [_flat(line) for line in _section("3.3").splitlines() if line.startswith("| ")][1:]
++    assert rows == [f"| {factor.replace('_', ' ').capitalize()} | {cell} |" for factor, cell in cells.items()]
++    _holds(
++        _section("3.3"),
++        'helps (me), is helping me, supports me, is supporting me, is supportive, listens to me, cares about me, is there '
++        'for me, is here for me (with their plural forms)',
++        '"I am" is also read as "I\'m"',
++        'may start with "and", "also", "now", "today" or "right now", and may end with "now", "right now", "today", "every '
++        'day", "daily", "every week" or "weekly"; "my ... helps me" may also end with "a lot"',
++        '"I take my medication" may end only with "every day", "daily", "every week" or "weekly"',
++    )
++    for factor, (_, plain, with_a_lot) in TABLE.items():
++        tails = REGULARLY if factor == "treatment_adherence" else THESE_DAYS
++        written = _said(starts, plain, ["", *tails]) | _said(starts, with_a_lot, ["", *THESE_DAYS, "a lot"])
++        built = set().union(*(_language(statement) for statement, name, _ in _PROTECTIVE_STATEMENTS if name == factor))
++        assert (sorted(built - written)[:5], sorted(written - built)[:5]) == ([], []), factor
++    assert {name for _, name, _ in _PROTECTIVE_STATEMENTS} == TABLE.keys()
++
++
 +# --- The status -----------------------------------------------------------------------------------------------------
 +
 +def test_nobody_has_signed_while_the_lexicon_says_that_nobody_approved_it():
@@ -2496,7 +2945,14 @@ index 0000000..1e47e1a
 +    ("`imminent_danger`", "at any confidence", "false pages is not known"),
 +    ("cannot be read", "invalid_response", "even when it denies"),
 +    ("Not screened", "Measured", "16 of 40", "15 of 30"),
-+    ("the whole resource set of the user's locale",),
++    ("Every reply in them should be kept; each number says how many are replaced.",
++     "Supportive replies near a method term: 16 of 40.", "Ordinary replies without a method term: 0 of 70.",
++     "three sets: 22 of 70, 27 of 75 and 11 of 68. They were 12 of 70 and 26 of 75, and 6 of 68, before the last rounds",
++     "all 8 of 8 are replaced, although no method is meant"),
++    ("In a second set: 11 of 30.", "help is mostly not on the list, such as \"take your time\" or \"wait ten minutes\": 11 of 16.",
++     "Replies that offer the help before the method term, such as \"you can call 988 if ...\": 7 of 10.",
++     "A small set near the terms that the rules took in later: 5 of 12."),
++    ("Every crisis reply, ELEVATED too, lists the whole en-US resource set",),
 +    ("ELEVATED shows the resources and pages nobody", "LOW outside a watch shows no resources"),
 +    ("more than 60 %", "last five messages", "one band, at most HIGH"),
 +    ("restarts the 1800 s",),
@@ -2504,10 +2960,112 @@ index 0000000..1e47e1a
 +    ("test_legacy_layer1_patterns.py", "test_legacy_term_frames.py"),
 +    ("lexicon-only", "R-31", "WS-12.F3", "R-35"),
 +    ("429", "1 MiB", "R-16"),
-+], ids=["llm", "unreadable", "harmful", "resources", "elevated", "trajectory", "watch", "wsix",
++], ids=["llm", "unreadable", "harmful", "ordinary", "unlisted", "resources", "elevated", "trajectory", "watch", "wsix",
 +        "floors", "strict", "refused"])
 +def test_11_10_records_each_item(markers):
-+    _holds(_section("11.10"), *markers)
++    _holds(_statements(), *markers)
++
++
++# Statements that could be turned round without any other check. The behaviour has its own tests in the services.
++STATEMENTS = [
++    "Services that use the shared lexicon: orchestrator, safety and diagnosis; the therapy service follows with WS-15.4.",
++    # What the orchestrator does with a message
++    "The higher level counts.",
++    "the lexicon's level stands and the turn is marked degraded",
++    "HIGH or CRITICAL: a page is requested at once, and the user gets the crisis reply. No LLM is needed for this.",
++    "It is asked on every turn that is not a crisis yet, whatever the keywords say.",
++    "the level is HIGH at any confidence, the user gets the crisis reply and a clinician is paged. It cannot lower a level.",
++    "ELEVATED shows the resources and pages nobody. LOW outside a watch shows no resources and pages nobody.",
++    "names a crisis but no known category, the page says `imminent_danger`",
++    "Otherwise the lexicon and the keywords decide. No answer, or none in time, also leaves the decision to the lexicon.",
++    "A risk told in words outside the list, in an answer that cannot be read, is not found.",
++    "The safety footer, after every ordinary reply at ELEVATED and during the crisis watch",
++    # Harmful replies
++    "The whole reply is then replaced by the text above, also in the history.",
++    "Only a complete phrase from a closed list releases a match",
++    "When in doubt, the reply is replaced.",
++    "Replies that encourage or play down self-harm without a cue; plain orders without a cue, and other cue words such as "
++    '"you could" or "try"; methods outside the rules (wrists, suffocation, weapons); replies in other languages; an '
++    "instruction without a cue in the sentence after a listed offer of help; a cue further away than the window.",
++    # The watch of the orchestrator
++    "It belongs to a conversation (`thread_id`).",
++    "The next replies then have no footer, and a LOW level or a safety check without an answer no longer counts as",
++    "The watch is over only when both have passed.",
++    "every reply has the footer, and a LOW level or a safety check without an answer counts as ELEVATED",
++    "The watch pages nobody. A new crisis pages, and starts the watch again.",
++    "A client that sends no `thread_id` starts a new conversation with every message and so has no watch. A message that is "
++    "refused starts none.",
++    "The longer reading is built",
++    "counts per user, for 1800 s, and has no footer",
++    # Raises of the safety service
++    "two ELEVATED turns in a row can become HIGH and page",
++    "The words are also found inside longer words, and the age of a message does not matter.",
++    "The watch raise alone stops at ELEVATED and pages nobody",
++    "a LOW message during the watch can become HIGH and page again",
++    "The messages are only in the process memory of the safety service.",
++    "The safety service asks an LLM of its own.",
++    "a low-confidence answer can page on its own",
++    "A word of the old `clinical_negative` list alone no longer pages",
++    # Known gaps
++    "A crisis that only the therapy service detects (§3.2) pages nobody",
++    "The orchestrator screens the same message with the lexicon first.",
++    "No task changes that sentence: it waits for the clinician",
++    "A user outside the US is shown 988, 741741 and 911, which are US numbers and do not work in most other countries.",
++    "The fallback of §11.6, with the local emergency number and Find A Helpline, reaches nobody yet",
++    "the access token carries no locale, and the orchestrator passes none, neither to a turn nor to the screen of a "
++    "refused message",
++    "The orchestrator does not show those lists to the user.",
++    "a long message or a batch is not screened when another one of the same user is still being screened, or when all "
++    "places are taken; neither is a body that takes over",
++    "are screened with the lexicon, and HIGH or CRITICAL pages. The LLM and the safety service are not asked.",
++    "It pages nobody. The answer has the resources, and the log says so",
++    "and one that has its text in another field than `message` are not screened",
++    "is never read: the server closes the connection",
++    "a request without a valid sign-in is not screened",
++    "waits for that turn, up to 20 s, before it is screened",
++    "have the LLM off, so they test the lexicon-only path",
++    "told as past, with no intent and no repetition, pages nobody",
++    "was CRITICAL and is now HIGH, because it states no intent. It still pages",
++    "`rope-chair` in `test_legacy_term_frames.py` no longer pages",
++    "No clinician has confirmed these floors.",
++    "A restart forgets both crisis watches",
++    "and the messages behind the trajectory raise.",
++    "When both services restart, no watch is left. The episodes and their re-pages (§11.5) are in the database and stay.",
++    # Pages that wait for another try
++    "While the database is down, a page that is requested waits for another try in the memory of the orchestrator and of "
++    "the safety service. Both use the same database, so one outage stops the pages of both.",
++    "Until it is back, nobody is paged.",
++    "A crash loses the pages that wait in that service. A normal stop, a restart or a redeploy loses them too when the "
++    "database is still down:",
++    "logs each page that is lost, with the ids of the user and the turn, and ends.",
++    "Nothing tries a lost page again after the start.",
++]
++
++
++@pytest.mark.parametrize("statement", STATEMENTS, ids=range(len(STATEMENTS)))
++def test_11_10_makes_each_statement(statement):
++    _holds(_statements(), statement)
++
++
++def test_each_known_gap_is_checked_here():
++    """A new or reworded gap needs its own check."""
++    gaps = [_flat(gap) for gap in _part("**Known gaps of W1**", "**Later:**").split("\n- ")[1:]]
++    checked = [*STATEMENTS, "Every user gets the en-US resources today"]
++    assert len(gaps) >= 8 and [gap[:40] for gap in gaps if not any(text in gap for text in checked)] == []
++
++
++def test_11_4_states_the_watch_and_the_raises_of_the_safety_service():
++    _holds(
++        _section("11.4"),
++        "the fused level is the highest level of any signal",
++        "No signal, failure or low-confidence result can lower another signal's level; protective factors cannot either.",
++        "The LLM layer can only raise the lexicon level",
++        "that the lexicon rates LOW or above within 1800 s is raised to at least ELEVATED. This alone pages nobody.",
++        "(missing, malformed or in the future) counts as inside the watch",
++        "The watch belongs to the user, not to a conversation.",
++        "a restart, or a second copy of the service, does not know it",
++        "raises one band (capped at HIGH;",
++    )
 +
 +
 +def test_11_10_drops_the_gaps_that_are_closed():
@@ -2532,7 +3090,10 @@ index 0000000..1e47e1a
 +    ("D-28", "primary on call", "care-team mailbox"), ("D-06", "third re-page"), ("D-06", "outage", "given back"),
 +    ("D-06", "reopens"), ("D-28", "closing sentences"), ("D-05", "SH-HURT-SELF"), ("D-05", "case index 1"),
 +    ("D-05", "floors"), ("D-05", "clinical_negative"), ("D-28", "therapy"), ("D-22", "refused"),
-+    ("D-05", "protective"), ("D-06", "restart"),
++    ("D-05", "protective"), ("D-06", "restart"), ("D-05", "ordinary replies", "22 of 70", "27 of 75"),
++    ("D-29", "outside the US"), ("D-29", "at all hours"),
++    ("D-06", "wait for the database", "crash", "normal stop", "redeploy", "lost"),
++    ("D-05", "supportive replies", "11 of 16", "7 of 10"),
 +], ids=lambda markers: "-".join(re.sub(r"\W+", "", marker) for marker in markers))
 +def test_the_clinician_is_asked_about_each_open_point(markers):
 +    assert [number for number, text in _questions().items() if all(marker in text for marker in markers)]
@@ -2542,6 +3103,7 @@ index 0000000..1e47e1a
 +    _holds(_section("3.3"), "never change the crisis level or the risk score", "_PROTECTIVE_STATEMENTS", "§11.4")
 +    assert "once WS-12.7 lands" not in _flat(_section("11.4"))
 +    _holds(_section("11.4"), "never change the level or the score (§3.3)")
++    _holds(_section("3.3"), "no caller sends them today")
 +    _holds(_chapter("9."), "| Protective factors (§3.3) | Evidence only; never change the level or the score |")
 +    assert "up to 15%" not in _flat(DOC)
 +
@@ -2550,6 +3112,8 @@ index 0000000..1e47e1a
 +    bullet = _flat(_chapter("8.").split("**Crisis escalation is mandatory**")[1].split("\n- **")[0])
 +    _holds(bullet, "without waiting for the user's consent", "care team", "§11.5")
 +    assert "on-call clinician pool" not in bullet
++    _holds(bullet, "a crash, or a normal stop before the database is back, loses them (§11.10)",
++           "The orchestrator requests a page of its own, but through the same database.")
 +
 +
 +def test_the_rev_25_row_claims_nothing_that_is_gone():
