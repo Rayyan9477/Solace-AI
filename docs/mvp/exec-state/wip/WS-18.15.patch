@@ -1,0 +1,505 @@
+diff --git a/docs/mvp/exec-state/reports/WS-18.15-report.md b/docs/mvp/exec-state/reports/WS-18.15-report.md
+new file mode 100644
+index 0000000..773a609
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-18.15-report.md
+@@ -0,0 +1,58 @@
++# WS-18.15 report: no fabricated evidence (MVP-300, MVP-305)
++
++Status: done, held patch (W5 task started early). Base tree `931d09fa11fc0d077f07e7ea566341249c8a967d`;
++head tree `8845fc11684ab8f14561e01693aeb06ab1cedd07`. No git writes. No real LLM call, no Docker.
++
++## Files (under `services/personality_service/`)
++- `src/ml/roberta_model.py`: `RoBERTaPersonalityDetector.is_trained`.
++- `src/domain/trait_detector.py`: `TraitDetectionResult.has_evidence`; the LIWC placeholder and the exception fallback
++  set it False; RoBERTa runs only when weighted and trained; only results with evidence and positive weight enter the
++  scores, markers, confidence and contributors.
++- `src/domain/service.py`: a detection without contributors writes nothing; it still raises `ProfileErasedError`.
++- `tests/test_mvp_300_no_fabricated_evidence.py` (new, 15 cases).
++- `tests/test_service.py`, `tests/test_trait_detector.py`: `LONG_TEXT`, as the brief lists.
++- Not in the brief, setup only, every assertion unchanged:
++  - `tests/test_mvp_171_detect_sources.py`: the log test gives RoBERTa a weight and `is_trained`, or it is never called.
++  - `tests/test_mvp_304_persist_before_cache.py`: two stub detectors name a contributor, or nothing is stored.
++
++## RED (new file on the old code): 14 failed, 1 passed
++- `assert 0.8441176470588235 == 0.95` (LIWC placeholder dilutes the LLM).
++- `assert 0.27512678527291634 == 0.3`; `roberta_` markers present.
++- `'TraitDetectionResult' object has no attribute 'has_evidence'`; `... no attribute 'is_trained'`.
++- A stored profile moved on a no-evidence detection: `assert (3, 2) == (2, 1)`.
++- Passed: the erased-user case (a guard; the mutant below kills it).
++
++## GREEN and regression
++- New file: 15 passed.
++- `services/personality_service/tests`: 700 passed (after it only the import order of the new file changed; file rerun).
++- `tests/contracts`: 128 passed, 9 xfailed (manifest). `tests/bootstrap/test_service_conformance.py`: 21 passed.
++- Mutants on a copy (removed), control green: 12 of 12 killed (placeholder or fallback counted, evidence filter off,
++  confidence over all results, each RoBERTa gate, each part of `is_trained`, always write, no erased check).
++- ruff: `src` and the edited old tests carry many older findings; the new file keeps one N814 (`AssessmentSource as S`).
++
++## Brief checked against the code (proposed rulings)
++1. The brief's `detect()`/`outcome` text fits today's `assess()` (WS-18.6). No readiness section exists. - Cost if wrong: none.
++2. Its file list misses the 171 and 304 tests above; they count as declared, setup only. - Without them 4 tests fail. - Cost if wrong: a held patch that is red.
++3. The erasure check stays on the no-evidence path (`_refuse_erased` after the detection). - WS-18.12 promises 410 also
++   for an erasure that arrives during a detection. - Cost if wrong: one line.
++4. A no-evidence detection does not read the store. After a restart, or after an erasure in another process, it answers
++   200 neutral instead of 410 until a write is tried. - Nothing personal is returned or stored; a read on this path would
++   add a database dependency and a 503 to a neutral answer. - Cost if wrong: the caller keeps sending an erased user's
++   short texts to this service (no LLM evidence came from them).
++5. LIWC evidence means "has `trait_scores`", as the brief says. A real analysis without a single marker still counts. -
++   Cost if wrong: see Concern 1.
++
++## Hand-offs
++- WS-18.17 (not 18.15): the `EventBus._published_events` line from WS-18.12 belongs there. This task publishes nothing,
++  and 18.17 is the task that adds publishing; `purge_user_state` must cover the list and an erased user must not publish.
++- Controller: this closes the open line from WS-18.6 to WS-18.15 (all three points).
++- WS-18.17: publish nothing for a detection without contributors (its brief already says so).
++
++## Concerns
++1. 20 or more words that LIWC's English lists do not know (for example another language) still give scores with
++   trait_scores, so they move the profile at full LIWC confidence. Out of this brief; for the multi-locale work (D-29).
++
++## Not verified
++- No real RoBERTa checkpoint exists, so the trained path is tested with stand-ins.
++- No real-infrastructure run (the brief needs none); the realinfra personality tests use 20+ word texts and were not run.
++- No full stack, no `mypy`.
+diff --git a/services/personality_service/src/domain/service.py b/services/personality_service/src/domain/service.py
+index 4cb892a..00b41a7 100644
+--- a/services/personality_service/src/domain/service.py
++++ b/services/personality_service/src/domain/service.py
+@@ -353,7 +353,10 @@ class PersonalityOrchestrator(ServiceBase):
+         evidence = []
+         if request.include_evidence:
+             evidence = self._extract_evidence(ocean_scores)
+-        await self._apply_assessment(request.user_id, ocean_scores)
++        if contributors:
++            await self._apply_assessment(request.user_id, ocean_scores)
++        else:  # no evidence: the neutral answer must not move the profile
++            self._refuse_erased(request.user_id)  # an erasure that came during the detection
+         processing_time_ms = (time.perf_counter() - start_time) * 1000
+         logger.info("personality_detected", user_id=str(request.user_id), confidence=ocean_scores.overall_confidence, processing_time_ms=round(processing_time_ms, 2))
+         return DetectPersonalityResponse(
+diff --git a/services/personality_service/src/domain/trait_detector.py b/services/personality_service/src/domain/trait_detector.py
+index 6052351..503c31c 100644
+--- a/services/personality_service/src/domain/trait_detector.py
++++ b/services/personality_service/src/domain/trait_detector.py
+@@ -70,6 +70,7 @@ class TraitDetectionResult:
+     scores: dict[PersonalityTrait, float] = field(default_factory=dict)
+     confidence: float = 0.5
+     evidence: list[str] = field(default_factory=list)
++    has_evidence: bool = True  # False for a placeholder: nothing was read from the text
+     timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+ 
+ 
+@@ -144,6 +145,7 @@ class TextBasedDetector:
+                 scores=scores,
+                 confidence=ocean_scores.overall_confidence,
+                 evidence=evidence,
++                has_evidence=bool(ocean_scores.trait_scores),  # none for too few words
+             )
+         except Exception as e:
+             logger.warning("liwc_detection_failed", error_type=type(e).__name__)
+@@ -152,6 +154,7 @@ class TextBasedDetector:
+                 scores={trait: 0.5 for trait in PersonalityTrait},
+                 confidence=0.3,
+                 evidence=[],
++                has_evidence=False,
+             )
+ 
+ 
+@@ -262,8 +265,9 @@ class TraitDetector:
+     async def assess(self, text: str, sources: list[AssessmentSource] | None = None) -> DetectionOutcome:
+         """Run the requested detectors and name the ones that contributed.
+ 
+-        LIWC also runs when no requested detector gave a result, so that the scores are never a
+-        placeholder. Text below the minimum length gives neutral scores with no contributor.
++        LIWC also runs when no requested detector gave evidence. A result without evidence does not
++        count: with none, and for text below the minimum length, the scores are neutral and there is no
++        contributor.
+         """
+         if len(text) < self._settings.min_text_length:
+             logger.warning("text_too_short", length=len(text), min_required=self._settings.min_text_length)
+@@ -297,8 +301,8 @@ class TraitDetector:
+             except Exception as e:
+                 logger.warning("llm_detection_failed", error_type=type(e).__name__)
+ 
+-        # RoBERTa detection
+-        if self._roberta is not None:
++        # RoBERTa detection: an untrained head gives numbers that say nothing about the text.
++        if self._roberta is not None and self._settings.ensemble_weights_roberta > 0 and self._roberta.is_trained:
+             try:
+                 roberta_scores = await self._roberta.detect(text)
+                 roberta_result = TraitDetectionResult(
+@@ -322,10 +326,16 @@ class TraitDetector:
+ 
+         return DetectionOutcome(self._ensemble_scores(results), self._contributors(results))
+ 
++    def _weighted(self, results: list[TraitDetectionResult]) -> list[tuple[TraitDetectionResult, float]]:
++        """The results that have evidence and a positive weight, each with its weight times confidence."""
++        backed = [r for r in results if r.has_evidence]
++        weights = self._source_weights(backed)
++        weighted = ((r, weights.get(r.source, 0.3) * r.confidence) for r in backed)
++        return [(r, weight) for r, weight in weighted if weight > 0]
++
+     def _contributors(self, results: list[TraitDetectionResult]) -> tuple[AssessmentSource, ...]:
+-        """The sources whose ensemble weight times confidence is positive."""
+-        weights = self._source_weights(results)
+-        return tuple(r.source for r in results if weights.get(r.source, 0.3) * r.confidence > 0)
++        """The sources that enter the ensemble."""
++        return tuple(r.source for r, _ in self._weighted(results))
+ 
+     def _ensemble_scores(self, results: list[TraitDetectionResult]) -> OceanScoresDTO:
+         """Combine multiple detection results into ensemble scores.
+@@ -341,22 +351,21 @@ class TraitDetector:
+         Wire MultimodalFusion.fuse() when voice/behavioral modalities
+         are added.
+         """
+-        if not self._contributors(results):
++        counted = self._weighted(results)
++        if not counted:
+             return self._neutral_scores()
+ 
+-        weights = self._source_weights(results)
+         weighted_scores: dict[PersonalityTrait, float] = {trait: 0.0 for trait in PersonalityTrait}
+         total_weight = 0.0
+         all_evidence: list[str] = []
+-        for result in results:
+-            weight = weights.get(result.source, 0.3) * result.confidence
++        for result, weight in counted:
+             total_weight += weight
+             for trait, score in result.scores.items():
+                 weighted_scores[trait] += score * weight
+             all_evidence.extend(result.evidence)
+         for trait in PersonalityTrait:
+             weighted_scores[trait] /= total_weight
+-        overall_confidence = sum(r.confidence for r in results) / len(results)
++        overall_confidence = sum(r.confidence for r, _ in counted) / len(counted)
+         trait_scores = self._build_trait_scores(weighted_scores, overall_confidence, all_evidence)
+         return OceanScoresDTO(
+             openness=weighted_scores[PersonalityTrait.OPENNESS],
+diff --git a/services/personality_service/src/ml/roberta_model.py b/services/personality_service/src/ml/roberta_model.py
+index 1faadbe..bb6f05a 100644
+--- a/services/personality_service/src/ml/roberta_model.py
++++ b/services/personality_service/src/ml/roberta_model.py
+@@ -206,6 +206,12 @@ class RoBERTaPersonalityDetector:
+             has_model=self._model is not None,
+         )
+ 
++    @property
++    def is_trained(self) -> bool:
++        """Model and tokenizer are present and the classification head has loaded weights."""
++        return (self._model is not None and self._tokenizer is not None
++                and self._classification_head._weights_loaded)
++
+     async def detect(self, text: str) -> OceanScoresDTO:
+         """Detect OCEAN personality traits from text."""
+         if not text or len(text.strip()) < 10:
+diff --git a/services/personality_service/tests/test_mvp_171_detect_sources.py b/services/personality_service/tests/test_mvp_171_detect_sources.py
+index 09e60c3..3cd5322 100644
+--- a/services/personality_service/tests/test_mvp_171_detect_sources.py
++++ b/services/personality_service/tests/test_mvp_171_detect_sources.py
+@@ -186,8 +186,10 @@ async def test_mvp_171_failures_log_no_exception_text(monkeypatch) -> None:
+     async def _fail(*args, **kwargs):
+         raise ValueError(secret)
+ 
+-    detector = TraitDetector(TraitDetectorSettings(), llm_client=_FakeLLM(error=RuntimeError(secret)))
++    detector = TraitDetector(TraitDetectorSettings(ensemble_weights_roberta=0.3),  # RoBERTa runs only when
++                             llm_client=_FakeLLM(error=RuntimeError(secret)))   # weighted and trained
+     await detector.initialize()
++    monkeypatch.setattr(type(detector._roberta), "is_trained", True)
+     monkeypatch.setattr(detector._text_detector._liwc, "process", _fail)
+     monkeypatch.setattr(detector._roberta, "detect", _fail)
+     with structlog.testing.capture_logs() as logs:
+diff --git a/services/personality_service/tests/test_mvp_300_no_fabricated_evidence.py b/services/personality_service/tests/test_mvp_300_no_fabricated_evidence.py
+new file mode 100644
+index 0000000..290b774
+--- /dev/null
++++ b/services/personality_service/tests/test_mvp_300_no_fabricated_evidence.py
+@@ -0,0 +1,187 @@
++"""MVP-300 / MVP-305: only real evidence shapes scores, confidence and profiles (WS-18.15)."""
++from __future__ import annotations
++
++import asyncio
++from uuid import uuid4
++
++import pytest
++
++from services.personality_service.src.domain.errors import ProfileErasedError
++from services.personality_service.src.domain.service import (
++    PersonalityOrchestrator,
++    PersonalityServiceSettings,
++)
++from services.personality_service.src.domain.trait_detector import (
++    TextBasedDetector,
++    TraitDetector,
++    TraitDetectorSettings,
++)
++from services.personality_service.src.ml.liwc_features import LIWCProcessor
++from services.personality_service.src.ml.roberta_model import RoBERTaPersonalityDetector
++from services.personality_service.src.schemas import AssessmentSource as S
++from services.personality_service.src.schemas import DetectPersonalityRequest, OceanScoresDTO
++from services.personality_service.tests.fixtures import InMemoryPersonalityRepository
++
++LONG_TEXT = ("I keep a careful plan for every week and I like to finish my work early so that I can "
++             "relax with friends and talk about the new ideas we discovered together")
++SHORT_TEXT = "I worry all the time and cannot stop thinking about it"
++REPLY = ('{"openness": 0.5, "conscientiousness": 0.5, "extraversion": 0.5, "agreeableness": 0.5, '
++         '"neuroticism": 0.95, "evidence": ["worry_language"]}')
++SCORES = OceanScoresDTO(openness=0.9, conscientiousness=0.6, extraversion=0.5, agreeableness=0.8, neuroticism=0.4)
++
++
++class _FakeLLM:
++    is_available = True
++
++    async def generate(self, **kwargs) -> str:
++        return REPLY
++
++
++class _Stub:
++    """Stands for a tokenizer or a model; no case here runs it."""
++
++    def eval(self) -> None:
++        pass
++
++
++async def _detector(llm=None, **settings) -> TraitDetector:
++    detector = TraitDetector(TraitDetectorSettings(**settings), llm_client=llm)
++    await detector.initialize()
++    return detector
++
++
++def _orch(repo=None, detector: TraitDetector | None = None) -> PersonalityOrchestrator:
++    return PersonalityOrchestrator(settings=PersonalityServiceSettings(enable_llm_detection=False),
++                                   trait_detector=detector, llm_client=None, repository=repo)
++
++
++def _request(user_id, text: str = SHORT_TEXT, **fields) -> DetectPersonalityRequest:
++    return DetectPersonalityRequest(user_id=user_id, text=text, **fields)
++
++
++async def _liwc_fails(*args, **kwargs):
++    raise ValueError("synthetic")
++
++
++async def test_mvp_305_liwc_placeholder_does_not_dilute_the_llm() -> None:
++    assert len(SHORT_TEXT) >= 50 and len(SHORT_TEXT.split()) < 20
++    outcome = await (await _detector(_FakeLLM())).assess(SHORT_TEXT)
++    assert outcome.scores.neuroticism == pytest.approx(0.95)
++    assert outcome.scores.overall_confidence == pytest.approx(0.65)
++    assert outcome.contributing_sources == (S.LLM_ZERO_SHOT,)
++
++
++async def test_mvp_300_untrained_roberta_adds_no_confidence_drag_or_evidence() -> None:
++    scores = await (await _detector(_FakeLLM())).detect(LONG_TEXT)
++    liwc = await LIWCProcessor().process(LONG_TEXT)
++    markers = [m for ts in scores.trait_scores for m in ts.evidence_markers]
++    assert not any(m.startswith("roberta_") for m in markers)
++    assert scores.overall_confidence == pytest.approx((liwc.overall_confidence + 0.65) / 2)
++
++
++async def test_mvp_305_no_evidence_leaves_the_profile_untouched() -> None:
++    orch = _orch()
++    user_id = uuid4()
++    response = await orch.detect_personality(_request(user_id))
++    assert response.confidence == pytest.approx(0.3)
++    assert response.assessment_source == S.ENSEMBLE
++    assert response.evidence == []
++    assert orch._profile_store.get(user_id) is None
++
++
++async def test_mvp_305_a_liwc_failure_is_no_evidence(monkeypatch) -> None:
++    text_detector = TextBasedDetector()
++    monkeypatch.setattr(text_detector._liwc, "process", _liwc_fails)
++    assert (await text_detector.detect(LONG_TEXT)).has_evidence is False
++
++    detector = await _detector()
++    monkeypatch.setattr(detector._text_detector._liwc, "process", _liwc_fails)
++    outcome = await detector.assess(LONG_TEXT)
++    assert (outcome.contributing_sources, outcome.scores.trait_scores) == ((), [])
++
++
++async def test_mvp_305_a_real_liwc_analysis_is_evidence() -> None:
++    assert (await TextBasedDetector().detect(LONG_TEXT)).has_evidence is True
++    assert (await TextBasedDetector().detect(SHORT_TEXT)).has_evidence is False
++
++
++@pytest.mark.parametrize("text", [SHORT_TEXT, "short but valid"], ids=["few-words", "few-characters"])
++async def test_mvp_305_no_evidence_changes_no_stored_profile(text) -> None:
++    repo = InMemoryPersonalityRepository()
++    orch = _orch(repo)
++    user_id = uuid4()
++    await orch.update_profile_from_scores(user_id, SCORES, S.SELF_REPORT)
++    before = await orch.get_profile(user_id)
++    stored = await repo.get_profile_by_user(user_id)
++    version, count = stored.version, stored.assessment_count
++    await orch.detect_personality(_request(user_id, text))
++    stored = await repo.get_profile_by_user(user_id)
++    assert (stored.version, stored.assessment_count) == (version, count)
++    assert await orch.get_profile(user_id) == before
++
++
++async def test_mvp_305_an_erased_user_is_still_refused_without_evidence() -> None:
++    orch = _orch()
++    user_id = uuid4()
++
++    class _ErasedMeanwhile(TraitDetector):
++        async def assess(self, text, sources=None):
++            await orch.purge_user_state(user_id)
++            return await super().assess(text, sources)
++
++    orch._trait_detector = _ErasedMeanwhile(TraitDetectorSettings(enable_llm_detection=False))
++    with pytest.raises(ProfileErasedError):
++        await orch.detect_personality(_request(user_id))
++
++
++def test_mvp_300_is_trained_needs_model_tokenizer_and_loaded_head() -> None:
++    def _trained(model, tokenizer, loaded: bool) -> bool:
++        roberta = RoBERTaPersonalityDetector(tokenizer=tokenizer, model=model)
++        if loaded:
++            roberta._classification_head.load_weights([[0.0]] * 5, [0.0] * 5)
++        return roberta.is_trained
++
++    assert _trained(_Stub(), _Stub(), True) is True
++    assert _trained(None, _Stub(), True) is False
++    assert _trained(_Stub(), None, True) is False
++    assert _trained(_Stub(), _Stub(), False) is False
++
++
++async def test_mvp_300_the_default_head_never_makes_the_detector_trained() -> None:
++    roberta = RoBERTaPersonalityDetector(tokenizer=_Stub(), model=_Stub())
++    roberta._classification_head.forward([0.1] * 8)  # creates the seeded-random weights
++    assert roberta.is_trained is False
++
++
++async def _roberta_run(monkeypatch, *, trained: bool, weight: float):
++    detector = await _detector(ensemble_weights_roberta=weight)
++    calls: list[str] = []
++
++    async def _detect(text: str) -> OceanScoresDTO:
++        calls.append(text)
++        return OceanScoresDTO(openness=1.0, conscientiousness=1.0, extraversion=1.0, agreeableness=1.0,
++                              neuroticism=1.0, overall_confidence=0.9)
++
++    monkeypatch.setattr(detector._roberta, "detect", _detect)
++    monkeypatch.setattr(RoBERTaPersonalityDetector, "is_trained", trained)
++    return calls, await detector.assess(LONG_TEXT)
++
++
++@pytest.mark.parametrize("trained,weight", [(False, 0.5), (True, 0.0), (False, 0.0)])
++async def test_mvp_300_roberta_runs_only_when_trained_and_weighted(monkeypatch, trained, weight) -> None:
++    calls, outcome = await _roberta_run(monkeypatch, trained=trained, weight=weight)
++    assert calls == []
++    assert outcome.contributing_sources == (S.LIWC_FEATURES,)
++
++
++async def test_mvp_300_a_trained_and_weighted_roberta_contributes(monkeypatch) -> None:
++    calls, outcome = await _roberta_run(monkeypatch, trained=True, weight=0.5)
++    assert calls == [LONG_TEXT]
++    assert outcome.contributing_sources == (S.LIWC_FEATURES, S.TEXT_ANALYSIS)
++
++
++async def test_mvp_305_no_evidence_detections_do_not_move_a_new_users_profile_in_parallel() -> None:
++    orch = _orch(InMemoryPersonalityRepository())
++    user_id = uuid4()
++    await asyncio.gather(*(orch.detect_personality(_request(user_id)) for _ in range(5)))
++    assert await orch.get_profile(user_id) is None
+diff --git a/services/personality_service/tests/test_mvp_304_persist_before_cache.py b/services/personality_service/tests/test_mvp_304_persist_before_cache.py
+index d879fa0..16d06f4 100644
+--- a/services/personality_service/tests/test_mvp_304_persist_before_cache.py
++++ b/services/personality_service/tests/test_mvp_304_persist_before_cache.py
+@@ -251,7 +251,7 @@ async def test_mvp_304_a_slow_detector_does_not_hold_up_the_users_other_writes()
+         async def assess(self, *args, **kwargs):
+             started.set()
+             await finish.wait()
+-            return DetectionOutcome(SCORES, ())
++            return DetectionOutcome(SCORES, (AssessmentSource.LLM_ZERO_SHOT,))  # evidence, so it is stored
+ 
+     repo = InMemoryPersonalityRepository()
+     orch = _orch(repo, _WaitingDetector(TraitDetectorSettings(enable_llm_detection=False)))
+@@ -434,7 +434,7 @@ def test_mvp_304_scores_that_the_domain_refuses_are_not_a_store_failure(
+ 
+     class _RefusedDetector(TraitDetector):
+         async def assess(self, *args, **kwargs):
+-            return DetectionOutcome(REFUSED_SCORES, ())
++            return DetectionOutcome(REFUSED_SCORES, (AssessmentSource.LLM_ZERO_SHOT,))
+ 
+     repo = InMemoryPersonalityRepository()
+     orch = _orch(repo, _RefusedDetector(TraitDetectorSettings(enable_llm_detection=False)))
+diff --git a/services/personality_service/tests/test_service.py b/services/personality_service/tests/test_service.py
+index 42dbe2c..f33fe03 100644
+--- a/services/personality_service/tests/test_service.py
++++ b/services/personality_service/tests/test_service.py
+@@ -15,6 +15,9 @@ from services.personality_service.src.domain.service import (
+     PersonalityProfile, ProfileStore,
+ )
+ 
++LONG_TEXT = ("I keep a careful plan for every week and I like to finish my work early so that I can "
++             "relax with friends and talk about the new ideas we discovered together")
++
+ 
+ class TestProfileStore:
+     """Tests for ProfileStore."""
+@@ -119,7 +122,7 @@ class TestPersonalityOrchestrator:
+         user_id = uuid4()
+         request = DetectPersonalityRequest(
+             user_id=user_id,
+-            text="I work hard to achieve my goals. Organization and planning are important to me.",
++            text=LONG_TEXT,
+         )
+         await orchestrator.detect_personality(request)
+         profile = await orchestrator.get_profile(user_id)
+@@ -134,11 +137,11 @@ class TestPersonalityOrchestrator:
+         user_id = uuid4()
+         request1 = DetectPersonalityRequest(
+             user_id=user_id,
+-            text="I enjoy spending time with friends and family. Social gatherings make me happy.",
++            text=LONG_TEXT,
+         )
+         request2 = DetectPersonalityRequest(
+             user_id=user_id,
+-            text="I feel anxious sometimes. Uncertainty makes me worry about the future.",
++            text=LONG_TEXT,
+         )
+         await orchestrator.detect_personality(request1)
+         await orchestrator.detect_personality(request2)
+@@ -154,7 +157,7 @@ class TestPersonalityOrchestrator:
+         user_id = uuid4()
+         detect_request = DetectPersonalityRequest(
+             user_id=user_id,
+-            text="I think deeply about complex problems. Understanding different perspectives is fascinating.",
++            text=LONG_TEXT,
+         )
+         await orchestrator.detect_personality(detect_request)
+         style_request = GetStyleRequest(user_id=user_id)
+@@ -234,7 +237,7 @@ class TestPersonalityOrchestrator:
+         user_id = uuid4()
+         request = DetectPersonalityRequest(
+             user_id=user_id,
+-            text="I enjoy creative activities and exploring new ideas. Art and music inspire me.",
++            text=LONG_TEXT,
+         )
+         await orchestrator.detect_personality(request)
+         status = await orchestrator.get_status()
+diff --git a/services/personality_service/tests/test_trait_detector.py b/services/personality_service/tests/test_trait_detector.py
+index eb3cb6d..810f6b0 100644
+--- a/services/personality_service/tests/test_trait_detector.py
++++ b/services/personality_service/tests/test_trait_detector.py
+@@ -11,6 +11,9 @@ from services.personality_service.src.domain.trait_detector import (
+     LIWCFeatureExtractor, LIWCFeatures, TraitDetectionResult,
+ )
+ 
++LONG_TEXT = ("I keep a careful plan for every week and I like to finish my work early so that I can "
++             "relax with friends and talk about the new ideas we discovered together")
++
+ 
+ class TestLIWCFeatureExtractor:
+     """Tests for LIWC feature extraction."""
+@@ -178,8 +181,7 @@ class TestTraitDetector:
+     async def test_detect_with_sources(self, detector: TraitDetector) -> None:
+         """Test detection with specific sources."""
+         await detector.initialize()
+-        text = "I enjoy exploring new ideas and understanding different perspectives on complex topics."
+-        scores = await detector.detect(text, sources=[AssessmentSource.TEXT_ANALYSIS])
++        scores = await detector.detect(LONG_TEXT, sources=[AssessmentSource.TEXT_ANALYSIS])
+         assert scores is not None
+         assert len(scores.trait_scores) > 0, "Expected at least one trait score"
+ 

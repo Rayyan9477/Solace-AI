@@ -1,0 +1,276 @@
+diff --git a/docs/mvp/exec-state/reports/WS-05.14-report.md b/docs/mvp/exec-state/reports/WS-05.14-report.md
+new file mode 100644
+index 0000000..10f2608
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-05.14-report.md
+@@ -0,0 +1,74 @@
++# WS-05.14 report: erasure event contracts (user.deleted, user.erasure.completed)
++
++Status: DONE_WITH_CONCERNS. Base tree `670a1cbad3d582233150b899194759a6dbcf18b2`. Head: checkpoint `WS-05.14:head`. No product code changed.
++
++## Files
++- 14 contracts: `tests/contracts/events/user__<svc>/user.deleted.json` and `<svc>__user/user.erasure.completed.json`, generated from the real classes' `to_dict()`.
++- `tests/contracts/`: `test_event_contract_files.py`, `test_contract_coverage.py`, `expected_failures.yaml`, `README.md`.
++- Producer checks: new `services/user-service/tests/test_mvp_357_user_event_contracts.py` (drives the real `delete_user`); added lines in
++  `test_mvp_029_notification_erasure_wiring.py`, `test_mvp_062_erasure_every_store.py`, `test_mvp_172_erasure_tombstone.py` (real handlers).
++- Old tests whose selection of contracts had to follow (all assertions kept): notification `test_if20_safety_event_consumer_contracts.py`,
++  orchestrator `test_mvp_357_event_contracts.py`, `tests/solace_testing/test_mvp_357_contract_framework.py`. They read the whole `events/` tree.
++
++## RED (tests first, no contract files)
++- `tests/contracts`: 6 failed, 91 passed, 6 xfailed (the new chain tests).
++- user-service file: 8 failed. notification wiring 1 failed, memory 062 1 failed, personality 172 1 failed (the new contract checks).
++
++## GREEN and regression
++- `tests/contracts`: 121 passed, 10 xfailed. `run_suites.py --tier contract`: the same.
++- user-service new file + `test_mvp_029_erasure_fanout.py`: 35 passed.
++- notification-service tests: 899 passed, 1 skipped. personality: 568 passed. memory 062: 39 passed. `tests/alignment`: 17 passed.
++- `tests/solace_testing`: 419 passed, 8 failed before the selection fix (the `len == 6` cases); the fixed file then 38 passed.
++- Other contract readers (safety, therapy, diagnosis, orchestrator event contract files): all pass.
++- ruff: two I001 in notification tests (wiring and if20), both present on HEAD too.
++- Mutations on a copy (7 of 7 caught): deletion under another `source_service`; report under a wrong `service_name` (notification,
++  personality); event tables not reported; a rule dropped; a contract file removed; another `causation_id`.
++
++## Rulings
++- Ruling: no rule says `stores` is an object of integers; the event class holds it and one test refuses string, list and null - the framework
++  has no such rule kind - cost if wrong: a new rule kind later.
++- Ruling: the producer checks of notification, memory and personality are added to the tests that already drive the real handler, and also
++  require the store names to equal the example's - cost if wrong: a new store needs the contract edited in the same change.
++- Ruling: the three old tests are narrowed to the crisis chain, not widened - they are about paging - cost if wrong: they do not read the
++  erasure files, whose rules are pinned by `test_erasure_chain_contracts_carry_their_rules`.
++
++## Hand-offs
++- WS-11.18, 12.12, 15.13, 16.13: add `verify_event_producer` on `<svc>__user` in your suite and remove your one entry from
++  `expected_failures.yaml` (XPASS is strict). Compare the store names in that test too (see Fix round 1).
++- Tick: 05.14 lines from WS-06.11, 14.16, 13.14, 17.11 and 18.12. The `user__*` manifest entries of the 14.16 line were never added.
++- Any task that reads all of `events/` must filter by event type.
++
++## Not verified
++- Orchestrator, safety, therapy and diagnosis store names come from the readiness section and code; those four consumers are not built, so
++  nothing proves them.
++- No consumer-side check (`verify_event_consumer`) of `user.deleted` or of the completion in user-service: not in the brief.
++- No real Kafka, no Docker. Whole user-service, memory and orchestrator suites were not run (only the files named).
++
++## Fix round 1
++Base: checkpoint `WS-05.14:fix1-base` (`b57b3bc8df0be93b733cce660a3ab4e1a836c061`). Head: `WS-05.14:fix1-head`.
++
++**WS-05.14-R0-CONTRACT-2: closed.** The two readiness sections contradict each other: WS-05.14 lists four safety stores, WS-12.12
++ruling 3 (and handoffs.md:282) six. The first report missed that. The section of the task that builds the producer wins.
++- `safety_events` and `contraindication_checks` are in the safety example and in `ERASURE_STORES`.
++- The other six contracts were compared with their own task's section or brief, and therapy, diagnosis, memory, personality and
++  notification also with their code: no other difference.
++- The class, "a producer test that calls only `verify_event_producer` leaves wrong store names green": the coverage guard now also
++  needs an `==` with `<contract>.example["stores"]` in the file that checks a `user.erasure.completed`. README and the four manifest
++  reasons say so. The three producers already built pass it.
++
++**RED** (helper stubbed to the old behaviour, old example): 5 failed, 122 passed, 10 xfailed: the store-name test and the four
++"must compare" cases. **GREEN:** `tests/contracts` 127 passed, 10 xfailed; ruff clean.
++**Mutations on a copy, 4 of 4 as expected:** comparison removed from the memory test: red. A safety test without the comparison: red,
++although the manifest entry is still there. The same with it: XPASS(strict), so the entry must go. `safety_events` dropped: red.
++**Regression:** `tests/solace_testing` 427 passed; user-service contract file 8; memory 062 39; personality 568; notification 899 passed, 1 skipped. No failure.
++
++- Ruling: the safety contract has WS-12.12's six stores - its section is later in the chain, and names crisis tables whose users FK is
++  RESTRICT - cost if wrong: two names removed from two places.
++- Ruling: the guard reads the source for the comparison, as it does for the call - no service is imported - cost if wrong: a comparison
++  through a variable is not seen and the test must be written with `.example["stores"]` in it.
++
++**Hand-offs**
++- WS-12.12: register six stores (ruling 3); the four-name `store_names` assert in its brief is stale. Its producer test asserts
++  `set(report.stores) == set(contract.example["stores"])`.
++- WS-11.18, 15.13, 16.13: the same assertion next to `verify_event_producer`, in the same file, or the guard stays red.
++- WS-12.15 (W5) adds the store `safety_user_risk_state`: edit the safety example and `ERASURE_STORES` in that change.
+diff --git a/docs/mvp/exec-state/reports/WS-14.18-report.md b/docs/mvp/exec-state/reports/WS-14.18-report.md
+new file mode 100644
+index 0000000..261e285
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-14.18-report.md
+@@ -0,0 +1,55 @@
++# WS-14.18 report: audit rows for provisioning, on-call, assignments, consent, deletion and PHI reads; the chain verifier runs in user-service
++
++Status: DONE. Built in one run with WS-14.20, which has its own report. Base tree `da3f963e62f422ba8904fe90839490c7177b6b7b`
++(`WS-14.18:base`). `WS-14.18:done` = `8f39b4e328fa1c81db6412840159704d5b8114ec`: this task before 14.20, with 14.20's failing
++test already in the tree. Head tree: the last `WS-14.18:head` line in `snapshots/snapshots.log`.
++
++## Files
++- `services/user-service/src/api.py`: both on-call routes, assignments and consent write a row after the change is stored; `GET /users/me`, `/consent` and `/preferences` have `audit_phi_access` first in `dependencies`.
++- `services/user-service/src/internal_api.py`: the care-team read is audited from a background task, for 200 and 404.
++- `services/user-service/src/domain/service.py`: `delete_user` writes `ACCOUNT_DELETED` after the commit, outside its `try`.
++- `services/user-service/src/main.py`: starts and stops `audit_chain_verifier`, only when the trail is configured.
++- `scripts/provision_clinician.py`: configures the trail, writes both rows; `AUDIT_HMAC_KEY` is a required strict secret.
++- New: `services/user-service/tests/test_mvp_105_audit_events.py` (36 cases).
++- One new case in `tests/realinfra/accounts-roster-consent-erasure/test_mvp_105_provision_cli_pg.py`: the real command leaves two rows that verify.
++- Setup only, every assertion kept: `test_api.py`, `test_oauth_endpoints.py`, `test_mvp_100_consent_gate.py` (the shared token manager is patched, because the read audit checks the token too), `test_mvp_218_user_pii_codec.py` (the "safe strict shell" has an audit key; its list of refused secrets also covers `AUDIT_HMAC_KEY`).
++
++## RED
++30 failed, 5 passed. `assert [] == [ADMIN_CLINICIAN_PROVISIONED, ADMIN_ASSIGNMENT_CHANGED]`; `expected 1, got 0` for each on-call, assignment, consent, profile, care-team and deletion row; a strict command without an audit key reached the database; no verifier started. The 5 are guards (a refused change writes no row, and so on).
++The brief's consent test recorded consent for an account that does not exist; it now creates one and overrides `get_session_revoker` (hand-off of WS-14.17). One case (a stuck audit during a deletion) was added after the code; its mutant proves it.
++
++## GREEN and regression (final code)
++| Suite | Result |
++|---|---|
++| `services/user-service/tests` | 1458 passed |
++| `tests/realinfra/accounts-roster-consent-erasure` (`SOLACE_REQUIRE_REALINFRA=1`) | 163 passed, 2 failed; see below |
++| the same `test_mvp_105_provision_cli_pg.py`, in the foreground | 7 passed |
++| `tests/contracts`, `tests/bootstrap/test_service_conformance.py` | 30 passed |
++| `tests/alignment`, `tests/test_syntax_and_imports.py`, `tests/deploy/test_env_contract.py` | 87 passed |
++
++- The 2 failures are the two Ctrl-C cases. I had started that run as a background job, where the shell makes child processes ignore SIGINT. Both pass in the foreground.
++- The first full user-service run had 5 failures, all from this task: the strict shell without a key, and an event-loop fixture of my new file that broke `test_oauth_endpoints.py`. Both are fixed; the table shows the run after that. The full real-infra run and the last two rows ran before these two test-only fixes.
++- 26 mutants on a copy (now deleted), 14.20's five included: all fail a test. The two care-team ones were run again after the copy had missed the `infrastructure` folder.
++- A throwaway test on real PostgreSQL as `solace_app`, through the real routes with real tokens: 13 requests and changes gave 13 rows, the chain verified, nothing was redacted.
++
++## Proposed rulings (beyond the accepted ones in W3-readiness)
++1. Consent, on-call, assignment and deletion rows go through `bounded()`, 1 s at most - a revocation or deletion ends sessions right after, and must not wait 4.5 s for a stuck trail - cost if wrong: a crash in that time loses a row.
++2. `stores` and `count` of a deletion leave out the users row - it is anonymised, not erased, and a longer list would pass 128 characters and be redacted - cost if wrong: one name.
++3. A deletion that is not `user_request` has the actor `system` / `user-service` - `delete_user` does not know the admin - cost if wrong: the admin's id is missing. No caller does this today.
++4. The CLI waits for its row after the first Ctrl-C, then skips the assignment and prints the link - the account exists, so the trail must say so - cost if wrong: up to 5 s.
++5. An assignment row has the patient as subject and the clinician as `resource_id` - otherwise it would not say who got access - cost if wrong: none.
++6. `main.py` reads `audit_runtime._runtime` - the module has no public "is configured", and it is not a file of this task - cost if wrong: one line once there is one.
++
++## Hand-offs
++- Closes: (from WS-09.12) and (from WS-04.10) start of `audit_chain_verifier`; (from WS-14.17) consent audit test.
++- WS-08.14: the row here has `action="delete_user"`. Its own row needs `action="DELETE /api/v1/users/me"` and the same `erasure_request_id`.
++- WS-08.17 and WS-08.18: two more erasure stores (`identity_mfa`, `identity_reset_tokens`) make `stores` 116 characters. One more would be redacted (limit 128).
++- Owner of `docs/runbooks/clinician-onboarding.md`: use `/app/docker/entrypoint.sh` in the example. Without it the command has no audit key: strict refuses, and dev creates the account without an audit row.
++- WS-04.12: the verifier checks the whole chain at every start and then once a day.
++
++## Limits and not verified
++- Not audited, because the brief does not name them: `PUT /users/me`, `PUT /users/me/preferences` and the two on-call roster reads.
++- A care-team read that fails with a 5xx, or is refused with 401 or 403, gives no row.
++- If the reply to the COMMIT of a deletion is lost, the result is `DELETE_FAILED` and there is no row here; `erasure_requests` has it.
++- No boot of the service or the stack: the verifier was started by the real lifespan on a real `ServiceRuntime`, with a stand-in for the check itself.
++- `mypy` was not run.
+diff --git a/docs/mvp/exec-state/reports/WS-14.19-report.md b/docs/mvp/exec-state/reports/WS-14.19-report.md
+new file mode 100644
+index 0000000..5124b5f
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-14.19-report.md
+@@ -0,0 +1,36 @@
++# WS-14.19 report: profile URL and bio rules; dead therapy-progress client removed (MVP-329, MVP-331)
++
++Status: done, for review. Base tree `2cc0a6c216965e844097a9004b20886320b2bbcc`. The run's final tree, shared with WS-14.22, is
++`526f3780b73ab22860959bd90cbc94cdbe509984` (`WS-14.19:head` `9a5cf131...` was taken before the adapted test below).
++
++## Files
++- `services/user-service/src/api.py`: `avatar_url` and `bio` validators on `UpdateProfileRequest`, with fixed messages. Not on the `User` entity.
++- `services/user-service/src/domain/service.py`: removed `UserProgress`, `get_progress`, `_fetch_therapy_progress`, `therapy_service_url`,
++  `_get_service_auth_headers`, `self._token_manager`; the guarded `service_auth` import is now a plain import of `service_auth_headers`.
++- `docker-compose.yml`: `USER_SERVICE_THERAPY_SERVICE_URL` removed. `deploy/env/env-contract.yaml`: its row is `retired: true`.
++- `services/user-service/tests/test_mvp_329_profile_fields.py` (new).
++- `services/user-service/tests/test_mvp_106_transactional_signup.py`: **assertions removed** (see below).
++
++## RED
++- New tests: `33 failed, 4 passed` (every hostile URL and bio accepted; `get_progress` present).
++- Contract row retired before the code changed: `3 failed, 12 passed` (`test_no_code_reads_a_retired_name`,
++  `test_every_app_variable_is_registered[dev|strict]`).
++
++## GREEN and regression
++See WS-14.22-report.md (one run for both). Env contract and lint gate: 19 passed.
++
++## Changed existing test
++`test_mvp_327_other_service_paths_never_echo_exception_text` called `_fetch_therapy_progress`, which the brief deletes. Removed that call and
++`therapy_progress_fetch_failed` from the expected events. All other assertions are unchanged. The readiness note said no test used it; this one did.
++
++## Proposed rulings
++- `avatar_url` also refuses `<`, `>`, `"` - they are never valid unencoded in a URL and could leave an HTML attribute - cost if wrong: a client must percent-encode.
++- `avatar_url: ""` clears the picture (fix round 1, see WS-14.22-report.md).
++- `bio` length (500) is counted before `\r\n` becomes `\n` - simple and on the strict side - cost if wrong: a near-limit Windows bio gets 422.
++- The readiness rulings (CRLF, `Cc`, backslash, port) are applied as written.
++
++## Not verified / hand-offs
++- No check of stored `avatar_url`/`bio` values: old rows stay as they are (by design), so a future renderer must still escape.
++- Bidi and zero-width format characters (`Cf`) are accepted.
++- Ruff findings left in `api.py` and `service.py` were there at base (none new).
++- Hand-offs: none.
+diff --git a/docs/mvp/exec-state/reports/WS-14.20-report.md b/docs/mvp/exec-state/reports/WS-14.20-report.md
+new file mode 100644
+index 0000000..af42949
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-14.20-report.md
+@@ -0,0 +1,32 @@
++# WS-14.20 report: a user can be read by id only by themself or by a clinician with a reason (supports MVP-120)
++
++Status: DONE. Built in one run with WS-14.18. Base for this task: `8f39b4e328fa1c81db6412840159704d5b8114ec` (`WS-14.18:done`).
++Head tree: the last `WS-14.18:head` line in `snapshots/snapshots.log`.
++
++## Files
++- `services/user-service/src/api.py`: `GET /users/{user_id:uuid}` uses the shared token check and awaits `authorize_subject` before any read; the role-only check is gone; new `get_subject_checker`; every lookup is audited with the patient as subject. OpenAPI tag "Users" instead of "Admin".
++- New: `services/user-service/tests/test_mvp_120_user_lookup_scoping.py` (17 cases).
++
++## RED
++14 failed, 3 passed: an unassigned clinician, an admin and `system` got 200 with the profile, the user themself got 403, an unknown id gave 404 and so could be told from a foreign one, and no row was written. The tokens in the test come from this service's own `JWTService`; with the brief's hand-made ones the old route answered 500 for the lack of a JWT service, which would have hidden the bypass.
++
++## GREEN and regression
++17 passed. The suites ran once for both tasks: see `WS-14.18-report.md`. Five mutants, all fail: no check, checker ignored, check after the read, audit subject taken from the caller, `subject_checker` required on the state.
++On real PostgreSQL (throwaway test): 403 for an unassigned clinician, 200 once assigned, 403 for another clinician and an admin, 200 for the patient.
++
++## Behaviour
++- An unknown id and a foreign id give the same 403 `SUBJECT_FORBIDDEN`.
++- A clinician who acknowledged a crisis episode in the last 72 hours gets 200; the 73rd hour gives 403.
++- A failed lookup is a 500, never an answer. The row is read with the data owner as the RLS user.
++- An on-behalf-of token of orchestrator-service can read its own user's profile here (IF-04).
++
++## Proposed rulings
++None beyond the accepted one (admins and `system` lose this read).
++
++## Hand-offs
++- Closes the WS-14.20 part of (from WS-07.8), two lines, and of (from WS-09.12) on adopters.
++- WS-05.15: the `unassigned_clinician` case for this route should be green now.
++
++## Not verified
++- The `unassigned_clinician` case of WS-05.15 (needs the full stack).
++- The 72 hours were tested here with a stand-in checker; the SQL is covered by WS-07.8.
+diff --git a/docs/mvp/exec-state/reports/WS-14.22-report.md b/docs/mvp/exec-state/reports/WS-14.22-report.md
+new file mode 100644
+index 0000000..3a35771
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-14.22-report.md
+@@ -0,0 +1,49 @@
++# WS-14.22 report: canonical profile locale on the route (D-29)
++
++Status: done, for review (safety-critical). Base tree `c29993fc9b376718255c46fac3618250298f0c6f`, head tree
++`526f3780b73ab22860959bd90cbc94cdbe509984`.
++
++## Files
++- `services/user-service/src/api.py`: `field_validator("locale")` returns `normalize_locale(value)`; `None` stays `None`.
++- `services/user-service/tests/test_mvp_221_profile_locale.py` (new; also one route-level 422 case).
++- `tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py`: one case, `fr_fr` is stored as `fr-FR` in the column.
++- `domain/service.py`: no change needed for this task. WS-08.7 already persists the entity's normalized value (the readiness fix).
++
++## RED
++`14 failed, 3 passed` on the new file (raw values passed through; malformed tags accepted; the route called the service with them).
++The Postgres case is a lock and passed at base. Proof that it bites: on a copy, without the re-read line in `update_user`, it fails
++(`1 failed`; unchanged copy `1 passed`).
++
++## GREEN and regression (both tasks)
++- `services/user-service/tests`: 1412 passed (the first full run had 1 failure, the WS-14.19 test adaptation).
++- `tests/realinfra/accounts-roster-consent-erasure` (`SOLACE_REQUIRE_REALINFRA=1`): 162 passed.
++- `tests/deploy/test_env_contract.py` + `tests/build/test_mvp_038_lint_gate.py`: 19 passed.
++- Mutants on a copy (11: each URL and bio rule, the locale validator, the persist line): all killed. The copy was removed.
++
++## Proposed rulings
++None beyond the readiness rulings (fixed message; no allowed-country list).
++
++## Not verified / hand-offs
++- The full stack was not run; the `loc` claim is WS-08.21.
++- `test_d29_profile_update_persists_the_canonical_locale` uses the in-memory store; the column is covered by the Postgres case.
++- Hand-offs: none new. `docs/api/auth.md` already says `PUT /users/me` takes the register locale forms (now true for the 422 as well).
++
++## Fix round 1
++Base `526f3780b73ab22860959bd90cbc94cdbe509984`; head is the checkpoint `WS-14.22:fix1-head`. Both findings are in the WS-14.19 half and are closed.
++
++- **SPEC-1 (backslash rule had no test).** The "all killed" claim above was wrong for it. Every refused character now has a case that only its
++  own rule refuses: backslash after the host and in the path, a lone `<`, `>`, `"`, a U+2028 (whitespace, not `Cc`), and `a < b` for the bio.
++  This rule was already in the code, so its RED is the mutant run.
++- **MINOR-1 (the picture could no longer be removed).** `avatar_url: ""` is accepted again and clears the field, as `bio: ""` does; `null` still means
++  "leave unchanged". `" "` stays refused. The test goes through the real route and service, for a stored https, old http and empty address,
++  and sends a display name in the same request.
++
++RED: `3 failed, 46 passed` (the clearing cases got 422). GREEN: `66 passed` (both new files).
++Mutants on a copy, now removed: 15 (each URL character and rule, each bio rule, the empty-string rule), all killed.
++Added to the Postgres file: `avatar_url=""` clears the column (a lock; the store did not change).
++
++Regression: user-service 1422 passed; `accounts-roster-consent-erasure` with real infra 163 passed; env contract and lint gate 19 passed.
++
++Proposed ruling: `avatar_url: ""` means "remove the picture" - it was the only way to do so and carries no address - cost if wrong: one line.
++
++Left as it is: a client that sends an old non-https address back unchanged still gets 422 (the brief's rule); it can now send `""` instead.

@@ -1083,3 +1083,8 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-08.13) WS-14.22, web and mobile team: always send a region (en-US, not en). A profile with 'en' gets the generic crisis resources, not the US numbers.
 - [ ] (from WS-08.13) Test authors: a test that makes a revocation fail must also give the failing store to the session manager (attach_revocation_blacklist).
 - [ ] (controller) test_mvp_161_guard_different_threads_still_run_concurrently (test_mvp_018_turn_scoped_state.py) measures 0.35 s of wall clock and fails under load in most joint runs: let the two turns meet (each waits for the other inside the graph) instead of timing them. Suggested: WS-11.8 fix round or WS-10.F1.
+- [ ] (from WS-10.15) Owner of test_mvp_073_chat_history.py (WS-10.9 or the integrator): add event_plane=None to the fake runtime of test_mvp_073_the_service_does_not_start_with_a_bad_timeout; case [10] is red on the base.
+- [ ] (from WS-10.15) WS-11.10: test_mvp_018_turn_scoped_state.py needed no change here.
+- [ ] (from WS-10.15) WS-11.7: the history of a failed turn now has a reply; get_thread_messages does not return the metadata, so a client cannot see fallback. api.py was not touched.
+- [ ] (from WS-10.15) WS-11.18: the guard that keeps a deleted thread deleted works per process; a deletion in another replica while a reply is being saved can bring the thread back with that turn.
+- [ ] (from WS-10.15) The open hand-off from WS-10.10 to WS-10.15 is taken: an ordinary turn writes one checkpoint, a corrected one two, and the janitor prunes the extra one (tested on Postgres).

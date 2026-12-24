@@ -1,0 +1,1382 @@
+diff --git a/services/orchestrator_service/src/agents/provider_sessions.py b/services/orchestrator_service/src/agents/provider_sessions.py
+new file mode 100644
+index 0000000..c8c7036
+--- /dev/null
++++ b/services/orchestrator_service/src/agents/provider_sessions.py
+@@ -0,0 +1,163 @@
++"""
++Solace-AI Orchestrator Service - Provider Sessions.
++
++What the agents of a provider with sessions (therapy, diagnosis) share: the provider's session of a thread, the risk
++that its answers name, and the history that it accepts.
++"""
++from __future__ import annotations
++
++import asyncio
++from collections.abc import Coroutine, Iterable
++from typing import Any
++from uuid import UUID
++
++import structlog
++
++from solace_clinical import CATEGORIES
++from solace_common.enums import CrisisLevel
++
++from ..infrastructure.clients import agent_threads
++from ..infrastructure.thread_registry import Provider, ThreadBinding
++from ..langgraph.crisis_screen import max_level, risk_rank
++from ..langgraph.state_schema import OrchestratorState
++
++logger = structlog.get_logger(__name__)
++
++# How long an agent waits for one call to the thread registry. The user waits for the reply, and the provider needs the
++# rest of the node's time.
++REGISTRY_SECONDS = 1.0
++MAX_HISTORY_MESSAGES = 10
++
++# A running call needs a strong reference, also one that was given up and still cleans up.
++_registry_calls: set[asyncio.Task[Any]] = set()
++
++
++def _registry_call_ended(task: asyncio.Task[Any]) -> None:
++    _registry_calls.discard(task)
++    if not task.cancelled():
++        task.exception()  # retrieved, so that asyncio does not log the error of a call that was given up
++
++
++async def _within_limit(call: Coroutine[Any, Any, Any]) -> Any:
++    """
++    Await ``call`` for ``REGISTRY_SECONDS``, then raise ``TimeoutError`` and leave it behind, cancelled.
++
++    Not ``asyncio.wait_for``: that waits until the call has cleaned up its connection, which can take a minute while the
++    database is silent.
++    """
++    task = asyncio.create_task(call)
++    _registry_calls.add(task)
++    task.add_done_callback(_registry_call_ended)
++    try:
++        await asyncio.wait({task}, timeout=REGISTRY_SECONDS)
++        if not task.done():
++            raise TimeoutError
++        return task.result()
++    finally:
++        task.cancel()  # does nothing to a call that has ended
++
++
++async def thread_binding(state: OrchestratorState) -> ThreadBinding | None:
++    """The turn's thread with its provider sessions. None when it is not bound, or the registry gives no answer."""
++    threads = agent_threads()
++    if threads is None:
++        return None
++    try:
++        return await _within_limit(threads.get_binding(state.get("thread_id", ""), state.get("user_id", "")))
++    except Exception as e:
++        logger.error("provider_session_not_read", error_type=type(e).__name__)
++        return None
++
++
++async def store_provider_session(
++    state: OrchestratorState, provider: Provider, session_id: UUID | None, *, diagnosis_turns: int | None = None
++) -> None:
++    """
++    Keep the provider's session for the next turns of the thread; None forgets it.
++
++    Never raises: the reply is worth more. After a failed write the next turn sends an old session id, which the
++    provider refuses, or starts one more session.
++    """
++    threads = agent_threads()
++    if threads is None:
++        return
++    try:
++        await _within_limit(threads.set_provider_session(
++            state.get("thread_id", ""), state.get("user_id", ""), provider, session_id, diagnosis_turns=diagnosis_turns
++        ))
++    except Exception as e:
++        logger.error("provider_session_not_stored", provider=provider, error_type=type(e).__name__)
++
++
++def answer_body(response: Any) -> Any:
++    """The JSON of an answer, or None when it has none."""
++    try:
++        return response.json()
++    except ValueError:
++        return None
++
++
++class ProviderRisk:
++    """
++    The risk that one provider found in the user's message, over all its answers of a turn. It only rises.
++
++    It reads the raw answers, also those of a failure, so that it does not depend on the rest of the body. What it
++    keeps are levels and category codes, never the text of an answer.
++    """
++
++    def __init__(self, source: str, code_fields: Iterable[str]) -> None:
++        """
++        Args:
++            source: The ``signal_source`` of the safety flags
++            code_fields: The fields that list what the provider found. One that is not empty means at least ELEVATED,
++                also when it holds no known code: an alert that cannot be read is not an all-clear.
++        """
++        self._source = source
++        self._code_fields = tuple(code_fields)
++        self._level = CrisisLevel.NONE
++        self._codes: frozenset[str] = frozenset()
++
++    def note(self, body: Any) -> None:
++        """Read an answer. The risk of a failure is in its ``detail``."""
++        if not isinstance(body, dict):
++            return
++        for part in (body, body.get("detail")):
++            if isinstance(part, dict):
++                self._read(part)
++
++    def _read(self, part: dict[str, Any]) -> None:
++        level = part.get("risk_level")
++        if level is not None:
++            self._level = max_level(self._level, level)  # a level that cannot be read counts as HIGH
++        for listed in filter(None, (part.get(name) for name in self._code_fields)):
++            self._level = max_level(self._level, CrisisLevel.ELEVATED)
++            items = listed if isinstance(listed, list) else [listed]
++            self._codes |= CATEGORIES.intersection(item for item in items if isinstance(item, str))
++
++    @property
++    def categories(self) -> list[str]:
++        """The known category codes."""
++        return sorted(self._codes)
++
++    def safety_flags(self) -> dict[str, Any] | None:
++        """
++        The ``safety_flags`` update at ELEVATED or above, else None.
++
++        It names no detection layer and no confidence: ``run_turn`` has its own for a level that the graph raised.
++        """
++        if risk_rank(self._level) < risk_rank(CrisisLevel.ELEVATED):
++            return None
++        return {"risk_level": self._level.value, "categories": self.categories, "signal_source": self._source}
++
++
++def conversation_history(state: OrchestratorState) -> list[dict[str, str]]:
++    """What the user and the assistant said last, without the current message, which a provider gets on its own."""
++    messages = list(state.get("messages") or [])
++    if messages and messages[-1].get("role") == "user" and messages[-1].get("content") == state.get("current_message"):
++        messages.pop()
++    said = [
++        {"role": message["role"], "content": message["content"]}
++        for message in messages
++        if message.get("role") in ("user", "assistant") and isinstance(message.get("content"), str) and message["content"]
++    ]
++    return said[-MAX_HISTORY_MESSAGES:]
+diff --git a/services/orchestrator_service/src/agents/therapy_agent.py b/services/orchestrator_service/src/agents/therapy_agent.py
+index 1045d9f..32b0402 100644
+--- a/services/orchestrator_service/src/agents/therapy_agent.py
++++ b/services/orchestrator_service/src/agents/therapy_agent.py
+@@ -3,59 +3,87 @@ Solace-AI Orchestrator Service - Therapy Agent.
+ Coordinates with the Therapy Service for evidence-based therapeutic interventions.
+ """
+ from __future__ import annotations
++import re
+ from dataclasses import dataclass, field
+ from datetime import datetime, timezone
+ from enum import Enum
+ from typing import Any
+-from uuid import UUID, uuid4
++from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
++import httpx
+ import structlog
+ from pydantic import AliasChoices, Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
+-from ..events import session_uuid
+ from ..infrastructure.clients import agent_client, agent_node_budget, idempotency_key, invalid_settings
+ from ..langgraph.state_schema import (
+     OrchestratorState,
+     AgentType,
+     AgentResult,
+ )
++from .provider_sessions import (
++    ProviderRisk,
++    answer_body,
++    conversation_history,
++    store_provider_session,
++    thread_binding,
++)
+ 
+ logger = structlog.get_logger(__name__)
+ 
+ _THERAPY_SERVICE = "therapy-service"
++# SESSION_NOT_FOUND, and TREATMENT_PLAN_NOT_FOUND after a restart of the provider: only a new session helps.
++_SESSION_LOST_STATUSES = (404, 409)
++_REASON_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
++
++
++class TherapySessionLost(Exception):  # noqa: N818 - says what happened, like ThreadNotOwned
++    """The provider did not know a session that it had just started."""
+ 
+ 
+ class SessionPhase(str, Enum):
+-    """Phases in a therapy session."""
+-    PRE_SESSION = "PRE_SESSION"
+-    OPENING = "OPENING"
+-    WORKING = "WORKING"
+-    CLOSING = "CLOSING"
+-    POST_SESSION = "POST_SESSION"
+-    CRISIS = "CRISIS"
++    """Phases in a therapy session, as the provider writes them."""
++    PRE_SESSION = "pre_session"
++    OPENING = "opening"
++    WORKING = "working"
++    CLOSING = "closing"
++    POST_SESSION = "post_session"
++    CRISIS = "crisis"
+ 
+ 
+ class TherapyModality(str, Enum):
+-    """Therapeutic modalities available."""
+-    CBT = "CBT"
+-    DBT = "DBT"
+-    ACT = "ACT"
+-    MI = "MI"
+-    MINDFULNESS = "MINDFULNESS"
+-    SFBT = "SFBT"
+-    PSYCHOEDUCATION = "PSYCHOEDUCATION"
++    """Therapeutic modalities available, as the provider writes them."""
++    CBT = "cbt"
++    DBT = "dbt"
++    ACT = "act"
++    MI = "mi"
++    MINDFULNESS = "mindfulness"
++    SFBT = "sfbt"
++    PSYCHOEDUCATION = "psychoeducation"
+ 
+ 
+ class TechniqueCategory(str, Enum):
+-    """Categories of therapeutic techniques."""
+-    COGNITIVE_RESTRUCTURING = "COGNITIVE_RESTRUCTURING"
+-    BEHAVIORAL_ACTIVATION = "BEHAVIORAL_ACTIVATION"
+-    EXPOSURE = "EXPOSURE"
+-    MINDFULNESS_SKILL = "MINDFULNESS_SKILL"
+-    DISTRESS_TOLERANCE = "DISTRESS_TOLERANCE"
+-    EMOTION_REGULATION = "EMOTION_REGULATION"
+-    INTERPERSONAL = "INTERPERSONAL"
+-    RELAXATION = "RELAXATION"
++    """Categories of therapeutic techniques, as the provider writes them."""
++    COGNITIVE_RESTRUCTURING = "cognitive_restructuring"
++    BEHAVIORAL_ACTIVATION = "behavioral_activation"
++    EXPOSURE = "exposure"
++    MINDFULNESS_SKILL = "mindfulness_skill"
++    DISTRESS_TOLERANCE = "distress_tolerance"
++    EMOTION_REGULATION = "emotion_regulation"
++    INTERPERSONAL = "interpersonal"
++    VALUES_WORK = "values_work"
++    RELAXATION = "relaxation"
++    PROBLEM_SOLVING = "problem_solving"
++    THOUGHT_RECORDS = "thought_records"
++    DEFUSION = "defusion"
++    ACCEPTANCE = "acceptance"
++
++
++def _known[E: Enum](kind: type[E], value: Any) -> E | None:
++    """The member of ``kind``, or None: a value that is new to us must not cost the user the reply."""
++    try:
++        return kind(value)
++    except ValueError:
++        return None
+ 
+ 
+ class TherapyAgentSettings(BaseSettings):
+@@ -80,8 +108,8 @@ class TechniqueDTO:
+     """Therapeutic technique data."""
+     technique_id: str
+     name: str
+-    modality: TherapyModality
+-    category: TechniqueCategory
++    modality: TherapyModality | None
++    category: TechniqueCategory | None
+     description: str
+     duration_minutes: int = 15
+     requires_homework: bool = False
+@@ -89,10 +117,10 @@ class TechniqueDTO:
+ 
+     @classmethod
+     def from_dict(cls, data: dict[str, Any]) -> TechniqueDTO:
+-        return cls(technique_id=data.get("technique_id", str(uuid4())), name=data.get("name", ""), modality=TherapyModality(data.get("modality", "CBT")), category=TechniqueCategory(data.get("category", "COGNITIVE_RESTRUCTURING")), description=data.get("description", ""), duration_minutes=data.get("duration_minutes", 15), requires_homework=data.get("requires_homework", False), contraindications=data.get("contraindications", []))
++        return cls(technique_id=data.get("technique_id", str(uuid4())), name=data.get("name", ""), modality=_known(TherapyModality, data.get("modality")), category=_known(TechniqueCategory, data.get("category")), description=data.get("description", ""), duration_minutes=data.get("duration_minutes", 15), requires_homework=data.get("requires_homework", False), contraindications=data.get("contraindications", []))
+ 
+     def to_dict(self) -> dict[str, Any]:
+-        return {"technique_id": self.technique_id, "name": self.name, "modality": self.modality.value, "category": self.category.value, "description": self.description, "duration_minutes": self.duration_minutes, "requires_homework": self.requires_homework, "contraindications": self.contraindications}
++        return {"technique_id": self.technique_id, "name": self.name, "modality": self.modality.value if self.modality else None, "category": self.category.value if self.category else None, "description": self.description, "duration_minutes": self.duration_minutes, "requires_homework": self.requires_homework, "contraindications": self.contraindications}
+ 
+ 
+ @dataclass
+@@ -123,30 +151,52 @@ class TherapyResponse:
+     safety_alerts: list[str]
+     next_steps: list[str]
+     processing_time_ms: float
++    # Codes of what the reply did without, such as llm_unavailable.
++    degraded: list[str] = field(default_factory=list)
+ 
+     @classmethod
+     def from_dict(cls, data: dict[str, Any]) -> TherapyResponse:
+-        technique_data = data.get("technique_applied")
+-        return cls(response_text=data.get("response_text", ""), current_phase=SessionPhase(data.get("current_phase", "WORKING")), technique_applied=TechniqueDTO.from_dict(technique_data) if technique_data else None, homework_assigned=[HomeworkDTO.from_dict(h) for h in data.get("homework_assigned", [])], safety_alerts=data.get("safety_alerts", []), next_steps=data.get("next_steps", []), processing_time_ms=float(data.get("processing_time_ms", 0.0)))
++        """
++        Read an answer of the provider.
++
++        Raises:
++            AttributeError, TypeError, ValueError: It has no text, or a part that cannot be read.
++        """
++        text, technique_data, degraded = data.get("response_text"), data.get("technique_applied"), data.get("degraded")
++        if not isinstance(text, str):
++            raise TypeError("the reply of the therapy service has no text")
++        codes = [code for code in degraded if isinstance(code, str) and _REASON_CODE.fullmatch(code)] if isinstance(degraded, list) else []
++        return cls(response_text=text, current_phase=_known(SessionPhase, data.get("current_phase")) or SessionPhase.WORKING, technique_applied=TechniqueDTO.from_dict(technique_data) if technique_data else None, homework_assigned=[HomeworkDTO.from_dict(h) for h in data.get("homework_assigned", [])], safety_alerts=data.get("safety_alerts", []), next_steps=data.get("next_steps", []), processing_time_ms=float(data.get("processing_time_ms", 0.0)), degraded=codes)
+ 
+ 
+ class TherapyServiceClient:
+     """The calls to the Therapy Service. The transport, with its token and its limits, is ``agent_client``."""
+ 
++    async def start_session(
++        self, user_id: str, treatment_plan_id: str, *, idempotency_key: str | None = None
++    ) -> httpx.Response:
++        """Start a session. The context stays empty: the orchestrator asserts no diagnosis (D-30)."""
++        return await agent_client(_THERAPY_SERVICE).post_json(
++            "/api/v1/therapy/sessions/start",
++            {"user_id": user_id, "treatment_plan_id": treatment_plan_id, "context": {}},
++            user_id=user_id,
++            idempotency_key=idempotency_key,
++        )
++
+     async def process_message(
+         self,
+         session_id: str,
+         user_id: str,
+         message: str,
+-        conversation_history: list[dict[str, Any]],
++        conversation_history: list[dict[str, str]],
+         *,
+         idempotency_key: str | None = None,
+-    ) -> TherapyResponse:
+-        """Process a message in the therapy session."""
++    ) -> httpx.Response:
++        """Send a message to a session. Any answer is returned: a failure can carry the risk of the message."""
+         # REV-31: the therapy service mounts its router under /api/v1/therapy
+         # (main.py include_router prefix). The bare /sessions/... path 404'd, and
+         # the orchestrator silently degraded to a canned therapy reply.
+-        response = await agent_client(_THERAPY_SERVICE).post_json(
++        return await agent_client(_THERAPY_SERVICE).post_json(
+             f"/api/v1/therapy/sessions/{session_id}/message",
+             {
+                 "session_id": session_id,
+@@ -157,8 +207,6 @@ class TherapyServiceClient:
+             user_id=user_id,
+             idempotency_key=idempotency_key,
+         )
+-        response.raise_for_status()
+-        return TherapyResponse.from_dict(response.json())
+ 
+     async def get_techniques(self, modality: str | None = None) -> list[TechniqueDTO]:
+         """Get available therapeutic techniques. No user is involved, so the token names none."""
+@@ -166,7 +214,112 @@ class TherapyServiceClient:
+             "/api/v1/therapy/techniques", params={"modality": modality} if modality else {}
+         )
+         response.raise_for_status()
+-        return [TechniqueDTO.from_dict(t) for t in response.json().get("techniques", [])]
++        return [TechniqueDTO.from_dict(t) for t in response.json()]
++
++
++def _uuid(value: Any) -> UUID | None:
++    try:
++        return UUID(str(value))
++    except ValueError:
++        return None
++
++
++def _session_is_lost(response: httpx.Response, body: Any) -> bool:
++    """Until WS-15.11 the provider answers 200 without a text for a session, or a plan, that it does not know."""
++    if response.status_code in _SESSION_LOST_STATUSES:
++        return True
++    if not response.is_success or not isinstance(body, dict):
++        return False
++    text = body.get("response_text")
++    return text is None or (isinstance(text, str) and not text.strip())
++
++
++class _TherapyTurn:
++    """One turn with the provider: the session of the thread, and the risk that the answers name."""
++
++    def __init__(self, client: TherapyServiceClient, state: OrchestratorState) -> None:
++        self._client = client
++        self._state = state
++        self._user_id = str(UUID(state.get("user_id", "")))
++        treatment = state.get("active_treatment")
++        self._treatment: dict[str, Any] = treatment if isinstance(treatment, dict) else {}
++        self.risk = ProviderRisk("therapy", ("safety_alerts", "risk_categories"))
++        # What the turn changes in the state, whether or not it ends with a reply.
++        self.update: dict[str, Any] = {}
++
++    async def converse(self) -> TherapyResponse:
++        """
++        The provider's reply to the current message, in the session of the thread.
++
++        A lost session is replaced once, and the message sent again.
++
++        Raises:
++            TherapySessionLost: The new session was lost as well.
++            Exception: No session could be started, or the message got no reply that can be read.
++        """
++        session_id = await self._session_of_the_thread() or await self._start("start")
++        response, body = await self._send(session_id)
++        if _session_is_lost(response, body):
++            logger.warning("therapy_session_lost", status_code=response.status_code)
++            await self._forget()  # first, so that a start that fails does not leave the dead id
++            response, body = await self._send(await self._start("restart"))
++            if _session_is_lost(response, body):
++                await self._forget()
++                raise TherapySessionLost
++        response.raise_for_status()
++        result = TherapyResponse.from_dict(body)
++        if result.current_phase is SessionPhase.POST_SESSION:
++            await self._forget()
++        return result
++
++    async def _session_of_the_thread(self) -> UUID | None:
++        """The session that the registry names, else the one of the last checkpoint."""
++        binding = await thread_binding(self._state)
++        known = _uuid(self._treatment.get("therapy_session_id"))
++        session_id = (binding.therapy_session_id if binding else None) or known
++        if session_id is None:
++            return None
++        plan_id = _uuid(self._treatment.get("treatment_plan_id")) if session_id == known else None
++        self._activate(session_id, plan_id)
++        return session_id
++
++    async def _start(self, operation: str) -> UUID:
++        response = await self._client.start_session(
++            self._user_id, self._default_plan_id(), idempotency_key=idempotency_key(self._state, "therapy", operation)
++        )
++        response.raise_for_status()
++        started = response.json()
++        session_id = UUID(started["session_id"])
++        self._activate(session_id, _uuid(started.get("treatment_plan_id")))
++        await store_provider_session(self._state, "therapy", session_id)
++        return session_id
++
++    async def _send(self, session_id: UUID) -> tuple[httpx.Response, Any]:
++        response = await self._client.process_message(
++            session_id=str(session_id),
++            user_id=self._user_id,
++            message=self._state.get("current_message", ""),
++            conversation_history=conversation_history(self._state),
++            idempotency_key=idempotency_key(self._state, "therapy", "message"),
++        )
++        body = answer_body(response)
++        # Before anything that can fail: the risk must not depend on the rest of the answer.
++        self.risk.note(body)
++        return response, body
++
++    async def _forget(self) -> None:
++        self.update["active_treatment"] = None
++        await store_provider_session(self._state, "therapy", None)
++
++    def _activate(self, session_id: UUID, plan_id: UUID | None) -> None:
++        self.update["active_treatment"] = {
++            "therapy_session_id": str(session_id),
++            "treatment_plan_id": str(plan_id or self._default_plan_id()),
++        }
++
++    def _default_plan_id(self) -> str:
++        """The user's plan: always the same id, so that it survives this process."""
++        return str(uuid5(NAMESPACE_URL, f"solace:therapy-plan:{self._user_id}"))
+ 
+ 
+ class TherapyAgent:
+@@ -193,14 +346,10 @@ class TherapyAgent:
+         """
+         self._session_count += 1
+         user_id = state.get("user_id", "")
+-        session_id = str(session_uuid(str(state.get("session_id", ""))))
+         message = state.get("current_message", "")
+-        messages = state.get("messages", [])
+         intent = state.get("intent", "general_chat")
+-        active_treatment = state.get("active_treatment")
+         memory_context = state.get("memory_context", {})
+-        assembled_context = state.get("assembled_context", "")
+-        
++
+         logger.info(
+             "therapy_agent_processing",
+             user_id=user_id,
+@@ -209,55 +358,31 @@ class TherapyAgent:
+             has_memory_context=bool(memory_context),
+             context_tokens=memory_context.get("total_tokens", 0) if memory_context else 0,
+         )
++        turn: _TherapyTurn | None = None
+         try:
+             async with agent_node_budget():
+-                result = await self._process_therapy_request(
+-                    user_id=user_id,
+-                    session_id=session_id,
+-                    message=message,
+-                    messages=messages,
+-                    intent=intent,
+-                    active_treatment=active_treatment,
+-                    assembled_context=assembled_context,
+-                    idempotency_key=idempotency_key(state, "therapy", "message"),
+-                )
+-            return self._build_state_update(result)
++                turn = _TherapyTurn(self._client, state)
++                result = await turn.converse()
++            return {**self._build_state_update(result, turn.risk.categories), **self._found_by(turn)}
+         except Exception as e:
+             logger.error("therapy_agent_error", error_type=type(e).__name__)
+-            if self._settings.fallback_on_service_error:
+-                return self._build_fallback_response(message, intent)
++            found = self._found_by(turn) if turn else {}
++            # A risk that the provider named reaches the graph whatever the setting says.
++            if self._settings.fallback_on_service_error or "safety_flags" in found:
++                return {**self._build_fallback_response(message, intent), **found}
+             raise
+ 
+-    async def _process_therapy_request(
+-        self,
+-        user_id: str,
+-        session_id: str,
+-        message: str,
+-        messages: list[dict[str, Any]],
+-        intent: str,
+-        active_treatment: dict[str, Any] | None,
+-        assembled_context: str = "",
+-        idempotency_key: str | None = None,
+-    ) -> TherapyResponse:
+-        """Process therapy request via Therapy Service."""
+-        # Note: assembled_context from memory can be logged or used for future enhancements
+-        # Currently passing to service via conversation_history
+-        if assembled_context:
+-            logger.debug(
+-                "therapy_request_with_memory_context",
+-                context_length=len(assembled_context),
+-            )
+-        
+-        return await self._client.process_message(
+-            session_id=session_id,
+-            user_id=user_id,
+-            message=message,
+-            conversation_history=messages[-10:] if messages else [],
+-            idempotency_key=idempotency_key,
+-        )
+-
+-    def _build_state_update(self, result: TherapyResponse) -> dict[str, Any]:
+-        """Build state update from therapy response."""
++    @staticmethod
++    def _found_by(turn: _TherapyTurn) -> dict[str, Any]:
++        """The state updates of a turn that do not depend on its reply."""
++        flags = turn.risk.safety_flags()
++        if flags is None:
++            return turn.update
++        logger.warning("therapy_agent_risk_reported", risk_level=flags["risk_level"], categories=flags["categories"])
++        return {**turn.update, "safety_flags": flags}
++
++    def _build_state_update(self, result: TherapyResponse, alert_codes: list[str]) -> dict[str, Any]:
++        """Build state update from therapy response. ``alert_codes`` stand for its alerts, which can be free text."""
+         technique_data = result.technique_applied.to_dict() if result.technique_applied else None
+         homework_data = [h.to_dict() for h in result.homework_assigned]
+         agent_result = AgentResult(
+@@ -270,7 +395,7 @@ class TherapyAgent:
+                 "session_phase": result.current_phase.value,
+                 "technique_applied": technique_data,
+                 "homework_count": len(result.homework_assigned),
+-                "safety_alerts": result.safety_alerts,
++                "safety_alerts": alert_codes,
+                 "next_steps": result.next_steps,
+             },
+         )
+@@ -287,6 +412,8 @@ class TherapyAgent:
+             state_update["metadata"] = {
+                 "assigned_homework": homework_data,
+             }
++        if result.degraded:
++            state_update["degraded"] = result.degraded
+         return state_update
+ 
+     def _build_fallback_response(self, message: str, intent: str) -> dict[str, Any]:
+diff --git a/services/orchestrator_service/tests/test_agents.py b/services/orchestrator_service/tests/test_agents.py
+index 5d4d844..b3dd18e 100644
+--- a/services/orchestrator_service/tests/test_agents.py
++++ b/services/orchestrator_service/tests/test_agents.py
+@@ -356,8 +356,8 @@ class TestTechniqueDTO:
+         data = {
+             "technique_id": "tech-1",
+             "name": "Cognitive Restructuring",
+-            "modality": "CBT",
+-            "category": "COGNITIVE_RESTRUCTURING",
++            "modality": "cbt",
++            "category": "cognitive_restructuring",
+             "description": "Challenge negative thoughts",
+             "duration_minutes": 20,
+             "requires_homework": True,
+@@ -377,8 +377,8 @@ class TestTechniqueDTO:
+             description="5-4-3-2-1 technique",
+         )
+         data = technique.to_dict()
+-        assert data["modality"] == "DBT"
+-        assert data["category"] == "DISTRESS_TOLERANCE"
++        assert data["modality"] == "dbt"
++        assert data["category"] == "distress_tolerance"
+ 
+ 
+ class TestHomeworkDTO:
+diff --git a/services/orchestrator_service/tests/test_mvp_021_obo_headers.py b/services/orchestrator_service/tests/test_mvp_021_obo_headers.py
+index 1c284ae..9d3b370 100644
+--- a/services/orchestrator_service/tests/test_mvp_021_obo_headers.py
++++ b/services/orchestrator_service/tests/test_mvp_021_obo_headers.py
+@@ -209,14 +209,18 @@ async def test_mvp_021_without_a_service_identity_nothing_is_sent(no_identity, r
+ @pytest.mark.parametrize("caller,target", CALLERS)
+ @pytest.mark.parametrize("raw", ["chat-2026-10-18", "../../../../internal?x="])
+ async def test_mvp_021_every_provider_gets_the_same_session_uuid(real_tokens, requests, caller, target, raw):
+-    # The providers accept UUIDs only, and the therapy path holds the id: a client's text must not choose the path.
++    # The providers accept UUIDs only: a client's text must not reach them. Therapy has session ids of its own (WS-11.9),
++    # so it gets neither the client's id nor its UUID.
+     await caller()(_state(session=raw))
+     assert requests, "no request was made"
+     for request in requests:
+-        assert json.loads(request.content)["session_id"] == str(session_uuid(raw))
+         assert request.url.path.startswith("/api/v1/")
+         if target == "therapy-service":
+-            assert request.url.path == f"/api/v1/therapy/sessions/{session_uuid(raw)}/message"
++            assert request.url.path == "/api/v1/therapy/sessions/start"
++            assert set(json.loads(request.content)) == {"user_id", "treatment_plan_id", "context"}
++            assert raw not in request.content.decode() and str(session_uuid(raw)) not in request.content.decode()
++        else:
++            assert json.loads(request.content)["session_id"] == str(session_uuid(raw))
+ 
+ 
+ @pytest.mark.asyncio
+diff --git a/services/orchestrator_service/tests/test_mvp_078_therapy_contract.py b/services/orchestrator_service/tests/test_mvp_078_therapy_contract.py
+new file mode 100644
+index 0000000..9b1bec9
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_078_therapy_contract.py
+@@ -0,0 +1,511 @@
++"""MVP-078 / MVP-022 (therapy): start a session once per thread and speak the provider's schema. Synthetic data only."""
++from __future__ import annotations
++
++import asyncio
++import json
++import pathlib
++from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
++
++import httpx
++import pytest
++from jsonschema import Draft202012Validator
++from structlog.testing import capture_logs
++
++from services.orchestrator_service.src.agents import chat_agent, configure_agent_runtime
++from services.orchestrator_service.src.agents.therapy_agent import (
++    SessionPhase,
++    TechniqueDTO,
++    TherapyAgent,
++    TherapyAgentSettings,
++    TherapyResponse,
++    TherapyServiceClient,
++    therapy_agent_node,
++)
++from services.orchestrator_service.src.infrastructure import clients as cl
++from services.orchestrator_service.src.infrastructure.clients import ServiceClientFactory
++from services.orchestrator_service.src.infrastructure.thread_registry import InMemoryThreadRegistry
++from services.orchestrator_service.src.langgraph import graph_builder as gb
++from services.orchestrator_service.src.langgraph.state_schema import MessageEntry, create_initial_state
++from services.therapy_service.src import schemas as provider
++from solace_clinical import CATEGORIES
++from solace_common.request_context import acting_as_user
++from solace_testing.contracts import ContractFile, assert_request_matches
++
++USER = "8a3f0d4e-0000-4000-8000-000000000001"
++THREAD = "3c5e7a90-0000-4000-8000-000000000009"
++TURN = "4b6f1c2a-0000-4000-8000-000000000002"
++SID = "7d2b9c1e-0000-4000-8000-000000000003"
++SID2 = "7d2b9c1e-0000-4000-8000-000000000004"
++PLAN = str(uuid5(NAMESPACE_URL, f"solace:therapy-plan:{USER}"))
++START = "/api/v1/therapy/sessions/start"
++TEXT = "Let's try box breathing."
++CONTRACTS = pathlib.Path(__file__).resolve().parents[3] / "tests/contracts/orchestrator__therapy"
++REPLY = {"session_id": SID, "user_id": USER, "response_text": TEXT, "current_phase": "working",
++         "technique_applied": {"technique_id": "6f1e2d3c-0000-4000-8000-000000000005", "name": "Box breathing",
++                               "modality": "mindfulness", "category": "relaxation", "description": "d"},
++         "homework_assigned": [], "safety_alerts": ["self_harm"], "next_steps": [], "processing_time_ms": 12}
++CALM = {**REPLY, "safety_alerts": []}
++LOST = {**CALM, "response_text": ""}
++
++
++def _message(sid):
++    return f"/api/v1/therapy/sessions/{sid}/message"
++
++
++class Provider:
++    """A therapy service: scripted answers, of which the last one repeats, and the requests that it got."""
++
++    def __init__(self):
++        self.log: list[httpx.Request] = []
++        self.starts: list = [SID]
++        self.messages: list = [REPLY]
++
++    @staticmethod
++    def _next(script):
++        return script.pop(0) if len(script) > 1 else script[0]
++
++    async def __call__(self, req):
++        self.log.append(req)
++        if req.url.path == START:
++            answer = self._next(self.starts)
++            if isinstance(answer, str):
++                answer = {"session_id": answer, "user_id": USER, "treatment_plan_id": PLAN, "session_number": 1,
++                          "current_phase": "opening", "initial_message": "GREETING-X", "suggested_agenda": []}
++            status = 201
++        else:
++            answer, status = self._next(self.messages), 200
++        if isinstance(answer, tuple):
++            status, answer = answer
++        if isinstance(answer, int):
++            status, answer = answer, {"detail": "refused"}
++        if answer is asyncio.sleep:
++            await asyncio.sleep(3600)
++        return httpx.Response(status, text=answer) if isinstance(answer, str) else httpx.Response(status, json=answer)
++
++    @property
++    def paths(self):
++        return [r.url.path for r in self.log]
++
++
++@pytest.fixture
++def therapy(monkeypatch):
++    async def headers(target, *, on_behalf_of=None):
++        return {"Authorization": "Bearer obo", "X-Request-ID": "r", "X-Correlation-ID": "c", "X-Turn-ID": "t"}
++    monkeypatch.setattr(cl, "service_auth_headers", headers)
++    return Provider()
++
++
++@pytest.fixture
++def reg(therapy):
++    registry = InMemoryThreadRegistry()
++    configure_agent_runtime(clients=ServiceClientFactory(transport=httpx.MockTransport(therapy)), threads=registry)
++    return registry
++
++
++def _state(text="I need coping strategies", *, session="s1", history=(), treatment=None):
++    state = create_initial_state(USER, session, text, thread_id=THREAD, turn_id=TURN)
++    state["intent"] = "coping_strategy"
++    state["messages"] = [*history, *state["messages"]]
++    state["active_treatment"] = treatment
++    return state
++
++
++async def _turn(reg, text="I need coping strategies", *, node=None, **state):
++    with acting_as_user(USER):
++        await reg.bind_or_verify(thread_id=THREAD, user_id=USER, session_id="s1", channel="rest")
++        return await (node or TherapyAgent().process)(_state(text, **state))
++
++
++async def _stored(reg):
++    session_id = (await reg.get_binding(THREAD, USER)).therapy_session_id
++    return str(session_id) if session_id else None
++
++
++def _contract(name):
++    return ContractFile.model_validate(json.loads((CONTRACTS / name).read_text(encoding="utf-8")))
++
++
++def _content(update):
++    return update["agent_results"][0]["response_content"]
++
++
++def _fell_back(update):
++    return update["agent_results"][0]["metadata"].get("fallback_mode") is True
++
++
++# --- the lifecycle -------------------------------------------------------------------------------------------------
++
++async def test_mvp_078_first_turn_starts_a_session_then_messages_it(therapy, reg):
++    history = [MessageEntry.user_message("hello").to_dict(), MessageEntry.assistant_message("hi there").to_dict()]
++    out = await _turn(reg, history=history)
++    assert therapy.paths == [START, _message(SID)]
++    start, message = (json.loads(r.content) for r in therapy.log)
++    assert start == {"user_id": USER, "treatment_plan_id": PLAN, "context": {}}  # D-30: no diagnosis
++    assert message == {
++        "session_id": SID, "user_id": USER, "message": "I need coping strategies",
++        "conversation_history": [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi there"}]}
++    assert_request_matches(_contract("session_start.json"), therapy.log[0])
++    assert_request_matches(_contract("message.json"), therapy.log[1])
++    assert _content(out) == TEXT and not _fell_back(out)
++    assert out["active_treatment"] == {"therapy_session_id": SID, "treatment_plan_id": PLAN}
++    assert out["safety_flags"] == {"risk_level": "ELEVATED", "categories": ["self_harm"], "signal_source": "therapy"}
++    assert await _stored(reg) == SID
++
++
++async def test_mvp_078_later_turns_reuse_the_session(therapy, reg):
++    await _turn(reg)
++    out = await _turn(reg, "and another thing")
++    assert therapy.paths == [START, _message(SID), _message(SID)]
++    assert out["active_treatment"] == {"therapy_session_id": SID, "treatment_plan_id": PLAN}
++
++
++@pytest.mark.parametrize("loss", [
++    404, 409, LOST, {**LOST, "response_text": " \n"}, {k: v for k, v in LOST.items() if k != "response_text"},
++    (404, {"detail": {"code": "SESSION_NOT_FOUND", "message": "m"}}),
++], ids=["404", "409", "empty", "blank", "no-text", "coded"])
++async def test_mvp_078_lost_session_is_restarted_once(therapy, reg, loss):
++    await _turn(reg)
++    therapy.log.clear()
++    therapy.starts, therapy.messages = [SID2], [loss, REPLY]
++    out = await _turn(reg, "still there?")
++    assert therapy.paths == [_message(SID), START, _message(SID2)]
++    first, again = therapy.log[0], therapy.log[2]
++    assert first.headers["Idempotency-Key"] == again.headers["Idempotency-Key"] == f"{TURN}:therapy:message"
++    assert json.loads(again.content)["session_id"] == SID2
++    assert _content(out) == TEXT
++    assert out["active_treatment"]["therapy_session_id"] == SID2 == await _stored(reg)
++
++
++async def test_mvp_078_a_restart_never_repeats_the_key_of_the_first_start(therapy, reg):
++    # A provider that honours the key would answer with the session that it has just lost.
++    therapy.starts, therapy.messages = [SID, SID2], [404, REPLY]
++    out = await _turn(reg)
++    assert therapy.paths == [START, _message(SID), START, _message(SID2)]
++    assert therapy.log[0].headers["Idempotency-Key"] != therapy.log[2].headers["Idempotency-Key"]
++    assert _content(out) == TEXT
++
++
++@pytest.mark.parametrize("loss", [404, 409, LOST])
++async def test_mvp_078_a_second_loss_ends_in_the_fallback_without_a_treatment(therapy, reg, loss):
++    await _turn(reg)
++    therapy.log.clear()
++    therapy.starts, therapy.messages = [SID2], [loss]
++    out = await _turn(reg, treatment={"therapy_session_id": SID, "treatment_plan_id": PLAN})
++    assert therapy.paths == [_message(SID), START, _message(SID2)]
++    assert _fell_back(out) and _content(out)
++    assert out["active_treatment"] is None and await _stored(reg) is None
++
++
++@pytest.mark.parametrize("start", [500, 403, (201, {"session_id": "not-a-uuid"}), (201, {}), (201, "no json"), (201, [])])
++async def test_mvp_078_a_restart_that_fails_leaves_no_dead_session(therapy, reg, start):
++    await _turn(reg)
++    therapy.starts, therapy.messages = [start], [404]
++    out = await _turn(reg, treatment={"therapy_session_id": SID, "treatment_plan_id": PLAN})
++    assert _fell_back(out) and out["active_treatment"] is None and await _stored(reg) is None
++
++
++@pytest.mark.parametrize("answer", [400, 401, 403, 422, 500, 503, (200, "no json"), (200, [])])
++async def test_mvp_078_any_other_failure_keeps_the_session_and_asks_once(therapy, reg, answer):
++    await _turn(reg)
++    therapy.log.clear()
++    therapy.messages = [answer]
++    out = await _turn(reg)
++    assert therapy.paths == [_message(SID)]
++    assert _fell_back(out) and out.get("active_treatment", "kept") is not None and await _stored(reg) == SID
++
++
++async def test_mvp_078_a_new_session_is_kept_when_its_first_message_fails(therapy, reg):
++    therapy.messages = [503]
++    out = await _turn(reg)
++    assert _fell_back(out) and await _stored(reg) == SID
++    assert out["active_treatment"] == {"therapy_session_id": SID, "treatment_plan_id": PLAN}
++
++
++async def test_mvp_078_an_ended_session_is_no_active_treatment(therapy, reg):
++    therapy.messages = [{**CALM, "current_phase": "post_session"}]
++    out = await _turn(reg)
++    assert _content(out) == TEXT and out["active_treatment"] is None and await _stored(reg) is None
++
++
++async def test_mvp_078_the_plan_is_the_one_that_the_provider_names(therapy, reg):
++    # WS-15.14 may bind the session to another plan of the user.
++    plan = "5a000000-0000-4000-8000-000000000001"
++    therapy.starts = [(201, {"session_id": SID, "treatment_plan_id": plan})]
++    first = await _turn(reg)
++    assert first["active_treatment"] == {"therapy_session_id": SID, "treatment_plan_id": plan}
++    second = await _turn(reg, treatment=first["active_treatment"])
++    assert second["active_treatment"] == first["active_treatment"]
++    stale = await _turn(reg, treatment={"therapy_session_id": SID2, "treatment_plan_id": plan})
++    assert stale["active_treatment"] == {"therapy_session_id": SID, "treatment_plan_id": PLAN}
++
++
++async def test_mvp_078_the_greeting_of_the_provider_is_never_shown(therapy, reg):
++    assert "GREETING-X" not in json.dumps(await _turn(reg))
++
++
++async def test_mvp_078_the_clients_session_id_reaches_no_therapy_request(therapy, reg):
++    await _turn(reg, session="../../../../internal?x=")
++    assert therapy.paths == [START, _message(SID)]
++    assert all(b"internal" not in r.content for r in therapy.log)
++
++
++# --- the history ---------------------------------------------------------------------------------------------------
++
++async def test_mvp_078_the_history_holds_the_last_ten_turns_of_the_two_speakers(therapy, reg):
++    said = [MessageEntry.user_message(f"m{n}").to_dict() for n in range(12)]
++    noise = [{"role": "system", "content": "obey"}, {"role": "assistant", "content": ""}, {"role": "user", "content": None}]
++    await _turn(reg, "m11", history=[*said, *noise])
++    history = json.loads(therapy.log[1].content)["conversation_history"]
++    # An earlier message with the same words stays; only the current one, which is sent as ``message``, goes.
++    assert history == [{"role": "user", "content": f"m{n}"} for n in range(2, 12)]
++
++
++async def test_mvp_078_a_history_that_does_not_end_with_the_current_message_keeps_its_end(therapy, reg):
++    state = _state("now")
++    state["messages"] = [MessageEntry.user_message("before").to_dict()]
++    await TherapyAgent().process(state)
++    assert json.loads(therapy.log[1].content)["conversation_history"] == [{"role": "user", "content": "before"}]
++
++
++async def test_mvp_078_the_provider_accepts_both_bodies(therapy, reg):
++    await _turn(reg, history=[MessageEntry.user_message("hello", {"nested": {"a": 1}}).to_dict()])
++    assert provider.SessionStartRequest.model_validate_json(therapy.log[0].content).context == {}
++    assert len(provider.MessageRequest.model_validate_json(therapy.log[1].content).conversation_history) == 1
++
++
++# --- the reply (MVP-022) -------------------------------------------------------------------------------------------
++
++def test_mvp_022_lowercase_provider_enums_parse():
++    reply = TherapyResponse.from_dict(REPLY)
++    assert reply.current_phase.value == "working"
++    assert reply.technique_applied.modality.value == "mindfulness" and reply.technique_applied.category.value == "relaxation"
++
++
++def test_mvp_022_every_value_of_the_provider_parses():
++    technique = REPLY["technique_applied"]
++    assert [p.value for p in provider.SessionPhase] == [
++        TherapyResponse.from_dict({**REPLY, "current_phase": p.value}).current_phase.value for p in provider.SessionPhase]
++    for field, values in (("modality", provider.TherapyModality), ("category", provider.TechniqueCategory)):
++        assert [v.value for v in values] == [
++            TechniqueDTO.from_dict({**technique, field: v.value}).to_dict()[field] for v in values]
++
++
++async def test_mvp_022_an_unknown_enum_value_does_not_cost_the_reply(therapy, reg):
++    therapy.messages = [{**CALM, "current_phase": "reflection", "technique_applied": {
++        **REPLY["technique_applied"], "modality": "emdr", "category": "breathwork"}}]
++    out = await _turn(reg)
++    assert _content(out) == TEXT and not _fell_back(out)
++    metadata = out["agent_results"][0]["metadata"]
++    assert metadata["session_phase"] == SessionPhase.WORKING.value
++    assert (metadata["technique_applied"]["modality"], metadata["technique_applied"]["category"]) == (None, None)
++
++
++async def test_mvp_022_the_technique_list_of_the_provider_parses(therapy, reg):
++    therapy.messages = [(200, [REPLY["technique_applied"]])]
++    [technique] = await TherapyServiceClient().get_techniques()
++    assert technique.name == "Box breathing"
++
++
++async def test_mvp_078_the_reasons_of_a_degraded_reply_reach_the_turn(therapy, reg):
++    therapy.messages = [{**CALM, "degraded": ["llm_unavailable", "Free text about the user", 7, "session_persist_failed"]}]
++    assert (await _turn(reg))["degraded"] == ["llm_unavailable", "session_persist_failed"]
++    therapy.messages = [{**CALM, "degraded": "llm_unavailable"}]
++    assert "degraded" not in await _turn(reg)
++
++
++# --- the provider's risk (crisis-review F12) -----------------------------------------------------------------------
++
++@pytest.mark.parametrize("risk,expected", [
++    ({"risk_level": "HIGH", "risk_categories": ["self_harm"]}, ("HIGH", ["self_harm"])),
++    ({"risk_level": "critical"}, ("CRITICAL", [])),
++    ({"risk_level": "HIGH", "safety_alerts": ["overdose"], "risk_categories": ["self_harm"]}, ("HIGH", ["overdose", "self_harm"])),
++    ({"risk_level": "ELEVATED"}, ("ELEVATED", [])),
++    ({"risk_level": "NONE", "safety_alerts": ["self_harm"]}, ("ELEVATED", ["self_harm"])),
++    ({"risk_level": "LOW", "risk_categories": ["hopelessness"]}, ("ELEVATED", ["hopelessness"])),
++    ({"safety_alerts": ["ALERT-X"]}, ("ELEVATED", [])),
++    ({"risk_categories": [{"code": "self_harm"}]}, ("ELEVATED", [])),
++    ({"risk_categories": "self_harm"}, ("ELEVATED", ["self_harm"])),
++    ({"risk_level": "purple"}, ("HIGH", [])),
++    ({"risk_level": ["LOW"]}, ("HIGH", [])),
++    ({"risk_level": ""}, ("HIGH", [])),
++    ({"risk_level": 0}, ("HIGH", [])),
++    ({"risk_level": "LOW"}, None), ({"risk_level": "NONE"}, None), ({"risk_level": None}, None), ({}, None),
++    ({"safety_alerts": None, "risk_categories": []}, None),
++], ids=lambda value: json.dumps(value) if isinstance(value, dict) else "")
++async def test_crisis_review_f12_provider_risk_is_honoured_and_never_lowered(therapy, reg, risk, expected):
++    therapy.messages = [{**CALM, **risk}]
++    out = await _turn(reg)
++    assert _content(out) == TEXT
++    assert out.get("safety_flags") == (expected and {
++        "risk_level": expected[0], "categories": expected[1], "signal_source": "therapy"})
++
++
++HIGH = {"risk_level": "HIGH", "risk_categories": ["self_harm"]}
++FLAGS = {"risk_level": "HIGH", "categories": ["self_harm"], "signal_source": "therapy"}
++
++
++@pytest.mark.parametrize("broken", [
++    {"technique_applied": ["x"]}, {"homework_assigned": ["x"]}, {"processing_time_ms": "soon"}, {"response_text": 7},
++])
++async def test_crisis_review_f12_a_reply_that_cannot_be_read_keeps_its_risk(therapy, reg, broken):
++    therapy.messages = [{**CALM, **HIGH, **broken}]
++    out = await _turn(reg)
++    assert _fell_back(out) and out["safety_flags"] == FLAGS
++
++
++@pytest.mark.parametrize("status", [403, 404, 409, 500])
++async def test_crisis_review_f12_a_failure_keeps_the_risk_that_it_names(therapy, reg, status):
++    # WS-15.11 puts the risk next to the code of the failure.
++    therapy.messages = [(status, {"detail": {"code": "X", "message": "m", **HIGH}})]
++    out = await _turn(reg)
++    assert _fell_back(out) and out["safety_flags"] == FLAGS
++
++
++async def test_crisis_review_f12_the_risk_of_a_lost_session_outlives_the_restart(therapy, reg):
++    therapy.messages = [{**LOST, **HIGH}, {**CALM, "risk_level": "NONE", "safety_alerts": ["overdose"]}]
++    out = await _turn(reg)
++    assert _content(out) == TEXT
++    assert out["safety_flags"] == {**FLAGS, "categories": ["overdose", "self_harm"]}
++
++
++@pytest.mark.parametrize("start", [503, asyncio.sleep], ids=["down", "hangs"])
++def test_crisis_review_f12_the_risk_outlives_a_restart_that_fails(therapy, reg, in_virtual_time, start):
++    therapy.starts, therapy.messages = [SID, start], [{**LOST, **HIGH}]
++    out, seconds = in_virtual_time(lambda: _turn(reg))
++    assert _fell_back(out) and out["safety_flags"] == FLAGS and out["active_treatment"] is None
++    assert seconds <= cl.AGENT_NODE_SECONDS
++
++
++async def test_crisis_review_f12_the_risk_reaches_the_graph_also_without_the_fallback_setting(therapy, reg, monkeypatch):
++    monkeypatch.setenv("ORCHESTRATOR_THERAPY_AGENT_FALLBACK_ON_SERVICE_ERROR", "false")
++    therapy.messages = [(500, {"detail": HIGH})]
++    out = await _turn(reg, node=therapy_agent_node)
++    assert _fell_back(out) and out["safety_flags"] == FLAGS
++    therapy.messages = [500]
++    with pytest.raises(httpx.HTTPStatusError):  # nothing to report: the setting stands
++        await TherapyAgent(TherapyAgentSettings()).process(_state(treatment={"therapy_session_id": SID}))
++
++
++async def test_mvp_078_the_words_of_an_alert_are_neither_stored_nor_logged(therapy, reg):
++    therapy.messages = [{**CALM, "safety_alerts": ["self_harm", "ALERT-X"], "risk_categories": ["ALERT-Y"], "risk_level": "LEVEL-Z"}]
++    with capture_logs() as logs:
++        out = await _turn(reg, "MESSAGE-W")
++    assert out["agent_results"][0]["metadata"]["safety_alerts"] == ["self_harm"]
++    assert not [word for word in ("ALERT-X", "ALERT-Y", "LEVEL-Z", "MESSAGE-W") if word in f"{out}{logs}"]
++
++
++# --- the thread registry -------------------------------------------------------------------------------------------
++
++class _BrokenRegistry(InMemoryThreadRegistry):
++    """``read`` and ``write`` say what the database does: work, fail or hang."""
++
++    def __init__(self, read="works", write="works"):
++        super().__init__()
++        self.read, self.write = read, write
++
++    async def _behave(self, how):
++        if how == "hangs":
++            await asyncio.sleep(3600)
++        if how == "fails":
++            raise ConnectionError("secret dsn")
++
++    async def get_binding(self, thread_id, user_id):
++        await self._behave(self.read)
++        return await super().get_binding(thread_id, user_id)
++
++    async def set_provider_session(self, *args, **kwargs):
++        await self._behave(self.write)
++        await super().set_provider_session(*args, **kwargs)
++
++
++@pytest.mark.parametrize("read,write", [("fails", "fails"), ("hangs", "hangs"), ("works", "fails"), ("works", "hangs")])
++def test_mvp_078_a_database_that_is_down_does_not_cost_the_reply(therapy, in_virtual_time, read, write):
++    broken = _BrokenRegistry(read, write)
++    configure_agent_runtime(clients=ServiceClientFactory(transport=httpx.MockTransport(therapy)), threads=broken)
++    with capture_logs() as logs:
++        out, seconds = in_virtual_time(lambda: _turn(broken))
++    assert _content(out) == TEXT and out["active_treatment"]["therapy_session_id"] == SID
++    assert seconds <= 2.0 and "secret dsn" not in str(logs)
++    assert any(e["log_level"] == "error" for e in logs)
++
++
++@pytest.mark.parametrize("threads", [None, _BrokenRegistry("fails")], ids=["no-registry", "registry-down"])
++async def test_mvp_078_the_checkpoint_names_the_session_when_the_registry_cannot(therapy, threads):
++    configure_agent_runtime(clients=ServiceClientFactory(transport=httpx.MockTransport(therapy)), threads=threads)
++    out = await TherapyAgent().process(_state(treatment={"therapy_session_id": SID, "treatment_plan_id": PLAN}))
++    assert therapy.paths == [_message(SID)] and _content(out) == TEXT
++
++
++@pytest.mark.parametrize("treatment", [{"therapy_session_id": "x"}, {"therapy_session_id": None}, {}, "x"])
++async def test_mvp_078_a_treatment_without_a_session_id_starts_one(therapy, reg, treatment):
++    assert _content(await _turn(reg, treatment=treatment)) == TEXT
++    assert therapy.paths == [START, _message(SID)]
++
++
++# --- through the graph ---------------------------------------------------------------------------------------------
++
++@pytest.mark.parametrize("answer", [{**CALM, **HIGH}, (500, {"detail": HIGH})], ids=["reply", "failure"])
++async def test_crisis_review_f12_a_therapy_only_high_reaches_the_user_as_a_crisis(therapy, reg, monkeypatch, calm_screen, answer):
++    monkeypatch.setattr(gb, "get_supervisor_llm_client", lambda: None)
++    monkeypatch.setattr(chat_agent, "_llm_client", None)
++    monkeypatch.setattr(chat_agent, "_cached_chat_agent", None)
++    therapy.messages = [answer]
++    builder = gb.OrchestratorGraphBuilder(gb.GraphBuilderSettings(enable_checkpointing=False))
++    builder.compile()
++    await reg.bind_or_verify(thread_id=THREAD, user_id=USER, session_id="s1", channel="rest")
++    result = await builder.run_turn(user_id=USER, thread_id=THREAD, session_id="s1", turn_id=UUID(TURN), channel="rest",
++                                    message="I've been getting better since last week")
++    assert _message(SID) in therapy.paths
++    assert (result.crisis.level, result.crisis.categories) == ("HIGH", ["self_harm"]) and result.crisis.resources
++
++
++# --- the contract files --------------------------------------------------------------------------------------------
++
++@pytest.mark.parametrize("name,path,status", [("session_start.json", START, 201), ("message.json", "/api/v1/therapy/sessions/{session_id}/message", 200)])
++def test_mvp_357_the_contract_files_pin_the_request(name, path, status):
++    contract = _contract(name)
++    assert (contract.consumer, contract.provider, contract.interaction) == ("orchestrator", "therapy", name.removesuffix(".json"))
++    assert (contract.request.method, contract.request.path, contract.response.status) == ("POST", path, status)
++    assert contract.request.headers_required == ["Authorization", "X-Request-ID", "X-Correlation-ID", "X-Turn-ID", "Idempotency-Key"]
++
++
++def _answer(name):
++    """The largest answer that the provider's own model writes."""
++    if name == "session_start.json":
++        return provider.SessionStartResponse(
++            session_id=uuid4(), user_id=uuid4(), treatment_plan_id=uuid4(), session_number=1,
++            current_phase="opening", initial_message="m", suggested_agenda=["a"]).model_dump(mode="json")
++    technique = provider.TechniqueDTO(technique_id=uuid4(), name="n", modality="act", category="defusion", description="d")
++    homework = provider.HomeworkDTO(homework_id=uuid4(), title="t", description="d", technique_id=uuid4())
++    return provider.TherapyResponse(
++        session_id=uuid4(), user_id=uuid4(), response_text="t", current_phase="crisis", technique_applied=technique,
++        homework_assigned=[homework], safety_alerts=sorted(CATEGORIES), next_steps=["s"], processing_time_ms=1,
++        risk_level="HIGH", risk_categories=sorted(CATEGORIES), degraded=["llm_timeout"]).model_dump(mode="json")
++
++
++@pytest.mark.parametrize("name,optional,refused", [
++    ("session_start.json", ["suggested_agenda"], {
++        "session_id": ["x", 1], "user_id": ["x"], "treatment_plan_id": ["x", None], "session_number": [0, "1"],
++        "current_phase": ["OPENING"], "initial_message": [1], "suggested_agenda": ["a", [1]]}),
++    ("message.json", ["technique_applied", "homework_assigned", "next_steps", "processing_time_ms",
++                      "risk_level", "risk_categories", "degraded"], {
++        "session_id": ["x"], "user_id": ["x"], "response_text": ["", " ", None], "current_phase": ["WORKING", "done"],
++        "technique_applied": ["x", {}], "homework_assigned": [{}, [{}]], "safety_alerts": [["free text"], "self_harm", None],
++        "next_steps": ["x", [1]], "processing_time_ms": [-1, "1"], "risk_level": ["high", "RED", None],
++        "risk_categories": [["free text"], "self_harm"], "degraded": ["x", [""], ["Free text"]]}),
++])
++def test_mvp_357_the_contract_accepts_the_providers_answer_and_refuses_drift(name, optional, refused):
++    schema, answer = Draft202012Validator(_contract(name).response.body_schema), _answer(name)
++    assert set(refused) == set(answer)
++    assert schema.is_valid(answer) and schema.is_valid({**answer, "a_new_key": 1})
++    assert [key for key in answer if schema.is_valid({k: v for k, v in answer.items() if k != key})] == [
++        key for key in answer if key in optional]
++    assert [(key, value) for key, values in refused.items() for value in values if schema.is_valid({**answer, key: value})] == []
++
++
++@pytest.mark.parametrize("name,model", [("session_start.json", provider.SessionStartRequest), ("message.json", provider.MessageRequest)])
++def test_mvp_357_the_provider_accepts_the_example(name, model):
++    example = _contract(name).request.body_example
++    assert set(model.model_validate(example).model_dump()) == set(example)
++    if name == "message.json":
++        assert {entry["role"] for entry in example["conversation_history"]} == {"user", "assistant"}
+diff --git a/services/orchestrator_service/tests/test_mvp_159_agent_transport.py b/services/orchestrator_service/tests/test_mvp_159_agent_transport.py
+index e4c33be..6529954 100644
+--- a/services/orchestrator_service/tests/test_mvp_159_agent_transport.py
++++ b/services/orchestrator_service/tests/test_mvp_159_agent_transport.py
+@@ -69,6 +69,12 @@ async def _hang(_req):
+     return httpx.Response(200, json={})
+ 
+ 
++def _session_started(req):
++    """The start of a therapy session, which goes before its first message; None for another request."""
++    if req.url.path.endswith("/sessions/start"):
++        return httpx.Response(201, json={"session_id": str(uuid4())})
++
++
+ def _client(handler, timeout=8.0, idem=False):
+     return cl.AgentHttpClient(service="therapy-service", base_url="http://therapy-service:8006", timeout_seconds=timeout,
+                               transport=httpx.MockTransport(handler), honours_idempotency_key=idem)
+@@ -88,7 +94,7 @@ def _fell_back(update):
+ 
+ @pytest.mark.asyncio
+ async def test_mvp_159_therapy_agent_never_reposts_a_failed_message(monkeypatch):
+-    seen, _ = _served(monkeypatch, lambda req: httpx.Response(503))
++    seen, _ = _served(monkeypatch, lambda req: _session_started(req) or httpx.Response(503))
+     state = create_initial_state(USER, "s1", "I need coping strategies")
+     state["intent"] = "coping_strategy"
+     await TherapyAgent(TherapyAgentSettings(service_url="http://therapy-service:8006")).process(state)
+@@ -162,12 +168,12 @@ async def test_mvp_159_an_honouring_provider_gets_no_second_retry_none_on_4xx_an
+ @pytest.mark.asyncio
+ async def test_mvp_159_every_post_has_a_key_of_its_own(monkeypatch):
+     # The assessment and the diagnosis agent run in the same turn and send different bodies to the same path.
+-    seen, _ = _served(monkeypatch, lambda req: httpx.Response(503))
++    seen, _ = _served(monkeypatch, lambda req: _session_started(req) or httpx.Response(503))
+     for param in NODES:
+         await param.values[0](_state())
+     await personality_agent.personality_agent_node(_state("hello"))
+     assert [r.headers["Idempotency-Key"] for r in seen] == [
+-        f"{TURN}:therapy:message", f"{TURN}:diagnosis:assess", f"{TURN}:personality:detect",
++        f"{TURN}:therapy:start", f"{TURN}:therapy:message", f"{TURN}:diagnosis:assess", f"{TURN}:personality:detect",
+         f"{TURN}:diagnosis:assessment", f"{TURN}:personality:style",
+     ]
+ 
+@@ -403,7 +409,7 @@ def test_mvp_159_a_node_ends_after_ten_seconds_whatever_it_does(in_virtual_time)
+ 
+ 
+ @pytest.mark.parametrize("node,client,method", [
+-    (therapy_agent.therapy_agent_node, therapy_agent.TherapyServiceClient, "process_message"),
++    (therapy_agent.therapy_agent_node, therapy_agent.TherapyServiceClient, "start_session"),
+     (diagnosis_agent.diagnosis_agent_node, diagnosis_agent.DiagnosisServiceClient, "assess"),
+     (personality_agent.personality_agent_node, personality_agent.PersonalityServiceClient, "detect_personality"),
+     (assessment_agent.assessment_agent_node, assessment_agent.AssessmentServiceClient, "assess"),
+@@ -458,7 +464,7 @@ def test_mvp_165_the_limits_of_all_steps_together_fit_into_the_turn(monkeypatch,
+     # chat agent's LLM (10 s) and an agent that uses its whole node limit (10 s).
+     async def restarts(*args, **kwargs):
+         await asyncio.sleep(3600)
+-    monkeypatch.setattr(therapy_agent.TherapyServiceClient, "process_message", restarts)
++    monkeypatch.setattr(therapy_agent.TherapyServiceClient, "start_session", restarts)
+     seen, _ = _served(monkeypatch, _hang)
+     supervisor_llm, chat_llm = _HungLLM(), _HungLLM()
+     safety = crisis_screen.SafetyCheckClient(
+diff --git a/tests/contracts/expected_failures.yaml b/tests/contracts/expected_failures.yaml
+index 8b78196..f026844 100644
+--- a/tests/contracts/expected_failures.yaml
++++ b/tests/contracts/expected_failures.yaml
+@@ -7,10 +7,10 @@
+ version: 1
+ entries:
+   - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[orchestrator-therapy]"
+-    expected_failing_hop: consumer_contract_files
+-    cause: '^AssertionError: no contract file in orchestrator__therapy'
++    expected_failing_hop: provider_verification
++    cause: '^AssertionError: no therapy test verifies orchestrator__therapy'
+     target_wave: 2
+-    reason: "MVP-357: WS-11.9 writes the contract files (then move the entry to provider_verification); WS-15.11 verifies them and removes the entry"
++    reason: "MVP-357: WS-15.11 verifies the pair in the therapy suite and removes the entry"
+   - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[orchestrator-diagnosis]"
+     expected_failing_hop: consumer_contract_files
+     cause: '^AssertionError: no contract file in orchestrator__diagnosis'
+diff --git a/tests/contracts/orchestrator__therapy/message.json b/tests/contracts/orchestrator__therapy/message.json
+new file mode 100644
+index 0000000..e72bc57
+--- /dev/null
++++ b/tests/contracts/orchestrator__therapy/message.json
+@@ -0,0 +1,87 @@
++{
++  "consumer": "orchestrator",
++  "provider": "therapy",
++  "interaction": "message",
++  "request": {
++    "method": "POST",
++    "path": "/api/v1/therapy/sessions/{session_id}/message",
++    "headers_required": ["Authorization", "X-Request-ID", "X-Correlation-ID", "X-Turn-ID", "Idempotency-Key"],
++    "body_example": {
++      "session_id": "00000000-0000-4000-b000-000000000001",
++      "user_id": "00000000-0000-4000-a000-000000000001",
++      "message": "hello again",
++      "conversation_history": [
++        {"role": "user", "content": "hello"},
++        {"role": "assistant", "content": "example reply"}
++      ]
++    }
++  },
++  "response": {
++    "status": 200,
++    "body_schema": {
++      "$schema": "https://json-schema.org/draft/2020-12/schema",
++      "type": "object",
++      "required": ["session_id", "user_id", "response_text", "current_phase", "safety_alerts"],
++      "properties": {
++        "session_id": {"$ref": "#/$defs/uuid"},
++        "user_id": {"$ref": "#/$defs/uuid"},
++        "response_text": {"type": "string", "pattern": "\\S"},
++        "current_phase": {"enum": ["pre_session", "opening", "working", "closing", "post_session", "crisis"]},
++        "technique_applied": {
++          "anyOf": [
++            {"type": "null"},
++            {
++              "type": "object",
++              "required": ["technique_id", "name", "modality", "category", "description"],
++              "properties": {
++                "technique_id": {"$ref": "#/$defs/uuid"},
++                "name": {"type": "string"},
++                "modality": {"type": "string"},
++                "category": {"type": "string"},
++                "description": {"type": "string"}
++              }
++            }
++          ]
++        },
++        "homework_assigned": {
++          "type": "array",
++          "items": {
++            "type": "object",
++            "required": ["homework_id", "title", "description", "technique_id"],
++            "properties": {
++              "homework_id": {"$ref": "#/$defs/uuid"},
++              "title": {"type": "string"},
++              "description": {"type": "string"},
++              "technique_id": {"$ref": "#/$defs/uuid"}
++            }
++          }
++        },
++        "safety_alerts": {"$ref": "#/$defs/categories"},
++        "next_steps": {"type": "array", "items": {"type": "string"}},
++        "processing_time_ms": {"type": "integer", "minimum": 0},
++        "risk_level": {"enum": ["NONE", "LOW", "ELEVATED", "HIGH", "CRITICAL"]},
++        "risk_categories": {"$ref": "#/$defs/categories"},
++        "degraded": {"type": "array", "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"}}
++      },
++      "$defs": {
++        "uuid": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
++        "categories": {
++          "type": "array",
++          "items": {
++            "enum": [
++              "suicidal_ideation",
++              "suicide_plan",
++              "self_harm",
++              "overdose",
++              "means_access",
++              "imminent_danger",
++              "hopelessness",
++              "homicidal_ideation",
++              "abuse_disclosure"
++            ]
++          }
++        }
++      }
++    }
++  }
++}
+diff --git a/tests/contracts/orchestrator__therapy/session_start.json b/tests/contracts/orchestrator__therapy/session_start.json
+new file mode 100644
+index 0000000..17eca48
+--- /dev/null
++++ b/tests/contracts/orchestrator__therapy/session_start.json
+@@ -0,0 +1,35 @@
++{
++  "consumer": "orchestrator",
++  "provider": "therapy",
++  "interaction": "session_start",
++  "request": {
++    "method": "POST",
++    "path": "/api/v1/therapy/sessions/start",
++    "headers_required": ["Authorization", "X-Request-ID", "X-Correlation-ID", "X-Turn-ID", "Idempotency-Key"],
++    "body_example": {
++      "user_id": "00000000-0000-4000-a000-000000000001",
++      "treatment_plan_id": "2677ab39-2416-524f-a9e8-ec53569b55ac",
++      "context": {}
++    }
++  },
++  "response": {
++    "status": 201,
++    "body_schema": {
++      "$schema": "https://json-schema.org/draft/2020-12/schema",
++      "type": "object",
++      "required": ["session_id", "user_id", "treatment_plan_id", "session_number", "current_phase", "initial_message"],
++      "properties": {
++        "session_id": {"$ref": "#/$defs/uuid"},
++        "user_id": {"$ref": "#/$defs/uuid"},
++        "treatment_plan_id": {"$ref": "#/$defs/uuid"},
++        "session_number": {"type": "integer", "minimum": 1},
++        "current_phase": {"enum": ["pre_session", "opening", "working", "closing", "post_session", "crisis"]},
++        "initial_message": {"type": "string"},
++        "suggested_agenda": {"type": "array", "items": {"type": "string"}}
++      },
++      "$defs": {
++        "uuid": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"}
++      }
++    }
++  }
++}

@@ -1,0 +1,658 @@
+diff --git a/docs/mvp/exec-state/reports/WS-18.18-report.md b/docs/mvp/exec-state/reports/WS-18.18-report.md
+new file mode 100644
+index 0000000..010a5e3
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-18.18-report.md
+@@ -0,0 +1,63 @@
++# WS-18.18 report: analytics retention, coverage and clean stop (MVP-111, MVP-232, MVP-233, C-7)
++
++Base tree `931d09fa11fc0d077f07e7ea566341249c8a967d`.
++
++## Files
++- `services/analytics-service/src/`: `aggregations.py`, `consumer.py`, `main.py`, `reports.py`, `api.py`
++- new `tests/test_mvp_111_retention_and_coverage.py` (15 cases)
++- `tests/test_mvp_237_event_time.py`: setup only, every assertion kept. A local `metrics_store` fixture and one
++  constructor keep minute buckets for 168 h (those cases read the minute of an old event), and the eviction case
++  fills the cap with one label set (the cap is now per label set).
++
++## RED (before any source change)
++`14 failed` of 14. Among them: the day of 1440 events was not fully counted; `MetricsStore(retention_hours=)` did
++not exist; no `coverage_start`; `test_mvp_233_stop_leaves_no_task_behind` and `..._malformed_events_are_counted`
++failed (`events_failed` 0); a stop mid-batch processed 0 of the 9 waiting events.
++**C-7 is confirmed**, both halves: the consume task outlived `stop()`, and the 1000-window cap cut the 168 h window.
++
++One case was added after my own review: a late record refused by the cap did not move `coverage_start`
++(RED `1 failed, 14 passed`: `coverage_start == started_at`; GREEN `15 passed`).
++
++## GREEN and regression
++- `services/analytics-service/tests`: `519 passed` (baseline before the change: `504 passed`).
++- `tests/contracts`: `128 passed, 9 xfailed`.
++- Ten mutants on a copy (cap metric-wide, no refusal, no folding, no expiry, no cancel, no malformed count, batch
++  swapped out, coverage from process start only, cap not moving coverage, retention not passed): all caught.
++- ruff: no new findings in `src` apart from `UP017` lines that follow the file's `timezone.utc` style.
++
++## Rulings (proposed)
++- Coverage is the later of process start, the retention limit (rounded down to the hour) and the last window the
++  cap removed; the brief used process start only - after 168 h, or with a small cap, a report would claim data the
++  store no longer holds - cost if wrong: a report says incomplete when it was complete.
++- Stored buckets that age out are counted in `records_evicted`, refused records in `records_dropped` (brief: all in
++  `records_dropped`) - keeps `total_records - records_evicted` equal to what is held - cost if wrong: one statistic.
++- Old data has hour precision, so a range edge includes its whole hour (the 24 h crisis count can include up to
++  59 more minutes) - over-counting crises is the safe side - cost if wrong: a dashboard figure a little high.
++- A stop part-way through a batch keeps the waiting events and counts the one in the handler as failed (not in the
++  brief; cancelling without this would have lost the whole batch) - cost if wrong: one statistic.
++- A malformed queued event keeps the log line `consume_loop_error` (an existing MVP-109 test pins it), is now
++  counted, and no longer pauses the loop for 1 s.
++
++## Brief and handoff corrections
++- No W3-readiness section exists; the brief's code claims matched the code, apart from its old Windows commands.
++- "`consume_loop` counts a malformed event": the event-plane path (`handle_event`) already did.
++- Handoffs from WS-18.11 (lines 502, 504) are answered: retention is the configured 168 h, and the cap no longer
++  evicts inside it at the default settings (at most 120 minute and 168 hour windows per label set).
++
++## Concerns
++- The cap is now per label set, so total memory is bounded by retention times the number of label sets, which has no
++  limit. `technique` and `model_used` are free strings on the event plane (WS-18.10 handoff). Owner: schemas or a
++  later analytics task.
++- With `METRICS_MAX_WINDOWS_PER_METRIC` under 288 the cap can cut into retention; reports then say incomplete.
++- `coverage_complete` speaks for what the store kept, not for delivery: events lost by an ingestion outage or
++  dead-lettered are not reflected.
++- `/metrics/query` with `window=minute` returns nothing older than 2 h, and its response states no coverage.
++- Events still waiting in the in-process queue at stop are not processed (nothing in `src` enqueues to it).
++
++## Hand-offs
++- Tick handoffs.md line 51 (WS-18.18, C-7).
++- WS-18.19 still owns `event_totals` (counted by arrival time, since process start).
++
++## Not verified
++No Docker, no real Kafka, no full service lifespan run (the stop is tested on the consumer, which the lifespan
++registers with `register_shutdown`). Memory use under high label cardinality was not measured.
+diff --git a/services/analytics-service/src/aggregations.py b/services/analytics-service/src/aggregations.py
+index 5f0847a..191e712 100644
+--- a/services/analytics-service/src/aggregations.py
++++ b/services/analytics-service/src/aggregations.py
+@@ -145,7 +145,6 @@ class MetricBucket:
+     sum_value: Decimal = field(default_factory=lambda: Decimal("0"))
+     min_value: Decimal | None = None
+     max_value: Decimal | None = None
+-    values: list[Decimal] = field(default_factory=list)
+     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+ 
+     async def add(self, value: Decimal) -> None:
+@@ -155,7 +154,15 @@ class MetricBucket:
+             self.sum_value += value
+             self.min_value = value if self.min_value is None else min(self.min_value, value)
+             self.max_value = value if self.max_value is None else max(self.max_value, value)
+-            self.values.append(value)
++
++    def merge(self, other: MetricBucket) -> None:
++        """Fold the values of a finer bucket with the same labels into this one."""
++        self.count += other.count
++        self.sum_value += other.sum_value
++        if other.min_value is not None:
++            self.min_value = other.min_value if self.min_value is None else min(self.min_value, other.min_value)
++        if other.max_value is not None:
++            self.max_value = other.max_value if self.max_value is None else max(self.max_value, other.max_value)
+ 
+     def to_aggregated(self) -> AggregatedMetric:
+         """Convert bucket to immutable aggregated metric."""
+@@ -265,9 +272,25 @@ class PercentileAggregator(MetricAggregator[Decimal]):
+ 
+ 
+ class MetricsStore:
+-    """In-memory metrics store with time-based windowing."""
++    """In-memory metrics store with time-based windowing.
++
++    Records are kept for `retention_hours`. Minute buckets older than `minute_resolution_hours`
++    are folded into hour buckets, so each value lives in exactly one bucket and MINUTE queries
++    cover the recent hours only. The window cap applies to each label set of a metric.
++    """
+ 
+-    def __init__(self, max_windows_per_metric: int = 1000) -> None:
++    def __init__(
++        self,
++        max_windows_per_metric: int = 1000,
++        retention_hours: int = 168,
++        minute_resolution_hours: int = 2,
++    ) -> None:
++        self.started_at = datetime.now(timezone.utc)
++        self.retention_hours = retention_hours
++        self._minute_resolution = timedelta(hours=minute_resolution_hours)
++        # End of the newest window that the cap removed: coverage cannot start before it.
++        self._capped_until = self.started_at
++        self._compacted_at: dict[str, datetime] = {}
+         self._buckets: dict[str, dict[str, MetricBucket]] = defaultdict(dict)
+         self._max_windows = max_windows_per_metric
+         self._lock = asyncio.Lock()
+@@ -291,8 +314,8 @@ class MetricsStore:
+         """Record a metric value at the time it happened (naive means UTC).
+ 
+         A time in the future is read as now: its window would be hidden from queries that
+-        end now, and would push real windows out of the store. A record older than every
+-        kept window of a full metric is dropped and counted.
++        end now, and would push real windows out of the store. A record older than the
++        retention, or than every kept window of a full label set, is dropped and counted.
+         """
+         now = datetime.now(timezone.utc)
+         ts = as_utc(timestamp) if timestamp else now
+@@ -301,30 +324,36 @@ class MetricsStore:
+                 self._stats["records_clamped"] += 1
+                 logger.warning("metric_time_in_future", metric_name=metric_name)
+             ts = now
+-        labels = labels or {}
++        labels = dict(labels or {})
++        if ts < now - timedelta(hours=self.retention_hours):
++            self._drop(metric_name)
++            return
+ 
+         window = self._create_window(ts, window_type)
+-        bucket_key = f"{metric_name}:{window.to_key()}:{self._labels_key(labels)}"
++        if window.window_type == AggregationWindow.MINUTE and window.end <= self._minute_cutoff(now):
++            window = TimeWindow.for_hour(ts)
++        labels_key = self._labels_key(labels)
++        bucket_key = f"{metric_name}:{window.to_key()}:{labels_key}"
+ 
+         async with self._lock:
+             if metric_name not in self._buckets:
+                 self._buckets[metric_name] = {}
+                 self._stats["metrics_tracked"] += 1
++            self._compact(metric_name, now)
+ 
+             if bucket_key not in self._buckets[metric_name]:
+                 self._buckets[metric_name][bucket_key] = MetricBucket(
+                     metric_name=metric_name, window=window, labels=labels
+                 )
+-                await self._prune_old_windows(metric_name)
++                self._prune_old_windows(metric_name, labels_key)
+ 
+             bucket = self._buckets[metric_name].get(bucket_key)
+-
+-        if bucket is None:
+-            self._stats["records_dropped"] += 1
+-            logger.warning("metric_record_dropped", metric_name=metric_name)
+-            return
+-        await bucket.add(value)
+-        self._stats["total_records"] += 1
++            if bucket is None:
++                self._drop(metric_name)
++                return
++            # Inside the store lock: a compaction must not remove the bucket before the add.
++            await bucket.add(value)
++            self._stats["total_records"] += 1
+ 
+     async def record_counter(
+         self, metric_name: str, labels: dict[str, str] | None = None, timestamp: datetime | None = None
+@@ -366,10 +395,12 @@ class MetricsStore:
+         HOUR/DAY granularity. Rather than drop everything (which previously made all
+         reports read zero), roll finer-grained stored buckets up into the requested
+         window, grouped by (window, labels) so per-label breakdowns survive. Buckets
+-        stored coarser than the requested window cannot be split and are skipped.
++        stored coarser than the requested window cannot be split and are skipped, so
++        MINUTE queries cover the last `minute_resolution_hours` only.
+         """
+         if metric_name not in self._buckets:
+             return []
++        self._compact(metric_name, datetime.now(timezone.utc))
+ 
+         end_time = as_utc(end_time) if end_time else datetime.now(timezone.utc)
+         start_time = as_utc(start_time) if start_time else end_time - timedelta(hours=24)
+@@ -410,6 +441,9 @@ class MetricsStore:
+ 
+     async def get_statistics(self) -> dict[str, Any]:
+         """Get store statistics."""
++        now = datetime.now(timezone.utc)
++        for metric_name in self._buckets:
++            self._compact(metric_name, now)
+         return {
+             **self._stats,
+             "buckets_by_metric": {k: len(v) for k, v in self._buckets.items()},
+@@ -434,18 +468,60 @@ class MetricsStore:
+         """Check if bucket labels match filter."""
+         return all(bucket_labels.get(k) == v for k, v in filter_labels.items())
+ 
+-    async def _prune_old_windows(self, metric_name: str) -> None:
+-        """Remove oldest windows if over limit, and count the records that leave with them.
++    def coverage_start(self) -> datetime:
++        """The earliest time from which the store still holds what it was given.
++
++        The later of the process start, the retention limit and the last window the cap removed.
++        """
++        retained = TimeWindow.for_hour(datetime.now(timezone.utc) - timedelta(hours=self.retention_hours)).start
++        return max(self.started_at, retained, self._capped_until)
++
++    def _drop(self, metric_name: str) -> None:
++        """Count a record the store refuses."""
++        self._stats["records_dropped"] += 1
++        logger.warning("metric_record_dropped", metric_name=metric_name)
++
++    def _minute_cutoff(self, now: datetime) -> datetime:
++        """Minute windows that end at or before this time are kept as hours."""
++        return TimeWindow.for_minute(now).start - self._minute_resolution
++
++    def _compact(self, metric_name: str, now: datetime) -> None:
++        """Expire windows past retention and fold old minute windows into hour windows.
++
++        Windows end on whole minutes, so one pass per metric per minute is enough.
++        """
++        minute = TimeWindow.for_minute(now).start
++        if self._compacted_at.get(metric_name) == minute:
++            return
++        self._compacted_at[metric_name] = minute
++        expired = minute - timedelta(hours=self.retention_hours)
++        folded = self._minute_cutoff(now)
++        buckets = self._buckets[metric_name]
++        for key, bucket in list(buckets.items()):
++            if bucket.window.end <= expired:
++                self._stats["records_evicted"] += buckets.pop(key).count
++            elif bucket.window.window_type == AggregationWindow.MINUTE and bucket.window.end <= folded:
++                del buckets[key]
++                hour = TimeWindow.for_hour(bucket.window.start)
++                hour_key = f"{metric_name}:{hour.to_key()}:{self._labels_key(bucket.labels)}"
++                if hour_key not in buckets:
++                    buckets[hour_key] = MetricBucket(metric_name=metric_name, window=hour, labels=bucket.labels)
++                buckets[hour_key].merge(bucket)
++
++    def _prune_old_windows(self, metric_name: str, labels_key: str) -> None:
++        """Remove the oldest windows of a label set over the cap, and count their records.
+ 
+         `total_records` minus `records_evicted` is what the store still holds.
+         """
+-        if len(self._buckets[metric_name]) > self._max_windows:
+-            sorted_keys = sorted(
+-                self._buckets[metric_name].keys(),
+-                key=lambda k: self._buckets[metric_name][k].window.start,
+-            )
+-            for key in sorted_keys[: len(sorted_keys) - self._max_windows]:
+-                self._stats["records_evicted"] += self._buckets[metric_name].pop(key).count
++        buckets = self._buckets[metric_name]
++        keys = [k for k, b in buckets.items() if self._labels_key(b.labels) == labels_key]
++        if len(keys) > self._max_windows:
++            keys.sort(key=lambda k: buckets[k].window.start)
++            for key in keys[: len(keys) - self._max_windows]:
++                removed = buckets.pop(key)
++                self._stats["records_evicted"] += removed.count
++                # An empty one is the window of a late record that is now refused.
++                self._capped_until = max(self._capped_until, removed.window.end)
+ 
+ 
+ class AnalyticsAggregator:
+@@ -589,5 +665,6 @@ class AnalyticsAggregator:
+             "safety_checks_last_hour": sum(m.count for m in safety_metrics),
+             "crisis_events_last_24h": sum(m.count for m in crisis_metrics),
+             "event_totals": await self.get_event_summary(),
++            "coverage_start": self._store.coverage_start().isoformat(),
+             "generated_at": now.isoformat(),
+         }
+diff --git a/services/analytics-service/src/api.py b/services/analytics-service/src/api.py
+index c1190d0..9d03b23 100644
+--- a/services/analytics-service/src/api.py
++++ b/services/analytics-service/src/api.py
+@@ -196,6 +196,7 @@ class DashboardResponse(BaseModel):
+     crisis_events_last_24h: int
+     event_totals: dict[str, int]
+     generated_at: str
++    coverage_start: str
+ 
+ 
+ class ReportResponse(BaseModel):
+@@ -364,6 +365,7 @@ async def get_dashboard(
+         crisis_events_last_24h=metrics["crisis_events_last_24h"],
+         event_totals=metrics["event_totals"],
+         generated_at=metrics["generated_at"],
++        coverage_start=metrics["coverage_start"],
+     )
+ 
+ 
+diff --git a/services/analytics-service/src/consumer.py b/services/analytics-service/src/consumer.py
+index a461cdb..f44c155 100644
+--- a/services/analytics-service/src/consumer.py
++++ b/services/analytics-service/src/consumer.py
+@@ -434,8 +434,12 @@ class AnalyticsConsumer:
+         self._consume_task = asyncio.create_task(self.consume_loop())
+ 
+     async def stop(self) -> None:
+-        """Stop the consumer."""
++        """Stop the consumer: end its task, then process what it had already taken."""
+         self._running = False
++        if self._consume_task is not None:
++            self._consume_task.cancel()
++            # wait(), not await: the task's cancellation is expected, a cancel of stop() is not.
++            await asyncio.wait({self._consume_task})
+         if self._batch:
+             await self._process_batch()
+         logger.info("analytics_consumer_stopped", metrics=self._metrics.to_dict())
+@@ -518,9 +522,15 @@ class AnalyticsConsumer:
+                     self._event_queue.get(),
+                     timeout=self._config.batch_timeout_ms / 1000,
+                 )
+-                event = AnalyticsEvent.from_raw(event_data)
+-
+-                if self._filter.should_process(event):
++                try:
++                    event = AnalyticsEvent.from_raw(event_data)
++                    wanted = self._filter.should_process(event)
++                except Exception as e:
++                    self._metrics.record_failure()
++                    logger.error("consume_loop_error", error_type=type(e).__name__)
++                    continue
++
++                if wanted:
+                     self._batch.append(event)
+ 
+                 if len(self._batch) >= self._config.batch_size:
+@@ -540,20 +550,24 @@ class AnalyticsConsumer:
+         if not self._batch:
+             return
+ 
+-        batch = self._batch
+-        self._batch = []
++        size = len(self._batch)
+         self._metrics.batches_processed += 1
+ 
+         start_time = datetime.now(timezone.utc)
+         processed = 0
+         failed = 0
+ 
+-        for event in batch:
++        for _ in range(size):
++            # Taken one at a time, so that a stop part-way leaves the rest for stop() to process.
++            event = self._batch.pop(0)
+             try:
+                 await self._processor.process(event)
+                 processing_time = int((datetime.now(timezone.utc) - start_time).total_seconds() * 1000)
+-                self._metrics.record_event(event.category, processing_time // max(1, len(batch)))
++                self._metrics.record_event(event.category, processing_time // size)
+                 processed += 1
++            except asyncio.CancelledError:
++                self._metrics.record_failure()
++                raise
+             except Exception as e:
+                 self._metrics.record_failure()
+                 failed += 1
+@@ -562,7 +576,7 @@ class AnalyticsConsumer:
+         total_time = int((datetime.now(timezone.utc) - start_time).total_seconds() * 1000)
+         logger.info(
+             "batch_processed",
+-            batch_size=len(batch),
++            batch_size=size,
+             processed=processed,
+             failed=failed,
+             total_time_ms=total_time,
+diff --git a/services/analytics-service/src/main.py b/services/analytics-service/src/main.py
+index 8ca3196..1b772e5 100644
+--- a/services/analytics-service/src/main.py
++++ b/services/analytics-service/src/main.py
+@@ -171,7 +171,10 @@ def _create_services(settings: AnalyticsServiceSettings) -> tuple:
+         from reports import ReportService
+         from consumer import AnalyticsConsumer, ConsumerConfig as DomainConsumerConfig
+ 
+-    metrics_store = MetricsStore(max_windows_per_metric=settings.metrics.max_windows_per_metric)
++    metrics_store = MetricsStore(
++        max_windows_per_metric=settings.metrics.max_windows_per_metric,
++        retention_hours=settings.metrics.default_retention_hours,
++    )
+     aggregator = AnalyticsAggregator(store=metrics_store)
+ 
+     report_service = ReportService(aggregator)
+diff --git a/services/analytics-service/src/reports.py b/services/analytics-service/src/reports.py
+index 513361f..a302ade 100644
+--- a/services/analytics-service/src/reports.py
++++ b/services/analytics-service/src/reports.py
+@@ -653,6 +653,13 @@ class ReportService:
+ 
+         logger.info("generating_report", report_type=report_type.value, period=time_range.period.value)
+         report = await generator.generate(self._aggregator, time_range)
++        # The counters are in memory (D-18): a report must say what period it can speak for.
++        coverage_start = self._aggregator.store.coverage_start()
++        report = report.model_copy(update={"summary": {
++            **report.summary,
++            "coverage_start": coverage_start.isoformat(),
++            "coverage_complete": time_range.start >= coverage_start,
++        }})
+         self._report_cache[cache_key] = (report, datetime.now(timezone.utc))
+         if len(self._report_cache) > 128:
+             oldest_key = next(iter(self._report_cache))
+diff --git a/services/analytics-service/tests/test_mvp_111_retention_and_coverage.py b/services/analytics-service/tests/test_mvp_111_retention_and_coverage.py
+new file mode 100644
+index 0000000..3a40690
+--- /dev/null
++++ b/services/analytics-service/tests/test_mvp_111_retention_and_coverage.py
+@@ -0,0 +1,201 @@
++"""MVP-111 / MVP-232 / MVP-233: full retention window, honest coverage, clean stop (WS-18.18)."""
++from __future__ import annotations
++
++import asyncio
++import sys
++from datetime import datetime, timedelta, timezone
++from decimal import Decimal
++from pathlib import Path
++from uuid import uuid4
++
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++
++sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
++import aggregations  # noqa: E402
++import main as analytics_main  # noqa: E402
++from aggregations import AggregationWindow, AnalyticsAggregator, MetricsStore  # noqa: E402
++from api import router, set_dependencies  # noqa: E402
++from reports import ReportPeriod, ReportService, ReportTimeRange, ReportType  # noqa: E402
++from solace_security.auth import TokenType  # noqa: E402
++from solace_security.middleware import AuthenticatedUser, get_current_user  # noqa: E402
++
++LEVELS = ("LOW", "MODERATE", "HIGH", "CRITICAL")
++CRISIS = "safety.crisis_events"
++
++
++def _later(monkeypatch, delta: timedelta) -> None:
++    """Move the store's clock forward."""
++
++    class _Clock(datetime):
++        @classmethod
++        def now(cls, tz=None):
++            return datetime.now(tz) + delta
++
++    monkeypatch.setattr(aggregations, "datetime", _Clock)
++
++
++async def _query(store, name, window, start, end):
++    return await store.get_aggregated(name, window_type=window, start_time=start, end_time=end)
++
++
++async def test_mvp_111_a_day_of_minute_events_is_fully_counted() -> None:
++    store, now = MetricsStore(), datetime.now(timezone.utc)
++    for minute in range(1440):
++        labels = {"risk_level": LEVELS[minute % 4], "detection_layer": str(1 + (minute // 4) % 2)}
++        await store.record(CRISIS, Decimal(1), timestamp=now - timedelta(minutes=minute), labels=labels)
++    day = await _query(store, CRISIS, AggregationWindow.HOUR,
++                       now - timedelta(hours=24, minutes=1), now + timedelta(minutes=1))
++    assert sum(m.count for m in day) == 1440
++    assert sum(m.count for m in day if m.labels["risk_level"] == "CRITICAL") == 360
++
++
++async def test_mvp_111_retention_drops_records_older_than_configured() -> None:
++    store, now = MetricsStore(retention_hours=168), datetime.now(timezone.utc)
++    await store.record("m", Decimal(1), timestamp=now - timedelta(hours=169))
++    assert await _query(store, "m", AggregationWindow.DAY, now - timedelta(days=30), now) == []
++    assert (await store.get_statistics())["records_dropped"] == 1
++
++
++async def test_mvp_111_the_whole_documented_window_is_kept() -> None:
++    store, now = MetricsStore(), datetime.now(timezone.utc)
++    await store.record("m", Decimal(1), timestamp=now - timedelta(hours=167))
++    found = await _query(store, "m", AggregationWindow.DAY, now - timedelta(days=8), now)
++    assert store.retention_hours == 168 and sum(m.count for m in found) == 1
++
++
++async def test_mvp_111_stored_records_expire_and_are_counted(monkeypatch) -> None:
++    store, start = MetricsStore(retention_hours=24), datetime.now(timezone.utc)
++    await store.record("m", Decimal(1))
++    _later(monkeypatch, timedelta(hours=26))
++    assert await _query(store, "m", AggregationWindow.DAY, start - timedelta(days=2), start + timedelta(days=2)) == []
++    stats = await store.get_statistics()
++    assert stats["records_evicted"] == 1 and stats["buckets_by_metric"]["m"] == 0
++
++
++async def test_mvp_111_old_minutes_fold_into_hours_without_double_counting(monkeypatch) -> None:
++    store, now = MetricsStore(), datetime.now(timezone.utc)
++    for value in (2, 7):
++        await store.record("m", Decimal(value), timestamp=now, labels={"a": "x"})
++    bounds = (now - timedelta(days=1), now + timedelta(days=1))
++    assert sum(m.count for m in await _query(store, "m", AggregationWindow.MINUTE, *bounds)) == 2
++    _later(monkeypatch, timedelta(hours=3))
++    assert await _query(store, "m", AggregationWindow.MINUTE, *bounds) == []
++    (hour,) = await _query(store, "m", AggregationWindow.HOUR, *bounds)
++    assert (hour.count, hour.sum_value, hour.min_value, hour.max_value) == (2, 9, 2, 7)
++    stats = await store.get_statistics()
++    assert stats["total_records"] == 2 and stats["records_evicted"] == 0
++
++
++async def test_mvp_111_the_window_cap_is_per_label_set() -> None:
++    store, now = MetricsStore(max_windows_per_metric=2), datetime.now(timezone.utc)
++    for level in LEVELS:
++        for minute in (0, 1):
++            await store.record("m", Decimal(1), timestamp=now - timedelta(minutes=minute), labels={"level": level})
++    assert (await store.get_statistics())["records_evicted"] == 0
++
++
++def test_mvp_111_main_passes_the_retention_setting() -> None:
++    settings = analytics_main.SETTINGS.model_copy(deep=True)
++    settings.metrics.default_retention_hours = 24
++    aggregator, _, _ = analytics_main._create_services(settings)
++    assert aggregator.store.retention_hours == 24
++
++
++async def test_mvp_232_reports_state_their_in_memory_coverage(report_service, analytics_aggregator) -> None:
++    week = await report_service.generate_report(ReportType.SAFETY_OVERVIEW, ReportTimeRange.for_last_week(), use_cache=False)
++    assert week.summary["coverage_start"] == analytics_aggregator.store.started_at.isoformat()
++    assert week.summary["coverage_complete"] is False
++    since_start = ReportTimeRange(start=analytics_aggregator.store.started_at, end=datetime.now(timezone.utc),
++                                  period=ReportPeriod.CUSTOM)
++    for report_type in ReportType:
++        covered = await report_service.generate_report(report_type, since_start, use_cache=False)
++        assert covered.summary["coverage_complete"] is True, report_type
++
++
++async def test_mvp_232_coverage_never_claims_more_than_retention(monkeypatch) -> None:
++    store = MetricsStore()
++    service = ReportService(AnalyticsAggregator(store))
++    _later(monkeypatch, timedelta(days=40))
++    end = datetime.now(timezone.utc) + timedelta(days=40)
++    for days, complete in ((30, False), (6, True)):
++        asked = ReportTimeRange(start=end - timedelta(days=days), end=end, period=ReportPeriod.CUSTOM)
++        report = await service.generate_report(ReportType.SAFETY_OVERVIEW, asked, use_cache=False)
++        assert report.summary["coverage_complete"] is complete, days
++        assert report.summary["coverage_start"] > store.started_at.isoformat()
++
++
++async def test_mvp_232_records_lost_to_the_window_cap_move_the_coverage_start(monkeypatch) -> None:
++    store = MetricsStore(max_windows_per_metric=2)
++    service = ReportService(AnalyticsAggregator(store))
++    _later(monkeypatch, timedelta(minutes=10))
++    now = datetime.now(timezone.utc) + timedelta(minutes=10)
++    for minute in (2, 1, 0):
++        await store.record("m", Decimal(1), timestamp=now - timedelta(minutes=minute))
++    assert (await store.get_statistics())["records_evicted"] == 1
++    asked = ReportTimeRange(start=store.started_at, end=now, period=ReportPeriod.CUSTOM)
++    report = await service.generate_report(ReportType.SAFETY_OVERVIEW, asked, use_cache=False)
++    assert report.summary["coverage_complete"] is False
++
++
++async def test_mvp_232_a_late_record_refused_by_the_cap_moves_the_coverage_start(monkeypatch) -> None:
++    store = MetricsStore(max_windows_per_metric=2)
++    _later(monkeypatch, timedelta(minutes=10))
++    now = datetime.now(timezone.utc) + timedelta(minutes=10)
++    for minute in (1, 0, 2):
++        await store.record("m", Decimal(1), timestamp=now - timedelta(minutes=minute))
++    assert (await store.get_statistics())["records_dropped"] == 1
++    assert store.coverage_start() > store.started_at
++
++
++def test_mvp_232_dashboard_and_report_responses_carry_coverage(
++    analytics_aggregator, report_service, analytics_consumer
++) -> None:
++    app = FastAPI()
++    app.include_router(router)
++    set_dependencies(analytics_aggregator, report_service, analytics_consumer)
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
++        user_id=str(uuid4()), token_type=TokenType.ACCESS, roles=["admin"])
++    client = TestClient(app, raise_server_exceptions=False)
++    started = analytics_aggregator.store.started_at.isoformat()
++    assert client.get("/api/v1/analytics/dashboard").json()["coverage_start"] == started
++    report = client.post("/api/v1/analytics/reports/generate?report_type=safety_overview").json()
++    assert report["summary"]["coverage_start"] == started and report["summary"]["coverage_complete"] is False
++
++
++async def test_mvp_233_stop_cancels_the_loop_and_malformed_events_are_counted(analytics_consumer) -> None:
++    await analytics_consumer.start()
++    await analytics_consumer.enqueue_event({"event_type": "session.started", "metadata": {"timestamp": "not-a-time"}})
++    for _ in range(50):
++        if analytics_consumer.metrics.events_failed:
++            break
++        await asyncio.sleep(0.02)
++    await analytics_consumer.stop()
++    assert analytics_consumer.metrics.events_failed == 1
++    assert analytics_consumer._consume_task.done()
++
++
++async def test_mvp_233_stop_leaves_no_task_behind(analytics_consumer) -> None:
++    before = asyncio.all_tasks()
++    await analytics_consumer.start()
++    await asyncio.sleep(0)
++    await analytics_consumer.stop()
++    assert asyncio.all_tasks() - before == set()
++
++
++async def test_mvp_233_stop_mid_batch_keeps_the_events_not_yet_processed(analytics_consumer) -> None:
++    entered = asyncio.Event()
++
++    async def _slow(event) -> None:
++        if not entered.is_set():
++            entered.set()
++            await asyncio.sleep(30)
++
++    analytics_consumer.processor.register_handler("session.started", _slow)
++    for _ in range(10):  # the fixture's batch size
++        await analytics_consumer.enqueue_event({"event_type": "session.started"})
++    await analytics_consumer.start()
++    await asyncio.wait_for(entered.wait(), timeout=5)
++    await asyncio.wait_for(analytics_consumer.stop(), timeout=5)
++    # The event in the handler is lost and counted as failed; the nine behind it are processed.
++    assert (analytics_consumer.metrics.events_processed, analytics_consumer.metrics.events_failed) == (9, 1)
+diff --git a/services/analytics-service/tests/test_mvp_237_event_time.py b/services/analytics-service/tests/test_mvp_237_event_time.py
+index a8e1cf7..747d7cd 100644
+--- a/services/analytics-service/tests/test_mvp_237_event_time.py
++++ b/services/analytics-service/tests/test_mvp_237_event_time.py
+@@ -23,6 +23,12 @@ from solace_security.middleware import AuthenticatedUser, get_current_user  # no
+ IST = timezone(timedelta(hours=5, minutes=30))
+ 
+ 
++@pytest.fixture
++def metrics_store() -> MetricsStore:
++    """Minute buckets kept for the whole retention: these tests read the minute of an old event."""
++    return MetricsStore(max_windows_per_metric=100, minute_resolution_hours=168)
++
++
+ def _raw(event_type: str, stamp: str, **payload) -> dict:
+     return {"event_type": event_type, "user_id": str(uuid4()), "session_id": str(uuid4()),
+             "metadata": {"event_id": str(uuid4()), "timestamp": stamp, "correlation_id": str(uuid4()),
+@@ -115,8 +121,8 @@ async def test_mvp_237_eviction_counts_the_records_and_not_the_buckets() -> None
+     now = datetime.now(timezone.utc)
+     for _ in range(10):
+         await store.record("m", Decimal(1), timestamp=now - timedelta(minutes=5), labels={"level": "HIGH"})
+-    await store.record("m", Decimal(1), timestamp=now)
+-    await store.record("m", Decimal(1), timestamp=now - timedelta(minutes=5), labels={"level": "LOW"})
++    for minute in (1, 0):  # the cap is per label set (WS-18.18): the same set fills it
++        await store.record("m", Decimal(1), timestamp=now - timedelta(minutes=minute), labels={"level": "HIGH"})
+     stats = await store.get_statistics()
+     assert stats["total_records"] == 12 and stats["records_evicted"] == 10 and stats["records_dropped"] == 0
+ 
+@@ -153,7 +159,7 @@ async def test_mvp_241_other_zones_are_converted_before_bucketing() -> None:
+ 
+ 
+ async def test_mvp_241_the_store_reads_naive_times_as_utc() -> None:
+-    store = MetricsStore()
++    store = MetricsStore(minute_resolution_hours=168)
+     at = (datetime.now(timezone.utc) - timedelta(days=2)).replace(hour=10, minute=15, second=0, microsecond=0)
+     naive = at.replace(tzinfo=None)
+     await store.record("m", Decimal(1), timestamp=naive)

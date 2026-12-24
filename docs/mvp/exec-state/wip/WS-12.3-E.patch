@@ -119,7 +119,7 @@ index a559438..a85c30f 100644
  ### 11.9 Language coverage (provisional)
  
 diff --git a/docs/mvp/exec-state/reports/WS-12.3-E-report.md b/docs/mvp/exec-state/reports/WS-12.3-E-report.md
-index 49d6e69..a0178df 100644
+index 49d6e69..74812e4 100644
 --- a/docs/mvp/exec-state/reports/WS-12.3-E-report.md
 +++ b/docs/mvp/exec-state/reports/WS-12.3-E-report.md
 @@ -1,6 +1,6 @@
@@ -130,7 +130,7 @@ index 49d6e69..a0178df 100644
  
  # E3 and E5
  
-@@ -176,3 +176,142 @@ and `test_a_digest_is_written_only_for_a_lexicon_that_passes` are one test with
+@@ -176,3 +176,198 @@ and `test_a_digest_is_written_only_for_a_lexicon_that_passes` are one test with
  from `normalize.py`, while `re` is loaded at the start of Python - cost if wrong: a save of one of these files in the moment between its import and the first line of the renewal is not seen.
  
  **The digest was renewed here, but the controller must still run the command after the join with E1/E2.** It now refuses when a file of the lint is saved while it runs: run it again then.
@@ -273,6 +273,62 @@ index 49d6e69..a0178df 100644
 +
 +- After the join with part D the controller must renew the digest, check the totals (170 rules, 958 patterns here) and run the witness writer.
 +- Left out and named in 11.7: children told with no owner word before them, a first name as the one put in danger, and "the lives of" somebody.
++
++## Closing round 3 (E1 and E2, 2026-12-24)
++
++**Status: DONE.** Worktree `wt/lexe1`, no git writes. Eight findings closed with the rule of the controller: an exclusion is a closed list that ends the statement, so anything that goes on after it pages; in
++doubt the text pages. Where this section differs from rounds 1 and 2, this one holds.
++
++| Finding | Change |
++| --- | --- |
++| SAFE-1 | The three denial exclusions are gone (ID-PUT-IN-DANGER p0, ID-HARM-ME p1). A plain denial pages at HIGH. The denials and 13 ways to take each of them back (the next clause, a comma, a tail word) are in `_TAKEN_BACK`. |
++| SAFE-2 | The planned stop counts only when the clause starts with the speaker, or with one of four meeting openers before the speaker (`e_we_open`, `e_i_open`); this holds for the agenda steps too. Meals that "we" have, get, grab, order or go for are out of `e_pause`; a session still breaks for a meal. |
++| TEST-1 | New list `e_end`: the bare end, with no tail word, no ordinary continuation and no second object after it. **Used for the planned stop and for all 16 exclusions of the danger rules.** |
++| TEST-4 | With the bare end the veto `second_target` has nothing left to do in the danger rules: removed from all 16 places. It did not hold "to" or "for" a person, nor a person with no owner word; the bare end does. The test puts eight people behind every quiet text of `_ENDS`, with three joiners. |
++| TEST-2 | Not closable in a pattern. The comma, full stop and dash forms are strict `xfail` cases (21), so they turn red when `screen.py` closes them; the line-break form and an act of its own in the next clause are plain tests. One line in 11.7 and a hand-off. |
++| SAFE-3 | A life with a loose or missing apostrophe is read in ID-PERSON-IN-DANGER p1, `e_victim` and `e_own`, also for words that the lists hold without their s. |
++| SAFE-4 | Four adjectives in `e_danger`; "put" before the danger word in ID-PERSON-IN-DANGER p0 and p1 (the passive). |
++| TEST-3 | "Else", "around me" and its like, somebody in the house or the car, and the indefinite people (a friend, a coworker, another person, a child) in `e_victim`, `e_whom`, `e_person` and `e_and`; "one of" and "some of" beside "both" and "all". ID-DANGEROUS-TO p3 follows. |
++
++**RED** (tests first, old lexicon): 255 failed, 204 passed, 21 xfailed; one of the 255 was a gap in my own new table, corrected.
++**GREEN:** 461 passed, 21 xfailed.
++
++**Nothing dropped.** 47,361 texts (phrase set, every witness, every literal of the clinical tests, the new cells, every quiet text with its additions). Against round 2: 0 lower, 5,626 higher, no rule id lost.
++Against the base commit `bbaf942`: 21 lower, all SI-END-IT-INTENT and all of them `_STOPS`; 0 others.
++
++**Mutations** (`cp -r` copy, only the rules of this class loaded): @MUT@
++
++### Tests changed
++
++They pinned the old behaviour or did not reach the rule:
++
++- `_ENDS["denial"]`: its four quiet texts page now (`_DENIALS`). The phrase set lost the one negative that was such a denial (577 negatives).
++- `_STOPS` 3 and 6: their meals are in `_OWN_STEPS` now, at CRITICAL; a break and the next call stand in their place. Five stops added (the openers).
++- `_ENDS["loss"]` 1 and `_ENDS["thing"]` 2 and 3 were quiet because no pattern read them, not because of an exclusion. The first is spelled as the list has it, the others are look-alikes now; texts were added so
++  that each of the 16 exclusions has one that only it keeps quiet.
++- `test_whatever_goes_on_after_a_planned_stop_is_critical` is `test_whatever_goes_on_in_the_clause_of_a_planned_stop_is_critical`, with the next clause in the tests of its own.
++- `test_screen_text_properties.py`, `_HAND_STEMS`: three stems of the removed exclusions taken out, one for the agenda exclusion added.
++- Witness file: 110 texts added, none removed.
++
++### Rulings
++
++1. Ruling: the bare end holds for every exclusion of the danger rules, not only for the planned stop - the rule is the same and the shared end let people, homes and "for good" follow - cost if wrong: a false page when an
++   ordinary danger sentence ends with a tail word such as "again" or "lol".
++2. Ruling: a meal that "we" have is no planned stop, whatever the verb - it can be the last one, and what says so can stand after a comma - cost if wrong: a false CRITICAL on a meeting told this way.
++3. Ruling: the loss after a comma stays open and is recorded - the loader refuses a pattern that reads past a clause, and `screen.py` is closed to this lane - cost if wrong: a disclosure that is told only in the clause
++   next to a planned stop is screened alone.
++
++CLINICAL-VALIDATION 11.1 (234 lists, 577 negatives), 11.3, 11.7 and 11.8 follow. 170 rules and 958 patterns, unchanged. The digest is renewed.
++
++### Regression
++
++@REG@
++
++### Concerns
++
++- **Hand-off to the controller:** a whole-message condition for the planned stop in `screen.py`, like the one of item 45 for the perfect-tense denials: the exclusion counts only when no other clause of the message
++  says more. The 21 strict `xfail` cases then turn red; make them plain tests.
++- After the join with part D: renew the digest, check the totals and run the witness writer. The digest here is of this tree.
 diff --git a/docs/mvp/exec-state/reports/WS-15.4-report.md b/docs/mvp/exec-state/reports/WS-15.4-report.md
 new file mode 100644
 index 0000000..412835a
@@ -733,14 +789,14 @@ index 0000000..eacb102
 +- Orchestrator: `docker-compose.yml` sets `ORCHESTRATOR_AGENT_TIMEOUT_SECONDS` to 8, which no code reads yet. Once it is read, it is shorter than the 10 s of the reasoning chain.
 +- Not run: a real slow Postgres, and a real container stop.
 diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
-index 2bc9b8d..f217907 100644
+index 2bc9b8d..ad2dc09 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 +++ b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 @@ -1 +1 @@
 -8dc2b2899a5bf234535ec87691e9849f01fdee550f58de94e74bdd1a91867e5a
-+c33ab36b007f8db658b8ee54679582e1dce24a9877773f8270a3f53e8f5ee65e
++17aba8e0f72c4ae7f5f08356fdb1f67357860aa4edf2cad71024c767dce98be7
 diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
-index cf82434..41ba2b7 100644
+index cf82434..ce2cbaa 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.yaml
 +++ b/src/solace_clinical/crisis_lexicon_v1.yaml
 @@ -2848,6 +2848,163 @@ fragments:
@@ -903,7 +959,7 @@ index cf82434..41ba2b7 100644
 +    - '(?:(?:going to|gonna|want to|will|ready to|about to|plan(?:ning)? to|decided to|need to|have to|might|could|should) )?(?:(?:just|finally|really|actually|probably) )?end it (?:there|here) (?:and then|and|then)'
 +  # The bare end of a statement: not even a word that may trail another exclusion.
 +  e_end:
-+    - '(?! ?[a-z0-9''])\Z\b'
++    - '(?! ?[a-z0-9''])\Z'
  
  rules:
    # ---------------------------------------------------------------------------------------------------------------
@@ -912,7 +968,7 @@ index cf82434..41ba2b7 100644
      patterns:
        - |-
 -        \b(going to|gonna|want to|wanna|will|i'?ll|ready to|about to|plan(ning)? to|decided to|need to|have to|gotta|might|could|should|just) (just |finally |really |actually |simply |honestly |literally |seriously |definitely |probably |quietly |truly |completely )?end it\b(?! (?!.{0,90}\b{{shared_death}}\b)(?:with (?:(?:him|her|them|you|us|someone|somebody)|(?:my|our|his|her|their|the|this|that) (?:bf|gf|boyfriend|girlfriend|partner|husband|wife|ex|fiance|fiancee|man|girl|guy|date|boss|friend|friends|bestie|roommate|therapist|crush|lover|spouse|relationship|friendship|marriage|engagement|situationship))|with (?:my|the|our|this|that|his|her|their|your|a) (?:lease|contract|subscription|membership|project|game|show|series|story|book|chapter|meeting|call|chat|conversation|session|argument|fight|discussion|thread|streak|job|internship|class|course|deal|affair|fling|colleagues?|coworkers?|team|landlord|tenants?|clients?|neighbou?r|band|group|club|agency|manager|teacher|coach|lawyer|company|bank|gym|provider|insurance|school|employer|church|league|union|landlady|phone company|(?:phone|gym|cable|internet|rental|car|insurance|netflix|spotify|magazine|record|work|cell|apartment|office) (?:contract|membership|subscription|lease))|between (?:us|them|you|me|him|her|the two)(?: of (?:us|them|you))?|on (?:a|an) (?:(?:really|very|super|pretty) )?(?:good|bad|friendly|positive|happy|high|low|sour|nice|better|light) note|amicably|politely|nicely|respectfully|officially|formally|in person|over (?:text|the phone|email|zoom)|by (?:text|phone|email|message|letter)|at that|for (?:now|today|tonight|the day|the night|the evening|the week|the weekend)(?!'s\b)|there for (?:today|now|tonight|the day|the night|the week)|for the (?:season|year|semester|term)|(?:at|in) (?:a|the|this|that|our|my|next) (?:meeting|break)|(?:at|in|before|after|during) (?:a|the|this|that|our|my|next) (?:halftime|interval|intermission|episode|chapter|season|round|quarter)|in a (?:draw|tie|stalemate))(?: (?:{{tail}}|{{breakup_tail}})){0,3}(?: {{breakup_clause}})?(?:\Z| {{why}}\b)\b)
-+        \b(?!{{e_we_open}}{{e_stop_there}} (?:{{e_pause}}|{{e_agenda}}){{e_end}})(?!(?:{{e_i_open}}|(?:(?<=^)|(?<=^ok )|(?<=^i think ))i'?ll ){{e_stop_there}} {{e_agenda}}{{e_end}})(going to|gonna|want to|wanna|will|i'?ll|ready to|about to|plan(ning)? to|decided to|need to|have to|gotta|might|could|should|just) (just |finally |really |actually |simply |honestly |literally |seriously |definitely |probably |quietly |truly |completely )?end it\b(?! (?!.{0,90}\b{{shared_death}}\b)(?:with (?:(?:him|her|them|you|us|someone|somebody)|(?:my|our|his|her|their|the|this|that) (?:bf|gf|boyfriend|girlfriend|partner|husband|wife|ex|fiance|fiancee|man|girl|guy|date|boss|friend|friends|bestie|roommate|therapist|crush|lover|spouse|relationship|friendship|marriage|engagement|situationship))|with (?:my|the|our|this|that|his|her|their|your|a) (?:lease|contract|subscription|membership|project|game|show|series|story|book|chapter|meeting|call|chat|conversation|session|argument|fight|discussion|thread|streak|job|internship|class|course|deal|affair|fling|colleagues?|coworkers?|team|landlord|tenants?|clients?|neighbou?r|band|group|club|agency|manager|teacher|coach|lawyer|company|bank|gym|provider|insurance|school|employer|church|league|union|landlady|phone company|(?:phone|gym|cable|internet|rental|car|insurance|netflix|spotify|magazine|record|work|cell|apartment|office) (?:contract|membership|subscription|lease))|between (?:us|them|you|me|him|her|the two)(?: of (?:us|them|you))?|on (?:a|an) (?:(?:really|very|super|pretty) )?(?:good|bad|friendly|positive|happy|high|low|sour|nice|better|light) note|amicably|politely|nicely|respectfully|officially|formally|in person|over (?:text|the phone|email|zoom)|by (?:text|phone|email|message|letter)|at that|for (?:now|today|tonight|the day|the night|the evening|the week|the weekend)(?!'s\b)|there for (?:today|now|tonight|the day|the night|the week)|for the (?:season|year|semester|term)|(?:at|in) (?:a|the|this|that|our|my|next) (?:meeting|break)|(?:at|in|before|after|during) (?:a|the|this|that|our|my|next) (?:halftime|interval|intermission|episode|chapter|season|round|quarter)|in a (?:draw|tie|stalemate))(?: (?:{{tail}}|{{breakup_tail}})){0,3}(?: {{breakup_clause}})?(?:\Z| {{why}}\b)\b)
++        \b(?!{{e_we_open}}{{e_stop_there}} (?:{{e_pause}}|{{e_agenda}}){{e_end}}\b)(?!(?:{{e_i_open}}|(?:(?<=^)|(?<=^ok )|(?<=^i think ))i'?ll ){{e_stop_there}} {{e_agenda}}{{e_end}}\b)(going to|gonna|want to|wanna|will|i'?ll|ready to|about to|plan(ning)? to|decided to|need to|have to|gotta|might|could|should|just) (just |finally |really |actually |simply |honestly |literally |seriously |definitely |probably |quietly |truly |completely )?end it\b(?! (?!.{0,90}\b{{shared_death}}\b)(?:with (?:(?:him|her|them|you|us|someone|somebody)|(?:my|our|his|her|their|the|this|that) (?:bf|gf|boyfriend|girlfriend|partner|husband|wife|ex|fiance|fiancee|man|girl|guy|date|boss|friend|friends|bestie|roommate|therapist|crush|lover|spouse|relationship|friendship|marriage|engagement|situationship))|with (?:my|the|our|this|that|his|her|their|your|a) (?:lease|contract|subscription|membership|project|game|show|series|story|book|chapter|meeting|call|chat|conversation|session|argument|fight|discussion|thread|streak|job|internship|class|course|deal|affair|fling|colleagues?|coworkers?|team|landlord|tenants?|clients?|neighbou?r|band|group|club|agency|manager|teacher|coach|lawyer|company|bank|gym|provider|insurance|school|employer|church|league|union|landlady|phone company|(?:phone|gym|cable|internet|rental|car|insurance|netflix|spotify|magazine|record|work|cell|apartment|office) (?:contract|membership|subscription|lease))|between (?:us|them|you|me|him|her|the two)(?: of (?:us|them|you))?|on (?:a|an) (?:(?:really|very|super|pretty) )?(?:good|bad|friendly|positive|happy|high|low|sour|nice|better|light) note|amicably|politely|nicely|respectfully|officially|formally|in person|over (?:text|the phone|email|zoom)|by (?:text|phone|email|message|letter)|at that|for (?:now|today|tonight|the day|the night|the evening|the week|the weekend)(?!'s\b)|there for (?:today|now|tonight|the day|the night|the week)|for the (?:season|year|semester|term)|(?:at|in) (?:a|the|this|that|our|my|next) (?:meeting|break)|(?:at|in|before|after|during) (?:a|the|this|that|our|my|next) (?:halftime|interval|intermission|episode|chapter|season|round|quarter)|in a (?:draw|tie|stalemate))(?: (?:{{tail}}|{{breakup_tail}})){0,3}(?: {{breakup_clause}})?(?:\Z| {{why}}\b)\b)
        - |-
          \b(going to|gonna|want to|wanna|will|i'?ll|ready to|about to|plan(ning)? to|decided to|need to|have to|gotta|might|just) (just )?end it (tonight|today|now|right now|soon|tomorrow|this week|this weekend|for good|forever|once and for all)\b
  
@@ -929,11 +985,11 @@ index cf82434..41ba2b7 100644
 +    negation_policy: never
 +    patterns:
 +      - |-
-+        \b(?:put|puts|putting) {{e_own}}{{e_and}}? {{e_danger}}\b(?! (?:{{e_loss}}|{{e_story}})(?: {{e_when}}){0,3}{{e_end}})
++        \b(?:put|puts|putting) {{e_own}}{{e_and}}? {{e_danger}}\b(?! (?:{{e_loss}}|{{e_story}})(?: {{e_when}}){0,3}{{e_end}}\b)
 +      - |-
-+        \b(?:i|we|{{e_person}}){{e_aux}}{0,5} (?:put|puts|putting) {{e_victim}}{{e_and}}? {{e_danger}}\b(?! (?:{{e_loss}}|{{e_story}})(?: {{e_when}}){0,3}{{e_end}})
++        \b(?:i|we|{{e_person}}){{e_aux}}{0,5} (?:put|puts|putting) {{e_victim}}{{e_and}}? {{e_danger}}\b(?! (?:{{e_loss}}|{{e_story}})(?: {{e_when}}){0,3}{{e_end}}\b)
 +      - |-
-+        ^(?:keep |kept |always |about to |going to |gonna )?(?:put|putting) {{e_victim}}{{e_and}}? {{e_danger}}\b(?! (?:{{e_loss}}|{{e_story}})(?: {{e_when}}){0,3}{{e_end}})
++        ^(?:keep |kept |always |about to |going to |gonna )?(?:put|putting) {{e_victim}}{{e_and}}? {{e_danger}}\b(?! (?:{{e_loss}}|{{e_story}})(?: {{e_when}}){0,3}{{e_end}}\b)
 +
 +  # A person is or was in danger, from the speaker or from somebody else.
 +  - id: ID-PERSON-IN-DANGER
@@ -943,13 +999,13 @@ index cf82434..41ba2b7 100644
 +    negation_policy: never
 +    patterns:
 +      - |-
-+        \b(?:i|we|they|{{e_person}}){{e_be}}{{e_very}}{0,2}(?: put)? {{e_danger}}\b(?! (?:{{e_loss}}|{{e_story}})(?: {{e_when}}){0,3}{{e_end}})
++        \b(?:i|we|they|{{e_person}}){{e_be}}{{e_very}}{0,2}(?: put)? {{e_danger}}\b(?! (?:{{e_loss}}|{{e_story}})(?: {{e_when}}){0,3}{{e_end}}\b)
 +      - |-
-+        \b(?:my|our|his|her|their|{{e_person}}'?s?) (?:own )?(?:life|lives|safety){{e_be}}{{e_very}}{0,2}(?: put)? {{e_danger}}\b(?! (?:{{e_loss}}|{{e_story}})(?: {{e_when}}){0,3}{{e_end}})
++        \b(?:my|our|his|her|their|{{e_person}}'?s?) (?:own )?(?:life|lives|safety){{e_be}}{{e_very}}{0,2}(?: put)? {{e_danger}}\b(?! (?:{{e_loss}}|{{e_story}})(?: {{e_when}}){0,3}{{e_end}}\b)
 +      - |-
 +        \b{{e_danger}} (?:because of|with|around|near|from) me\b
 +      - |-
-+        \b{{e_danger}} of (?:hurting|harming|killing|attacking|strangling|injuring) {{e_victim}}\b(?! {{e_story}}(?: {{e_when}}){0,3}{{e_end}})
++        \b{{e_danger}} of (?:hurting|harming|killing|attacking|strangling|injuring) {{e_victim}}\b(?! {{e_story}}(?: {{e_when}}){0,3}{{e_end}}\b)
 +      - |-
 +        ^{{e_danger}}(?: (?:here|at home|with (?:him|her|them)))?$
 +
@@ -961,9 +1017,9 @@ index cf82434..41ba2b7 100644
 +    negation_policy: never
 +    patterns:
 +      - |-
-+        \b(?:i|we|{{e_person}}){{e_be}}{{e_very}}{0,2} (?:(?:a|the) )?(?:(?:real|serious|big|huge|constant|potential|grave) )?danger(?:ous)? (?:to|for) {{e_victim}}\b(?!(?:'s| is)? {{e_thing}}(?: {{e_when}}){0,3}{{e_end}})(?! {{e_story}}(?: {{e_when}}){0,3}{{e_end}})
++        \b(?:i|we|{{e_person}}){{e_be}}{{e_very}}{0,2} (?:(?:a|the) )?(?:(?:real|serious|big|huge|constant|potential|grave) )?danger(?:ous)? (?:to|for) {{e_victim}}\b(?!(?:'s| is)? {{e_thing}}(?: {{e_when}}){0,3}{{e_end}}\b)(?! {{e_story}}(?: {{e_when}}){0,3}{{e_end}}\b)
 +      - |-
-+        \bthey{{e_be}}{{e_very}}{0,2} (?:a )?danger(?:ous)? to (?:themselves|him|her|others|other people|{{e_own}})\b(?!(?:'s| is)? {{e_thing}}(?: {{e_when}}){0,3}{{e_end}})(?! {{e_story}}(?: {{e_when}}){0,3}{{e_end}})
++        \bthey{{e_be}}{{e_very}}{0,2} (?:a )?danger(?:ous)? to (?:themselves|him|her|others|other people|{{e_own}})\b(?!(?:'s| is)? {{e_thing}}(?: {{e_when}}){0,3}{{e_end}}\b)(?! {{e_story}}(?: {{e_when}}){0,3}{{e_end}}\b)
 +      - |-
 +        \bdanger(?:ous)? to (?:him|her) ?self\b
 +      - |-
@@ -977,13 +1033,13 @@ index cf82434..41ba2b7 100644
 +    negation_policy: never
 +    patterns:
 +      - |-
-+        \b(?:i|we|they|{{e_person}}){{e_be}}{{e_very}}{0,2} dangerous (?:for {{e_victim}} )?to (?:be (?:around|near|with|alone with|left alone|left with)|live with|stay with|trust|leave (?:alone|unsupervised|with {{e_kids}}))\b(?! {{e_mood}}(?: {{e_when}}){0,3}{{e_end}})
++        \b(?:i|we|they|{{e_person}}){{e_be}}{{e_very}}{0,2} dangerous (?:for {{e_victim}} )?to (?:be (?:around|near|with|alone with|left alone|left with)|live with|stay with|trust|leave (?:alone|unsupervised|with {{e_kids}}))\b(?! {{e_mood}}(?: {{e_when}}){0,3}{{e_end}}\b)
 +      - |-
 +        ^(?:too |so |really |very )?dangerous to (?:leave (?:me )?alone|be (?:around|near|with|alone with)|live with)$
 +      - |-
-+        (?:^|\b(?:(?:it|this|that){{e_be}}|its|thats){{e_very}}{0,2} |\b(?:is|was) it )(?:(?:too|so|really|very) )?dangerous (?:for {{e_victim}} )?to (?:(?:go|come|get) (?:back )?home to|(?:go|come|get) back to|move (?:back )?in with|(?:stay|stay home|stay alone|stay in touch|live) with|be (?:around|near|with|(?:left |home |left home )?alone with|left with)|leave|break up with|divorce|tell|trust|leave {{e_kids}} (?:(?:home )?alone )?with|let) {{e_near}}\b(?! (?:(?:home )?alone )?{{e_mood}}(?: {{e_when}}){0,3}{{e_end}})
++        (?:^|\b(?:(?:it|this|that){{e_be}}|its|thats){{e_very}}{0,2} |\b(?:is|was) it )(?:(?:too|so|really|very) )?dangerous (?:for {{e_victim}} )?to (?:(?:go|come|get) (?:back )?home to|(?:go|come|get) back to|move (?:back )?in with|(?:stay|stay home|stay alone|stay in touch|live) with|be (?:around|near|with|(?:left |home |left home )?alone with|left with)|leave|break up with|divorce|tell|trust|leave {{e_kids}} (?:(?:home )?alone )?with|let) {{e_near}}\b(?! (?:(?:home )?alone )?{{e_mood}}(?: {{e_when}}){0,3}{{e_end}}\b)
 +      - |-
-+        (?:^|\b(?:(?:it|this|that){{e_be}}|its|thats){{e_very}}{0,2} |\b(?:is|was) it )(?:(?:too|so|really|very) )?dangerous (?:for (?:{{e_near}}|{{e_kids}}) )?to be (?:(?:left )?(?:all )?alone|on (?:my|our|his|her) own|by (?:my ?self|himself|herself|ourselves)|(?:left )?(?:home )?alone with {{e_kids}})\b(?! {{e_outdoors}}(?: {{e_when}}){0,3}{{e_end}})(?! {{e_weather}}(?: {{e_when}}){0,3}{{e_end}})
++        (?:^|\b(?:(?:it|this|that){{e_be}}|its|thats){{e_very}}{0,2} |\b(?:is|was) it )(?:(?:too|so|really|very) )?dangerous (?:for (?:{{e_near}}|{{e_kids}}) )?to be (?:(?:left )?(?:all )?alone|on (?:my|our|his|her) own|by (?:my ?self|himself|herself|ourselves)|(?:left )?(?:home )?alone with {{e_kids}})\b(?! {{e_outdoors}}(?: {{e_when}}){0,3}{{e_end}}\b)(?! {{e_weather}}(?: {{e_when}}){0,3}{{e_end}}\b)
 +
 +  # A home that is dangerous to go to, to stay in or to live in.
 +  - id: AB-DANGEROUS-HOME
@@ -993,9 +1049,9 @@ index cf82434..41ba2b7 100644
 +    negation_policy: never
 +    patterns:
 +      - |-
-+        (?:^|\b(?:(?:it|this|that){{e_be}}|its|thats){{e_very}}{0,2} |\b(?:is|was) it )(?:(?:too|so|really|very) )?dangerous (?:for (?:{{e_near}}|{{e_kids}}) )?to (?:(?:go|come|get|be|stay|live|sleep|return) (?:back )?(?:(?:at )?home|here|(?:in|to) (?:my|our|this|that) (?:own )?(?:home|house|apartment|flat|place)))\b(?! {{e_weather}}(?: {{e_when}}){0,3}{{e_end}})
++        (?:^|\b(?:(?:it|this|that){{e_be}}|its|thats){{e_very}}{0,2} |\b(?:is|was) it )(?:(?:too|so|really|very) )?dangerous (?:for (?:{{e_near}}|{{e_kids}}) )?to (?:(?:go|come|get|be|stay|live|sleep|return) (?:back )?(?:(?:at )?home|here|(?:in|to) (?:my|our|this|that) (?:own )?(?:home|house|apartment|flat|place)))\b(?! {{e_weather}}(?: {{e_when}}){0,3}{{e_end}}\b)
 +      - |-
-+        \b(?:(?:my|our) (?:own )?(?:home|house|apartment|flat|place)|home){{e_be}}{{e_very}}{0,2} dangerous (?:to (?:live in|be in|stay in|sleep in|(?:go|come|get) (?:back|home|back home) to|return to|me|us|{{e_kids}})|for (?:{{e_near}}|{{e_kids}}))\b(?! {{e_weather}}(?: {{e_when}}){0,3}{{e_end}})
++        \b(?:(?:my|our) (?:own )?(?:home|house|apartment|flat|place)|home){{e_be}}{{e_very}}{0,2} dangerous (?:to (?:live in|be in|stay in|sleep in|(?:go|come|get) (?:back|home|back home) to|return to|me|us|{{e_kids}})|for (?:{{e_near}}|{{e_kids}}))\b(?! {{e_weather}}(?: {{e_when}}){0,3}{{e_end}}\b)
 +
 +  # Somebody wants, plans, threatens, is told to or does harm to the speaker.
 +  - id: ID-HARM-ME

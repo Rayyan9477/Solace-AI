@@ -11,6 +11,16 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-24 (17:39 UTC): W1 landing step 1 and W2 landing step 1 pushed; clinical-record correction; Docker Hub sign-in refused
+- At 17:39 UTC: 189 of 334 tasks done (W1 69 of 70 rows, WS-12.3 open; W2 54 of 77; W3 1 of 64). 46 held in `exec-state/pending/`; 15 in progress; 84 not started. The controller reports 55 W2 tasks in the W2 landing; the tracker shows 54 done rows (basis not confirmed).
+- Pushed: `dc80962` (W1 landing, step 1: crisis lexicon v1 parts A to D, WS-12.6 to 12.11, 16.F2, 10.2 to 10.8, 10.16, 11.2 to 11.5, 05.22, 12.F2, 12.F3, 13.F3, 05.F2) and `250c5e9` (W2 landing, step 1; 27,531 tests passed on the joined tree).
+- Correction: `250c5e9` had 3 red cases in `tests/clinical/test_ws12_f2_clinical_record.py`, because the joined run left `tests/clinical` out. The clinical record described three gaps as open that WS-10.10, WS-15.4 and WS-15.5 had closed. Fixed in the working tree (142 passed); goes into the next commit. Known red until WS-12.3 step 2: therapy `test_danger_to_others_is_flagged`.
+- WS-12.3 step 2: part D round 3 with E1 and E2 as one lexicon commit, then the live runs. Then v1 is frozen for W1; later wordings go to WS-12.F5 (v1.1, before launch).
+- Docker Hub refuses sign-in from this VM since about 16:50 UTC; `build-local.sh` takes the same digest from `mirror.gcr.io`.
+- Owner (17:20 UTC): use a swarm of Opus and Sonnet agents. New lanes: WS-05.11, WS-08.14, WS-10.F1, WS-11.9, WS-11.11, WS-11.12, WS-18.15, WS-18.18 and a read-only check of the 58 W4 and W5 briefs. 39 finished W3 patches are joined without a conflict in `w3final`; the joint run is still to do.
+- Held: WS-08.13 with WS-08.21 and WS-18.F1 (W3). In the hold check: WS-10.15 (W2).
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-24 (15:56 UTC): W1 landing step 1 on the branch; WS-12.3 step 2 next; WS-08.11, WS-17.14 and WS-12.12 held
 - At 15:56 UTC: 136 of 334 tasks done (W1 69 of 70 rows, WS-12.3 open; W2 2 of 77; W3 0 of 64). 96 held in `exec-state/pending/`; 10 in progress; 92 not started. The controller's W1 figure is 68 of 69 without one F task (basis differs; the tracker is used here).
 - W1 landing, step 1 (controller's report; goes into the next commit): lexicon A to C, part D after fix round 2, E3 and E5, WS-12.6 to 12.11, 16.F2, 10.2 to 10.8, 10.16, 11.2 to 11.5, 05.22, 12.F2, 12.F3, 13.F3 and 05.F2. On the same tree: 18,360 passed over all service, shared, deploy, migration and real-infrastructure suites; event-plane 96 passed after a test fix; `tests/clinical` 9,284 passed.

@@ -1,0 +1,913 @@
+diff --git a/services/orchestrator_service/src/api.py b/services/orchestrator_service/src/api.py
+index 34e91b5..046f31e 100644
+--- a/services/orchestrator_service/src/api.py
++++ b/services/orchestrator_service/src/api.py
+@@ -17,7 +17,18 @@ from functools import partial
+ from itertools import groupby
+ from typing import Any, Literal
+ from uuid import UUID, uuid4
+-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect, status
++from fastapi import (
++    APIRouter,
++    BackgroundTasks,
++    Depends,
++    HTTPException,
++    Query,
++    Request,
++    Response,
++    WebSocket,
++    WebSocketDisconnect,
++    status,
++)
+ from fastapi.exceptions import RequestValidationError
+ from fastapi.responses import JSONResponse
+ from fastapi.routing import APIRoute
+@@ -28,6 +39,7 @@ import structlog
+ from .infrastructure.thread_registry import ThreadBinding, ThreadNotOwned, ThreadRegistry, validate_thread_id
+ from .langgraph import CrisisInfo, OrchestratorGraphBuilder, TurnResult
+ from .langgraph.crisis_screen import SCREEN_ERROR_RULE_ID, risk_rank, screen_local
++from .langgraph.memory_node import MemoryTurnWriter
+ from .response.safety_copy import SAFE_FALLBACK_TEXT, crisis_reply_text
+ from .websocket import (
+     MAX_MESSAGE_LENGTH,
+@@ -86,6 +98,9 @@ UNREAD_BATCH_SECONDS = 0.1
+ UNREAD_LIMIT_SECONDS = 10.0
+ # How many frames are read ahead while a page is awaited. The rest waits in the socket.
+ _UNREAD_FRAMES_HELD = 64
++# How long a socket that ends, and a stop of the service, wait for turns that are still written to memory.
++MEMORY_DRAIN_SECONDS = 2.0
++MEMORY_STOP_SECONDS = 4.0
+ # A longer WebSocket frame is parsed in a thread: to find the texts of a refused one can take seconds.
+ _LARGE_FRAME = 65_536
+ 
+@@ -96,6 +111,8 @@ _refused_screens = ThreadPoolExecutor(max_workers=1, thread_name_prefix="refused
+ _background: set[asyncio.Task[Any]] = set()
+ # The same for calls of the thread registry. No page depends on one, so a stop does not wait for them.
+ _registry_calls: set[asyncio.Task[Any]] = set()
++# And for the turns of open and ended sockets that are written to memory.
++_memory_writes: set[asyncio.Task[Any]] = set()
+ 
+ _PART_SEPARATOR = " . "
+ 
+@@ -214,6 +231,11 @@ def _message_sender(
+     request.state.message_sender = (current_user.user_id, graph_builder, answer_by)
+ 
+ 
++def get_memory_writer(request: Request) -> MemoryTurnWriter | None:
++    """Dependency to get the writer of turns to memory from app state."""
++    return getattr(request.app.state, "memory_writer", None)
++
++
+ def _request_id() -> str:
+     """The id that the runtime bound for this request, or a new one."""
+     return structlog.contextvars.get_contextvars().get("request_id") or mint_id()
+@@ -656,6 +678,53 @@ async def _bind_stand_in(
+         await registry.record_turn(place.thread_id, user_id, turn_id)
+ 
+ 
++# Writes one turn to memory when it is called.
++_Write = Callable[[], Awaitable[None]]
++
++
++def _memory_write(
++    writer: MemoryTurnWriter, user_id: str, place: _Place, turn_id: UUID, message: str, reply: str
++) -> _Write:
++    """
++    The write of one turn that ran: the user's message, and the reply that they were shown ("" when there was none).
++
++    Every endpoint that runs turns uses it, after the reply is on its way: a slow memory service holds up no answer.
++    """
++    return partial(writer.record_turn, user_id=user_id, session_id=place.session_id, thread_id=place.thread_id,
++                   turn_id=turn_id, user_text=message, assistant_text=reply)
++
++
++class _OrderedWrites:
++    """The writes of one socket, one after the other in the background: no frame waits for them."""
++
++    def __init__(self) -> None:
++        self._last: asyncio.Task[Any] | None = None
++
++    def add(self, write: _Write) -> None:
++        """Start ``write`` after the writes before it. It keeps the ids that are bound now."""
++        previous = self._last
++
++        async def in_turn() -> None:
++            if previous:
++                await asyncio.wait({previous})
++            await write()
++
++        self._last = _in_background(in_turn(), _memory_writes)
++
++    async def drain(self) -> None:
++        """Wait a moment for the writes. Those that need longer go on."""
++        if self._last:
++            await asyncio.wait({self._last}, timeout=MEMORY_DRAIN_SECONDS)
++
++
++async def finish_memory_writes() -> None:
++    """At shutdown: give the turns that are still written a moment."""
++    if _memory_writes:
++        _, left = await asyncio.wait(set(_memory_writes), timeout=MEMORY_STOP_SECONDS)
++        if left:
++            logger.error("memory_writes_left_at_stop", tasks=len(left))
++
++
+ async def _answer(
+     graph_builder: OrchestratorGraphBuilder,
+     registry: ThreadRegistry | None,
+@@ -663,8 +732,14 @@ async def _answer(
+     sent: ChatMessageRequest,
+     answer_by: float,
+     place: _Place,
++    writer: MemoryTurnWriter | None = None,
++    background: BackgroundTasks | None = None,
+ ) -> ChatMessageResponse:
+-    """Run the turn of one message. When it raises, the answer still depends on what the message says."""
++    """
++    Run the turn of one message. When it raises, the answer still depends on what the message says.
++
++    With ``writer`` and ``background``, the turn is written to memory after the response is sent.
++    """
+     turn_id = UUID(mint_id())
+     thread_id, session_id = place.thread_id, place.session_id
+     try:
+@@ -676,6 +751,8 @@ async def _answer(
+         crisis = await _crisis_of_refused(graph_builder, user_id, [(sent.message, session_id)], answer_by, turn_id)
+         response = crisis_reply_text(crisis.level, crisis.resources) if crisis else SAFE_FALLBACK_TEXT
+         agents, degraded = [], [*place.degraded, INTERNAL_ERROR]
++    if writer is not None and background is not None:
++        background.add_task(_memory_write(writer, user_id, place, turn_id, sent.message, response))
+     return ChatMessageResponse(
+         response=response,
+         thread_id=thread_id,
+@@ -692,10 +769,12 @@ async def _answer(
+              dependencies=[Depends(_message_sender)])
+ async def process_chat_message(
+     request_data: ChatMessageRequest,
++    background: BackgroundTasks,
+     answer_by: float = Depends(_answer_by),
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     graph_builder: OrchestratorGraphBuilder = Depends(get_graph_builder),
+     registry: ThreadRegistry | None = Depends(get_thread_registry),
++    writer: MemoryTurnWriter | None = Depends(get_memory_writer),
+ ) -> Any:
+     """
+     Process a message of the authenticated user through the multi-agent orchestration system.
+@@ -710,7 +789,8 @@ async def process_chat_message(
+     except ThreadNotOwned:
+         return await _refusal(status.HTTP_404_NOT_FOUND, "THREAD_NOT_FOUND", "Thread not found", graph_builder,
+                               current_user.user_id, [request_data], answer_by)
+-    answer = await _answer(graph_builder, registry, current_user.user_id, request_data, answer_by, place)
++    answer = await _answer(graph_builder, registry, current_user.user_id, request_data, answer_by, place, writer,
++                           background)
+     logger.info(
+         "chat_request_completed",
+         turn_id=answer.turn_id,
+@@ -898,7 +978,8 @@ class _WsThreads:
+ 
+ 
+ async def _ws_answer(
+-    graph_builder: OrchestratorGraphBuilder, user_id: str, session_id: str, threads: _WsThreads, raw: str, turn_id: UUID
++    graph_builder: OrchestratorGraphBuilder, user_id: str, session_id: str, threads: _WsThreads, raw: str, turn_id: UUID,
++    writer: MemoryTurnWriter | None, writes: _OrderedWrites,
+ ) -> list[dict[str, Any]]:
+     """
+     The server frames that answer one client frame, ``safety.alert`` first. A chat message is one turn, ``turn_id``.
+@@ -928,10 +1009,15 @@ async def _ws_answer(
+     except Exception as e:
+         # The type only: an exception can quote the message.
+         logger.error("websocket_turn_failed", turn_id=str(turn_id), error_type=type(e).__name__)
++        if writer is not None:  # what the user said; an error is no reply
++            writes.add(_memory_write(writer, user_id, place, turn_id, frame.content, ""))
+         alert = await _ws_refused(graph_builder, user_id, session_id, [frame.content], answer_by, turn_id)
+         return [*alert, error_frame("INTERNAL", "The message could not be processed")]
+     result = replace(result, degraded=[*place.degraded, *result.degraded])
+     reply = chat_response_frame(result, thread_id=place.thread_id, client_message_id=frame.client_message_id)
++    # Started here, while the frame's ids are bound; it runs while the reply is sent, which does not wait for it.
++    if writer is not None:
++        writes.add(_memory_write(writer, user_id, place, turn_id, frame.content, result.response_text))
+     return [*([safety_alert_frame(result.crisis)] if result.crisis else []), reply]
+ 
+ 
+@@ -1147,6 +1233,8 @@ async def websocket_chat_endpoint(
+     outbox = SocketOutbox(websocket, getattr(websocket.app.state, "replay_buffer", None), thread_id, cursor)
+     follower: asyncio.Task[Any] | None = None
+     threads: _WsThreads | None = None
++    writer: MemoryTurnWriter | None = getattr(websocket.app.state, "memory_writer", None)
++    writes = _OrderedWrites()
+     # MVP-356: one for the connection, so that its frames can be found together. The runtime's when it bound one.
+     correlation_id = structlog.contextvars.get_contextvars().get("correlation_id") or mint_id()
+     refused: _WsThreadRefusedError | None = None
+@@ -1183,7 +1271,8 @@ async def websocket_chat_endpoint(
+             with acting_as_user(user_id), structlog.contextvars.bound_contextvars(
+                 request_id=mint_id(), correlation_id=correlation_id, turn_id=turn_id
+             ):
+-                frames = await _ws_answer(graph_builder, user_id, session_id, threads, raw, UUID(turn_id))
++                frames = await _ws_answer(graph_builder, user_id, session_id, threads, raw, UUID(turn_id), writer,
++                                          writes)
+             outbox.put(frames)
+             await outbox.flush()
+     except WebSocketDisconnect:
+@@ -1207,6 +1296,8 @@ async def websocket_chat_endpoint(
+         await _ws_close_foreign(websocket, outbox, graph_builder, user_id, session_id, refused.alert)
+     elif graph_builder:
+         await _ws_left_behind(websocket, outbox, graph_builder, user_id, session_id)
++    # Last: the screen of what a client left behind comes before the memory.
++    await writes.drain()
+ 
+ 
+ @router.post("/batch", response_model=list[ChatMessageResponse], summary="Process batch of messages",
+diff --git a/services/orchestrator_service/src/langgraph/memory_node.py b/services/orchestrator_service/src/langgraph/memory_node.py
+index 2234e00..05b2d0a 100644
+--- a/services/orchestrator_service/src/langgraph/memory_node.py
++++ b/services/orchestrator_service/src/langgraph/memory_node.py
+@@ -1,12 +1,13 @@
+ """
+-Solace-AI Orchestrator Service - Memory Retrieval Node.
+-Retrieves and assembles context from the Memory Service for LLM consumption.
++Solace-AI Orchestrator Service - Memory.
++Retrieves and assembles context from the Memory Service for LLM consumption, and writes each turn to it (MVP-065).
+ """
+ from __future__ import annotations
+ from datetime import datetime, timezone
+ from typing import Any
+ from uuid import UUID
+ import structlog
++from prometheus_client import Counter
+ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
+@@ -16,13 +17,24 @@ from .state_schema import (
+     AgentResult,
+     ProcessingPhase,
+ )
++from solace_infrastructure.runtime.metrics import _metric
++
+ from ..events import session_uuid
+-from ..infrastructure.clients import agent_client, idempotency_key, invalid_settings
++from ..infrastructure.clients import AgentHttpClient, agent_client, idempotency_key, invalid_settings
+ 
+ logger = structlog.get_logger(__name__)
+ 
+ _MEMORY_SERVICE = "memory-service"
+ MEMORY_UNAVAILABLE = "memory_unavailable"
++# The longest content that the memory service accepts; a longer one would be a 422 and the whole message lost.
++MAX_STORED_CHARS = 10_000
++
++MEMORY_WRITE_FAILURES = _metric(
++    Counter,
++    "solace_orchestrator_memory_write_failures_total",
++    "Chat messages of a turn that could not be written to the memory service.",
++    (),
++)
+ 
+ 
+ class MemoryNodeSettings(BaseSettings):
+@@ -119,6 +131,8 @@ class MemoryRetrievalNode:
+                     "session_id": str(session_uuid(str(session_id))),
+                     "current_message": current_message,
+                     "token_budget": self._settings.token_budget,
++                    "include_safety_context": self._settings.include_safety_context,
++                    "include_therapeutic_context": self._settings.include_therapeutic_context,
+                 },
+                 user_id=str(user_uuid),
+                 idempotency_key=idempotency_key,
+@@ -263,3 +277,59 @@ async def memory_retrieval_node(state: OrchestratorState) -> dict[str, Any]:
+     except Exception as e:
+         logger.error("memory_node_failed", error_type=type(e).__name__, invalid_settings=invalid_settings(e))
+         return MemoryRetrievalNode._build_empty_context(error=type(e).__name__)
++
++
++class MemoryTurnWriter:
++    """Writes what the user said, and what they were shown, to the memory service (IF-11)."""
++
++    def __init__(self, client: AgentHttpClient) -> None:
++        self._client = client
++
++    async def record_turn(
++        self,
++        *,
++        user_id: str,
++        session_id: str,
++        thread_id: str,
++        turn_id: UUID,
++        user_text: str,
++        assistant_text: str,
++    ) -> None:
++        """
++        Write the user's message, then the reply, each on its own. It never raises.
++
++        A message that is not stored is counted and logged, by its role and the kind of failure only. Both are written
++        on behalf of the user: nobody else may speak as them. An empty text is left out.
++        """
++        # run_turn has unbound the turn id by now; bound again, the calls carry it as X-Turn-ID.
++        with structlog.contextvars.bound_contextvars(turn_id=str(turn_id)):
++            for role, content in (("user", user_text), ("assistant", assistant_text)):
++                if content:
++                    await self._write(user_id, session_id, thread_id, turn_id, role, content)
++
++    async def _write(
++        self, user_id: str, session_id: str, thread_id: str, turn_id: UUID, role: str, content: str
++    ) -> None:
++        try:
++            response = await self._client.post_json(
++                "/api/v1/memory/session/message",
++                {
++                    "user_id": user_id,
++                    "session_id": str(session_uuid(session_id)),
++                    "role": role,
++                    "content": content[:MAX_STORED_CHARS],
++                    "metadata": {"turn_id": str(turn_id), "thread_id": thread_id},
++                },
++                user_id=user_id,
++                idempotency_key=f"{turn_id}:memory:{role}",
++            )
++        except Exception as e:  # the type only: an exception can quote the message
++            _write_failed(role, type(e).__name__)
++            return
++        if not response.is_success:
++            _write_failed(role, f"HTTP {response.status_code}")
++
++
++def _write_failed(role: str, error_type: str) -> None:
++    MEMORY_WRITE_FAILURES.inc()
++    logger.error("memory_write_failed", role=role, error_type=error_type)
+diff --git a/services/orchestrator_service/src/main.py b/services/orchestrator_service/src/main.py
+index 2a68010..8388e72 100644
+--- a/services/orchestrator_service/src/main.py
++++ b/services/orchestrator_service/src/main.py
+@@ -45,6 +45,7 @@ from .api import (
+     _crisis_of_refused,
+     _in_background,
+     _sent_messages,
++    finish_memory_writes,
+     router,
+ )
+ from .config import ServiceEndpoints
+@@ -53,6 +54,7 @@ from .infrastructure.clients import ServiceClientFactory, assert_peer_endpoints
+ from .infrastructure.event_bridge import initialize_event_bridge
+ from .infrastructure.thread_registry import create_thread_registry
+ from .langgraph import OrchestratorGraphBuilder
++from .langgraph.memory_node import MemoryTurnWriter
+ from .langgraph.supervisor import configure_supervisor_llm
+ 
+ logger = structlog.get_logger(__name__)
+@@ -138,6 +140,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+         agent_clients = ServiceClientFactory()
+         runtime.register_shutdown("agent_clients", agent_clients.close_all)
+         configure_agent_runtime(clients=agent_clients, threads=app.state.thread_registry)
++        app.state.memory_writer = MemoryTurnWriter(agent_clients.agent_client("memory-service"))
++        # Registered after agent_clients, so it runs before the clients close.
++        runtime.register_shutdown("memory_writes", finish_memory_writes)
+ 
+         # After the LLM is configured: the graph keeps the supervisor's client that it is built with.
+         graph_builder = await OrchestratorGraphBuilder.from_runtime(runtime)
+diff --git a/services/orchestrator_service/tests/test_mvp_065_memory_turn_writes.py b/services/orchestrator_service/tests/test_mvp_065_memory_turn_writes.py
+new file mode 100644
+index 0000000..61db78a
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_065_memory_turn_writes.py
+@@ -0,0 +1,386 @@
++"""MVP-065: each user and assistant turn is written to the memory service, and a write failure is visible."""
++from __future__ import annotations
++
++import asyncio
++import json
++import pathlib
++import time
++from contextlib import asynccontextmanager
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, MagicMock, patch
++from uuid import UUID, uuid4
++
++import httpx
++import pytest
++import structlog
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++from prometheus_client import REGISTRY
++from structlog.testing import capture_logs
++
++from services.orchestrator_service.src import api
++from services.orchestrator_service.src.api import router
++from services.orchestrator_service.src.events import session_uuid
++from services.orchestrator_service.src.infrastructure import clients as cl
++from services.orchestrator_service.src.infrastructure.thread_registry import InMemoryThreadRegistry
++from services.orchestrator_service.src.langgraph.graph_builder import TurnResult
++from services.orchestrator_service.src.langgraph.memory_node import (
++    MemoryRetrievalNode,
++    MemoryTurnWriter,
++)
++from services.orchestrator_service.src.langgraph.state_schema import create_initial_state
++from services.orchestrator_service.src.response.safety_copy import SAFE_FALLBACK_TEXT
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++from solace_testing.contracts import ContractFile, assert_request_matches
++
++USER = "8a3f0d4e-0000-4000-8000-000000000001"
++BASE = "/api/v1/orchestrator"
++REPLY = "I'm here with you."
++CONTRACTS = pathlib.Path(__file__).resolve().parents[3] / "tests/contracts/orchestrator__memory"
++FAILURES = "solace_orchestrator_memory_write_failures_total"
++
++
++def _contract(name: str) -> ContractFile:
++    return ContractFile.model_validate(json.loads((CONTRACTS / name).read_text(encoding="utf-8")))
++
++
++def _failures() -> float:
++    return REGISTRY.get_sample_value(FAILURES) or 0.0
++
++
++class FakeBuilder:
++    def __init__(self, reply: str = REPLY, *, degraded: list[str] | None = None, error: Exception | None = None):
++        self.reply, self.degraded, self.error, self.turns = reply, degraded or [], error, []
++
++    async def run_turn(self, **kw):
++        self.turns.append(kw)
++        if self.error:
++            raise self.error
++        return TurnResult(response_text=self.reply, crisis=None, degraded=list(self.degraded), agents=["chat"],
++                          turn_id=kw["turn_id"], safety_flags={}, crisis_watch_until=None)
++
++    async def crisis_for_refused_message(self, **kw):
++        return None
++
++
++@pytest.fixture(autouse=True)
++def tokens(monkeypatch):
++    """Instead of real service tokens: note whom each token was asked for, and the ids that were bound then."""
++    asked = []
++
++    async def headers(target, *, on_behalf_of=None):
++        bound = dict(structlog.contextvars.get_contextvars())
++        asked.append((target, on_behalf_of, bound))
++        return {"Authorization": "Bearer obo", "X-Request-ID": bound.get("request_id", "r"),
++                "X-Correlation-ID": bound.get("correlation_id", "c"), "X-Turn-ID": bound.get("turn_id", "none")}
++
++    monkeypatch.setattr(cl, "service_auth_headers", headers, raising=False)
++    return asked
++
++
++def _writer(handler, timeout: float = 2.0) -> MemoryTurnWriter:
++    return MemoryTurnWriter(cl.AgentHttpClient(service="memory-service", base_url="http://memory-service:8005",
++                                               timeout_seconds=timeout, transport=httpx.MockTransport(handler)))
++
++
++def _memory(log: list, status: int = 201):
++    def handler(req):
++        log.append(req)
++        return httpx.Response(status, json={"session_id": str(session_uuid("s1")), "storage_time_ms": 1})
++    return handler
++
++
++def _app(builder, writer) -> FastAPI:
++    app = FastAPI()
++    app.include_router(router, prefix=BASE)
++    app.state.graph_builder, app.state.thread_registry = builder, InMemoryThreadRegistry()
++    app.state.active_connections, app.state.replay_buffer = {}, None
++    if writer is not None:
++        app.state.memory_writer = writer
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(user_id=USER, token_type=TokenType.ACCESS)
++    return app
++
++
++def _client(builder=None, status: int = 201, handler=None):
++    log: list[httpx.Request] = []
++    app = _app(builder or FakeBuilder(), _writer(handler or _memory(log, status)))
++    return TestClient(app), log
++
++
++def _bodies(log):
++    return [json.loads(x.content) for x in log]
++
++
++def _said(log):
++    return [(b["role"], b["content"]) for b in _bodies(log)]
++
++
++def _chat(client, message="hello there", **more):
++    return client.post(f"{BASE}/chat", json={"message": message, "session_id": "s1", **more})
++
++
++# --- REST -------------------------------------------------------------------------------------------------------
++
++def test_mvp_065_rest_turn_writes_user_and_assistant_messages(tokens):
++    client, log = _client()
++    r = _chat(client)
++    assert r.status_code == 200
++    bodies = _bodies(log)
++    assert _said(log) == [("user", "hello there"), ("assistant", REPLY)]
++    assert all(b["session_id"] == str(session_uuid("s1")) and b["user_id"] == USER for b in bodies)
++    assert set(bodies[0]["metadata"]) == {"turn_id", "thread_id"}
++    answer = r.json()
++    assert all(b["metadata"] == {"turn_id": answer["turn_id"], "thread_id": answer["thread_id"]} for b in bodies)
++    for request in log:
++        assert_request_matches(_contract("session_message.json"), request)
++    # Only the user, or a service that acts for them, may write role "user": the token is the on-behalf-of one.
++    assert [(target, user) for target, user, _ in tokens] == [("memory-service", USER)] * 2
++    # run_turn has unbound its turn id by now; the hop still carries it.
++    assert [x.headers["X-Turn-ID"] for x in log] == [answer["turn_id"]] * 2
++
++
++def test_mvp_065_memory_write_failure_is_counted_not_fatal():
++    before = _failures()
++    client, _ = _client(status=503)
++    assert _chat(client).status_code == 200
++    assert _failures() == before + 2
++
++
++def test_mvp_065_a_transport_error_is_counted_the_reply_is_still_tried_and_nothing_is_quoted():
++    before, tried = _failures(), []
++
++    def handler(req):
++        tried.append(json.loads(req.content)["role"])
++        raise httpx.ConnectError("secret-exception-text")
++
++    client, _ = _client(handler=handler)
++    with capture_logs() as logs:
++        assert _chat(client, "secret-message-text").status_code == 200
++    assert tried == ["user", "assistant"] and _failures() == before + 2
++    assert [e["error_type"] for e in logs if e["event"] == "memory_write_failed"] == ["ConnectError"] * 2
++    assert "secret-exception-text" not in f"{logs}" and "secret-message-text" not in f"{logs}"
++
++
++@pytest.mark.asyncio
++async def test_mvp_065_record_turn_never_raises():
++    class Broken:
++        async def post_json(self, *args, **kwargs):
++            raise RuntimeError("service auth is not initialized")
++
++    before = _failures()
++    await MemoryTurnWriter(Broken()).record_turn(user_id=USER, session_id="s1", thread_id="t", turn_id=uuid4(),
++                                                 user_text="a", assistant_text="b")
++    assert _failures() == before + 2
++
++
++def test_mvp_065_long_texts_are_cut_and_an_empty_reply_is_not_sent():
++    before = _failures()
++    client, log = _client(FakeBuilder("x" * 10_001))
++    assert _chat(client).status_code == 200
++    assert [len(b["content"]) for b in _bodies(log)] == [11, 10_000]
++    log.clear()
++    client, log = _client(FakeBuilder(""))
++    assert _chat(client).status_code == 200
++    assert _said(log) == [("user", "hello there")] and _failures() == before
++
++
++def test_mvp_065_a_failed_turn_is_written_with_the_text_the_user_was_shown():
++    client, log = _client(FakeBuilder(error=RuntimeError("graph")))
++    r = _chat(client)
++    assert r.json()["degraded"] == ["internal_error"]
++    assert _said(log) == [("user", "hello there"), ("assistant", SAFE_FALLBACK_TEXT)]
++
++
++def test_mvp_065_a_refused_message_is_not_written():
++    client, log = _client()
++    assert _chat(client, thread_id="not-a-thread").status_code == 404
++    assert client.post(f"{BASE}/chat", json={"message": "hi", "thread_id": 5}).status_code == 422
++    assert log == []
++
++
++def test_mvp_065_without_a_writer_the_turn_is_answered_as_before():
++    assert TestClient(_app(FakeBuilder(), None)).post(f"{BASE}/chat", json={"message": "hi"}).status_code == 200
++
++
++# --- WebSocket --------------------------------------------------------------------------------------------------
++
++@pytest.fixture
++def signed_in():
++    manager = MagicMock()
++    manager.validate_access_token_async = AsyncMock(
++        return_value=MagicMock(success=True, payload={"sub": USER}, user_id=USER))
++    with patch("solace_security.middleware._get_jwt_manager", return_value=manager):
++        yield
++
++
++def _socket(builder, handler, timeout: float = 2.0):
++    return TestClient(_app(builder, _writer(handler, timeout))).websocket_connect(f"{BASE}/ws/s1?token=t")
++
++
++def _say(ws, text):
++    ws.send_json({"type": "chat.message", "content": text})
++    return ws.receive_json()
++
++
++def test_mvp_065_ws_turn_is_written_with_the_ids_of_its_frame(signed_in, tokens):
++    log: list[httpx.Request] = []
++    with _socket(FakeBuilder(), _memory(log)) as ws:
++        ws.receive_json()
++        reply = _say(ws, "hello there")
++    assert _said(log) == [("user", "hello there"), ("assistant", REPLY)]
++    for body in _bodies(log):
++        assert body["metadata"] == {"turn_id": reply["turn_id"], "thread_id": reply["thread_id"]}
++        assert body["session_id"] == str(session_uuid("s1")) and body["user_id"] == USER
++    for _, user, bound in tokens:
++        assert user == USER and bound["turn_id"] == reply["turn_id"] and bound["request_id"] and bound["correlation_id"]
++
++
++def test_mvp_065_a_hung_memory_does_not_hold_the_next_frame(signed_in):
++    asked = []
++
++    async def hangs(req):
++        asked.append(req)
++        await asyncio.sleep(60)
++
++    started = time.monotonic()
++    with _socket(FakeBuilder(), hangs, timeout=30.0) as ws:
++        ws.receive_json()
++        assert _say(ws, "first")["content"] == REPLY
++        assert _say(ws, "second")["content"] == REPLY
++        assert time.monotonic() - started < 1.5
++    assert len(asked) == 1  # one write at a time for a connection
++
++
++async def _served_socket(handler, *texts, timeout: float = 30.0) -> float:
++    """Run one socket to its end, the client gone after ``texts``. Returns the seconds after the last reply."""
++    app = _app(FakeBuilder(), _writer(handler, timeout))
++    incoming: asyncio.Queue = asyncio.Queue()
++    sent: list[dict] = []
++    replied = asyncio.Event()
++
++    async def send(message):
++        sent.append(message)
++        if sum('"chat.response"' in m.get("text", "") for m in sent) == len(texts):
++            replied.set()
++
++    await incoming.put({"type": "websocket.connect"})
++    for text in texts:
++        await incoming.put({"type": "websocket.receive", "text": json.dumps({"type": "chat.message", "content": text})})
++    scope = {"type": "websocket", "path": f"{BASE}/ws/s1", "raw_path": b"", "query_string": b"token=t", "headers": [],
++             "subprotocols": [], "scheme": "ws", "client": ("test", 1), "server": ("test", 80), "root_path": ""}
++    socket = asyncio.create_task(app(scope, incoming.get, send))
++    await asyncio.wait_for(replied.wait(), 5)
++    gone = time.monotonic()
++    await incoming.put({"type": "websocket.disconnect", "code": 1000})
++    await asyncio.wait_for(socket, 10)
++    return time.monotonic() - gone
++
++
++@pytest.mark.asyncio
++async def test_mvp_065_ws_writes_keep_their_order_and_the_end_of_a_socket_waits_for_them(signed_in):
++    log: list[tuple[str, str]] = []
++
++    async def slow_first(req):
++        body = json.loads(req.content)
++        if (body["role"], body["content"]) == ("user", "one"):
++            await asyncio.sleep(0.5)
++        log.append((body["role"], body["content"]))
++        return httpx.Response(201, json={})
++
++    await _served_socket(slow_first, "one", "two")
++    assert log == [("user", "one"), ("assistant", REPLY), ("user", "two"), ("assistant", REPLY)]
++
++
++@pytest.mark.asyncio
++async def test_mvp_065_the_end_of_a_socket_waits_two_seconds_at_most_and_the_write_goes_on(signed_in):
++    async def hangs(req):
++        await asyncio.sleep(60)
++
++    waited = await _served_socket(hangs, "one")
++    assert 1.9 <= waited < 4.0
++    [write] = api._memory_writes
++    assert not write.done()  # not cancelled: it goes on
++    write.cancel()
++
++
++def test_mvp_065_a_failing_ws_turn_writes_what_the_user_said_and_a_refused_frame_nothing(signed_in):
++    log: list[httpx.Request] = []
++    with _socket(FakeBuilder(error=RuntimeError("graph")), _memory(log)) as ws:
++        ws.receive_json()
++        ws.send_json({"type": "bogus", "content": "not a message"})
++        assert ws.receive_json()["type"] == "error"
++        assert _say(ws, "hello there")["code"] == "INTERNAL"
++    assert _said(log) == [("user", "hello there")]
++
++
++@pytest.mark.asyncio
++async def test_mvp_065_a_stop_waits_for_the_writes_of_open_sockets():
++    done = []
++
++    async def write():
++        await asyncio.sleep(0.2)
++        done.append(True)
++
++    api._OrderedWrites().add(write)
++    await api.finish_memory_writes()
++    assert done == [True]
++
++
++# --- The read path ----------------------------------------------------------------------------------------------
++
++@pytest.mark.asyncio
++async def test_mvp_065_the_context_request_follows_its_contract():
++    log: list[httpx.Request] = []
++
++    def handler(req):
++        log.append(req)
++        return httpx.Response(200, json={"assembled_context": "c"})
++
++    cl.set_agent_runtime(cl.ServiceClientFactory(httpx.MockTransport(handler)))
++    state = create_initial_state(user_id=UUID(USER), session_id=uuid4(), message="hello")
++    with structlog.contextvars.bound_contextvars(request_id="r1", correlation_id="c1", turn_id="t1"):
++        await MemoryRetrievalNode().process(state)
++    [request] = log
++    assert_request_matches(_contract("context.json"), request)
++    body = json.loads(request.content)
++    assert body["include_safety_context"] is True and body["include_therapeutic_context"] is True
++
++
++# --- The service wires it ---------------------------------------------------------------------------------------
++
++@pytest.mark.asyncio
++async def test_mvp_065_the_service_makes_the_writer_and_finishes_its_writes_before_it_closes_the_clients(
++    monkeypatch, calm_screen
++):
++    from services.orchestrator_service.src import main
++    from services.orchestrator_service.src.agents import chat_agent
++    from services.orchestrator_service.src.langgraph import supervisor
++
++    closers = []
++
++    async def nothing(*args, **kwargs):
++        return None
++
++    async def bridge(**kwargs):
++        return SimpleNamespace(stop=nothing)
++
++    @asynccontextmanager
++    async def runtime(app, spec):
++        yield SimpleNamespace(spec=spec, pg_pool=object(), redis=None, event_plane=None, phi_codec=None,
++                              register_shutdown=lambda name, closer: closers.append(name),
++                              register_readiness_check=lambda name, check, critical=True: None)
++
++    llm = SimpleNamespace(initialize=nothing, shutdown=nothing, readiness=nothing, is_available=False)
++    monkeypatch.setattr(chat_agent, "_llm_client", None)
++    monkeypatch.setattr(chat_agent, "_cached_chat_agent", None)
++    monkeypatch.setattr(supervisor, "_supervisor_llm_client", None)
++    monkeypatch.setattr(main, "service_runtime", runtime)
++    monkeypatch.setattr(main, "initialize_event_bridge", bridge)
++    monkeypatch.setattr(main, "UnifiedLLMClient", lambda settings: llm)
++    app = FastAPI()
++    async with main.lifespan(app):
++        assert isinstance(app.state.memory_writer, MemoryTurnWriter)
++        assert app.state.memory_writer._client is cl.agent_client("memory-service")
++        # Closers run last-registered first.
++        assert closers.index("agent_clients") < closers.index("memory_writes")
+diff --git a/tests/contracts/expected_failures.yaml b/tests/contracts/expected_failures.yaml
+index 8b78196..dd0d9b1 100644
+--- a/tests/contracts/expected_failures.yaml
++++ b/tests/contracts/expected_failures.yaml
+@@ -22,10 +22,10 @@ entries:
+     target_wave: 2
+     reason: "MVP-357: WS-11.11 writes the contract files (then move the entry to provider_verification); WS-18.8 verifies them and removes the entry"
+   - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[orchestrator-memory]"
+-    expected_failing_hop: consumer_contract_files
+-    cause: '^AssertionError: no contract file in orchestrator__memory'
++    expected_failing_hop: provider_verification
++    cause: '^AssertionError: no memory test verifies orchestrator__memory'
+     target_wave: 2
+-    reason: "MVP-357: WS-11.12 writes the contract files (then move the entry to provider_verification); WS-17.17 verifies them and removes the entry"
++    reason: "MVP-357: WS-17.17 verifies the contract files of WS-11.12 and removes the entry"
+   - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[therapy-memory]"
+     expected_failing_hop: provider_verification
+     cause: '^AssertionError: no memory test verifies therapy__memory'
+diff --git a/tests/contracts/orchestrator__memory/context.json b/tests/contracts/orchestrator__memory/context.json
+new file mode 100644
+index 0000000..7843111
+--- /dev/null
++++ b/tests/contracts/orchestrator__memory/context.json
+@@ -0,0 +1,66 @@
++{
++  "consumer": "orchestrator",
++  "provider": "memory",
++  "interaction": "context",
++  "request": {
++    "method": "POST",
++    "path": "/api/v1/memory/context",
++    "headers_required": [
++      "Authorization",
++      "X-Request-ID",
++      "X-Correlation-ID",
++      "X-Turn-ID"
++    ],
++    "body_example": {
++      "user_id": "00000000-0000-4000-a000-000000000001",
++      "session_id": "f31dffdc-518d-5aa1-b14c-f480e1cbb0fd",
++      "current_message": "example message",
++      "token_budget": 8000,
++      "include_safety_context": true,
++      "include_therapeutic_context": true
++    }
++  },
++  "response": {
++    "status": 200,
++    "body_schema": {
++      "$schema": "https://json-schema.org/draft/2020-12/schema",
++      "type": "object",
++      "required": [
++        "assembled_context",
++        "total_tokens",
++        "token_breakdown",
++        "sources_used",
++        "assembly_time_ms",
++        "retrieval_count"
++      ],
++      "properties": {
++        "assembled_context": {
++          "type": "string"
++        },
++        "total_tokens": {
++          "type": "integer",
++          "minimum": 0
++        },
++        "token_breakdown": {
++          "type": "object",
++          "additionalProperties": {
++            "type": "integer"
++          }
++        },
++        "sources_used": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "assembly_time_ms": {
++          "type": "integer",
++          "minimum": 0
++        },
++        "retrieval_count": {
++          "type": "integer"
++        }
++      }
++    }
++  }
++}
+diff --git a/tests/contracts/orchestrator__memory/session_message.json b/tests/contracts/orchestrator__memory/session_message.json
+new file mode 100644
+index 0000000..4b2d7a1
+--- /dev/null
++++ b/tests/contracts/orchestrator__memory/session_message.json
+@@ -0,0 +1,61 @@
++{
++  "consumer": "orchestrator",
++  "provider": "memory",
++  "interaction": "session_message",
++  "request": {
++    "method": "POST",
++    "path": "/api/v1/memory/session/message",
++    "headers_required": [
++      "Authorization",
++      "X-Request-ID",
++      "X-Correlation-ID",
++      "X-Turn-ID"
++    ],
++    "body_example": {
++      "user_id": "00000000-0000-4000-a000-000000000001",
++      "session_id": "f31dffdc-518d-5aa1-b14c-f480e1cbb0fd",
++      "role": "user",
++      "content": "example message",
++      "metadata": {
++        "turn_id": "00000000-0000-4000-a000-000000000003",
++        "thread_id": "00000000-0000-4000-a000-000000000004"
++      }
++    }
++  },
++  "response": {
++    "status": 201,
++    "body_schema": {
++      "$schema": "https://json-schema.org/draft/2020-12/schema",
++      "type": "object",
++      "required": [
++        "message_id",
++        "session_id",
++        "stored_to_tier",
++        "working_memory_updated",
++        "storage_time_ms"
++      ],
++      "properties": {
++        "message_id": {
++          "type": "string",
++          "format": "uuid",
++          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
++        },
++        "session_id": {
++          "type": "string",
++          "format": "uuid",
++          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
++        },
++        "stored_to_tier": {
++          "type": "string"
++        },
++        "working_memory_updated": {
++          "type": "boolean"
++        },
++        "storage_time_ms": {
++          "type": "integer",
++          "minimum": 0
++        }
++      }
++    }
++  }
++}

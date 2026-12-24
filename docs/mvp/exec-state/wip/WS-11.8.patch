@@ -2337,10 +2337,10 @@ index c4059a3..15cea04 100644
      monkeypatch.setattr(main, "initialize_event_bridge", bridge)
 diff --git a/services/orchestrator_service/tests/test_mvp_159_agent_transport.py b/services/orchestrator_service/tests/test_mvp_159_agent_transport.py
 new file mode 100644
-index 0000000..e4c33be
+index 0000000..9635473
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_159_agent_transport.py
-@@ -0,0 +1,555 @@
+@@ -0,0 +1,614 @@
 +"""MVP-159 / MVP-293 / MVP-356: pooled clients, per-hop timeout, no unsafe retries, correlation headers."""
 +from __future__ import annotations
 +
@@ -2686,9 +2686,68 @@ index 0000000..e4c33be
 +    call.cancel()
 +    with pytest.raises(asyncio.CancelledError):
 +        await call
++    assert breaker.state is cl.CircuitState.HALF_OPEN  # the probe has shown nothing, neither way
 +    hanging = False
 +    assert (await client.post_json("/x", {}, user_id=USER)).status_code == 200
 +    assert breaker.state is cl.CircuitState.CLOSED
++
++
++async def _cancelled(client, calls, by):
++    """One call that the provider has and that ends because its caller gives up."""
++    before = len(calls)
++    if by == "deadline":
++        with pytest.raises(TimeoutError) as gave_up:
++            async with asyncio.timeout(0.05):
++                await client.post_json("/x", {}, user_id=USER)
++        assert not isinstance(gave_up.value, cl.AgentCallTimeout), "the client's own limit ended the call"
++    else:
++        call = asyncio.create_task(client.post_json("/x", {}, user_id=USER))
++        await asyncio.sleep(0.05)
++        call.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await call
++    assert len(calls) == before + 1
++
++
++@pytest.mark.parametrize("by", ["disconnect", "deadline"])
++@pytest.mark.parametrize("failures", [0, 4])
++def test_mvp_162_a_call_that_its_caller_cancels_is_neither_a_failure_nor_a_success(in_virtual_time, by, failures):
++    """Users who leave must not take the provider away from everybody else, nor hide that it is failing."""
++    calls, answers = [], [503] * failures
++
++    async def handler(req):
++        calls.append(req)
++        return httpx.Response(answers.pop(0)) if answers else await _hang(req)
++
++    async def work():
++        client = _client(handler)
++        for _ in range(failures):
++            await client.post_json("/x", {}, user_id=USER)
++        for _ in range(client._breaker._failure_threshold + 1):
++            await _cancelled(client, calls, by)
++        assert client._breaker._failure_count == failures
++        assert client._breaker.state is cl.CircuitState.CLOSED
++        answers.append(503 if failures else 200)
++        assert (await client.post_json("/x", {}, user_id=USER)).status_code == (503 if failures else 200)
++        assert client._breaker.state is (cl.CircuitState.OPEN if failures else cl.CircuitState.CLOSED)
++    in_virtual_time(work)
++
++
++@pytest.mark.parametrize("node", [*NODES, pytest.param(memory_node.memory_retrieval_node, id="memory")])
++def test_mvp_162_turns_that_are_cancelled_do_not_open_the_breaker(monkeypatch, in_virtual_time, node):
++    seen, _ = _served(monkeypatch, _hang)
++
++    async def work():
++        for _ in range(6):
++            turn = asyncio.create_task(node(_state()))
++            await asyncio.sleep(0.05)
++            turn.cancel()
++            with pytest.raises(asyncio.CancelledError):
++                await turn
++        (client,) = cl._runtime.clients._clients.values()
++        assert client._breaker._failure_count == 0 and client._breaker.state is cl.CircuitState.CLOSED
++    in_virtual_time(work)
++    assert len(seen) == 6
 +
 +
 +@pytest.mark.asyncio

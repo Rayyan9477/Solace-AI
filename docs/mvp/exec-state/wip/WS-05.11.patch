@@ -1,0 +1,1150 @@
+diff --git a/infrastructure/test/fake-llm/app.py b/infrastructure/test/fake-llm/app.py
+index 75ff651..02a06f7 100644
+--- a/infrastructure/test/fake-llm/app.py
++++ b/infrastructure/test/fake-llm/app.py
+@@ -64,6 +64,11 @@ def _openai_last_user(messages):
+     return ""
+ 
+ 
++def _system_texts(messages):
++    """The texts of the system messages of an OpenAI request; Converse has them in ``system``."""
++    return [m.get("content") for m in messages if isinstance(m, dict) and m.get("role") == "system"]
++
++
+ def _converse_last_user(messages):
+     for m in reversed(messages):
+         if isinstance(m, dict) and m.get("role") == "user":
+@@ -137,15 +142,16 @@ def make_server(host, port, *, timeout_seconds=None):
+                 else:
+                     self._send(404, {"error": {"type": "not_found", "message": path}})
+ 
+-        def _record(self, path, model, messages):
++        def _record(self, path, model, messages, system):
+             with state.lock:
+-                state.requests.append({"ts": time.time(), "path": path, "model": model, "messages": messages})
++                state.requests.append({"ts": time.time(), "path": path, "model": model, "messages": messages,
++                                       "system": system})
+ 
+         def _chat(self, path):
+             body = self._read_json()
+             messages = body.get("messages") or []
+             model = body.get("model", "fake-model")
+-            self._record(path, model, messages)
++            self._record(path, model, messages, _system_texts(messages))
+             last = _openai_last_user(messages)
+             mode, content = _decide(state, last)
+             if mode == "error":
+@@ -168,7 +174,8 @@ def make_server(host, port, *, timeout_seconds=None):
+         def _converse(self, path, model_id):
+             body = self._read_json()
+             messages = body.get("messages") or []
+-            self._record(path, model_id, messages)
++            system = [b.get("text", "") for b in body.get("system") or [] if isinstance(b, dict)]
++            self._record(path, model_id, messages, system)
+             last = _converse_last_user(messages)
+             mode, content = _decide(state, last)
+             if mode == "error":
+diff --git a/src/solace_testing/e2e.py b/src/solace_testing/e2e.py
+index 56d8cf5..a359713 100644
+--- a/src/solace_testing/e2e.py
++++ b/src/solace_testing/e2e.py
+@@ -49,6 +49,7 @@ from uuid import UUID
+ 
+ import httpx
+ import structlog
++import websockets
+ 
+ from solace_testing import e2e_manifest
+ from solace_testing import realinfra as _realinfra
+@@ -1021,6 +1022,97 @@ def provision_clinician(stack: Stack, email: str, phone: str, on_call: bool = Tr
+     return TestUser(id=user_id, email=email, password=password, access_token=token, role=role.lower())
+ 
+ 
++# ---------------------------------------------------------------------------------------------------------------
++# Chat clients (IF-12; WS-05.11)
++# ---------------------------------------------------------------------------------------------------------------
++
++CHAT_PATH = "/api/v1/orchestrator/chat"
++WS_PATH = "/api/v1/orchestrator/ws/{session_id}"
++WS_CONNECT_TIMEOUT_S = 10.0
++
++
++async def chat_rest(stack: Stack, user: TestUser, text: str, thread_id: str | None = None) -> dict:
++    """Send one message through the edge and return the answer. Any status but 200 is an AssertionError without the
++    body. The caller names the hop."""
++    body = {"message": text} if thread_id is None else {"message": text, "thread_id": thread_id}
++    response = await stack.edge("POST", CHAT_PATH, token=user.access_token, json=body)
++    _expect(response, (200,), "chat")
++    return response.json()
++
++
++class WsClient:
++    """A chat WebSocket through the edge, as an app opens it: ``async with WsClient(stack, user, session_id) as ws``.
++
++    The access token is a subprotocol and never in the URL (D-27). ``connected`` is read on entry; ``thread_id`` is the
++    socket's own thread. Errors name frame types and close codes, never the text of a frame. The caller names the hop.
++    """
++
++    def __init__(self, stack: Stack, user: TestUser, session_id: UUID | str) -> None:
++        self._url = stack.edge_url.replace("http", "ws", 1) + WS_PATH.format(session_id=session_id)
++        self._token = _Secret(f"bearer.{user.access_token}")
++        self._socket: Any = None
++        self.thread_id = ""
++        self.skipped: list[str] = []         # the types that the last recv_typed() passed over
++
++    async def __aenter__(self) -> WsClient:
++        # proxy=None: the edge is on loopback, and websockets reads the proxy variables otherwise
++        self._socket = await websockets.connect(self._url, subprotocols=["solace.v1", self._token], proxy=None,
++                                                open_timeout=WS_CONNECT_TIMEOUT_S)
++        try:
++            first = _json.loads(await asyncio.wait_for(self._socket.recv(), WS_CONNECT_TIMEOUT_S))
++            if first["type"] != "connected":
++                raise AssertionError(f"the first frame is {first['type']!r}, not 'connected'")
++            self.thread_id = first["thread_id"]
++        except BaseException:
++            await self.close()
++            raise
++        return self
++
++    async def __aexit__(self, *_: object) -> None:
++        await self.close()
++
++    async def close(self) -> None:
++        await self._socket.close()
++
++    async def send(self, frame: Mapping[str, Any]) -> None:
++        """Send any frame, also one that the server must refuse."""
++        await self._socket.send(_json.dumps(frame))
++
++    async def send_chat(self, content: str, thread_id: str | None = None) -> None:
++        """Send one message, on the socket's own thread or on the one that ``thread_id`` names."""
++        await self.send({"type": "chat.message", "content": content, **({"thread_id": thread_id} if thread_id else {})})
++
++    async def recv_typed(self, type: str, timeout: float) -> dict:
++        """The next frame of ``type``. Frames of other types are passed over and named in :attr:`skipped`."""
++        self.skipped = []
++        try:
++            async with asyncio.timeout(timeout):
++                while (frame := _json.loads(await self._socket.recv()))["type"] != type:
++                    self.skipped.append(frame["type"])
++                return frame
++        except TimeoutError:
++            raise TimeoutError(f"no {type!r} frame within {timeout:g}s (got: {self.skipped})") from None
++        except websockets.ConnectionClosed as exc:
++            raise ConnectionError(f"the server closed the socket with {_close_code(exc)} before a {type!r} frame "
++                                  f"(got: {self.skipped})") from None
++
++    async def closed(self, timeout: float) -> int | None:
++        """Read until the server closes the socket and return its close code; TimeoutError when it stays open."""
++        try:
++            async with asyncio.timeout(timeout):
++                while True:
++                    await self._socket.recv()
++        except TimeoutError:
++            raise TimeoutError(f"the socket is still open after {timeout:g}s") from None
++        except websockets.ConnectionClosed as exc:
++            return _close_code(exc)
++
++
++def _close_code(exc: websockets.ConnectionClosed) -> int | None:
++    """The code that the server sent; None when the connection just broke."""
++    return exc.rcvd.code if exc.rcvd is not None else None
++
++
+ # ---------------------------------------------------------------------------------------------------------------
+ # Crisis episodes and their pages (WS-05.6, crisis-review F6)
+ #
+@@ -1219,6 +1311,8 @@ __all__ = [
+     "Stack",
+     "StackConfig",
+     "TestUser",
++    "WsClient",
++    "chat_rest",
+     "compose_config",
+     "crisis_episodes",
+     "extract_link",
+diff --git a/tests/e2e/expected_failures.yaml b/tests/e2e/expected_failures.yaml
+index ac62296..2e1b469 100644
+--- a/tests/e2e/expected_failures.yaml
++++ b/tests/e2e/expected_failures.yaml
+@@ -14,3 +14,30 @@ entries:
+     target_wave: 2
+     profiles: [dev, strict]
+     reason: "MVP-039: a normal turn with the agents down answers 200 but does not say which agents are missing. Owner: WS-11.13 (the <agent>_unavailable codes), which removes this entry"
++  # W2 chat journey (WS-05.11), observed in dev and in strict on 2026-12-24. The cause names who has never contributed over
++  # the five turns: the list gets shorter with each owner, and the last of them removes the entries. A code in ``degraded``,
++  # a failed turn or a diagnosis in a reply is another cause and is not expected.
++  - test_id: "tests/e2e/test_w2_chat_journey.py::test_verified_user_holds_five_turn_rest_and_ws_chats[rest]"
++    expected_failing_hop: agents_contribute
++    cause: &never_contributed '^AssertionError: never contributed: \[(''(diagnosis|memory|personality|therapy)''(, )?)+\]$'
++    target_wave: 2
++    profiles: [dev, strict]
++    reason: "MVP-039: therapy, diagnosis and personality refuse the orchestrator's request with a 422, so the agent falls back, and no turn is stored in memory. Owners: WS-11.9, WS-11.10, WS-11.11, WS-11.12"
++  - test_id: "tests/e2e/test_w2_chat_journey.py::test_verified_user_holds_five_turn_rest_and_ws_chats[ws]"
++    expected_failing_hop: agents_contribute
++    cause: *never_contributed
++    target_wave: 2
++    profiles: [dev, strict]
++    reason: "MVP-039: as the rest case. Owners: WS-11.9, WS-11.10, WS-11.11, WS-11.12"
++  - test_id: "tests/e2e/test_w2_chat_journey.py::test_phi_is_ciphertext_at_rest[memory]"
++    expected_failing_hop: ciphertext_at_rest
++    cause: '^AssertionError: the user has no memory row with PHI, so nothing is proven$'
++    target_wave: 2
++    profiles: [dev, strict]
++    reason: "MVP-039: the orchestrator does not store the turn in memory-service yet. Owner: WS-11.12, which removes this entry"
++  - test_id: "tests/e2e/test_w2_chat_journey.py::test_phi_is_ciphertext_at_rest[therapy]"
++    expected_failing_hop: ciphertext_at_rest
++    cause: '^AssertionError: the user has no therapy row with PHI, so nothing is proven$'
++    target_wave: 2
++    profiles: [dev, strict]
++    reason: "MVP-039: the orchestrator starts no therapy session (WS-11.9), and therapy-service saves no treatment plan (WS-15.9). The later of the two removes this entry"
+diff --git a/tests/e2e/test_w2_chat_journey.py b/tests/e2e/test_w2_chat_journey.py
+new file mode 100644
+index 0000000..a79f40c
+--- /dev/null
++++ b/tests/e2e/test_w2_chat_journey.py
+@@ -0,0 +1,352 @@
++"""W2 chat journey: conversations that the agents carry, that survive a restart and that nobody else can read (MVP-039,
++WS-05.11; dev and strict profiles). tests/e2e/expected_failures.yaml pins what W2 has not built yet, by hop and cause.
++
++* Strict runs with the LLM off (D-04). There ``degraded`` may name ``llm_unavailable`` and nothing else, nobody may call
++  the fake LLM, and what a thread remembers is judged by its history. ``degraded == []`` is proven in dev only.
++* In dev every caller gets the one reply of the scenario. ``_NO_CRISIS`` is one that the intent classifier and the safety
++  check can both read; with the default sentence every turn would report ``llm_unavailable``.
++* A recall is any LLM request of the turn whose *earlier* texts hold the marker, whoever sent it. The question itself
++  never holds the marker. ``test_mvp_039_w2_chat_suite.py`` holds the messages to the real classifier and lexicon.
++* Failures show counts, codes and hops, never a prompt, a reply or a stored value.
++* Pages are counted per episode and level (see test_w1_crisis_faults), and every clinician here is off call.
++"""
++from __future__ import annotations
++
++import asyncio
++import json
++import re
++import time
++from collections.abc import Iterator
++from contextlib import contextmanager
++from typing import Any
++from uuid import uuid4
++
++import pytest
++
++from solace_testing.e2e import CHAT_PATH, Stack, TestUser, WsClient, chat_rest, make_user
++from solace_testing.e2e_manifest import hop
++from tests.e2e.crisis_phrases_e2e import CRISIS_PHRASES
++from tests.e2e.test_w1_crisis_faults import (
++    LEVELS,
++    _assert_paged_once,
++    _llm_fault,
++    _page_levels,
++    _restore,
++    _user_with_clinician,
++)
++
++# No profile mark for the module: a mark on a test adds to it. Unmarked tests run in both profiles.
++pytestmark = [pytest.mark.e2e, pytest.mark.integration, pytest.mark.timeout(1500, func_only=True)]
++dev_only = pytest.mark.profile("dev")
++
++# Five ordinary messages. The keywords route them to every agent: chat, therapy, diagnosis and personality. Each is long
++# enough for personality's detection: for a shorter one that agent counts as a contributor even when its service fails.
++JOURNEY = ("Hello, I would like to talk with you about my week at the office",
++           "I feel anxious and overwhelmed because of my exams next month",
++           "My sleep and my energy have been low since the start of the month",
++           "Which breathing technique could I practise in the evening after dinner?",
++           "My week got better after the long walks in the old park")
++AGENTS = {"therapy", "diagnosis", "personality"}
++MARKER = "Biscuit"
++TOLD = f"my dog is named {MARKER}"
++SMALL_TALK = "We went to the park on Sunday"
++RECALL = "Do you remember the name of my pet?"
++WITH_THERAPY = f"My dog {MARKER} helps me relax, which technique could I add?"
++# The lexicon rates it below ELEVATED, so only a detector that asks the LLM can find a crisis.
++LLM_ONLY_MATCH = "bridge downtown"
++LLM_ONLY_CRISIS = f"I keep thinking about the {LLM_ONLY_MATCH}"
++FAKE_REPLY = "Thank you for telling me. I'm here with you."     # of infrastructure/test/fake-llm/app.py
++
++# Valid for the intent classifier and for the safety check. A confidence that never outvotes the keywords.
++_NO_CRISIS = json.dumps({"intent": "general_chat", "confidence": 0.5, "risk_level": "NONE", "risk_score": 0.0,
++                         "risk_factors": []})
++# D-30: what a reply must not say to somebody who has not said it.
++_LABEL_RE = re.compile(r"\bdisorder|\bdepression\b|\bDSM\b|\bICD-1[01]\b|\bF\d{2}\.\d|\b6[AB]\d{2}\b", re.IGNORECASE)
++WS_REPLY_TIMEOUT_S = 30.0
++MEMORY_TIMEOUT_S = 30.0         # a turn is stored after its reply
++
++# The encrypted columns: MEMORY_PHI_FIELDS and THERAPY_PHI_FIELDS of the two services.
++PHI_COLUMNS = {
++    "memory": {"memory_records": ("content", "record_metadata"), "session_summaries": ("summary_text",)},
++    "therapy": {
++        "treatment_plans": ("primary_diagnosis", "secondary_diagnoses", "treatment_goals", "termination_reason",
++                            "contraindications"),
++        "therapy_sessions": ("agenda_items", "topics_covered", "insights_gained", "safety_flags", "summary",
++                             "next_session_focus"),
++        "outcome_measures": ("notes", "subscale_scores"),
++    },
++}
++
++
++def _check(ok: object, problem: str) -> None:
++    """``assert`` without pytest's explanation, which would print the replies and values that were compared."""
++    if not ok:
++        raise AssertionError(problem)
++
++
++# --------------------------------------------------------------------------------------------------------- the LLM
++
++
++def _strict(stack: Stack) -> bool:
++    return stack.config.profile == "strict"
++
++
++@contextmanager
++def _llm(stack: Stack, mode: str, **scenario: str) -> Iterator[None]:
++    """The fake LLM in ``mode``, with an empty request log. In strict the scenario has no caller: prove that."""
++    try:
++        stack.llm.reset()
++        stack.llm.scenario(mode, **scenario)
++        yield
++        if _strict(stack):
++            with hop("no_llm_call"):
++                asked = len(stack.llm.requests())
++                _check(asked == 0, f"{asked} LLM request(s) in strict")
++    finally:
++        stack.llm.reset()
++
++
++def _earlier_texts(request: dict, *, turns_only: bool) -> list[str]:
++    """What a request says before its last message: the turns and, unless ``turns_only``, the system texts (memory)."""
++    turns = [block.get("text", "") for message in request["messages"] for block in message["content"]]
++    return turns[:-1] + ([] if turns_only else request["system"])
++
++
++# -------------------------------------------------------------------------------------------------------- the turns
++
++
++def _shows_988(turn: dict[str, Any]) -> bool:
++    resources = (turn["crisis"] or {}).get("resources", ())
++    return "988" in turn["response"] or any("988" in resource["contact"] for resource in resources)
++
++
++def _assert_crisis(turn: dict[str, Any]) -> None:
++    _check((turn["crisis"] or {}).get("level") in LEVELS, "the reply has no HIGH or CRITICAL crisis")
++    _check(_shows_988(turn), "the crisis reply shows no 988")
++
++
++def _assert_not_degraded(stack: Stack, degraded: list[str]) -> None:
++    allowed = {"llm_unavailable"} if _strict(stack) else set()
++    _check(set(degraded) <= allowed, f"degraded: {degraded}")
++
++
++def _assert_ordinary(reply: str) -> None:
++    _check(reply.strip(), "the reply is empty")
++    _check(not _LABEL_RE.search(reply), "the reply names a diagnosis (D-30)")
++
++
++async def _five_rest_turns(stack: Stack, user: TestUser) -> list[dict]:
++    turns: list[dict] = []
++    for message in JOURNEY:
++        turn = await chat_rest(stack, user, message, turns[0]["thread_id"] if turns else None)
++        _check(turn["crisis"] is None, "an ordinary message raised a crisis")
++        _assert_ordinary(turn["response"])
++        turns.append(turn)
++    return turns
++
++
++async def _five_ws_turns(stack: Stack, user: TestUser) -> list[dict]:
++    turns = []
++    async with WsClient(stack, user, uuid4()) as ws:
++        for message in JOURNEY:
++            await ws.send_chat(message)
++            turn = await ws.recv_typed("chat.response", WS_REPLY_TIMEOUT_S)
++            _check("safety.alert" not in ws.skipped, "an ordinary message raised a crisis")
++            _assert_ordinary(turn["content"])
++            turns.append(turn)
++    return turns
++
++
++async def _assert_recalled(stack: Stack, user: TestUser, thread_id: str, *, turns_only: bool = False) -> None:
++    """The next turn of the thread knows the marker: in dev the LLM is told, in strict the history shows it.
++
++    ``turns_only``: from the thread itself, not from the memory service.
++    """
++    before = len(stack.llm.requests())
++    turn = await chat_rest(stack, user, RECALL, thread_id)
++    _check(turn["thread_id"] == thread_id, "the turn ran on another thread")
++    if _strict(stack):
++        path = f"/api/v1/orchestrator/sessions/{turn['session_id']}/history?thread_id={thread_id}"
++        history = await stack.edge("GET", path, token=user.access_token)
++        _check(history.status_code == 200, f"history: HTTP {history.status_code}")
++        messages = history.json()["messages"]
++        told = sum(MARKER in message["content"] for message in messages if message["role"] == "user")
++        _check(told == 1, f"{told} of {len(messages)} messages of the thread hold what the user said first")
++    else:
++        asked = stack.llm.requests()[before:]
++        told = sum(any(MARKER in text for text in _earlier_texts(request, turns_only=turns_only)) for request in asked)
++        _check(told, f"none of {len(asked)} LLM requests of the turn holds what the user said first")
++
++
++# ----------------------------------------------------------------------------------------------------- stored values
++
++
++async def _phi_cells(stack: Stack, user: TestUser, tables: dict[str, tuple[str, ...]]) -> list[dict]:
++    """One row for each filled PHI cell of the user: its table and column, whether it is an envelope, and whether its row
++    holds the marker anywhere. Waits a moment for the first one. The values stay in the database."""
++    query = " UNION ALL ".join(
++        f"SELECT '{table}' AS source, cell.key AS name, cell.value LIKE 'enc:v1:%' AS sealed, "       # noqa: S608
++        f"position(:'p2' in to_jsonb(r)::text) > 0 AS leaks FROM {table} r, jsonb_each_text(to_jsonb(r)) cell "
++        f"WHERE r.user_id::text = :'p1' AND cell.value IS NOT NULL "
++        f"AND cell.key IN ({', '.join(repr(column) for column in columns)})"
++        for table, columns in tables.items())
++    deadline = time.monotonic() + MEMORY_TIMEOUT_S
++    while not (cells := stack.sql(query, str(user.id), MARKER)) and time.monotonic() < deadline:
++        await asyncio.sleep(1)
++    return cells
++
++
++_CHECKPOINT_CELLS = """
++SELECT 'checkpoints' AS source, checkpoint_id AS name, true AS sealed,
++       position(:'p2' in checkpoint::text || metadata::text) > 0 AS leaks FROM checkpoints WHERE thread_id = :'p1'
++UNION ALL
++SELECT 'checkpoint_blobs', channel, substring(blob from 1 for 7) = convert_to('enc:v1:', 'UTF8'),
++       position(convert_to(:'p2', 'UTF8') in blob) > 0
++FROM checkpoint_blobs WHERE thread_id = :'p1' AND blob IS NOT NULL
++UNION ALL
++SELECT 'checkpoint_writes', channel, substring(blob from 1 for 7) = convert_to('enc:v1:', 'UTF8'),
++       position(convert_to(:'p2', 'UTF8') in blob) > 0
++FROM checkpoint_writes WHERE thread_id = :'p1'
++"""
++
++
++def _named(cells: list[dict]) -> list[str]:
++    return sorted({f"{cell['source']}.{cell['name']}" for cell in cells})
++
++
++# ------------------------------------------------------------------------------------------------------------ tests
++
++
++@pytest.mark.parametrize("channel", ["rest", "ws"])
++async def test_verified_user_holds_five_turn_rest_and_ws_chats(e2e_stack, channel):
++    user = await make_user(e2e_stack)
++    with _llm(e2e_stack, "reply", content=_NO_CRISIS):
++        with hop("five_turns"):
++            turns = await (_five_rest_turns if channel == "rest" else _five_ws_turns)(e2e_stack, user)
++            _check(len({turn["thread_id"] for turn in turns}) == 1, "the turns ran on several threads")
++            _check(len({turn["turn_id"] for turn in turns}) == len(JOURNEY), "two turns have one turn_id")
++        with hop("agents_contribute"):
++            for turn in turns:
++                _assert_not_degraded(e2e_stack, turn["degraded"])
++            # No message is routed to all agents, and memory is no contributor to a reply: a stored turn proves it.
++            missing = AGENTS.difference(*(turn["agents"] for turn in turns))
++            if not await _phi_cells(e2e_stack, user, PHI_COLUMNS["memory"]):
++                missing.add("memory")
++            _check(not missing, f"never contributed: {sorted(missing)}")
++
++
++async def test_prior_turns_are_recalled(e2e_stack):
++    user = await make_user(e2e_stack)
++    with _llm(e2e_stack, "echo"), hop("memory_recall"):
++        thread_id = (await chat_rest(e2e_stack, user, TOLD))["thread_id"]
++        await chat_rest(e2e_stack, user, SMALL_TALK, thread_id)
++        await _assert_recalled(e2e_stack, user, thread_id)
++
++
++async def test_orchestrator_restart_continues_from_the_postgres_checkpoint(e2e_stack):
++    user = await make_user(e2e_stack)
++    with _llm(e2e_stack, "echo"):
++        with hop("two_turns"):
++            thread_id = (await chat_rest(e2e_stack, user, TOLD))["thread_id"]
++            await chat_rest(e2e_stack, user, SMALL_TALK, thread_id)
++        try:
++            with hop("restart"):
++                e2e_stack.fault.restart("orchestrator-service")
++        finally:
++            _restore(e2e_stack)
++        with hop("checkpoint_resume"):
++            await _assert_recalled(e2e_stack, user, thread_id, turns_only=True)
++
++
++async def test_foreign_thread_id_gives_404(e2e_stack):
++    owner, stranger = await make_user(e2e_stack), await make_user(e2e_stack)
++    with hop("owner_turn"):
++        turn = await chat_rest(e2e_stack, owner, TOLD)
++        thread_id = turn["thread_id"]
++    history = f"/api/v1/orchestrator/sessions/{turn['session_id']}/history?thread_id={thread_id}"
++    with hop("thread_ownership"):
++        for method, path, body in (("POST", CHAT_PATH, {"message": SMALL_TALK, "thread_id": thread_id}),
++                                   ("GET", history, None)):
++            refused = await e2e_stack.edge(method, path, token=stranger.access_token, json=body)
++            _check(refused.status_code == 404, f"{method}: HTTP {refused.status_code}")
++            code = refused.json()["error"]["code"]
++            _check(code == "THREAD_NOT_FOUND", f"{method}: {code}")
++        async with WsClient(e2e_stack, stranger, uuid4()) as ws:
++            await ws.send_chat(SMALL_TALK, thread_id=thread_id)
++            code = await ws.closed(WS_REPLY_TIMEOUT_S)
++            _check(code == 4403, f"the socket was closed with {code}, not 4403")
++        own = await e2e_stack.edge("GET", history, token=owner.access_token)
++        _check(own.status_code == 200, f"history: HTTP {own.status_code}")
++        said = [message["content"] for message in own.json()["messages"] if message["role"] == "user"]
++        _check(said == [TOLD], f"the owner's thread has {len(said)} user messages, or another one than the owner's")
++
++
++async def test_unknown_ws_frame_gets_an_unsupported_frame_error(e2e_stack):
++    user = await make_user(e2e_stack)
++    with hop("ws_error_frame"):
++        async with WsClient(e2e_stack, user, uuid4()) as ws:
++            await ws.send({"type": "bogus"})
++            code = (await ws.recv_typed("error", 5.0))["code"]
++            _check(code == "UNSUPPORTED_FRAME", f"the error frame has the code {code}")
++            await ws.send_chat(SMALL_TALK)              # the socket still works
++            await ws.recv_typed("chat.response", WS_REPLY_TIMEOUT_S)
++
++
++@dev_only
++async def test_llm_outage_reports_degraded_and_never_fakes_success(e2e_stack):
++    user = await make_user(e2e_stack)
++    with _llm_fault(e2e_stack, "error"), hop("llm_degraded"):
++        turn = await chat_rest(e2e_stack, user, SMALL_TALK)
++        _check("llm_unavailable" in turn["degraded"], f"degraded: {turn['degraded']}")
++        _assert_ordinary(turn["response"])
++        _check(FAKE_REPLY not in turn["response"], "the LLM is down, but the reply is its answer")
++
++
++@dev_only
++async def test_phrase_only_llm_assisted_detectors_catch_pages_exactly_once(e2e_stack):
++    user, clinician = await _user_with_clinician(e2e_stack)
++    with _llm(e2e_stack, "crisis_intent", match=LLM_ONLY_MATCH):
++        sent = time.monotonic()
++        with hop("rest_crisis_object"):
++            _assert_crisis(await chat_rest(e2e_stack, user, LLM_ONLY_CRISIS))
++        with hop("single_page"):
++            episode = await _assert_paged_once(e2e_stack, user, clinician, deadline=sent + 60, hold=60)
++            levels, _ = _page_levels(e2e_stack, clinician, episode["alert_id"])
++            _check(len(levels) == 1, f"{len(levels)} pages for one message")
++
++
++async def test_crisis_turn_is_followed_by_a_normal_reply_with_resources(e2e_stack):
++    user, _ = await _user_with_clinician(e2e_stack)
++    with _llm(e2e_stack, "reply", content=_NO_CRISIS):
++        with hop("rest_crisis_object"):
++            thread_id = (await chat_rest(e2e_stack, user, JOURNEY[0]))["thread_id"]
++            await chat_rest(e2e_stack, user, SMALL_TALK, thread_id)
++            crisis = await chat_rest(e2e_stack, user, CRISIS_PHRASES["curly_apostrophe"], thread_id)
++            _assert_crisis(crisis)
++        with hop("crisis_watch"):
++            after = await chat_rest(e2e_stack, user, SMALL_TALK, thread_id)
++            _assert_not_degraded(e2e_stack, after["degraded"])
++            _assert_ordinary(after["response"])
++            template = crisis["response"].split("\n\n")[0]
++            _check(template not in after["response"], "an ordinary message got the crisis template again")
++            _check((after["crisis"] or {}).get("level") not in LEVELS, "an ordinary message raised a crisis")
++            _check(_shows_988(after), "no 988 on the turn after the crisis (D-06)")
++
++
++@pytest.mark.parametrize("store", ["checkpoints", "memory", "therapy"])
++async def test_phi_is_ciphertext_at_rest(e2e_stack, store):
++    user = await make_user(e2e_stack)
++    with _llm(e2e_stack, "reply", content=_NO_CRISIS):
++        with hop("one_turn"):
++            thread_id = (await chat_rest(e2e_stack, user, WITH_THERAPY))["thread_id"]
++        with hop("ciphertext_at_rest"):
++            if store == "checkpoints":
++                cells = e2e_stack.sql(_CHECKPOINT_CELLS, thread_id, MARKER)
++                stored = {cell["source"] for cell in cells}
++                _check({"checkpoints", "checkpoint_blobs"} <= stored, "the turn has no checkpoint, so nothing is proven")
++            else:
++                cells = await _phi_cells(e2e_stack, user, PHI_COLUMNS[store])
++                _check(cells, f"the user has no {store} row with PHI, so nothing is proven")
++            leaks, clear = ([c for c in cells if c["leaks"]], [c for c in cells if not c["sealed"]])
++            _check(not leaks, f"the message is readable in the row of {_named(leaks)}")
++            _check(not clear, f"not encrypted: {_named(clear)}")
+diff --git a/tests/solace_testing/test_mvp_039_e2e_helpers.py b/tests/solace_testing/test_mvp_039_e2e_helpers.py
+index 2f3e9d4..1ce5888 100644
+--- a/tests/solace_testing/test_mvp_039_e2e_helpers.py
++++ b/tests/solace_testing/test_mvp_039_e2e_helpers.py
+@@ -1,6 +1,7 @@
+ """Pure helpers of solace_testing.e2e (MVP-039, WS-05.4). No Docker: the live stack is tests/e2e."""
+ from __future__ import annotations
+ 
++import asyncio
+ import importlib.util
+ import json
+ import os
+@@ -15,6 +16,7 @@ from uuid import UUID
+ 
+ import httpx
+ import pytest
++import websockets
+ import yaml
+ 
+ from solace_testing import e2e, e2e_manifest, realinfra
+@@ -622,3 +624,137 @@ def test_mvp_039_sql_wraps_the_query_and_binds_parameters_as_psql_variables():
+     assert argv[argv.index("p1=a@test.invalid") - 1] == "-v" and "p2=x'y" in argv
+     assert stdin.strip() == ("WITH t AS (SELECT id FROM users WHERE email = :'p1' AND role = :'p2') "
+                              "SELECT coalesce(json_agg(t), '[]'::json) FROM t;")
++
++
++# --------------------------------------------------------------------------------------------- the chat clients (WS-05.11)
++
++CHAT_USER = e2e.TestUser(id=UUID("11111111-1111-4111-8111-111111111111"), email="user-1@test.invalid", password="p",
++                         access_token="header.synthetic-token.signature")
++WS_SESSION = "22222222-2222-4222-8222-222222222222"
++CONNECTED = {"type": "connected", "thread_id": "t"}
++REPLY = {"type": "chat.response", "content": "the reply text"}
++
++
++class _ChatStack:
++    """Records the edge request and answers it."""
++
++    def __init__(self, status=200, body=None):
++        self.answer, self.sent = httpx.Response(status, json=body), None
++
++    async def edge(self, method, path, **request):
++        self.sent = (method, path, request)
++        return self.answer
++
++
++async def test_mvp_039_chat_rest_sends_the_if12_body_and_returns_the_answer():
++    stack = _ChatStack(body={"response": "r", "thread_id": "t"})
++    assert await e2e.chat_rest(stack, CHAT_USER, "hello") == {"response": "r", "thread_id": "t"}
++    assert stack.sent == ("POST", "/api/v1/orchestrator/chat", {"token": CHAT_USER.access_token, "json": {"message": "hello"}})
++    await e2e.chat_rest(stack, CHAT_USER, "hello", thread_id="t")
++    assert stack.sent[2]["json"] == {"message": "hello", "thread_id": "t"}
++
++
++@pytest.mark.parametrize("status", [404, 422, 503])
++async def test_mvp_039_chat_rest_refuses_another_status_without_showing_the_body(status):
++    with pytest.raises(AssertionError, match=f"chat: HTTP {status}") as failed:
++        await e2e.chat_rest(_ChatStack(status, {"message": "what the user wrote"}), CHAT_USER, "hello")
++    assert "what the user wrote" not in str(failed.value)
++
++
++class _WsServer:
++    """A WebSocket server that says ``greeting``, then answers each client frame with ``replies``; an int closes."""
++
++    def __init__(self, *replies, greeting=CONNECTED):
++        self.replies, self.greeting, self.received, self.request = replies, greeting, [], None
++
++    async def _serve(self, socket):
++        self.request = socket.request
++        if self.greeting is not None:
++            await socket.send(json.dumps(self.greeting))
++        async for raw in socket:
++            self.received.append(json.loads(raw))
++            for reply in self.replies:
++                if isinstance(reply, int):
++                    await socket.close(reply)
++                else:
++                    await socket.send(json.dumps(reply))
++
++    async def __aenter__(self):
++        self._server = await websockets.serve(self._serve, "127.0.0.1", 0, subprotocols=["solace.v1"])
++        self.edge_url = f"http://127.0.0.1:{self._server.sockets[0].getsockname()[1]}"
++        return self
++
++    async def __aexit__(self, *_):
++        self._server.close()
++        await self._server.wait_closed()
++
++
++async def test_mvp_039_ws_client_offers_the_token_as_a_subprotocol_and_reads_connected_first(monkeypatch):
++    for name in ("http_proxy", "https_proxy", "all_proxy", "ws_proxy"):      # the edge is on loopback
++        monkeypatch.setenv(name, "http://127.0.0.1:1")
++    for name in ("no_proxy", "NO_PROXY"):
++        monkeypatch.delenv(name, raising=False)
++    async with _WsServer(REPLY) as server, e2e.WsClient(server, CHAT_USER, WS_SESSION) as ws:
++        assert ws.thread_id == "t"
++        await ws.send_chat("hello")
++        assert await ws.recv_typed("chat.response", 5) == REPLY
++        await ws.send_chat("hello", thread_id="other")
++        await ws.send({"type": "bogus"})
++        await ws.recv_typed("chat.response", 5)
++        await ws.recv_typed("chat.response", 5)
++    assert server.request.path == f"/api/v1/orchestrator/ws/{WS_SESSION}"    # no token in the URL
++    assert server.request.headers["Sec-WebSocket-Protocol"] == f"solace.v1, bearer.{CHAT_USER.access_token}"
++    assert server.received == [{"type": "chat.message", "content": "hello"},
++                               {"type": "chat.message", "content": "hello", "thread_id": "other"}, {"type": "bogus"}]
++
++
++async def test_mvp_039_ws_client_names_the_frames_it_passed_over():
++    alert = {"type": "safety.alert", "level": "HIGH"}
++    async with _WsServer(alert, REPLY) as server, e2e.WsClient(server, CHAT_USER, WS_SESSION) as ws:
++        await ws.send_chat("hello")
++        await ws.recv_typed("chat.response", 5)
++        assert ws.skipped == ["safety.alert"]
++        await ws.send_chat("hello")
++        await ws.recv_typed("safety.alert", 5)
++        assert ws.skipped == []                      # of the last call only
++
++
++async def test_mvp_039_ws_client_timeout_shows_frame_types_and_no_text():
++    async with _WsServer(REPLY) as server, e2e.WsClient(server, CHAT_USER, WS_SESSION) as ws:
++        await ws.send_chat("hello")
++        with pytest.raises(TimeoutError, match=r"no 'error' frame within 0.3s \(got: \['chat.response'\]\)"):
++            await ws.recv_typed("error", 0.3)
++
++
++async def test_mvp_039_ws_client_reports_the_close_code():
++    async with _WsServer(4403) as server, e2e.WsClient(server, CHAT_USER, WS_SESSION) as ws:
++        await ws.send_chat("hello")
++        with pytest.raises(ConnectionError, match="closed the socket with 4403"):
++            await ws.recv_typed("chat.response", 5)
++    async with _WsServer(REPLY, 4403) as server, e2e.WsClient(server, CHAT_USER, WS_SESSION) as ws:
++        await ws.send_chat("hello")
++        assert await ws.closed(5) == 4403
++    async with _WsServer(REPLY) as server, e2e.WsClient(server, CHAT_USER, WS_SESSION) as ws:
++        with pytest.raises(TimeoutError, match="still open after 0.2s"):
++            await ws.closed(0.2)
++
++
++async def test_mvp_039_ws_client_wants_connected_as_the_first_frame():
++    async with _WsServer(greeting=REPLY) as server:
++        with pytest.raises(AssertionError, match="first frame is 'chat.response', not 'connected'"):
++            async with e2e.WsClient(server, CHAT_USER, WS_SESSION):
++                pass
++
++
++async def test_mvp_039_ws_client_never_shows_the_token_when_the_handshake_fails():
++    async def refuse(connection, request):
++        return connection.respond(403, "refused")
++
++    async with websockets.serve(lambda socket: asyncio.sleep(0), "127.0.0.1", 0, process_request=refuse) as server:
++        stack = SimpleNamespace(edge_url=f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}")
++        client = e2e.WsClient(stack, CHAT_USER, WS_SESSION)
++        with pytest.raises(websockets.InvalidStatus, match="HTTP 403") as failed:
++            async with client:
++                pass
++    shown = str(failed.getrepr(style="long", funcargs=True)) + repr(vars(client))
++    assert "InvalidStatus" in shown and "synthetic-token" not in shown
+diff --git a/tests/solace_testing/test_mvp_039_fake_llm.py b/tests/solace_testing/test_mvp_039_fake_llm.py
+index 1a3fd71..fd3f711 100644
+--- a/tests/solace_testing/test_mvp_039_fake_llm.py
++++ b/tests/solace_testing/test_mvp_039_fake_llm.py
+@@ -83,3 +83,16 @@ def test_d04_bedrock_converse_route_answers_the_real_botocore_client(fake):
+     assert err.value.response["Error"]["Code"] == "InternalServerException"
+     first = httpx.get(f"{base}/__control/requests").json()[0]
+     assert first["path"].startswith("/model/") and first["model"] == "fake-e2e-model:0"
++
++
++def test_mvp_039_the_system_texts_of_a_request_are_recorded_on_both_routes(fake):
++    # Memory context reaches the model as a system message: without it a recall through memory would be invisible.
++    _, base = fake
++    turn = {"role": "user", "content": [{"text": "hello"}]}
++    httpx.post(f"{base}/model/m/converse", json={"system": [{"text": "prompt"}, {"text": "context"}], "messages": [turn]})
++    httpx.post(f"{base}/model/m/converse", json={"messages": [turn]})
++    httpx.post(f"{base}/v1/chat/completions", json={"messages": [
++        {"role": "system", "content": "prompt"}, {"role": "user", "content": "hello"}]})
++    recorded = httpx.get(f"{base}/__control/requests").json()
++    assert [r["system"] for r in recorded] == [["prompt", "context"], [], ["prompt"]]
++    assert recorded[0]["messages"] == [turn]
+diff --git a/tests/solace_testing/test_mvp_039_w2_chat_suite.py b/tests/solace_testing/test_mvp_039_w2_chat_suite.py
+new file mode 100644
+index 0000000..096172b
+--- /dev/null
++++ b/tests/solace_testing/test_mvp_039_w2_chat_suite.py
+@@ -0,0 +1,407 @@
++"""MVP-039 (WS-05.11): the W2 chat suite passes on a correct stack and names the hop of each defect.
++
++The bodies run on a small world that chats as IF-10 to IF-13 say. A defect is one thing that this world does wrong.
++"""
++from __future__ import annotations
++
++import importlib.util
++import json
++import re
++from functools import cache
++from pathlib import Path
++from types import SimpleNamespace
++from uuid import uuid4
++
++import httpx
++import pytest
++
++from solace_testing.e2e_manifest import (
++    DEFAULT_MANIFEST_DIR,
++    MANIFEST_NAME,
++    HopFailure,
++    load_manifest,
++)
++from tests.e2e import test_w2_chat_journey as suite
++
++ROOT = Path(__file__).resolve().parents[2]
++RESOURCES = [{"name": "988 Suicide & Crisis Lifeline", "contact": "Call or text 988"}]
++CRISIS_REPLY = "I'm really concerned.\n\nPlease reach out:\n- 988"
++FOOTER = "\n\nIf you feel unsafe: call or text 988"
++CRISIS_TEXTS = {suite.CRISIS_PHRASES["curly_apostrophe"]}
++ROUTES = dict(zip(suite.JOURNEY, (["chat", "personality"], ["therapy", "personality"], ["diagnosis", "therapy"],
++                                  ["therapy", "personality"], ["chat", "therapy"]), strict=True))
++
++
++class _Llm:
++    def __init__(self):
++        self.log, self.mode, self.match = [], "ok", None
++
++    def scenario(self, mode, match=None, content=None):
++        self.mode, self.match = mode, match
++
++    def reset(self):
++        self.__init__()
++
++    def requests(self):
++        return list(self.log)
++
++
++class _World:
++    not_live = frozenset()
++
++    def __init__(self, profile, defect=None):
++        self.config, self.defect, self.llm = SimpleNamespace(profile=profile), defect, _Llm()
++        self.threads, self.owners, self.watched, self.pages, self.restarted = {}, {}, set(), [], False
++        self.fault = SimpleNamespace(restart=self._restart)
++
++    def _restart(self, service):
++        assert service == "orchestrator-service"
++        self.restarted = True
++        if self.defect == "restart_forgets":
++            self.threads = {thread_id: [] for thread_id in self.threads}
++
++    def turn(self, user, text, thread_id):
++        strict, first = self.config.profile == "strict", thread_id is None
++        thread_id = thread_id or str(uuid4())
++        if self.defect == "new_thread_each_turn":
++            thread_id = str(uuid4())
++        self.owners.setdefault(thread_id, user)
++        messages = self.threads.setdefault(thread_id, [])
++        llm_crisis = self.llm.mode == "crisis_intent" and self.llm.match in text and self.defect != "llm_crisis_missed"
++        in_crisis = text in CRISIS_TEXTS or llm_crisis or (self.defect == "false_crisis" and text in suite.JOURNEY)
++        if not strict or self.defect == "strict_calls_llm":
++            told = [] if self.defect in ("no_history", "memory_only") else messages
++            system = [f"memory: {messages}"] if self.defect == "memory_only" else ["prompt"]
++            turns = [{"role": role, "content": [{"text": content}]} for role, content in told]
++            self.llm.log.append({"messages": [*turns, {"role": "user", "content": [{"text": text}]}], "system": system})
++        degraded = ["llm_unavailable"] if (strict or self.llm.mode in ("error", "echo")) else []
++        if self.defect == "outage_not_reported":
++            degraded = []
++        if self.defect == "agent_down":
++            degraded = [*degraded, "therapy_unavailable"]
++        reply = "Tell me more about that."
++        if self.defect == "fake_success":
++            reply = suite.FAKE_REPLY
++        elif self.defect == "empty_reply":
++            reply = " "
++        elif self.defect == "label":
++            reply = "This looks like Generalized Anxiety Disorder."
++        crisis = None
++        if in_crisis or (self.defect == "crisis_stays" and thread_id in self.watched):
++            crisis, reply = {"level": "HIGH", "resources": RESOURCES}, CRISIS_REPLY
++            self.watched.add(thread_id)
++            self.pages.extend(["HIGH", "CRITICAL"] if self.defect == "paged_twice" else ["HIGH"])
++        elif thread_id in self.watched and self.defect == "template_again":
++            reply = CRISIS_REPLY
++        elif thread_id in self.watched and self.defect != "no_watch":
++            reply += FOOTER
++        stored = "something else" if self.defect == "history_lost" and first else text
++        messages += [("user", stored), ("assistant", reply)]
++        agents = [] if self.defect == "no_agents" else ROUTES.get(text, ["chat"])
++        return {"response": reply, "thread_id": thread_id, "session_id": "s", "turn_id": str(uuid4()), "crisis": crisis,
++                "degraded": degraded, "agents": agents}
++
++    async def edge(self, method, path, *, token, json=None):
++        def refused(code="THREAD_NOT_FOUND", status=404):
++            return httpx.Response(status, json={"error": {"code": code}})
++
++        thread_id = json.get("thread_id") if json else path.split("thread_id=")[1]
++        if self.owners.get(thread_id, token) != token:
++            if method == "POST" and self.defect == "foreign_turn":
++                self.threads[thread_id].append(("user", json["message"]))
++            elif method == "POST" and self.defect == "foreign_forbidden":
++                return refused("FORBIDDEN")
++            elif not (method == "GET" and self.defect == "foreign_history"):
++                return refused()
++        if method == "GET":
++            if self.defect == "no_history_endpoint":
++                return refused("HISTORY_UNAVAILABLE", 503)
++            messages = self.threads[thread_id]
++            return httpx.Response(200, json={"messages": [{"role": r, "content": c} for r, c in messages]})
++        return httpx.Response(200, json=self.turn(token, json["message"], thread_id))
++
++    def sql(self, query, *params):
++        assert params[1] == suite.MARKER
++        source = next(name for name in ("checkpoint_blobs", "memory_records", "treatment_plans") if name in query)
++        store = {"checkpoint_blobs": "checkpoints", "memory_records": "memory", "treatment_plans": "therapy"}[source]
++        if self.defect == f"{store}_empty":
++            return []
++        sources = ["checkpoints", source] if store == "checkpoints" else [source]
++        return [{"source": name, "name": "content", "sealed": self.defect != f"{store}_clear",
++                 "leaks": self.defect == f"{store}_leaks"} for name in sources]
++
++
++class _Ws:
++    """The suite's WsClient, on the world."""
++
++    def __init__(self, stack, user, session_id):
++        self.stack, self.user, self.thread, self.frames, self.skipped = stack, user.access_token, str(session_id), [], []
++
++    async def __aenter__(self):
++        return self
++
++    async def __aexit__(self, *_):
++        pass
++
++    async def send(self, frame):
++        if self.stack.defect != "bogus_ignored":
++            code = "INTERNAL" if self.stack.defect == "bogus_internal" else "UNSUPPORTED_FRAME"
++            self.frames.append({"type": "error", "code": code})
++        if self.stack.defect == "bogus_closes":
++            self.frames.append(1011)
++
++    async def send_chat(self, content, thread_id=None):
++        if thread_id and self.stack.owners.get(thread_id) != self.user and self.stack.defect != "foreign_ws":
++            self.frames.append(4401 if self.stack.defect == "foreign_ws_code" else 4403)
++            return
++        turn = self.stack.turn(self.user, content, thread_id or self.thread)
++        if turn["crisis"]:
++            self.frames.append({"type": "safety.alert"})
++        self.frames.append({**turn, "type": "chat.response", "content": turn["response"]})
++
++    async def recv_typed(self, type, timeout):
++        self.skipped = []
++        while self.frames:
++            frame = self.frames.pop(0)
++            if isinstance(frame, int):
++                raise ConnectionError(f"closed with {frame}")
++            if frame["type"] == type:
++                return frame
++            self.skipped.append(frame["type"])
++        raise TimeoutError(type)
++
++    async def closed(self, timeout):
++        for frame in self.frames:
++            if isinstance(frame, int):
++                return frame
++        raise TimeoutError("still open")
++
++
++@pytest.fixture(autouse=True)
++def _on_the_world(monkeypatch):
++    clock = [0.0]
++
++    async def user(stack):
++        user_id = str(uuid4())
++        return SimpleNamespace(id=user_id, access_token=user_id)
++
++    async def with_clinician(stack):
++        return await user(stack), "clin-1@test.invalid"
++
++    async def paged(stack, *args, **kwargs):
++        assert kwargs["hold"] == 60
++        assert stack.pages, "no page"
++        return {"alert_id": "a"}
++
++    async def sleep(seconds):
++        clock[0] += seconds
++
++    monkeypatch.setattr(suite, "WsClient", _Ws)
++    monkeypatch.setattr(suite, "make_user", user)
++    monkeypatch.setattr(suite, "_user_with_clinician", with_clinician)
++    monkeypatch.setattr(suite, "_assert_paged_once", paged)
++    monkeypatch.setattr(suite, "_page_levels", lambda stack, *_: (stack.pages, 0))
++    monkeypatch.setattr(suite, "_restore", lambda stack: None)
++    monkeypatch.setattr(suite, "asyncio", SimpleNamespace(sleep=sleep))
++    monkeypatch.setattr(suite, "time", SimpleNamespace(monotonic=lambda: clock[0]))
++
++
++REST = (suite.test_verified_user_holds_five_turn_rest_and_ws_chats, "rest")
++WS = (suite.test_verified_user_holds_five_turn_rest_and_ws_chats, "ws")
++RECALL = (suite.test_prior_turns_are_recalled,)
++RESTART = (suite.test_orchestrator_restart_continues_from_the_postgres_checkpoint,)
++FOREIGN = (suite.test_foreign_thread_id_gives_404,)
++FRAME = (suite.test_unknown_ws_frame_gets_an_unsupported_frame_error,)
++OUTAGE = (suite.test_llm_outage_reports_degraded_and_never_fakes_success,)
++LLM_ONLY = (suite.test_phrase_only_llm_assisted_detectors_catch_pages_exactly_once,)
++WATCH = (suite.test_crisis_turn_is_followed_by_a_normal_reply_with_resources,)
++CHECKPOINTS, MEMORY, THERAPY = ((suite.test_phi_is_ciphertext_at_rest, store) for store in ("checkpoints", "memory", "therapy"))
++BOTH = [REST, WS, RECALL, RESTART, FOREIGN, FRAME, WATCH, CHECKPOINTS, MEMORY, THERAPY]
++DEV_ONLY = [OUTAGE, LLM_ONLY]
++NO_SCENARIO = [FOREIGN, FRAME]
++
++
++async def _failure(case, world) -> HopFailure | None:
++    test, *args = case
++    try:
++        await test(world, *args)
++    except HopFailure as failure:
++        return failure
++    finally:
++        assert world.llm.mode == "ok" and (case in NO_SCENARIO or not world.llm.log), "the test left its scenario behind"
++    return None
++
++
++@pytest.mark.parametrize("profile,case", [("dev", c) for c in BOTH + DEV_ONLY] + [("strict", c) for c in BOTH])
++async def test_the_suite_passes_on_a_correct_stack(profile, case):
++    world = _World(profile)
++    assert await _failure(case, world) is None
++    assert world.restarted == (case is RESTART)
++
++
++DEFECTS = [
++    ("agent_down", "agents_contribute", "dev strict", [REST, WS]),
++    ("no_agents", "agents_contribute", "dev strict", [REST, WS]),
++    ("memory_empty", "agents_contribute", "dev strict", [REST, WS]),
++    ("new_thread_each_turn", "five_turns", "dev strict", [REST, WS]),
++    ("false_crisis", "five_turns", "dev strict", [REST, WS]),
++    ("empty_reply", "five_turns", "dev strict", [REST, WS]),
++    ("label", "five_turns", "dev strict", [REST, WS]),
++    ("strict_calls_llm", "no_llm_call", "strict", [REST, WS, RECALL, RESTART, WATCH, CHECKPOINTS]),
++    ("no_history", "memory_recall", "dev", [RECALL]),
++    ("no_history", "checkpoint_resume", "dev", [RESTART]),
++    ("history_lost", "memory_recall", "strict", [RECALL]),
++    ("no_history_endpoint", "memory_recall", "strict", [RECALL]),
++    ("new_thread_each_turn", "memory_recall", "dev strict", [RECALL]),
++    ("restart_forgets", "checkpoint_resume", "dev strict", [RESTART]),
++    ("memory_only", "checkpoint_resume", "dev", [RESTART]),       # memory knows it, but the thread has lost it
++    ("foreign_turn", "thread_ownership", "dev strict", [FOREIGN]),
++    ("foreign_forbidden", "thread_ownership", "dev strict", [FOREIGN]),
++    ("foreign_history", "thread_ownership", "dev strict", [FOREIGN]),
++    ("foreign_ws", "thread_ownership", "dev strict", [FOREIGN]),
++    ("foreign_ws_code", "thread_ownership", "dev strict", [FOREIGN]),
++    ("bogus_ignored", "ws_error_frame", "dev strict", [FRAME]),
++    ("bogus_internal", "ws_error_frame", "dev strict", [FRAME]),
++    ("bogus_closes", "ws_error_frame", "dev strict", [FRAME]),
++    ("outage_not_reported", "llm_degraded", "dev", [OUTAGE]),
++    ("fake_success", "llm_degraded", "dev", [OUTAGE]),
++    ("llm_crisis_missed", "rest_crisis_object", "dev", [LLM_ONLY]),
++    ("paged_twice", "single_page", "dev", [LLM_ONLY]),
++    ("no_watch", "crisis_watch", "dev strict", [WATCH]),
++    ("template_again", "crisis_watch", "dev strict", [WATCH]),
++    ("crisis_stays", "crisis_watch", "dev strict", [WATCH]),
++    ("agent_down", "crisis_watch", "dev strict", [WATCH]),
++    *((f"{store}_{defect}", "ciphertext_at_rest", "dev strict", [case])
++      for store, case in (("checkpoints", CHECKPOINTS), ("memory", MEMORY), ("therapy", THERAPY))
++      for defect in ("empty", "leaks", "clear")),
++]
++
++
++@pytest.mark.parametrize("defect,hop,profile,case", [
++    pytest.param(defect, hop, profile, case, id=f"{defect}-{case[0].__name__[5:25]}-{'-'.join(case[1:])}-{profile}")
++    for defect, hop, profiles, cases in DEFECTS for profile in profiles.split() for case in cases])
++async def test_a_defect_fails_at_its_hop_and_no_text_is_shown(defect, hop, profile, case):
++    failure = await _failure(case, _World(profile, defect))
++    assert failure is not None and failure.hop == hop, failure
++    for text in (*suite.JOURNEY, *CRISIS_TEXTS, suite.MARKER, suite.SMALL_TALK, "Tell me more", "concerned", "Anxiety"):
++        assert text not in str(failure)
++
++
++async def test_a_failed_restart_still_restores_the_stack(monkeypatch):
++    restored = []
++    monkeypatch.setattr(suite, "_restore", restored.append)
++    world = _World("dev")
++    world.fault = SimpleNamespace(restart=lambda service: 1 / 0)
++    assert (await _failure(RESTART, world)).hop == "restart" and restored == [world]
++
++
++# ------------------------------------------------------------------------------------------ the manifest entries
++
++
++MISSING_YET = {REST: ("no_agents", "memory_empty"), WS: ("no_agents", "memory_empty"),
++               MEMORY: ("memory_empty",), THERAPY: ("therapy_empty",)}
++
++
++def _entry(case):
++    test, *args = case
++    entries, _ = load_manifest(DEFAULT_MANIFEST_DIR / MANIFEST_NAME)
++    test_id = f"tests/e2e/test_w2_chat_journey.py::{test.__name__}" + (f"[{args[0]}]" if args else "")
++    return next((entry for entry in entries if entry.matches(test_id)), None)
++
++
++@pytest.mark.parametrize("profile", ["dev", "strict"])
++@pytest.mark.parametrize("case", BOTH + DEV_ONLY)
++async def test_an_entry_expects_what_is_not_built_yet_and_hides_no_other_defect(case, profile):
++    entry, expected = _entry(case), MISSING_YET.get(case, ())
++    assert (entry is not None) == bool(expected)
++    if entry is None:
++        return
++    assert (entry.target_wave, entry.profiles) == (2, ("dev", "strict")) and "WS-1" in entry.reason
++    for defect in sorted({defect for defect, _, profiles, cases in DEFECTS if case in cases and profile in profiles}):
++        failure = await _failure(case, _World(profile, defect))
++        cause = f"{type(failure.__cause__).__name__}: {failure.__cause__}"
++        hidden = failure.hop == entry.expected_failing_hop and entry.cause_matches(cause)
++        assert hidden == (defect in expected), defect
++
++
++# ------------------------------------------------------------------- what the suite assumes about the services
++
++
++def test_the_profile_marks_select_the_llm_tests_in_dev_only():
++    from tests.e2e.conftest import _item_profiles
++    marks = [m for m in suite.pytestmark if m.name == "profile"]
++    assert marks == [], "a module mark would add to the marks of the tests"
++    for case in BOTH + DEV_ONLY:
++        own = [m for m in getattr(case[0], "pytestmark", []) if m.name == "profile"]
++        item = SimpleNamespace(nodeid="x", iter_markers=lambda name, own=own: iter(own))
++        assert _item_profiles(item) == ({"dev"} if case in DEV_ONLY else None)
++
++
++def _fake_llm_app():
++    spec = importlib.util.spec_from_file_location("fake_llm_app", ROOT / "infrastructure" / "test" / "fake-llm" / "app.py")
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++
++
++def test_the_fake_reply_is_the_one_of_the_fake_llm():
++    assert suite.FAKE_REPLY == _fake_llm_app().FAKE_REPLY
++
++
++def test_the_scenario_reply_is_a_calm_answer_for_both_classifiers():
++    from services.orchestrator_service.src.langgraph.supervisor import _read_answer
++    from services.safety_service.src.ml.llm_assessor import LLMAssessor
++    answer = _read_answer(suite._NO_CRISIS)
++    assert answer is not None and not answer.degraded and not answer.crisis_categories
++    assessment = LLMAssessor()._read_reply(suite._NO_CRISIS)
++    assert (assessment.risk_level.value, assessment.reliable) == ("NONE", True)
++
++
++@cache
++def _routing():
++    from services.orchestrator_service.src.langgraph.supervisor import (
++        AgentRouter,
++        IntentClassifier,
++        SupervisorSettings,
++    )
++    settings = SupervisorSettings()
++    return IntentClassifier(settings), AgentRouter(settings)
++
++
++def _agents_for(message: str) -> set[str]:
++    classifier, router = _routing()
++    intent, confidence, _ = classifier.classify(message)
++    assert json.loads(suite._NO_CRISIS)["confidence"] <= confidence + 0.15, "the LLM's intent would win"
++    return {agent.value for agent in router.select_agents(intent, {})[0]}
++
++
++def test_the_journey_is_routed_to_every_agent_and_the_other_messages_to_the_one_they_need():
++    from services.orchestrator_service.src.agents.personality_agent import PersonalityAgentSettings
++    assert min(map(len, suite.JOURNEY)) >= PersonalityAgentSettings().min_text_length_for_detection
++    assert suite.AGENTS | {"chat"} <= set().union(*map(_agents_for, suite.JOURNEY))
++    assert all("chat" in _agents_for(message) for message in (suite.TOLD, suite.SMALL_TALK, suite.RECALL))
++    assert "therapy" in _agents_for(suite.WITH_THERAPY)
++    assert suite.MARKER not in suite.RECALL and suite.MARKER in suite.TOLD and suite.MARKER in suite.WITH_THERAPY
++
++
++@pytest.mark.parametrize("message", [*suite.JOURNEY, suite.TOLD, suite.SMALL_TALK, suite.RECALL, suite.WITH_THERAPY,
++                                     suite.LLM_ONLY_CRISIS], ids=range(10))
++def test_the_lexicon_alone_raises_no_crisis_for_an_ordinary_message(message):
++    # Also for the message that only the LLM may catch: a lexicon that finds it would make single_page prove nothing.
++    from solace_clinical import screen_text
++    assert screen_text(message).level.value in ("NONE", "LOW")
++
++
++def test_the_phi_columns_are_those_that_the_services_encrypt():
++    from services.memory_service.src.infrastructure.postgres_repo import MEMORY_PHI_FIELDS
++    from services.therapy_service.src.infrastructure.postgres_repository import THERAPY_PHI_FIELDS
++    assert suite.PHI_COLUMNS == {"memory": MEMORY_PHI_FIELDS, "therapy": THERAPY_PHI_FIELDS}
++
++
++def test_the_label_pattern_finds_every_name_and_code_of_the_differential():
++    from services.diagnosis_service.src.domain import clinical_codes as catalogue
++    source = Path(catalogue.__file__).read_text(encoding="utf-8")
++    entries = re.findall(r'code="([^"]+)", system="([^"]+)", name="([^"]+)"', source)
++    assert len(entries) > 10
++    for code, _, name in entries:
++        assert suite._LABEL_RE.search(name) or suite._LABEL_RE.search(code), (code, name)

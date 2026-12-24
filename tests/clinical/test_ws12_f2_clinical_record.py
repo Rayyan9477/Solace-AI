@@ -465,7 +465,7 @@ def test_11_10_records_each_item(markers):
 
 # Statements that could be turned round without any other check. The behaviour has its own tests in the services.
 STATEMENTS = [
-    "Services that use the shared lexicon: orchestrator, safety and diagnosis; the therapy service follows with WS-15.4.",
+    "Services that use the shared lexicon: orchestrator, safety, diagnosis and therapy.",
     # What the orchestrator does with a message
     "The higher level counts.",
     "the lexicon's level stands and the turn is marked degraded",
@@ -486,7 +486,8 @@ STATEMENTS = [
     "instruction without a cue in the sentence after a listed offer of help; a cue further away than the window.",
     # The watch of the orchestrator
     "It belongs to a conversation (`thread_id`).",
-    "The next replies then have no footer, and a LOW level or a safety check without an answer no longer counts as",
+    "The watch is stored with the conversation, encrypted in the database, and goes on after a restart. When the stored "
+    "conversation cannot be read, the turn counts as watched.",
     "The watch is over only when both have passed.",
     "every reply has the footer, and a LOW level or a safety check without an answer counts as ELEVATED",
     "The watch pages nobody. A new crisis pages, and starts the watch again.",
@@ -504,8 +505,8 @@ STATEMENTS = [
     "a low-confidence answer can page on its own",
     "A word of the old `clinical_negative` list alone no longer pages",
     # Known gaps
-    "A crisis that only the therapy service detects (§3.2) pages nobody",
-    "The orchestrator screens the same message with the lexicon first.",
+    "The therapy service tries a page once, for 2 s. When that fails, only its log names the user",
+    "the orchestrator screens the same message first and sends a page of its own.",
     "No task changes that sentence: it waits for the clinician",
     "A user outside the US is shown 988, 741741 and 911, which are US numbers and do not work in most other countries.",
     "The fallback of §11.6, with the local emergency number and Find A Helpline, reaches nobody yet",
@@ -525,9 +526,9 @@ STATEMENTS = [
     "was CRITICAL and is now HIGH, because it states no intent. It still pages",
     "`rope-chair` in `test_legacy_term_frames.py` no longer pages",
     "No clinician has confirmed these floors.",
-    "A restart forgets both crisis watches",
+    "A restart of the safety service forgets its crisis watch",
     "and the messages behind the trajectory raise.",
-    "When both services restart, no watch is left. The episodes and their re-pages (§11.5) are in the database and stay.",
+    "The orchestrator's watch (above), the episodes and their re-pages (§11.5) are in the database and stay.",
     # Pages that wait for another try
     "While the database is down, a page that is requested waits for another try in the memory of the orchestrator and of "
     "the safety service. Both use the same database, so one outage stops the pages of both.",
@@ -586,7 +587,7 @@ def test_the_questions_are_numbered_and_each_names_its_decision():
     ("D-29", "every crisis reply"), ("D-29", "substance use", "veterans", "LGBTQ+"), ("D-06", "LOW", "resources"),
     ("D-28", "primary on call", "care-team mailbox"), ("D-06", "third re-page"), ("D-06", "outage", "given back"),
     ("D-06", "reopens"), ("D-28", "closing sentences"), ("D-05", "SH-HURT-SELF"), ("D-05", "case index 1"),
-    ("D-05", "floors"), ("D-05", "clinical_negative"), ("D-28", "therapy"), ("D-22", "refused"),
+    ("D-05", "floors"), ("D-05", "clinical_negative"), ("D-29", "therapy"), ("D-22", "refused"),
     ("D-05", "protective"), ("D-06", "restart"), ("D-05", "ordinary replies", "22 of 70", "27 of 75"),
     ("D-29", "outside the US"), ("D-29", "at all hours"),
     ("D-06", "wait for the database", "crash", "normal stop", "redeploy", "lost"),
