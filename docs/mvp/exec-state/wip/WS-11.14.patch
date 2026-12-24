@@ -1,3 +1,77 @@
+diff --git a/docs/mvp/exec-state/reports/WS-11.14-report.md b/docs/mvp/exec-state/reports/WS-11.14-report.md
+new file mode 100644
+index 0000000..6c3486d
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-11.14-report.md
+@@ -0,0 +1,68 @@
++# WS-11.14 and WS-11.F2: /batch is bounded (MVP-168, MVP-296), and a turn counts its time from the arrival of the message
++
++Trees `WS-11.14:base` (`a798f3a9`, which already holds the first drafts of the two new test files) and `WS-11.14:head` in `snapshots.log`. No git writes. Status: DONE_WITH_CONCERNS.
++
++## What it does
++**/batch**
++- At most 10 messages (422 `VALIDATION_ERROR`, `maxItems` in the API document). A batch that is too large is screened as a whole and paged once, by the hook of WS-11.4.
++- Two turns at a time. The most urgent messages (own text) start first; the answers keep the order of the request.
++- All threads are checked before the first turn. A message with a foreign thread gets `{"error": {code, message, request_id}}` in its place, with `crisis` when there is one. It is paged at once, without a slot. The others are answered.
++- A failed item: safe reply, `internal_error`, its page and its resources. The log has item index, turn id and error type only.
++- A client that leaves is paged for: one page for the most urgent message that has no turn yet.
++- Turns are written to memory after the response, one after the other, in the order of the request.
++
++**Turn clock**
++- `run_turn(received_at=...)`, on the clock of the event loop. The 2.8 s and the 20 s count from there. Without it, nothing changes.
++- Floor for a late turn: 0.5 s for the screen, then 0.5 s for page and graph; never longer than a turn that starts at once. A late message that is calm by its own text keeps the whole 2 s check of the safety service.
++- REST and batch: the time at which the body is parsed. WebSocket: the time at which the server reads the frame.
++- `api.py` now reads all its limits from the clock of the loop (same clock as `time.monotonic()`, checked with asyncio and uvloop), so the tests run in virtual time.
++
++## Files
++- `services/orchestrator_service/src/api.py`, `services/orchestrator_service/src/langgraph/graph_builder.py`
++- New: `tests/test_mvp_168_batch_limits.py` (19 cases), `tests/test_ws11_f2_turn_clock.py` (26 cases)
++- `tests/test_mvp_297_rest_chat_contract.py` (/batch cases: 400 and 404 of the old contract; one case moved to its own test)
++- `tests/test_mvp_070_thread_ownership.py`: three /batch cases pinned the 404 of the whole batch, which the brief replaces. Their expectations changed, not only the setup; please review. The /chat cases assert what they did. The hanging-lookup case now allows 3.5 s (was 1.5 s), because the other message waits for its own lookup.
++
++## RED (sources of the base)
++- `test_mvp_168_batch_limits.py`: 15 failed, 3 passed. Among them: 11 items accepted, `peak` 10 instead of 2, no item error object, `ValueError` for the missing log.
++- `test_ws11_f2_turn_clock.py`: 24 failed, 2 passed (the two guards for a caller that passes nothing).
++- The brief's third test passed at base: WS-11.4 had removed the exception text.
++- `test_mvp_168_the_batch_does_not_wait_for_a_memory_that_hangs` was written after the code; its RED is the mutant "writes awaited".
++
++## GREEN
++- 19 passed and 26 passed. `test_mvp_070`: 148 passed.
++- 20 mutants on a `cp -r` copy (removed), all killed. "A refused item takes a slot" survived the first round; the test was made sharper and kills it now.
++
++## Regression (load about 20)
++| Suite | Result |
++|---|---|
++| `services/orchestrator_service/tests`, four parts | 7739 passed, 6 failed |
++| `tests/integration` | 429 passed |
++| `tests/contracts`, `tests/alignment`, `test_service_conformance.py` | 129 passed, 6 xfailed |
++
++The 6 failures are wall-clock cases of refused messages:
++- 072 `a_large_refused_frame_is_read_quickly` [escaped_quotes, objects, names]
++- 160 `a_flood_of_long_messages...` [many_users], `refused_callers_cannot_keep...` [many_users], `a_large_crisis_message_that_has_to_wait_for_its_turn_still_pages`
++
++Run again without the rest of the suite (13 cases of these four tests): 6 failed with this change, 10 failed with the base sources. They are not seen green here.
++
++After the regression only the one test in `test_mvp_168` changed (see mutants); that file was run again. Ruff: the finding counts of both sources are those of the base.
++
++## Rulings
++The four of W2-readiness are applied. Proposed:
++1. The wait for a slot counts for an item that is HIGH or CRITICAL by its own text, not for a calm one - a calm tenth item would have no time left of its 20 s - cost if wrong: a large calm batch can take 5 x 20 s.
++2. A late crisis turn has a floor of 0.5 s for the screen and 0.5 s for the page - the page must be tried - cost if wrong: such a reply comes up to 1 s after its budget.
++3. A late calm message keeps the full safety check - a crisis that only that service sees must not be missed - cost if wrong: such a reply can come about 4.5 s after the message while the registry hangs (before: up to 4.8 s).
++4. Arrival is the parsed body, or the frame as it is read - upload time is the client's - cost if wrong: time in the middlewares (rate limit) or behind an earlier frame of the socket is not counted.
++5. Too many items is 422 `VALIDATION_ERROR`, not 400 `BATCH_TOO_LARGE` - the brief - cost if wrong: a client that reads the old code.
++6. Each foreign item is one page of its own - each needs its own `crisis` - cost if wrong: up to 10 pages for one batch.
++
++## Hand-offs
++- Controller: hand-off 1066 can be ticked. Hand-off 1161 (turn clock) when the live test has passed.
++- WS-05 / WS-11.15: the semantics of `/batch` above are settled for `batch.post.json` and the API document.
++- WS-07: one rate-limit token still covers ten messages.
++
++## Not verified
++- The live test `test_postgres_outage_during_a_crisis_turn_still_pages_once_after_recovery[pause]` was not run: it needs the full stack with new images, and the stack that is up belongs to another lane.
++- No Docker, Postgres or E2E run.
++- A turn that finished before the client of its batch left is not written to memory, as in `/chat`. No test.
 diff --git a/services/orchestrator_service/src/api.py b/services/orchestrator_service/src/api.py
 index c68c08f..e79476b 100644
 --- a/services/orchestrator_service/src/api.py
@@ -758,7 +832,7 @@ index bfe37f8..44f75ec 100644
  async def test_mvp_070_one_thread_in_a_batch_is_looked_up_once():
 diff --git a/services/orchestrator_service/tests/test_mvp_168_batch_limits.py b/services/orchestrator_service/tests/test_mvp_168_batch_limits.py
 new file mode 100644
-index 0000000..368e5da
+index 0000000..a072206
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_168_batch_limits.py
 @@ -0,0 +1,332 @@
@@ -1022,17 +1096,17 @@ index 0000000..368e5da
 +
 +
 +async def test_mvp_168_a_foreign_crisis_item_is_paged_at_once_and_shows_its_crisis():
-+    """It does not wait for a slot: both are held."""
++    """It does not wait for a slot: more urgent turns hold both."""
 +    b = FakeBuilder(held=asyncio.Event())
-+    items = [*_said("m0", "m1", "m2"), {"message": CRITICAL, "thread_id": THREAD, "session_id": "s-9"}]
++    items = [*_said(CRITICAL, CRITICAL, "m2"), {"message": HIGH, "thread_id": THREAD, "session_id": "s-9"}]
 +    async with _http(_app(b, await _foreign())) as client:
 +        request = asyncio.create_task(client.post(f"{BASE}/batch", json=items))
 +        await _until(lambda: b.refused)
-+        assert not request.done() and len(b.calls) <= 2
++        assert not request.done() and b.order == [CRITICAL, CRITICAL]
 +        b.held.set()
 +        refused = (await request).json()[3]
-+    assert set(refused) == {"error", "crisis"} and refused["crisis"]["level"] == "CRITICAL"
-+    assert [(kw["message"], kw["session_id"], kw["user_id"]) for kw in b.refused] == [(CRITICAL, "s-9", USER)]
++    assert set(refused) == {"error", "crisis"} and refused["crisis"]["level"] == "HIGH"
++    assert [(kw["message"], kw["session_id"], kw["user_id"]) for kw in b.refused] == [(HIGH, "s-9", USER)]
 +
 +
 +async def test_mvp_168_every_thread_is_checked_before_the_first_turn():

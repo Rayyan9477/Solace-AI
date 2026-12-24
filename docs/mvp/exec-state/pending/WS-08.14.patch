@@ -1,0 +1,2781 @@
+diff --git a/docs/mvp/exec-state/reports/WS-08.14-report.md b/docs/mvp/exec-state/reports/WS-08.14-report.md
+new file mode 100644
+index 0000000..95798a7
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-08.14-report.md
+@@ -0,0 +1,157 @@
++# WS-08.14: every authentication event is written to the audit trail, with no PHI (MVP-347)
++
++Base tree `40826d688eb2d71aca35bd457b09e458531326ae` (`WS-08.14:base`); the head is the `WS-08.14:head` line in `snapshots/snapshots.log`. Held patch until W1 and W2 close.
++
++## Files
++- `services/user-service/src/auth.py`: `audit_auth_event` (the brief's signature), and the helpers on it: `audit_login_refused`, `audit_wrong_password` (the lockout), `audited_sign_in`, `open_session`.
++- `services/user-service/src/api_auth.py`, `src/oauth.py`: the call sites.
++- `services/user-service/tests/identity_testkit.py`: `AuditSpy`, `install_audit_spy`, `fake_codec`.
++- New: `services/user-service/tests/test_mvp_347_auth_audit_events.py` (52 cases; 77 after fix round 1, 79 after round 2), `tests/realinfra/identity-auth-mfa/test_mvp_347_auth_audit_rows.py` (2; 3 after fix round 1).
++- No existing test had to change before fix round 1. The brief's cases keep their assertions; in the unit file only their imports moved to the top, and the Postgres case uses a fixture and a private database.
++
++## Rows
++This table is the state after fix round 2. `action` is the method and route; every row is written before the answer, and after the session was ended or the change stored. `F` = `AUTH_LOGIN_FAILED`, `R` = `AUTH_TOKEN_REVOKED`.
++
++| Route | Rows |
++|---|---|
++| login | `AUTH_LOGIN_SUCCEEDED`; F `bad_password`, `unknown_account`, `account_unavailable`, `email_not_verified`, `session_unavailable` (outcome `error`); R `session_limit`. The wrong password that locks the account is `AUTH_LOCKOUT`, reason `bad_password`, in place of its F row |
++| refresh | `AUTH_TOKEN_REFRESHED`; R `refresh_reuse`, `account_unavailable` (outcome `error` when the session could not be ended) |
++| reauth | F `reauth_failed`, `reauth_refused` (a Google sign-in that is too old or gone); R `stepup_failures` (outcome `error` when the session could not be ended), `account_unavailable` |
++| logout, revoke-token | `AUTH_LOGOUT`; R `user_revoke`; both with outcome `error` when the store failed |
++| password change | `AUTH_PASSWORD_CHANGED`, with `already_changed` for a repeat; F `bad_password` |
++| deletion | `ACCOUNT_DELETED`; F `reauth_refused`; R `account_deleted`, `deletion_unconfirmed` |
++| Google `/start`, `/callback` | F `oauth_redirect_refused`, `oauth_state_mismatch`, or the callback's own `error` value |
++| Google `/exchange`, `/link` | `AUTH_OAUTH_LOGIN` (`account_linked` on `/link`, outcome `partial` when no login followed); F `oauth_code_refused`, `account_unavailable`, `session_unavailable` (outcome `error`); R `session_limit`; on `/link` also F `bad_password`, `oauth_subject_linked`, and `AUTH_LOCKOUT` as at login |
++
++## RED
++- Unit, first run: 9 failed, 42 errors, mostly `module 'src.auth' has no attribute 'get_phi_codec'`. That only shows the missing name, so it ran again with `audit_auth_event` present and no call site: the row cases failed with `assert [] == [...]`.
++- Real PostgreSQL, same state: 2 failed (`expected 1, got 0`; the only row of a whole account life was 14.18's `delete_user`).
++- `deletion_unconfirmed` came later with its own RED: the row said `account_deleted` although nobody knew whether the account was gone.
++- Two of my cases failed on their own set-up (a store that failed too early) and were corrected.
++
++## GREEN and regression
++| Suite | Result |
++|---|---|
++| new unit file / new Postgres file | 52 / 2 passed |
++| `services/user-service/tests`, two halves | 933 + 963 = 1896 passed |
++| `tests/realinfra/identity-auth-mfa` | 30 passed |
++| `tests/realinfra/accounts-roster-consent-erasure` | 170 passed |
++| `tests/bootstrap/test_service_conformance.py`; `tests/bootstrap -k user-service` | 21; 6 passed |
++| `tests/contracts` | 9 passed |
++| `tests/build`: import roots, lint gate, real-infra collection | 19 passed |
++
++- Mutants on a copy (deleted since): 68, every one fails a test; the unchanged control passed. 35 of them remove one audit call each.
++- Ruff: the three source files have the same findings as before.
++- **Dev boot smoke** (throwaway script): `uvicorn src.main:app` from this worktree, with the environment that `docker compose config` gives user-service in development, on test containers. `/ready` 200 with `audit` ok. Register, unknown login, wrong password, login, refresh, reauth and deletion over HTTP gave six rows. Both deletion rows had the id of the answer, no row held an address or a name, and the chain verified (6 checked).
++
++## Proposed rulings (beyond the four accepted ones)
++1. One more reason for a row: a session that ends with its account at refresh or reauth, and a wrong current password at the password change - accepted ruling 2 gives the reason, and a stolen token could otherwise guess passwords there without a trace - cost if wrong: two calls.
++2. A Google callback that ends without a code writes one row with its `error` value; a pressed Cancel writes none - no `/exchange` follows it, so nothing else would record it - cost if wrong: one call.
++3. Refused steps without a known account (wrong state, code or `redirect_uri`) are anonymous rows without any value from the request - the hand-off of 08.10 names them - cost if wrong: strangers can add rows, at most at the rate limit.
++4. `reuse`, a wrong reauth password, a logout and a password change are recorded also when the step after them fails with 503 - they have happened - cost if wrong: a repeat gives a second row.
++5. A stored link without a login is `AUTH_OAUTH_LOGIN` with outcome `partial` - the link lasts, and there is no event type for it - cost if wrong: a count of Google logins must filter on `success`.
++6. An account that changed during a login is `account_unavailable`, a password that changed under the check is `bad_password` - the brief's codes, no new one - cost if wrong: a less exact code.
++7. Withdrawn in fix round 1 (R0-CRITICAL-1): the password was already accepted, so the 503 has a row now.
++8. Replaced in fix round 1 (R0-CRITICAL-3) by ruling 9, and that one in fix round 2 by ruling 13.
++
++## Hand-offs
++- Closes for WS-08.14: (WS-08.8), (WS-08.10), (WS-08.12) and (WS-14.18). Without a row on purpose: `erased_account_links_not_removed` (development only, ERROR line) and the `new_account_*` lines, which are operator errors; a callback that they end writes `oauth_failed`. `consent_claim_unavailable` of WS-08.13 is no authentication event.
++- WS-08.16, 08.17, 08.18: write with `audit_auth_event`; use `audit_login_refused` for a refused proof. A new reason that means a wrong credential goes into `_WRONG_CREDENTIAL`, else its outcome is `denied`. The success row of a login with a second factor needs `mfa=True`.
++- Reports on deletions: count distinct `erasure_request_id`, not rows.
++- Owner of `solace_security/audit.py`: an event type for a linked external account would replace ruling 5.
++
++## Not verified
++- No full stack, no image, no strict boot, no Google; the Google rows ran on the stand-in, one of them on real PostgreSQL.
++- During an outage of the trail an answer can wait up to 4.5 s per row (the limit of `audit()`). A refused login waits for one row, a login that ends other sessions for one more each.
++- Registration, email verification, a successful reauth and the account setup of clinicians and admins write no row: the brief names none. The last one is handed off below (fix round 1).
++- mypy was not run.
++
++## Fix round 1
++RED tree `efbd32518a7c763a08ace309968901a50b58b35f` (`WS-08.14:fix1-red`: tests only); the head is `WS-08.14:fix1-head` in `snapshots/snapshots.log`. No finding is left open; CRITICAL-6 is closed as a hand-off, because `api.py` is not a declared file.
++
++| Finding | What changed |
++|---|---|
++| CRITICAL-1 | `audited_sign_in` (auth.py) wraps everything between the right credential and the tokens in `login`, `/exchange` and `/link`. If that ends with a status of 500 or more, or an unexpected error, it writes `AUTH_LOGIN_FAILED`, reason `session_unavailable`, outcome `error`, with the session id when there is one. It covers the session, the re-read, the token issue, the second verify, the account read after a used-up Google code, and a link that could not be stored |
++| CRITICAL-2, SPEC-1 | `logout` writes `AUTH_LOGOUT` with outcome `error` when the revocation fails (one session or all). `reauth` writes `AUTH_TOKEN_REVOKED`/`stepup_failures` with outcome `error` when `record_failure` fails in the step `session_revocation`; a failed counter still gives only `reauth_failed`. Same class: `/auth/revoke-token` writes its row with outcome `error` too |
++| CRITICAL-3 | A wrong password waits for its own row only. The lockout row, its read of the account and its Redis call run right after it in a task that is kept alive |
++| CRITICAL-4 | One `AUTH_LOCKOUT` per lock, over all instances: the first `INCR` of `lockout_seen:<user>:<end of the lock>` wins (`StepUpGuard.is_first_report`). The count of `record_login_failure` cannot do this: it stays at the maximum while the lock holds, so every parallel attempt gets the same number. Without Redis each attempt writes the row |
++| CRITICAL-5 | `create_session(displaced=...)` reports the live sessions that the limit ended; `open_session` writes `AUTH_TOKEN_REVOKED`/`session_limit` for each, with outcome `error` if the store failed in the middle. The Redis manager counts each deletion, so parallel logins give one row per session, and it now writes a log line too |
++| SPEC-2 | `reauth_refused` on `/auth/reauth` |
++| SPEC-3 | A refresh is tested with a Google session and with a second factor; the reuse row's action is asserted |
++| CRITICAL-6 | Hand-off below; "Not verified" names the gap |
++
++**RED** (current code, new tests): 22 failed, 54 passed. The reasons were `[] == [... session_unavailable]`, missing `stepup_failures`, `reauth_refused`, `session_limit` and `AUTH_LOGOUT` rows, several lockout rows for one lock, and a `TimeoutError` where the fifth wrong password waited for a lockout row that hangs. The two SPEC-3 tests passed at once, because the code was right; they kill the two mutants of the finding.
++
++**GREEN and regression**
++
++| Suite | Result |
++|---|---|
++| new unit file / new Postgres file | 77 / 3 passed |
++| `services/user-service/tests`, two halves | 933 + 987 = 1920 passed; after that run only the new unit file changed (one case more, one made stricter), and it ran again alone |
++| `tests/realinfra/identity-auth-mfa` | 31 passed |
++| `tests/realinfra/accounts-roster-consent-erasure` | 170 passed |
++| `tests/bootstrap/test_service_conformance.py`; `tests/contracts` | 21; 9 passed |
++| `tests/build`: import roots, lint gate, real-infra collection | 19 passed |
++
++- Mutants on a copy (deleted since): 36, every one fails a test; the unchanged control passed. One survived first (a session that two parallel logins both end), and its test now makes both logins read before either ends one.
++- Probe with the real `audit()` in strict and a writer that hangs: the wrong password that locks took 4.56 s, the same attempt on an unknown address 4.64 s (review: 9.02 s against 4.63 s). With 0.5 s per row, one after the other: 0.58 s against 0.66 s.
++
++**Tests that followed the change**
++- Stub signature only (`create_session` takes `displaced`): `services/user-service/tests/test_ws14_f2_column_updates.py`, `tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py`.
++- Cases of this task that had pinned the old behaviour: a failed logout and a link that was not stored now expect a row; two half-finished links expect one row more; the lockout is out of "written before the answer" and has a test of its own. The Postgres story waits for the lockout row (`lockout_rows_written` in the test kit).
++
++**Proposed rulings**
++- 9 (withdrawn in fix round 2, see ruling 13; it changed accepted ruling 4 for one row): the lockout row is started before the answer but not waited for - waiting for it tells a stranger in one try that an address has an account; starting both rows together does not help, because the chain lock writes them one after the other - cost if wrong: a process killed in that moment loses the lockout row; the five `bad_password` rows and the `account_locked` line are there.
++- 10: a Google sign-in that ends in an outage is `AUTH_LOGIN_FAILED`, not `AUTH_OAUTH_LOGIN` - so every failed sign-in has one event type, as the other Google refusals have - cost if wrong: one constant.
++- 11: a logout during a full Redis outage gives a row with outcome `error` for each try - nobody can tell it from one that ended half way - cost if wrong: extra rows.
++- 12: a right password at `/auth/reauth` or at the password change that then meets an outage writes no row - success at reauth has none either, and nothing was changed - cost if wrong: two calls.
++
++**Hand-offs**
++- WS-08.18 (owner of `AUTH_PASSWORD_RESET`), `services/user-service/src/api.py` `complete_account_setup`: on success `audit_auth_event(AuditEventType.AUTH_PASSWORD_CHANGED, outcome=AuditOutcome.SUCCESS, action="POST /api/v1/users/account-setup", user_id=<the account>, reason_code="account_setup")`; on `INVALID_TOKEN` `audit_login_refused("account_setup_refused", action=<same>, user_id=None)`. `UserService.complete_account_setup` does not return the user id yet, so its result needs that field. Until then a stolen setup link of a clinician or an admin leaves only a log line.
++- WS-08.16 and 08.17: a sign-in with a second factor starts its session with `open_session`, inside `audited_sign_in`.
++
++**Not verified in this round:** the dev boot smoke was not repeated; the claim key ran on fakeredis, not on a real Redis (the Redis counter is the one of WS-08.8, unchanged). (The lockout row that could be lost when the process stops no longer exists, see fix round 2.)
++
++## Fix round 2
++RED tree `20a6c6d53cd4e0f1cf859b4660c62c710cafb296` (`WS-08.14:fix2-red`: tests only); the head is `WS-08.14:fix2-head` in `snapshots/snapshots.log`. The finding (R1-CRITICAL-1) is closed in the code, not only recorded.
++
++**What changed:** the wrong password that locks an account writes one row, `AUTH_LOCKOUT` with reason `bad_password` and outcome `failure`, in place of its `AUTH_LOGIN_FAILED` row and not after it. So every wrong password has exactly one row, whether the address is known or not, and it is written before the answer (accepted ruling 4, now without an exception). The background task of fix round 1 is gone, and with it the row that a stopped process could lose. The test-kit helper `lockout_rows_written` went with it.
++
++The lock must now be known before the row: one read of the account by its id, and, only for the wrong password that locks, one Redis call that is given up after 0.1 s (`LOCKOUT_CLAIM_TIMEOUT_SECONDS`). Without its answer the row is `AUTH_LOCKOUT` anyway.
++
++**RED** (code of fix round 1, new tests): unit 9 failed, 70 passed; PostgreSQL 2 failed, 1 passed. The case of the finding failed with `At index 6 diff: 1 != 0`: the row of the next request found one row ahead of it, at `/login` and at `/link`; the same case for an unknown address passed.
++
++**Probe on real PostgreSQL** (throwaway; a trigger makes each audit row take 0.6 s; wrong passwords one after the other, seconds). It confirms the finding on a real database, which the review had not done:
++
++| | attempts 1 to 8 |
++|---|---|
++| before, known | 0.80 0.80 0.69 0.68 0.71 **1.36** 0.68 0.68 |
++| before, unknown | 0.73 0.72 0.73 0.71 0.71 0.70 0.75 0.67 |
++| now, known | 0.74 0.64 0.66 0.78 0.69 0.75 0.68 0.66 |
++| now, unknown | 0.63 0.63 0.63 0.66 0.64 0.72 0.64 0.65 |
++| now, known, Redis paused before the fifth | 0.66 0.65 0.68 0.70 0.76 0.72 0.65 0.68 |
++
++**GREEN and regression**
++
++| Suite | Result |
++|---|---|
++| new unit file / new Postgres file | 79 / 3 passed |
++| `services/user-service/tests`, two halves | 933 + 990 = 1923 passed |
++| `tests/realinfra/identity-auth-mfa` | 31 passed |
++| `tests/bootstrap/test_service_conformance.py`; `tests/contracts` | 21; 9 passed |
++
++- Mutants on a copy (deleted since): 8, every one fails a test; the unchanged control passed.
++- Ruff: `auth.py` has the same findings as before.
++
++**Cases of this task that had pinned the old behaviour:** five wrong passwords now expect four `bad_password` rows and the lockout; "no refusal waits for more than one row" became "no wrong password waits for a row of the one before". The brief's own cases are unchanged.
++
++**Proposed ruling**
++- 13 (replaces 9): the wrong password that locks is one row, `AUTH_LOCKOUT`/`bad_password` - two rows for one answer tell a stranger that the account exists, whenever they are written, because all rows wait for each other; the brief asks for `AUTH_LOCKOUT` when the failure locked the account and its test accepts one row - cost if wrong: whoever counts wrong passwords must filter on `reason_code = 'bad_password'`, not on `event_type = 'auth_login_failed'`.
++
++**Hand-off:** WS-08.16 to 08.18 and any report or alert on failed logins: count wrong passwords by `reason_code = 'bad_password'` over both event types.
++
++**What remains, to be accepted knowingly**
++- A wrong password for a known address does two statements that an unknown one does not: the `UPDATE` that counts it (older than this task) and now the read of the account by its id. With a healthy database that is a few milliseconds beside the password check; a database in which each statement is slow shows it, as the `UPDATE` did before.
++- While Redis hangs, the one attempt that locks answers up to about 0.1 s later. Parallel wrong passwords can then give more than one `AUTH_LOCKOUT` row for a lock.
++
++**Not verified in this round:** the dev boot smoke was not repeated.
+diff --git a/services/user-service/src/api_auth.py b/services/user-service/src/api_auth.py
+index 6c886c8..5d88b6b 100644
+--- a/services/user-service/src/api_auth.py
++++ b/services/user-service/src/api_auth.py
+@@ -25,6 +25,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
+ from starlette.responses import Response
+ import structlog
+ 
++from solace_security.audit import AuditEventType, AuditOutcome
++
+ from .domain.entities import User, normalize_email, normalize_locale
+ from .domain.service import UserService
+ from .infrastructure.jwt_service import (
+@@ -49,7 +51,12 @@ from .auth import (
+     SessionManager,
+     SessionRevoker,
+     StepUpGuard,
++    audit_auth_event,
++    audit_login_refused,
++    audit_wrong_password,
++    audited_sign_in,
+     issue_token_pair,
++    open_session,
+ )
+ from .api_deps import (
+     TokenResponse,
+@@ -72,6 +79,15 @@ from .oauth import no_store, oauth_router
+ logger = structlog.get_logger(__name__)
+ router = APIRouter()
+ 
++# The ``action`` of the audit rows (MVP-347).
++_LOGIN = "POST /api/v1/auth/login"
++_REFRESH = "POST /api/v1/auth/refresh"
++_REAUTH = "POST /api/v1/auth/reauth"
++_LOGOUT = "POST /api/v1/auth/logout"
++_REVOKE_TOKEN = "POST /api/v1/auth/revoke-token"  # noqa: S105 - a route
++_CHANGE_PASSWORD = "POST /api/v1/users/me/password"  # noqa: S105 - a route
++_DELETE_ACCOUNT = "DELETE /api/v1/users/me"
++
+ 
+ def _mask_email(email: str) -> str:
+     """Mask email for logging: u***r@domain.com."""
+@@ -160,6 +176,19 @@ def _reauth_required(message: str = "Confirm that it is you, then try again") ->
+     )
+ 
+ 
++async def _end_session(
++    session_revoker: SessionRevoker, session_id: UUID, user_id: UUID, *, reason: str, action: str,
++) -> None:
++    """End a session for ``reason`` and write that to the audit trail, also when it fails: it may have ended half way."""
++    outcome = AuditOutcome.ERROR
++    try:
++        await session_revoker.revoke_session(session_id, reason=reason)
++        outcome = AuditOutcome.SUCCESS
++    finally:
++        await audit_auth_event(AuditEventType.AUTH_TOKEN_REVOKED, outcome=outcome, action=action, user_id=user_id,
++                               reason_code=reason, session_id=session_id)
++
++
+ async def _refuse_reused_token(session_revoker: SessionRevoker, session_id: UUID, user_id: UUID) -> HTTPException:
+     """End the one session of a refresh token that was used up, its access tokens too, and return the answer.
+ 
+@@ -167,7 +196,7 @@ async def _refuse_reused_token(session_revoker: SessionRevoker, session_id: UUID
+     names the user, whose session, the thief's too, is still open. The same token, sent again, tries again.
+     """
+     with identity_backend_or_503("refresh", user_id=user_id, event="refresh_family_revoke_failed"):
+-        await session_revoker.revoke_session(session_id, reason="refresh_reuse")
++        await _end_session(session_revoker, session_id, user_id, reason="refresh_reuse", action=_REFRESH)
+     logger.warning("refresh_token_reuse_detected_family_revoked", user_id=str(user_id), session_id=str(session_id))
+     return HTTPException(
+         status_code=status.HTTP_401_UNAUTHORIZED,
+@@ -558,6 +587,7 @@ async def login(
+         # P2-11: equalize timing with the wrong-password path (see helper) so a missing
+         # account is indistinguishable from a wrong password by response latency.
+         await _constant_time_dummy_verify(password_service, request_data.password)
++        await audit_login_refused("unknown_account", action=_LOGIN, user_id=None, email_for_hash=request_data.email)
+         raise _invalid_credentials()
+ 
+     # Check if user can login
+@@ -569,12 +599,15 @@ async def login(
+         # Burn an equalizing dummy verify before the 401.
+         await _constant_time_dummy_verify(password_service, request_data.password)
+         logger.warning("login_blocked", user_id=str(user.user_id), reason=error)
++        await audit_login_refused("account_unavailable", action=_LOGIN, user_id=user.user_id)
+         raise _invalid_credentials()
+ 
+     # Verify password
+     result = await password_service.verify_password_async(request_data.password, user.password_hash)
+     if not result.is_valid:
+         await user_service.record_login_attempt(user.user_id, success=False)
++        await audit_wrong_password(
++            user_repository, getattr(request.app.state.service, "step_up_guard", None), user.user_id, action=_LOGIN)
+         raise _invalid_credentials()
+ 
+     # Before anything is written: a refused login leaves no new hash, no reset counter and no session.
+@@ -582,6 +615,7 @@ async def login(
+         if in_strict_environment():
+             logger.warning("login_blocked", user_id=str(user.user_id), reason=_VERIFICATION_REQUIRED)
+             background_tasks.add_task(_send_new_verification_email, user_service, user)
++            await audit_login_refused("email_not_verified", action=_LOGIN, user_id=user.user_id)
+             # FastAPI drops the background work of a raised error, so the app's own answer to it is returned instead.
+             answer: Response = await request.app.exception_handlers[StarletteHTTPException](
+                 request, _invalid_credentials())
+@@ -605,49 +639,57 @@ async def login(
+             password_hash = result.new_hash
+             logger.info("password_migrated", user_id=str(user.user_id), algorithm=result.algorithm_used.value)
+ 
+-    # The password may have changed while the verify waited for its thread; then nothing more is written.
+-    password_hash = await _hash_of_password_now(
+-        user_repository, password_service, user.user_id, request_data.password, password_hash,
+-    )
+-    if password_hash is None:
+-        logger.warning("login_refused_account_changed", user_id=str(user.user_id))
+-        raise _invalid_credentials()
+-
+-    # Record successful login; refused if the account was locked, suspended or deleted since the check above, or if
+-    # the store failed. The answer is that of a wrong password: a 503 here would confirm the password.
+-    if not await user_service.record_login_attempt(user.user_id, success=True):
+-        raise _invalid_credentials()
+-
+-    # Create session
+-    with identity_backend_or_503("login", user_id=user.user_id), identity_backend("session_create"):
+-        session = await session_manager.create_session(
+-            user=user,
+-            ip_address=request_ip(request),
+-            user_agent=request.headers.get("user-agent"),
++    async with audited_sign_in(user.user_id, action=_LOGIN) as sign_in:
++        # The password may have changed while the verify waited for its thread; then nothing more is written.
++        password_hash = await _hash_of_password_now(
++            user_repository, password_service, user.user_id, request_data.password, password_hash,
+         )
++        if password_hash is None:
++            logger.warning("login_refused_account_changed", user_id=str(user.user_id))
++            await audit_login_refused("bad_password", action=_LOGIN, user_id=user.user_id)
++            raise _invalid_credentials()
++
++        # Record successful login; refused if the account was locked, suspended or deleted since the check above, or if
++        # the store failed. The answer is that of a wrong password: a 503 here would confirm the password.
++        if not await user_service.record_login_attempt(user.user_id, success=True):
++            await audit_login_refused("account_unavailable", action=_LOGIN, user_id=user.user_id)
++            raise _invalid_credentials()
++
++        # Create session
++        with identity_backend_or_503("login", user_id=user.user_id):
++            session = await open_session(
++                session_manager, user,
++                action=_LOGIN,
++                ip_address=request_ip(request),
++                user_agent=request.headers.get("user-agent"),
++            )
++        sign_in.session_id = session.session_id
+ 
+-    # A password change or a deletion stores itself first and then ends every session. One that did both before this
+-    # session existed is seen here; one that is stored after this read ends this session too.
+-    if await _changed_since_verified(user_repository, user.user_id, password_hash):
+-        logger.warning("login_refused_account_changed", user_id=str(user.user_id))
+-        try:
+-            await session_manager.revoke_session(session.session_id)
+-        except Exception as e:
+-            logger.error("login_session_revoke_failed", user_id=str(user.user_id), error_type=type(e).__name__)
+-        raise _invalid_credentials()
+-
+-    # Generate tokens
+-    token_pair = await issue_token_pair(
+-        jwt_service, user_service, user,
+-        session_id=session.session_id,
+-        amr=("pwd",),
+-        not_after=session_manager.ends_at(session),
+-    )
++        # A password change or a deletion stores itself first and then ends every session. One that did both before this
++        # session existed is seen here; one that is stored after this read ends this session too.
++        if await _changed_since_verified(user_repository, user.user_id, password_hash):
++            logger.warning("login_refused_account_changed", user_id=str(user.user_id))
++            try:
++                await session_manager.revoke_session(session.session_id)
++            except Exception as e:
++                logger.error("login_session_revoke_failed", user_id=str(user.user_id), error_type=type(e).__name__)
++            await audit_login_refused("account_unavailable", action=_LOGIN, user_id=user.user_id)
++            raise _invalid_credentials()
++
++        # Generate tokens
++        token_pair = await issue_token_pair(
++            jwt_service, user_service, user,
++            session_id=session.session_id,
++            amr=("pwd",),
++            not_after=session_manager.ends_at(session),
++        )
+ 
+     # Increment stats
+     request.app.state.service.increment_stat("logins")
+ 
+     logger.info("user_logged_in", user_id=str(user.user_id), email=_mask_email(user.email))
++    await audit_auth_event(AuditEventType.AUTH_LOGIN_SUCCEEDED, outcome=AuditOutcome.SUCCESS, action=_LOGIN,
++                           user_id=user.user_id, session_id=session.session_id, amr=("pwd",), mfa=False)
+ 
+     return TokenResponse(
+         access_token=token_pair.access_token,
+@@ -735,7 +777,8 @@ async def refresh_token(
+             can_refresh, reason = user.can_refresh() if user else (False, "Account not found")
+             if not can_refresh and (reason != _VERIFICATION_REQUIRED or in_strict_environment()):
+                 logger.warning("token_refresh_denied_account_unavailable", user_id=str(payload.user_id), reason=reason)
+-                await session_revoker.revoke_session(session_id, reason="account_unavailable")
++                await _end_session(
++                    session_revoker, session_id, payload.user_id, reason="account_unavailable", action=_REFRESH)
+                 raise _account_unavailable()
+ 
+             # A logout or a password change since the check above has ended the session; it must stay ended.
+@@ -773,6 +816,8 @@ async def refresh_token(
+     request.app.state.service.increment_stat("token_refreshes")
+ 
+     logger.info("token_refreshed", user_id=str(payload.user_id), rotation=outcome.kind)
++    await audit_auth_event(AuditEventType.AUTH_TOKEN_REFRESHED, outcome=AuditOutcome.SUCCESS, action=_REFRESH,
++                           user_id=payload.user_id, session_id=session_id, amr=payload.amr, mfa=payload.mfa)
+ 
+     return TokenResponse(
+         access_token=token_pair.access_token,
+@@ -817,7 +862,7 @@ async def reauth(
+         can_go_on, reason = user.can_refresh() if user else (False, "Account not found")
+         if not can_go_on and (reason != _VERIFICATION_REQUIRED or in_strict_environment()):
+             logger.warning("reauth_denied_account_unavailable", user_id=str(user_id), reason=reason)
+-            await session_revoker.revoke_session(session_id, reason="account_unavailable")
++            await _end_session(session_revoker, session_id, user_id, reason="account_unavailable", action=_REAUTH)
+             raise _account_unavailable()
+ 
+         if request_data.code is not None:  # WS-08.17 checks it
+@@ -836,11 +881,26 @@ async def reauth(
+                 session = await session_manager.get_session(session_id)
+             fresh_for = timedelta(seconds=REAUTH_TOKEN_TTL_SECONDS)
+             if session is None or datetime.now(timezone.utc) - session.created_at > fresh_for:
++                await audit_login_refused("reauth_refused", action=_REAUTH, user_id=user_id, session_id=session_id)
+                 raise _reauth_required("Sign in with Google again, then try again")
+         else:
+             result = await password_service.verify_password_async(request_data.password, user.password_hash)
+             if not result.is_valid:
+-                if await step_up_guard.record_failure(session_id):
++                ended: AuditOutcome | None = None  # None: the session goes on
++                try:
++                    if await step_up_guard.record_failure(session_id):
++                        ended = AuditOutcome.SUCCESS
++                except IdentityBackendUnavailable as e:
++                    if e.operation == "session_revocation":  # it may have ended half way
++                        ended = AuditOutcome.ERROR
++                    raise
++                finally:  # the password was wrong, whatever became of the count
++                    await audit_login_refused("reauth_failed", action=_REAUTH, user_id=user_id, session_id=session_id)
++                    if ended is not None:
++                        await audit_auth_event(
++                            AuditEventType.AUTH_TOKEN_REVOKED, outcome=ended, action=_REAUTH, user_id=user_id,
++                            reason_code="stepup_failures", session_id=session_id)
++                if ended is not None:
+                     logger.warning("reauth_session_ended", user_id=str(user_id), session_id=str(session_id))
+                     raise HTTPException(
+                         status_code=status.HTTP_401_UNAUTHORIZED,
+@@ -881,23 +941,45 @@ async def logout(
+     natural expiry (~15 min). Blacklisting its JTI makes it rejected immediately.
+     """
+     with identity_backend_or_503("logout", user_id=current_user.user_id):
+-        if current_user.session_id is None:
+-            await session_revoker.revoke_all(current_user.user_id, reason="logout")
+-        else:
+-            await session_revoker.revoke_session(current_user.session_id, reason="logout")
+-        if authorization:
+-            try:
+-                jwt_service = get_jwt_service(request)
+-                token = jwt_service.extract_token_from_header(authorization)
+-                await jwt_service.revoke_token(token)
+-            except IdentityBackendUnavailable:
+-                raise
+-            except Exception as e:
+-                logger.warning("logout_token_blacklist_failed", error_type=type(e).__name__)
++        outcome = AuditOutcome.ERROR  # a revocation that fails may have ended the session half way
++        try:
++            if current_user.session_id is None:
++                await session_revoker.revoke_all(current_user.user_id, reason="logout")
++            else:
++                await session_revoker.revoke_session(current_user.session_id, reason="logout")
++            outcome = AuditOutcome.SUCCESS
++            if authorization:
++                try:
++                    jwt_service = get_jwt_service(request)
++                    token = jwt_service.extract_token_from_header(authorization)
++                    await jwt_service.revoke_token(token)
++                except IdentityBackendUnavailable:
++                    raise
++                except Exception as e:
++                    logger.warning("logout_token_blacklist_failed", error_type=type(e).__name__)
++        finally:  # after a failure the token may not be able to repeat the logout
++            await audit_auth_event(AuditEventType.AUTH_LOGOUT, outcome=outcome, action=_LOGOUT,
++                                   user_id=current_user.user_id, session_id=current_user.session_id)
+     logger.info("user_logged_out", user_id=str(current_user.user_id))
+     return None
+ 
+ 
++async def _audit_revoked_token(claims: dict[str, Any], outcome: AuditOutcome) -> None:
++    """Write the row of a token that was revoked just now, or may have been. An expired one needed no revocation."""
++    if claims.get("exp", 0) <= time.time():
++        return
++
++    def as_uuid(value: Any) -> UUID | None:
++        try:
++            return UUID(value)
++        except (TypeError, ValueError, AttributeError):
++            return None
++
++    await audit_auth_event(
++        AuditEventType.AUTH_TOKEN_REVOKED, outcome=outcome, action=_REVOKE_TOKEN,
++        user_id=as_uuid(claims.get("sub")), reason_code="user_revoke", session_id=as_uuid(claims.get("sid")))
++
++
+ @router.post(
+     "/auth/revoke-token",
+     status_code=status.HTTP_204_NO_CONTENT,
+@@ -917,7 +999,11 @@ async def revoke_token(
+     try:
+         token = jwt_service.extract_token_from_header(authorization)
+         with identity_backend_or_503("revoke_token"):
+-            await jwt_service.revoke_token(token)
++            try:
++                await jwt_service.revoke_token(token)
++            except IdentityBackendUnavailable:
++                await _audit_revoked_token(jwt_service.decode_token_unsafe(token) or {}, AuditOutcome.ERROR)
++                raise
+     except (TokenExpiredError, TokenInvalidError) as e:
+         # W142-SEC-1: no app-level token-error handler exists (IF-01), so map it here.
+         raise HTTPException(
+@@ -926,6 +1012,8 @@ async def revoke_token(
+             headers={"WWW-Authenticate": "Bearer"},
+         )
+     logger.info("token_revoked_via_api")
++    # revoke_token verifies the signature before it asks the store, so the claims are genuine, above too.
++    await _audit_revoked_token(jwt_service.decode_token_unsafe(token) or {}, AuditOutcome.SUCCESS)
+ 
+ 
+ @router.post(
+@@ -960,19 +1048,28 @@ async def change_password(
+         result.error_code == "INVALID_PASSWORD"
+         and await _is_password_now(user_repository, password_service, current_user.user_id, request_data.new_password)
+     ):
++        if result.error_code == "INVALID_PASSWORD":
++            await audit_login_refused("bad_password", action=_CHANGE_PASSWORD, user_id=current_user.user_id,
++                                      session_id=current_user.session_id)
+         raise HTTPException(
+             status_code=status.HTTP_400_BAD_REQUEST,
+             detail=result.error or "Failed to change password",
+         )
+ 
+     # Revoke all sessions
+-    with identity_backend_or_503(
+-        "password_change", user_id=current_user.user_id,
+-        message="Your password was changed, but your devices could not be logged out. Please try again later.",
+-    ):
+-        await session_revoker.revoke_all(
+-            current_user.user_id, reason="password_change", caller=current_user.session_id,
+-        )
++    try:
++        with identity_backend_or_503(
++            "password_change", user_id=current_user.user_id,
++            message="Your password was changed, but your devices could not be logged out. Please try again later.",
++        ):
++            await session_revoker.revoke_all(
++                current_user.user_id, reason="password_change", caller=current_user.session_id,
++            )
++    finally:  # the password is changed, whatever became of the sessions
++        await audit_auth_event(AuditEventType.AUTH_PASSWORD_CHANGED, outcome=AuditOutcome.SUCCESS,
++                               action=_CHANGE_PASSWORD, user_id=current_user.user_id,
++                               reason_code=None if result.success else "already_changed",
++                               session_id=current_user.session_id)
+ 
+     # Increment stats
+     request.app.state.service.increment_stat("password_changes")
+@@ -1020,15 +1117,21 @@ async def delete_current_user(
+             with identity_backend("reauth_token_claim"):
+                 use = await rotation_store.consume(claim.jti, expires_at=claim.expires_at, child_jti=str(uuid4()))
+     except ReauthPurposeMismatch:
++        await audit_login_refused(
++            "reauth_refused", action=_DELETE_ACCOUNT, user_id=user_id, session_id=current_user.session_id)
+         raise HTTPException(
+             status_code=status.HTTP_403_FORBIDDEN,
+             detail={"code": "REAUTH_PURPOSE_MISMATCH", "message": "This confirmation was given for something else"},
+         ) from None
+     except (TokenExpiredError, TokenInvalidError) as e:
+         logger.warning("account_deletion_refused", user_id=str(user_id), error_type=type(e).__name__)
++        await audit_login_refused(
++            "reauth_refused", action=_DELETE_ACCOUNT, user_id=user_id, session_id=current_user.session_id)
+         raise _reauth_required() from None
+     if use.kind != "rotate":
+         logger.warning("account_deletion_refused", user_id=str(user_id), error_type="ReauthTokenUsed")
++        await audit_login_refused(
++            "reauth_refused", action=_DELETE_ACCOUNT, user_id=user_id, session_id=current_user.session_id)
+         raise _reauth_required()
+ 
+     result = await user_service.delete_user(user_id=user_id, reason="user_request")
+@@ -1037,11 +1140,16 @@ async def delete_current_user(
+     if gone and result.erasure_request_id is None:
+         await _delete_account_links(request, user_id)
+     if gone is not False:
++        ended = AuditOutcome.SUCCESS
+         try:
+             await session_revoker.revoke_all(user_id, reason="account_deleted", caller=current_user.session_id)
+         except IdentityBackendUnavailable as e:
+             logger.error("erased_account_sessions_not_revoked", user_id=str(user_id), erased=result.success,
+                          step=e.operation, error_type=e.error_type)
++            ended = AuditOutcome.ERROR
++        if not result.success or ended is AuditOutcome.ERROR:  # else the row of the deletion says it
++            await audit_auth_event(AuditEventType.AUTH_TOKEN_REVOKED, outcome=ended, action=_DELETE_ACCOUNT,
++                                   user_id=user_id, reason_code="account_deleted" if gone else "deletion_unconfirmed")
+ 
+     if not result.success:
+         if result.error_code == "USER_NOT_FOUND":
+@@ -1055,6 +1163,11 @@ async def delete_current_user(
+         )
+ 
+     logger.info("user_deleted_self", user_id=str(user_id))
++    # ``UserService.delete_user`` writes a row of its own for every caller. Both have the id of the request.
++    request_id = result.erasure_request_id
++    await audit_auth_event(AuditEventType.ACCOUNT_DELETED, outcome=AuditOutcome.SUCCESS, action=_DELETE_ACCOUNT,
++                           user_id=user_id, session_id=current_user.session_id,
++                           extra=None if request_id is None else {"erasure_request_id": str(request_id)})
+     return AccountDeletionResponse(erasure_request_id=result.erasure_request_id)
+ 
+ 
+diff --git a/services/user-service/src/auth.py b/services/user-service/src/auth.py
+index 657dd92..be86991 100644
+--- a/services/user-service/src/auth.py
++++ b/services/user-service/src/auth.py
+@@ -12,7 +12,8 @@ from __future__ import annotations
+ import asyncio
+ import math
+ import time
+-from collections.abc import Callable, Iterable
++from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
++from contextlib import asynccontextmanager
+ from dataclasses import dataclass, field
+ from datetime import datetime, timezone, timedelta
+ from typing import Any, Literal, Protocol
+@@ -24,12 +25,16 @@ from pydantic import BaseModel, Field, model_validator
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ import structlog
+ 
++from solace_security import audit_runtime
++from solace_security.audit import AuditEventType, AuditOutcome
++from solace_security.phi_codec import get_phi_codec
+ from solace_security.production_guards import is_strict_environment
+ 
+ from .domain.entities import User, normalize_locale
+ from .domain.service import UserService
+ from .domain.value_objects import UserRole
+ from .infrastructure.jwt_service import JWTService, TokenBlacklist, TokenExpiredError, TokenPair, identity_backend
++from .infrastructure.repository import UserRepository
+ 
+ logger = structlog.get_logger(__name__)
+ 
+@@ -103,6 +108,193 @@ class SessionConfig(BaseSettings):
+         return self
+ 
+ 
++# --- Audit Trail ---
++
++
++async def audit_auth_event(
++    event_type: AuditEventType,
++    *,
++    outcome: AuditOutcome,
++    action: str,
++    user_id: UUID | None,
++    reason_code: str | None = None,
++    session_id: UUID | None = None,
++    amr: Sequence[str] | None = None,
++    mfa: bool | None = None,
++    email_for_hash: str | None = None,
++    extra: Mapping[str, str | int | bool] | None = None,
++) -> None:
++    """Write one authentication event to the audit trail (MVP-347). Never raises.
++
++    Call it once the answer is decided and what the row says is done, and before the answer goes out.
++
++    Args:
++        event_type: What happened
++        outcome: ``FAILURE`` for a wrong credential, ``DENIED`` for a refusal that has another reason, ``ERROR`` when a
++            store failed and the thing may have happened half way
++        action: Method and route template, such as ``POST /api/v1/auth/login``
++        user_id: The account, or None when it is not known
++        reason_code: Why, as a code
++        session_id: The session, when there is one
++        amr: The sign-in methods of the session
++        mfa: Whether a second factor was used
++        email_for_hash: The address typed for an account that does not exist. Only its keyed hash is stored.
++        extra: More details; the audit trail keeps only its own allowed keys
++    """
++    resource_id = None if session_id is None else str(session_id)
++    if resource_id is None and email_for_hash is not None:
++        resource_id = _hashed_address(email_for_hash)
++    details: dict[str, str | int | bool] = dict(extra or {})
++    if reason_code is not None:
++        details["reason_code"] = reason_code
++    if session_id is not None:
++        details["sid"] = str(session_id)
++    if amr is not None:
++        details["amr"] = ",".join(amr)
++    if mfa is not None:
++        details["mfa"] = mfa
++    try:
++        await audit_runtime.audit(
++            event_type,
++            actor_id="anonymous" if user_id is None else str(user_id),
++            actor_type="user",
++            action=action,
++            outcome=outcome,
++            resource_type="account" if session_id is None else "session",
++            resource_id=resource_id,
++            subject_user_id=None if user_id is None else str(user_id),
++            details=details,
++        )
++    except Exception as e:
++        logger.error("auth_audit_failed", event_type=event_type.value, error_type=type(e).__name__)
++
++
++def _hashed_address(email: str) -> str | None:
++    """The address as a keyed hash that links the attempts on it, or None if the codec fails.
++
++    The purpose is its own, so that the hash does not match ``users.email_hash``.
++    """
++    try:
++        return "emailhash:" + get_phi_codec().search_hash(email.strip().lower(), purpose="auth_login_email")
++    except Exception as e:
++        logger.error("audit_email_hash_failed", error_type=type(e).__name__)
++        return None
++
++
++# The reasons of a refused login that mean a wrong credential. Every other one is a refusal.
++_WRONG_CREDENTIAL = frozenset({"bad_password", "unknown_account", "reauth_failed"})
++# The credential was right, and a store failed before the user had a session.
++_SESSION_UNAVAILABLE = "session_unavailable"
++
++
++async def audit_login_refused(
++    reason_code: str,
++    *,
++    action: str,
++    user_id: UUID | None,
++    session_id: UUID | None = None,
++    email_for_hash: str | None = None,
++) -> None:
++    """Write the one row of a login, or of another proof of who is asking, that was refused. Never raises."""
++    outcome = AuditOutcome.FAILURE if reason_code in _WRONG_CREDENTIAL else AuditOutcome.DENIED
++    if reason_code == _SESSION_UNAVAILABLE:
++        outcome = AuditOutcome.ERROR
++    await audit_auth_event(
++        AuditEventType.AUTH_LOGIN_FAILED, outcome=outcome, action=action, user_id=user_id, reason_code=reason_code,
++        session_id=session_id, email_for_hash=email_for_hash,
++    )
++
++
++# Only the wrong password that locks an account asks the counter, so its answer must not wait for one that hangs.
++LOCKOUT_CLAIM_TIMEOUT_SECONDS = 0.1
++
++
++async def audit_wrong_password(
++    user_repository: UserRepository, guard: StepUpGuard | None, user_id: UUID, *, action: str,
++) -> None:
++    """Write the one row of a wrong password that was counted: ``AUTH_LOCKOUT`` if it locked the account. Never raises.
++
++    The caller has seen the account unlocked before it checked the password. ``guard`` picks one of the parallel wrong
++    passwords that all see the same lock; without its answer each is recorded as the lockout, because one too many is
++    better than none.
++
++    A lockout has no row besides that of its wrong password. All rows wait for each other, so a second one would slow
++    this answer or the next, and an unknown address has none: a slow answer would tell that the account exists.
++    """
++    if await _is_new_lock(user_repository, guard, user_id):
++        await audit_auth_event(
++            AuditEventType.AUTH_LOCKOUT, outcome=AuditOutcome.FAILURE, action=action, user_id=user_id,
++            reason_code="bad_password")
++    else:
++        await audit_login_refused("bad_password", action=action, user_id=user_id)
++
++
++async def _is_new_lock(user_repository: UserRepository, guard: StepUpGuard | None, user_id: UUID) -> bool:
++    """Whether the account is locked and no other wrong password has recorded this lock."""
++    try:
++        user = await user_repository.get_by_id(user_id)
++    except Exception as e:
++        logger.error("lockout_recheck_failed", user_id=str(user_id), error_type=type(e).__name__)
++        return False
++    if user is None or user.locked_until is None or not user.is_locked():
++        return False
++    if guard is None:
++        return True
++    try:
++        async with asyncio.timeout(LOCKOUT_CLAIM_TIMEOUT_SECONDS):
++            return await guard.is_first_report(user_id, user.locked_until)
++    except Exception as e:
++        logger.warning("lockout_claim_failed", user_id=str(user_id), error_type=type(e).__name__)
++        return True
++
++
++@dataclass
++class SignInProgress:
++    """How far a sign-in came: the session, once there is one."""
++
++    session_id: UUID | None = None
++
++
++@asynccontextmanager
++async def audited_sign_in(user_id: UUID, *, action: str) -> AsyncIterator[SignInProgress]:
++    """Around everything between the right credential and the tokens: an outage in there leaves a row (MVP-347).
++
++    Its answer differs from that of a wrong password, so whoever guesses learns that this one was right. A refusal (an
++    error with a status below 500) writes its own row, with its own reason.
++    """
++    progress = SignInProgress()
++    try:
++        yield progress
++    except Exception as e:
++        if getattr(e, "status_code", 500) >= 500:
++            await audit_login_refused(
++                _SESSION_UNAVAILABLE, action=action, user_id=user_id, session_id=progress.session_id)
++        raise
++
++
++async def open_session(
++    session_manager: SessionManager | RedisSessionManager, user: User, *, action: str, ip_address: str | None,
++    user_agent: str | None,
++) -> UserSession:
++    """Start the session of a sign-in, and write a row for each older one that the session limit ended for it.
++
++    Raises:
++        IdentityBackendUnavailable: If the session store fails; older sessions may have ended all the same
++    """
++    displaced: list[UUID] = []
++    outcome = AuditOutcome.ERROR
++    try:
++        with identity_backend("session_create"):
++            session = await session_manager.create_session(
++                user=user, ip_address=ip_address, user_agent=user_agent, displaced=displaced)
++        outcome = AuditOutcome.SUCCESS
++        return session
++    finally:
++        for session_id in displaced:
++            await audit_auth_event(AuditEventType.AUTH_TOKEN_REVOKED, outcome=outcome, action=action,
++                                   user_id=user.user_id, reason_code="session_limit", session_id=session_id)
++
++
+ # --- Session Models ---
+ 
+ 
+@@ -271,6 +463,7 @@ class SessionManager(_AccessTokenRevocation):
+         ip_address: str | None = None,
+         user_agent: str | None = None,
+         device_info: dict[str, str] | None = None,
++        displaced: list[UUID] | None = None,
+     ) -> UserSession:
+         """
+         Create a new session for user.
+@@ -283,6 +476,7 @@ class SessionManager(_AccessTokenRevocation):
+             ip_address: Client IP address
+             user_agent: Client user agent
+             device_info: Additional device information
++            displaced: Receives the ids of the live sessions that were removed for the limit
+ 
+         Returns:
+             Created session
+@@ -299,6 +493,8 @@ class SessionManager(_AccessTokenRevocation):
+                 # Revoke oldest session
+                 oldest_session_id = user_session_ids[0]
+                 await self._revoke_session_internal(oldest_session_id)
++                if displaced is not None:
++                    displaced.append(oldest_session_id)
+                 user_session_ids = self._user_sessions.get(user.user_id, [])
+ 
+             # Create new session
+@@ -569,7 +765,9 @@ class RedisSessionManager(_AccessTokenRevocation):
+         ip_address: str | None = None,
+         user_agent: str | None = None,
+         device_info: dict[str, str] | None = None,
++        displaced: list[UUID] | None = None,
+     ) -> UserSession:
++        """See ``SessionManager``. If this fails, ``displaced`` holds the sessions that may have ended."""
+         session = UserSession(
+             user_id=user.user_id,
+             ip_address=ip_address,
+@@ -582,7 +780,8 @@ class RedisSessionManager(_AccessTokenRevocation):
+             pipe.zadd(user_key, {str(session.session_id): session.created_at.timestamp()})
+             pipe.expire(user_key, self._index_ttl)
+             await pipe.execute()
+-        await self._enforce_session_limit(user.user_id, now=session.created_at.timestamp())
++        await self._enforce_session_limit(
++            user.user_id, now=session.created_at.timestamp(), displaced=[] if displaced is None else displaced)
+         self._stats["sessions_created"] += 1
+         logger.info("session_created", session_id=str(session.session_id), user_id=str(user.user_id))
+         return session
+@@ -592,8 +791,8 @@ class RedisSessionManager(_AccessTokenRevocation):
+         members = await self._redis.zrange(key, 0, -1, withscores=True)
+         return [(UUID(sid.decode() if isinstance(sid, bytes) else sid), score) for sid, score in members]
+ 
+-    async def _enforce_session_limit(self, user_id: UUID, *, now: float) -> None:
+-        """End every live session but the newest ``max_sessions_per_user``."""
++    async def _enforce_session_limit(self, user_id: UUID, *, now: float, displaced: list[UUID]) -> None:
++        """End every live session but the newest ``max_sessions_per_user``, and put their ids into ``displaced``."""
+         listed = [sid for sid, _ in await self._listed_sessions(self._user_key(user_id))]
+         records = await self._redis.mget([self._session_key(sid) for sid in listed])
+         live = [sid for sid, record in zip(listed, records, strict=True) if record]
+@@ -601,18 +800,24 @@ class RedisSessionManager(_AccessTokenRevocation):
+         over = [sid for sid in listed if sid not in kept]
+         if not over:
+             return
++        displaced += [sid for sid in live if sid not in kept]  # first: a reply that is lost leaves them ended
+         async with self._redis.pipeline(transaction=True) as pipe:
+             self._queue_end(pipe, user_id, over, now=now)
+-            await pipe.execute()
++            results = await pipe.execute()
++        # Without those that timed out, or that a parallel login ended.
++        displaced[:] = [sid for sid, deleted in zip(over, results[:len(over)], strict=True) if deleted]
++        for sid in displaced:
++            logger.info("session_revoked", session_id=str(sid), user_id=str(user_id), reason="session_limit")
+ 
+     def _queue_end(self, pipe: Any, user_id: UUID, session_ids: list[UUID], *, now: float) -> None:
+-        """Queue the end of sessions; the first result is the number of records that were still there.
++        """Queue the end of sessions; the first results say, for each of them, whether its record was still there.
+ 
+         The ids are moved, not dropped, so that ending every session still finds them. One that timed out earlier is
+         listed from ``now`` too: a little longer than its last access token needs, never shorter.
+         """
+         ended_key = self._ended_key(user_id)
+-        pipe.delete(*(self._session_key(sid) for sid in session_ids))
++        for sid in session_ids:
++            pipe.delete(self._session_key(sid))
+         pipe.zrem(self._user_key(user_id), *(str(sid) for sid in session_ids))
+         pipe.zadd(ended_key, {str(sid): now for sid in session_ids})
+         pipe.zremrangebyscore(ended_key, "-inf", now - self._token_life)
+@@ -985,7 +1190,8 @@ class StepUpGuard:
+     """Ends a session in which the user's password was guessed wrong too often (MVP-229).
+ 
+     It counts per session, not per account: whoever holds a stolen access token loses that session, and cannot lock the
+-    owner out. Both methods raise ``IdentityBackendUnavailable`` when a store fails.
++    owner out. Every method raises ``IdentityBackendUnavailable`` when a store fails: with the operation
++    ``session_revocation`` if the session may have ended half way.
+     """
+ 
+     def __init__(
+@@ -1014,6 +1220,14 @@ class StepUpGuard:
+         with identity_backend("step_up_counter"):
+             await self._counter.clear(self._key(session_id))
+ 
++    async def is_first_report(self, user_id: UUID, locked_until: datetime) -> bool:
++        """True for the first call about this lock of the account, in all instances; for the audit trail."""
++        seconds_left = (locked_until - datetime.now(locked_until.tzinfo)).total_seconds()
++        with identity_backend("step_up_counter"):
++            count = await self._counter.incr(
++                f"lockout_seen:{user_id}:{locked_until.timestamp()}", max(1, math.ceil(seconds_left)) + 60)
++        return count == 1
++
+ 
+ # --- Authentication Service ---
+ 
+diff --git a/services/user-service/src/oauth.py b/services/user-service/src/oauth.py
+index 0d48f61..ba6aabb 100644
+--- a/services/user-service/src/oauth.py
++++ b/services/user-service/src/oauth.py
+@@ -52,9 +52,19 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+ from fastapi.responses import RedirectResponse
+ from pydantic import BaseModel, Field
+ 
++from solace_security.audit import AuditEventType, AuditOutcome
++
+ from .api import TokenResponse
+ from .api_deps import identity_backend_or_503, in_strict_environment, request_ip
+-from .auth import issue_token_pair
++from .auth import (
++    SignInProgress,
++    audit_auth_event,
++    audit_login_refused,
++    audit_wrong_password,
++    audited_sign_in,
++    issue_token_pair,
++    open_session,
++)
+ from .domain.entities import normalize_email
+ from .domain.value_objects import AccountStatus
+ from .infrastructure.jwt_service import identity_backend
+@@ -89,6 +99,12 @@ OAUTH_LINK_CODE_TTL_SECONDS = 300
+ OAUTH_STATE_COOKIE = "solace_oauth_state"
+ _COOKIE_PATH = "/api/v1/auth/oauth/google"
+ 
++# The ``action`` of the audit rows (MVP-347).
++_START = "GET /api/v1/auth/oauth/google/start"
++_CALLBACK = "GET /api/v1/auth/oauth/google/callback"
++_EXCHANGE = "POST /api/v1/auth/oauth/google/exchange"
++_LINK = "POST /api/v1/auth/oauth/google/link"
++
+ # The query parameters in which the callback answers. A caller's own of these names are dropped.
+ _ANSWER_PARAMETERS = frozenset({"code", "error", "link_code"})
+ 
+@@ -428,6 +444,7 @@ async def google_oauth_start(request: Request, redirect_uri: str = "") -> Redire
+     svc = request.app.state.service
+     if not redirect_allowed(redirect_uri, getattr(svc, "oauth_allowed_origins", None) or frozenset()):
+         logger.warning("google_oauth_redirect_refused")
++        await audit_login_refused("oauth_redirect_refused", action=_START, user_id=None)
+         raise HTTPException(
+             status_code=status.HTTP_400_BAD_REQUEST,
+             detail={"code": "REDIRECT_URI_NOT_ALLOWED", "message": "This redirect_uri is not allowed"},
+@@ -484,6 +501,7 @@ async def google_oauth_callback(
+     ):
+         # The cookie stays: it can belong to a sign-in that this browser really started.
+         logger.warning("google_oauth_state_mismatch", known_state=pending is not None, has_cookie=bool(binding))
++        await audit_login_refused("oauth_state_mismatch", action=_CALLBACK, user_id=None)
+         raise HTTPException(
+             status_code=status.HTTP_400_BAD_REQUEST,
+             detail={"code": "OAUTH_STATE_MISMATCH", "message": "This sign-in was not started here or has expired. Start again."},
+@@ -494,15 +512,19 @@ async def google_oauth_callback(
+         logger.info("google_oauth_not_granted")
+         answer = {"error": "oauth_failed"}
+     else:
++        user_id = None
+         try:
+-            answer = await _finish_callback(svc, settings, verifier, code_store, code=code, pending=pending)
++            answer, user_id = await _finish_callback(svc, settings, verifier, code_store, code=code, pending=pending)
+         except HTTPException as exc:
+             blocked = exc.status_code == status.HTTP_403_FORBIDDEN
++            user_id = getattr(exc, "user_id", None)
+             logger.warning("google_oauth_callback_refused", status=exc.status_code)
+             answer = {"error": "account_unavailable" if blocked else "oauth_failed"}
+         except Exception as exc:  # the browser is in the middle of a sign-in: a JSON 500 would strand it
+             logger.error("google_oauth_callback_failed", error_type=type(exc).__name__)
+             answer = {"error": "oauth_failed"}
++        if "error" in answer:  # no /exchange will follow, so the row of this sign-in is written here
++            await audit_login_refused(answer["error"], action=_CALLBACK, user_id=user_id)
+ 
+     response = _redirect(_answer_url(pending.redirect_uri, **answer))
+     response.delete_cookie(
+@@ -514,8 +536,11 @@ async def google_oauth_callback(
+ async def _finish_callback(
+     svc: Any, settings: GoogleOAuthSettings, verifier: Callable[..., Any], code_store: Any, *, code: str,
+     pending: PendingAuthorization,
+-) -> dict[str, str]:
+-    """Google's ``code`` turned into one of ours: the answer for the app's URL. No session exists yet."""
++) -> tuple[dict[str, str], UUID | None]:
++    """Google's ``code`` turned into one of ours: the answer for the app's URL, and the account when it is known.
++
++    No session exists yet.
++    """
+     # 1. Exchange the authorization code for tokens (injectable HTTP client).
+     client_factory = getattr(svc, "oauth_http_client_factory", None) or default_httpx_client_factory
+     http_client = client_factory()
+@@ -526,7 +551,7 @@ async def _finish_callback(
+         id_token = tokens.get("id_token")
+     except Exception as exc:
+         logger.warning("google_oauth_token_exchange_failed", error_type=type(exc).__name__)
+-        return {"error": "oauth_failed"}
++        return {"error": "oauth_failed"}, None
+     finally:
+         aclose = getattr(http_client, "aclose", None)
+         if aclose is not None:
+@@ -536,7 +561,7 @@ async def _finish_callback(
+                 pass
+     if not id_token:
+         logger.warning("google_oauth_id_token_missing")
+-        return {"error": "oauth_failed"}
++        return {"error": "oauth_failed"}, None
+ 
+     # 2. VERIFY the id_token via the existing verifier (injectable for tests). The nonce binds it to this sign-in.
+     try:
+@@ -544,16 +569,16 @@ async def _finish_callback(
+         identity: GoogleIdentity = await verified if inspect.isawaitable(verified) else verified
+     except EmailNotVerified:
+         logger.warning("google_oauth_email_not_verified")
+-        return {"error": "email_not_verified"}
++        return {"error": "email_not_verified"}, None
+     except Exception as exc:
+         logger.warning("google_oauth_id_token_invalid", error_type=type(exc).__name__)
+-        return {"error": "oauth_failed"}
++        return {"error": "oauth_failed"}, None
+ 
+     # 3. Find the account of the Google subject, or create one.
+     resolution = await resolve_google_user(svc, identity)
+     if resolution.kind == "unverified":
+         logger.warning("google_oauth_email_not_verified")
+-        return {"error": "email_not_verified"}
++        return {"error": "email_not_verified"}, None
+     if resolution.kind == "link_required":
+         # Nothing is said about the state of an account that this person has not proven to be theirs.
+         link_code = secrets.token_urlsafe(32)
+@@ -563,15 +588,15 @@ async def _finish_callback(
+             ttl_seconds=OAUTH_LINK_CODE_TTL_SECONDS,
+         )
+         logger.info("google_oauth_link_required", user_id=str(resolution.user_id))
+-        return {"error": "account_link_required", "link_code": link_code}
++        return {"error": "account_link_required", "link_code": link_code}, resolution.user_id
+     user = resolution.user
+     if user is None:  # linked, but the account has ended: never a second account for the same subject
+         logger.warning("google_oauth_login_blocked", user_id=str(resolution.user_id), reason="Account not found")
+-        return {"error": "account_unavailable"}
++        return {"error": "account_unavailable"}, resolution.user_id
+ 
+     # 4. An account that may not sign in gets no code. /exchange asks again.
+     if not _sign_in_allowed(user, user.user_id):
+-        return {"error": "account_unavailable"}
++        return {"error": "account_unavailable"}, user.user_id
+ 
+     # 5. Hand the browser a one-time code. The flow keeps it apart from other codes in the same store.
+     one_time_code = secrets.token_urlsafe(32)
+@@ -580,7 +605,7 @@ async def _finish_callback(
+         ttl_seconds=OAUTH_CODE_TTL_SECONDS,
+     )
+     logger.info("google_oauth_callback_succeeded", user_id=str(user.user_id))
+-    return {"code": one_time_code}
++    return {"code": one_time_code}, user.user_id
+ 
+ 
+ @oauth_router.post(
+@@ -598,21 +623,24 @@ async def google_oauth_exchange(request_data: OAuthExchangeRequest, request: Req
+     svc = request.app.state.service
+     code_store = _store(svc, "oauth_code_store")
+ 
+-    payload = await _take_code(code_store, request_data.code, flow=_LOGIN_FLOW, operation="google_exchange")
++    payload = await _take_code(code_store, request_data.code, flow=_LOGIN_FLOW, operation="google_exchange", action=_EXCHANGE)
+     user_id = UUID(payload["user_id"])
+ 
+-    # Enforce the SAME account-status gate as password login: a SUSPENDED /
+-    # INACTIVE / locked account MUST NOT obtain tokens via the Google flow (authz
+-    # bypass caught in Wave-5 adversarial verify). A Google-verified email already
+-    # satisfies email-verification, so a residual "Email verification required" does
+-    # not block here; suspension and lockout DO.
+-    with identity_backend_or_503("google_exchange", user_id=user_id), identity_backend("account_read"):
+-        user = await svc.user_repository.get_by_id(user_id)
+-    if not _sign_in_allowed(user, user_id):
+-        raise _account_unavailable()
+-    return await _sign_in(
+-        svc, request, user, amr=tuple(payload["amr"]), operation="google_exchange", refused=_account_unavailable,
+-    )
++    async with audited_sign_in(user_id, action=_EXCHANGE) as progress:
++        # Enforce the SAME account-status gate as password login: a SUSPENDED /
++        # INACTIVE / locked account MUST NOT obtain tokens via the Google flow (authz
++        # bypass caught in Wave-5 adversarial verify). A Google-verified email already
++        # satisfies email-verification, so a residual "Email verification required" does
++        # not block here; suspension and lockout DO.
++        with identity_backend_or_503("google_exchange", user_id=user_id), identity_backend("account_read"):
++            user = await svc.user_repository.get_by_id(user_id)
++        if not _sign_in_allowed(user, user_id):
++            await audit_login_refused("account_unavailable", action=_EXCHANGE, user_id=user_id)
++            raise _account_unavailable()
++        return await _sign_in(
++            svc, request, user, amr=tuple(payload["amr"]), operation="google_exchange", refused=_account_unavailable,
++            action=_EXCHANGE, progress=progress,
++        )
+ 
+ 
+ @oauth_router.post(
+@@ -636,55 +664,75 @@ async def google_oauth_link(request_data: OAuthLinkRequest, request: Request) ->
+     code_store = _store(svc, "oauth_code_store")
+     accounts = _store(svc, "oauth_account_repository")
+ 
+-    payload = await _take_code(code_store, request_data.link_code, flow=_LINK_FLOW, operation="google_link")
++    payload = await _take_code(code_store, request_data.link_code, flow=_LINK_FLOW, operation="google_link", action=_LINK)
+     user_id = UUID(payload["user_id"])
+     with identity_backend_or_503("google_link", user_id=user_id), identity_backend("account_read"):
+         user = await svc.user_repository.get_by_id(user_id)
+     if not _sign_in_allowed(user, user_id):
+         await _constant_time_dummy_verify(svc.password_service, request_data.password)
++        await audit_login_refused("account_unavailable", action=_LINK, user_id=user_id)
+         raise _invalid_credentials()
+ 
+     result = await svc.password_service.verify_password_async(request_data.password, user.password_hash)
+     if not result.is_valid:
+         await svc.user_service.record_login_attempt(user_id, success=False)
+-        raise _invalid_credentials()
+-    # The password may have changed while the verify waited for its thread.
+-    password_hash = await _hash_of_password_now(
+-        svc.user_repository, svc.password_service, user_id, request_data.password, user.password_hash,
+-    )
+-    if password_hash is None or not await svc.user_service.record_login_attempt(user_id, success=True):
++        await audit_wrong_password(
++            svc.user_repository, getattr(svc, "step_up_guard", None), user_id, action=_LINK)
+         raise _invalid_credentials()
+ 
+-    refused = None
+-    with identity_backend_or_503("google_link", user_id=user_id), identity_backend("account_link"):
++    async with audited_sign_in(user_id, action=_LINK) as progress:
++        # The password may have changed while the verify waited for its thread.
++        password_hash = await _hash_of_password_now(
++            svc.user_repository, svc.password_service, user_id, request_data.password, user.password_hash,
++        )
++        if password_hash is None:
++            await audit_login_refused("bad_password", action=_LINK, user_id=user_id)
++            raise _invalid_credentials()
++        if not await svc.user_service.record_login_attempt(user_id, success=True):
++            await audit_login_refused("account_unavailable", action=_LINK, user_id=user_id)
++            raise _invalid_credentials()
++
++        refused, reason, linked = None, "", False
+         try:
+-            await accounts.link(user_id, _GOOGLE, payload["subject"], password_hash=password_hash)
+-            if _is_unverified(user):
+-                # If this fails, the next Google sign-in repairs it: the subject is linked now.
+-                await svc.user_repository.mark_email_verified(user_id)
+-        except OAuthSubjectAlreadyLinked:
+-            refused = HTTPException(
+-                status_code=status.HTTP_409_CONFLICT,
+-                detail={"code": "OAUTH_SUBJECT_LINKED", "message": "This Google account is linked to another account"},
++            with identity_backend_or_503("google_link", user_id=user_id), identity_backend("account_link"):
++                try:
++                    await accounts.link(user_id, _GOOGLE, payload["subject"], password_hash=password_hash)
++                    linked = True
++                    if _is_unverified(user):
++                        # If this fails, the next Google sign-in repairs it: the subject is linked now.
++                        await svc.user_repository.mark_email_verified(user_id)
++                except OAuthSubjectAlreadyLinked:
++                    reason = "oauth_subject_linked"
++                    refused = HTTPException(
++                        status_code=status.HTTP_409_CONFLICT,
++                        detail={"code": "OAUTH_SUBJECT_LINKED",
++                                "message": "This Google account is linked to another account"},
++                    )
++                except EntityNotFoundError:  # deleted, or its password changed, since the check above
++                    refused, reason = _invalid_credentials(), "account_unavailable"
++            if refused is not None:
++                logger.warning("google_oauth_link_refused", user_id=str(user_id), status=refused.status_code)
++                await audit_login_refused(reason, action=_LINK, user_id=user_id)
++                raise refused
++            logger.info("google_oauth_account_linked", user_id=str(user_id))
++            return await _sign_in(
++                svc, request, user, amr=(_GOOGLE,), operation="google_link", refused=_invalid_credentials,
++                action=_LINK, progress=progress, password_hash=password_hash, reason_code="account_linked",
+             )
+-        except EntityNotFoundError:  # deleted, or its password changed, since the check above
+-            refused = _invalid_credentials()
+-    if refused is not None:
+-        logger.warning("google_oauth_link_refused", user_id=str(user_id), status=refused.status_code)
+-        raise refused
+-    logger.info("google_oauth_account_linked", user_id=str(user_id))
+-    return await _sign_in(
+-        svc, request, user, amr=(_GOOGLE,), operation="google_link", refused=_invalid_credentials,
+-        password_hash=password_hash,
+-    )
++        except Exception:
++            if linked:  # for good, although no session began
++                await audit_auth_event(AuditEventType.AUTH_OAUTH_LOGIN, outcome=AuditOutcome.PARTIAL, action=_LINK,
++                                       user_id=user_id, reason_code="account_linked")
++            raise
+ 
+ 
+-async def _take_code(code_store: Any, code: str, *, flow: str, operation: str) -> dict[str, Any]:
++async def _take_code(code_store: Any, code: str, *, flow: str, operation: str, action: str) -> dict[str, Any]:
+     """The payload of a one-time code of this ``flow``; 400 for every other code, which is then used up too."""
+     with identity_backend_or_503(operation), identity_backend("oauth_code_take"):
+         payload = await code_store.take(code)
+     if payload is None or payload.get("flow") != flow:
+         logger.warning("google_oauth_code_refused", known_code=payload is not None)
++        await audit_login_refused("oauth_code_refused", action=action, user_id=None)
+         raise HTTPException(
+             status_code=status.HTTP_400_BAD_REQUEST,
+             detail={"code": "INVALID_CODE", "message": "This code is invalid, used or expired. Sign in again."},
+@@ -694,32 +742,39 @@ async def _take_code(code_store: Any, code: str, *, flow: str, operation: str) -
+ 
+ async def _sign_in(
+     svc: Any, request: Request, user: Any, *, amr: tuple[str, ...], operation: str,
+-    refused: Callable[[], HTTPException], password_hash: str | None = None,
++    refused: Callable[[], HTTPException], action: str, progress: SignInProgress, password_hash: str | None = None,
++    reason_code: str | None = None,
+ ) -> TokenResponse:
+     """Start a Google session and issue the normal Solace tokens (mirror the password-login path).
+ 
+     ``password_hash`` is given when a password was proven: a change of it since then refuses the sign-in as well.
+     """
+     user_id = user.user_id
+-    with identity_backend_or_503(operation, user_id=user_id), identity_backend("session_create"):
+-        session = await svc.session_manager.create_session(
+-            user=user,
++    with identity_backend_or_503(operation, user_id=user_id):
++        session = await open_session(
++            svc.session_manager, user,
++            action=action,
+             ip_address=request_ip(request),
+             user_agent=request.headers.get("user-agent"),
+         )
++    progress.session_id = session.session_id
+ 
+     # As in password login: a deletion or a suspension that was stored before this session existed is seen here, and a
+     # deletion that is stored after this read ends this session too.
++    changed = False
+     try:
+         with identity_backend_or_503(operation, user_id=user_id), identity_backend("account_recheck"):
+             current = await svc.user_repository.get_by_id(user_id)
+-        if not _sign_in_allowed(current, user_id) or password_hash not in (None, current.password_hash):
++        changed = not _sign_in_allowed(current, user_id) or password_hash not in (None, current.password_hash)
++        if changed:
+             raise refused()
+     except HTTPException:
+         try:
+             await svc.session_manager.revoke_session(session.session_id)  # no token names it yet
+         except Exception as exc:
+             logger.error("login_session_revoke_failed", user_id=str(user_id), error_type=type(exc).__name__)
++        if changed:
++            await audit_login_refused("account_unavailable", action=action, user_id=user_id)
+         raise
+ 
+     token_pair = await issue_token_pair(
+@@ -734,6 +789,8 @@ async def _sign_in(
+         pass
+ 
+     logger.info("google_oauth_login_succeeded", user_id=str(user.user_id))
++    await audit_auth_event(AuditEventType.AUTH_OAUTH_LOGIN, outcome=AuditOutcome.SUCCESS, action=action, user_id=user_id,
++                           reason_code=reason_code, session_id=session.session_id, amr=amr, mfa=False)
+     return TokenResponse(
+         access_token=token_pair.access_token,
+         refresh_token=token_pair.refresh_token,
+@@ -759,12 +816,17 @@ def _account_unavailable() -> HTTPException:
+     )
+ 
+ 
++class _AccountEnded(HTTPException):
++    """The account was deleted during the callback. It carries the id for the audit row."""
++
++    def __init__(self, user_id: UUID) -> None:
++        super().__init__(status_code=status.HTTP_403_FORBIDDEN, detail="Account is not permitted to sign in")
++        self.user_id = user_id
++
++
+ def _account_deleted(user_id: UUID) -> HTTPException:
+     logger.warning("google_oauth_login_blocked", user_id=str(user_id), reason="Account has been deleted")
+-    return HTTPException(
+-        status_code=status.HTTP_403_FORBIDDEN,
+-        detail="Account is not permitted to sign in",
+-    )
++    return _AccountEnded(user_id)
+ 
+ 
+ def _sign_in_allowed(user: Any | None, user_id: UUID) -> bool:
+diff --git a/services/user-service/tests/identity_testkit.py b/services/user-service/tests/identity_testkit.py
+index 7998037..6cc07c1 100644
+--- a/services/user-service/tests/identity_testkit.py
++++ b/services/user-service/tests/identity_testkit.py
+@@ -73,6 +73,34 @@ class RotationClock:
+         return self.now
+ 
+ 
++class AuditSpy:
++    """Stands in for ``audit_runtime.audit`` and keeps every call."""
++
++    def __init__(self) -> None:
++        self.calls: list[dict[str, Any]] = []
++
++    async def __call__(self, event_type: Any, **kwargs: Any) -> None:
++        self.calls.append({"event_type": event_type, **kwargs})
++
++    def types(self) -> list[Any]:
++        return [call["event_type"] for call in self.calls]
++
++
++def install_audit_spy(monkeypatch: Any) -> AuditSpy:
++    from solace_security import audit_runtime
++
++    spy = AuditSpy()
++    monkeypatch.setattr(audit_runtime, "audit", spy)
++    return spy
++
++
++def fake_codec(monkeypatch: Any) -> None:
++    import src.auth as auth_module
++
++    monkeypatch.setattr(auth_module, "get_phi_codec",
++                        lambda: SimpleNamespace(search_hash=lambda value, *, purpose: "h" * 64))
++
++
+ def redis_sessions(client: Any) -> RedisSessionManager:
+     return RedisSessionManager(client, SessionConfig(secret_key=SECRET))
+ 
+diff --git a/services/user-service/tests/test_mvp_347_auth_audit_events.py b/services/user-service/tests/test_mvp_347_auth_audit_events.py
+new file mode 100644
+index 0000000..3672294
+--- /dev/null
++++ b/services/user-service/tests/test_mvp_347_auth_audit_events.py
+@@ -0,0 +1,1241 @@
++"""MVP-347: login, lockout, logout, refresh, revocation, password change, Google sign-in and deletion are audited."""
++from __future__ import annotations
++
++import asyncio
++import inspect
++from datetime import UTC, datetime, timedelta
++from types import SimpleNamespace
++from typing import Any
++from urllib.parse import parse_qs, urlsplit
++from uuid import UUID, uuid4
++
++import fakeredis.aioredis
++import pytest
++from fixtures import InMemoryErasureRequestRepository
++from identity_testkit import (
++    PASSWORD,
++    RotationClock,
++    bearer,
++    build_identity_app,
++    claims,
++    client_for,
++    enable_google_oauth,
++    fake_codec,
++    google_round_trip,
++    google_sign_in,
++    install_audit_spy,
++    login,
++    reauth_headers,
++    redis_sessions,
++    seed_user,
++)
++from structlog.testing import capture_logs
++
++from solace_security import audit_runtime
++from solace_security.audit import AuditEventType as E
++from solace_security.audit import AuditOutcome as O
++from solace_security.phi_codec import get_phi_codec
++from src import auth as auth_module
++from src.auth import (
++    InMemoryRefreshRotationStore,
++    RedisFailureCounter,
++    SessionConfig,
++    SessionManager,
++)
++from src.domain.value_objects import AccountStatus
++from src.infrastructure.jwt_service import IdentityBackendUnavailable
++from src.infrastructure.oauth_google import EmailNotVerified, GoogleIdentity
++from src.infrastructure.repository import EntityNotFoundError
++
++LOGIN = "/api/v1/auth/login"
++REFRESH = "/api/v1/auth/refresh"
++REAUTH = "/api/v1/auth/reauth"
++LOGOUT = "/api/v1/auth/logout"
++REVOKE = "/api/v1/auth/revoke-token"
++CHANGE = "/api/v1/users/me/password"
++ME = "/api/v1/users/me"
++START = "/api/v1/auth/oauth/google/start"
++CALLBACK = "/api/v1/auth/oauth/google/callback"
++EXCHANGE = "/api/v1/auth/oauth/google/exchange"
++LINK = "/api/v1/auth/oauth/google/link"
++WRONG = "Wrong-Horse-1"
++NEW = "Another-Horse-7"
++LOCKOUT = (E.AUTH_LOCKOUT, O.FAILURE, "bad_password")  # the wrong password that locks
++
++
++@pytest.fixture
++def spy(monkeypatch):
++    """The audit calls of a test. At the end: none holds personal data, and nothing in one would be redacted."""
++    spy = install_audit_spy(monkeypatch)
++    fake_codec(monkeypatch)
++    yield spy
++    for call in spy.calls:
++        details = call["details"]
++        assert audit_runtime.sanitize_details(details) == details, call
++        assert set(details) <= {"sid", "amr", "mfa", "reason_code", "erasure_request_id", "stores", "count"}
++        assert not any(secret in repr(call) for secret in ("@", "example.com", PASSWORD, WRONG, NEW, "eyJ")), call
++        assert isinstance(call["outcome"], O) and call["actor_type"] == "user"
++
++
++async def _down(*args: Any, **kwargs: Any) -> Any:
++    raise ConnectionError("synthetic-secret")
++
++
++def _rows(spy) -> list[tuple]:
++    return [(c["event_type"], c["outcome"], c["details"].get("reason_code")) for c in spy.calls]
++
++
++def _failed(reason: str, outcome: O = O.FAILURE) -> tuple:
++    return E.AUTH_LOGIN_FAILED, outcome, reason
++
++
++def _sid(tokens: dict) -> str:
++    return claims(tokens["access_token"])["sid"]
++
++
++def _error(response) -> tuple[int, str]:
++    return response.status_code, response.json()["error"]["code"]
++
++
++async def _set(state, user, **columns: Any) -> None:
++    current = await state.user_repository.get_by_id(user.user_id)
++    await state.user_repository.overwrite(current.model_copy(update=columns))
++
++
++# --- The brief's cases ---
++
++
++async def test_mvp_347_login_success_and_failures_are_audited(monkeypatch):
++    spy = install_audit_spy(monkeypatch)
++    fake_codec(monkeypatch)
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        await c.post(LOGIN, json={"email": "alice@example.com", "password": "Wrong-Horse-1"})
++        await c.post(LOGIN, json={"email": "ghost@example.com", "password": PASSWORD})
++        tokens = await login(c)
++    assert spy.types() == [E.AUTH_LOGIN_FAILED, E.AUTH_LOGIN_FAILED, E.AUTH_LOGIN_SUCCEEDED]
++    known, unknown, ok = spy.calls
++    assert (known["subject_user_id"], known["details"]["reason_code"]) == (str(user.user_id), "bad_password")
++    assert (unknown["actor_id"], unknown["resource_id"], unknown["details"]["reason_code"]) == (
++        "anonymous", "emailhash:" + "h" * 64, "unknown_account")
++    assert ok["details"] == {"amr": "pwd", "sid": claims(tokens["access_token"])["sid"], "mfa": False}
++    assert "alice@example.com" not in repr(spy.calls) and "ghost@example.com" not in repr(spy.calls)
++    assert PASSWORD not in repr(spy.calls)
++
++
++async def test_mvp_347_lockout_session_and_account_events_are_audited(monkeypatch):
++    spy = install_audit_spy(monkeypatch)
++    fake_codec(monkeypatch)
++    app, state = build_identity_app()
++    await seed_user(state, email="bob@example.com")
++    await seed_user(state)
++    request_id = uuid4()
++
++    async def delete_user(user_id, reason=None):  # WS-14.16 DeleteUserResult shape
++        return SimpleNamespace(success=True, error=None, error_code=None, erasure_request_id=request_id)
++
++    state.user_service.delete_user = delete_user
++    async with client_for(app) as c:
++        for _ in range(5):
++            await c.post(LOGIN, json={"email": "bob@example.com", "password": "Wrong-Horse-1"})
++        assert spy.types()[-2:] == [E.AUTH_LOGIN_FAILED, E.AUTH_LOCKOUT]
++        tokens = await login(c)
++        refreshed = (await c.post("/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]})).json()
++        await c.post("/api/v1/auth/revoke-token", headers=bearer(tokens["access_token"]))
++        await c.post("/api/v1/auth/logout", headers=bearer(refreshed["access_token"]))
++        again = await login(c)
++        await c.post("/api/v1/users/me/password", headers=bearer(again["access_token"]),
++                     json={"current_password": PASSWORD, "new_password": "Another-Horse-7"})
++        third = await login(c, password="Another-Horse-7")
++        reauth = (await c.post("/api/v1/auth/reauth", headers=bearer(third["access_token"]),
++                               json={"password": "Another-Horse-7", "purpose": "account_delete"})).json()
++        await c.delete("/api/v1/users/me", headers={**bearer(third["access_token"]),
++                                                     "X-Reauth-Token": reauth["reauth_token"]})
++    tail = [t for t in spy.types() if t is not E.AUTH_LOGIN_SUCCEEDED][-5:]
++    assert tail == [E.AUTH_TOKEN_REFRESHED, E.AUTH_TOKEN_REVOKED, E.AUTH_LOGOUT, E.AUTH_PASSWORD_CHANGED, E.ACCOUNT_DELETED]
++    assert spy.calls[-1]["details"]["erasure_request_id"] == str(request_id)
++
++
++async def test_mvp_347_refresh_reuse_and_google_sign_in_are_audited(monkeypatch):
++    spy = install_audit_spy(monkeypatch)
++    fake_codec(monkeypatch)
++    clock = type("Clock", (), {"now": 0.0, "__call__": lambda self: self.now})()
++    app, state = build_identity_app(rotation_store=InMemoryRefreshRotationStore(clock=clock))
++    await seed_user(state)
++    enable_google_oauth(state, identity=GoogleIdentity(provider_user_id="g-a", email="g@example.com", email_verified=True))
++    async with client_for(app) as c:
++        tokens = await login(c)
++        await c.post("/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]})
++        clock.now += 31
++        await c.post("/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]})
++        reuse = spy.calls[-1]
++        code = parse_qs(urlsplit((await google_round_trip(c)).headers["location"]).query)["code"][0]
++        await c.post("/api/v1/auth/oauth/google/exchange", json={"code": code})
++    assert (reuse["event_type"], reuse["details"]["reason_code"]) == (E.AUTH_TOKEN_REVOKED, "refresh_reuse")
++    assert spy.calls[-1]["event_type"] is E.AUTH_OAUTH_LOGIN and spy.calls[-1]["details"]["amr"] == "google"
++
++
++# --- The row itself ---
++
++
++async def test_mvp_347_the_row_of_a_session_and_of_an_account(spy):
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        await c.post(LOGIN, json={"email": "alice@example.com", "password": WRONG})
++        tokens = await login(c)
++    uid = str(user.user_id)
++    assert spy.calls == [
++        {"event_type": E.AUTH_LOGIN_FAILED, "actor_id": uid, "actor_type": "user", "action": f"POST {LOGIN}",
++         "outcome": O.FAILURE, "resource_type": "account", "resource_id": None, "subject_user_id": uid,
++         "details": {"reason_code": "bad_password"}},
++        {"event_type": E.AUTH_LOGIN_SUCCEEDED, "actor_id": uid, "actor_type": "user", "action": f"POST {LOGIN}",
++         "outcome": O.SUCCESS, "resource_type": "session", "resource_id": _sid(tokens), "subject_user_id": uid,
++         "details": {"sid": _sid(tokens), "amr": "pwd", "mfa": False}},
++    ]
++
++
++async def test_mvp_347_an_unknown_address_is_hashed_for_this_purpose_only(monkeypatch):
++    spy = install_audit_spy(monkeypatch)  # with the real codec
++    app, _state = build_identity_app()
++    async with client_for(app) as c:
++        for typed in ("ghost@example.com", "  GHOST@Example.com ", "other@example.com"):
++            assert (await c.post(LOGIN, json={"email": typed, "password": PASSWORD})).status_code == 401
++    codec = get_phi_codec()
++    first, second, other = (call["resource_id"] for call in spy.calls)
++    assert first == second == "emailhash:" + codec.search_hash("ghost@example.com", purpose="auth_login_email")
++    assert other not in (None, first)
++    assert codec.search_hash("ghost@example.com", purpose="users.email") not in first
++    assert {(c["resource_type"], c["subject_user_id"], c["actor_id"]) for c in spy.calls} == {("account", None, "anonymous")}
++
++
++async def test_mvp_347_a_codec_that_fails_costs_only_the_hash(monkeypatch):
++    spy = install_audit_spy(monkeypatch)
++
++    def no_codec():
++        raise RuntimeError("synthetic-secret")
++
++    monkeypatch.setattr(auth_module, "get_phi_codec", no_codec)
++    app, _state = build_identity_app()
++    async with client_for(app) as c:
++        with capture_logs() as logs:
++            r = await c.post(LOGIN, json={"email": "ghost@example.com", "password": PASSWORD})
++    assert _error(r) == (401, "INVALID_CREDENTIALS")
++    (row,) = spy.calls
++    assert (row["resource_id"], row["details"]) == (None, {"reason_code": "unknown_account"})
++    assert "synthetic-secret" not in repr(logs) and "ghost@" not in repr(logs)
++    assert [e["error_type"] for e in logs if e["event"] == "audit_email_hash_failed"] == ["RuntimeError"]
++
++
++async def test_mvp_347_an_audit_that_raises_never_changes_an_answer(monkeypatch):
++    fake_codec(monkeypatch)
++    monkeypatch.setattr(audit_runtime, "audit", _down)
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        with capture_logs() as logs:
++            bad = await c.post(LOGIN, json={"email": "alice@example.com", "password": WRONG})
++            unknown = await c.post(LOGIN, json={"email": "ghost@example.com", "password": WRONG})
++            tokens = await login(c)
++            out = await c.post(LOGOUT, headers=bearer(tokens["access_token"]))
++    assert [r.status_code for r in (bad, unknown, out)] == [401, 401, 204]
++    assert [(e["error_type"], e["event_type"]) for e in logs if e["event"] == "auth_audit_failed"] == [
++        ("ConnectionError", t) for t in ("auth_login_failed", "auth_login_failed", "auth_login_succeeded", "auth_logout")]
++    assert "synthetic-secret" not in repr(logs)
++
++
++async def test_mvp_347_the_extra_details_cannot_replace_the_events_own(spy):
++    sid = uuid4()
++    await auth_module.audit_auth_event(
++        E.AUTH_LOGIN_FAILED, outcome=O.DENIED, action="POST /x", user_id=None, reason_code="mine", session_id=sid,
++        amr=("pwd", "otp"), mfa=True, extra={"reason_code": "theirs", "sid": "theirs", "count": 2})
++    assert spy.calls[0]["details"] == {"reason_code": "mine", "sid": str(sid), "amr": "pwd,otp", "mfa": True, "count": 2}
++
++
++def _watched(app, note):
++    """``app``, which calls ``note`` when an answer goes out."""
++
++    async def watched(scope, receive, send):
++        async def noted(message):
++            if message["type"] == "http.response.start":
++                note()
++            await send(message)
++
++        await app(scope, receive, noted)
++
++    return watched
++
++
++async def test_mvp_347_the_row_is_written_before_the_answer(monkeypatch):
++    """A background task could lose it at a shutdown."""
++    written: list[E] = []
++
++    async def slow(event_type, **kwargs):
++        await asyncio.sleep(0.05)
++        written.append(event_type)
++
++    fake_codec(monkeypatch)
++    monkeypatch.setattr(audit_runtime, "audit", slow)
++    app, state = build_identity_app()
++    await seed_user(state)
++    seen = []
++    async with client_for(_watched(app, lambda: seen.append(len(written)))) as c:
++        for _ in range(4):
++            await c.post(LOGIN, json={"email": "alice@example.com", "password": WRONG})
++        await c.post(LOGIN, json={"email": "ghost@example.com", "password": WRONG})
++        await login(c)
++    assert seen == [1, 2, 3, 4, 5, 6]
++
++
++@pytest.mark.parametrize("who", ["known", "unknown", "link"])
++async def test_mvp_347_no_wrong_password_waits_for_a_row_of_the_one_before(monkeypatch, who):
++    """The rows share one chain. One row more for an account that gets locked would slow the next answer, and only that
++    of an address that has an account."""
++    chain, ahead, answered = asyncio.Lock(), [], []
++    waiting = 0
++
++    async def audit(event_type, **kwargs):
++        nonlocal waiting
++        ahead.append(waiting)
++        waiting += 1
++        async with chain:
++            await asyncio.sleep(0.4)  # longer than a password check
++        waiting -= 1
++
++    fake_codec(monkeypatch)
++    app, _state, _user = await _owner(linked=False)
++    async with client_for(app) as plain, client_for(_watched(app, lambda: answered.append((len(ahead), waiting)))) as c:
++        codes = [_query(await google_round_trip(plain))["link_code"] for _ in range(7)] if who == "link" else []
++        monkeypatch.setattr(audit_runtime, "audit", audit)
++        for attempt in range(7):
++            if who == "link":
++                r = await c.post(LINK, json={"link_code": codes[attempt], "password": WRONG})
++            else:
++                email = "owner@example.com" if who == "known" else "ghost@example.com"
++                r = await c.post(LOGIN, json={"email": email, "password": WRONG})
++            assert _error(r) == (401, "INVALID_CREDENTIALS")
++    assert ahead == [0] * 7  # no row had to wait for another
++    assert answered == [(n, 0) for n in range(1, 8)]  # one row for each answer, and written before it
++
++
++def test_mvp_347_the_interface_other_tasks_use():
++    parameters = inspect.signature(auth_module.audit_auth_event).parameters
++    assert list(parameters) == ["event_type", "outcome", "action", "user_id", "reason_code", "session_id", "amr", "mfa",
++                                "email_for_hash", "extra"]
++    assert all(p.kind is p.KEYWORD_ONLY for name, p in parameters.items() if name != "event_type")
++
++
++# --- Login ---
++
++
++@pytest.mark.parametrize("change", [
++    {"status": AccountStatus.SUSPENDED}, {"status": AccountStatus.INACTIVE},
++    {"locked_until": datetime.now(UTC) + timedelta(minutes=30)},
++], ids=["suspended", "inactive", "locked"])
++async def test_mvp_347_a_blocked_account_is_one_row(spy, change):
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    await _set(state, user, **change)
++    async with client_for(app) as c:
++        for password in (PASSWORD, WRONG):
++            assert (await c.post(LOGIN, json={"email": "alice@example.com", "password": password})).status_code == 401
++    assert _rows(spy) == [_failed("account_unavailable", O.DENIED)] * 2
++    assert {call["subject_user_id"] for call in spy.calls} == {str(user.user_id)}
++
++
++async def test_mvp_347_an_unverified_address_is_refused_in_strict_and_let_in_elsewhere(spy, monkeypatch):
++    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://app.example")
++    app, state = build_identity_app()
++    await seed_user(state, status=AccountStatus.PENDING_VERIFICATION, verified=False)
++    async with client_for(app) as c:
++        await login(c)
++        assert _rows(spy) == [(E.AUTH_LOGIN_SUCCEEDED, O.SUCCESS, None)]
++        monkeypatch.setenv("USER_SERVICE_ENV", "production")
++        assert (await c.post(LOGIN, json={"email": "alice@example.com", "password": PASSWORD})).status_code == 401
++        assert (await c.post(LOGIN, json={"email": "alice@example.com", "password": WRONG})).status_code == 401
++    assert _rows(spy)[1:] == [_failed("email_not_verified", O.DENIED), _failed("bad_password")]
++
++
++async def test_mvp_347_the_failure_that_locks_writes_the_lockout_as_its_one_row(spy):
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        for _ in range(6):
++            await c.post(LOGIN, json={"email": "alice@example.com", "password": WRONG})
++    assert _rows(spy) == [*[_failed("bad_password")] * 4, LOCKOUT, _failed("account_unavailable", O.DENIED)]
++    assert spy.calls[4]["subject_user_id"] == str(user.user_id) and spy.calls[4]["action"] == f"POST {LOGIN}"
++
++
++@pytest.mark.parametrize("guard", ["counts", "counts-in-redis", "is-down", "is-missing"])
++async def test_mvp_347_a_lock_under_parallel_guessing_is_one_lockout(spy, monkeypatch, guard):
++    """All of them see the lock at the end. Without the counter a row too many is better than none."""
++    monkeypatch.setattr(auth_module, "LOCKOUT_CLAIM_TIMEOUT_SECONDS", 20)  # a busy test machine is no outage
++    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
++    app, state = build_identity_app(failure_counter=RedisFailureCounter(redis) if guard == "counts-in-redis" else None)
++    user = await seed_user(state)
++    if guard == "is-down":
++        monkeypatch.setattr(state.failure_counter, "incr", _down)
++    elif guard == "is-missing":
++        state.step_up_guard = None
++    body = {"email": "alice@example.com", "password": WRONG}
++    async with client_for(app) as c:
++        for lock in (1, 2):
++            answers = await asyncio.gather(*(c.post(LOGIN, json=body) for _ in range(12)))
++            assert {r.status_code for r in answers} == {401}
++            lockouts = _rows(spy).count(LOCKOUT)
++            assert len(spy.calls) == 12 * lock
++            assert lockouts == lock if guard.startswith("counts") else lockouts >= lock
++            await _set(state, user, locked_until=datetime.now(UTC) - timedelta(seconds=1))  # the lock is over
++    if guard == "counts-in-redis":  # one key per lock, for the lock and a minute
++        lives = [await redis.ttl(key) for key in await redis.keys("lockout_seen:*")]
++        assert len(lives) == 2 and all(0 < seconds <= 31 * 60 for seconds in lives)
++
++
++async def test_mvp_347_a_counter_that_hangs_delays_no_answer_and_no_lockout(spy, monkeypatch):
++    async def hangs(*args: Any) -> int:
++        return await asyncio.Event().wait()
++
++    app, state = build_identity_app()
++    await seed_user(state)
++    monkeypatch.setattr(state.failure_counter, "incr", hangs)
++    async with client_for(app) as c:
++        for _ in range(5):
++            r = await asyncio.wait_for(c.post(LOGIN, json={"email": "alice@example.com", "password": WRONG}), 20)
++            assert _error(r) == (401, "INVALID_CREDENTIALS")
++    assert _rows(spy) == [*[_failed("bad_password")] * 4, LOCKOUT]
++    assert auth_module.LOCKOUT_CLAIM_TIMEOUT_SECONDS <= 0.1  # less than a password check, or the wait would show
++
++
++async def test_mvp_347_a_lock_that_cannot_be_read_costs_only_its_row(spy, monkeypatch):
++    app, state = build_identity_app()
++    await seed_user(state)
++    record = state.user_repository.record_login_failure
++
++    async def then_down(*args, **kwargs):
++        monkeypatch.setattr(state.user_repository, "get_by_id", _down)
++        return await record(*args, **kwargs)
++
++    monkeypatch.setattr(state.user_repository, "record_login_failure", then_down)
++    async with client_for(app) as c:
++        with capture_logs() as logs:
++            r = await c.post(LOGIN, json={"email": "alice@example.com", "password": WRONG})
++    assert _error(r) == (401, "INVALID_CREDENTIALS") and _rows(spy) == [_failed("bad_password")]
++    assert "synthetic-secret" not in repr(logs)
++    assert "lockout_recheck_failed" in [e["event"] for e in logs]
++
++
++async def test_mvp_347_an_account_that_changes_during_the_login_leaves_a_row(spy, monkeypatch):
++    """The three late refusals: another password, a lock at the success record, a suspension after the session."""
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    users, verify = state.user_repository, state.password_service.verify_password_async
++    create = state.session_manager.create_session
++
++    async def new_password(password, stored):
++        result = await verify(password, stored)
++        await _set(state, user, password_hash=state.password_service.hash_password(NEW))
++        return result
++
++    async def not_recorded(user_id):
++        return False
++
++    async def suspended(**kwargs):
++        session = await create(**kwargs)
++        await _set(state, user, status=AccountStatus.SUSPENDED)
++        return session
++
++    async with client_for(app) as c:
++        for target, name, fault, password, reason in (
++            (state.password_service, "verify_password_async", new_password, PASSWORD, _failed("bad_password")),
++            (users, "record_login_success", not_recorded, NEW, _failed("account_unavailable", O.DENIED)),
++            (state.session_manager, "create_session", suspended, NEW, _failed("account_unavailable", O.DENIED)),
++        ):
++            with monkeypatch.context() as patch:
++                patch.setattr(target, name, fault)
++                r = await c.post(LOGIN, json={"email": "alice@example.com", "password": password})
++            assert _error(r) == (401, "INVALID_CREDENTIALS") and _rows(spy) == [reason]
++            spy.calls.clear()
++
++
++def _no_blacklist(state, monkeypatch) -> None:
++    """The session record can be deleted, but its access tokens cannot be stopped: a revocation ends half way."""
++    monkeypatch.setattr(state.token_blacklist, "revoke_session", _down)
++
++
++async def _open_sessions(state, user) -> int:
++    return len(await state.session_manager.get_user_sessions(user.user_id))
++
++
++UNFINISHED = _failed("session_unavailable", O.ERROR)
++
++
++async def test_mvp_347_the_right_password_leaves_a_row_when_no_session_can_be_made(spy, monkeypatch):
++    """Its 503 tells a guesser that the password is right, so the trail must hold that guess too."""
++    app, state = build_identity_app()
++    user = await seed_user(state)
++
++    def no_tokens(**kwargs):
++        raise RuntimeError("synthetic-secret")
++
++    async with client_for(app) as c:
++        with monkeypatch.context() as patch:
++            patch.setattr(state.session_manager, "create_session", _down)
++            assert (await c.post(LOGIN, json={"email": "alice@example.com", "password": WRONG})).status_code == 401
++            r = await c.post(LOGIN, json={"email": "alice@example.com", "password": PASSWORD})
++            assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
++        assert _rows(spy) == [_failed("bad_password"), UNFINISHED]
++        assert (spy.calls[1]["subject_user_id"], spy.calls[1]["action"]) == (str(user.user_id), f"POST {LOGIN}")
++        assert spy.calls[1]["resource_type"] == "account"
++        spy.calls.clear()
++        with monkeypatch.context() as patch:  # the session is there, and no token names it
++            patch.setattr(state.jwt_service, "generate_token_pair", no_tokens)
++            with pytest.raises(RuntimeError):
++                await c.post(LOGIN, json={"email": "alice@example.com", "password": PASSWORD})
++        (session,) = await state.session_manager.get_user_sessions(user.user_id)
++    assert _rows(spy) == [UNFINISHED] and spy.calls[0]["resource_id"] == str(session.session_id)
++
++
++async def test_mvp_347_the_right_password_leaves_a_row_when_it_cannot_be_checked_again(spy, monkeypatch):
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    verify = state.password_service.verify_password_async
++
++    async def once(password, stored):
++        result = await verify(password, stored)
++        await _set(state, user, password_hash=state.password_service.hash_password(PASSWORD))
++        monkeypatch.setattr(state.password_service, "verify_password_async", _down)
++        return result
++
++    monkeypatch.setattr(state.password_service, "verify_password_async", once)
++    async with client_for(app) as c:
++        with pytest.raises(ConnectionError):
++            await c.post(LOGIN, json={"email": "alice@example.com", "password": PASSWORD})
++    assert _rows(spy) == [UNFINISHED]
++
++
++# --- The session limit ---
++
++
++PUSHED_OUT = E.AUTH_TOKEN_REVOKED, O.SUCCESS, "session_limit"
++
++
++@pytest.fixture(params=["memory", "redis"])
++def sessions(request):
++    if request.param == "memory":
++        return SessionManager(SessionConfig(secret_key="k" * 32))
++    return redis_sessions(fakeredis.aioredis.FakeRedis(decode_responses=True))
++
++
++async def test_mvp_347_a_session_pushed_out_by_a_new_login_leaves_a_row(spy, sessions):
++    app, state = build_identity_app(session_manager=sessions)
++    user = await seed_user(state, email="owner@example.com")
++    await state.oauth_account_repository.link(user.user_id, "google", "g-own")
++    enable_google_oauth(state, identity=_identity())
++    async with client_for(app) as c:
++        opened = [await login(c, email="owner@example.com") for _ in range(5)]
++        assert {row[0] for row in _rows(spy)} == {E.AUTH_LOGIN_SUCCEEDED}
++        await c.post(LOGOUT, headers=bearer(opened.pop(1)["access_token"]))  # makes room for one
++        opened.append(await login(c, email="owner@example.com"))
++        spy.calls.clear()
++        opened.append(await login(c, email="owner@example.com"))
++        google = (await google_sign_in(c)).json()
++        gone = await c.post(REFRESH, json={"refresh_token": opened[0]["refresh_token"]})
++    assert _error(gone) == (401, "SESSION_EXPIRED")
++    assert _rows(spy) == [PUSHED_OUT, (E.AUTH_LOGIN_SUCCEEDED, O.SUCCESS, None),
++                          PUSHED_OUT, (E.AUTH_OAUTH_LOGIN, O.SUCCESS, None)]
++    assert [(c["resource_id"], c["action"]) for c in spy.calls] == [
++        (_sid(opened[0]), f"POST {LOGIN}"), (_sid(opened[-1]), f"POST {LOGIN}"),
++        (_sid(opened[1]), f"POST {EXCHANGE}"), (_sid(google), f"POST {EXCHANGE}")]
++    assert {c["subject_user_id"] for c in spy.calls} == {str(user.user_id)}
++
++
++async def test_mvp_347_parallel_logins_record_each_pushed_out_session_once(spy, monkeypatch):
++    """Both logins see the same two sessions over the limit before either of them ends one."""
++    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
++    sessions = redis_sessions(redis)
++    app, state = build_identity_app(session_manager=sessions)
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        opened = {_sid(await login(c)) for _ in range(5)}
++        spy.calls.clear()
++        both_stored, both_read = asyncio.Barrier(2), asyncio.Barrier(2)
++        listed, read = sessions._listed_sessions, redis.mget
++
++        async def list_together(key):
++            await both_stored.wait()
++            return await listed(key)
++
++        async def read_together(keys):
++            records = await read(keys)
++            await both_read.wait()
++            return records
++
++        with monkeypatch.context() as patch:
++            patch.setattr(sessions, "_listed_sessions", list_together)
++            patch.setattr(redis, "mget", read_together)
++            opened |= {_sid(tokens) for tokens in await asyncio.wait_for(asyncio.gather(login(c), login(c)), 30)}
++    live = {str(s.session_id) for s in await sessions.get_user_sessions(user.user_id)}
++    ended = [c["resource_id"] for c, row in zip(spy.calls, _rows(spy), strict=True) if row == PUSHED_OUT]
++    assert len(live) == 5 and sorted(ended) == sorted(opened - live)
++
++
++async def test_mvp_347_a_session_that_timed_out_is_not_called_pushed_out(spy):
++    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
++    app, state = build_identity_app(session_manager=redis_sessions(redis))
++    await seed_user(state)
++    async with client_for(app) as c:
++        first = await login(c)
++        await redis.delete(f"session:{_sid(first)}")  # its record expired
++        for _ in range(5):
++            await login(c)
++    assert {row[0] for row in _rows(spy)} == {E.AUTH_LOGIN_SUCCEEDED}
++
++
++async def test_mvp_347_a_limit_that_fails_half_way_leaves_both_rows(spy, monkeypatch):
++    """Redis has ended the oldest session, and its reply is lost: 503."""
++    sessions = redis_sessions(fakeredis.aioredis.FakeRedis(decode_responses=True))
++    app, state = build_identity_app(session_manager=sessions)
++    await seed_user(state)
++    queue_end = sessions._queue_end
++
++    def lose_the_reply(pipe, *args, **kwargs):
++        queue_end(pipe, *args, **kwargs)
++        execute = pipe.execute
++
++        async def executed(*a, **k):
++            await execute(*a, **k)
++            raise ConnectionError("synthetic-secret")
++
++        pipe.execute = executed
++
++    async with client_for(app) as c:
++        first, *_ = [await login(c) for _ in range(5)]
++        spy.calls.clear()
++        monkeypatch.setattr(sessions, "_queue_end", lose_the_reply)
++        r = await c.post(LOGIN, json={"email": "alice@example.com", "password": PASSWORD})
++    assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
++    assert await sessions.get_session(UUID(_sid(first))) is None
++    assert _rows(spy) == [(E.AUTH_TOKEN_REVOKED, O.ERROR, "session_limit"), UNFINISHED]
++    assert spy.calls[0]["resource_id"] == _sid(first)
++
++
++# --- Refresh ---
++
++
++async def test_mvp_347_a_refresh_names_its_session_and_method(spy):
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        await c.post(REFRESH, json={"refresh_token": tokens["refresh_token"]})
++    row = spy.calls[-1]
++    assert (row["event_type"], row["subject_user_id"], row["resource_id"]) == (
++        E.AUTH_TOKEN_REFRESHED, str(user.user_id), _sid(tokens))
++    assert row["details"] == {"sid": _sid(tokens), "amr": "pwd", "mfa": False}
++
++
++@pytest.mark.parametrize("amr,mfa", [(("google",), False), (("pwd", "otp"), True)], ids=["google", "second-factor"])
++async def test_mvp_347_a_refresh_keeps_the_method_of_its_sign_in(spy, amr, mfa):
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    session = await state.session_manager.create_session(user=user)
++    pair = state.jwt_service.generate_token_pair(
++        user_id=user.user_id, email=user.email, role=user.role.value, session_id=session.session_id, amr=amr, mfa=mfa,
++        not_after=state.session_manager.ends_at(session))
++    async with client_for(app) as c:
++        assert (await c.post(REFRESH, json={"refresh_token": pair.refresh_token})).status_code == 200
++    assert _rows(spy) == [(E.AUTH_TOKEN_REFRESHED, O.SUCCESS, None)] and spy.calls[0]["action"] == f"POST {REFRESH}"
++    assert spy.calls[0]["details"] == {"sid": str(session.session_id), "amr": ",".join(amr), "mfa": mfa}
++
++
++@pytest.mark.parametrize("revoked_first", [False, True], ids=["used", "revoked"])
++@pytest.mark.parametrize("store_down", [False, True], ids=["ended", "not-ended"])
++async def test_mvp_347_a_reuse_is_recorded_whether_or_not_the_session_could_be_ended(
++    spy, monkeypatch, revoked_first, store_down,
++):
++    clock = RotationClock()
++    app, state = build_identity_app(rotation_store=InMemoryRefreshRotationStore(clock=clock))
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        if revoked_first:
++            await c.post(REVOKE, headers=bearer(tokens["refresh_token"]))
++        else:
++            await c.post(REFRESH, json={"refresh_token": tokens["refresh_token"]})
++            clock.now += 31
++        spy.calls.clear()
++        if store_down:
++            monkeypatch.setattr(state.session_manager, "revoke_session", _down)
++        r = await c.post(REFRESH, json={"refresh_token": tokens["refresh_token"]})
++    assert _error(r) == ((503, "IDENTITY_BACKEND_UNAVAILABLE") if store_down else (401, "REFRESH_REUSED"))
++    assert _rows(spy) == [(E.AUTH_TOKEN_REVOKED, O.ERROR if store_down else O.SUCCESS, "refresh_reuse")]
++    assert (spy.calls[0]["subject_user_id"], spy.calls[0]["resource_id"]) == (str(user.user_id), _sid(tokens))
++    assert spy.calls[0]["action"] == f"POST {REFRESH}"
++
++
++@pytest.mark.parametrize("route", ["refresh", "reauth"])
++async def test_mvp_347_a_session_ended_with_its_account_leaves_a_row(spy, route):
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        await _set(state, user, status=AccountStatus.SUSPENDED)
++        spy.calls.clear()
++        if route == "refresh":
++            r = await c.post(REFRESH, json={"refresh_token": tokens["refresh_token"]})
++        else:
++            r = await c.post(REAUTH, headers=bearer(tokens["access_token"]), json={"password": PASSWORD})
++    assert _error(r) == (401, "ACCOUNT_UNAVAILABLE")
++    assert _rows(spy) == [(E.AUTH_TOKEN_REVOKED, O.SUCCESS, "account_unavailable")]
++    assert (spy.calls[0]["resource_id"], spy.calls[0]["action"]) == (_sid(tokens), f"POST /api/v1/auth/{route}")
++
++
++# --- Re-authentication ---
++
++
++async def test_mvp_347_wrong_reauth_passwords_and_the_end_of_the_session_are_audited(spy):
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        spy.calls.clear()
++        for _ in range(5):
++            r = await c.post(REAUTH, headers=bearer(tokens["access_token"]), json={"password": WRONG})
++    assert _error(r) == (401, "SESSION_REVOKED")
++    assert _rows(spy) == [*[_failed("reauth_failed")] * 5, (E.AUTH_TOKEN_REVOKED, O.SUCCESS, "stepup_failures")]
++    assert {(c["subject_user_id"], c["resource_id"]) for c in spy.calls} == {(str(user.user_id), _sid(tokens))}
++
++
++async def test_mvp_347_a_wrong_reauth_password_is_recorded_without_the_counter(spy, monkeypatch):
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        spy.calls.clear()
++        monkeypatch.setattr(state.failure_counter, "incr", _down)
++        r = await c.post(REAUTH, headers=bearer(tokens["access_token"]), json={"password": WRONG})
++    assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE") and _rows(spy) == [_failed("reauth_failed")]
++
++
++async def test_mvp_347_a_session_ended_half_way_by_wrong_passwords_leaves_a_row(spy, monkeypatch):
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        spy.calls.clear()
++        _no_blacklist(state, monkeypatch)
++        for _ in range(5):
++            r = await c.post(REAUTH, headers=bearer(tokens["access_token"]), json={"password": WRONG})
++    assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE") and await _open_sessions(state, user) == 0
++    assert _rows(spy) == [*[_failed("reauth_failed")] * 5, (E.AUTH_TOKEN_REVOKED, O.ERROR, "stepup_failures")]
++    assert {(c["subject_user_id"], c["resource_id"], c["action"]) for c in spy.calls} == {
++        (str(user.user_id), _sid(tokens), f"POST {REAUTH}")}
++
++
++@pytest.mark.parametrize("session", ["old", "gone"])
++async def test_mvp_347_a_google_sign_in_that_is_no_proof_any_more_leaves_a_row(spy, session):
++    app, state, user = await _owner(linked=True)
++    async with client_for(app) as c:
++        tokens = (await google_sign_in(c)).json()
++        assert (await c.post(REAUTH, headers=bearer(tokens["access_token"]), json={})).status_code == 200
++        spy.calls.clear()
++        stored = state.session_manager._sessions[UUID(_sid(tokens))]
++        if session == "old":
++            stored.created_at -= timedelta(minutes=6)
++        else:
++            stored.deactivate()
++        r = await c.post(REAUTH, headers=bearer(tokens["access_token"]), json={"purpose": "account_delete"})
++    assert _error(r) == (401, "REAUTH_REQUIRED") and _rows(spy) == [_failed("reauth_refused", O.DENIED)]
++    assert (spy.calls[0]["subject_user_id"], spy.calls[0]["resource_id"], spy.calls[0]["action"]) == (
++        str(user.user_id), _sid(tokens), f"POST {REAUTH}")
++
++
++# --- Logout and revocation ---
++
++
++async def test_mvp_347_a_logout_is_recorded_once_its_session_has_ended(spy, monkeypatch):
++    async def token_store_down(token):
++        raise IdentityBackendUnavailable("token_revocation", "ConnectionError")
++
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        tokens, other = await login(c), await login(c)
++        spy.calls.clear()
++        with monkeypatch.context() as patch:
++            patch.setattr(state.session_manager, "revoke_session", _down)
++            assert (await c.post(LOGOUT, headers=bearer(tokens["access_token"]))).status_code == 503
++        assert _rows(spy) == [(E.AUTH_LOGOUT, O.ERROR, None)]  # it may have ended half way
++        spy.calls.clear()
++        with monkeypatch.context() as patch:
++            patch.setattr(state.jwt_service, "revoke_token", token_store_down)
++            assert (await c.post(LOGOUT, headers=bearer(tokens["access_token"]))).status_code == 503
++        assert (await c.post(LOGOUT, headers=bearer(other["access_token"]))).status_code == 204
++    assert _rows(spy) == [(E.AUTH_LOGOUT, O.SUCCESS, None)] * 2
++    assert [(c["subject_user_id"], c["resource_id"]) for c in spy.calls] == [
++        (str(user.user_id), _sid(tokens)), (str(user.user_id), _sid(other))]
++
++
++@pytest.mark.parametrize("names_its_session", [True, False], ids=["session", "every-session"])
++async def test_mvp_347_a_logout_that_ends_half_way_leaves_a_row(spy, monkeypatch, names_its_session):
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        access = tokens["access_token"]
++        if not names_its_session:
++            old = {k: v for k, v in claims(access).items() if k != "sid"}
++            access = state.jwt_service._sign(old)
++        spy.calls.clear()
++        _no_blacklist(state, monkeypatch)
++        assert (await c.post(LOGOUT, headers=bearer(access))).status_code == 503
++    assert await _open_sessions(state, user) == 0
++    assert _rows(spy) == [(E.AUTH_LOGOUT, O.ERROR, None)] and spy.calls[0]["subject_user_id"] == str(user.user_id)
++    assert spy.calls[0]["resource_id"] == (_sid(tokens) if names_its_session else None)
++
++
++async def test_mvp_347_a_token_that_may_not_be_revoked_leaves_a_row(spy, monkeypatch):
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        spy.calls.clear()
++        monkeypatch.setattr(state.token_blacklist, "add", _down)
++        assert (await c.post(REVOKE, headers=bearer(tokens["access_token"]))).status_code == 503
++        assert (await c.post(REVOKE, headers=bearer("no-token"))).status_code == 401
++    assert _rows(spy) == [(E.AUTH_TOKEN_REVOKED, O.ERROR, "user_revoke")]
++    assert (spy.calls[0]["actor_id"], spy.calls[0]["resource_id"]) == (str(user.user_id), _sid(tokens))
++
++
++async def test_mvp_347_the_session_ends_before_its_row_is_written(monkeypatch):
++    """An audit trail that is slow must not keep a session open."""
++    app, state = build_identity_app()
++    await seed_user(state)
++    open_sessions = []
++
++    async def audit(event_type, **kwargs):
++        if event_type is not E.AUTH_LOGIN_SUCCEEDED:
++            open_sessions.append(len(await state.session_manager.get_user_sessions(UUID(kwargs["actor_id"]))))
++
++    monkeypatch.setattr(audit_runtime, "audit", audit)
++    async with client_for(app) as c:
++        await c.post(LOGOUT, headers=bearer((await login(c))["access_token"]))
++        tokens = await login(c)
++        await c.post(CHANGE, headers=bearer(tokens["access_token"]),
++                     json={"current_password": PASSWORD, "new_password": NEW})
++    assert open_sessions == [0, 0]
++
++
++async def test_mvp_347_a_revoked_token_names_its_own_user_and_session(spy):
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        spy.calls.clear()
++        assert (await c.post(REVOKE, headers=bearer(tokens["access_token"]))).status_code == 204
++        assert (await c.post(REVOKE, headers=bearer("no-token"))).status_code == 401
++    assert _rows(spy) == [(E.AUTH_TOKEN_REVOKED, O.SUCCESS, "user_revoke")]
++    assert (spy.calls[0]["actor_id"], spy.calls[0]["resource_id"]) == (str(user.user_id), _sid(tokens))
++
++
++@pytest.mark.parametrize("claim,rows", [
++    ({"exp": datetime.now(UTC) - timedelta(minutes=1)}, []),  # nothing was revoked
++    ({"sub": "service:x"}, [("anonymous", None)]),
++    ({"sub": None, "sid": 7}, [("anonymous", None)]),
++], ids=["expired", "no-user", "no-claims"])
++async def test_mvp_347_a_token_with_odd_claims_is_revoked_as_before(spy, claim, rows):
++    app, state = build_identity_app()
++    now = datetime.now(UTC)
++    token = state.jwt_service._sign({
++        "type": "access", "jti": str(uuid4()), "iat": now - timedelta(minutes=2), "nbf": now - timedelta(minutes=2),
++        "exp": now + timedelta(minutes=5), "iss": state.jwt_service.config.issuer,
++        "aud": state.jwt_service.config.audience, **{k: v for k, v in claim.items() if v is not None}})
++    async with client_for(app) as c:
++        assert (await c.post(REVOKE, headers=bearer(token))).status_code == 204
++    assert [(call["actor_id"], call["resource_id"]) for call in spy.calls] == rows
++
++
++# --- Password change ---
++
++
++async def test_mvp_347_a_password_change_is_recorded_also_when_the_devices_stay_logged_in(spy, monkeypatch):
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    body = {"current_password": PASSWORD, "new_password": NEW}
++    async with client_for(app) as c:
++        tokens = await login(c)
++        spy.calls.clear()
++        with monkeypatch.context() as patch:
++            patch.setattr(state.session_manager, "revoke_all_user_sessions", _down)
++            assert (await c.post(CHANGE, headers=bearer(tokens["access_token"]), json=body)).status_code == 503
++        assert (await c.post(CHANGE, headers=bearer(tokens["access_token"]), json=body)).status_code == 204
++    assert _rows(spy) == [(E.AUTH_PASSWORD_CHANGED, O.SUCCESS, None), (E.AUTH_PASSWORD_CHANGED, O.SUCCESS, "already_changed")]
++    assert {(c["subject_user_id"], c["resource_id"]) for c in spy.calls} == {(str(user.user_id), _sid(tokens))}
++
++
++async def test_mvp_347_a_wrong_current_password_is_a_failed_authentication(spy, monkeypatch):
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        spy.calls.clear()
++        r = await c.post(CHANGE, headers=bearer(tokens["access_token"]),
++                         json={"current_password": WRONG, "new_password": NEW})
++        assert r.status_code == 400
++        monkeypatch.setattr(state.user_repository, "replace_password_hash", _down)  # not a wrong password
++        r = await c.post(CHANGE, headers=bearer(tokens["access_token"]),
++                         json={"current_password": PASSWORD, "new_password": NEW})
++        assert r.status_code == 400
++    assert _rows(spy) == [_failed("bad_password")]
++    assert spy.calls[0]["action"] == f"POST {CHANGE}" and spy.calls[0]["resource_id"] == _sid(tokens)
++
++
++# --- Deletion ---
++
++
++def _result(**fields: Any) -> SimpleNamespace:
++    return SimpleNamespace(**{"success": True, "error": None, "error_code": None, "erasure_request_id": None, **fields})
++
++
++async def _delete(spy, state, app, result: SimpleNamespace):
++    async def delete_user(user_id, reason=None):
++        return result
++
++    state.user_service.delete_user = delete_user
++    async with client_for(app) as c:
++        tokens = await login(c)
++        headers = await reauth_headers(c, tokens)
++        spy.calls.clear()
++        return await c.delete(ME, headers=headers), tokens
++
++
++async def test_mvp_347_the_service_and_the_route_record_the_same_request(spy):
++    class Plane:
++        async def publish(self, event, *, conn=None):
++            return None
++
++    app, state = build_identity_app()
++    state.user_service._erasure_requests = InMemoryErasureRequestRepository()
++    state.user_service._event_plane = Plane()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        headers = await reauth_headers(c, await login(c))
++        spy.calls.clear()
++        r = await c.delete(ME, headers=headers)
++    assert r.status_code == 202
++    assert [(c["event_type"], c["outcome"], c["action"]) for c in spy.calls] == [
++        (E.ACCOUNT_DELETED, O.SUCCESS, "delete_user"), (E.ACCOUNT_DELETED, O.SUCCESS, f"DELETE {ME}")]
++    assert {c["details"]["erasure_request_id"] for c in spy.calls} == {r.json()["erasure_request_id"]}
++    assert {(c["actor_id"], c["subject_user_id"]) for c in spy.calls} == {(str(user.user_id),) * 2}
++
++
++async def test_mvp_347_a_deletion_without_a_request_has_no_id(spy):
++    app, state = build_identity_app()
++    await seed_user(state)
++    r, tokens = await _delete(spy, state, app, _result())
++    assert r.status_code == 202 and _rows(spy) == [(E.ACCOUNT_DELETED, O.SUCCESS, None)]
++    assert spy.calls[0]["details"] == {"sid": _sid(tokens)}
++
++
++async def test_mvp_347_sessions_that_outlive_their_account_leave_a_row(spy, monkeypatch):
++    app, state = build_identity_app()
++    await seed_user(state)
++    monkeypatch.setattr(state.session_manager, "revoke_all_user_sessions", _down)
++    r, _tokens = await _delete(spy, state, app, _result(erasure_request_id=uuid4()))
++    assert r.status_code == 202
++    assert _rows(spy) == [(E.AUTH_TOKEN_REVOKED, O.ERROR, "account_deleted"), (E.ACCOUNT_DELETED, O.SUCCESS, None)]
++
++
++@pytest.mark.parametrize("gone,rows", [
++    (False, []), (True, [(E.AUTH_TOKEN_REVOKED, O.SUCCESS, "account_deleted")]),
++    (None, [(E.AUTH_TOKEN_REVOKED, O.SUCCESS, "deletion_unconfirmed")]),
++], ids=["account-is-there", "account-is-gone", "nobody-knows"])
++async def test_mvp_347_a_failed_deletion_records_only_the_sessions_it_ended(spy, gone, rows):
++    app, state = build_identity_app()
++    user = await seed_user(state)
++
++    async def delete_user(user_id, reason=None):
++        if gone:
++            await state.user_repository.delete(user.user_id)
++        elif gone is None:
++            state.user_repository.get_by_id = _down
++        return _result(success=False, error_code="DELETE_FAILED")
++
++    async with client_for(app) as c:
++        headers = await reauth_headers(c, await login(c))
++        spy.calls.clear()
++        state.user_service.delete_user = delete_user
++        assert _error(await c.delete(ME, headers=headers)) == (503, "ERASURE_INCOMPLETE")
++    assert _rows(spy) == rows
++
++
++async def test_mvp_347_a_refused_confirmation_of_a_deletion_leaves_a_row(spy):
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        good = await reauth_headers(c, tokens)
++        other = await reauth_headers(c, tokens, purpose="sensitive")
++        claim = claims(good["X-Reauth-Token"])
++        spy.calls.clear()
++        assert (await c.delete(ME, headers=bearer(tokens["access_token"]))).status_code == 401  # none was sent
++        assert spy.calls == []
++        bad = {**good, "X-Reauth-Token": "forged"}
++        await state.rotation_store.consume(claim["jti"], expires_at=datetime.now(UTC) + timedelta(minutes=5),
++                                           child_jti=str(uuid4()))
++        codes = [_error(await c.delete(ME, headers=h)) for h in (bad, good, other)]
++    assert codes == [(401, "REAUTH_REQUIRED"), (401, "REAUTH_REQUIRED"), (403, "REAUTH_PURPOSE_MISMATCH")]
++    assert _rows(spy) == [_failed("reauth_refused", O.DENIED)] * 3
++    assert {(c["action"], c["actor_id"], c["resource_id"]) for c in spy.calls} == {
++        (f"DELETE {ME}", str(user.user_id), _sid(tokens))}
++
++
++# --- Google ---
++
++
++def _identity(email: str = "owner@example.com") -> GoogleIdentity:
++    return GoogleIdentity(provider_user_id="g-own", email=email, email_verified=True)
++
++
++async def _owner(*, linked: bool, **fields: Any):
++    app, state = build_identity_app()
++    user = await seed_user(state, email="owner@example.com", **fields)
++    if linked:
++        await state.oauth_account_repository.link(user.user_id, "google", "g-own")
++    enable_google_oauth(state, identity=_identity())
++    return app, state, user
++
++
++def _query(response) -> dict:
++    return {k: v[0] for k, v in parse_qs(urlsplit(response.headers["location"]).query).items()}
++
++
++async def test_mvp_347_a_google_login_is_one_row(spy):
++    app, _state, user = await _owner(linked=True)
++    async with client_for(app) as c:
++        tokens = (await google_sign_in(c)).json()
++    (row,) = spy.calls
++    assert _rows(spy) == [(E.AUTH_OAUTH_LOGIN, O.SUCCESS, None)] and row["action"] == f"POST {EXCHANGE}"
++    assert (row["subject_user_id"], row["resource_id"]) == (str(user.user_id), _sid(tokens))
++    assert row["details"] == {"sid": _sid(tokens), "amr": "google", "mfa": False}
++
++
++@pytest.mark.parametrize("when", ["before", "during"])
++async def test_mvp_347_an_account_that_ended_before_the_exchange_leaves_a_row(spy, monkeypatch, when):
++    app, state, user = await _owner(linked=True)
++    create = state.session_manager.create_session
++
++    async def suspended(**kwargs):
++        session = await create(**kwargs)
++        await _set(state, user, status=AccountStatus.SUSPENDED)
++        return session
++
++    async with client_for(app) as c:
++        code = _query(await google_round_trip(c))["code"]
++        if when == "before":
++            await _set(state, user, status=AccountStatus.SUSPENDED)
++        else:
++            monkeypatch.setattr(state.session_manager, "create_session", suspended)
++        assert _error(await c.post(EXCHANGE, json={"code": code})) == (401, "ACCOUNT_UNAVAILABLE")
++    assert _rows(spy) == [_failed("account_unavailable", O.DENIED)]
++    assert (spy.calls[0]["subject_user_id"], spy.calls[0]["action"]) == (str(user.user_id), f"POST {EXCHANGE}")
++
++
++@pytest.mark.parametrize("fault", ["account-read", "session", "recheck", "tokens"])
++async def test_mvp_347_a_google_code_used_up_without_a_session_leaves_a_row(spy, monkeypatch, fault):
++    app, state, user = await _owner(linked=True)
++    create = state.session_manager.create_session
++    opened = []
++
++    async def then_down(**kwargs):
++        opened.append(await create(**kwargs))
++        monkeypatch.setattr(state.user_repository, "get_by_id", _down)
++        return opened[0]
++
++    def no_tokens(**kwargs):
++        raise RuntimeError("synthetic-secret")
++
++    async with client_for(app) as c:
++        code = _query(await google_round_trip(c))["code"]
++        for target, name, broken in {
++            "account-read": [(state.user_repository, "get_by_id", _down)],
++            "session": [(state.session_manager, "create_session", _down)],
++            "recheck": [(state.session_manager, "create_session", then_down)],
++            "tokens": [(state.jwt_service, "generate_token_pair", no_tokens)],
++        }[fault]:
++            monkeypatch.setattr(target, name, broken)
++        if fault == "tokens":
++            with pytest.raises(RuntimeError):
++                await c.post(EXCHANGE, json={"code": code})
++        else:
++            assert _error(await c.post(EXCHANGE, json={"code": code})) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
++    assert _rows(spy) == [UNFINISHED]
++    assert (spy.calls[0]["subject_user_id"], spy.calls[0]["action"]) == (str(user.user_id), f"POST {EXCHANGE}")
++    if fault == "recheck":
++        assert spy.calls[0]["resource_id"] == str(opened[0].session_id)
++
++
++async def _link(c, password: str = PASSWORD):
++    query = _query(await google_round_trip(c))
++    assert query["error"] == "account_link_required"
++    return await c.post(LINK, json={"link_code": query["link_code"], "password": password})
++
++
++def _of_link(spy) -> list[tuple]:
++    """The rows of /link, without those of the callbacks before it."""
++    return [row for row, call in zip(_rows(spy), spy.calls, strict=True) if call["action"] == f"POST {LINK}"]
++
++
++async def test_mvp_347_a_link_and_its_wrong_passwords_are_audited(spy):
++    app, state, user = await _owner(linked=False)
++    async with client_for(app) as c:
++        assert (await _link(c, WRONG)).status_code == 401
++        tokens = (await _link(c)).json()
++    assert _of_link(spy) == [_failed("bad_password"), (E.AUTH_OAUTH_LOGIN, O.SUCCESS, "account_linked")]
++    assert spy.calls[-1]["details"] == {"reason_code": "account_linked", "sid": _sid(tokens), "amr": "google", "mfa": False}
++    assert {call["subject_user_id"] for call in spy.calls} == {str(user.user_id)}
++
++
++async def test_mvp_347_wrong_link_passwords_lock_the_account_and_leave_the_lockout(spy):
++    app, _state, _user = await _owner(linked=False)
++    async with client_for(app) as c:
++        for _ in range(6):
++            assert (await _link(c, WRONG)).status_code == 401
++    assert _of_link(spy) == [*[_failed("bad_password")] * 4, LOCKOUT, _failed("account_unavailable", O.DENIED)]
++
++
++async def test_mvp_347_every_other_refusal_of_a_link_leaves_a_row(spy, monkeypatch):
++    app, state, user = await _owner(linked=False)
++    verify, accounts = state.password_service.verify_password_async, state.oauth_account_repository
++
++    async def new_password(password, stored):
++        result = await verify(password, stored)
++        await _set(state, user, password_hash=state.password_service.hash_password(NEW))
++        return result
++
++    async def not_recorded(user_id):
++        return False
++
++    async def gone(user_id, *args, **kwargs):
++        raise EntityNotFoundError("User", user_id)
++
++    async with client_for(app) as c:
++        for target, name, fault, password, row in (
++            (state.password_service, "verify_password_async", new_password, PASSWORD, _failed("bad_password")),
++            (state.user_repository, "record_login_success", not_recorded, NEW, _failed("account_unavailable", O.DENIED)),
++            (accounts, "link", gone, NEW, _failed("account_unavailable", O.DENIED)),
++        ):
++            spy.calls.clear()
++            with monkeypatch.context() as patch:
++                patch.setattr(target, name, fault)
++                assert _error(await _link(c, password)) == (401, "INVALID_CREDENTIALS")
++            assert _of_link(spy) == [row]
++        spy.calls.clear()
++        query = _query(await google_round_trip(c))
++        stranger = await seed_user(state, email="stranger@example.com")
++        await accounts.link(stranger.user_id, "google", "g-own")
++        r = await c.post(LINK, json={"link_code": query["link_code"], "password": NEW})
++    assert _error(r) == (409, "OAUTH_SUBJECT_LINKED") and _of_link(spy) == [_failed("oauth_subject_linked", O.DENIED)]
++
++
++async def test_mvp_347_a_link_that_stays_without_a_login_leaves_a_row(spy, monkeypatch):
++    """The link is stored for good, so it must be on record although no session began."""
++    linked = (E.AUTH_OAUTH_LOGIN, O.PARTIAL, "account_linked")
++
++    async def suspend_first(state, user):
++        create = state.session_manager.create_session
++
++        async def suspended(**kwargs):
++            session = await create(**kwargs)
++            await _set(state, user, status=AccountStatus.SUSPENDED)
++            return session
++
++        state.session_manager.create_session = suspended
++
++    async def no_session(state, user):
++        state.session_manager.create_session = _down
++
++    async def not_verified(state, user):
++        await _set(state, user, email_verified=False)
++        state.user_repository.mark_email_verified = _down
++
++    for fault, status, rows in (
++        (suspend_first, 401, [_failed("account_unavailable", O.DENIED), linked]),
++        (no_session, 503, [linked, UNFINISHED]),
++        (not_verified, 503, [linked, UNFINISHED]),
++    ):
++        app, state, user = await _owner(linked=False)
++        await fault(state, user)
++        spy.calls.clear()
++        async with client_for(app) as c:
++            assert (await _link(c)).status_code == status
++        assert await state.oauth_account_repository.get_user_id("google", "g-own") == user.user_id
++        assert _of_link(spy) == rows
++
++
++async def test_mvp_347_a_link_that_was_not_stored_is_not_called_one(spy, monkeypatch):
++    app, state, _user = await _owner(linked=False)
++    monkeypatch.setattr(state.oauth_account_repository, "link", _down)
++    async with client_for(app) as c:
++        assert (await _link(c)).status_code == 503
++    assert _of_link(spy) == [UNFINISHED]  # the password was right
++
++
++async def test_mvp_347_every_callback_that_ends_without_a_code_leaves_one_row(spy, monkeypatch):
++    def unverified(*args, **kwargs):
++        raise EmailNotVerified("synthetic")
++
++    def forged(*args, **kwargs):
++        raise ValueError("synthetic-secret")
++
++    async def answer(app) -> tuple[str, str | None]:
++        spy.calls.clear()
++        async with client_for(app) as c:
++            error = _query(await google_round_trip(c))["error"]
++        (call,) = spy.calls
++        assert call["action"] == f"GET {CALLBACK}" and _rows(spy) == [_failed(error, O.DENIED)]
++        return error, call["subject_user_id"]
++
++    app, state, user = await _owner(linked=False)
++    assert await answer(app) == ("account_link_required", str(user.user_id))
++    for verifier, error in ((unverified, "email_not_verified"), (forged, "oauth_failed")):
++        state.oauth_id_token_verifier = verifier
++        assert await answer(app) == (error, None)
++
++    app, state, user = await _owner(linked=True)
++    await _set(state, user, status=AccountStatus.SUSPENDED)
++    assert await answer(app) == ("account_unavailable", str(user.user_id))
++    await state.user_repository.anonymize(user.user_id)
++    assert await answer(app) == ("account_unavailable", str(user.user_id))
++
++    async def gone(user_id):
++        raise EntityNotFoundError("User", user_id)
++
++    app, state, user = await _owner(linked=True, verified=False, status=AccountStatus.PENDING_VERIFICATION)
++    monkeypatch.setattr(state.user_repository, "mark_email_verified", gone)
++    assert await answer(app) == ("account_unavailable", str(user.user_id))
++
++
++async def test_mvp_347_a_cancelled_consent_is_no_failure(spy):
++    app, _state, _user = await _owner(linked=True)
++    async with client_for(app) as c:
++        start = await c.get(START, params={"redirect_uri": "https://app.example/done"})
++        state = _query(start)["state"]
++        r = await c.get(CALLBACK, params={"state": state, "error": "access_denied"})
++    assert _query(r)["error"] == "oauth_failed" and spy.calls == []
++
++
++async def test_mvp_347_refused_steps_of_a_google_sign_in_are_anonymous_rows(spy):
++    app, _state, _user = await _owner(linked=True)
++    async with client_for(app) as c:
++        assert (await c.get(START, params={"redirect_uri": "https://evil.example.net/x"})).status_code == 400
++        assert (await c.get(CALLBACK, params={"state": "synthetic-state", "code": "x"})).status_code == 400
++        assert (await c.post(EXCHANGE, json={"code": "synthetic-code"})).status_code == 400
++        assert (await c.post(LINK, json={"link_code": "synthetic-code", "password": PASSWORD})).status_code == 400
++    assert [(call["action"], *row[1:]) for call, row in zip(spy.calls, _rows(spy), strict=True)] == [
++        (f"GET {START}", O.DENIED, "oauth_redirect_refused"), (f"GET {CALLBACK}", O.DENIED, "oauth_state_mismatch"),
++        (f"POST {EXCHANGE}", O.DENIED, "oauth_code_refused"), (f"POST {LINK}", O.DENIED, "oauth_code_refused")]
++    assert {(c["event_type"], c["actor_id"], c["resource_id"]) for c in spy.calls} == {
++        (E.AUTH_LOGIN_FAILED, "anonymous", None)}
++    assert "synthetic-" not in repr(spy.calls) and "evil" not in repr(spy.calls)
+diff --git a/services/user-service/tests/test_ws14_f2_column_updates.py b/services/user-service/tests/test_ws14_f2_column_updates.py
+index e64d24e..9715409 100644
+--- a/services/user-service/tests/test_ws14_f2_column_updates.py
++++ b/services/user-service/tests/test_ws14_f2_column_updates.py
+@@ -55,7 +55,7 @@ class _Sessions:
+     def __init__(self) -> None:
+         self.created: list[object] = []
+ 
+-    async def create_session(self, *, user, ip_address, user_agent) -> SimpleNamespace:
++    async def create_session(self, *, user, ip_address, user_agent, displaced) -> SimpleNamespace:
+         self.created.append(user.user_id)
+         return SimpleNamespace(session_id=uuid4())
+ 
+diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
+index 8b7b43f..0ceefb1 100644
+--- a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
++++ b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
+@@ -51,7 +51,7 @@ class _Recorder:
+         self.sessions: list[object] = []
+         self.verified: list[object] = []
+ 
+-    async def create_session(self, *, user, ip_address, user_agent) -> SimpleNamespace:
++    async def create_session(self, *, user, ip_address, user_agent, displaced) -> SimpleNamespace:
+         self.sessions.append(user.user_id)
+         return SimpleNamespace(session_id=uuid4())
+ 
+diff --git a/tests/realinfra/identity-auth-mfa/test_mvp_347_auth_audit_rows.py b/tests/realinfra/identity-auth-mfa/test_mvp_347_auth_audit_rows.py
+new file mode 100644
+index 0000000..07f951d
+--- /dev/null
++++ b/tests/realinfra/identity-auth-mfa/test_mvp_347_auth_audit_rows.py
+@@ -0,0 +1,172 @@
++"""tests/realinfra/identity-auth-mfa/test_mvp_347_auth_audit_rows.py
++MVP-347 on the migrated schema: a login writes an audit_events row with no PHI and the chain verifies.
++
++A private database: other suites write to the shared one with their own keys, and this chain must verify as a whole.
++"""
++from __future__ import annotations
++
++import asyncio
++import json
++from uuid import uuid4
++
++import asyncpg
++import pytest
++import pytest_asyncio
++from identity_testkit import (
++    PASSWORD,
++    GoogleIdentity,
++    PostgresAccountTokenRepository,
++    PostgresErasureRequestRepository,
++    PostgresUserPreferencesRepository,
++    PostgresUserRepository,
++    bearer,
++    build_identity_app,
++    claims,
++    client_for,
++    enable_google_oauth,
++    google_sign_in,
++    login,
++    reauth_headers,
++    seed_user,
++)
++
++from solace_security import audit_runtime
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
++LOGIN = "/api/v1/auth/login"
++WRONG = "Wrong-Horse-1"
++
++
++@pytest_asyncio.fixture(scope="module", loop_scope="session")
++async def db(pg_migrated):
++    return await pg_migrated.create_database(f"audit347_{uuid4().hex[:8]}")
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def rows(db, monkeypatch, tmp_path):
++    """``await rows()``: what this test wrote, in the order of the chain. The trail is configured until the test ends."""
++    monkeypatch.chdir(tmp_path)  # the audit settings read a .env from the working directory
++    monkeypatch.setenv("AUDIT_HMAC_KEY", "k" * 40)
++    monkeypatch.setenv("AUDIT_HMAC_RETIRED_KEYS_JSON", "[]")
++    audit_runtime.reset_audit_runtime()
++    su = await asyncpg.connect(db.dsn_superuser, timeout=30)
++    before = await su.fetchval("SELECT coalesce(max(chain_seq), 0) FROM audit_events")
++
++    async def read() -> list[dict]:
++        found = await su.fetch(
++            "SELECT event_type, outcome, action, actor_id, resource_type, resource_id, subject_user_id::text AS subject,"
++            " writer_service, request_id, details::text AS details FROM audit_events WHERE chain_seq > $1"
++            " ORDER BY chain_seq", before)
++        return [{**row, "details": json.loads(row["details"])} for row in found]
++
++    try:
++        await audit_runtime.configure_service_audit("user-service", db.app_pool)
++        yield read
++    finally:
++        audit_runtime.reset_audit_runtime()
++        await su.close()
++
++
++async def test_mvp_347_login_writes_a_verifiable_audit_row(rows):
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++    (row,) = await rows()
++    assert (row["event_type"], row["subject"], row["writer_service"]) == (
++        "auth_login_succeeded", str(user.user_id), "user-service")
++    assert row["details"] == {"sid": claims(tokens["access_token"])["sid"], "amr": "pwd", "mfa": False}
++    assert "alice@example.com" not in repr(row) and row["request_id"]
++    assert (await audit_runtime.verify_chain()).ok is True
++
++
++async def test_mvp_347_parallel_guessing_on_postgres_is_one_lockout_and_a_failed_session_is_an_error(rows, monkeypatch):
++    async def down(**kwargs):
++        raise ConnectionError("synthetic-secret")
++
++    app, state = build_identity_app()
++    users = PostgresUserRepository()
++    state.user_repository = users
++    state.user_service = type(state.user_service)(
++        user_repository=users, preferences_repository=PostgresUserPreferencesRepository(),
++        password_service=state.password_service, account_token_repository=PostgresAccountTokenRepository())
++    email = f"kim-{uuid4().hex[:8]}@example.com"
++    await state.user_service.create_user(
++        email=email, password_hash=state.password_service.hash_password(PASSWORD), display_name="Kim Synthetic",
++        send_verification_email=False)
++
++    def found_of(found, event) -> list[tuple]:
++        return [(r["outcome"], r["details"].get("reason_code")) for r in found if r["event_type"] == event]
++
++    async with client_for(app) as c:
++        with monkeypatch.context() as patch:
++            patch.setattr(state.session_manager, "create_session", down)
++            assert (await c.post(LOGIN, json={"email": email, "password": PASSWORD})).status_code == 503
++        assert found_of(await rows(), "auth_login_failed") == [("error", "session_unavailable")]
++        first, *_ = [await login(c, email=email) for _ in range(6)]
++        pushed_out = [r for r in await rows() if r["event_type"] == "auth_token_revoked"]
++        assert [(r["resource_id"], r["details"]["reason_code"]) for r in pushed_out] == [
++            (claims(first["access_token"])["sid"], "session_limit")]
++        answers = await asyncio.gather(
++            *(c.post(LOGIN, json={"email": email, "password": WRONG}) for _ in range(8)))
++        assert {r.status_code for r in answers} == {401}
++    found = await rows()
++    assert found_of(found, "auth_lockout") == [("failure", "bad_password")]
++    assert found_of(found, "auth_login_failed")[1:] == [("failure", "bad_password")] * 7
++    assert (await audit_runtime.verify_chain()).ok is True
++
++
++async def test_mvp_347_the_life_of_an_account_on_postgres_is_one_verifiable_story(pg_migrated, rows):
++    """Every row arrives as the unprivileged role, whole: nothing dropped, redacted or out of order."""
++
++    class Plane:
++        async def publish(self, event, *, conn=None) -> None:
++            return None
++
++    app, state = build_identity_app()
++    users = PostgresUserRepository()
++    state.user_repository = users
++    state.user_service = type(state.user_service)(
++        user_repository=users, preferences_repository=PostgresUserPreferencesRepository(),
++        password_service=state.password_service, account_token_repository=PostgresAccountTokenRepository(),
++        erasure_request_repository=PostgresErasureRequestRepository(), event_plane=Plane())
++    enable_google_oauth(state, identity=GoogleIdentity(f"g-{uuid4()}", f"g-{uuid4().hex[:8]}@example.com", True))
++    email = f"pat-{uuid4().hex[:8]}@example.com"
++    created = await state.user_service.create_user(
++        email=email, password_hash=state.password_service.hash_password(PASSWORD), display_name="Pat Synthetic",
++        send_verification_email=False)
++    uid = str(created.user.user_id)
++
++    async with client_for(app) as c:
++        await c.post(LOGIN, json={"email": f"ghost-{email}", "password": WRONG})
++        tokens = await login(c, email=email)
++        await c.post("/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]})
++        for _ in range(5):
++            await c.post(LOGIN, json={"email": email, "password": WRONG})
++        await c.post(LOGIN, json={"email": email, "password": PASSWORD})
++        deleted = await c.delete("/api/v1/users/me", headers=await reauth_headers(c, tokens))
++        google = (await google_sign_in(c)).json()
++        await c.post("/api/v1/auth/logout", headers=bearer(google["access_token"]))
++
++    found = await rows()
++    assert [(r["event_type"], r["outcome"], r["details"].get("reason_code")) for r in found] == [
++        ("auth_login_failed", "failure", "unknown_account"),
++        ("auth_login_succeeded", "success", None),
++        ("auth_token_refreshed", "success", None),
++        *[("auth_login_failed", "failure", "bad_password")] * 4,
++        ("auth_lockout", "failure", "bad_password"),
++        ("auth_login_failed", "denied", "account_unavailable"),
++        ("account_deleted", "success", None),
++        ("account_deleted", "success", None),
++        ("auth_oauth_login", "success", None),
++        ("auth_logout", "success", None),
++    ]
++    assert found[0]["actor_id"] == "anonymous" and found[0]["resource_id"].startswith("emailhash:")
++    assert len(found[0]["resource_id"]) == 74
++    assert {r["subject"] for r in found[1:11]} == {uid}
++    by_service, by_route = found[9:11]
++    assert (by_service["action"], by_route["action"]) == ("delete_user", "DELETE /api/v1/users/me")
++    assert {r["details"]["erasure_request_id"] for r in (by_service, by_route)} == {deleted.json()["erasure_request_id"]}
++    assert "@" not in repr(found) and "Pat Synthetic" not in repr(found) and "[REDACTED]" not in repr(found)
++    result = await audit_runtime.verify_chain()
++    assert result.ok is True and result.checked >= len(found)

@@ -303,7 +303,7 @@ index cb1fbef..c6c5a71 100644
 +            return reply
 +        return f"{reply}\n\nIf you need support right away, you can reach out here:\n{_listed(resources)}"
 diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
-index a95b4da..7a7dfec 100644
+index a95b4da..e6f60e3 100644
 --- a/services/therapy_service/src/domain/service.py
 +++ b/services/therapy_service/src/domain/service.py
 @@ -3,49 +3,193 @@ Solace-AI Therapy Service - Therapeutic Intervention Orchestration.
@@ -596,7 +596,7 @@ index a95b4da..7a7dfec 100644
              if session is not None:
                  # Hydrate the working cache so subsequent in-request mutations
                  # alias this same object.
-@@ -141,40 +323,218 @@ class TherapyOrchestrator(ServiceBase):
+@@ -141,40 +323,219 @@ class TherapyOrchestrator(ServiceBase):
              return session
          # Cache HIT: reconcile against the durable copy so we never act on a
          # stale session another worker has advanced.
@@ -604,12 +604,13 @@ index a95b4da..7a7dfec 100644
 -        if durable is not None and durable.version > session.version:
 +        return session if durable is None else self._reconcile(session, durable)
 +
-+    def _reconcile(self, session: Any, durable: Any) -> Any:
++    def _reconcile(self, session: Any, durable: Any, *, key_deleted: bool = False) -> Any:
 +        """The newer one of the cached session and its durable copy, now cached, with the safety fields of both.
 +
-+        The time of the last write counts too: a re-created key starts its versions again."""
++        ``key_deleted``: this worker may have deleted the key since. A re-created key starts its versions again, so the
++        time of the last write counts too."""
 +        from ..infrastructure.redis_session_repository import merge_safety_fields
-+        if durable.version > session.version or durable.updated_at > session.updated_at:
++        if durable.version > session.version or (key_deleted and durable.updated_at > session.updated_at):
 +            merge_safety_fields(durable, session)
              self._session_manager.put_session(durable)
 -            session = durable
@@ -762,7 +763,7 @@ index a95b4da..7a7dfec 100644
 +                self._unstored_turns.pop(session_id, None)
 +                return
 +            if durable is not None:
-+                session = self._reconcile(session, durable)
++                session = self._reconcile(session, durable, key_deleted=True)
 +            session.version = 0 if durable is None else durable.version
 +            # One attempt per look: the key may have changed, or gone, since.
 +            if await self._save_unless_removed(session, self._session_store.try_save_session):
@@ -841,7 +842,7 @@ index a95b4da..7a7dfec 100644
  
      async def start_session(self, user_id: UUID, treatment_plan_id: UUID, context: dict[str, Any]) -> SessionStartResult:
          """Start new therapy session."""
-@@ -182,21 +542,31 @@ class TherapyOrchestrator(ServiceBase):
+@@ -182,21 +543,31 @@ class TherapyOrchestrator(ServiceBase):
          start_time = time.perf_counter()
          if not self._session_manager:
              return SessionStartResult.failure("Session manager not initialized", "SESSION_MANAGER_NOT_INITIALIZED")
@@ -876,7 +877,7 @@ index a95b4da..7a7dfec 100644
          session_id, session = self._session_manager.create_session(user_id=user_id, treatment_plan_id=treatment_plan_id, context=context)
          initial_message = ResponseGenerator.generate_initial_message(session.session_number, treatment_plan)
          suggested_agenda = ResponseGenerator.generate_suggested_agenda(treatment_plan, session.session_number)
-@@ -229,6 +599,10 @@ class TherapyOrchestrator(ServiceBase):
+@@ -229,6 +600,10 @@ class TherapyOrchestrator(ServiceBase):
          user_id: UUID,
          message: str,
          conversation_history: list[dict[str, str]],
@@ -887,7 +888,7 @@ index a95b4da..7a7dfec 100644
      ) -> TherapyMessageResult:
          """
          Process user message in therapy session.
-@@ -238,80 +612,151 @@ class TherapyOrchestrator(ServiceBase):
+@@ -238,80 +613,151 @@ class TherapyOrchestrator(ServiceBase):
              user_id: User identifier
              message: User message
              conversation_history: Conversation context
@@ -1073,7 +1074,7 @@ index a95b4da..7a7dfec 100644
                  if homework:
                      self._session_manager.update_state(session_id, {"homework_assigned": homework})
                      self._stats["homework_assigned"] += 1
-@@ -321,23 +766,28 @@ class TherapyOrchestrator(ServiceBase):
+@@ -321,23 +767,28 @@ class TherapyOrchestrator(ServiceBase):
          engagement = self._session_manager.calculate_engagement_score(session)
          self._session_manager.update_state(session_id, {"engagement_score": engagement})
  
@@ -1108,7 +1109,7 @@ index a95b4da..7a7dfec 100644
          )
  
      async def end_session(self, session_id: UUID, user_id: UUID, generate_summary: bool = True) -> SessionEndResult:
-@@ -371,9 +821,13 @@ class TherapyOrchestrator(ServiceBase):
+@@ -371,9 +822,13 @@ class TherapyOrchestrator(ServiceBase):
              await self._event_bus.publish(event)
  
          # Persist session to repository before deleting from memory
@@ -1123,7 +1124,7 @@ index a95b4da..7a7dfec 100644
                  entity = TherapySessionEntity(
                      session_id=session_id,
                      user_id=user_id,
-@@ -382,9 +836,20 @@ class TherapyOrchestrator(ServiceBase):
+@@ -382,9 +837,20 @@ class TherapyOrchestrator(ServiceBase):
                      current_phase=SessionPhase.POST_SESSION,
                      started_at=session.started_at,
                      ended_at=datetime.now(timezone.utc),
@@ -1145,7 +1146,7 @@ index a95b4da..7a7dfec 100644
                  logger.info("session_persisted", session_id=str(session_id))
              except Exception as e:
                  # M1-gate R2 (P1, sibling of REV-36): do NOT swallow a clinical-record
-@@ -392,57 +857,142 @@ class TherapyOrchestrator(ServiceBase):
+@@ -392,57 +858,142 @@ class TherapyOrchestrator(ServiceBase):
                  # deleting the in-memory session while the therapy record never
                  # persisted silently loses clinical data. Fail loud so the caller/API
                  # surfaces it (500) and can retry; keep the in-memory session.
@@ -1327,7 +1328,7 @@ index a95b4da..7a7dfec 100644
      async def _generate_response(
          self,
          session: Any,
-@@ -450,26 +1000,31 @@ class TherapyOrchestrator(ServiceBase):
+@@ -450,26 +1001,31 @@ class TherapyOrchestrator(ServiceBase):
          technique: TechniqueDTO | None,
          treatment_plan: TreatmentPlanDTO,
          conversation_history: list[dict[str, str]],
@@ -1375,7 +1376,7 @@ index a95b4da..7a7dfec 100644
                      system_prompt=system_prompt,
                      user_message=message,
                      conversation_history=conversation_history,
-@@ -481,25 +1036,42 @@ class TherapyOrchestrator(ServiceBase):
+@@ -481,25 +1037,42 @@ class TherapyOrchestrator(ServiceBase):
                          "modality": treatment_plan.primary_modality.value,
                          "session_number": session.session_number,
                      },
@@ -1434,7 +1435,7 @@ index a95b4da..7a7dfec 100644
          if not self._technique_selector:
              return {"technique": None, "reasoning": "Technique selector not available"}
          if session.current_phase not in [SessionPhase.WORKING, SessionPhase.CLOSING]:
-@@ -510,9 +1082,6 @@ class TherapyOrchestrator(ServiceBase):
+@@ -510,9 +1083,6 @@ class TherapyOrchestrator(ServiceBase):
              modality=treatment_plan.primary_modality, session_phase=session.current_phase, user_context=user_context,
              treatment_plan={"current_phase": treatment_plan.current_phase, "skills_acquired": treatment_plan.skills_acquired},
          )
@@ -1444,7 +1445,7 @@ index a95b4da..7a7dfec 100644
          return {"technique": selection["selected"], "alternatives": selection["alternatives"], "reasoning": selection["reasoning"]}
  
      def _maybe_transition_phase(self, session_id: UUID, session: Any) -> None:
-@@ -581,12 +1150,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -581,12 +1151,8 @@ class TherapyOrchestrator(ServiceBase):
              technique_id=technique.technique_id, due_date=None, completed=False,
          )
  
@@ -1459,7 +1460,7 @@ index a95b4da..7a7dfec 100644
          return TreatmentPlanDTO(
              plan_id=plan_id,
              user_id=plan.user_id,
-@@ -594,7 +1159,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -594,7 +1160,7 @@ class TherapyOrchestrator(ServiceBase):
              severity=plan.severity,
              primary_modality=plan.primary_modality,
              adjunct_modalities=plan.adjunct_modalities,
@@ -1468,7 +1469,7 @@ index a95b4da..7a7dfec 100644
              sessions_completed=plan.total_sessions_completed,
              skills_acquired=plan.skills_acquired,
          )
-@@ -609,7 +1174,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -609,7 +1175,7 @@ class TherapyOrchestrator(ServiceBase):
          return TreatmentPlanDTO(
              plan_id=plan_id,
              user_id=user_id,
@@ -1477,7 +1478,7 @@ index a95b4da..7a7dfec 100644
              severity=SeverityLevel.MODERATE,
              primary_modality=TherapyModality.CBT,
              adjunct_modalities=[TherapyModality.MINDFULNESS],
-@@ -650,7 +1215,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -650,7 +1216,7 @@ class TherapyOrchestrator(ServiceBase):
          if not session:
              return None
  
@@ -1486,7 +1487,7 @@ index a95b4da..7a7dfec 100644
  
      async def assign_homework(
          self, session_id: UUID, homework: HomeworkDTO, user_id: UUID | None = None
-@@ -684,10 +1249,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -684,10 +1250,7 @@ class TherapyOrchestrator(ServiceBase):
  
      async def delete_session(self, session_id: UUID) -> None:
          """Delete session data."""
@@ -1498,7 +1499,7 @@ index a95b4da..7a7dfec 100644
  
      async def erase_user_data(
          self, user_id: UUID, *, audit_emit: Any = None
-@@ -714,12 +1276,28 @@ class TherapyOrchestrator(ServiceBase):
+@@ -714,12 +1277,28 @@ class TherapyOrchestrator(ServiceBase):
              set_current_user_id,
          )
          token = set_current_user_id(str(user_id))
@@ -1527,7 +1528,7 @@ index a95b4da..7a7dfec 100644
  
      async def get_user_progress(self, user_id: UUID) -> dict[str, Any]:
          """
-@@ -771,6 +1349,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -771,6 +1350,8 @@ class TherapyOrchestrator(ServiceBase):
                          session_dates.append(ps.started_at)
                          if last_session is None or ps.started_at > last_session:
                              last_session = ps.started_at

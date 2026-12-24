@@ -4534,7 +4534,7 @@ index 0000000..b41fc08
 +    assert [(await client.post("/x")).status_code for _ in range(3)] == [503, 404, 200]
 diff --git a/services/orchestrator_service/tests/test_mvp_168_batch_limits.py b/services/orchestrator_service/tests/test_mvp_168_batch_limits.py
 new file mode 100644
-index 0000000..368e5da
+index 0000000..a072206
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_168_batch_limits.py
 @@ -0,0 +1,332 @@
@@ -4798,17 +4798,17 @@ index 0000000..368e5da
 +
 +
 +async def test_mvp_168_a_foreign_crisis_item_is_paged_at_once_and_shows_its_crisis():
-+    """It does not wait for a slot: both are held."""
++    """It does not wait for a slot: more urgent turns hold both."""
 +    b = FakeBuilder(held=asyncio.Event())
-+    items = [*_said("m0", "m1", "m2"), {"message": CRITICAL, "thread_id": THREAD, "session_id": "s-9"}]
++    items = [*_said(CRITICAL, CRITICAL, "m2"), {"message": HIGH, "thread_id": THREAD, "session_id": "s-9"}]
 +    async with _http(_app(b, await _foreign())) as client:
 +        request = asyncio.create_task(client.post(f"{BASE}/batch", json=items))
 +        await _until(lambda: b.refused)
-+        assert not request.done() and len(b.calls) <= 2
++        assert not request.done() and b.order == [CRITICAL, CRITICAL]
 +        b.held.set()
 +        refused = (await request).json()[3]
-+    assert set(refused) == {"error", "crisis"} and refused["crisis"]["level"] == "CRITICAL"
-+    assert [(kw["message"], kw["session_id"], kw["user_id"]) for kw in b.refused] == [(CRITICAL, "s-9", USER)]
++    assert set(refused) == {"error", "crisis"} and refused["crisis"]["level"] == "HIGH"
++    assert [(kw["message"], kw["session_id"], kw["user_id"]) for kw in b.refused] == [(HIGH, "s-9", USER)]
 +
 +
 +async def test_mvp_168_every_thread_is_checked_before_the_first_turn():

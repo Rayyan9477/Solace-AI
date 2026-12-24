@@ -45995,10 +45995,10 @@ index 0000000..896650c
 +    assert tuple(after) == ("active", True, 0)
 diff --git a/tests/realinfra/identity-auth-mfa/test_mvp_347_auth_audit_rows.py b/tests/realinfra/identity-auth-mfa/test_mvp_347_auth_audit_rows.py
 new file mode 100644
-index 0000000..07f951d
+index 0000000..9f2c3a6
 --- /dev/null
 +++ b/tests/realinfra/identity-auth-mfa/test_mvp_347_auth_audit_rows.py
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,173 @@
 +"""tests/realinfra/identity-auth-mfa/test_mvp_347_auth_audit_rows.py
 +MVP-347 on the migrated schema: a login writes an audit_events row with no PHI and the chain verifies.
 +
@@ -46130,7 +46130,8 @@ index 0000000..07f951d
 +    state.user_service = type(state.user_service)(
 +        user_repository=users, preferences_repository=PostgresUserPreferencesRepository(),
 +        password_service=state.password_service, account_token_repository=PostgresAccountTokenRepository(),
-+        erasure_request_repository=PostgresErasureRequestRepository(), event_plane=Plane())
++        erasure_request_repository=PostgresErasureRequestRepository(), event_plane=Plane(),
++        oauth_account_repository=state.oauth_account_repository)  # the callback's own store, as in ``main``
 +    enable_google_oauth(state, identity=GoogleIdentity(f"g-{uuid4()}", f"g-{uuid4().hex[:8]}@example.com", True))
 +    email = f"pat-{uuid4().hex[:8]}@example.com"
 +    created = await state.user_service.create_user(

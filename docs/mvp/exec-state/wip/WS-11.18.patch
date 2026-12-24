@@ -1,0 +1,827 @@
+diff --git a/services/orchestrator_service/src/infrastructure/thread_registry.py b/services/orchestrator_service/src/infrastructure/thread_registry.py
+index 481584d..905ae68 100644
+--- a/services/orchestrator_service/src/infrastructure/thread_registry.py
++++ b/services/orchestrator_service/src/infrastructure/thread_registry.py
+@@ -9,8 +9,9 @@ security applies also when a caller forgets to act as that user.
+ """
+ from __future__ import annotations
+ 
++import asyncio
+ import re
+-from collections.abc import AsyncIterator
++from collections.abc import AsyncIterator, Awaitable, Callable
+ from contextlib import asynccontextmanager
+ from dataclasses import dataclass, replace
+ from typing import TYPE_CHECKING, Any, Literal, Protocol
+@@ -20,6 +21,7 @@ import structlog
+ 
+ from solace_common.request_context import acting_as_user
+ from solace_infrastructure.database.connection_manager import ConnectionPoolManager
++from solace_infrastructure.gdpr.erasure import UserDataErasure, run_within
+ from solace_infrastructure.runtime import StartupDependencyError
+ from solace_infrastructure.runtime.http import spec_is_strict
+ from solace_security.production_guards import is_strict_environment
+@@ -27,14 +29,23 @@ from solace_security.production_guards import is_strict_environment
+ if TYPE_CHECKING:
+     from solace_infrastructure.runtime import ServiceRuntime
+ 
++    from ..langgraph.graph_builder import OrchestratorGraphBuilder
++
+ logger = structlog.get_logger(__name__)
+ 
+ COMPONENT = "thread_registry"
+ # The width of the columns ``thread_id`` and ``session_id``.
+ MAX_ID_LENGTH = 200
++# The names under which an erasure reports the two stores (IF-16, the contract ``orchestrator__user``).
++CHECKPOINTS_STORE = "orchestrator_checkpoints"
++THREADS_STORE = "orchestrator_threads"
++# An erasure has about 3 s for each of its parts, and a client that is gone never answers a close.
++CLOSE_SOCKETS_SECONDS = 1.0
+ 
+ Channel = Literal["rest", "ws"]
+ Provider = Literal["therapy", "diagnosis"]
++# Closes the open sockets of a user id, with 4401.
++CloseSockets = Callable[[str], Awaitable[object]]
+ 
+ _UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+ _THREAD_ID = re.compile(rf"({_UUID})(?::(.+))?", re.IGNORECASE | re.ASCII | re.DOTALL)
+@@ -289,3 +300,62 @@ async def create_thread_registry(runtime: ServiceRuntime) -> ThreadRegistry:
+         raise StartupDependencyError(COMPONENT, "thread ownership needs Postgres")
+     logger.warning("thread_registry_in_memory", reason="no Postgres; the owners of threads are lost at a restart")
+     return InMemoryThreadRegistry()
++
++
++class CheckpointsNotErasedError(Exception):
++    """The threads of a user are kept, because a checkpoint may be left. The message names no user."""
++
++
++async def close_user_sockets(close_sockets: CloseSockets | None, user_id: str) -> None:
++    """
++    Close the user's sockets, if there is a way to.
++
++    Raises:
++        TimeoutError: They were not closed within ``CLOSE_SOCKETS_SECONDS``.
++    """
++    if close_sockets is not None:
++        await run_within(close_sockets(user_id), CLOSE_SOCKETS_SECONDS)
++
++
++def build_orchestrator_erasure(
++    *,
++    registry: ThreadRegistry,
++    graph_builder: OrchestratorGraphBuilder | asyncio.Future[OrchestratorGraphBuilder],
++    close_sockets: CloseSockets | None = None,
++) -> UserDataErasure:
++    """
++    What the orchestrator erases of a deleted user (D-24): every checkpoint, then the threads.
++
++    The checkpoints are found by their user, so one whose thread was never registered goes as well. The sockets are
++    closed first, because an open one goes on writing to its thread. When a checkpoint may be left, the threads stay
++    too and the erasure is incomplete; it can be repeated.
++
++    Args:
++        registry: The threads
++        graph_builder: The checkpoints, or a future of it for a consumer that starts before the graph
++        close_sockets: How to close the user's sockets. A failure stops nothing here: whoever purges the caches after
++            the stores closes the sockets again, and reports it (``close_user_sockets``).
++    """
++    not_erased: set[str] = set()  # the users whose last deletion of checkpoints has failed, or still runs
++
++    async def checkpoints(user_id: str) -> int:
++        not_erased.add(user_id)
++        try:
++            await close_user_sockets(close_sockets, user_id)
++        except Exception as e:
++            logger.warning("erased_user_sockets_not_closed", error_type=type(e).__name__)
++        # Shielded: an attempt that is cut off would otherwise cancel the future for everybody.
++        graph = await asyncio.shield(graph_builder) if asyncio.isfuture(graph_builder) else graph_builder
++        deleted = await graph.delete_user_checkpoints(user_id)
++        not_erased.discard(user_id)
++        return deleted
++
++    async def threads(user_id: str) -> int:
++        if user_id in not_erased:
++            raise CheckpointsNotErasedError("the checkpoints of the user are not deleted yet")
++        return await registry.delete_user_threads(user_id)
++
++    erasure = UserDataErasure()
++    erasure.register(CHECKPOINTS_STORE, checkpoints)
++    erasure.register(THREADS_STORE, threads)
++    return erasure
+diff --git a/services/orchestrator_service/src/langgraph/graph_builder.py b/services/orchestrator_service/src/langgraph/graph_builder.py
+index 3883374..1d6da67 100644
+--- a/services/orchestrator_service/src/langgraph/graph_builder.py
++++ b/services/orchestrator_service/src/langgraph/graph_builder.py
+@@ -935,7 +935,8 @@ class OrchestratorGraphBuilder:
+         if self._checkpointer is None:
+             return 0
+         deleted = 0
+-        for key in keys:
++        # Free threads first: a turn can hold its thread for longer than an erasure has.
++        for key in sorted(keys, key=self._thread_locks.__contains__):
+             async with self._thread_lock(key):
+                 unsaved = self._unsaved_watches.get(key)
+                 found = await has_thread(self._checkpointer, key)
+diff --git a/services/orchestrator_service/src/main.py b/services/orchestrator_service/src/main.py
+index 8388e72..5066fdb 100644
+--- a/services/orchestrator_service/src/main.py
++++ b/services/orchestrator_service/src/main.py
+@@ -18,6 +18,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
+ from contextlib import asynccontextmanager
+ from functools import partial
+ from typing import Any
++from uuid import UUID
+ 
+ import httpx
+ import structlog
+@@ -26,6 +27,11 @@ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
+ from services.shared.infrastructure.llm_client import LLMClientSettings, UnifiedLLMClient
++from solace_infrastructure.gdpr.consumer import (
++    erasure_group_id,
++    register_user_erasure_consumer,
++    watch_late_consumer,
++)
+ from solace_infrastructure.runtime import (
+     ServiceRuntime,
+     ServiceRuntimeSpec,
+@@ -52,7 +58,12 @@ from .config import ServiceEndpoints
+ from .events import get_event_bus
+ from .infrastructure.clients import ServiceClientFactory, assert_peer_endpoints
+ from .infrastructure.event_bridge import initialize_event_bridge
+-from .infrastructure.thread_registry import create_thread_registry
++from .infrastructure.thread_registry import (
++    CloseSockets,
++    build_orchestrator_erasure,
++    close_user_sockets,
++    create_thread_registry,
++)
+ from .langgraph import OrchestratorGraphBuilder
+ from .langgraph.memory_node import MemoryTurnWriter
+ from .langgraph.supervisor import configure_supervisor_llm
+@@ -136,6 +147,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+         configure_supervisor_llm(llm_client)
+ 
+         app.state.thread_registry = await create_thread_registry(runtime)
++        # Before every closer that still pages at shutdown, so before the graph, which it gets when that is built.
++        graph_built: asyncio.Future[OrchestratorGraphBuilder] = asyncio.get_running_loop().create_future()
++        _register_erasure(runtime, app, graph_built, close_sockets=None)  # WS-11.17: WsLimiter.close_user
+         # Before the graph, so that it closes after the graph's own closers.
+         agent_clients = ServiceClientFactory()
+         runtime.register_shutdown("agent_clients", agent_clients.close_all)
+@@ -146,6 +160,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+ 
+         # After the LLM is configured: the graph keeps the supervisor's client that it is built with.
+         graph_builder = await OrchestratorGraphBuilder.from_runtime(runtime)
++        graph_built.set_result(graph_builder)
+         # Closers run in reverse order: this one before the graph sends its last pages.
+         runtime.register_shutdown("refused_screens", _finish_refused_screens)
+         app.state.graph_builder = graph_builder
+@@ -181,6 +196,45 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+         yield
+ 
+ 
++def _register_erasure(
++    runtime: ServiceRuntime,
++    app: FastAPI,
++    graph_built: asyncio.Future[OrchestratorGraphBuilder],
++    *,
++    close_sockets: CloseSockets | None,
++) -> None:
++    """Erase the threads of every user whose account is deleted (IF-16, MVP-071).
++
++    ``watch_late_consumer`` registers a stop of the whole event plane, and closers run in reverse
++    order. Registered after the graph it would run before the last crisis pages, which would be lost.
++    """
++    if runtime.event_plane is None:  # strict does not start without it
++        logger.warning("user_erasure_unavailable", hint="no event plane; development and test only")
++        return
++    register_user_erasure_consumer(
++        runtime.event_plane,
++        service_name=SERVICE_NAME,
++        erasure=build_orchestrator_erasure(
++            registry=app.state.thread_registry, graph_builder=graph_built, close_sockets=close_sockets
++        ),
++        purge_caches=partial(_purge_user, app, close_sockets),
++    )
++    watch_late_consumer(runtime, erasure_group_id(SERVICE_NAME))
++
++
++async def _purge_user(app: FastAPI, close_sockets: CloseSockets | None, user_id: UUID) -> None:
++    """The last step of an erasure: close the sockets that were opened during it, then forget their replies.
++
++    A crisis page of the user that still waits for the event plane stays: it must reach a clinician.
++    """
++    try:
++        await close_user_sockets(close_sockets, str(user_id))
++    finally:
++        replay_buffer = getattr(app.state, "replay_buffer", None)
++        if replay_buffer is not None:
++            replay_buffer.drop_user(str(user_id))
++
++
+ def register_orchestrator_readiness(
+     runtime: ServiceRuntime,
+     *,
+diff --git a/services/orchestrator_service/src/replay_buffer.py b/services/orchestrator_service/src/replay_buffer.py
+index ee89f3e..1ef9b1a 100644
+--- a/services/orchestrator_service/src/replay_buffer.py
++++ b/services/orchestrator_service/src/replay_buffer.py
+@@ -100,3 +100,10 @@ class InMemoryReplayBufferStore:
+         """Drop a session's buffer and reset its counter (e.g. on session end)."""
+         self._buffers.pop(key, None)
+         self._seq.pop(key, None)
++
++    def drop_user(self, user_id: str) -> int:
++        """Drop every session of the user, whose keys are ``<user_id>:<session>``. Returns how many there were."""
++        keys = [key for key in self._seq if key.partition(":")[0].lower() == user_id.lower()]
++        for key in keys:
++            self.clear(key)
++        return len(keys)
+diff --git a/services/orchestrator_service/tests/test_mvp_071_erasure_registration.py b/services/orchestrator_service/tests/test_mvp_071_erasure_registration.py
+new file mode 100644
+index 0000000..a49fe0b
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_071_erasure_registration.py
+@@ -0,0 +1,343 @@
++"""MVP-071: the orchestrator erases a deleted user's threads and checkpoints, checkpoints first."""
++from __future__ import annotations
++
++import asyncio
++import json
++from contextlib import asynccontextmanager
++from pathlib import Path
++from types import SimpleNamespace
++from uuid import UUID, uuid4
++
++import pytest
++from fastapi import FastAPI
++from structlog.testing import capture_logs
++
++from services.orchestrator_service.src import main
++from services.orchestrator_service.src.agents import chat_agent
++from services.orchestrator_service.src.events import CrisisPublishRetrier, build_crisis_detected_event
++from services.orchestrator_service.src.infrastructure import thread_registry as tr
++from services.orchestrator_service.src.infrastructure.thread_registry import (
++    InMemoryThreadRegistry,
++    build_orchestrator_erasure,
++)
++from services.orchestrator_service.src.langgraph import supervisor
++from services.orchestrator_service.src.replay_buffer import InMemoryReplayBufferStore
++from services.orchestrator_service.tests.test_ws10_f1_checkpoint_keys import _builder, _turn
++from solace_events.schemas import EventMetadata, UserDeletedKafkaEvent
++from solace_events.service_plane import shutdown_service_event_plane, start_service_event_plane
++from solace_infrastructure.gdpr.consumer import erasure_group_id
++from solace_infrastructure.gdpr.erasure import ErasureIncomplete
++from solace_infrastructure.runtime.bootstrap import ServiceRuntime, stop_service_runtime
++from solace_testing.contracts import load_event_contracts, verify_event_producer
++
++USER, OTHER = "8a3f0d4e-0000-4000-8000-000000000001", "8a3f0d4e-0000-4000-8000-000000000002"
++THREADS = ("7b4ead1d-0000-4000-8000-000000000001", f"{USER}:s1")
++SERVICE = "orchestrator-service"
++GROUP = erasure_group_id(SERVICE)
++STORES = ("orchestrator_checkpoints", "orchestrator_threads")
++EVENTS = Path(__file__).resolve().parents[3] / "tests" / "contracts" / "events"
++
++
++class FakeBuilder:
++    """Holds the checkpoints of ``threads`` by user, as the graph builder finds them: without a registry."""
++
++    def __init__(self, threads=None, fail=False, log=None):
++        self.threads, self.fail = dict(threads or {}), fail
++        self.log = [] if log is None else log
++
++    async def delete_user_checkpoints(self, user_id):
++        self.log.append("delete")
++        if self.fail:
++            raise RuntimeError("db down")
++        return len(self.threads.pop(str(user_id), ()))
++
++
++class FakeSockets:
++    """What ``WsLimiter.close_user`` does: the open sockets by user."""
++
++    def __init__(self, log=None, error=None):
++        self.open = {USER: 2, OTHER: 1}
++        self.log, self.error = [] if log is None else log, error
++
++    async def close_user(self, user_id):
++        self.log.append("close")
++        if self.error == "hangs":
++            await asyncio.sleep(60)
++        if self.error:
++            raise RuntimeError("synthetic")
++        return self.open.pop(user_id, 0)
++
++
++async def _bound(*users) -> InMemoryThreadRegistry:
++    registry = InMemoryThreadRegistry()
++    for user in users:
++        for thread in THREADS if user == USER else (f"{user}:s1",):
++            await registry.bind_or_verify(thread_id=thread, user_id=user, session_id="s1", channel="rest")
++    return registry
++
++
++# --- the stores ---------------------------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_mvp_071_erasure_deletes_checkpoints_then_threads():
++    registry = await _bound(USER, OTHER)
++    # A turn that ran while the registry was down has a checkpoint and no row.
++    builder = FakeBuilder({USER: [*THREADS, "no row"], OTHER: [f"{OTHER}:s1"]})
++    erasure = build_orchestrator_erasure(registry=registry, graph_builder=builder)
++    assert erasure.store_names == STORES
++    report = await erasure.erase(USER)
++    assert report.deleted == {"orchestrator_checkpoints": 3, "orchestrator_threads": 2}
++    assert await registry.list_threads(USER) == [] and await registry.list_threads(OTHER) == [f"{OTHER}:s1"]
++    assert list(builder.threads) == [OTHER]
++    again = await erasure.erase(USER)  # safe to repeat
++    assert again.complete and again.total_deleted == 0
++
++
++@pytest.mark.asyncio
++async def test_mvp_071_failed_checkpoint_delete_is_incomplete_and_retryable():
++    registry, builder = await _bound(USER, OTHER), FakeBuilder({USER: THREADS}, fail=True)
++    erasure = build_orchestrator_erasure(registry=registry, graph_builder=builder)
++    for _ in range(2):
++        with pytest.raises(ErasureIncomplete) as failure:
++            await erasure.erase(USER)
++        # The rows say whose the threads are, so they stay as long as a checkpoint may be left.
++        assert set(failure.value.failed) == set(STORES) and await registry.list_threads(USER) == [*THREADS]
++    builder.fail = False
++    assert (await erasure.erase(OTHER)).deleted["orchestrator_threads"] == 1  # somebody else's failure is not theirs
++    assert (await erasure.erase(USER)).deleted == dict.fromkeys(STORES, 2)
++    assert await registry.list_threads(USER) == []
++
++
++@pytest.mark.asyncio
++async def test_mvp_071_the_users_sockets_are_closed_before_the_checkpoints_are_deleted():
++    """An open socket keeps its thread without a new lookup, so its next message would bring the thread back."""
++    log = []
++    sockets = FakeSockets(log)
++    erasure = build_orchestrator_erasure(registry=await _bound(USER), graph_builder=FakeBuilder(log=log),
++                                         close_sockets=sockets.close_user)
++    await erasure.erase(USER)
++    assert log == ["close", "delete"] and sockets.open == {OTHER: 1}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("error", ["raises", "hangs"])
++async def test_mvp_071_a_socket_that_does_not_close_keeps_no_thread_alive(monkeypatch, error):
++    monkeypatch.setattr(tr, "CLOSE_SOCKETS_SECONDS", 0.05)
++    registry, builder = await _bound(USER), FakeBuilder({USER: THREADS})
++    erasure = build_orchestrator_erasure(registry=registry, graph_builder=builder,
++                                         close_sockets=FakeSockets(error=error).close_user)
++    with capture_logs() as logs:
++        report = await asyncio.wait_for(erasure.erase(USER), 5)
++    assert report.deleted == dict.fromkeys(STORES, 2)
++    [entry] = [e for e in logs if e["event"] == "erased_user_sockets_not_closed"]
++    assert entry == {"event": "erased_user_sockets_not_closed", "log_level": "warning",
++                     "error_type": "RuntimeError" if error == "raises" else "TimeoutError"}
++
++
++@pytest.mark.asyncio
++async def test_mvp_071_an_erasure_that_comes_before_the_graph_waits_for_it():
++    """The consumer starts first (see ``main``). An attempt that is cut off meanwhile must not spoil the next one."""
++    graph = asyncio.get_running_loop().create_future()
++    registry, builder = await _bound(USER), FakeBuilder({USER: THREADS})
++    erasure = build_orchestrator_erasure(registry=registry, graph_builder=graph)
++    with pytest.raises(TimeoutError):
++        await asyncio.wait_for(erasure.erase(USER), 0.05)
++    assert not graph.done() and await registry.list_threads(USER) == [*THREADS]
++    attempt = asyncio.create_task(erasure.erase(USER))
++    await asyncio.sleep(0.01)
++    graph.set_result(builder)
++    assert (await asyncio.wait_for(attempt, 5)).deleted == dict.fromkeys(STORES, 2)
++
++
++@pytest.mark.asyncio
++async def test_mvp_071_a_thread_with_a_running_turn_does_not_hold_up_the_others(monkeypatch, calm_screen):
++    """A turn can hold its thread for 20 s, and the erasure is cut off before that."""
++    b = _builder(monkeypatch)
++    threads = [str(uuid4()) for _ in range(4)]
++    for thread in threads:
++        await _turn(b, user=USER, thread=thread)
++    keys = sorted(b._key(USER, thread) for thread in threads)
++    storage = b.get_checkpointer().storage
++
++    def left():
++        return sorted(key for key, checkpoints in storage.items() if checkpoints)
++
++    assert left() == keys
++    async with b._thread_lock(keys[0]):  # the first one that is found
++        with pytest.raises(TimeoutError):
++            await asyncio.wait_for(b.delete_user_checkpoints(USER), 1)
++        assert left() == [keys[0]]
++    assert await b.delete_user_checkpoints(USER) == 1 and left() == []
++
++
++# --- the service --------------------------------------------------------------------------------------------------
++
++
++@pytest.fixture
++async def plane(monkeypatch):
++    async def audit(event_type, **kwargs) -> None: ...
++
++    monkeypatch.setenv("EVENTS_ENABLED", "true")
++    monkeypatch.setattr("solace_security.audit_runtime.audit", audit)
++    plane = await start_service_event_plane(SERVICE, pool=None, strict=False, use_mock=True)
++    yield plane
++    await shutdown_service_event_plane()
++
++
++@asynccontextmanager
++async def _service(monkeypatch, event_plane):
++    """The real lifespan in development, on ``event_plane`` and without a database, an LLM or a peer."""
++    async def nothing(*args, **kwargs):
++        return None
++
++    async def bridge(**kwargs):
++        return SimpleNamespace(stop=nothing)
++
++    @asynccontextmanager
++    async def runtime(app, spec):
++        started = ServiceRuntime(spec)
++        started.event_plane = event_plane
++        app.state.test_runtime = started
++        try:
++            yield started
++        finally:
++            await stop_service_runtime(started)
++
++    llm = SimpleNamespace(initialize=nothing, shutdown=nothing, readiness=nothing, is_available=False)
++    monkeypatch.setattr(chat_agent, "_llm_client", None)
++    monkeypatch.setattr(chat_agent, "_cached_chat_agent", None)
++    monkeypatch.setattr(supervisor, "_supervisor_llm_client", None)
++    monkeypatch.setattr(main, "service_runtime", runtime)
++    monkeypatch.setattr(main, "initialize_event_bridge", bridge)
++    monkeypatch.setattr(main, "UnifiedLLMClient", lambda settings: llm)
++    monkeypatch.setenv("ORCHESTRATOR_ENABLE_WS_REPLAY", "true")
++    app = FastAPI()
++    async with main.lifespan(app):
++        yield app
++
++
++async def _deliver(plane, user_id=USER):
++    event = UserDeletedKafkaEvent(user_id=UUID(user_id), metadata=EventMetadata(source_service="user-service"))
++    consumer = plane._groups[GROUP].consumer
++    await consumer._process_message("solace.users", 0, 0, json.dumps(event.to_dict()).encode())
++    return event
++
++
++def _sent(plane, event_type):
++    return [record.event_payload for record in plane._outbox_store._records.values() if record.event_type == event_type]
++
++
++@pytest.mark.asyncio
++async def test_mvp_071_user_deleted_erases_the_user_in_the_running_service(monkeypatch, calm_screen, plane):
++    async with _service(monkeypatch, plane) as app:
++        registry, graph, replay = app.state.thread_registry, app.state.graph_builder, app.state.replay_buffer
++        for user in (USER, OTHER):
++            thread = f"{user}:s1"
++            await registry.bind_or_verify(thread_id=thread, user_id=user, session_id="s1", channel="ws")
++            await graph.run_turn(user_id=user, thread_id=thread, session_id="s1", message="hello there friend",
++                                 turn_id=uuid4(), channel="ws")
++            replay.append(thread, {"type": "chat.response", "response": "synthetic"})
++        event = await _deliver(plane)
++        assert plane._dlq_store._records == {}
++        assert await registry.list_threads(USER) == [] and await registry.list_threads(OTHER) == [f"{OTHER}:s1"]
++        assert await graph.delete_user_checkpoints(USER) == 0 and await graph.delete_user_checkpoints(OTHER) == 1
++        assert (replay.latest_seq(f"{USER}:s1"), replay.latest_seq(f"{OTHER}:s1")) == (0, 1)
++
++        [report] = _sent(plane, "user.erasure.completed")
++        assert report["erasure_request_id"] == str(event.metadata.correlation_id) and report["user_id"] == USER
++        assert (report["stores"]["orchestrator_checkpoints"], report["stores"]["orchestrator_threads"]) == (1, 1)
++        [contract] = load_event_contracts(EVENTS / "orchestrator__user")  # MVP-357: what user-service is promised
++        assert verify_event_producer(contract, report) == []
++        assert set(report["stores"]) == set(contract.example["stores"])
++
++
++@pytest.mark.asyncio
++async def test_mvp_071_live_sees_a_dead_erasure_consumer(monkeypatch, calm_screen, plane):
++    async with _service(monkeypatch, plane) as app:
++        runtime = app.state.test_runtime
++        assert runtime.dead_background_task() is None
++        task = plane.long_running_tasks()[f"consumer:{GROUP}"]
++        task.cancel()
++        await asyncio.wait({task})
++        assert runtime.dead_background_task() == f"consumer:{GROUP}"
++
++
++@pytest.mark.asyncio
++async def test_mvp_071_the_pages_that_wait_at_shutdown_are_sent_before_the_plane_stops(monkeypatch, calm_screen, plane):
++    """Watching the consumer registers a stop of the whole event plane. Before the last pages, it would lose them."""
++    page = build_crisis_detected_event(user_id=OTHER, session_id="s1", turn_id=uuid4(), level="HIGH",
++                                       categories=["self_harm"], detection_layer=1, confidence=1.0)
++
++    async def in_its_backoff(self, **kwargs):  # so only the last attempt at shutdown can send it
++        await asyncio.Event().wait()
++
++    monkeypatch.setattr(CrisisPublishRetrier, "run", in_its_backoff)
++    async with _service(monkeypatch, plane) as app:
++        retrier = app.state.graph_builder.publish_retrier
++
++        async def fails_at_last():
++            retrier.submit(page)
++
++        app.state.test_runtime.register_shutdown("a page that failed", fails_at_last)
++    assert retrier.pending() == 0 and [sent["user_id"] for sent in _sent(plane, "safety.crisis.detected")] == [OTHER]
++
++
++@pytest.mark.asyncio
++async def test_mvp_071_without_an_event_plane_development_starts_and_says_so(monkeypatch, calm_screen):
++    with capture_logs() as logs:
++        async with _service(monkeypatch, None) as app:
++            assert app.state.graph_builder is not None
++    assert [e["log_level"] for e in logs if e["event"] == "user_erasure_unavailable"] == ["warning"]
++
++
++# --- what is left in the process ----------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_mvp_071_the_purge_closes_the_sockets_again_and_then_drops_the_replay_buffers():
++    app, buffer, sockets = FastAPI(), InMemoryReplayBufferStore(), FakeSockets()
++    app.state.replay_buffer = buffer
++    buffer.append(f"{OTHER}:s1", {"type": "chat.response"})
++
++    async def close(user_id):  # a reply that is sent while the sockets close is buffered
++        buffer.append(f"{USER}:s1", {"type": "chat.response"})
++        return await sockets.close_user(user_id)
++
++    await main._purge_user(app, close, UUID(USER))
++    assert sockets.open == {OTHER: 1}
++    assert (buffer.latest_seq(f"{USER}:s1"), buffer.latest_seq(f"{OTHER}:s1")) == (0, 1)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("error", "raised"), [("raises", RuntimeError), ("hangs", TimeoutError)])
++async def test_mvp_071_a_socket_that_stays_open_fails_the_purge_and_the_buffers_are_dropped(monkeypatch, error, raised):
++    """The socket can still write, so the event is tried again."""
++    monkeypatch.setattr(tr, "CLOSE_SOCKETS_SECONDS", 0.05)
++    app, buffer = FastAPI(), InMemoryReplayBufferStore()
++    app.state.replay_buffer = buffer
++    buffer.append(f"{USER}:s1", {"type": "chat.response"})
++    async with asyncio.timeout(5) as guard:
++        with pytest.raises(raised):
++            await main._purge_user(app, FakeSockets(error=error).close_user, UUID(USER))
++    assert not guard.expired() and buffer.latest_seq(f"{USER}:s1") == 0
++
++
++@pytest.mark.asyncio
++async def test_mvp_071_the_purge_works_without_replay_and_without_a_way_to_close_sockets():
++    app = FastAPI()
++    app.state.replay_buffer = None
++    await main._purge_user(app, None, UUID(USER))
++
++
++@pytest.mark.asyncio
++async def test_mvp_071_the_service_passes_one_way_to_close_sockets_to_the_erasure_and_the_purge(
++    monkeypatch, calm_screen, plane
++):
++    sockets = FakeSockets()
++    register = main._register_erasure
++    monkeypatch.setattr(main, "_register_erasure",
++                        lambda *args, close_sockets: register(*args, close_sockets=sockets.close_user))
++    async with _service(monkeypatch, plane):
++        await _deliver(plane)
++    assert sockets.log == ["close", "close"] and sockets.open == {OTHER: 1}
+diff --git a/services/orchestrator_service/tests/test_ws_replay_buffer.py b/services/orchestrator_service/tests/test_ws_replay_buffer.py
+index dad530b..e173f5b 100644
+--- a/services/orchestrator_service/tests/test_ws_replay_buffer.py
++++ b/services/orchestrator_service/tests/test_ws_replay_buffer.py
+@@ -99,3 +99,15 @@ def test_replay_returns_copies_not_live_refs() -> None:
+     result.messages[0]["response"] = "mutated"
+     again = store.get_replay("k", last_seq=0)
+     assert again.messages[0]["response"] == "a"
++
++
++def test_mvp_071_drop_user_forgets_every_session_of_one_user() -> None:
++    store = InMemoryReplayBufferStore(max_per_session=50)
++    user, other = "8a3f0d4e-0000-4000-8000-00000000000a", "8a3f0d4e-0000-4000-8000-00000000000b"
++    for key in (f"{user}:s1", f"{user.upper()}:s:2", f"{other}:s1", f"{other}:{user}:s1"):
++        store.append(key, {"type": "response"})
++    assert store.drop_user(user) == 2
++    assert store.latest_seq(f"{user}:s1") == store.latest_seq(f"{user.upper()}:s:2") == 0
++    assert store.get_replay(f"{user}:s1", last_seq=0).messages == []
++    assert store.latest_seq(f"{other}:s1") == store.latest_seq(f"{other}:{user}:s1") == 1
++    assert store.drop_user(user) == 0
+diff --git a/tests/contracts/expected_failures.yaml b/tests/contracts/expected_failures.yaml
+index 56efb40..d1c6589 100644
+--- a/tests/contracts/expected_failures.yaml
++++ b/tests/contracts/expected_failures.yaml
+@@ -21,11 +21,6 @@ entries:
+     cause: '^AssertionError: no orchestrator test verifies client__orchestrator'
+     target_wave: 2
+     reason: "MVP-357: WS-11.15 verifies the pair in the orchestrator suite and removes the entry"
+-  - test_id: "tests/contracts/test_contract_coverage.py::test_event_contract_has_a_producer_verification[orchestrator-service__user-service:user.erasure.completed]"
+-    expected_failing_hop: producer_verification
+-    cause: '^AssertionError: no orchestrator test verifies orchestrator__user'
+-    target_wave: 3
+-    reason: "MVP-357: WS-11.18 erases on user.deleted, verifies its user.erasure.completed and its store names in the orchestrator suite and removes the entry"
+   - test_id: "tests/contracts/test_contract_coverage.py::test_event_contract_has_a_producer_verification[therapy-service__user-service:user.erasure.completed]"
+     expected_failing_hop: producer_verification
+     cause: '^AssertionError: no therapy test verifies therapy__user'
+diff --git a/tests/realinfra/orchestrator-edge-contracts/test_mvp_071_erasure_consumer.py b/tests/realinfra/orchestrator-edge-contracts/test_mvp_071_erasure_consumer.py
+new file mode 100644
+index 0000000..ab670da
+--- /dev/null
++++ b/tests/realinfra/orchestrator-edge-contracts/test_mvp_071_erasure_consumer.py
+@@ -0,0 +1,195 @@
++"""MVP-071: after erasure no thread row or checkpoint row of the user remains; other users are untouched."""
++from __future__ import annotations
++
++import asyncio
++import json
++from uuid import UUID, uuid4
++
++import pytest
++import pytest_asyncio
++
++from services.orchestrator_service.src.infrastructure.thread_registry import (
++    PostgresThreadRegistry,
++    build_orchestrator_erasure,
++)
++from services.orchestrator_service.src.langgraph import crisis_screen as cs
++from services.orchestrator_service.src.langgraph import graph_builder as gb
++from services.orchestrator_service.src.langgraph.checkpointer import create_checkpointer
++from services.orchestrator_service.src.langgraph.graph_builder import (
++    GraphBuilderSettings,
++    OrchestratorGraphBuilder,
++    TurnSettings,
++)
++from solace_common.request_context import acting_as_user, get_current_user_id
++from solace_events.schemas import EventMetadata, UserDeletedKafkaEvent
++from solace_events.service_plane import shutdown_service_event_plane, start_service_event_plane
++from solace_infrastructure.database.connection_manager import ConnectionPoolManager
++from solace_infrastructure.gdpr.consumer import erasure_group_id, register_user_erasure_consumer
++from solace_security.phi_codec import get_phi_codec, reset_phi_codec
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++SERVICE = "orchestrator-service"
++TABLES = ("checkpoints", "checkpoint_blobs", "checkpoint_writes")
++
++
++@pytest.fixture
++def codec_env(monkeypatch, tmp_path):
++    monkeypatch.chdir(tmp_path)  # no .env file
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "11" * 32)  # synthetic test key
++    monkeypatch.setenv("ENCRYPTION_KEY_ID", "test-k1")
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", "22" * 16)
++    reset_phi_codec()
++    yield get_phi_codec()
++    reset_phi_codec()
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def graph(monkeypatch, pg_migrated, codec_env):
++    """The graph on the durable checkpointer. ``graph.chat_started`` and ``graph.chat_may_end`` hold a turn in it."""
++    cs.warm_up()
++
++    async def chat(state):
++        b.chat_started.set()
++        await b.chat_may_end.wait()
++        raise RuntimeError("synthetic")  # so that there are pending writes too
++
++    async def noop(state):
++        return {}
++
++    async def memory(state):
++        return {"conversation_context": "", "assembled_context": "", "memory_context": {}}
++
++    nodes = {k: noop for k in ("diagnosis", "therapy", "personality", "safety", "assessment", "emotion")}
++    monkeypatch.setattr(gb, "_import_agent_nodes", lambda: {**nodes, "chat": chat})
++    monkeypatch.setattr(gb, "memory_retrieval_node", memory)
++    monkeypatch.setattr(gb, "get_supervisor_llm_client", lambda: None)
++    handle = await create_checkpointer(environment="production", conninfo=pg_migrated.dsn_app, codec=codec_env)
++    b = OrchestratorGraphBuilder(GraphBuilderSettings(), checkpointer=handle.saver, turn_settings=TurnSettings())
++    b.compile()
++    b.chat_started, b.chat_may_end = asyncio.Event(), asyncio.Event()
++    b.chat_may_end.set()
++    yield b
++    await handle.aclose()
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def plane(pg_migrated, monkeypatch):
++    """The event plane on the real outbox, with a broker in memory."""
++    async def audit(event_type, **kwargs) -> None: ...  # its row has its own suite (WS-09.11)
++
++    monkeypatch.setenv("EVENTS_ENABLED", "true")
++    monkeypatch.setattr("solace_security.audit_runtime.audit", audit)
++    async with ConnectionPoolManager.acquire() as conn:
++        assert await conn.fetchval("SELECT current_user") == "solace_app"
++    plane = await start_service_event_plane(SERVICE, pool=await ConnectionPoolManager.get_pool(), strict=False,
++                                            use_mock=True)
++    yield plane
++    await shutdown_service_event_plane()
++
++
++async def _turn(b, user, thread):
++    await b.run_turn(user_id=user, thread_id=thread, session_id="s1", message="hello there friend", turn_id=uuid4(),
++                     channel="rest")
++
++
++async def _settled(b):
++    async with asyncio.timeout(15):
++        while b._steps or b._reply_saves:
++            await asyncio.sleep(0.02)
++
++
++async def _filled(b, registry, user, threads, without_row=()):
++    for thread in threads:
++        await registry.bind_or_verify(thread_id=thread, user_id=user, session_id="s1", channel="rest")
++    for thread in (*threads, *without_row):
++        await _turn(b, user, thread)
++    await _settled(b)
++
++
++async def _rows(pg, b, user, threads):
++    """The rows of the user: in the registry, and in each checkpoint table."""
++    keys = [b._key(user, thread) for thread in threads]
++    counts = [await pg.superuser_fetch("SELECT count(*) AS n FROM orchestrator_threads WHERE user_id = $1", UUID(user))]
++    counts += [await pg.superuser_fetch(f"SELECT count(*) AS n FROM {table} WHERE thread_id = ANY($1)", keys)  # noqa: S608
++               for table in TABLES]
++    return [row["n"] for [row] in counts]
++
++
++async def _deliver(plane, user):
++    event = UserDeletedKafkaEvent(user_id=UUID(user), metadata=EventMetadata(source_service="user-service"))
++    consumer = plane._groups[erasure_group_id(SERVICE)].consumer
++    await consumer._process_message("solace.users", 0, 0, json.dumps(event.to_dict()).encode())
++    return event
++
++
++async def _reports(pg, user):
++    rows = await pg.superuser_fetch(
++        "SELECT event_payload FROM event_outbox WHERE event_type = 'user.erasure.completed' AND "
++        "event_payload->>'user_id' = $1 ORDER BY created_at", user)
++    return [payload if isinstance(payload, dict) else json.loads(payload) for payload in (r["event_payload"] for r in rows)]
++
++
++async def test_mvp_071_user_threads_and_checkpoints_are_gone(graph, plane, pg_migrated):
++    registry = PostgresThreadRegistry()
++    a, other, lost = str(uuid4()), str(uuid4()), str(uuid4())
++    mine, theirs = [str(uuid4()), f"{a}:s1"], [str(uuid4())]
++    await _filled(graph, registry, a, mine, without_row=[lost])  # the registry was down for that turn
++    await _filled(graph, registry, other, theirs)
++    before = await _rows(pg_migrated, graph, other, theirs)
++    assert all(before) and all(await _rows(pg_migrated, graph, a, [lost]))
++    register_user_erasure_consumer(
++        plane, service_name=SERVICE, erasure=build_orchestrator_erasure(registry=registry, graph_builder=graph))
++    event = await _deliver(plane, a)
++    assert await _rows(pg_migrated, graph, a, [*mine, lost]) == [0, 0, 0, 0]
++    assert await _rows(pg_migrated, graph, other, theirs) == before
++    assert get_current_user_id() is None
++    await _deliver(plane, a)  # WS-14.F3 publishes it again
++    first, second = await _reports(pg_migrated, a)
++    assert first["erasure_request_id"] == str(event.metadata.correlation_id)
++    assert (first["stores"]["orchestrator_checkpoints"], first["stores"]["orchestrator_threads"]) == (3, 2)
++    assert (second["stores"]["orchestrator_checkpoints"], second["stores"]["orchestrator_threads"]) == (0, 0)
++
++
++async def test_mvp_071_a_failed_deletion_keeps_the_rows_and_the_next_attempt_finishes(
++        graph, plane, pg_migrated, monkeypatch):
++    registry, a, saver, tries = PostgresThreadRegistry(), str(uuid4()), graph.get_checkpointer(), []
++    threads = [str(uuid4()) for _ in range(3)]
++    await _filled(graph, registry, a, threads)
++    delete, rows_kept = saver.adelete_thread, []
++
++    async def fails_on_the_second(key):
++        if len(tries) > 1:
++            rows_kept.append((await _rows(pg_migrated, graph, a, threads))[0])
++        tries.append(key)
++        if len(tries) == 2:
++            raise ConnectionError("synthetic")
++        await delete(key)
++
++    monkeypatch.setattr(saver, "adelete_thread", fails_on_the_second)
++    register_user_erasure_consumer(
++        plane, service_name=SERVICE, erasure=build_orchestrator_erasure(registry=registry, graph_builder=graph))
++    await _deliver(plane, a)  # the consumer tries again by itself
++    assert len(tries) == 4 and rows_kept == [3, 3]
++    assert await _rows(pg_migrated, graph, a, threads) == [0, 0, 0, 0]
++    [report] = await _reports(pg_migrated, a)
++    assert (report["stores"]["orchestrator_checkpoints"], report["stores"]["orchestrator_threads"]) == (2, 3)
++
++
++async def test_mvp_071_the_turn_that_runs_during_the_erasure_does_not_come_back(graph, pg_migrated):
++    registry, a, running = PostgresThreadRegistry(), str(uuid4()), str(uuid4())
++    threads = [str(uuid4()), running]
++    await _filled(graph, registry, a, threads)
++    graph.chat_started.clear()
++    graph.chat_may_end.clear()
++    turn = asyncio.create_task(_turn(graph, a, running))
++    await asyncio.wait_for(graph.chat_started.wait(), 15)
++    with acting_as_user(a):
++        erasure = asyncio.create_task(
++            build_orchestrator_erasure(registry=registry, graph_builder=graph).erase(a))
++    await asyncio.sleep(0.2)
++    assert not erasure.done()
++    graph.chat_may_end.set()
++    await turn
++    assert (await erasure).deleted == {"orchestrator_checkpoints": 2, "orchestrator_threads": 2}
++    await _settled(graph)
++    assert await _rows(pg_migrated, graph, a, threads) == [0, 0, 0, 0]

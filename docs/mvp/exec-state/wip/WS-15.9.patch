@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-15.9-report.md b/docs/mvp/exec-state/reports/WS-15.9-report.md
 new file mode 100644
-index 0000000..6f44f98
+index 0000000..715c605
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-15.9-report.md
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,234 @@
 +# WS-15.9 report: durable treatment plans, CAS rebase on a missing key, risk recorded at session end (MVP-190, MVP-192, MVP-196)
 +
 +Base tree `cc01790cf70d02a87d3f40792a8ae97a0e00d410`; the head tree is `WS-15.9:head` in `snapshots.log`. Status: DONE_WITH_CONCERNS (see Concerns).
@@ -199,8 +199,47 @@ index 0000000..6f44f98
 +**Hand-off WS-15.13:** a session that another worker removed while this worker holds a skipped crisis turn is created again when this worker's own removal fails (also when the other removal lands between the look and the write); the tombstone closes it.
 +
 +**Not verified:** two workers on a real Redis; the races ran on fakeredis.
++
++## Closing round 2
++All eight findings are closed with the controller's rule; for SAFE-1 one deviation from the proposed fix is explained in ruling 1. Changed: `service.py`, `test_mvp_192_failed_removals.py` (191 cases; 113 before). `session_manager.py` and the two other test files needed no change.
++
++| Finding | Fix |
++|---|---|
++| SAFE-1, TEST-3 | A turn whose write overlaps a running removal no longer deletes the key. It counts the write in `_late_writes`, and the removal itself deletes once more before it is complete. While a removal can still fail, only that removal deletes. When it fails, another worker's turn is still there and is adopted. The `written` test is gone. A turn deletes its own late write only when the removal is complete or the user was erased. |
++| SAFE-2 (a), TEST-1 | "Above what the store had" is now literal: `_stored_safety` holds the risk and flags that this worker last read from the store or wrote to it. A crisis write that failed does not change it, so the next skipped crisis turn creates the key again. |
++| SAFE-2 (b) | The note stays when the write-back fails. The next write that succeeds, or the next removal, ends it. A write that was on its way before the note does not. |
++| SAFE-3 | The write-back also adopts a durable copy that was written later than the cached one, whatever its version. `_load_session` still goes by the version alone; `test_load_session_keeps_cache_when_durable_not_newer` pins that. |
++| SAFE-4 | The write-back makes one CAS attempt (`try_save_session`) per look and then looks again, within the same 1 s. A key that goes after the look is not created again without a skipped crisis turn. |
++| SAFE-5 | A removal reads the stored copy before its delete, so a risk that another worker had stored counts as stored. |
++| TEST-2 | `test_a_crisis_that_the_removal_overtakes_creates_the_session_again` (both orders, ELEVATED and CRITICAL). |
++
++- **Removed:** the `raised` parameter of `_persist_session`, `_handle_crisis` and `_save_unless_removed`, the return value of `_apply_screen`, `_note_unstored`, and the loop in `_save_unless_removed`. Rulings 1 and 2 of closing round 1 no longer hold.
++- **Changed tests** (all in `test_mvp_192_failed_removals.py`):
++  - `test_a_late_write_that_takes_itself_back_does_not_lose_a_session_whose_removal_failed` pinned the delete by the turn. It is now `test_a_late_write_never_deletes_the_key_while_the_removal_can_still_fail`; the final assertion is the same.
++  - `test_a_normal_write_that_overlaps_a_failed_removal_does_not_lose_the_stored_risk`: it asserted that the key is gone between the write and the failure. It now asserts that the stored risk is still CRITICAL at that point.
++  - Extended with one more case each: `test_a_removal_that_starts_during_the_write_back_takes_it_over` (at the EXEC), `test_a_failed_removal_reports_its_own_error_and_still_stores_the_session` (key deleted).
++- **RED** (final test file on the `service.py` of `WS-15.9:closing1-head`): 63 failed, 128 passed. The TEST-2 cases pass there, as the finding says; their RED is the mutation `late-not-noted`. The other new cases that passed were added for mutations.
++- **GREEN:** 309 passed (the three `test_mvp_192_*` files).
++- **Probes of the review** on the final code: 21 of 25 passed. The 4 that fail are `test_p2*` in both files. They hang the other worker's turn on the delete that the turn sent, and that delete is gone, so the other worker never writes. `test_a_late_write_never_deletes_what_another_worker_stored_on_top` covers the case for both designs (12 cases, 10 red before).
++- **Mutations** on a copy: 31, controls green. 26 were caught at once; two of these (`no-rebase`, `write-back-while-running`) by a run that never ends on fakeredis. 5 survived (`save-not-known`, `save-known-late`, `note-cleared-always`, `second-delete-still-deleted`, `correction-overwrites`); a case was added for each and all are caught now.
++- **Regression:** @@REG@@
++
++**Rulings (proposed)**
++1. The late write is not compared under `WATCH` and deleted by the turn; the running removal deletes again - the store has no compare-and-delete, `redis_session_repository.py` is outside the files of this round, and a read followed by a delete leaves a gap - cost if wrong: one repository method.
++2. The may-create bit became `_stored_safety` (risk and flags per cached session), and `_late_writes` is a counter next to the note - the rule asks for "above what the store had", which the cached session cannot answer; both end with the session or the removal - cost if wrong: two fields.
++3. A turn whose write overlapped the removal counts as skipped, because `save_session_cas_merge` does not say whether it wrote - an extra key is safer than a lost crisis - cost if wrong: see the hand-off.
++4. A crisis write that failed, with no skipped turn after it, still causes no write-back (gap 1 of closing round 1) - the rule says so - cost if wrong: one more place that sets the note.
++
++**Remaining gaps**
++1. Gap 1 of closing round 1, also when the write fails (or runs out of time) while the removal runs. The turn is marked `session_persist_failed`, the page went out, and the next message on this worker stores the risk.
++2. A key that expired and was created again by another worker whose clock is behind can still count as older. Its risk and flags are merged, its text is lost.
++3. As before, only what another worker stores after the removal has succeeded, or between the delete and its end, is lost with the session.
++
++**Hand-off WS-15.13** (replaces the line of closing round 1): a session that another worker removed while this worker holds a skipped crisis turn, or one whose write overlapped its own removal, is created again when that removal fails; the tombstone closes it.
++
++**Not verified:** two workers on a real Redis; the races ran on fakeredis.
 diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
-index 6caeb2d..7a7dfec 100644
+index 6caeb2d..e6f60e3 100644
 --- a/services/therapy_service/src/domain/service.py
 +++ b/services/therapy_service/src/domain/service.py
 @@ -5,23 +5,28 @@ Evidence-based hybrid (rules+LLM) therapy with CBT/DBT/ACT/MI/Mindfulness modali
@@ -385,7 +424,7 @@ index 6caeb2d..7a7dfec 100644
          if session is None:
              session = durable
              if session is not None:
-@@ -238,17 +323,25 @@ class TherapyOrchestrator(ServiceBase):
+@@ -238,17 +323,26 @@ class TherapyOrchestrator(ServiceBase):
              return session
          # Cache HIT: reconcile against the durable copy so we never act on a
          # stale session another worker has advanced.
@@ -393,12 +432,13 @@ index 6caeb2d..7a7dfec 100644
 -            from ..infrastructure.redis_session_repository import merge_safety_fields
 +        return session if durable is None else self._reconcile(session, durable)
 +
-+    def _reconcile(self, session: Any, durable: Any) -> Any:
++    def _reconcile(self, session: Any, durable: Any, *, key_deleted: bool = False) -> Any:
 +        """The newer one of the cached session and its durable copy, now cached, with the safety fields of both.
 +
-+        The time of the last write counts too: a re-created key starts its versions again."""
++        ``key_deleted``: this worker may have deleted the key since. A re-created key starts its versions again, so the
++        time of the last write counts too."""
 +        from ..infrastructure.redis_session_repository import merge_safety_fields
-+        if durable.version > session.version or durable.updated_at > session.updated_at:
++        if durable.version > session.version or (key_deleted and durable.updated_at > session.updated_at):
              merge_safety_fields(durable, session)
              self._session_manager.put_session(durable)
 -            session = durable
@@ -415,7 +455,7 @@ index 6caeb2d..7a7dfec 100644
  
          On the NORMAL (best-effort) path no store failure fails the turn: it is
          logged, and the in-memory working copy is authoritative for the current
-@@ -258,20 +351,24 @@ class TherapyOrchestrator(ServiceBase):
+@@ -258,20 +352,24 @@ class TherapyOrchestrator(ServiceBase):
          ``CRISIS_SESSION_STORE_TIMEOUT_SECONDS`` and every failure is raised: ``_handle_crisis``
          is the one place that turns it into ``session_persist_failed``.
  
@@ -444,7 +484,7 @@ index 6caeb2d..7a7dfec 100644
              session.version = min(session.version, version)
              if crisis or not isinstance(e, Exception):
                  raise
-@@ -279,14 +376,178 @@ class TherapyOrchestrator(ServiceBase):
+@@ -279,14 +377,178 @@ class TherapyOrchestrator(ServiceBase):
              return False
          return True
  
@@ -531,7 +571,7 @@ index 6caeb2d..7a7dfec 100644
 +                self._unstored_turns.pop(session_id, None)
 +                return
 +            if durable is not None:
-+                session = self._reconcile(session, durable)
++                session = self._reconcile(session, durable, key_deleted=True)
 +            session.version = 0 if durable is None else durable.version
 +            # One attempt per look: the key may have changed, or gone, since.
 +            if await self._save_unless_removed(session, self._session_store.try_save_session):
@@ -624,7 +664,7 @@ index 6caeb2d..7a7dfec 100644
              if self._treatment_planner:
                  plan = self._treatment_planner.create_plan(
                      user_id=user_id,
-@@ -297,9 +558,15 @@ class TherapyOrchestrator(ServiceBase):
+@@ -297,9 +559,15 @@ class TherapyOrchestrator(ServiceBase):
                      initial_goals=context.get("initial_goals"),
                  )
                  treatment_plan = self._treatment_plan_to_dto(plan, treatment_plan_id)
@@ -641,7 +681,7 @@ index 6caeb2d..7a7dfec 100644
          session_id, session = self._session_manager.create_session(user_id=user_id, treatment_plan_id=treatment_plan_id, context=context)
          initial_message = ResponseGenerator.generate_initial_message(session.session_number, treatment_plan)
          suggested_agenda = ResponseGenerator.generate_suggested_agenda(treatment_plan, session.session_number)
-@@ -368,6 +635,10 @@ class TherapyOrchestrator(ServiceBase):
+@@ -368,6 +636,10 @@ class TherapyOrchestrator(ServiceBase):
          screen = screen_therapy_message(message)
          risk_categories = sorted(screen.categories)
          is_crisis = screen.level in (RiskLevel.HIGH, RiskLevel.CRITICAL)
@@ -652,7 +692,7 @@ index 6caeb2d..7a7dfec 100644
          # The page goes out before the session checks: none of them may lose it.
          degraded = await self._publish_crisis(user_id, session_id, screen, turn_id or uuid4())
  
-@@ -394,7 +665,14 @@ class TherapyOrchestrator(ServiceBase):
+@@ -394,7 +666,14 @@ class TherapyOrchestrator(ServiceBase):
              if session is None:
                  # The session may well exist. The crisis reply needs nothing from it.
                  return await self._handle_crisis(session_id, None, screen, degraded, resolved_locale, start_time)
@@ -667,7 +707,7 @@ index 6caeb2d..7a7dfec 100644
              return failure(f"Session {session_id} not found", "SESSION_NOT_FOUND")
  
          if session.user_id != user_id:
-@@ -425,9 +703,27 @@ class TherapyOrchestrator(ServiceBase):
+@@ -425,9 +704,27 @@ class TherapyOrchestrator(ServiceBase):
                  degraded.append(MEMORY_CONTEXT_UNAVAILABLE)
                  # Continue with original conversation history
  
@@ -697,7 +737,7 @@ index 6caeb2d..7a7dfec 100644
  
          technique_result = await self._select_technique(
              session=session,
-@@ -470,7 +766,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -470,7 +767,7 @@ class TherapyOrchestrator(ServiceBase):
          engagement = self._session_manager.calculate_engagement_score(session)
          self._session_manager.update_state(session_id, {"engagement_score": engagement})
  
@@ -706,7 +746,7 @@ index 6caeb2d..7a7dfec 100644
  
          # REV-16: durably write-through the turn's accumulated state (messages,
          # techniques, phase, engagement AND any safety_flags/current_risk set by
-@@ -525,9 +821,13 @@ class TherapyOrchestrator(ServiceBase):
+@@ -525,9 +822,13 @@ class TherapyOrchestrator(ServiceBase):
              await self._event_bus.publish(event)
  
          # Persist session to repository before deleting from memory
@@ -721,7 +761,7 @@ index 6caeb2d..7a7dfec 100644
                  entity = TherapySessionEntity(
                      session_id=session_id,
                      user_id=user_id,
-@@ -536,9 +836,20 @@ class TherapyOrchestrator(ServiceBase):
+@@ -536,9 +837,20 @@ class TherapyOrchestrator(ServiceBase):
                      current_phase=SessionPhase.POST_SESSION,
                      started_at=session.started_at,
                      ended_at=datetime.now(timezone.utc),
@@ -743,7 +783,7 @@ index 6caeb2d..7a7dfec 100644
                  logger.info("session_persisted", session_id=str(session_id))
              except Exception as e:
                  # M1-gate R2 (P1, sibling of REV-36): do NOT swallow a clinical-record
-@@ -546,21 +857,47 @@ class TherapyOrchestrator(ServiceBase):
+@@ -546,21 +858,47 @@ class TherapyOrchestrator(ServiceBase):
                  # deleting the in-memory session while the therapy record never
                  # persisted silently loses clinical data. Fail loud so the caller/API
                  # surfaces it (500) and can retry; keep the in-memory session.
@@ -796,7 +836,7 @@ index 6caeb2d..7a7dfec 100644
          for category in sorted(screen.categories):
              self._session_manager.update_state(session.session_id, {"safety_flags": category})
  
-@@ -624,7 +961,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -624,7 +962,8 @@ class TherapyOrchestrator(ServiceBase):
      ) -> TherapyMessageResult:
          """Answer a crisis with the resources of ``locale``, whatever the session store does.
  
@@ -806,7 +846,7 @@ index 6caeb2d..7a7dfec 100644
          """
          alerts = sorted(screen.categories)
          self._stats["crisis_interventions"] += 1
-@@ -653,7 +991,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -653,7 +992,7 @@ class TherapyOrchestrator(ServiceBase):
          """True when the session stands at ELEVATED or above. Reads the cached session as well: another request
          may have replaced it, with a higher risk, while this turn waited."""
          cached = self._session_manager.get_session(session.session_id) or session
@@ -815,7 +855,7 @@ index 6caeb2d..7a7dfec 100644
  
      async def _generate_response(
          self,
-@@ -812,12 +1150,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -812,12 +1151,8 @@ class TherapyOrchestrator(ServiceBase):
              technique_id=technique.technique_id, due_date=None, completed=False,
          )
  
@@ -830,7 +870,7 @@ index 6caeb2d..7a7dfec 100644
          return TreatmentPlanDTO(
              plan_id=plan_id,
              user_id=plan.user_id,
-@@ -825,7 +1159,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -825,7 +1160,7 @@ class TherapyOrchestrator(ServiceBase):
              severity=plan.severity,
              primary_modality=plan.primary_modality,
              adjunct_modalities=plan.adjunct_modalities,
@@ -839,7 +879,7 @@ index 6caeb2d..7a7dfec 100644
              sessions_completed=plan.total_sessions_completed,
              skills_acquired=plan.skills_acquired,
          )
-@@ -881,7 +1215,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -881,7 +1216,7 @@ class TherapyOrchestrator(ServiceBase):
          if not session:
              return None
  
@@ -848,7 +888,7 @@ index 6caeb2d..7a7dfec 100644
  
      async def assign_homework(
          self, session_id: UUID, homework: HomeworkDTO, user_id: UUID | None = None
-@@ -915,10 +1249,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -915,10 +1250,7 @@ class TherapyOrchestrator(ServiceBase):
  
      async def delete_session(self, session_id: UUID) -> None:
          """Delete session data."""
@@ -860,7 +900,7 @@ index 6caeb2d..7a7dfec 100644
  
      async def erase_user_data(
          self, user_id: UUID, *, audit_emit: Any = None
-@@ -945,12 +1276,28 @@ class TherapyOrchestrator(ServiceBase):
+@@ -945,12 +1277,28 @@ class TherapyOrchestrator(ServiceBase):
              set_current_user_id,
          )
          token = set_current_user_id(str(user_id))
@@ -889,7 +929,7 @@ index 6caeb2d..7a7dfec 100644
  
      async def get_user_progress(self, user_id: UUID) -> dict[str, Any]:
          """
-@@ -1002,6 +1349,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1002,6 +1350,8 @@ class TherapyOrchestrator(ServiceBase):
                          session_dates.append(ps.started_at)
                          if last_session is None or ps.started_at > last_session:
                              last_session = ps.started_at

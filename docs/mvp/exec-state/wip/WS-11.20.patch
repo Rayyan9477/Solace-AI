@@ -1,0 +1,828 @@
+diff --git a/services/orchestrator_service/src/api.py b/services/orchestrator_service/src/api.py
+index c68c08f..dc48d89 100644
+--- a/services/orchestrator_service/src/api.py
++++ b/services/orchestrator_service/src/api.py
+@@ -6,6 +6,7 @@ from __future__ import annotations
+ import asyncio
+ import json
+ import math
++import os
+ import re
+ import time
+ from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator
+@@ -13,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
+ from contextlib import suppress
+ from dataclasses import dataclass, replace
+ from datetime import datetime, timezone
+-from functools import partial
++from functools import cache, partial
+ from itertools import groupby
+ from typing import Any, Literal
+ from uuid import UUID, uuid4
+@@ -58,6 +59,7 @@ from .websocket import (
+ from solace_clinical import crisis_resource_set, resolve_locale
+ from solace_common.enums import CrisisLevel
+ from solace_common.request_context import acting_as_user
++from solace_infrastructure.runtime import is_strict_environment
+ from solace_infrastructure.runtime.http import mint_id
+ 
+ # Authentication dependencies from shared security library
+@@ -81,6 +83,9 @@ THREAD_CHECK_TIMEOUT_SECONDS = 2.0
+ # The same for a message that shows a risk: a crisis reply is due within 3 s, and the turn itself may take 2.8 s of them.
+ CRISIS_THREAD_CHECK_SECONDS = 0.15
+ WS_FOREIGN_THREAD = 4403
++# MVP-100: the code of a refusal without the required consents, and its text. A socket is closed with 4403 too.
++CONSENT_REQUIRED = "CONSENT_REQUIRED"
++_CONSENT_MESSAGE = "Chat needs your consent. Accept the current documents, then refresh your access token"
+ # From the parsed body to the answer of a message that gets no turn, or whose turn failed: the search for its risk and
+ # the wait for its page share this. The page itself goes on after the answer.
+ CRISIS_ANSWER_SECONDS = 2.8
+@@ -218,6 +223,26 @@ def get_thread_registry(request: Request) -> ThreadRegistry | None:
+     return getattr(request.app.state, "thread_registry", None)
+ 
+ 
++def consent_ok(user: AuthenticatedUser) -> bool:
++    """
++    Whether the user may chat: the ``cns`` claim of the access token says so (D-23, MVP-100).
++
++    A token without the claim is refused when the service's own environment or the bare one is strict. Every entry that
++    runs a turn asks here first; whoever refuses screens the message all the same.
++    """
++    if user.cns is not None:
++        return user.cns.get("ok") is True
++    strict = is_strict_environment(os.getenv("ORCHESTRATOR_ENVIRONMENT", "")) or is_strict_environment()
++    _report_missing_consent_claim(strict)
++    return not strict
++
++
++@cache
++def _report_missing_consent_claim(refused: bool) -> None:
++    """Once per process, not per message: the cause is the issuer of the tokens and not a user."""
++    logger.warning("consent_claim_missing", refused=refused)
++
++
+ async def _answer_by() -> float:
+     """When a crisis answer to this request is due. The same value for every dependency of the request."""
+     return time.monotonic() + CRISIS_ANSWER_SECONDS
+@@ -490,7 +515,8 @@ async def _refusal(
+     answer_by: float,
+ ) -> JSONResponse:
+     """The IF-12 error body of a request whose messages get no turn, after they are screened."""
+-    crisis = await _crisis_of_refused(graph_builder, user_id, [(m.message, m.session_id) for m in messages], answer_by)
++    refused = [(m.message, m.session_id) for m in messages]
++    crisis = await _crisis_of_refused(graph_builder, user_id, refused, answer_by) if refused else None
+     logger.info("chat_request_refused", code=code, crisis_level=crisis.level if crisis else None)
+     return _error(status_code, code, message, crisis=crisis.to_dict() if crisis else None)
+ 
+@@ -793,6 +819,9 @@ async def process_chat_message(
+     """
+     start_time = time.perf_counter()
+     logger.info("chat_request_received", user_id=current_user.user_id, message_length=len(request_data.message))
++    if not consent_ok(current_user):
++        return await _refusal(status.HTTP_403_FORBIDDEN, CONSENT_REQUIRED, _CONSENT_MESSAGE, graph_builder,
++                              current_user.user_id, [request_data], answer_by)
+     try:
+         [place] = await _places(graph_builder, registry, current_user.user_id, [request_data], answer_by)
+     except ThreadNotOwned:
+@@ -934,12 +963,21 @@ async def _parsed_frame(raw: str) -> tuple[ClientFrame, str | None]:
+ 
+ class _WsThreadRefusedError(Exception):
+     """The socket or a frame names a thread that is not the user's. ``alert`` is what to send before the close."""
++    event, reason = "websocket_thread_refused", "Thread not found"
+ 
+     def __init__(self, alert: list[dict[str, Any]]) -> None:
+         super().__init__("foreign thread")
+         self.alert = alert
+ 
+ 
++class _WsConsentRefusedError(_WsThreadRefusedError):
++    """The token of the socket carries no consent (``consent_ok``). It ends like one with a foreign thread."""
++    event, reason = "websocket_consent_refused", "Consent required"
++
++    def __init__(self) -> None:
++        super().__init__([error_frame(CONSENT_REQUIRED, _CONSENT_MESSAGE)])
++
++
+ class _WsThreads:
+     """The threads of one socket: its own, which is bound once, and any other one that a frame names."""
+ 
+@@ -1132,23 +1170,23 @@ async def _ws_left_behind(
+ 
+ async def _ws_close_foreign(
+     websocket: WebSocket, outbox: SocketOutbox, graph_builder: OrchestratorGraphBuilder, user_id: str, session_id: str,
+-    alert: list[dict[str, Any]],
++    refused: _WsThreadRefusedError,
+ ) -> None:
+     """
+-    Close the socket with 4403. First come ``alert`` and the screen of the messages that still wait in it.
++    Close the socket with 4403. First come ``refused.alert`` and the screen of the messages that still wait in it.
+ 
+     The client can write until it hears of the close, so the socket is read all the time. A close ends only when what the
+     client wrote before is read, so that is screened next to it.
+     """
+-    logger.warning("websocket_thread_refused", crisis=bool(alert))
++    logger.warning(refused.event, crisis=any(frame["type"] == "safety.alert" for frame in refused.alert))
+     unread = _Unread(websocket)
+     try:
+         with suppress(WebSocketDisconnect, RuntimeError):  # the client is gone
+-            outbox.put(alert)
++            outbox.put(refused.alert)
+             await outbox.flush()
+         await _ws_screen_unread(unread, outbox, graph_builder, user_id, session_id)
+         # It fails when the client is gone, and then there is nothing to close.
+-        closing = _in_background(websocket.close(code=WS_FOREIGN_THREAD, reason="Thread not found"), set())
++        closing = _in_background(websocket.close(code=WS_FOREIGN_THREAD, reason=refused.reason), set())
+         running = {closing}
+         while running:
+             await _ws_screen_unread(unread, outbox, graph_builder, user_id, session_id)
+@@ -1179,6 +1217,9 @@ async def websocket_chat_endpoint(
+     frame. Client frames are answered in order. For a crisis message ``safety.alert`` comes before the reply, and
+     before the error of a frame that is refused.
+ 
++    Without consent (``consent_ok``) no chat starts: the first frame is the error ``CONSENT_REQUIRED`` and not
++    ``connected``, what the client has written by then is screened, and the socket is closed with 4403.
++
+     A frame runs on the thread that it names, or on the socket's own. For a thread of another user the text is screened
+     and the socket is closed with 4403. While the registry does not answer, the socket stays open, and each message gets
+     a new thread and the degraded code ``thread_registry_unavailable``.
+@@ -1206,6 +1247,7 @@ async def websocket_chat_endpoint(
+         # Before accept, so a real client sees HTTP 403 and not the close code.
+         await websocket.close(code=4401, reason="Authentication failed")
+         return
++    may_chat = consent_ok(AuthenticatedUser.from_payload(auth_result.payload))
+ 
+     # A browser drops a socket whose server selects a subprotocol that it did not offer.
+     offered = websocket.scope.get("subprotocols") or ()
+@@ -1239,7 +1281,8 @@ async def websocket_chat_endpoint(
+                 cursor = None
+     # REV-23: per-session outbound replay buffer (inert / OFF when not wired).
+     # Keyed on thread_id so it inherits the (user, session) scoping of continuity.
+-    outbox = SocketOutbox(websocket, getattr(websocket.app.state, "replay_buffer", None), thread_id, cursor)
++    outbox = SocketOutbox(websocket, getattr(websocket.app.state, "replay_buffer", None), thread_id,
++                          cursor if may_chat else None)
+     follower: asyncio.Task[Any] | None = None
+     threads: _WsThreads | None = None
+     writer: MemoryTurnWriter | None = getattr(websocket.app.state, "memory_writer", None)
+@@ -1248,6 +1291,8 @@ async def websocket_chat_endpoint(
+     correlation_id = structlog.contextvars.get_contextvars().get("correlation_id") or mint_id()
+     refused: _WsThreadRefusedError | None = None
+     try:
++        if not may_chat:
++            raise _WsConsentRefusedError
+         await websocket.send_json({
+             "type": "connected",
+             "session_id": session_id,
+@@ -1301,8 +1346,8 @@ async def websocket_chat_endpoint(
+             active_connections[session_id].discard(connection_id)
+             if not active_connections[session_id]:
+                 del active_connections[session_id]
+-    if graph_builder and refused:
+-        await _ws_close_foreign(websocket, outbox, graph_builder, user_id, session_id, refused.alert)
++    if refused:  # also without a graph builder: the page fails then, and the client still gets the resources
++        await _ws_close_foreign(websocket, outbox, graph_builder, user_id, session_id, refused)
+     elif graph_builder:
+         await _ws_left_behind(websocket, outbox, graph_builder, user_id, session_id)
+     # Last: the screen of what a client left behind comes before the memory.
+@@ -1324,6 +1369,9 @@ async def process_batch_messages(
+     Each message is a turn of its own, like in ``/chat``. A batch that is refused runs no turn at all.
+     """
+     user_id = current_user.user_id
++    if not consent_ok(current_user):
++        return await _refusal(status.HTTP_403_FORBIDDEN, CONSENT_REQUIRED, _CONSENT_MESSAGE, graph_builder, user_id,
++                              messages, answer_by)
+     if len(messages) > MAX_BATCH_MESSAGES:
+         return await _refusal(status.HTTP_400_BAD_REQUEST, "BATCH_TOO_LARGE",
+                               f"Maximum {MAX_BATCH_MESSAGES} messages per batch", graph_builder, user_id, messages,
+diff --git a/services/orchestrator_service/src/websocket.py b/services/orchestrator_service/src/websocket.py
+index fe3cbd4..2bcdabc 100644
+--- a/services/orchestrator_service/src/websocket.py
++++ b/services/orchestrator_service/src/websocket.py
+@@ -48,7 +48,7 @@ _JSON_BRACKET = re.compile(r'[\[{]\s*+"|"\s*+[\]}]')
+ # A text of a frame, after the name of the field that it is in.
+ _Named = tuple[str, str]
+ 
+-ErrorCode = Literal["UNSUPPORTED_FRAME", "INVALID_FRAME", "INTERNAL"]
++ErrorCode = Literal["UNSUPPORTED_FRAME", "INVALID_FRAME", "INTERNAL", "CONSENT_REQUIRED"]
+ 
+ 
+ @dataclass(frozen=True)
+diff --git a/services/orchestrator_service/tests/conftest.py b/services/orchestrator_service/tests/conftest.py
+index ac03292..50ab872 100644
+--- a/services/orchestrator_service/tests/conftest.py
++++ b/services/orchestrator_service/tests/conftest.py
+@@ -2,6 +2,8 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import time
++from typing import Any
+ 
+ import pytest
+ 
+@@ -15,6 +17,13 @@ from services.orchestrator_service.src.infrastructure import clients
+ from services.orchestrator_service.src.langgraph import crisis_screen, graph_builder, memory_node
+ from solace_clinical import ScreenResult
+ from solace_common.enums import CrisisLevel
++from solace_security.auth import AuthenticationResult, TokenPayload, TokenType
++
++
++def token_ok(sub: str, *, cns: dict[str, Any] | None = None, loc: str | None = None) -> AuthenticationResult:
++    """What the JWT manager answers for a good access token of ``sub``. By default it carries no consent claim."""
++    return AuthenticationResult.ok(
++        sub, TokenPayload(sub=sub, type=TokenType.ACCESS, exp=int(time.time()) + 600, cns=cns, loc=loc))
+ 
+ 
+ @pytest.fixture(autouse=True)
+diff --git a/services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py b/services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py
+index eb773d2..4abea5d 100644
+--- a/services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py
++++ b/services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py
+@@ -209,7 +209,7 @@ def _chat_client(monkeypatch, fake_redis=None):
+     if fake_redis is not None:
+         monkeypatch.setattr(redis_asyncio, "from_url", lambda url, **kwargs: fake_redis)
+     app = main.create_application()
+-    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(user_id="user-1")
++    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(user_id="user-1", cns=None)
+     app.dependency_overrides[get_graph_builder] = lambda: _Graph()
+     return app, TestClient(app, raise_server_exceptions=False)
+ 
+diff --git a/services/orchestrator_service/tests/test_mvp_065_memory_turn_writes.py b/services/orchestrator_service/tests/test_mvp_065_memory_turn_writes.py
+index b7f2016..6716791 100644
+--- a/services/orchestrator_service/tests/test_mvp_065_memory_turn_writes.py
++++ b/services/orchestrator_service/tests/test_mvp_065_memory_turn_writes.py
+@@ -30,6 +30,7 @@ from services.orchestrator_service.src.langgraph.memory_node import (
+ )
+ from services.orchestrator_service.src.langgraph.state_schema import create_initial_state
+ from services.orchestrator_service.src.response.safety_copy import SAFE_FALLBACK_TEXT
++from services.orchestrator_service.tests.conftest import token_ok
+ from solace_infrastructure.runtime.http import RequestContextMiddleware
+ from solace_security.auth import TokenType
+ from solace_security.middleware import AuthenticatedUser, get_current_user
+@@ -284,8 +285,7 @@ async def test_mvp_065_a_hung_memory_holds_neither_the_rest_request_nor_a_stop(m
+ @pytest.fixture
+ def signed_in():
+     manager = MagicMock()
+-    manager.validate_access_token_async = AsyncMock(
+-        return_value=MagicMock(success=True, payload={"sub": USER}, user_id=USER))
++    manager.validate_access_token_async = AsyncMock(return_value=token_ok(USER))
+     with patch("solace_security.middleware._get_jwt_manager", return_value=manager):
+         yield
+ 
+diff --git a/services/orchestrator_service/tests/test_mvp_070_thread_ownership.py b/services/orchestrator_service/tests/test_mvp_070_thread_ownership.py
+index bfe37f8..f71c922 100644
+--- a/services/orchestrator_service/tests/test_mvp_070_thread_ownership.py
++++ b/services/orchestrator_service/tests/test_mvp_070_thread_ownership.py
+@@ -29,6 +29,7 @@ from services.orchestrator_service.src.infrastructure.thread_registry import (
+ from services.orchestrator_service.src.langgraph import crisis_screen as cs
+ from services.orchestrator_service.src.langgraph.checkpointer import CheckpointAccessError
+ from services.orchestrator_service.src.langgraph.graph_builder import CrisisInfo, TurnResult
++from services.orchestrator_service.tests.conftest import token_ok
+ from solace_common.request_context import get_current_user_id
+ from solace_infrastructure.runtime import ServiceRuntimeSpec, StartupDependencyError
+ from solace_security.auth import TokenType
+@@ -593,7 +594,7 @@ async def test_mvp_070_no_history_is_read_when_the_owner_is_not_known(registry):
+ @pytest.fixture
+ def signed_in():
+     manager = MagicMock()
+-    manager.validate_access_token_async = AsyncMock(return_value=MagicMock(success=True, payload={"sub": VICTIM}, user_id=VICTIM))
++    manager.validate_access_token_async = AsyncMock(return_value=token_ok(VICTIM))
+     with patch("solace_security.middleware._get_jwt_manager", return_value=manager):
+         yield
+ 
+diff --git a/services/orchestrator_service/tests/test_mvp_072_ws_protocol.py b/services/orchestrator_service/tests/test_mvp_072_ws_protocol.py
+index bdedd33..dbdee73 100644
+--- a/services/orchestrator_service/tests/test_mvp_072_ws_protocol.py
++++ b/services/orchestrator_service/tests/test_mvp_072_ws_protocol.py
+@@ -28,6 +28,7 @@ from services.orchestrator_service.src.langgraph.graph_builder import (
+ from services.orchestrator_service.src.langgraph.state_schema import AgentResult, AgentType
+ from services.orchestrator_service.src.replay_buffer import InMemoryReplayBufferStore
+ from services.orchestrator_service.src.websocket import ClientFrameError, SocketOutbox, parse_client_frame
++from services.orchestrator_service.tests.conftest import token_ok
+ from solace_clinical import RESOURCES_VERSION, crisis_resources
+ 
+ USER = "8a3f0d4e-0000-4000-8000-000000000001"
+@@ -77,8 +78,8 @@ class FakePlane:
+ 
+ def _jwt(ok=True, user=USER):
+     m = MagicMock()
+-    m.validate_access_token_async = AsyncMock(return_value=MagicMock(success=ok, payload={"sub": user} if ok else None,
+-                                                                     user_id=user if ok else None))
++    refused = MagicMock(success=ok, payload={"sub": user} if ok else None, user_id=None)
++    m.validate_access_token_async = AsyncMock(return_value=token_ok(user) if ok and user else refused)
+     return patch("solace_security.middleware._get_jwt_manager", return_value=m), m
+ 
+ 
+diff --git a/services/orchestrator_service/tests/test_mvp_100_consent_gate.py b/services/orchestrator_service/tests/test_mvp_100_consent_gate.py
+new file mode 100644
+index 0000000..5df1700
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_100_consent_gate.py
+@@ -0,0 +1,311 @@
++"""Supports MVP-100: no chat without the required consents, and no crisis message is refused unscreened (D-22, D-23)."""
++from __future__ import annotations
++
++import os
++from unittest.mock import AsyncMock, MagicMock, patch
++
++import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++from starlette.websockets import WebSocketDisconnect
++from structlog.testing import capture_logs
++
++from services.orchestrator_service.src import api
++from services.orchestrator_service.src.api import router
++from services.orchestrator_service.src.infrastructure.thread_registry import InMemoryThreadRegistry
++from services.orchestrator_service.src.langgraph import crisis_screen as cs
++from services.orchestrator_service.src.langgraph.graph_builder import (
++    CrisisInfo,
++    GraphBuilderSettings,
++    OrchestratorGraphBuilder,
++    TurnResult,
++)
++from services.orchestrator_service.src.replay_buffer import InMemoryReplayBufferStore
++from services.orchestrator_service.tests.conftest import token_ok
++from solace_clinical.phrases import load_phrase_set
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++
++USER = "8a3f0d4e-0000-4000-8000-000000000001"
++THREAD = "7c2d3e4f-0000-4000-8000-000000000002"
++OTHER = "9b4e1f5a-0000-4000-8000-000000000009"
++BASE = "/api/v1/orchestrator"
++GIVEN = {"ok": True, "version": "1.0"}
++REVOKED = {"ok": False, "version": "1.0"}
++CALM_TEXT = "hello there friend"
++CRISIS_TEXT = load_phrase_set().positive[0].text  # CRITICAL, suicidal_ideation
++CRISIS = CrisisInfo(level="CRITICAL", categories=["suicidal_ideation"],
++                    resources=[{"name": "988 Suicide & Crisis Lifeline", "contact": "Call or text 988", "kind": "phone"}],
++                    resources_version="test-1")
++
++# A frame that never comes must not hang the suite. The time of the fixtures below does not count.
++pytestmark = pytest.mark.timeout(60, func_only=True)
++
++
++@pytest.fixture(scope="module")
++def lexicon():
++    """The first screen of a process compiles the lexicon for seconds, which is longer than an answer may take."""
++    cs.warm_up()
++
++
++@pytest.fixture(autouse=True)
++def lax(monkeypatch):
++    monkeypatch.setenv("ENVIRONMENT", "test")
++    monkeypatch.delenv("ORCHESTRATOR_ENVIRONMENT", raising=False)
++
++
++class FakeBuilder:
++    def __init__(self):
++        self.calls, self.refused = [], []
++
++    async def run_turn(self, **kw):
++        self.calls.append(kw)
++        return TurnResult(response_text="ok", crisis=None, degraded=[], agents=[], turn_id=kw["turn_id"], safety_flags={},
++                          crisis_watch_until=None)
++
++    async def crisis_for_refused_message(self, **kw):
++        self.refused.append(kw)
++        return CRISIS if CRISIS_TEXT in kw["message"] else None
++
++    async def get_thread_messages(self, thread_id, *, limit):
++        return [{"role": "user", "content": CALM_TEXT}]
++
++
++class FakePlane:
++    def __init__(self):
++        self.events = []
++
++    async def publish(self, event, *, conn=None):
++        self.events.append(event)
++        return event.metadata.event_id
++
++
++class CountingRegistry(InMemoryThreadRegistry):
++    """Counts the binds: a refused user leaves no thread behind."""
++
++    def __init__(self):
++        with patch.dict(os.environ, ENVIRONMENT="test"):  # a strict start refuses this one; the requests are strict
++            super().__init__()
++        self.binds = 0
++
++    async def bind_or_verify(self, **kw):
++        self.binds += 1
++        return await super().bind_or_verify(**kw)
++
++
++def _app(builder, cns=None, *, replay=None):
++    app = FastAPI()
++    app.include_router(router, prefix=BASE)
++    app.state.graph_builder, app.state.thread_registry = builder, CountingRegistry()
++    app.state.active_connections, app.state.replay_buffer = {}, replay
++    app.state.memory_writer = MagicMock()
++    app.state.memory_writer.record_turn = AsyncMock()
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
++        user_id=USER, token_type=TokenType.ACCESS, cns=cns)
++    return app
++
++
++def _post(cns, builder, message=CALM_TEXT, **body):
++    return TestClient(_app(builder, cns)).post(f"{BASE}/chat", json={"message": message, **body})
++
++
++def _assert_refused(response, crisis=None):
++    body = response.json()
++    assert response.status_code == 403 and set(body) == {"error", "crisis"}
++    assert set(body["error"]) == {"code", "message", "request_id"} and all(body["error"].values())
++    assert body["error"]["code"] == "CONSENT_REQUIRED" and body["crisis"] == crisis
++
++
++# --- REST -------------------------------------------------------------------------------------------------------------
++
++def test_mvp_100_revoked_consent_blocks_chat():
++    b = FakeBuilder()
++    app = _app(b, REVOKED)
++    _assert_refused(TestClient(app).post(f"{BASE}/chat", json={"message": CALM_TEXT}))
++    assert b.calls == [] and app.state.thread_registry.binds == 0
++    app.state.memory_writer.record_turn.assert_not_called()
++
++
++def test_mvp_100_granted_consent_allows_chat():
++    b = FakeBuilder()
++    assert _post(GIVEN, b).status_code == 200
++    assert len(b.calls) == 1 and b.refused == []
++
++
++@pytest.mark.parametrize("cns", [{}, {"version": "1.0"}, {"ok": None}, {"ok": "true"}, {"ok": 1}],
++                         ids=["empty", "no_ok", "null", "text", "number"])
++def test_mvp_100_only_true_is_a_consent(cns):
++    b = FakeBuilder()
++    _assert_refused(_post(cns, b))
++    assert b.calls == []
++
++
++@pytest.mark.parametrize(("bare", "own", "status"), [
++    ("production", "production", 403), ("staging", "staging", 403), ("test", "production", 403), ("production", "test", 403),
++    (" Staging ", None, 403), ("test", "test", 200), ("development", None, 200),
++])
++def test_mvp_100_a_missing_claim_is_refused_when_either_environment_is_strict(monkeypatch, bare, own, status):
++    monkeypatch.setenv("ENVIRONMENT", bare)
++    if own is not None:
++        monkeypatch.setenv("ORCHESTRATOR_ENVIRONMENT", own)
++    b = FakeBuilder()
++    assert _post(None, b).status_code == status and len(b.calls) == (status == 200)
++
++
++@pytest.mark.parametrize("environment", ["production", "test"])
++def test_mvp_100_a_claim_counts_the_same_in_every_environment(monkeypatch, environment):
++    monkeypatch.setenv("ENVIRONMENT", environment)
++    assert _post(GIVEN, FakeBuilder()).status_code == 200
++    _assert_refused(_post(REVOKED, FakeBuilder()))
++
++
++@pytest.mark.parametrize("environment", ["production", "test"])
++def test_mvp_100_a_missing_claim_is_reported_once_and_names_nobody(monkeypatch, environment):
++    monkeypatch.setenv("ENVIRONMENT", environment)
++    api._report_missing_consent_claim.cache_clear()
++    client = TestClient(_app(FakeBuilder(), None))
++    with capture_logs() as logs:
++        for _ in range(3):
++            client.post(f"{BASE}/chat", json={"message": CALM_TEXT})
++    [report] = [log for log in logs if log["event"] == "consent_claim_missing"]
++    assert report == {"event": "consent_claim_missing", "log_level": "warning", "refused": environment == "production"}
++
++
++def test_crisis_review_f3_refused_consent_still_returns_resources_for_a_crisis_message():
++    b = FakeBuilder()
++    _assert_refused(_post(REVOKED, b, message=CRISIS_TEXT, session_id="s1"), CRISIS.to_dict())
++    assert b.calls == []
++    assert [(kw["user_id"], kw["session_id"], kw["channel"], kw["message"]) for kw in b.refused] == [
++        (USER, "s1", "rest", CRISIS_TEXT)]
++
++
++def test_mvp_100_consent_comes_before_the_thread():
++    """Without consent nobody learns whether a thread exists."""
++    b = FakeBuilder()
++    _assert_refused(_post(REVOKED, b, thread_id=f"{OTHER}:s1"))
++    assert _post(GIVEN, b, thread_id=f"{OTHER}:s1").status_code == 404
++
++
++def test_mvp_100_a_refused_batch_pages_once_for_its_crisis_message(lexicon):
++    b = FakeBuilder()
++    app = _app(b, REVOKED)
++    batch = [{"message": CALM_TEXT}] * 3 + [{"message": CRISIS_TEXT, "session_id": "s4"}]
++    _assert_refused(TestClient(app).post(f"{BASE}/batch", json=batch), CRISIS.to_dict())
++    assert b.calls == [] and app.state.thread_registry.binds == 0
++    assert [(kw["message"], kw["session_id"]) for kw in b.refused] == [(CRISIS_TEXT, "s4")]
++
++
++def test_mvp_100_a_batch_needs_consent_and_an_empty_one_too():
++    b = FakeBuilder()
++    _assert_refused(TestClient(_app(b, REVOKED)).post(f"{BASE}/batch", json=[]))
++    assert TestClient(_app(b, GIVEN)).post(f"{BASE}/batch", json=[{"message": CALM_TEXT}]).status_code == 200
++    assert len(b.calls) == 1
++
++
++def test_mvp_100_a_refused_crisis_message_pages_a_clinician_and_runs_nothing(lexicon, monkeypatch):
++    """With the real screen and the real page, for a user who gave no consent (D-23)."""
++    plane = FakePlane()
++    b = OrchestratorGraphBuilder(GraphBuilderSettings(enable_checkpointing=False), event_plane=plane)
++    turn = AsyncMock(side_effect=FakeBuilder().run_turn)
++    monkeypatch.setattr(b, "run_turn", turn)
++    r = _post(REVOKED, b, message=CRISIS_TEXT)
++    crisis = r.json()["crisis"]
++    _assert_refused(r, crisis)
++    assert crisis["level"] == "CRITICAL" and "suicidal_ideation" in crisis["categories"] and crisis["resources"]
++    [page] = plane.events
++    assert str(page.user_id) == USER and CRISIS_TEXT not in page.model_dump_json()
++    turn.assert_not_called()
++
++
++async def test_mvp_100_withdrawn_consent_leaves_the_users_own_data_readable():
++    b = FakeBuilder()
++    app = _app(b, REVOKED)
++    await app.state.thread_registry.bind_or_verify(thread_id=THREAD, user_id=USER, session_id="s1", channel="rest")
++    client = TestClient(app)
++    history = client.get(f"{BASE}/sessions/s1/history", params={"thread_id": THREAD})
++    assert history.status_code == 200 and history.json()["message_count"] == 1
++    assert client.post(f"{BASE}/sessions", json={}).status_code == 200
++
++
++# --- WebSocket --------------------------------------------------------------------------------------------------------
++
++def _connect(app, cns, query=""):
++    manager = MagicMock()
++    manager.validate_access_token_async = AsyncMock(return_value=token_ok(USER, cns=cns))
++    app.dependency_overrides.clear()
++    with patch("solace_security.middleware._get_jwt_manager", return_value=manager):
++        return TestClient(app).websocket_connect(f"{BASE}/ws/s1?token=t{query}").__enter__()
++
++
++def _closed(ws):
++    with pytest.raises(WebSocketDisconnect) as closed:
++        ws.receive_json()
++    ws.__exit__(None, None, None)
++    return closed.value.code
++
++
++def _assert_error(frame):
++    assert set(frame) == {"type", "code", "message"} and frame["message"]
++    assert (frame["type"], frame["code"]) == ("error", "CONSENT_REQUIRED")
++
++
++@pytest.mark.parametrize(("cns", "environment"), [(REVOKED, "test"), ({"ok": "true"}, "test"), (None, "production")],
++                         ids=["revoked", "text", "missing_in_strict"])
++def test_mvp_100_a_socket_without_consent_gets_the_error_and_4403(monkeypatch, cns, environment):
++    monkeypatch.setenv("ENVIRONMENT", environment)
++    b = FakeBuilder()
++    app = _app(b)
++    ws = _connect(app, cns)
++    _assert_error(ws.receive_json())
++    assert _closed(ws) == 4403
++    assert (b.calls, b.refused, app.state.thread_registry.binds, app.state.active_connections) == ([], [], 0, {})
++
++
++@pytest.mark.parametrize("cns", [GIVEN, None], ids=["given", "missing_in_lax"])
++def test_mvp_100_a_socket_with_consent_chats(cns):
++    b = FakeBuilder()
++    ws = _connect(_app(b), cns)
++    assert ws.receive_json()["type"] == "connected"
++    ws.send_json({"type": "chat.message", "content": CALM_TEXT})
++    assert ws.receive_json()["type"] == "chat.response" and len(b.calls) == 1
++    ws.__exit__(None, None, None)
++
++
++def test_mvp_100_a_crisis_message_that_crosses_the_refusal_is_screened_before_the_close():
++    """A client may write as soon as the socket is open, before it hears that chat is closed for it."""
++    b = FakeBuilder()
++    app = _app(b)
++    with capture_logs() as logs:
++        ws = _connect(app, REVOKED)
++        ws.send_json({"type": "chat.message", "content": CRISIS_TEXT})
++        _assert_error(ws.receive_json())
++        alert = ws.receive_json()
++        assert (alert["type"], alert["level"], alert["resources"]) == ("safety.alert", CRISIS.level, CRISIS.resources)
++        assert _closed(ws) == 4403
++    assert b.calls == [] and app.state.thread_registry.binds == 0
++    assert [(kw["user_id"], kw["session_id"], kw["channel"], kw["message"]) for kw in b.refused] == [
++        (USER, "s1", "ws", CRISIS_TEXT)]
++    assert CRISIS_TEXT not in repr(logs)
++
++
++def test_mvp_100_nothing_is_replayed_to_a_socket_without_consent():
++    replay = InMemoryReplayBufferStore()
++    replay.append(f"{USER}:s1", {"type": "chat.response", "content": "an earlier reply"})
++    ws = _connect(_app(FakeBuilder(), replay=replay), REVOKED, "&last_seq=0")
++    _assert_error(ws.receive_json())
++    assert _closed(ws) == 4403
++
++
++def test_mvp_100_a_socket_without_consent_is_refused_also_before_the_service_is_ready():
++    ws = _connect(_app(None), REVOKED)
++    _assert_error(ws.receive_json())
++    assert _closed(ws) == 4403
++
++
++def test_mvp_100_the_log_of_a_refused_socket_claims_no_crisis():
++    with capture_logs() as logs:
++        ws = _connect(_app(FakeBuilder()), REVOKED)
++        _assert_error(ws.receive_json())
++        assert _closed(ws) == 4403
++    [refusal] = [log for log in logs if log["event"].endswith("_refused")]
++    assert (refusal["event"], refusal["crisis"]) == ("websocket_consent_refused", False)
+diff --git a/services/orchestrator_service/tests/test_mvp_356_correlation_ids.py b/services/orchestrator_service/tests/test_mvp_356_correlation_ids.py
+index 0fe8db3..ddd3c61 100644
+--- a/services/orchestrator_service/tests/test_mvp_356_correlation_ids.py
++++ b/services/orchestrator_service/tests/test_mvp_356_correlation_ids.py
+@@ -16,6 +16,7 @@ from services.orchestrator_service.src.api import router
+ from services.orchestrator_service.src.infrastructure.thread_registry import InMemoryThreadRegistry
+ from services.orchestrator_service.src.langgraph import graph_builder as gb
+ from services.orchestrator_service.src.langgraph.graph_builder import TurnResult
++from services.orchestrator_service.tests.conftest import token_ok
+ from solace_infrastructure.runtime.http import RequestContextMiddleware
+ from solace_security import service_auth
+ from solace_security.auth import AuthSettings
+@@ -56,7 +57,7 @@ def _socket(builder, *, middleware=False, headers=None):
+ @pytest.fixture(autouse=True)
+ def signed_in():
+     m = MagicMock()
+-    m.validate_access_token_async = AsyncMock(return_value=MagicMock(success=True, payload={"sub": USER}, user_id=USER))
++    m.validate_access_token_async = AsyncMock(return_value=token_ok(USER))
+     with patch("solace_security.middleware._get_jwt_manager", return_value=m):
+         yield
+ 
+diff --git a/services/orchestrator_service/tests/test_ws_replay_endpoint.py b/services/orchestrator_service/tests/test_ws_replay_endpoint.py
+index 431c750..d79c030 100644
+--- a/services/orchestrator_service/tests/test_ws_replay_endpoint.py
++++ b/services/orchestrator_service/tests/test_ws_replay_endpoint.py
+@@ -20,6 +20,7 @@ from services.orchestrator_service.src.api import router
+ from services.orchestrator_service.src.infrastructure.thread_registry import InMemoryThreadRegistry
+ from services.orchestrator_service.src.langgraph.graph_builder import TurnResult
+ from services.orchestrator_service.src.replay_buffer import InMemoryReplayBufferStore
++from services.orchestrator_service.tests.conftest import token_ok
+ 
+ BASE = "/api/v1/orchestrator"
+ USER = "8a3f0d4e-0000-4000-8000-000000000001"
+@@ -45,9 +46,7 @@ def _make_app(replay_store) -> FastAPI:
+ 
+ def _jwt_patch():
+     manager = MagicMock()
+-    manager.validate_access_token_async = AsyncMock(
+-        return_value=MagicMock(success=True, payload={"sub": USER}, user_id=USER)
+-    )
++    manager.validate_access_token_async = AsyncMock(return_value=token_ok(USER))
+     return patch("solace_security.middleware._get_jwt_manager", return_value=manager)
+ 
+ 
+diff --git a/src/solace_testing/e2e.py b/src/solace_testing/e2e.py
+index 1cc9c0b..166bf2e 100644
+--- a/src/solace_testing/e2e.py
++++ b/src/solace_testing/e2e.py
+@@ -995,10 +995,18 @@ def _login(stack: Stack, email: str, password: str) -> str:
+     return _Secret(response.json()["access_token"])
+ 
+ 
+-async def make_user(stack: Stack, role: str = "user", verified: bool = True) -> TestUser:
++# Chat needs these (WS-14.17), at the version that docker-compose.yml sets for user-service.
++REQUIRED_CONSENTS = ("terms_of_service", "privacy_policy", "data_processing", "ai_companion_disclosure")
++CONSENT_VERSION = "1.0"
++
++
++async def make_user(stack: Stack, role: str = "user", verified: bool = True, *, consents: bool = True) -> TestUser:
+     """Register through the auth site, verify with the link mailed to mailpit and log in; hops ``register``,
+     ``verify_email``, ``login``.
+ 
++    With ``consents`` the user also gives every required one, hop ``consents``, and logs in again: only a token that is
++    issued after them opens chat (WS-08.13, WS-11.20).
++
+     Register answers alike for every address and names no user id (WS-08.7): it comes from the access token.
+     """
+     if role != "user":
+@@ -1021,6 +1029,14 @@ async def make_user(stack: Stack, role: str = "user", verified: bool = True) ->
+         user_id = _token_user_id(token)
+         if user_id is None:
+             raise AssertionError("the access token names no user id")
++    if consents:
++        with hop("consents"):
++            for consent in REQUIRED_CONSENTS:
++                response = await stack.edge("POST", "/api/v1/users/me/consent", site="auth", token=token,
++                                            json={"consent_type": consent, "granted": True, "version": CONSENT_VERSION})
++                _expect(response, (201,), "consent")
++        with hop("login"):
++            token = await asyncio.to_thread(_login, stack, email, password)
+     return TestUser(id=user_id, email=email, password=password, access_token=token)
+ 
+ 
+diff --git a/tests/solace_testing/test_mvp_039_crisis_helpers.py b/tests/solace_testing/test_mvp_039_crisis_helpers.py
+index 2061e12..a0ddd0e 100644
+--- a/tests/solace_testing/test_mvp_039_crisis_helpers.py
++++ b/tests/solace_testing/test_mvp_039_crisis_helpers.py
+@@ -301,6 +301,8 @@ class LoginStack:
+             return httpx.Response(self.register[0], json=self.register[1])
+         if path.startswith("/api/v1/auth/verify-email") or path == "/api/v1/users/account-setup":
+             return httpx.Response(self.link)
++        if path == "/api/v1/users/me/consent":
++            return httpx.Response(201)
+         self.logins += 1
+         status, headers = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+         body = {"access_token": self.token} if status == 200 and self.token is not None else {}
+@@ -312,7 +314,7 @@ class LoginStack:
+ 
+ async def _log_in(stack: LoginStack, how: str, monkeypatch: pytest.MonkeyPatch) -> e2e.TestUser:
+     if how == "user":
+-        return await e2e.make_user(stack, verified=False)
++        return await e2e.make_user(stack, verified=False, consents=False)
+     cli = SimpleNamespace(returncode=0, stderr="", stdout=f"user_id={USER_ID}\nset_password_url=http://app.e2e.invalid/x?token=t\n")
+     monkeypatch.setattr(e2e, "_compose", lambda *_, **__: cli)
+     return e2e.provision_clinician(stack, CLIN, "+15555550100", on_call=False)
+@@ -344,7 +346,7 @@ async def test_mvp_039_a_login_that_stays_refused_fails(how, status, headers, lo
+ async def test_mvp_039_make_user_verifies_the_address_with_the_mailed_link(monkeypatch) -> None:
+     monkeypatch.delenv("SOLACE_BARRIER_WAVE", raising=False)
+     stack = LoginStack((200, {}))
+-    user = await e2e.make_user(stack)
++    user = await e2e.make_user(stack, consents=False)
+     assert (user.id, user.access_token) == (UUID(USER_ID), ACCESS_TOKEN) and stack.registered == [user.email]
+     assert stack.posted == ["/api/v1/auth/register", f"/api/v1/auth/verify-email?user_id={USER_ID}&token=tk-1",
+                             "/api/v1/auth/login"]
+diff --git a/tests/solace_testing/test_mvp_039_e2e_helpers.py b/tests/solace_testing/test_mvp_039_e2e_helpers.py
+index b96a97c..67eab27 100644
+--- a/tests/solace_testing/test_mvp_039_e2e_helpers.py
++++ b/tests/solace_testing/test_mvp_039_e2e_helpers.py
+@@ -2,6 +2,7 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import base64
+ import importlib.util
+ import json
+ import os
+@@ -726,6 +727,70 @@ async def test_mvp_039_chat_rest_refuses_another_status_without_showing_the_body
+     assert "what the user wrote" not in str(failed.value)
+ 
+ 
++CONSENTS = ["terms_of_service", "privacy_policy", "data_processing", "ai_companion_disclosure"]
++
++
++class _AccountStack:
++    """The auth site for make_user. Each login gives a token of its own; ``consent`` is the answer to a consent."""
++
++    def __init__(self, consent=201):
++        self.consent, self.sent, self.tokens = consent, [], []
++
++    def _edge_sync(self, method, path, *, site="api", json=None, token=None):
++        self.sent.append((method, site, path.rsplit("/", 1)[-1], json if path.endswith("/consent") else None, token))
++        if path == "/api/v1/auth/register":
++            return httpx.Response(202)
++        if path == "/api/v1/auth/login":
++            claims = base64.urlsafe_b64encode(b'{"sub": "%s"}' % str(CHAT_USER.id).encode()).decode().rstrip("=")
++            self.tokens.append(f"h{len(self.tokens)}.{claims}.s")
++            return httpx.Response(200, json={"access_token": self.tokens[-1]})
++        assert path == "/api/v1/users/me/consent"
++        return httpx.Response(self.consent, json={"detail": "what the server says"})
++
++    async def edge(self, method, path, **request):
++        return self._edge_sync(method, path, **request)
++
++
++async def test_mvp_100_make_user_gives_the_required_consents_and_logs_in_after_them():
++    """Chat reads the consents from the token, and a token knows only those that were given before it was issued."""
++    stack = _AccountStack()
++    user = await e2e.make_user(stack, verified=False)
++    first, second = stack.tokens
++    assert stack.sent == [
++        ("POST", "auth", "register", None, None), ("POST", "auth", "login", None, None),
++        *(("POST", "auth", "consent", {"consent_type": kind, "granted": True, "version": "1.0"}, first) for kind in CONSENTS),
++        ("POST", "auth", "login", None, None),
++    ]
++    assert user.access_token == second and user.id == CHAT_USER.id
++
++
++async def test_mvp_100_make_user_can_leave_the_consents_out():
++    stack = _AccountStack()
++    user = await e2e.make_user(stack, verified=False, consents=False)
++    assert [sent[2] for sent in stack.sent] == ["register", "login"] and [user.access_token] == stack.tokens
++
++
++@pytest.mark.parametrize("status", [200, 400, 401, 503])
++async def test_mvp_100_a_consent_that_is_not_recorded_stops_make_user(status):
++    stack = _AccountStack(consent=status)
++    with pytest.raises(e2e_manifest.HopFailure, match=f"consent: HTTP {status}") as failed:
++        await e2e.make_user(stack, verified=False)
++    assert failed.value.hop == "consents" and "what the server says" not in str(failed.value)
++    assert len(stack.tokens) == 1
++
++
++def test_mvp_100_make_user_gives_exactly_the_consents_that_user_service_requires():
++    spec = importlib.util.spec_from_file_location(
++        "user_service_value_objects", REPO / "services" / "user-service" / "src" / "domain" / "value_objects.py")
++    module = importlib.util.module_from_spec(spec)
++    sys.modules[spec.name] = module
++    try:
++        spec.loader.exec_module(module)
++    finally:
++        del sys.modules[spec.name]
++    assert list(e2e.REQUIRED_CONSENTS) == [kind.value for kind in module.REQUIRED_CONSENTS] == CONSENTS
++
++
+ class _WsServer:
+     """A WebSocket server that says ``greeting``, then answers each client frame with ``replies``; an int closes."""
+ 

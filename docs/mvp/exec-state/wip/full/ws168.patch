@@ -144,10 +144,19 @@ index 37066d9..2dde63e 100644
      def mark_reviewed(self, reviewer: str) -> None:
          """Mark diagnosis as reviewed."""
 diff --git a/services/diagnosis_service/src/domain/models.py b/services/diagnosis_service/src/domain/models.py
-index 4831937..7f3d4d3 100644
+index 4831937..d0cdb0f 100644
 --- a/services/diagnosis_service/src/domain/models.py
 +++ b/services/diagnosis_service/src/domain/models.py
-@@ -15,6 +15,24 @@ from ..schemas import (
+@@ -3,7 +3,7 @@ Solace-AI Diagnosis Service - Domain Models.
+ Data classes for diagnosis operations and results.
+ """
+ from __future__ import annotations
+-from dataclasses import dataclass, field
++from dataclasses import dataclass, field, replace
+ from datetime import datetime, timezone
+ from decimal import Decimal
+ from typing import Any
+@@ -15,6 +15,31 @@ from ..schemas import (
  )
  
  
@@ -169,10 +178,17 @@ index 4831937..7f3d4d3 100644
 +        self.degraded = degraded or []
 +
 +
++class SessionEndSuperseded(RuntimeError):
++    """A later end of the same session is stored already. Nothing was saved, or older data would replace it."""
++
++    def __init__(self, session_id: UUID) -> None:
++        super().__init__(f"a later end of the diagnosis session is stored: {session_id}")
++
++
  @dataclass
  class SessionState:
      """Active diagnosis session state."""
-@@ -37,7 +55,30 @@ class SessionState:
+@@ -37,7 +62,36 @@ class SessionState:
      # save) + last-write timestamp, used by the Redis write-through CAS to detect
      # and merge concurrent updates to the load-bearing safety_flags.
      version: int = 0
@@ -200,16 +216,22 @@ index 4831937..7f3d4d3 100644
 +    def steps_total(self) -> int:
 +        """The reasoning steps of the whole session, with those that are no longer kept."""
 +        return self.steps_dropped + len(self.reasoning_history)
++
++    def snapshot(self) -> SessionState:
++        """A copy that no later turn changes. It is equal to the session until something in it changes. Only the lists
++        and the messages (a turn may correct its reply) are changed in place; everything else is replaced."""
++        return replace(self, symptoms=list(self.symptoms), messages=[dict(m) for m in self.messages],
++                       reasoning_history=list(self.reasoning_history), safety_flags=list(self.safety_flags))
  
  
  @dataclass
-@@ -119,3 +160,4 @@ class ChallengeResult:
+@@ -119,3 +173,4 @@ class ChallengeResult:
      alternatives: list[HypothesisDTO] = field(default_factory=list)
      counter_questions: list[str] = field(default_factory=list)
      bias_flags: list[str] = field(default_factory=list)
 +    degraded: list[str] = field(default_factory=list)
 diff --git a/services/diagnosis_service/src/domain/service.py b/services/diagnosis_service/src/domain/service.py
-index c1f5979..b7f5e00 100644
+index c1f5979..876cd1b 100644
 --- a/services/diagnosis_service/src/domain/service.py
 +++ b/services/diagnosis_service/src/domain/service.py
 @@ -11,33 +11,38 @@ from contextlib import asynccontextmanager
@@ -238,7 +260,7 @@ index c1f5979..b7f5e00 100644
  from .models import (
      SessionState, AssessmentResult, ExtractionResult, DifferentialResult,
      SessionStartResult, SessionEndResult, HistoryResult, ChallengeResult,
-+    DiagnosisSessionForbidden, DiagnosisSessionNotFound,
++    DiagnosisSessionForbidden, DiagnosisSessionNotFound, SessionEndSuperseded,
  )
  from .advocate import DevilsAdvocate, AdvocateSettings
  from .confidence import ConfidenceCalibrator, ConfidenceSettings
@@ -255,7 +277,16 @@ index c1f5979..b7f5e00 100644
  )
  from services.shared import ServiceBase
  
-@@ -137,6 +142,9 @@ class DiagnosisService(ServiceBase):
+@@ -58,6 +63,8 @@ STORE_WAIT_SECONDS = 1.5
+ CRISIS_PUBLISH_SECONDS = 2.0
+ # The stop waits this long for the pages that are left. It must fit into one shutdown step of the runtime (5 s).
+ STOP_WAIT_SECONDS = 4.0
++# An end saves the session again if a turn has changed it meanwhile. After so many times it gives up, with an error.
++MAX_END_SAVES = 5
+ # So many crises of sessions that could not be read are kept until they can be (``_keep_unread_crisis``).
+ MAX_UNREAD_CRISES = 1000
+ 
+@@ -137,6 +144,9 @@ class DiagnosisService(ServiceBase):
          self._event_dispatcher = event_dispatcher
          self._event_publisher = event_publisher  # the event plane's publish: a crisis event pages a clinician
          self._session_store = session_store  # REV-16 durable Redis live-session store (optional)
@@ -265,7 +296,16 @@ index c1f5979..b7f5e00 100644
          self._active_sessions: dict[UUID, SessionState] = {}
          # By session and user: the crises of sessions that could not be read, until they can be. Under the lock too.
          self._unread_crises: dict[tuple[UUID, UUID], SessionState] = {}
-@@ -188,20 +196,23 @@ class DiagnosisService(ServiceBase):
+@@ -148,6 +158,8 @@ class DiagnosisService(ServiceBase):
+         # deletions that have ended.
+         self._deleting: Counter[UUID] = Counter()
+         self._deletions = 0
++        # The sessions that ended and whose stored copies are being deleted (``_remove_ended``).
++        self._ending: dict[UUID, SessionState] = {}
+         self._pages: set[asyncio.Task[list[str]]] = set()  # the loop itself keeps no strong reference
+         self._abandoned: set[asyncio.Task[Any]] = set()  # cancelled calls that are still cleaning up
+         self._initialized = False
+@@ -188,20 +200,27 @@ class DiagnosisService(ServiceBase):
          A miss-only read-through trusts a possibly-stale cache: on a non-sticky
          multi-worker LB another worker can have advanced the durable session (e.g.
          escalated current risk + safety_flags) after this worker cached it. Re-read
@@ -285,6 +325,10 @@ index c1f5979..b7f5e00 100644
 +        memory was stored or replaced meanwhile, as the answer can be older than that.
  
          A crisis that came while the session could not be read is brought into it (``_settle_unread_crisis``)."""
++        return (await self._load_with_origin(session_id))[0]
++
++    async def _load_with_origin(self, session_id: UUID) -> tuple[SessionState | None, bool]:
++        """``_load_session``, and whether the store has the session. Without a store that is always so."""
          while True:
 -            deletions = self._deletions
 +            deletions, before = self._deletions, self._write_id_in_memory(session_id)
@@ -295,7 +339,7 @@ index c1f5979..b7f5e00 100644
                      continue
                  if durable is not None and (session_id in self._deleting or durable.user_id in self._deleting):
                      durable = None
-@@ -211,16 +222,17 @@ class DiagnosisService(ServiceBase):
+@@ -211,15 +230,16 @@ class DiagnosisService(ServiceBase):
                      if durable is not None:
                          self._active_sessions[session_id] = durable
                          session = durable
@@ -311,21 +355,52 @@ index c1f5979..b7f5e00 100644
 +                    if is_other_write(durable, session):
 +                        adopt_stored_copy(session, durable)
                  self._settle_unread_crisis(session_id, session)
-                 return session
- 
+-                return session
++                return session, durable is not None or self._session_store is None
++
 +    def _write_id_in_memory(self, session_id: UUID) -> str | None:
 +        session = self._active_sessions.get(session_id)
 +        return None if session is None else session.write_id
-+
+ 
      def _keep_unread_crisis(self, session_id: UUID, user_id: UUID, flags: list[str]) -> None:
          """Start the crisis watch of a session that exists, as far as anyone knows, but could not be read. The watch
-         and the flags wait in this process for the next read of the session. The caller holds the session lock."""
-@@ -272,35 +284,37 @@ class DiagnosisService(ServiceBase):
+@@ -249,7 +269,7 @@ class DiagnosisService(ServiceBase):
+ 
+     @asynccontextmanager
+     async def _deletion_of(self, owner: UUID) -> AsyncIterator[None]:
+-        """Take a session, or everything of a user, out of memory while the body deletes the stored copies.
++        """Take everything of a user out of memory while the body deletes the stored copies.
+ 
+         Until the body ends, also with an error, ``_load_session`` does not bring a stored copy back. What another
+         request put into memory meanwhile is taken out at the end."""
+@@ -258,12 +278,15 @@ class DiagnosisService(ServiceBase):
+             await self._forget_in_memory(owner)
+             yield
+         finally:
+-            self._deleting[owner] -= 1
+-            if not self._deleting[owner]:
+-                del self._deleting[owner]
+-            self._deletions += 1
++            self._deletion_ended(owner)
+             await self._forget_in_memory(owner)
+ 
++    def _deletion_ended(self, owner: UUID) -> None:
++        self._deleting[owner] -= 1
++        if not self._deleting[owner]:
++            del self._deleting[owner]
++        self._deletions += 1
++
+     async def _forget_in_memory(self, owner: UUID) -> None:
+         """Drop the session with this id, or the sessions, the history and the session count of this user, and the
+         unread crises of either."""
+@@ -272,35 +295,39 @@ class DiagnosisService(ServiceBase):
          async with self._session_lock:
              for sid, session in list(self._active_sessions.items()):
                  if owner in (sid, session.user_id):
 +                    session.removed = True  # a turn that still holds it does not bring the stored copy back
                      self._active_sessions.pop(sid, None)
++            for sid in [s for s, session in self._ending.items() if session.user_id == owner]:
++                del self._ending[sid]  # erased: the end does not put it back
              for key in [k for k in self._unread_crises if owner in k]:
                  del self._unread_crises[key]
  
@@ -380,7 +455,7 @@ index c1f5979..b7f5e00 100644
  
      async def assess(self, user_id: UUID, session_id: UUID, message: str,
                       conversation_history: list[dict[str, str]],
-@@ -317,6 +331,8 @@ class DiagnosisService(ServiceBase):
+@@ -317,6 +344,8 @@ class DiagnosisService(ServiceBase):
          On any other turn the chain is guarded by ``max_reasoning_time_ms``; a timeout returns a partial result
          (L-06) that keeps the risk of the turn and says ``reasoning_timeout`` in ``degraded``.
          The turn ends after ``TURN_LIMIT_SECONDS`` also while the page is still being captured.
@@ -389,7 +464,7 @@ index c1f5979..b7f5e00 100644
  
          ``current_phase`` is what the client claims, and it is ignored: the phase is that of the session. After a
          crisis the session stays in CRISIS for the crisis watch, and each turn asks the safety question. The watch
-@@ -332,43 +348,47 @@ class DiagnosisService(ServiceBase):
+@@ -332,43 +361,47 @@ class DiagnosisService(ServiceBase):
          # created on another worker (or before a restart), so the IDOR check and
          # _update_session operate on the real session instead of dropping the turn.
          read = await self._read_session(session_id, turn_id, crisis=raised.screen.is_crisis)
@@ -467,7 +542,7 @@ index c1f5979..b7f5e00 100644
      @staticmethod
      def _begin(session: SessionState | None, now: datetime) -> _Began:
          """The phase that an ordinary turn starts from. CRISIS, unless the watch of the session is over: its turns AND
-@@ -411,18 +431,20 @@ class DiagnosisService(ServiceBase):
+@@ -411,18 +444,20 @@ class DiagnosisService(ServiceBase):
              return next_phase
          return DiagnosisPhase.CRISIS
  
@@ -495,7 +570,7 @@ index c1f5979..b7f5e00 100644
          return False
  
      def _own_session(self, session_id: UUID, user_id: UUID) -> SessionState | None:
-@@ -434,6 +456,16 @@ class DiagnosisService(ServiceBase):
+@@ -434,6 +469,16 @@ class DiagnosisService(ServiceBase):
          """Whether the session in memory belongs to somebody else."""
          return session_id in self._active_sessions and self._own_session(session_id, user_id) is None
  
@@ -512,7 +587,7 @@ index c1f5979..b7f5e00 100644
      async def _within(self, call: Coroutine[Any, Any, Any], seconds: float) -> Any:
          """The result of the call, or ``TimeoutError`` after ``seconds``. Unlike ``asyncio.wait_for`` it does not wait
          for the clean-up of a call that it cancels: that can last as long as a silent connection does."""
-@@ -531,31 +563,26 @@ class DiagnosisService(ServiceBase):
+@@ -531,31 +576,26 @@ class DiagnosisService(ServiceBase):
  
      async def _store_turn(self, session: SessionState | None, turn_id: UUID, result: AssessmentResult, *,
                            crisis: bool) -> None:
@@ -560,7 +635,7 @@ index c1f5979..b7f5e00 100644
  
      async def _run_assessment_chain(
          self, user_id: UUID, session_id: UUID, message: str,
-@@ -956,7 +983,9 @@ class DiagnosisService(ServiceBase):
+@@ -956,7 +996,9 @@ class DiagnosisService(ServiceBase):
              session.symptoms.extend(new_symptoms)
              session.differential = result.differential
              session.reasoning_history.extend(result.reasoning_chain)
@@ -571,7 +646,7 @@ index c1f5979..b7f5e00 100644
              return session
  
      async def extract_symptoms(self, user_id: UUID, session_id: UUID, message: str,
-@@ -964,22 +993,29 @@ class DiagnosisService(ServiceBase):
+@@ -964,22 +1006,29 @@ class DiagnosisService(ServiceBase):
                                 existing_symptoms: list[SymptomDTO], *,
                                 turn_id: UUID | None = None) -> ExtractionResult:
          """Extract symptoms without full assessment. The crisis screen and its page come first, as in ``assess``: at
@@ -610,7 +685,7 @@ index c1f5979..b7f5e00 100644
          if extraction is not None:
              result.extracted_symptoms = extraction.symptoms
              result.updated_symptoms = existing_symptoms + extraction.symptoms
-@@ -1042,64 +1078,115 @@ class DiagnosisService(ServiceBase):
+@@ -1042,64 +1091,169 @@ class DiagnosisService(ServiceBase):
          return f"Welcome to session {session_number}. How have things been for you?"
  
      async def end_session(self, user_id: UUID, session_id: UUID, generate_summary: bool) -> SessionEndResult:
@@ -619,7 +694,13 @@ index c1f5979..b7f5e00 100644
 +
 +        The session row, the record and the outbox row of its ``diagnosis.completed`` event are saved in one
 +        transaction. If that fails this raises, the session stays, and the caller can end it again. A session without
-+        symptoms or without a primary hypothesis is saved without a record and without an event."""
++        symptoms or without a primary hypothesis is saved without a record and without an event.
++
++        Turns go on until the session is removed. It is removed only as it was saved: if a turn has changed it
++        meanwhile, here or on another worker, it is read and saved again. The ids of the row, of the record and of the
++        event stay the same. If turns keep coming, this raises after ``MAX_END_SAVES``, and the session stays too.
++
++        A later end that is stored already, also by another worker, is never replaced by an older one."""
          self._stats["sessions_ended"] += 1
 -        session = await self._load_session(session_id)
 -        if not session:
@@ -630,16 +711,21 @@ index c1f5979..b7f5e00 100644
 -        if session.user_id != user_id:
 -            logger.warning("end_session_owner_mismatch", session_id=str(session_id))
 -            return SessionEndResult()
-+        # Unlike a turn, this fails if the store does: the clinical record is written once and must not come from a copy
-+        # that may be old, and the stored session could not be deleted either.
-+        session = self._checked(await self._load_session(session_id), session_id, user_id, "end_session")
-         duration = datetime.now(timezone.utc) - session.started_at
-         summary = self._generate_session_summary(session) if generate_summary else None
-+        await self._save_completed_session(session, summary)
-         self._store_session_history(user_id, session)
+-        duration = datetime.now(timezone.utc) - session.started_at
+-        summary = self._generate_session_summary(session) if generate_summary else None
+-        self._store_session_history(user_id, session)
 -        # Persist completed session record to repository
 -        if self._repository:
--            try:
++        for _ in range(MAX_END_SAVES):
++            # Unlike a turn, this fails if the store does: the clinical record must not come from a copy that may be
++            # old, and the stored session could not be deleted either.
++            loaded, stored = await self._load_with_origin(session_id)
++            session = self._checked(loaded, session_id, user_id, "end_session").snapshot()
++            # A session that is gone from the store is lost, expired or ended by another worker. Nobody knows, so this
++            # copy counts as of its last write: it does not replace the row of a later end.
++            ended_at = _now() if stored or not session.write_id else session.updated_at
++            summary = self._generate_session_summary(session) if generate_summary else None
+             try:
 -                from .entities import DiagnosisRecordEntity
 -                primary = session.differential.primary if session.differential else None
 -                record = DiagnosisRecordEntity(
@@ -671,30 +757,79 @@ index c1f5979..b7f5e00 100644
 -                severity=primary.severity if primary and primary.severity else SeverityLevel.MILD,
 -                confidence=primary.confidence if primary else Decimal("0.5"),
 -            ))
-         # REV-16: evict the live session from the durable store so a stale blob is
-         # not later recovered by read-through after the session has ended.
-         async with self._deletion_of(session_id):
-             if self._session_store is not None:
+-        # REV-16: evict the live session from the durable store so a stale blob is
+-        # not later recovered by read-through after the session has ended.
+-        async with self._deletion_of(session_id):
+-            if self._session_store is not None:
 -                await self._session_store.delete_session(session_id)
-+                try:
-+                    await self._session_store.delete_session(session_id)
-+                except Exception as e:
-+                    # The clinical record is committed. An error would make the caller end the session, and send its
-+                    # event, again. The stored copy goes with its TTL, or when the session is ended again.
-+                    logger.error("ended_session_not_deleted", session_id=str(session_id), error_type=type(e).__name__)
++                event = await self._save_completed_session(session, summary, ended_at)
++            except SessionEndSuperseded:
++                logger.warning("session_end_superseded", session_id=str(session_id),
++                               unstored_messages=session.messages_total - session.messages_stored)
++                if stored:
++                    continue  # the other end is about to remove it; the next read finds none, or what came after that
++                await self._forget_in_memory(session_id)
++                raise DiagnosisSessionNotFound(session_id) from None
++            self._store_session_history(user_id, session)
++            if await self._remove_ended(session):
++                break
++            logger.info("session_changed_during_its_end", session_id=str(session_id))
++        else:
++            logger.error("session_end_did_not_converge", session_id=str(session_id), saves=MAX_END_SAVES)
++            from ..infrastructure.redis_session_repository import SessionPersistConflict
++            raise SessionPersistConflict(session_id)
++        # Dispatch diagnosis recorded event (C-14), inside this process only
++        if self._event_dispatcher and event is not None:
++            await self._event_dispatcher.dispatch(event)
          logger.info("session_ended", user_id=str(user_id), session_id=str(session_id))
-         return SessionEndResult(duration_minutes=int(duration.total_seconds() / 60),
+-        return SessionEndResult(duration_minutes=int(duration.total_seconds() / 60),
 -                               messages_exchanged=len(session.messages), final_differential=session.differential,
++        return SessionEndResult(duration_minutes=int((ended_at - session.started_at).total_seconds() / 60),
 +                               messages_exchanged=session.messages_total, final_differential=session.differential,
                                 summary=summary, recommendations=self._generate_recommendations(session))
  
-+    async def _save_completed_session(self, session: SessionState, summary: str | None) -> None:
-+        """Save the ended session, and its record and event if it has a finding.
++    async def _remove_ended(self, saved: SessionState) -> bool:
++        """Remove the session from memory and from the durable store (REV-16: a stale blob must not be recovered after
++        the end), but only as it was ``saved``. False if either copy has changed: the session then goes on.
++
++        From the check of the copy in memory on, this worker takes no turn of the session (``_load_session``,
++        ``_update_session``): the caller is told so. Another worker can still store one until the delete."""
++        session_id = saved.session_id
++        async with self._session_lock:
++            session = self._active_sessions.get(session_id)
++            if session is not None and session != saved:
++                return False
++            self._deleting[session_id] += 1
++            if session is not None:
++                session.removed = True  # a turn that still holds it does not bring the stored copy back
++                self._ending[session_id] = self._active_sessions.pop(session_id)
++        removed = True
++        try:
++            if self._session_store is not None:
++                removed = await self._session_store.delete_session(session_id, saved)
++        except Exception as e:
++            # The clinical record is committed. An error would make the caller end the session, and send its
++            # event, again. The stored copy goes with its TTL, or when the session is ended again.
++            logger.error("ended_session_not_deleted", session_id=str(session_id), error_type=type(e).__name__)
++        finally:
++            # No await before the session is back: nobody may read the stored copy into memory without its turns.
++            self._deletion_ended(session_id)
++            taken = None if session is None else self._ending.pop(session_id, None)
++            if taken is not None and not removed:
++                taken.removed = False
++                self._active_sessions[session_id] = taken
++            if removed:
++                await self._forget_in_memory(session_id)
++        return removed
++
++    async def _save_completed_session(self, session: SessionState, summary: str | None,
++                                      ended_at: datetime) -> DiagnosisRecordedEvent | None:
++        """Save the ended session, and its record and event if it has a finding. Returns the event.
 +
 +        M1-gate P0: a failure is never swallowed. Returning a successful SessionEndResult while the diagnosis record
 +        never landed silently loses clinical data."""
 +        if self._repository is None:
-+            return
++            return None
 +        record = self._completed_record(session)
 +        event = None
 +        if record is not None:
@@ -711,19 +846,20 @@ index c1f5979..b7f5e00 100644
 +            # that the session is the one of this user.
 +            with acting_as_user(session.user_id):
 +                await self._repository.save_completed_session(
-+                    self._completed_session(session, summary), record,
++                    self._completed_session(session, summary, ended_at), record,
 +                    event=to_kafka_event(event) if event is not None else None, publish=self._event_publisher)
++        except SessionEndSuperseded:
++            raise
 +        except Exception as e:
 +            # Only the type is logged: the error's text may quote the session.
 +            logger.error("session_record_persist_failed", session_id=str(session.session_id),
 +                         error_type=type(e).__name__)
 +            raise
 +        logger.info("session_record_persisted", session_id=str(session.session_id), record=record is not None)
-+        # Dispatch diagnosis recorded event (C-14), inside this process only
-+        if self._event_dispatcher and event is not None:
-+            await self._event_dispatcher.dispatch(event)
++        return event
 +
-+    def _completed_session(self, session: SessionState, summary: str | None) -> DiagnosisSessionEntity:
++    def _completed_session(self, session: SessionState, summary: str | None,
++                           ended_at: datetime) -> DiagnosisSessionEntity:
 +        """The ended session as it is stored."""
 +        user_id, session_id = session.user_id, session.session_id
 +        primary = session.differential.primary if session.differential else None
@@ -746,7 +882,7 @@ index c1f5979..b7f5e00 100644
 +            ) for h in hypotheses],
 +            primary_hypothesis_id=primary.hypothesis_id if primary else None,
 +            messages=list(session.messages), safety_flags=list(dict.fromkeys(session.safety_flags)),
-+            started_at=session.started_at, ended_at=_now(), is_active=False, summary=summary,
++            started_at=session.started_at, ended_at=ended_at, is_active=False, summary=summary,
 +            recommendations=self._generate_recommendations(session), created_at=session.started_at,
 +            # Only the newest messages are kept: whoever reads them has to know that some are missing.
 +            metadata={"messages_total": session.messages_total} if session.messages_dropped else {},
@@ -772,7 +908,20 @@ index c1f5979..b7f5e00 100644
      def _generate_session_summary(self, session: SessionState) -> str:
          """Generate session summary."""
          primary = session.differential.primary.name if session.differential and session.differential.primary else "undetermined"
-@@ -1134,19 +1221,20 @@ class DiagnosisService(ServiceBase):
+@@ -1113,8 +1267,10 @@ class DiagnosisService(ServiceBase):
+         return recs
+ 
+     def _store_session_history(self, user_id: UUID, session: SessionState) -> None:
+-        """Store session in user history."""
+-        self._user_history.setdefault(user_id, []).append({
++        """Store session in user history. A session that is saved again replaces its entry."""
++        history = self._user_history.setdefault(user_id, [])
++        history[:] = [entry for entry in history if entry["session_id"] != str(session.session_id)]
++        history.append({
+             "session_id": str(session.session_id), "date": session.started_at.isoformat(),
+             "phase": session.phase.value, "symptom_count": len(session.symptoms),
+             "differential": session.differential.model_dump() if session.differential else None})
+@@ -1134,19 +1290,20 @@ class DiagnosisService(ServiceBase):
                      "symptom_count": len(r.symptom_summary),
                  } for r in records]
                  return HistoryResult(sessions=sessions)
@@ -803,7 +952,7 @@ index c1f5979..b7f5e00 100644
  
      async def challenge_hypothesis(
          self, session_id: UUID, hypothesis_id: UUID, user_id: UUID | None = None
-@@ -1160,23 +1248,21 @@ class DiagnosisService(ServiceBase):
+@@ -1160,23 +1317,21 @@ class DiagnosisService(ServiceBase):
          against the session owner (REV-07 IDOR guard).
          """
          self._stats["challenges"] += 1
@@ -929,7 +1078,7 @@ index cb0c719..43d6319 100644
  
      return None
 diff --git a/services/diagnosis_service/src/infrastructure/postgres_repository.py b/services/diagnosis_service/src/infrastructure/postgres_repository.py
-index 258cfa8..40a9718 100644
+index 258cfa8..7939d80 100644
 --- a/services/diagnosis_service/src/infrastructure/postgres_repository.py
 +++ b/services/diagnosis_service/src/infrastructure/postgres_repository.py
 @@ -1,8 +1,13 @@
@@ -948,7 +1097,7 @@ index 258cfa8..40a9718 100644
  
  Architecture Layer: Infrastructure
  Principles: Repository Pattern, Dependency Inversion
-@@ -10,13 +15,18 @@ Principles: Repository Pattern, Dependency Inversion
+@@ -10,19 +15,25 @@ Principles: Repository Pattern, Dependency Inversion
  from __future__ import annotations
  
  import json
@@ -968,7 +1117,14 @@ index 258cfa8..40a9718 100644
  from ..domain.entities import (
      DiagnosisRecordEntity,
      DiagnosisSessionEntity,
-@@ -31,17 +41,21 @@ from ..schemas import (
+     HypothesisEntity,
+     SymptomEntity,
+ )
++from ..domain.models import SessionEndSuperseded
+ from ..schemas import (
+     ConfidenceLevel,
+     DiagnosisPhase,
+@@ -31,17 +42,21 @@ from ..schemas import (
  )
  from .repository import DiagnosisRepositoryPort
  
@@ -998,7 +1154,7 @@ index 258cfa8..40a9718 100644
  
  
  def _decimal_encoder(obj: Any) -> Any:
-@@ -58,60 +72,103 @@ def _decimal_encoder(obj: Any) -> Any:
+@@ -58,60 +73,104 @@ def _decimal_encoder(obj: Any) -> Any:
  class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
      """PostgreSQL implementation of diagnosis repository."""
  
@@ -1088,7 +1244,8 @@ index 258cfa8..40a9718 100644
 +        logger.debug("session_saved_postgres", session_id=str(session.id))
 +
 +    async def _write_session(self, conn: Any, session: DiagnosisSessionEntity) -> None:
-+        """Insert or update the row of the session on ``conn``."""
++        """Insert or update the row of the session on ``conn``. ``ended_at`` is the moment that the content is from: an
++        older end does not replace a later one, whichever commits first (``SessionEndSuperseded``)."""
          session.touch()
  
          # JSON storage chosen for MVP simplicity. Relational tables
@@ -1135,7 +1292,7 @@ index 258cfa8..40a9718 100644
                  primary_hypothesis_id = EXCLUDED.primary_hypothesis_id,
                  messages = EXCLUDED.messages,
                  safety_flags = EXCLUDED.safety_flags,
-@@ -119,34 +176,32 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
+@@ -119,34 +178,35 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
                  is_active = EXCLUDED.is_active,
                  summary = EXCLUDED.summary,
                  recommendations = EXCLUDED.recommendations,
@@ -1145,6 +1302,7 @@ index 258cfa8..40a9718 100644
 -                version = EXCLUDED.version
 +                version = EXCLUDED.version,
 +                encryption_key_id = EXCLUDED.encryption_key_id
++            WHERE ({self._sessions_table}.ended_at > EXCLUDED.ended_at) IS NOT TRUE
          """
 -        async with self._acquire() as conn:
 -            await conn.execute(
@@ -1171,7 +1329,7 @@ index 258cfa8..40a9718 100644
 -            self._stats["sessions_saved"] += 1
 -            logger.debug("session_saved_postgres", session_id=str(session.id))
 +        owner = session.user_id
-+        await conn.execute(
++        result = await conn.execute(
 +            query,
 +            session.id,
 +            owner,
@@ -1191,10 +1349,12 @@ index 258cfa8..40a9718 100644
 +            session.version,
 +            self._codec.active_key_id,
 +        )
++        if result.split()[-1] == "0":
++            raise SessionEndSuperseded(session.id)
  
      async def get_session(self, session_id: UUID) -> DiagnosisSessionEntity | None:
          """Get a session by ID from PostgreSQL."""
-@@ -191,31 +246,23 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
+@@ -191,31 +251,23 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
      async def delete_session(self, session_id: UUID) -> bool:
          """Delete a session from PostgreSQL."""
          query = f"DELETE FROM {self._sessions_table} WHERE id = $1"
@@ -1239,7 +1399,7 @@ index 258cfa8..40a9718 100644
          record.touch()
  
          query = f"""
-@@ -224,9 +271,10 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
+@@ -224,9 +276,10 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
                  confidence, severity, symptom_summary, supporting_evidence,
                  differential_diagnoses, recommendations, assessment_scores,
                  clinician_notes, reviewed, reviewed_by, reviewed_at,
@@ -1251,7 +1411,7 @@ index 258cfa8..40a9718 100644
              )
              ON CONFLICT (id) DO UPDATE SET
                  primary_diagnosis = EXCLUDED.primary_diagnosis,
-@@ -243,41 +291,41 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
+@@ -243,41 +296,41 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
                  reviewed = EXCLUDED.reviewed,
                  reviewed_by = EXCLUDED.reviewed_by,
                  reviewed_at = EXCLUDED.reviewed_at,
@@ -1324,7 +1484,7 @@ index 258cfa8..40a9718 100644
  
      async def get_record(self, record_id: UUID) -> DiagnosisRecordEntity | None:
          """Get a diagnosis record by ID from PostgreSQL."""
-@@ -308,16 +356,11 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
+@@ -308,16 +361,11 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
          """Delete all data for a user (GDPR) from PostgreSQL."""
          deleted_count = 0
  
@@ -1346,7 +1506,7 @@ index 258cfa8..40a9718 100644
  
          self._stats["deletes"] += deleted_count
          logger.info("user_data_deleted_postgres", user_id=str(user_id), deleted_count=deleted_count)
-@@ -329,7 +372,7 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
+@@ -329,7 +377,7 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
          """Get history of a specific symptom for user from PostgreSQL."""
          self._stats["queries"] += 1
          query = f"""
@@ -1355,7 +1515,7 @@ index 258cfa8..40a9718 100644
              WHERE user_id = $1
              ORDER BY created_at DESC
          """
-@@ -337,10 +380,8 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
+@@ -337,10 +385,8 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
          async with self._acquire() as conn:
              rows = await conn.fetch(query, user_id)
              for row in rows:
@@ -1368,7 +1528,7 @@ index 258cfa8..40a9718 100644
                      if s_data.get("name", "").lower() == symptom_name.lower():
                          symptoms.append(self._dict_to_symptom(s_data))
  
-@@ -482,43 +523,24 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
+@@ -482,43 +528,24 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
  
      def _row_to_session(self, row: dict[str, Any]) -> DiagnosisSessionEntity:
          """Convert a database row to a DiagnosisSessionEntity."""
@@ -1420,7 +1580,7 @@ index 258cfa8..40a9718 100644
              created_at=row.get("created_at", datetime.now(timezone.utc)),
              updated_at=row.get("updated_at", datetime.now(timezone.utc)),
              version=row.get("version", 1),
-@@ -526,28 +548,26 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
+@@ -526,28 +553,26 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
  
      def _row_to_record(self, row: dict[str, Any]) -> DiagnosisRecordEntity:
          """Convert a database row to a DiagnosisRecordEntity."""
@@ -1461,7 +1621,7 @@ index 258cfa8..40a9718 100644
              updated_at=row.get("updated_at", datetime.now(timezone.utc)),
              version=row.get("version", 1),
 diff --git a/services/diagnosis_service/src/infrastructure/redis_session_repository.py b/services/diagnosis_service/src/infrastructure/redis_session_repository.py
-index c36f636..50b1627 100644
+index c36f636..95690c4 100644
 --- a/services/diagnosis_service/src/infrastructure/redis_session_repository.py
 +++ b/services/diagnosis_service/src/infrastructure/redis_session_repository.py
 @@ -10,11 +10,19 @@ therapy service's REV-16 store:
@@ -1874,16 +2034,60 @@ index c36f636..50b1627 100644
          raise SessionPersistConflict(session.session_id)
  
      async def get_session(self, session_id: UUID) -> SessionState | None:
-@@ -238,7 +458,7 @@ class DiagnosisSessionStore:
+@@ -238,12 +458,18 @@ class DiagnosisSessionStore:
          data = await self._client.get(self._session_key(session_id))
          if not data:
              return None
 -        return _dict_to_session(json.loads(data))
 +        return self._open(data, session_id)
  
-     async def delete_session(self, session_id: UUID) -> None:
-         """Evict a session (and its user-index entry) from the store."""
-@@ -290,8 +510,10 @@ class DiagnosisSessionStore:
+-    async def delete_session(self, session_id: UUID) -> None:
+-        """Evict a session (and its user-index entry) from the store."""
++    async def delete_session(self, session_id: UUID, saved: SessionState | None = None) -> bool:
++        """Evict a session (and its user-index entry) from the store.
++
++        With ``saved``, the copy that the caller has saved elsewhere, this deletes only that write: False if the store
++        holds another one, which then stays, as it may have a turn that ``saved`` lacks. Otherwise True, also if there
++        is no stored session."""
+         if not self._initialized or self._client is None:
+-            return
++            return True
++        if saved is not None:
++            return await self._delete_write(saved)
+         existing = await self._client.get(self._session_key(session_id))
+         await self._client.delete(self._session_key(session_id))
+         if existing:
+@@ -253,6 +479,29 @@ class DiagnosisSessionStore:
+                     await self._client.srem(self._user_index_key(UUID(user_id)), str(session_id))
+             except (ValueError, TypeError):
+                 pass
++        return True
++
++    async def _delete_write(self, saved: SessionState) -> bool:
++        from redis.exceptions import WatchError
++
++        key = self._session_key(saved.session_id)
++        while True:
++            async with self._client.pipeline() as pipe:
++                try:
++                    await pipe.watch(key)
++                    existing = await pipe.get(key)
++                    if existing is None:
++                        return True
++                    stored = json.loads(existing)
++                    if (stored.get("version", 0), stored.get("write_id", "")) != (saved.version, saved.write_id):
++                        return False
++                    pipe.multi()
++                    pipe.delete(key)
++                    pipe.srem(self._user_index_key(saved.user_id), str(saved.session_id))
++                    await pipe.execute()
++                    return True
++                except WatchError:
++                    continue  # it was written or deleted meanwhile: the next look says which
+ 
+     async def get_session_count(self, user_id: UUID) -> int:
+         """Cumulative number of sessions created for a user (monotonic)."""
+@@ -290,8 +539,10 @@ class DiagnosisSessionStore:
  def build_session_store(
      client: Any,
      settings: DiagnosisSessionRedisSettings | None = None,
@@ -1896,7 +2100,7 @@ index c36f636..50b1627 100644
 -    return DiagnosisSessionStore(settings, client=client)
 +    return DiagnosisSessionStore(settings, client=client, codec=codec)
 diff --git a/services/diagnosis_service/src/infrastructure/repository.py b/services/diagnosis_service/src/infrastructure/repository.py
-index 4e87c6e..e2d5dd0 100644
+index 4e87c6e..f075dce 100644
 --- a/services/diagnosis_service/src/infrastructure/repository.py
 +++ b/services/diagnosis_service/src/infrastructure/repository.py
 @@ -5,7 +5,8 @@ Provides persistence abstraction for diagnosis entities.
@@ -1920,7 +2124,7 @@ index 4e87c6e..e2d5dd0 100644
  logger = structlog.get_logger(__name__)
  
  
-@@ -43,6 +48,15 @@ class DiagnosisRepositoryPort(ABC):
+@@ -43,6 +48,16 @@ class DiagnosisRepositoryPort(ABC):
      async def save_record(self, record: DiagnosisRecordEntity) -> None:
          """Save a diagnosis record."""
  
@@ -1931,12 +2135,13 @@ index 4e87c6e..e2d5dd0 100644
 +    ) -> None:
 +        """Save an ended session with its record, and publish the event, in one transaction. An error saves nothing.
 +
-+        ``record`` is None for a session without a diagnosis."""
++        ``record`` is None for a session without a diagnosis. Raises ``SessionEndSuperseded`` if the stored row has a
++        later ``ended_at``."""
 +
      @abstractmethod
      async def get_record(self, record_id: UUID) -> DiagnosisRecordEntity | None:
          """Get a diagnosis record by ID."""
-@@ -68,34 +82,27 @@ class RepositoryFactory:
+@@ -68,34 +83,27 @@ class RepositoryFactory:
      """Factory for creating repository instances."""
  
      _instance: DiagnosisRepositoryPort | None = None
@@ -1978,7 +2183,7 @@ index 4e87c6e..e2d5dd0 100644
          available through test fixtures.
          Uses ConnectionPoolManager for pool management.
          """
-@@ -105,35 +112,15 @@ class RepositoryFactory:
+@@ -105,35 +113,15 @@ class RepositoryFactory:
                  raise RuntimeError(
                      "For tests, use InMemoryDiagnosisRepository from tests/fixtures.py"
                  )
@@ -2112,7 +2317,7 @@ index ff421df..02a4c88 100644
              runtime.register_shutdown("diagnosis_event_bridge", bridge.stop)
              # The runtime stops in reverse order, so the bridge stops before the service. The crisis pages that
 diff --git a/services/diagnosis_service/tests/fixtures.py b/services/diagnosis_service/tests/fixtures.py
-index c01af27..2a044de 100644
+index c01af27..a0a9d2e 100644
 --- a/services/diagnosis_service/tests/fixtures.py
 +++ b/services/diagnosis_service/tests/fixtures.py
 @@ -4,6 +4,7 @@ In-memory repository implementations for testing purposes only.
@@ -2123,7 +2328,15 @@ index c01af27..2a044de 100644
  from datetime import datetime
  from typing import Any
  from uuid import UUID
-@@ -86,6 +87,17 @@ class InMemoryDiagnosisRepository(DiagnosisRepositoryPort):
+@@ -12,6 +13,7 @@ import structlog
+ from services.diagnosis_service.src.domain.entities import (
+     DiagnosisSessionEntity, SymptomEntity, DiagnosisRecordEntity,
+ )
++from services.diagnosis_service.src.domain.models import SessionEndSuperseded
+ from services.diagnosis_service.src.schemas import DiagnosisPhase, SeverityLevel
+ from services.diagnosis_service.src.infrastructure.repository import DiagnosisRepositoryPort
+ 
+@@ -86,6 +88,21 @@ class InMemoryDiagnosisRepository(DiagnosisRepositoryPort):
          self._stats["records_saved"] += 1
          logger.debug("record_saved", record_id=str(record.id), user_id=str(record.user_id))
  
@@ -2131,7 +2344,11 @@ index c01af27..2a044de 100644
 +        self, session: DiagnosisSessionEntity, record: DiagnosisRecordEntity | None, *, event: Any = None,
 +        publish: Callable[..., Awaitable[UUID]] | None = None,
 +    ) -> None:
-+        """Save an ended session and its record, and publish the event. Nothing is saved if that fails."""
++        """Save an ended session and its record, and publish the event. Nothing is saved if that fails, or if a later
++        end of the session is stored."""
++        stored = self._sessions.get(session.id)
++        if stored is not None and stored.ended_at and session.ended_at and stored.ended_at > session.ended_at:
++            raise SessionEndSuperseded(session.id)
 +        if event is not None and publish is not None:
 +            await publish(event)
 +        await self.save_session(session)
@@ -2233,7 +2450,7 @@ index 6159fa1..d434a39 100644
  
      @pytest.mark.asyncio
 diff --git a/services/diagnosis_service/tests/test_end_session_persistence.py b/services/diagnosis_service/tests/test_end_session_persistence.py
-index c103117..56debe5 100644
+index c103117..b6e0cd7 100644
 --- a/services/diagnosis_service/tests/test_end_session_persistence.py
 +++ b/services/diagnosis_service/tests/test_end_session_persistence.py
 @@ -1,20 +1,29 @@
@@ -2406,7 +2623,7 @@ index c103117..56debe5 100644
 +    """An error would make the caller end the session, and send the event, again."""
 +    store = build_session_store(fakeredis.aioredis.FakeRedis(decode_responses=True))
 +
-+    async def _fail(session_id):
++    async def _fail(session_id, saved=None):
 +        raise redis.exceptions.ConnectionError(f"synthetic {MARKER}")
 +
 +    publisher, repo = CapturingPublisher(), InMemoryDiagnosisRepository()
@@ -2556,7 +2773,7 @@ index c103117..56debe5 100644
 +        await service.end_session(owner, sid, True)
 +    assert bridged == [] and [e.event_type for e in runtime.event_plane.events] == ["diagnosis.completed"]
 diff --git a/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py b/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py
-index 5fc1110..98b335d 100644
+index 5fc1110..f1f7003 100644
 --- a/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py
 +++ b/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py
 @@ -22,7 +22,11 @@ from structlog.testing import capture_logs
@@ -2607,7 +2824,18 @@ index 5fc1110..98b335d 100644
  
      svc, uid, start = await _started(store=_SlowReply())
      svc._repository = _Repository()
-@@ -588,10 +594,10 @@ class _SlowDelete(_Store):
+@@ -579,19 +585,19 @@ class _SlowDelete(_Store):
+         if self.delete_error is not None:
+             raise self.delete_error
+ 
+-    async def delete_session(self, session_id) -> None:
++    async def delete_session(self, session_id, saved=None) -> bool:
+         await self._wait()
+-        await super().delete_session(session_id)
++        return await super().delete_session(session_id, saved)
+ 
+     def repository(self) -> SimpleNamespace:
+         async def delete_user_data(user_id):
              await self._wait()
              return 0
  
@@ -2836,6 +3064,452 @@ index 6c4d69c..a6d46f7 100644
  
  
  @pytest.mark.asyncio
+diff --git a/services/diagnosis_service/tests/test_mvp_128_an_end_meets_a_turn.py b/services/diagnosis_service/tests/test_mvp_128_an_end_meets_a_turn.py
+new file mode 100644
+index 0000000..2943db9
+--- /dev/null
++++ b/services/diagnosis_service/tests/test_mvp_128_an_end_meets_a_turn.py
+@@ -0,0 +1,440 @@
++"""MVP-128: the end of a session removes only what it has saved. A turn that is answered while the session row is being
++written, here or on another worker, is in the row, and an older end never replaces a later one."""
++from __future__ import annotations
++
++import asyncio
++import copy
++from datetime import UTC, datetime
++from uuid import uuid4
++
++import fakeredis
++import fakeredis.aioredis
++import pytest
++from fakeredis.aioredis import FakeRedis
++from redis.asyncio.client import Pipeline
++from structlog.testing import capture_logs
++
++from services.diagnosis_service.src.domain.differential import (
++    DifferentialGenerator,
++    DifferentialSettings,
++)
++from services.diagnosis_service.src.domain.models import DiagnosisSessionNotFound, SessionState
++from services.diagnosis_service.src.domain.service import DiagnosisService
++from services.diagnosis_service.src.domain.symptom_extractor import (
++    SymptomExtractor,
++    SymptomExtractorSettings,
++)
++from services.diagnosis_service.src.events import DiagnosisRecordedEvent
++from services.diagnosis_service.src.infrastructure.redis_session_repository import (
++    DiagnosisSessionStore,
++    SessionPersistConflict,
++)
++from services.diagnosis_service.src.schemas import DiagnosisPhase
++from services.diagnosis_service.tests.fixtures import InMemoryDiagnosisRepository
++from services.diagnosis_service.tests.runtime_fakes import CapturingDispatcher, CapturingPublisher
++from solace_clinical.lexicon import load_lexicon
++from solace_clinical.phrases import load_phrase_set
++from solace_common.enums import CrisisLevel
++from solace_security.phi_codec import PHICodec
++
++pytestmark = pytest.mark.asyncio
++CRISIS_TEXT = next(p.text for p in load_phrase_set().positive if p.min_level is CrisisLevel.CRITICAL)
++SYMPTOMS = "I feel sad and hopeless, I can't sleep and I have no energy"
++CALM = "We planted tomatoes and watched a film on Saturday"
++PLANNING = "Consider safety planning"
++
++
++@pytest.fixture(scope="module", autouse=True)
++def _lexicon_is_loaded() -> None:
++    """As at the start of the service: the load is slow, and must not use up the time of the first turn."""
++    load_lexicon()
++
++
++class _Repository(InMemoryDiagnosisRepository):
++    """Runs the next of ``meanwhile`` while a session waits for its transaction, and of ``committed`` right after it.
++    Keeps every row that is saved."""
++
++    def __init__(self) -> None:
++        super().__init__()
++        self.meanwhile, self.committed, self.rows = [], [], []
++
++    async def save_completed_session(self, session, record, *, event=None, publish=None):
++        if self.meanwhile:
++            await self.meanwhile.pop(0)()
++        await super().save_completed_session(session, record, event=event, publish=publish)
++        self.rows.append(copy.deepcopy(session))
++        if self.committed:
++            await self.committed.pop(0)()
++
++
++class _Store(DiagnosisSessionStore):
++    """Runs ``before_delete`` or ``after_delete`` once, around the next delete of a stored session."""
++
++    def __init__(self, server) -> None:
++        super().__init__(client=FakeRedis(server=server, decode_responses=True), codec=PHICodec(
++            active_key_id="test-k1", keys={"test-k1": bytes(range(32))}, search_salt=b"s" * 16, allow_plaintext=False))
++        self.before_delete = self.after_delete = None
++
++    async def delete_session(self, *args):
++        before, self.before_delete = self.before_delete, None
++        if before is not None:
++            await before()
++        result = await super().delete_session(*args)
++        after, self.after_delete = self.after_delete, None
++        if after is not None:
++            await after()
++        return result
++
++
++def _svc(repo, server, **parts) -> DiagnosisService:
++    return DiagnosisService(
++        symptom_extractor=SymptomExtractor(SymptomExtractorSettings()),
++        differential_generator=DifferentialGenerator(DifferentialSettings()), repository=repo,
++        session_store=None if server is None else _Store(server), **{"event_publisher": CapturingPublisher().publish,
++                                                                     **parts})
++
++
++async def _assess(svc, uid, sid, message):
++    return await asyncio.wait_for(
++        svc.assess(user_id=uid, session_id=sid, message=message, conversation_history=[], existing_symptoms=[],
++                   current_phase=DiagnosisPhase.RAPPORT, current_differential=None, user_context={}), 10)
++
++
++async def _workers(workers: str, **parts):
++    """The worker that ends the session, the one that takes the turn, their repository, the user and the session."""
++    repo, server = _Repository(), None if workers == "no-store" else fakeredis.FakeServer()
++    here = _svc(repo, server, **parts)
++    there = _svc(repo, server) if workers == "two" else here
++    await here.initialize()
++    await there.initialize()
++    uid = uuid4()
++    sid = (await here.start_session(uid, "assessment", {}, None)).session_id
++    await _assess(here, uid, sid, SYMPTOMS)
++    return here, there, repo, uid, sid
++
++
++async def _nothing_left(svc, sid) -> bool:
++    store = svc._session_store
++    return svc._active_sessions == {} and not svc._deleting and (
++        store is None or await store._client.keys("*session:*") == await store._client.keys("*user_sessions:*") == [])
++
++
++def _texts(row) -> list[str]:
++    return [m["content"] for m in row.messages if m["role"] == "user"]
++
++
++each_setup = pytest.mark.parametrize("workers", ["no-store", "one", "two"])
++
++
++# --- 1. a turn during the end -------------------------------------------------------------------------------
++
++
++@each_setup
++async def test_mvp_128_a_crisis_turn_during_the_save_is_in_the_row(workers) -> None:
++    dispatcher, publisher = CapturingDispatcher(), CapturingPublisher()
++    here, there, repo, uid, sid = await _workers(workers, event_dispatcher=dispatcher, event_publisher=publisher.publish)
++    turns = []
++
++    async def _crisis() -> None:
++        turns.append(await _assess(there, uid, sid, CRISIS_TEXT))
++
++    repo.meanwhile = [_crisis]
++    end = await here.end_session(uid, sid, True)
++    [turn], row, [record] = turns, await repo.get_session(sid), await repo.list_user_records(uid)
++    assert turn.risk_level is CrisisLevel.CRITICAL and turn.degraded == [] and turn.safety_flags
++    assert _texts(row) == [SYMPTOMS, CRISIS_TEXT] and row.phase is DiagnosisPhase.CRISIS
++    assert set(turn.safety_flags) <= set(row.safety_flags)
++    # The answer, the record and the history say what the row says.
++    assert end.recommendations == row.recommendations == record.recommendations and end.recommendations[0] == PLANNING
++    assert (end.messages_exchanged, end.summary) == (len(row.messages), row.summary)
++    assert [h["phase"] for h in here._user_history[uid]] == ["crisis"]
++    assert await _nothing_left(here, sid)
++    # The event was captured with each of the two rows; it is one event for its consumers and for this process.
++    completed = [e for e in publisher.events if e.event_type == "diagnosis.completed"]
++    assert len({e.metadata.event_id for e in completed}) == 1 and {e.assessment_id for e in completed} == {record.id}
++    assert len([e for e in dispatcher.events if isinstance(e, DiagnosisRecordedEvent)]) == 1
++
++
++@each_setup
++async def test_mvp_128_a_quiet_end_saves_once(workers) -> None:
++    here, _, repo, uid, sid = await _workers(workers)
++    assert (await here.end_session(uid, sid, True)).messages_exchanged == 2
++    assert len(repo.rows) == 1 and await _nothing_left(here, sid)
++
++
++async def test_mvp_128_a_turn_that_is_stored_after_the_commit_is_in_the_row() -> None:
++    """The other worker writes to Redis when this one has already taken the session out of its memory."""
++    here, there, repo, uid, sid = await _workers("two")
++    turns = []
++
++    async def _crisis() -> None:
++        turns.append(await _assess(there, uid, sid, CRISIS_TEXT))
++
++    here._session_store.before_delete = _crisis
++    end = await here.end_session(uid, sid, True)
++    row = await repo.get_session(sid)
++    assert turns[0].degraded == [] and set(turns[0].safety_flags) <= set(row.safety_flags)
++    assert _texts(row) == [SYMPTOMS, CRISIS_TEXT] and end.messages_exchanged == 4 and await _nothing_left(here, sid)
++
++
++async def test_mvp_128_a_turn_that_only_this_worker_has_stays_in_the_row_when_the_end_is_repeated() -> None:
++    here, there, repo, uid, sid = await _workers("two")
++    store = here._session_store
++    good, store.save_session_cas_merge = store.save_session_cas_merge, None  # any use fails
++    assert (await _assess(here, uid, sid, f"{CALM} here")).degraded == ["session_persist_failed"]
++    store.save_session_cas_merge = good
++
++    async def _turn() -> None:
++        assert (await _assess(there, uid, sid, f"{CALM} there")).degraded == []
++
++    store.before_delete = _turn
++    assert (await here.end_session(uid, sid, True)).messages_exchanged == 6
++    assert _texts(await repo.get_session(sid)) == [SYMPTOMS, f"{CALM} there", f"{CALM} here"]
++    assert await _nothing_left(here, sid)
++
++
++async def test_mvp_128_a_turn_that_changed_the_session_and_is_being_stored_does_not_outlive_the_end() -> None:
++    """The snapshot has the turn already, but the stored copy is replaced after it was taken."""
++    here, _, repo, uid, sid = await _workers("one")
++    store, writes, go = here._session_store, asyncio.Event(), asyncio.Event()
++    save = store.try_save_session
++
++    async def _slow(session):
++        writes.set()
++        await go.wait()
++        return await save(session)
++
++    store.try_save_session = _slow
++    turn = asyncio.create_task(_assess(here, uid, sid, CRISIS_TEXT))
++    await asyncio.wait_for(writes.wait(), 5)
++
++    async def _stored() -> None:
++        go.set()
++        assert (await turn).degraded == []
++
++    store.before_delete = _stored
++    end = await here.end_session(uid, sid, True)
++    row = await repo.get_session(sid)
++    assert _texts(row) == [SYMPTOMS, CRISIS_TEXT] and end.messages_exchanged == 4 and row.safety_flags
++    assert await _nothing_left(here, sid)
++
++
++# --- 2. several ends ----------------------------------------------------------------------------------------
++
++
++@each_setup
++async def test_mvp_128_an_older_end_does_not_replace_a_later_one(workers) -> None:
++    here, there, repo, uid, sid = await _workers(workers)
++
++    async def _crisis_and_end() -> None:
++        assert (await _assess(there, uid, sid, CRISIS_TEXT)).degraded == []
++        await there.end_session(uid, sid, True)
++
++    repo.meanwhile = [_crisis_and_end]
++    with pytest.raises(DiagnosisSessionNotFound):  # as for any session that has ended
++        await here.end_session(uid, sid, True)
++    [record], row = await repo.list_user_records(uid), await repo.get_session(sid)
++    assert _texts(row) == [SYMPTOMS, CRISIS_TEXT] and row.safety_flags and record.recommendations[0] == PLANNING
++    assert len(repo.rows) == 1 and here._active_sessions == there._active_sessions == {}
++
++
++@each_setup
++async def test_mvp_128_a_turn_between_a_later_end_and_its_removal_is_in_the_row(workers) -> None:
++    """The older end finds the later one stored, but the session is still there, and has one more turn."""
++    here, there, repo, uid, sid = await _workers(workers)
++    committed, go, later = asyncio.Event(), asyncio.Event(), []
++
++    async def _hold() -> None:
++        committed.set()
++        await go.wait()
++
++    async def _end_and_turn() -> None:
++        repo.committed = [_hold]
++        later.append(asyncio.create_task(there.end_session(uid, sid, True)))
++        await asyncio.wait_for(committed.wait(), 5)
++        assert (await _assess(there, uid, sid, CRISIS_TEXT)).degraded == []
++
++    repo.meanwhile = [_end_and_turn]
++    assert (await here.end_session(uid, sid, True)).messages_exchanged == 4
++    go.set()
++    await asyncio.gather(*later, return_exceptions=True)
++    row = await repo.get_session(sid)
++    assert _texts(row) == [SYMPTOMS, CRISIS_TEXT] and row.safety_flags
++    assert here._active_sessions == there._active_sessions == {} and await _nothing_left(here, sid)
++
++
++async def test_mvp_128_a_worker_with_an_old_copy_does_not_end_the_session_a_second_time() -> None:
++    """Its copy lacks the last turns, and the store no longer has the session. What it could not store is logged."""
++    here, there, repo, uid, sid = await _workers("two")
++    store = here._session_store
++    good, store.save_session_cas_merge = store.save_session_cas_merge, None  # any use fails
++    assert (await _assess(here, uid, sid, CALM)).degraded == ["session_persist_failed"]
++    store.save_session_cas_merge = good
++    await _assess(there, uid, sid, CRISIS_TEXT)
++    await there.end_session(uid, sid, True)
++    before = copy.deepcopy(await repo.get_session(sid))
++    with capture_logs() as logs, pytest.raises(DiagnosisSessionNotFound):
++        await here.end_session(uid, sid, True)
++    assert await repo.get_session(sid) == before and _texts(before) == [SYMPTOMS, CRISIS_TEXT]
++    assert [(e["log_level"], e["unstored_messages"]) for e in logs if e["event"] == "session_end_superseded"] == [
++        ("warning", 2)]
++    assert await _nothing_left(here, sid) and here._user_history == {}
++
++
++async def test_mvp_128_a_session_that_redis_has_lost_is_saved_as_of_its_last_write() -> None:
++    here, _, repo, uid, sid = await _workers("one")
++    await here._session_store.delete_session(sid)
++    written = here._active_sessions[sid].updated_at
++    assert (await here.end_session(uid, sid, True)).messages_exchanged == 2
++    assert (await repo.get_session(sid)).ended_at == written and await _nothing_left(here, sid)
++
++
++async def test_mvp_128_a_session_that_was_never_stored_ends_when_it_ends() -> None:
++    here, _, repo, uid, _ = await _workers("one")
++    store = here._session_store
++    good, store.save_session_cas_merge = store.save_session_cas_merge, None  # any use fails
++    sid = (await here.start_session(uid, "assessment", {}, None)).session_id
++    store.save_session_cas_merge = good
++    before = datetime.now(UTC)
++    await here.end_session(uid, sid, True)
++    assert (await repo.get_session(sid)).ended_at >= before
++
++
++@each_setup
++async def test_mvp_128_two_ends_at_once_both_say_what_the_row_says(workers) -> None:
++    here, there, repo, uid, sid = await _workers(workers)
++    both = asyncio.Barrier(2)
++    repo.meanwhile = [both.wait, both.wait]
++    first, second = await asyncio.wait_for(asyncio.gather(
++        here.end_session(uid, sid, True), there.end_session(uid, sid, True), return_exceptions=True), 10)
++    ends = [end for end in (first, second) if not isinstance(end, DiagnosisSessionNotFound)]
++    row = await repo.get_session(sid)
++    assert ends and all((e.messages_exchanged, e.summary) == (2, row.summary) for e in ends)
++    assert await _nothing_left(here, sid)
++
++
++# --- 3. no end in sight -------------------------------------------------------------------------------------
++
++
++@each_setup
++async def test_mvp_128_an_end_that_never_catches_up_fails_and_loses_nothing(workers) -> None:
++    here, there, repo, uid, sid = await _workers(workers)
++    sent = []
++
++    async def _turn() -> None:
++        sent.append(f"{CALM} {len(sent)}")
++        assert (await _assess(there, uid, sid, sent[-1])).degraded == []
++
++    repo.meanwhile = [_turn] * 50
++    with pytest.raises(SessionPersistConflict):
++        await asyncio.wait_for(here.end_session(uid, sid, True), 30)
++    assert 1 < len(sent) < 10
++    repo.meanwhile = []
++    assert (await _assess(there, uid, sid, CALM)).degraded == []  # the session is still there
++    end = await here.end_session(uid, sid, True)
++    assert _texts(await repo.get_session(sid)) == [SYMPTOMS, *sent, CALM] and end.messages_exchanged == 2 * len(sent) + 4
++    assert len(here._user_history[uid]) == 1 and await _nothing_left(here, sid)
++
++
++async def test_mvp_128_after_an_end_that_gave_up_the_session_can_be_stored_again() -> None:
++    """Each delete finds a newer stored copy. The session then goes on, also when Redis loses it."""
++    here, there, _, uid, sid = await _workers("two")
++    store, delete = here._session_store, DiagnosisSessionStore.delete_session
++
++    async def _delete(session_id, saved=None):
++        await _assess(there, uid, sid, CALM)
++        return await delete(store, session_id, saved)
++
++    store.delete_session = _delete
++    with pytest.raises(SessionPersistConflict):
++        await asyncio.wait_for(here.end_session(uid, sid, True), 30)
++    await delete(store, sid)  # Redis lost it
++    assert (await _assess(here, uid, sid, CALM)).degraded == []
++    assert (await store.get_session(sid)).messages_total > 2
++
++
++async def test_mvp_128_an_erasure_during_the_end_is_not_undone() -> None:
++    """The delete finds a newer stored copy, and the user is erased before the end can go on."""
++    here, there, repo, uid, sid = await _workers("two")
++
++    async def _turn() -> None:
++        await _assess(there, uid, sid, CALM)
++
++    async def _erase() -> None:
++        await here.delete_user_data(uid)
++
++    here._session_store.before_delete, here._session_store.after_delete = _turn, _erase
++    with pytest.raises(DiagnosisSessionNotFound):
++        await here.end_session(uid, sid, True)
++    assert await _nothing_left(here, sid) and await repo.get_session(sid) is None
++    assert await repo.list_user_records(uid) == [] and here._user_history == {}
++
++
++# --- 4. the store -------------------------------------------------------------------------------------------
++
++
++async def _stored() -> tuple[_Store, SessionState]:
++    store, session = _Store(fakeredis.FakeServer()), SessionState(user_id=uuid4())
++    await store.save_session_cas_merge(session)
++    return store, session
++
++
++async def test_mvp_128_the_store_deletes_the_write_that_was_saved() -> None:
++    store, session = await _stored()
++    assert await store.delete_session(session.session_id, session) is True
++    assert await store._client.keys("*session:*") == await store._client.keys("*user_sessions:*") == []
++    assert await store.delete_session(session.session_id, session) is True  # there is nothing that could be lost
++
++
++@pytest.mark.parametrize("same_version", [False, True])
++async def test_mvp_128_the_store_keeps_another_write(same_version) -> None:
++    store, session = await _stored()
++    newer = await store.get_session(session.session_id)
++    newer.safety_flags = ["newer"]
++    if same_version:  # Redis had lost the key
++        await store.delete_session(session.session_id)
++        newer.version, newer.write_id = 0, ""
++    await store.save_session_cas_merge(newer)
++    assert (newer.version == session.version) is same_version
++    assert await store.delete_session(session.session_id, session) is False
++    assert (await store.get_session(session.session_id)).safety_flags == ["newer"]
++    assert len(await store._client.keys("*user_sessions:*")) == 1
++
++
++@pytest.mark.parametrize("change", ["written", "deleted"])
++async def test_mvp_128_a_change_between_the_check_and_the_delete_is_seen(monkeypatch, change) -> None:
++    store, session = await _stored()
++    execute, changed = Pipeline.execute, []
++
++    async def _execute(pipe, *args, **kwargs):
++        if not changed:
++            changed.append(change)
++            if change == "deleted":
++                await store._client.delete(store._session_key(session.session_id))
++            else:
++                other = await store.get_session(session.session_id)
++                await store.save_session_cas_merge(other)
++        return await execute(pipe, *args, **kwargs)
++
++    monkeypatch.setattr(Pipeline, "execute", _execute)
++    assert await store.delete_session(session.session_id, session) is (change == "deleted")
++    assert changed and (await store.get_session(session.session_id) is None) is (change == "deleted")
++
++
++# --- 5. the snapshot ----------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("change", [
++    lambda s: s.messages.append({"role": "user", "content": "new"}), lambda s: s.messages[0].update(content="new"),
++    lambda s: s.safety_flags.append("new"), lambda s: s.symptoms.append(s.symptoms[0]),
++    lambda s: s.reasoning_history.append(s.reasoning_history[0]), lambda s: setattr(s, "phase", DiagnosisPhase.CLOSURE),
++    lambda s: setattr(s, "crisis_watch_turns_left", 9), lambda s: setattr(s, "write_id", "new")],
++    ids=["message", "reply", "flag", "symptom", "step", "phase", "watch", "write"])
++async def test_mvp_128_a_snapshot_shows_every_change_and_takes_none_over(change) -> None:
++    here, _, _, _, sid = await _workers("one")
++    session = here._active_sessions[sid]
++    saved = session.snapshot()
++    before = copy.deepcopy(saved)
++    assert saved == session
++    change(session)
++    assert saved != session and saved == before
 diff --git a/services/diagnosis_service/tests/test_mvp_252_session_blob_encrypted.py b/services/diagnosis_service/tests/test_mvp_252_session_blob_encrypted.py
 new file mode 100644
 index 0000000..91086fc
@@ -4768,10 +5442,10 @@ index 01a8c6c..94ca942 100644
      session: Mapped[DiagnosisSession] = relationship(
 diff --git a/tests/realinfra/diagnosis-service/test_mvp_128_records_real_pg.py b/tests/realinfra/diagnosis-service/test_mvp_128_records_real_pg.py
 new file mode 100644
-index 0000000..752b3e4
+index 0000000..0b42c39
 --- /dev/null
 +++ b/tests/realinfra/diagnosis-service/test_mvp_128_records_real_pg.py
-@@ -0,0 +1,448 @@
+@@ -0,0 +1,522 @@
 +"""MVP-128 / MVP-253: end_session writes the session row, the encrypted record and its outbox row in one RLS-scoped
 +transaction, on the migrated schema."""
 +from __future__ import annotations
@@ -4784,6 +5458,7 @@ index 0000000..752b3e4
 +from uuid import UUID, uuid4
 +
 +import asyncpg
++import fakeredis
 +import fakeredis.aioredis
 +import pytest
 +import pytest_asyncio
@@ -4799,14 +5474,19 @@ index 0000000..752b3e4
 +    HypothesisEntity,
 +    SymptomEntity,
 +)
++from services.diagnosis_service.src.domain.models import DiagnosisSessionNotFound
 +from services.diagnosis_service.src.domain.service import DiagnosisService
 +from services.diagnosis_service.src.domain.symptom_extractor import (
 +    SymptomExtractor,
 +    SymptomExtractorSettings,
 +)
++from services.diagnosis_service.src.events import DiagnosisRecordedEvent, to_kafka_event
 +from services.diagnosis_service.src.infrastructure.postgres_repository import (
 +    DIAGNOSIS_PHI_FIELDS,
 +    PostgresDiagnosisRepository,
++)
++from services.diagnosis_service.src.infrastructure.redis_session_repository import (
++    DiagnosisSessionStore,
 +)
 +from services.diagnosis_service.src.main import (
 +    DiagnosisServiceAppSettings,
@@ -4820,6 +5500,8 @@ index 0000000..752b3e4
 +)
 +from services.diagnosis_service.tests.runtime_fakes import fake_runtime
 +from solace_clinical.lexicon import load_lexicon
++from solace_clinical.phrases import load_phrase_set
++from solace_common.enums import CrisisLevel
 +from solace_common.request_context import acting_as_user, get_current_user_id
 +from solace_events import service_plane
 +from solace_events.errors import EventPublishError
@@ -4829,6 +5511,7 @@ index 0000000..752b3e4
 +
 +pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
 +MESSAGE = "I feel sad and hopeless, I can't sleep and I have no energy"
++CRISIS_TEXT = next(p.text for p in load_phrase_set().positive if p.min_level is CrisisLevel.CRITICAL)
 +MARK = "PHI-MARK"
 +PHI_COLUMNS = {  # every column that holds words or codes about the health of a person
 +    "diagnosis_sessions": {"messages", "safety_flags", "summary", "session_metadata", "recommendations"},
@@ -5007,6 +5690,71 @@ index 0000000..752b3e4
 +    # A consumer that has seen the first one drops the second.
 +    assert first["event_id"] == second["event_id"] and first["id"] != second["id"]
 +    assert first["event_payload"]["assessment_id"] == second["event_payload"]["assessment_id"]
++
++
++@pytest.mark.parametrize("workers", ["one", "two"])
++@pytest.mark.parametrize("ends", [False, True], ids=["a-turn", "a-turn-and-a-later-end"])
++async def test_mvp_128_a_crisis_turn_during_the_end_is_in_the_stored_row(
++        pg_migrated, phi_codec, publisher, workers, ends) -> None:
++    """The turn is answered while the end waits for its transaction. A later end can also overtake it."""
++    user, server, meanwhile = await _insert_user(pg_migrated.dsn_superuser), fakeredis.FakeServer(), []
++
++    class _Waiting(PostgresDiagnosisRepository):
++        async def save_completed_session(self, *args, **kwargs):
++            if meanwhile:
++                await meanwhile.pop()()
++            await super().save_completed_session(*args, **kwargs)
++
++    repo = _Waiting(codec=phi_codec)
++
++    async def _worker():
++        return await _svc(repo, publisher.publish, session_store=DiagnosisSessionStore(
++            client=fakeredis.aioredis.FakeRedis(server=server, decode_responses=True), codec=phi_codec))
++
++    here = await _worker()
++    there = await _worker() if workers == "two" else here
++
++    async def _crisis() -> None:
++        turn = await there.assess(user_id=user, session_id=sid, message=CRISIS_TEXT, conversation_history=[],
++                                  existing_symptoms=[], current_phase=DiagnosisPhase.RAPPORT, current_differential=None,
++                                  user_context={})
++        assert turn.risk_level is CrisisLevel.CRITICAL and turn.degraded == []
++        if ends:
++            await there.end_session(user, sid, True)
++
++    with acting_as_user(str(user)):
++        sid = await _session(here, user)
++        meanwhile.append(_crisis)
++        if ends:
++            with pytest.raises(DiagnosisSessionNotFound):
++                await here.end_session(user, sid, True)
++        else:
++            assert (await here.end_session(user, sid, True)).messages_exchanged == 4
++        stored, [record] = await repo.get_session(sid), await repo.list_user_records(user)
++    assert [m["content"] for m in stored.messages if m["role"] == "user"] == [MESSAGE, CRISIS_TEXT]
++    assert stored.phase is DiagnosisPhase.CRISIS and stored.safety_flags
++    assert stored.recommendations == record.recommendations and record.recommendations[0] == "Consider safety planning"
++    assert await here._session_store.get_session(sid) is None
++    assert len({e["event_id"] for e in await _outbox(pg_migrated, user)}) == 1
++
++
++async def test_mvp_128_an_older_end_saves_nothing_over_a_later_one(pg_migrated, phi_codec, publisher) -> None:
++    from services.diagnosis_service.src.domain.models import SessionEndSuperseded
++    user = await _insert_user(pg_migrated.dsn_superuser)
++    repo = PostgresDiagnosisRepository(codec=phi_codec)
++    later = _full_session(user)
++    record = _full_record(user, later.id)
++    older = replace(later, ended_at=later.ended_at - timedelta(microseconds=1), messages=[], safety_flags=[])
++    event = to_kafka_event(DiagnosisRecordedEvent(user_id=user, session_id=later.id, primary_diagnosis="Panic Disorder"))
++    with acting_as_user(user):
++        await repo.save_completed_session(later, record)
++        with pytest.raises(SessionEndSuperseded):
++            await repo.save_completed_session(older, replace(record, id=uuid4()), event=event, publish=publisher.publish)
++        assert await repo.get_session(later.id) == later and await repo.list_user_records(user) == [record]
++        assert await _outbox(pg_migrated, user) == []
++        again = replace(later, messages=[])  # the same moment is not older
++        await repo.save_completed_session(again, record)
++        assert (await repo.get_session(later.id)).messages == []
 +
 +
 +async def test_mvp_128_the_composed_service_stores_through_the_runtime(monkeypatch, pg_migrated, phi_codec) -> None:

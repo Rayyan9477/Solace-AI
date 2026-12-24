@@ -9820,14 +9820,14 @@ index 0000000..869ab8a
 +    assert stored["user_id"] == str(record.user_id)
 diff --git a/services/memory_service/tests/test_mvp_091_memory_phi_audit.py b/services/memory_service/tests/test_mvp_091_memory_phi_audit.py
 new file mode 100644
-index 0000000..7e8f6dc
+index 0000000..6429438
 --- /dev/null
 +++ b/services/memory_service/tests/test_mvp_091_memory_phi_audit.py
-@@ -0,0 +1,322 @@
+@@ -0,0 +1,324 @@
 +"""Supports MVP-091: memory PHI reads and writes are audited (WS-17.14)."""
 +from __future__ import annotations
 +
-+from uuid import uuid4
++from uuid import UUID, uuid4
 +
 +import httpx
 +import pytest
@@ -10137,11 +10137,13 @@ index 0000000..7e8f6dc
 +    assert FREE_TEXT not in repr(rows)
 +
 +
-+@pytest.mark.parametrize("not_an_id", ["{%s", "uuid:%s", "%s}}_"], ids=["one-brace", "prefix", "tail"])
++@pytest.mark.parametrize("not_an_id", ["{%s", "uuid:%s", "%s}"], ids=["one-brace", "prefix", "tail"])
 +def test_ws09_f4_a_path_the_route_refuses_names_nobody(memory_api, rows, not_an_id) -> None:
 +    """``UUID()`` reads a person into such a text; the route's parser does not."""
-+    caller = str(uuid4())
-+    assert memory_api(caller).get(f"{BASE}/profile/{not_an_id % uuid4()}").status_code == 422
++    caller, patient = str(uuid4()), uuid4()
++    text = not_an_id % patient
++    assert UUID(text) == patient  # else the case would pass with UUID() as the reader too
++    assert memory_api(caller).get(f"{BASE}/profile/{text}").status_code == 422
 +    [(_event, kwargs)] = rows
 +    writer = AuditWriter("memory-service", None, AuditKeyring.from_keys("synthetic-key-" + "a" * 32))
 +    stored = writer._prepare(_event, **kwargs)

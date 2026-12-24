@@ -1,3 +1,65 @@
+diff --git a/docs/mvp/exec-state/reports/WS-09.F4-report.md b/docs/mvp/exec-state/reports/WS-09.F4-report.md
+new file mode 100644
+index 0000000..c189839
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-09.F4-report.md
+@@ -0,0 +1,56 @@
++# WS-09.F4 report: shared PHI audit dependency
++
++Base tree `26a3266fd63db06332a4132f5b1b2acaa1940fe6`.
++
++## Built
++- `audit_phi_access(..., event_type=None)`: only PHI_READ / PHI_WRITE / PHI_DELETE, else `ValueError` when the route is built.
++- New sibling `audit_phi_service_access(resource_type, *, subject, event_type=None)` for service-token routes; same row as
++  personality's old copy, which is removed.
++- New `route_uuid()` (Pydantic's UUID parser). A subject the writer cannot take but a route accepts (`urn:uuid:`, `{...}`)
++  is rewritten, so every adopter gets it without change.
++- Memory `/retrieve` and `/context` record PHI_READ. Memory's path fallback uses `route_uuid`: `UUID()` named a person for
++  texts the route refuses (`{<id>`, `uuid:<id>`).
++
++## Files
++- `src/solace_security/audit_runtime.py`, `services/memory_service/src/api.py`, `services/personality_service/src/api.py`
++- `services/memory_service/tests/test_mvp_091_memory_phi_audit.py` (new cases; the expected event of the existing
++  every-route test is PHI_READ for context and retrieve, as brief point 4 requires)
++- New: `tests/solace_security/test_ws09_f4_audit_access.py`, `tests/realinfra/phi-codec-audit-llm/test_ws09_f4_audit_access_pg.py`,
++  `services/user-service/tests/test_ws09_f4_audit_subject.py`
++- user-service `src` unchanged: no wrong subject or type found.
++
++## RED (before the change)
++- shared: `34 failed, 2 passed` (no `event_type`, no `audit_phi_service_access`, urn/braces lost).
++- memory: `6 failed, 110 passed` (context/retrieve recorded phi_write; `{<id>` and `uuid:<id>` named a person).
++- Postgres, on a scratch copy with the base sources: `TypeError: audit_phi_access() got an unexpected keyword argument 'event_type'`.
++- user-service: `5 passed` at once. A characterization: `{user_id:uuid}` takes canonical, upper and hex only; urn and
++  braces are 404 with no row.
++
++## GREEN and regression
++- New shared 36, shared MVP-091 72, memory audit 116, personality F1 132, user-service 5, Postgres 1 passed.
++- tests/solace_security 5225 passed; personality 756; memory 2503; user-service 1889;
++  conformance + audit wiring 65 passed, 1 skipped; contracts 129 passed, 8 xfailed.
++
++## Routes with a wrong event type
++- memory `/retrieve`, `/context`: fixed.
++- personality `/style`, `/adapt`: reads by POST, still recorded as PHI_WRITE (see ruling 1). `/detect` and
++  `/profile/update` do write.
++- user-service: none. (`GET /users/me/preferences` stores defaults when there are none; recorded as a read.)
++
++## Proposed rulings
++1. Leave personality `/style` and `/adapt` as PHI_WRITE - the brief asks to keep "the same row as today" and to list wrong
++   types; their tests assert PHI_WRITE - cost if wrong: two reads stay recorded as writes (one line each to change).
++2. The dependency rewrites only spellings the writer cannot take; other values go on as the callable returned them -
++   existing tests assert that, and the writer stores no non-id - cost if wrong: `audit()` receives a non-id text that it
++   then drops.
++3. A sibling dependency rather than an option for service principals - the two take different FastAPI principals -
++   cost if wrong: a rename.
++
++## Hand-offs
++- Follow-up: personality `/style`, `/adapt` to PHI_READ (`event_type` on a second service dependency).
++- `PUT /api/v1/users/me` and `PUT /api/v1/users/me/preferences` carry no `audit_phi_access`; I saw no audit call for them
++  in `api.py` or `domain/service.py`. Outside this task; owner of user-service to check.
++
++## Not verified
++- No full stack and no run of the real services against the trail; strict mode not exercised.
++- The Postgres case uses its own app and routes, not a service's router.
 diff --git a/services/memory_service/src/api.py b/services/memory_service/src/api.py
 index 26f9e37..edba7f3 100644
 --- a/services/memory_service/src/api.py
@@ -66,9 +128,18 @@ index 26f9e37..edba7f3 100644
      request: ContextAssemblyRequest,
      current_user: AuthenticatedUser = Depends(get_current_user),
 diff --git a/services/memory_service/tests/test_mvp_091_memory_phi_audit.py b/services/memory_service/tests/test_mvp_091_memory_phi_audit.py
-index 53da805..7e8f6dc 100644
+index 53da805..6429438 100644
 --- a/services/memory_service/tests/test_mvp_091_memory_phi_audit.py
 +++ b/services/memory_service/tests/test_mvp_091_memory_phi_audit.py
+@@ -1,7 +1,7 @@
+ """Supports MVP-091: memory PHI reads and writes are audited (WS-17.14)."""
+ from __future__ import annotations
+ 
+-from uuid import uuid4
++from uuid import UUID, uuid4
+ 
+ import httpx
+ import pytest
 @@ -25,12 +25,14 @@ from solace_clinical import LEXICON_VERSION, ScreenResult
  from solace_common.enums import CrisisLevel
  from solace_security import middleware as mw
@@ -93,7 +164,7 @@ index 53da805..7e8f6dc 100644
      assert kwargs == {
          "actor_id": user_id, "actor_type": "user", "action": f"{method} {template}",
          "outcome": AuditOutcome.SUCCESS, "resource_type": "memory", "subject_user_id": user_id,
-@@ -293,3 +295,28 @@ def test_supports_mvp_091_no_row_holds_the_text_of_a_request(memory_api, rows, p
+@@ -293,3 +295,30 @@ def test_supports_mvp_091_no_row_holds_the_text_of_a_request(memory_api, rows, p
      assert FREE_TEXT not in repr(rows)
      if "session_id" in extra:
          assert extra["session_id"] not in repr(rows)
@@ -113,11 +184,13 @@ index 53da805..7e8f6dc 100644
 +    assert FREE_TEXT not in repr(rows)
 +
 +
-+@pytest.mark.parametrize("not_an_id", ["{%s", "uuid:%s", "%s}}_"], ids=["one-brace", "prefix", "tail"])
++@pytest.mark.parametrize("not_an_id", ["{%s", "uuid:%s", "%s}"], ids=["one-brace", "prefix", "tail"])
 +def test_ws09_f4_a_path_the_route_refuses_names_nobody(memory_api, rows, not_an_id) -> None:
 +    """``UUID()`` reads a person into such a text; the route's parser does not."""
-+    caller = str(uuid4())
-+    assert memory_api(caller).get(f"{BASE}/profile/{not_an_id % uuid4()}").status_code == 422
++    caller, patient = str(uuid4()), uuid4()
++    text = not_an_id % patient
++    assert UUID(text) == patient  # else the case would pass with UUID() as the reader too
++    assert memory_api(caller).get(f"{BASE}/profile/{text}").status_code == 422
 +    [(_event, kwargs)] = rows
 +    writer = AuditWriter("memory-service", None, AuditKeyring.from_keys("synthetic-key-" + "a" * 32))
 +    stored = writer._prepare(_event, **kwargs)

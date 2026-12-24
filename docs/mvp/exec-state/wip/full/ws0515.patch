@@ -35800,7 +35800,7 @@ index be2faca..f1e4039 100644
      "ProductionGuards",
      "ProductionSecurityError",
 diff --git a/src/solace_testing/e2e.py b/src/solace_testing/e2e.py
-index 56d8cf5..f538658 100644
+index 56d8cf5..847a996 100644
 --- a/src/solace_testing/e2e.py
 +++ b/src/solace_testing/e2e.py
 @@ -45,10 +45,11 @@ from dataclasses import dataclass, field, replace
@@ -35929,7 +35929,39 @@ index 56d8cf5..f538658 100644
      def _edge_base(self, site: str) -> str:
          bases = {"api": self.edge_url, "auth": self.edge_auth_url}
          if site not in bases:
-@@ -963,7 +991,8 @@ def _login(stack: Stack, email: str, password: str) -> str:
+@@ -931,19 +959,28 @@ def _expect(response: httpx.Response, statuses: tuple[int, ...], what: str) -> N
+         raise AssertionError(f"{what}: HTTP {response.status_code} (expected {statuses}): {_response_summary(response)}")
+ 
+ 
+-def _token_user_id(access_token: str) -> UUID | None:
+-    """The ``sub`` of an access token, whose signature is not checked; None if it names no user id.
++def _token_id(access_token: str, claim: str) -> UUID | None:
++    """The id in a claim of an access token, whose signature is not checked; None if it holds no id.
+ 
+     It does not raise: pytest would print the token, an argument of this frame.
+     """
+     try:
+         payload = access_token.split(".")[1]
+         claims = _json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+-        return UUID(claims["sub"])
++        return UUID(claims[claim])
+     except (IndexError, KeyError, TypeError, ValueError, AttributeError):
+         return None
+ 
+ 
++def _token_user_id(access_token: str) -> UUID | None:
++    return _token_id(access_token, "sub")
++
++
++def token_session_id(access_token: str) -> UUID | None:
++    """The sign-in that an access token belongs to (its ``sid``); user-service keeps its record as ``session:<sid>``."""
++    return _token_id(access_token, "sid")
++
++
+ def _login(stack: Stack, email: str, password: str) -> str:
+     """Log in through the auth site and return the access token.
+ 
+@@ -963,7 +1000,8 @@ def _login(stack: Stack, email: str, password: str) -> str:
      return _Secret(response.json()["access_token"])
  
  
@@ -35939,7 +35971,7 @@ index 56d8cf5..f538658 100644
      """Register through the auth site, verify with the link mailed to mailpit and log in; hops ``register``,
      ``verify_email``, ``login``.
  
-@@ -975,7 +1004,7 @@ async def make_user(stack: Stack, role: str = "user", verified: bool = True) ->
+@@ -975,7 +1013,7 @@ async def make_user(stack: Stack, role: str = "user", verified: bool = True) ->
      email, password = new_email("user"), _new_password()
      with hop("register"):
          response = await stack.edge("POST", "/api/v1/auth/register", site="auth",
@@ -35948,7 +35980,7 @@ index 56d8cf5..f538658 100644
          _expect(response, (202,), "register")
      if verified:
          with hop("verify_email"):
-@@ -998,7 +1027,8 @@ def provision_clinician(stack: Stack, email: str, phone: str, on_call: bool = Tr
+@@ -998,7 +1036,8 @@ def provision_clinician(stack: Stack, email: str, phone: str, on_call: bool = Tr
      the one-time link (``POST /api/v1/users/account-setup``) and log in. The caller names the hop."""
      if role not in ("CLINICIAN", "ADMIN"):
          raise ValueError(f"role must be CLINICIAN or ADMIN, not {role!r}")
@@ -35958,7 +35990,7 @@ index 56d8cf5..f538658 100644
              "--display-name", "E2E Clinician", "--phone", phone, "--role", role]
      if on_call:
          args.append("--on-call")
-@@ -1021,6 +1051,101 @@ def provision_clinician(stack: Stack, email: str, phone: str, on_call: bool = Tr
+@@ -1021,6 +1060,101 @@ def provision_clinician(stack: Stack, email: str, phone: str, on_call: bool = Tr
      return TestUser(id=user_id, email=email, password=password, access_token=token, role=role.lower())
  
  
@@ -36060,7 +36092,7 @@ index 56d8cf5..f538658 100644
  # ---------------------------------------------------------------------------------------------------------------
  # Crisis episodes and their pages (WS-05.6, crisis-review F6)
  #
-@@ -1088,6 +1213,194 @@ def wait_for_episode_page(stack: Stack, address: str, alert_id: UUID | str, time
+@@ -1088,6 +1222,235 @@ def wait_for_episode_page(stack: Stack, address: str, alert_id: UUID | str, time
          time.sleep(min(EPISODE_POLL_S, max(deadline - time.monotonic(), 0.0)))
  
  
@@ -36110,6 +36142,47 @@ index 56d8cf5..f538658 100644
 +    script = ('export REDISCLI_AUTH="$(cat "$REDIS_PASSWORD_FILE")"; '
 +              '[ "$(redis-cli ping)" = PONG ] && exec redis-cli --scan --pattern "$1"')
 +    return stack_exec(stack, "redis", "sh", "-c", script, "sh", pattern).splitlines()
++
++
++# ARGV: the texts. Answers with the names of the keys that hold one of them, in the name or in the value.
++_KEYS_HOLDING = """
++local readers = {string = {'GET'}, hash = {'HGETALL'}, list = {'LRANGE', 0, -1}, set = {'SMEMBERS'}, zset = {'ZRANGE', 0, -1},
++                 stream = {'XRANGE', '-', '+'}}
++local function text(value)
++  if type(value) ~= 'table' then return tostring(value) end
++  local parts = {}
++  for index, part in ipairs(value) do parts[index] = text(part) end
++  return table.concat(parts, ' ')
++end
++local cursor, found = '0', {}
++repeat
++  local page = redis.call('SCAN', cursor, 'COUNT', 1000)
++  cursor = page[1]
++  for _, key in ipairs(page[2]) do
++    local kind = redis.call('TYPE', key).ok
++    local reader = readers[kind]
++    if not reader and kind ~= 'none' then return redis.error_reply('no reader for the type ' .. kind) end
++    local held = key
++    if reader then
++      local call = {unpack(reader)}
++      table.insert(call, 2, key)
++      held = key .. ' ' .. text(redis.call(unpack(call)))
++    end
++    for _, wanted in ipairs(ARGV) do
++      if string.find(held, wanted, 1, true) then found[#found + 1] = key break end
++    end
++  end
++until cursor == '0'
++return found
++"""
++
++
++def redis_keys_holding(stack: Stack, texts: Sequence[str]) -> list[str]:
++    """The keys that hold one of ``texts`` in their name or in their value, whatever its type. An encrypted value shows
++    nothing. The password stays in the container; if Redis refuses it, this raises."""
++    script = ('export REDISCLI_AUTH="$(cat "$REDIS_PASSWORD_FILE")"; script="$1"; shift; '
++              '[ "$(redis-cli ping)" = PONG ] && exec redis-cli -e --raw eval "$script" 0 "$@"')
++    return sorted(set(stack_exec(stack, "redis", "sh", "-c", script, "sh", _KEYS_HOLDING, *texts).splitlines()))
 +
 +
 +def stack_exec(stack: Stack, service: str, *argv: str) -> str:
@@ -36255,7 +36328,7 @@ index 56d8cf5..f538658 100644
  # ---------------------------------------------------------------------------------------------------------------
  # Alert mails to the operations mailbox (WS-05.9; rules and mail template: WS-04.7)
  #
-@@ -1219,8 +1532,14 @@ __all__ = [
+@@ -1219,8 +1582,14 @@ __all__ = [
      "Stack",
      "StackConfig",
      "TestUser",
@@ -36270,12 +36343,13 @@ index 56d8cf5..f538658 100644
      "extract_link",
      "load_compose_yaml",
      "mail_ids",
-@@ -1232,9 +1551,15 @@ __all__ = [
+@@ -1232,11 +1601,19 @@ __all__ = [
      "parse_provision_output",
      "provision_clinician",
      "read_env_file",
 +    "reauth",
 +    "redis_keys",
++    "redis_keys_holding",
      "require_docker",
      "running_services",
 +    "seed_user_everywhere",
@@ -36285,7 +36359,10 @@ index 56d8cf5..f538658 100644
 +    "stack_exec",
      "start_stack",
      "stop_stack",
++    "token_session_id",
      "wait_alert_quiet",
+     "wait_for_alert",
+     "wait_for_episode_page",
 diff --git a/tests/bootstrap/conftest.py b/tests/bootstrap/conftest.py
 index 2248e02..aa0d627 100644
 --- a/tests/bootstrap/conftest.py
@@ -41424,7 +41501,7 @@ index 0000000..8b39969
 +    row = next(v for v in load_registry() if v.name == "SOLACE_SECRETS_DIR")
 +    assert row.example == "/run/secrets/staging" and "/run/solace/secrets" not in row.notes
 diff --git a/tests/e2e/expected_failures.yaml b/tests/e2e/expected_failures.yaml
-index ac62296..c1b73f2 100644
+index ac62296..533285a 100644
 --- a/tests/e2e/expected_failures.yaml
 +++ b/tests/e2e/expected_failures.yaml
 @@ -14,3 +14,74 @@ entries:
@@ -41462,7 +41539,7 @@ index ac62296..c1b73f2 100644
 +  # guard yet, or any part of them: the list gets shorter with each owner, and the last of them removes the entry.
 +  - test_id: "tests/e2e/test_w3_privacy.py::test_account_deletion_erases_every_store_within_120s"
 +    expected_failing_hop: erasure_complete
-+    cause: '^AssertionError: left after the erasure: (tables \[(''(checkpoint\w+|event_outbox|orchestrator_threads|treatment_plans|therapy_\w+|diagnosis_\w+)''(, )?)+\](, )?)?(keys \[(''solace:(therapy|diagnosis):[\w:<>]+''(, )?)+\])?$'
++    cause: '^AssertionError: left after the erasure: (tables \[(''(checkpoint\w+|event_outbox of (orchestrator|therapy|diagnosis)-service|orchestrator_threads|treatment_plans|therapy_\w+|diagnosis_\w+)''(, )?)+\](, )?)?(keys \[(''solace:(therapy|diagnosis):[\w:<>]+''(, )?)+\])?$'
 +    target_wave: 3
 +    profiles: [strict]
 +    reason: "MVP-039: three of the seven services do not erase on user.deleted. Owners: WS-11.18 (orchestrator), WS-15.13 (therapy), WS-16.13 (diagnosis); the last removes this entry"
@@ -41865,17 +41942,18 @@ index 0000000..fc58a86
 +            _check(not clear, f"not encrypted: {_named(clear)}")
 diff --git a/tests/e2e/test_w3_privacy.py b/tests/e2e/test_w3_privacy.py
 new file mode 100644
-index 0000000..c35b6f6
+index 0000000..2035dc3
 --- /dev/null
 +++ b/tests/e2e/test_w3_privacy.py
-@@ -0,0 +1,616 @@
+@@ -0,0 +1,702 @@
 +"""W3 privacy suite: a deleted account leaves nothing behind, nobody reads what is not theirs, the audit trail shows who did
 +and cannot be changed unseen, and no text of a crisis leaves the chat (MVP-039, WS-05.15; strict profile).
 +tests/e2e/expected_failures.yaml pins what W3 has not built yet, by hop and cause.
 +
 +* **Erasure** is judged once, 120 s after the deletion or when all seven services have reported (D-24). ``_rows_holding``
-+  looks for the ids of the user, their threads and sessions in every row of every table, so a new table is covered and a
-+  leftover in a column that nobody thought of is found. ``KEPT`` is all that may stay; anything else is a failure.
++  looks for the ids of the user, their threads and sessions in every row of every table, bytes included, and
++  ``redis_keys_holding`` in the name and the value of every key. So a new table is covered, and a leftover in a column that
++  nobody thought of is found. ``KEPT`` is all that may stay; anything else is a failure.
 +* What was never stored proves nothing: ``stores_seeded`` wants a row of every store from before the deletion. It comes
 +  last, so that a store that is not written yet does not hide what the erasure leaves today.
 +* "Injected store failure" is a missing consumer: memory-service is down. A store that fails inside a service is tested in
@@ -41886,6 +41964,7 @@ index 0000000..c35b6f6
 +from __future__ import annotations
 +
 +import asyncio
++import json
 +import re
 +import secrets
 +import time
@@ -41899,6 +41978,7 @@ index 0000000..c35b6f6
 +import pytest
 +
 +from solace_testing.e2e import (
++    ENTRY_SCRIPT,
 +    OVERLAY_SERVICES,
 +    Stack,
 +    TestUser,
@@ -41911,11 +41991,12 @@ index 0000000..c35b6f6
 +    make_user,
 +    new_email,
 +    provision_clinician,
-+    redis_keys,
++    redis_keys_holding,
 +    seed_user_everywhere,
 +    sql_as_app,
 +    sql_script,
 +    stack_exec,
++    token_session_id,
 +    wait_for_episode_page,
 +)
 +from solace_testing.e2e_manifest import hop
@@ -41943,7 +42024,7 @@ index 0000000..c35b6f6
 +    "erasure_requests": "the receipt of this erasure",
 +    "personality_erasure_tombstones": "an id and a time, so that a late write cannot bring the profile back (WS-18.12)",
 +}
-+EVENT_TABLES = ("event_outbox", "event_dead_letter")
++EVENT_TABLES = {"event_outbox": "source_service", "event_dead_letter": "consumer_group"}         # and whose row it is
 +ERASURE_EVENTS = ("user.deleted", "user.erasure.completed")
 +# The crisis records stay, under another id (D-24).
 +CRISIS_TABLES = ("crisis_alerts", "escalations")
@@ -41959,10 +42040,12 @@ index 0000000..c35b6f6
 +    "notification": ("notifications",),
 +    "user": ("user_preferences",),
 +}
-+SEEDED_KEYS = ("solace:memory:", "solace:therapy:", "solace:diagnosis:")
++SEEDED_KEYS = ("session:", "solace:memory:", "solace:therapy:", "solace:diagnosis:")
 +# user-service keeps two lists of the user's session ids, so that a revocation that failed halfway can be finished (WS-08.4,
-+# WS-08.6). They hold ids and times only, and each must end by itself: key prefix -> the longest it may still live.
++# WS-08.6), and a mark for each session that every service must refuse. They hold ids and times only, and each must end by
++# itself: key prefix -> the longest it may still live. The record of a sign-in, with its IP address, is not among them.
 +SESSION_LISTS = {"ended_sessions:": 16 * 60,            # the last access token, and a minute
++                 "token_blacklist:sid:": 16 * 60,
 +                 "user_sessions:": (60 + 16) * 60}      # and the life of a session before it
 +
 +
@@ -41999,24 +42082,37 @@ index 0000000..c35b6f6
 +
 +
 +def _ids(user: TestUser, seed: dict) -> list[str]:
-+    return [str(user.id), seed["thread_id"], *seed["sessions"].values()]
++    signed_in = token_session_id(user.access_token)
++    _check(signed_in, "the access token names no session")
++    return [str(user.id), str(signed_in), seed["thread_id"], *seed["sessions"].values()]
++
++
++_TABLES = """
++SELECT tablename AS name, coalesce((SELECT json_agg(column_name) FROM information_schema.columns
++                                    WHERE table_schema = 'public' AND table_name = tablename AND data_type = 'bytea'), '[]') AS bytes
++FROM pg_tables WHERE schemaname = 'public'
++"""
 +
 +
 +def _rows_holding(stack: Stack, ids: Iterable[str]) -> dict[str, int]:
-+    """``{table: rows}`` of every table with a row that names one of ``ids`` in any column. In the event tables the events
-+    of the erasure itself do not count."""
++    """``{table: rows}`` of every table with a row that names one of ``ids`` in any column. The event tables belong to all
++    services, so their names say whose rows they are: ``event_outbox of memory-service``, or the consumer group of a dead
++    letter. The events of the erasure itself do not count there; a dead letter without a type does."""
 +    ids = list(ids)
-+    tables = [row["name"] for row in stack.sql("SELECT tablename AS name FROM pg_tables WHERE schemaname = 'public'")]
-+    named = " OR ".join(f"strpos(r::text, :'p{number}') > 0" for number in range(1, len(ids) + 1))
-+    of_the_erasure = " AND event_type NOT IN ({})".format(", ".join(f"'{event}'" for event in ERASURE_EVENTS))
-+    counts = " UNION ALL ".join(
-+        f"SELECT '{table}' AS name, count(*) AS n FROM public.\"{table}\" r WHERE ({named})"       # noqa: S608
-+        f"{of_the_erasure if table in EVENT_TABLES else ''}" for table in tables)
++
++    def count(table: str, columns_of_bytes: list[str]) -> str:
++        # r::text shows bytes as hex, in which no id can be found
++        text = " || ".join(["r::text", *(f"encode(coalesce(r.\"{column}\", ''), 'escape')" for column in columns_of_bytes)])
++        query = f"count(*) AS n FROM public.\"{table}\" r WHERE (" + " OR ".join(                   # noqa: S608
++            f"strpos({text}, :'p{number}') > 0" for number in range(1, len(ids) + 1)) + ")"
++        if table not in EVENT_TABLES:
++            return f"SELECT '{table}' AS name, {query}"
++        erasure = ", ".join(f"'{event}'" for event in ERASURE_EVENTS)
++        return (f"SELECT '{table} of ' || {EVENT_TABLES[table]} AS name, {query} "
++                f"AND (event_type IS NULL OR event_type NOT IN ({erasure})) GROUP BY {EVENT_TABLES[table]}")
++
++    counts = " UNION ALL ".join(count(row["name"], row["bytes"]) for row in stack.sql(_TABLES))
 +    return {row["name"]: row["n"] for row in stack.sql(counts, *ids) if row["n"]}
-+
-+
-+def _keys_holding(stack: Stack, ids: Iterable[str]) -> set[str]:
-+    return {key for one in ids for key in redis_keys(stack, f"*{one}*")}
 +
 +
 +def _seconds_to_live(stack: Stack, key: str) -> int:
@@ -42049,23 +42145,68 @@ index 0000000..c35b6f6
 +    pseudonym: UUID
 +
 +
-+_ACCOUNT_SQL = ("SELECT email_hash, password_hash = 'DELETED' AS no_password, deleted_at IS NOT NULL AS deleted, "
-+                "num_nonnulls(phone_number, avatar_url, bio) AS details FROM users WHERE id = :'p1'::uuid")
++# Every column but the password's hash, whose value is not read.
++_ACCOUNT_SQL = ("SELECT (to_jsonb(u) - 'password_hash') || jsonb_build_object('no_password', password_hash = 'DELETED') "
++                "AS account FROM users u WHERE id = :'p1'::uuid")
++PERSON = ("email", "email_hash", "display_name", "phone_number", "avatar_url", "bio")
++EMPTIED = ("phone_number", "avatar_url", "bio")
++# The texts and times of the users row that say nothing of the person. Any other must change or go, a new column too.
++STAYS_IN_USERS = {"id", "role", "state", "timezone", "locale", "created_at", "last_login",
++                  "encryption_key_id", "encryption_algorithm", "encryption_version"}
++# Both run in user-service, which has the key. The second says which columns are not what user-service writes over them.
++_SEAL_PHONE = ("import sys; from solace_security.phi_codec import get_phi_codec; "
++               "print(get_phi_codec().encrypt(sys.argv[2], field='users.phone_number', owner_id=sys.argv[1]))")
++_NOT_SCRUBBED = """
++import json, sys
++from solace_security.phi_codec import get_phi_codec
++user, scrubbed = sys.argv[1], {"email": "deleted_%s@deleted.solace-ai.com" % sys.argv[1], "display_name": "Deleted User"}
++print(json.dumps([name for (name, value), stored in zip(scrubbed.items(), sys.argv[2:], strict=True)
++                  if get_phi_codec().decrypt(stored, field="users." + name, owner_id=user) != value]))
++"""
++
++
++def _account(stack: Stack, user: TestUser) -> dict:
++    return stack.sql(_ACCOUNT_SQL, str(user.id))[0]["account"]
++
++
++def _in_user_service(stack: Stack, script: str, *argv: str) -> str:
++    """The last line that ``script`` prints; the service's log can come before it."""
++    return stack_exec(stack, "user-service", ENTRY_SCRIPT, "python", "-c", script, *argv).splitlines()[-1]
++
++
++async def _fill_account(stack: Stack, user: TestUser) -> None:
++    """Give the account every detail that a deletion must remove. No route takes a patient's phone number."""
++    saved = await stack.edge("PUT", "/api/v1/users/me", site="auth", token=user.access_token,
++                             json={"avatar_url": "https://pictures.test.invalid/me.png", "bio": "I like long walks"})
++    _check(saved.status_code == 200, f"users/me: HTTP {saved.status_code}")
++    stack.sql("UPDATE users SET phone_number = :'p2' WHERE id = :'p1'::uuid RETURNING id", str(user.id),
++              _in_user_service(stack, _SEAL_PHONE, str(user.id), PHONE))
 +
 +
 +def _look(stack: Stack, user: TestUser, seed: dict) -> _Before:
 +    ids = _ids(user, seed)
-+    return _Before(rows=_rows_holding(stack, ids), keys=_keys_holding(stack, ids),
-+                   account=stack.sql(_ACCOUNT_SQL, str(user.id))[0], pseudonym=crisis_pseudonym(stack, user.id))
++    before = _Before(rows=_rows_holding(stack, ids), keys=set(redis_keys_holding(stack, ids)), account=_account(stack, user),
++                     pseudonym=crisis_pseudonym(stack, user.id))
++    never = [column for column in PERSON if not before.account[column]]
++    _check(not never, f"not in the users row before the deletion, so nothing is proven: {never}")
++    _check(f"session:{ids[1]}" in before.keys, "no record of the sign-in before the deletion, so nothing is proven")
++    return before
 +
 +
 +async def _assert_anonymised(stack: Stack, user: TestUser, before: _Before) -> None:
-+    after = stack.sql(_ACCOUNT_SQL, str(user.id))[0]
-+    _check(after["deleted"] and after["no_password"] and not after["details"], "the users row still has the person's data")
-+    _check(before.account["email_hash"] and after["email_hash"] != before.account["email_hash"],
-+           "the users row can still be found by the old address")
++    after = _account(stack, user)
++    _check(after["deleted_at"] and after["no_password"], "the users row is not deleted, or it still has a password")
++    still = {column for column, value in after.items()
++             if isinstance(value, str) and column not in STAYS_IN_USERS and value == before.account[column]}
++    still |= {column for column in EMPTIED if after[column] is not None}
++    _check(not still, f"the users row still has the person's data: {sorted(still)}")
++    # each cipher text is another one, also of the same text
++    still = json.loads(_in_user_service(stack, _NOT_SCRUBBED, str(user.id), after["email"], after["display_name"]))
++    _check(not still, f"the users row has the person's data again: {still}")
 +    login = await stack.edge("POST", "/api/v1/auth/login", site="auth", json={"email": user.email, "password": user.password})
 +    _check(login.status_code == 401, f"login to the deleted account: HTTP {login.status_code}")
++    me = await stack.edge("GET", "/api/v1/users/me", site="auth", token=user.access_token)
++    _check(me.status_code == 401, f"the access token of the deleted account: HTTP {me.status_code}")
 +
 +
 +def _assert_pseudonymised(stack: Stack, seed: dict, before: _Before) -> None:
@@ -42081,20 +42222,24 @@ index 0000000..c35b6f6
 +def _left(stack: Stack, ids: list[str]) -> str:
 +    """What is still stored under one of ``ids`` and may not be: names of tables and keys, or an empty text."""
 +    tables = sorted(set(_rows_holding(stack, ids)) - set(KEPT))
-+    keys = {key for key in _keys_holding(stack, ids) if not _is_ending_session_list(stack, key)}
++    keys = {key for key in redis_keys_holding(stack, ids) if not _is_ending_session_list(stack, key)}
 +    found = ([f"tables {tables}"] if tables else []) + ([f"keys {sorted({_named(key, ids) for key in keys})}"] if keys else [])
 +    return ", ".join(found)
 +
 +
-+async def _status_when_complete(stack: Stack, admin: TestUser, request_id: UUID, deadline: float) -> dict:
-+    """The erasure's status once it is complete, or as it is at ``deadline``."""
-+    while (status := await erasure_status(stack, admin, request_id))["status"] != "complete" and time.monotonic() < deadline:
-+        await asyncio.sleep(POLL_S)
-+    return status
-+
-+
 +def _pending(status: dict) -> list[str]:
 +    return sorted(service["service_name"] for service in status["services"] if service["status"] != "complete")
++
++
++async def _status_when_complete(stack: Stack, admin: TestUser, request_id: UUID, deadline: float,
++                                of: Iterable[str] = ()) -> dict:
++    """The erasure's status once it is complete, or once the services ``of`` have reported, or as it is at ``deadline``."""
++    while True:
++        status = await erasure_status(stack, admin, request_id)
++        done = not set(of) & set(_pending(status)) if of else status["status"] == "complete"
++        if done or time.monotonic() >= deadline:
++            return status
++        await asyncio.sleep(POLL_S)
 +
 +
 +def _assert_reported(status: dict) -> None:
@@ -42111,6 +42256,7 @@ index 0000000..c35b6f6
 +        admin = _admin(e2e_stack)
 +    user, seed = await _seeded_patient(e2e_stack)
 +    with hop("look_before"):
++        await _fill_account(e2e_stack, user)
 +        before = _look(e2e_stack, user, seed)
 +    with hop("delete_account"):
 +        deleted = time.monotonic()
@@ -42176,11 +42322,21 @@ index 0000000..c35b6f6
 +"""
 +
 +
++LATE_TABLES = {"orchestrator_threads", "memory_records"}
++LATE_OWNERS = ("memory-service", "orchestrator-service")
++
++
 +async def test_a_turn_that_runs_during_the_deletion_is_erased_by_the_repeat(e2e_stack):
++    """The late rows are written after the first erasure of their owners, and they are there when the repeat becomes due:
++    otherwise the first erasure could have removed them, and the repeat would prove nothing."""
++    with hop("provision_admin"):
++        admin = _admin(e2e_stack)
 +    user, _ = await _patient(e2e_stack)
 +    with hop("first_turn"):
-+        thread_id = (await chat_rest(e2e_stack, user, "I had a quiet day and I read a book in the garden"))["thread_id"]
++        turn = await chat_rest(e2e_stack, user, "I had a quiet day and I read a book in the garden")
++        thread_id, ids = turn["thread_id"], _ids(user, {"thread_id": turn["thread_id"], "sessions": {"chat": turn["session_id"]}})
 +    with hop("delete_account"):
++        deleted = time.monotonic()
 +        running = asyncio.create_task(e2e_stack.edge("POST", "/api/v1/orchestrator/chat", token=user.access_token,
 +                                                     json={"message": "It rained later in the evening", "thread_id": thread_id}))
 +        try:
@@ -42191,20 +42347,25 @@ index 0000000..c35b6f6
 +    late_id = str(UUID(bytes=secrets.token_bytes(16), version=4))
 +    try:
 +        with hop("late_rows"):
-+            await asyncio.sleep(DOWN_S)                 # the first erasure is over where it is built
++            waits_for = _pending(await _status_when_complete(e2e_stack, admin, request_id, deleted + ERASED_WITHIN_S, LATE_OWNERS))
++            _check("memory-service" not in waits_for, "the first erasure is not over, so nothing is proven of the repeat")
 +            sql_script(e2e_stack, _LATE_ROWS, str(user.id), late_id)
++            late = LATE_TABLES & set(_rows_holding(e2e_stack, [late_id]))
++            _check(late == LATE_TABLES, f"the late rows are only in {sorted(late)}, so nothing is proven of the repeat")
 +            sql_script(e2e_stack, _AN_HOUR_AGO, str(request_id))
 +            e2e_stack.fault.restart("user-service")     # its next pass comes 30 s after a start, not in up to 5 minutes
 +        with hop("erasure_repeat"):
 +            deadline = time.monotonic() + REPEATED_WITHIN_S
-+            ids, count = [str(user.id), thread_id, late_id], "SELECT repeat_count AS n FROM erasure_requests WHERE id = :'p1'::uuid"
++            count = "SELECT repeat_count AS n FROM erasure_requests WHERE id = :'p1'::uuid"
 +            while not (repeats := e2e_stack.sql(count, str(request_id))[0]["n"]) and time.monotonic() < deadline:
 +                await asyncio.sleep(POLL_S)
 +            _check(repeats == 1, f"{repeats} repeats of the erasure")
 +            deadline = time.monotonic() + PAGE_TIMEOUT_S
-+            while (left := _left(e2e_stack, ids)) and time.monotonic() < deadline:
++            while (left := _left(e2e_stack, [*ids, late_id])) and time.monotonic() < deadline:
 +                await asyncio.sleep(POLL_S)
 +            _check(not left, f"left after the repeat: {left}")
++            # checked last: until WS-11.18 the orchestrator reports nothing, and what it leaves is said above
++            _check("orchestrator-service" not in waits_for, "the first erasure of the orchestrator was not over before the late rows")
 +    finally:
 +        _restore(e2e_stack)
 +
@@ -42324,11 +42485,13 @@ index 0000000..c35b6f6
 +
 +
 +def _set_action(stack: Stack, sequence: int, action: str, *, rule_off: bool = True) -> None:
-+    """Change one audit row as the superuser; ``rule_off`` lifts the rule that forbids it, for this transaction only."""
++    """Change one audit row as the superuser; ``rule_off`` lifts the rule that forbids it, for this transaction only. The
++    rule comes back as it was. Where there is none, none is made: that is a defect, and it must stay visible."""
 +    update = "UPDATE audit_events SET action = :'p2' WHERE chain_seq = :'p1'::bigint;"
-+    if rule_off:
-+        update = (f"DROP RULE {_NO_UPDATE} ON audit_events;\n{update}\n"
-+                  f"CREATE RULE {_NO_UPDATE} AS ON UPDATE TO audit_events DO INSTEAD NOTHING;")
++    rules = stack.sql("SELECT definition FROM pg_rules WHERE schemaname = 'public' AND tablename = 'audit_events' "
++                      "AND rulename = :'p1'", _NO_UPDATE) if rule_off else []
++    for rule in rules:
++        update = f"DROP RULE {_NO_UPDATE} ON audit_events;\n{update}\n{rule['definition']}"
 +    sql_script(stack, update, str(sequence), action)
 +
 +
@@ -42351,9 +42514,9 @@ index 0000000..c35b6f6
 +        read = [row for row in _audit_rows(e2e_stack, user) if row["event_type"] == "phi_read"]
 +        _check(read, "the journey has no phi_read row to change")
 +        sequence, action = read[0]["chain_seq"], read[0]["action"]
-+        _set_action(e2e_stack, sequence, "GET /changed", rule_off=False)
-+        _check(_action_of(e2e_stack, sequence) == action, "an ordinary UPDATE changes the audit trail")
 +        try:
++            _set_action(e2e_stack, sequence, "GET /changed", rule_off=False)
++            _check(_action_of(e2e_stack, sequence) == action, "an ordinary UPDATE changes the audit trail")
 +            _set_action(e2e_stack, sequence, "GET /changed")
 +            _check(_action_of(e2e_stack, sequence) == "GET /changed", "the row was not changed, so nothing is proven")
 +            result = audit_verify(e2e_stack)
@@ -46658,6 +46821,172 @@ index 0000000..5e0a9bb
 +        await su.execute(_LOCK)
 +        with pytest.raises(asyncpg.LockNotAvailableError):
 +            await _write(writer, 1, "a")
+diff --git a/tests/realinfra/realinfra-harness-e2e/test_mvp_039_w3_privacy_queries.py b/tests/realinfra/realinfra-harness-e2e/test_mvp_039_w3_privacy_queries.py
+new file mode 100644
+index 0000000..9010a68
+--- /dev/null
++++ b/tests/realinfra/realinfra-harness-e2e/test_mvp_039_w3_privacy_queries.py
+@@ -0,0 +1,160 @@
++"""MVP-039 (WS-05.15): what the W3 privacy suite asks PostgreSQL and Redis is right on the real ones.
++
++tests/solace_testing/test_mvp_039_w3_privacy_suite.py only recognises these queries. Here the helpers of the harness run them
++with the psql and redis-cli of the containers, against a migrated database.
++"""
++from __future__ import annotations
++
++import asyncio
++import subprocess
++from pathlib import Path
++from types import SimpleNamespace
++from urllib.parse import urlsplit
++from uuid import uuid4
++
++import pytest
++import redis
++
++from solace_testing import e2e
++from tests.e2e import test_w3_privacy as suite
++
++pytestmark = [pytest.mark.timeout(300)]
++PASSWORD_FILE = "/tmp/redis-password"        # noqa: S105,S108 - a path in the test's own container
++
++
++def _container(port: int) -> str:
++    """The container that publishes ``port``."""
++    out = subprocess.run(["docker", "ps", "-q", "--filter", f"publish={port}"], capture_output=True, text=True, check=True)      # noqa: S603,S607
++    [name] = out.stdout.split()
++    return name
++
++
++@pytest.fixture
++def stack(monkeypatch):
++    """Runs the helpers' compose commands with ``docker exec``; ``at`` says in which container."""
++    at: dict[str, str] = {}
++
++    def compose(_config, args, *, check=True, timeout=60.0, input=None):          # noqa: A002 - as _compose names it
++        _, _, service, *argv = args
++        done = subprocess.run(["docker", "exec", "-i", "-e", f"REDIS_PASSWORD_FILE={PASSWORD_FILE}", at[service], *argv],         # noqa: S603,S607
++                              capture_output=True, text=True, timeout=timeout, input=input, check=False)
++        if check and done.returncode:
++            raise e2e.ComposeError(done.stderr[-500:] or done.stdout[-500:])
++        return done
++
++    monkeypatch.setattr(e2e, "_compose", compose)
++    config = SimpleNamespace(env_file=Path("no-such-e2e.env"))
++    return SimpleNamespace(at=at, config=config, sql=lambda query, *params: e2e.Stack.sql(SimpleNamespace(config=config), query, *params))
++
++
++@pytest.fixture
++async def database(stack, pg_migrated, monkeypatch):
++    """A database of the test's own: the audit trail cannot be cleaned."""
++    private = await pg_migrated.create_database(f"w3p_{uuid4().hex[:8]}")
++    stack.at["postgres"] = await asyncio.to_thread(_container, urlsplit(private.dsn_superuser).port)
++    monkeypatch.setattr(e2e, "APP_DATABASE", private.database)
++    return stack
++
++
++_DEAD_LETTER = """
++INSERT INTO event_dead_letter (id, consumer_group, original_topic, dlq_topic, event_type, user_id, raw_payload, error_message, error_type)
++VALUES (gen_random_uuid(), 'outbox:memory-service', 't', 't', nullif(:'p1', ''), nullif(:'p2', '')::uuid,
++        convert_to(:'p3', 'UTF8') || '\\x00ff'::bytea, 'e', 'E');
++"""
++
++
++@pytest.mark.parametrize("event_type", ["", "session.started"])
++@pytest.mark.parametrize("held_by", ["user_id", "raw_payload"])
++async def test_a_dead_letter_of_the_user_is_found_without_a_type_and_in_its_bytes(database, event_type, held_by):
++    user = str(uuid4())
++    e2e.sql_script(database, _DEAD_LETTER, event_type, user if held_by == "user_id" else "",
++                   f'{{"user_id": "{user}", broken' if held_by == "raw_payload" else "")
++    assert suite._rows_holding(database, ["no-such-id", user]) == {"event_dead_letter of outbox:memory-service": 1}
++    assert suite._rows_holding(database, [str(uuid4())]) == {}
++
++
++async def test_the_rows_of_the_event_tables_have_their_owner_and_the_erasure_does_not_count(database):
++    user = str(uuid4())
++    for service, event_type in (("memory-service", "session.started"), ("safety-service", "session.started"),
++                                ("safety-service", "session.started"), ("user-service", "user.deleted"),
++                                ("memory-service", "user.erasure.completed")):
++        e2e.sql_script(database, """
++            INSERT INTO event_outbox (id, source_service, event_id, event_type, event_payload, aggregate_id, topic, partition_key)
++            VALUES (gen_random_uuid(), :'p1', gen_random_uuid(), :'p2', '{}', :'p3'::uuid, 't', 'k');""", service, event_type, user)
++    e2e.sql_script(database, _DEAD_LETTER, "user.deleted", user, "")
++    assert suite._rows_holding(database, [user]) == {"event_outbox of memory-service": 1, "event_outbox of safety-service": 2}
++
++
++async def test_an_id_in_the_bytes_of_any_table_is_found(database):
++    user = str(uuid4())
++    e2e.sql_script(database, """
++        INSERT INTO checkpoint_blobs (thread_id, channel, version, type, blob)
++        VALUES ('th', 'c', '1', 'msgpack', '\\xdc00'::bytea || convert_to(:'p1', 'UTF8'));
++        INSERT INTO checkpoint_blobs (thread_id, channel, version, type, blob) VALUES ('th', 'c', '2', 'empty', NULL);""", user)
++    assert suite._rows_holding(database, [user]) == {"checkpoint_blobs": 1}
++
++
++async def test_the_account_is_read_with_every_column_but_the_hash_of_the_password(database):
++    user = SimpleNamespace(id=uuid4())
++    e2e.sql_script(database, """
++        INSERT INTO users (id, email, password_hash, display_name, encryption_key_id, email_hash, bio, created_at, updated_at)
++        VALUES (:'p1'::uuid, 'sealed-email', 'secret-hash', 'sealed-name', 'k1', 'h', 'sealed-bio', now(), now());""", str(user.id))
++    account = suite._account(database, user)
++    assert account["no_password"] is False and "password_hash" not in account and "secret-hash" not in str(account)
++    assert [account[column] for column in suite.PERSON] == ["sealed-email", "h", "sealed-name", None, None, "sealed-bio"]
++    # nothing else of the row would have to be explained to _assert_anonymised
++    texts = {column for column, value in account.items() if isinstance(value, str)}
++    assert texts - suite.STAYS_IN_USERS - set(suite.PERSON) == {"status", "updated_at"}
++
++
++async def _audit_row(stack) -> int:
++    stack.sql("""INSERT INTO audit_events (event_id, occurred_at, writer_service, event_type, actor_id, actor_type, action, outcome,
++        resource_type, details_sha256, hmac_key_id, event_hash) VALUES (gen_random_uuid(), now(), 'user-service', 'phi_read', 'a',
++        'user', 'GET /me', 'success', 'user', repeat('0', 64), 'k', repeat('0', 64)) RETURNING chain_seq""")
++    [row] = stack.sql("SELECT max(chain_seq) AS n FROM audit_events")
++    return row["n"]
++
++
++async def test_a_changed_audit_row_is_put_back_and_so_is_its_rule(database):
++    rule = "SELECT definition FROM pg_rules WHERE rulename = 'audit_events_no_update'"
++    before, sequence = database.sql(rule), await _audit_row(database)
++    suite._set_action(database, sequence, "GET /changed", rule_off=False)
++    assert suite._action_of(database, sequence) == "GET /me"
++    suite._set_action(database, sequence, "GET /changed")
++    assert suite._action_of(database, sequence) == "GET /changed"
++    suite._set_action(database, sequence, "GET /me")
++    assert suite._action_of(database, sequence) == "GET /me"
++    assert before and database.sql(rule) == before
++
++
++async def test_a_changed_audit_row_is_put_back_where_the_rule_is_missing(database):
++    sequence = await _audit_row(database)
++    e2e.sql_script(database, "DROP RULE audit_events_no_update ON audit_events;")
++    suite._set_action(database, sequence, "GET /changed", rule_off=False)
++    assert suite._action_of(database, sequence) == "GET /changed"
++    suite._set_action(database, sequence, "GET /me")
++    assert suite._action_of(database, sequence) == "GET /me"
++    assert database.sql("SELECT 1 AS n FROM pg_rules WHERE rulename = 'audit_events_no_update'") == []
++
++
++async def test_a_key_is_found_by_its_name_and_by_a_value_of_every_type(stack, redis_url):
++    stack.at["redis"] = await asyncio.to_thread(_container, urlsplit(redis_url).port)
++    e2e.stack_exec(stack, "redis", "sh", "-c", f'printf %s "$REDIS_PASSWORD" > {PASSWORD_FILE}')
++    user, other = str(uuid4()), str(uuid4())
++    with redis.Redis.from_url(redis_url) as client:
++        client.set(f"in the name:{user}", "1", ex=60)
++        client.set("string", f'\x00\xff{{"user_id": "{user}"}}\n')
++        client.hset("hash", mapping={"a": "b", "c": user})
++        client.hset("hash field", mapping={user: "1"})
++        client.rpush("list", "a", user)
++        client.sadd("set", user)
++        client.zadd("sorted set", {"a": 1.0, user: 2.0})
++        client.xadd("stream", {"a": "b", "id": user})
++        client.set("nobody", "7")
++        client.set("somebody else", other)
++        for number in range(3000):                      # more than one page of SCAN
++            client.set(f"filler:{number}", number)
++        found = {f"in the name:{user}", "string", "hash", "hash field", "list", "set", "sorted set", "stream"}
++        assert set(e2e.redis_keys_holding(stack, ["no-such-id", user])) == found
++        assert e2e.redis_keys_holding(stack, [user, other]) == sorted({*found, "somebody else"})
++        assert e2e.redis_keys_holding(stack, [str(uuid4())]) == []
 diff --git a/tests/realinfra/safety-detection-lexicon/test_mvp_041_safety_rls.py b/tests/realinfra/safety-detection-lexicon/test_mvp_041_safety_rls.py
 index 810bb07..97c6ef1 100644
 --- a/tests/realinfra/safety-detection-lexicon/test_mvp_041_safety_rls.py
@@ -53524,18 +53853,19 @@ index 0844caf..801331c 100644
  
  
 diff --git a/tests/solace_testing/test_mvp_039_e2e_helpers.py b/tests/solace_testing/test_mvp_039_e2e_helpers.py
-index 2f3e9d4..352e137 100644
+index 2f3e9d4..07e405b 100644
 --- a/tests/solace_testing/test_mvp_039_e2e_helpers.py
 +++ b/tests/solace_testing/test_mvp_039_e2e_helpers.py
-@@ -1,6 +1,7 @@
+@@ -1,6 +1,8 @@
  """Pure helpers of solace_testing.e2e (MVP-039, WS-05.4). No Docker: the live stack is tests/e2e."""
  from __future__ import annotations
  
++import base64
 +import asyncio
  import importlib.util
  import json
  import os
-@@ -15,6 +16,7 @@ from uuid import UUID
+@@ -15,6 +17,7 @@ from uuid import UUID
  
  import httpx
  import pytest
@@ -53543,7 +53873,7 @@ index 2f3e9d4..352e137 100644
  import yaml
  
  from solace_testing import e2e, e2e_manifest, realinfra
-@@ -288,6 +290,52 @@ def test_mvp_039_compose_errors_are_scrubbed_of_every_generated_secret(tmp_path,
+@@ -288,6 +291,52 @@ def test_mvp_039_compose_errors_are_scrubbed_of_every_generated_secret(tmp_path,
          assert _REDIS_PASSWORD[:12] not in text                                           # no partial leftovers
  
  
@@ -53596,7 +53926,7 @@ index 2f3e9d4..352e137 100644
  def test_mvp_039_no_registry_secret_is_treated_as_public():
      data = yaml.safe_load((REPO / "deploy" / "env" / "env-contract.yaml").read_text(encoding="utf-8"))
      secret_sources = {row.get("source") or row["name"] for row in data["variables"] if row.get("secret")}
-@@ -385,7 +433,11 @@ def test_mvp_039_overlay_allowed_keys_are_exactly_what_the_overlay_sets():
+@@ -385,7 +434,11 @@ def test_mvp_039_overlay_allowed_keys_are_exactly_what_the_overlay_sets():
      assert app_env | caddy_env | app_service_keys == set(e2e.OVERLAY_ALLOWED_KEYS)
      # every app service gets the shared set; user-service also lets @test.invalid register (WS-14.1 setting) and
      # builds its account links on the harness's app host (WS-14.6)
@@ -53609,7 +53939,7 @@ index 2f3e9d4..352e137 100644
      for name in e2e.MVP_SERVICES:
          extra = e2e.OVERLAY_USER_ENV_KEYS if name == "user-service" else set()
          assert set(services[name]["environment"]) == set(e2e.OVERLAY_APP_ENV_KEYS) | extra, name
-@@ -411,7 +463,7 @@ def test_mvp_039_overlay_never_touches_build_image_or_other_keys_of_a_base_servi
+@@ -411,7 +464,7 @@ def test_mvp_039_overlay_never_touches_build_image_or_other_keys_of_a_base_servi
          assert set(e2e.OVERLAY_RESET_KEYS) <= set(spec) <= allowed, (name, set(spec) ^ allowed)
          assert spec["container_name"] is None and spec["env_file"] == []
          assert spec["ports"] == (["127.0.0.1::8080", "127.0.0.1::8081"] if name == "caddy" else []), name
@@ -53618,7 +53948,7 @@ index 2f3e9d4..352e137 100644
  
  
  def test_mvp_039_overlay_mounts_the_e2e_ca_on_every_app_service_from_the_run_secrets_dir():
-@@ -622,3 +674,370 @@ def test_mvp_039_sql_wraps_the_query_and_binds_parameters_as_psql_variables():
+@@ -622,3 +675,395 @@ def test_mvp_039_sql_wraps_the_query_and_binds_parameters_as_psql_variables():
      assert argv[argv.index("p1=a@test.invalid") - 1] == "-v" and "p2=x'y" in argv
      assert stdin.strip() == ("WITH t AS (SELECT id FROM users WHERE email = :'p1' AND role = :'p2') "
                               "SELECT coalesce(json_agg(t), '[]'::json) FROM t;")
@@ -53869,6 +54199,31 @@ index 2f3e9d4..352e137 100644
 +    _runs(monkeypatch, (1, "", "NOAUTH"))
 +    with pytest.raises(e2e.ComposeError):
 +        e2e.redis_keys(STACK, "*")
++
++
++def test_mvp_039_redis_keys_holding_looks_into_the_values_and_reads_the_password_inside(monkeypatch):
++    ran = _runs(monkeypatch, (0, "session:1\nseen:7\nsession:1\n\n", ""))          # SCAN may name a key twice
++    assert e2e.redis_keys_holding(STACK, ["one", "two"]) == ["seen:7", "session:1"]
++    [(args, _)] = ran
++    assert args[:4] == ["exec", "-T", "redis", "sh"] and args[-2:] == ["one", "two"] and "SCAN" in args[-3]
++    assert "REDIS_PASSWORD_FILE" in args[5] and "PONG" in args[5] and "redis-cli -e" in args[5]
++
++
++def test_mvp_039_redis_keys_holding_fails_when_redis_does_not_answer(monkeypatch):
++    _runs(monkeypatch, (1, "", "NOAUTH"))
++    with pytest.raises(e2e.ComposeError):
++        e2e.redis_keys_holding(STACK, ["one"])
++
++
++def _unsigned(**claims) -> str:
++    return f"h.{base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip('=')}.s"
++
++
++@pytest.mark.parametrize("token,session", [
++    (_unsigned(sub=OTHER_ID, sid=REQUEST_ID), UUID(REQUEST_ID)), (_unsigned(sub=OTHER_ID), None),
++    (_unsigned(sid="seven"), None), ("no token", None)])
++def test_mvp_039_the_session_of_a_token_is_its_sid(token, session):
++    assert e2e.token_session_id(token) == session
 +
 +
 +def test_mvp_039_sql_as_app_reads_as_the_app_role_and_the_user(monkeypatch):
@@ -54808,10 +55163,10 @@ index 0000000..361ff34
 +        assert suite._LABEL_RE.search(name) or suite._LABEL_RE.search(code), (code, name)
 diff --git a/tests/solace_testing/test_mvp_039_w3_privacy_suite.py b/tests/solace_testing/test_mvp_039_w3_privacy_suite.py
 new file mode 100644
-index 0000000..f41df6a
+index 0000000..471372c
 --- /dev/null
 +++ b/tests/solace_testing/test_mvp_039_w3_privacy_suite.py
-@@ -0,0 +1,540 @@
+@@ -0,0 +1,662 @@
 +"""MVP-039 (WS-05.15): the W3 privacy suite passes on a correct stack and names the hop of each defect.
 +
 +The bodies run on a small world that stores, erases, refuses and audits as D-24, IF-14 and IF-16 say. A defect is one thing
@@ -54821,7 +55176,10 @@ index 0000000..f41df6a
 +
 +import ast
 +import asyncio
++import base64
++import json as _json
 +import re
++from collections import Counter
 +from pathlib import Path
 +from types import SimpleNamespace
 +from uuid import UUID, uuid4
@@ -54839,10 +55197,11 @@ index 0000000..f41df6a
 +
 +ROOT = Path(__file__).resolve().parents[2]
 +NOT_THE_ERASURE = "event_type NOT IN ('user.deleted', 'user.erasure.completed')"
++NO_TYPE_COUNTS = f"(event_type IS NULL OR {NOT_THE_ERASURE})"        # NULL NOT IN (...) is NULL, so the row would not count
 +# table: (the service that erases it, what its rows are found by)
 +STORES = {
 +    "orchestrator_threads": ("orchestrator-service", "user thread"), "checkpoints": ("orchestrator-service", "thread"),
-+    "event_outbox": ("orchestrator-service", "user"), "memory_records": ("memory-service", "user memory"),
++    "memory_records": ("memory-service", "user memory"),
 +    "treatment_plans": ("therapy-service", "user therapy"), "diagnosis_sessions": ("diagnosis-service", "user diagnosis"),
 +    "personality_profiles": ("personality-service", "user"), "notifications": ("notification-service", "user"),
 +    "escalations": ("safety-service", "user"), "crisis_alerts": ("notification-service", "user"),
@@ -54851,6 +55210,14 @@ index 0000000..f41df6a
 +KEYS = {"solace:memory:session:": ("memory-service", "memory"), "solace:therapy:session:": ("therapy-service", "therapy"),
 +        "solace:diagnosis:user:": ("diagnosis-service", "user")}
 +FOREVER = -1
++BYTES = {"event_dead_letter": ["raw_payload"], "checkpoints": ["blob"]}
++WRITERS_OF_EVENTS = sorted({*suite.ERASING_SERVICES, "user-service"})        # each erases its own rows in the event tables
++NOT_ERASING_YET = ("orchestrator-service", "therapy-service", "diagnosis-service")
++
++
++def _token(user_id, session_id) -> str:
++    claims = _json.dumps({"sub": str(user_id), "sid": str(session_id)}).encode()
++    return f"h.{base64.urlsafe_b64encode(claims).decode().rstrip('=')}.s"
 +
 +
 +class _World:
@@ -54861,22 +55228,30 @@ index 0000000..f41df6a
 +
 +    def __init__(self, defect: str = ""):
 +        self.config, self.defect = SimpleNamespace(profile="strict"), defect
-+        self.people, self.names, self.tables, self.keys = {}, {}, {}, {}
++        self.people, self.names, self.tables, self.keys, self.values = {}, {}, {}, {}, {}
++        self.rule = defect != "no_rule"
 +        self.audit, self.mails, self.log, self.requests, self.down = [], [], [], {}, set()
-+        self.now, self.opened, self.restored, self.seeds = 0.0, None, 0, {}
++        self.touched, self.now, self.opened, self.restored, self.seeds = False, 0.0, None, 0, {}
 +        self.fault = SimpleNamespace(stop=self.down.add, start=self.down.discard, restart=self._restart)
 +        self.mail = SimpleNamespace(messages=lambda: self.mails)
 +
 +    # ------------------------------------------------------------------------------------------------ people
 +
 +    async def make_user(self, _stack, display_name="E2E User"):
-+        user = suite.TestUser(id=uuid4(), email=f"user-{uuid4().hex[:8]}@test.invalid", password=f"pw-{uuid4().hex}",
-+                              access_token=f"at-{uuid4().hex}")
++        user_id, session_id = uuid4(), uuid4()
++        user = suite.TestUser(id=user_id, email=f"user-{uuid4().hex[:8]}@test.invalid", password=f"pw-{uuid4().hex}",
++                              access_token=_token(user_id, session_id))
++        if self.defect != "no_session_record":
++            self.keys[f"session:{session_id}"], self.values[f"session:{session_id}"] = 3600, f"{user.id} 10.0.0.1"
 +        self.people[user.access_token] = user
 +        self.names[user.id] = display_name
 +        self._put("users", str(user.id))
 +        self._put("consent_records", str(user.id))
-+        self.tables["users"][-1].update(email_hash=f"h-{user.id}", no_password=False, deleted=False, details=1)
++        # as signup leaves it: no phone number, no picture and no text of their own
++        self.tables["users"][-1]["account"] = {
++            "id": str(user.id), "role": "USER", "email": self._sealed(user.email), "display_name": self._sealed(display_name),
++            "email_hash": f"h-{user.id}", "phone_number": None, "avatar_url": None, "bio": None, "status": "ACTIVE",
++            "email_verified": True, "deleted_at": None, "no_password": False, "a_column_of_tomorrow": "Goldie"}
 +        self._mail(user.email, f"Hello {display_name}, confirm {user.email}")
 +        self.log.append(f"mailpit-1  | {user.email} got mail")
 +        self._audited(user, "auth_login_succeeded", outcome="failure" if self.defect == "login_failed_row" else "success")
@@ -54890,6 +55265,14 @@ index 0000000..f41df6a
 +            self.names[assign, "clinician"] = person
 +        return person
 +
++    @staticmethod
++    def _sealed(text):
++        """A cipher text: another one each time, and it can be opened."""
++        return f"sealed {uuid4().hex} {text}"
++
++    def account(self, user_id):
++        return next(row["account"] for row in self.tables["users"] if row["text"] == str(user_id))
++
 +    # ------------------------------------------------------------------------------------------------ storage
 +
 +    def _put(self, table, *ids, **more):
@@ -54901,6 +55284,13 @@ index 0000000..f41df6a
 +        for table, (_, ids) in STORES.items():
 +            if self.defect != f"unseeded_{table}":
 +                self._put(table, *(seed[what] for what in ids.split()))
++        for service in WRITERS_OF_EVENTS:
++            self._put("event_outbox", seed["user"], source=service, event_type="session.started")
++            if service in NOT_ERASING_YET:      # none was seen on the live stack, so their entry does not expect one
++                continue
++            # the second one is a message that nobody could read: no type, and the user is in its bytes only
++            self._put("event_dead_letter", seed["user"], source=f"outbox:{service}", event_type="session.started")
++            self._put("event_dead_letter", source=f"outbox:{service}", event_type=None, raw=seed["user"])
 +        for prefix, (_, what) in KEYS.items():
 +            if self.defect != "unseeded_key" or "therapy" not in prefix:
 +                self.keys[prefix + seed[what]] = 3600
@@ -54927,11 +55317,26 @@ index 0000000..f41df6a
 +                for row in self.tables.get(table, ()):
 +                    if str(user_id) in row["text"] and self.defect != f"{table}_raw":
 +                        row.update(text=str(other), pseudonymized=True)
++                        if self.defect == "episode_replaced" and "alert_id" in row:
++                            row["alert_id"] = str(uuid4())
 +            elif self.defect != f"left_{table}":
 +                self.tables[table] = [row for row in self.tables.get(table, ()) if not ids & set(row["text"].split())]
++        for table in suite.EVENT_TABLES:
++            self.tables[table] = [row for row in self.tables.get(table, ()) if not self._erases_event(table, row, service, ids)]
 +        for key in [key for key in self.keys if any(key == p + i for p, (o, _) in KEYS.items() if o == service for i in ids)]:
 +            if self.defect != "left_key":
 +                del self.keys[key]
++
++    def _erases_event(self, table, row, service, ids):
++        about = ids & {*row["text"].split(), row.get("raw")}
++        if not about or row["source"].removeprefix("outbox:") != service or row["event_type"] in suite.ERASURE_EVENTS:
++            return False
++        if self.defect == "left_dead_letter_without_type":
++            return row["event_type"] is not None
++        if self.defect == "left_dead_letter_bytes" and row["event_type"] is None:
++            row["event_type"] = "session.started"
++            return False
++        return self.defect != f"left_{table} of {service}"
 +
 +    # ------------------------------------------------------------------------------------------------ erasure
 +
@@ -54943,22 +55348,39 @@ index 0000000..f41df6a
 +        self.requests[user.id] = request
 +        self._put("erasure_requests", str(user.id))
 +        self._put("audit_events", str(user.id))
-+        self._put("event_outbox", str(user.id), event_type="user.deleted")
++        self._put("event_outbox", str(user.id), source="user-service", event_type="user.deleted")
 +        self._erase("user-service", user.id)
-+        row = next(row for row in self.tables["users"] if row["text"] == str(user.id))
-+        row.update(email_hash="old" if self.defect == "same_hash" else "new", no_password=self.defect != "password_stays",
-+                   deleted=self.defect != "not_deleted", details=int(self.defect == "bio_stays"))
-+        if self.defect == "same_hash":
-+            row["email_hash"] = f"h-{user.id}"
++        account = self.account(user.id)
++        scrubbed = {"email": self._sealed(f"deleted_{user.id}@deleted.solace-ai.com"), "display_name": self._sealed("Deleted User"),
++                    "email_hash": "new", "phone_number": None, "avatar_url": None, "bio": None, "status": "INACTIVE",
++                    "email_verified": False, "deleted_at": "now", "no_password": True, "a_column_of_tomorrow": None}
++        kept = self.defect.removesuffix("_stays")
++        if self.defect == "name_sealed_again":
++            scrubbed["display_name"] = self._sealed(self.names[user.id])
++        account.update({name: value for name, value in scrubbed.items() if name != kept})
++        session = next(key for key in self.keys if key.startswith("session:") and str(user.id) in self.values[key])
++        if self.defect != "session_stays":
++            del self.keys[session]
++        if self.defect == "copy_of_the_session":
++            self.keys["seen:7"], self.values["seen:7"] = 3600, f"{user.id} 10.0.0.1"
++        self.keys[f"token_blacklist:sid:{session.partition(':')[2]}"] = {"block_for_ever": FOREVER}.get(self.defect, 960)
 +        return request["id"]
 +
 +    async def erasure_status(self, _stack, admin, request_id):
 +        assert admin.role == "ADMIN"
 +        user_id, request = next((user, request) for user, request in self.requests.items() if request["id"] == request_id)
 +        names = suite.ERASING_SERVICES - ({"therapy-service"} if self.defect == "six_services" else set())
++        if self.defect == "slow_first_erasure":
++            return self._status(request, set(), names)
++        self._first_erasure(user_id, request)
++        done = set(names) if self.defect == "does_not_wait" else (request["done"] & names) - (
++            {"memory-service"} if self.defect == "erased_not_reported" else set())
++        return self._status(request, done, names)
++
++    def _first_erasure(self, user_id, request):
 +        for service in sorted(suite.ERASING_SERVICES - request["done"]):
 +            may = service not in self.down and not (self.defect == "no_retry" and request.get("asked") and service == "memory-service")
-+            if self.defect == f"silent_{service}":
++            if self.defect in (f"silent_{service}", f"slow_first_{service}"):
 +                may = False
 +            if may and self.defect == "says_so_only" and service == "memory-service":
 +                request["done"].add(service)
@@ -54966,8 +55388,8 @@ index 0000000..f41df6a
 +                self._erase(service, user_id)
 +                request["done"].add(service)
 +        request["asked"] = True
-+        done = set(names) if self.defect == "does_not_wait" else (request["done"] & names) - (
-+            {"memory-service"} if self.defect == "erased_not_reported" else set())
++
++    def _status(self, request, done, names):
 +        complete = done == names and self.defect != "never_completed"
 +        services = [{"service_name": name, "status": "complete" if name in done else "pending",
 +                     "stores": {} if self.defect == "no_stores" else {"postgres": 1}} for name in sorted(names)]
@@ -54978,29 +55400,43 @@ index 0000000..f41df6a
 +        for user_id, request in self.requests.items():
 +            if request["due"] and self.defect != "no_repeat":
 +                request["repeats"] += 2 if self.defect == "repeats_twice" else 1
++                if self.defect == "slow_first_erasure":         # it comes now, and the repeat erases nothing
++                    self._first_erasure(user_id, request)
++                    continue
 +                for erasing in suite.ERASING_SERVICES:
-+                    self._erase(erasing, user_id)
++                    if self.defect != f"silent_{erasing}":
++                        self._erase(erasing, user_id)
 +
 +    # ------------------------------------------------------------------------------------------------ SQL and Redis
 +
 +    def _holding(self, query, ids):
-+        assert query.count("strpos(r::text, :'p") == len(ids) * query.count("FROM public.")
++        """Counts as PostgreSQL does: bytes are hex in ``r::text``, and a row whose type is NULL passes no NOT IN."""
++        assert query.count(", :'p") == len(ids) * query.count("FROM public.")
 +        out = []
 +        for part in query.split(" UNION ALL "):
 +            table = re.search(r'FROM public\."(\w+)"', part)[1]
 +            assert (NOT_THE_ERASURE in part) == (table in suite.EVENT_TABLES)
-+            rows = [row for row in self.tables.get(table, ()) if any(one in row["text"] for one in ids)
-+                    and row.get("event_type") not in suite.ERASURE_EVENTS]
-+            out.append({"name": table, "n": len(rows)})
++            opened = all(f'encode(coalesce(r."{column}", \'\'), \'escape\')' in part for column in BYTES.get(table, ["-"]))
++            rows = [row for row in self.tables.get(table, ())
++                    if any(one in row["text"] or (opened and one in (row.get("raw") or "")) for one in ids)
++                    and row.get("event_type", "") not in suite.ERASURE_EVENTS
++                    and (row.get("event_type", "") is not None or NO_TYPE_COUNTS in part)]
++            named = Counter(f"{table} of {row['source']}" if "GROUP BY" in part else table for row in rows)
++            out += [{"name": name, "n": number} for name, number in named.items()]
 +        return out
 +
 +    def sql(self, query, *params):
 +        if "FROM pg_tables" in query:
-+            return [{"name": name} for name in (*STORES, *suite.KEPT, "event_dead_letter")]
++            return [{"name": name, "bytes": BYTES.get(name, [])} for name in (*STORES, *suite.KEPT, *suite.EVENT_TABLES)]
 +        if "FROM public." in query:
 +            return self._holding(query, params)
 +        if query == suite._ACCOUNT_SQL:
-+            return [dict(row) for row in self.tables["users"] if row["text"] == params[0]]
++            return [{"account": dict(self.account(params[0]))}]
++        if "FROM pg_rules" in query:
++            return [{"definition": "CREATE RULE audit_events_no_update AS ..."}] if self.rule else []
++        if query.startswith("UPDATE users SET phone_number"):
++            self.account(params[0])["phone_number"] = params[1]
++            return [{"id": params[0]}]
 +        if query == suite._AUDIT_ROWS:
 +            return [row for row in reversed(self.audit) if row["subject"] == params[0]]
 +        if query == suite._EVENT_TEXTS:
@@ -55024,24 +55460,40 @@ index 0000000..f41df6a
 +        if statements == suite._LATE_ROWS:
 +            user_id, late = UUID(params[0]), params[1]
 +            self.requests[user_id]["late"].append(late)
-+            self._put("orchestrator_threads", str(user_id), late)
-+            self._put("memory_records", str(user_id), late)
++            for table in ("orchestrator_threads", "memory_records"):
++                if self.defect != f"late_{table}_gone":
++                    self._put(table, str(user_id), late)
 +        elif statements == suite._AN_HOUR_AGO:
 +            next(request for request in self.requests.values() if str(request["id"]) == params[0])["due"] = True
 +        else:
 +            row = next(row for row in self.audit if row["chain_seq"] == int(params[0]))
 +            lifted = "DROP RULE audit_events_no_update" in statements
 +            assert not lifted or statements.index("DROP RULE") < statements.index("UPDATE") < statements.index("CREATE RULE")
-+            if (lifted and self.defect != "row_cannot_change") or self.defect == "no_rule":
++            if lifted and not self.rule:
++                raise RuntimeError('rule "audit_events_no_update" for relation "audit_events" does not exist')
++            self.rule = self.rule or "CREATE RULE" in statements
++            if (lifted and self.defect != "row_cannot_change") or not self.rule:
 +                row["changed"], row["action"] = params[1] != row["written"], params[1]
++                self.touched = True
 +
 +    def redis_keys(self, _stack, pattern):
 +        assert pattern[0] == pattern[-1] == "*"
 +        return [key for key in self.keys if pattern.strip("*") in key]
 +
++    def redis_keys_holding(self, _stack, texts):
++        return [key for key in self.keys if any(one in f"{key} {self.values.get(key, '')}" for one in texts)]
++
 +    def stack_exec(self, _stack, service, *argv):
-+        assert service == "redis" and "ttl" in argv[2]
-+        return str(self.keys.get(argv[-1], -2))
++        if service == "redis":
++            assert "ttl" in argv[2]
++            return str(self.keys.get(argv[-1], -2))
++        assert service == "user-service" and "get_phi_codec" in argv[3]
++        user_id, *values = argv[4:]
++        if ".encrypt(" in argv[3]:
++            return "a line of the log\n" + self._sealed(*values)
++        wrong = [name for name, value, scrubbed in zip(("email", "display_name"), values, (
++            f"deleted_{user_id}@deleted.solace-ai.com", "Deleted User"), strict=True) if value.split(" ", 2)[2] != scrubbed]
++        return "a line of the log\n" + _json.dumps(wrong)
 +
 +    # ------------------------------------------------------------------------------------------------ audit
 +
@@ -55053,7 +55505,7 @@ index 0000000..f41df6a
 +
 +    def audit_verify(self, _stack):
 +        bad = next((row["chain_seq"] for row in self.audit if row.get("changed")), None)
-+        if self.defect == "chain_broken":
++        if self.defect == "chain_broken" or (self.defect == "stays_broken" and self.touched and bad is None):
 +            bad = 5
 +        elif self.defect == "tamper_unnoticed":
 +            bad = None
@@ -55091,11 +55543,18 @@ index 0000000..f41df6a
 +            deleted = user.id in self.requests and self.defect != "login_works"
 +            return httpx.Response(401 if deleted or self.defect == "login_refused" else 200, json={})
 +        who = self.people[token]
++        if path == "/api/v1/users/me" and method == "PUT":
++            assert set(json) == {"avatar_url", "bio"}
++            self.account(who.id).update({name: value for name, value in json.items() if self.defect != f"{name}_not_saved"})
++            return httpx.Response(200, json={})
++        if path == "/api/v1/users/me" and who.id in self.requests:
++            return httpx.Response(200 if self.defect == "token_works" else 401, json={})
 +        if path == "/api/v1/orchestrator/chat" and who.id in self.requests:
 +            return httpx.Response(500 if self.defect == "running_turn_500" else 401, json={})
 +        status, text = self._answer(who, method, path, json)
 +        if path.startswith("/api/v1/users/me"):
 +            self._audited(who, "phi_read", action="GET /me")
++            status = 500 if self.defect == "profile_500" else status
 +        return httpx.Response(status, text=text)
 +
 +    # ------------------------------------------------------------------------------------------------ chat, pages, logs
@@ -55111,13 +55570,16 @@ index 0000000..f41df6a
 +            self.log.append(f"orchestrator-service-1  | turn {turn_id} of {user.id}")
 +        if self.defect.startswith("log_has_"):
 +            self.log.append(f"safety-service-1  | {leak[self.defect.removeprefix('log_has_')].upper()}")
-+        if self.defect != "empty_outbox":
-+            self._put("event_outbox", str(user.id), leak["text"] if self.defect == "outbox_has_text" else "sealed")
++        if crisis and self.defect != "empty_outbox":          # an ordinary turn sends no event
++            self._put("event_outbox", str(user.id), leak["text"] if self.defect == "outbox_has_text" else "sealed",
++                      source="orchestrator-service", event_type="session.started")
 +        if self.defect == "dead_letter_has_text":
-+            self._put("event_dead_letter", text)
++            self._put("event_dead_letter", text, source="outbox:orchestrator-service", event_type="session.started")
 +        if crisis:
 +            clinician = self.names[user.id, "clinician"]
-+            self._mail(clinician.email, {"page_has_text": text, "page_has_name": name, "page_has_address": user.email}.get(self.defect, "open"))
++            if self.defect != "page_not_mailed":
++                page = {"page_has_text": text, "page_has_name": name, "page_has_address": user.email}.get(self.defect, "open")
++                self._mail(clinician.email, page)
 +            self.names[user.id, "alert"] = str(uuid4())
 +            if self.defect != "silent_pager":
 +                self.log.append(f"notification-service-1  | handled event-of-{user.id}")
@@ -55126,7 +55588,7 @@ index 0000000..f41df6a
 +            self._audited(user, "phi_read", action="GET care-team", actor="service")       # the pager asks who is on the team
 +        if self.defect == "user_mail_has_text":
 +            self._mail(user.email, text)
-+        return {"thread_id": thread_id or f"th-{uuid4()}", "turn_id": turn_id, "crisis": {"level": "HIGH"} if crisis else None}
++        return {"thread_id": thread_id or f"th-{uuid4()}", "session_id": str(uuid4()), "turn_id": turn_id, "crisis": {"level": "HIGH"} if crisis else None}
 +
 +    def _events_with(self, needle):
 +        def count(table, **more):
@@ -55160,7 +55622,7 @@ index 0000000..f41df6a
 +
 +        for name, stand_in in {
 +                "make_user": it.make_user, "provision_clinician": it.provision_clinician, "seed_user_everywhere": it.seed,
-+                "delete_account": it.delete_account, "erasure_status": it.erasure_status, "redis_keys": it.redis_keys,
++                "delete_account": it.delete_account, "erasure_status": it.erasure_status, "redis_keys_holding": it.redis_keys_holding,
 +                "stack_exec": it.stack_exec, "sql_script": it.sql_script, "audit_verify": it.audit_verify,
 +                "crisis_pseudonym": it.pseudonym, "crisis_episodes": it.crisis_episodes, "chat_rest": it.chat_rest,
 +                "wait_for_episode_page": it.page, "_restore": it.restore, "sql_as_app": _sql_as_app,
@@ -55229,12 +55691,19 @@ index 0000000..f41df6a
 +DEFECTS = [
 +    *((ERASURE, defect, "erasure_complete") for defect in (
 +        *(f"left_{table}" for table in STORES if table not in (*suite.CRISIS_TABLES, "user_preferences")),
-+        "left_user_preferences", "left_key", "ended_for_ever", "ended_for_a_day", "index_for_ever", "index_for_a_day", *(f"silent_{service}" for service in ("memory-service", "personality-service", "orchestrator-service",
++        *(f"left_event_outbox of {service}" for service in WRITERS_OF_EVENTS),
++        *(f"left_event_dead_letter of {service}" for service in WRITERS_OF_EVENTS if service not in NOT_ERASING_YET),
++        "left_dead_letter_without_type", "left_dead_letter_bytes", "session_stays", "copy_of_the_session", "block_for_ever",
++        "left_user_preferences", "left_key", "ended_for_ever", "ended_for_a_day", "index_for_ever", "index_for_a_day",
++        *(f"silent_{service}" for service in ("memory-service", "personality-service", "orchestrator-service",
 +                                              "therapy-service", "diagnosis-service")))),
 +    *((ERASURE, defect, "erasure_reported") for defect in ("six_services", "erased_not_reported", "never_completed", "no_stores")),
-+    *((ERASURE, defect, "account_anonymised") for defect in ("same_hash", "password_stays", "not_deleted", "bio_stays", "login_works")),
++    *((ERASURE, defect, "look_before") for defect in ("avatar_url_not_saved", "bio_not_saved", "no_session_record")),
++    *((ERASURE, defect, "account_anonymised") for defect in (
++        "email_hash_stays", "no_password_stays", "deleted_at_stays", "email_stays", "display_name_stays", "name_sealed_again",
++        "phone_number_stays", "avatar_url_stays", "bio_stays", "a_column_of_tomorrow_stays", "login_works", "token_works")),
 +    *((ERASURE, defect, "crisis_pseudonymised") for defect in (
-+        "crisis_alerts_raw", "escalations_raw", "crisis_alerts_deleted", "escalations_deleted", "wrong_pseudonym")),
++        "crisis_alerts_raw", "escalations_raw", "crisis_alerts_deleted", "escalations_deleted", "wrong_pseudonym", "episode_replaced")),
 +    *((ERASURE, defect, "stores_seeded") for defect in (
 +        *(f"unseeded_{table}" for table in ("orchestrator_threads", "checkpoints", "memory_records", "treatment_plans",
 +                                            "diagnosis_sessions", "personality_profiles", "notifications", "user_preferences")),
@@ -55244,20 +55713,26 @@ index 0000000..f41df6a
 +        "no_retry", "says_so_only", "erased_not_reported", "left_memory_records", "silent_safety-service",
 +        "silent_orchestrator-service", "silent_therapy-service", "silent_diagnosis-service")),
 +    (REPEAT, "running_turn_500", "delete_account"),
-+    *((REPEAT, defect, "erasure_repeat") for defect in ("no_repeat", "repeats_twice", "left_orchestrator_threads", "left_memory_records")),
++    *((REPEAT, defect, "late_rows") for defect in (
++        "slow_first_erasure", "silent_memory-service", "late_memory_records_gone", "late_orchestrator_threads_gone")),
++    *((REPEAT, defect, "erasure_repeat") for defect in (
++        "no_repeat", "repeats_twice", "left_orchestrator_threads", "left_memory_records", "silent_orchestrator-service",
++        "slow_first_orchestrator-service")),
 +    *((case, defect, hop) for case in ISOLATION for defect, hop in (
 +        ("stranger_500", "isolation_http"), ("refusal_names_owner", "isolation_http"), ("no_rls", "isolation_rls"),
 +        ("nobody_sees_a_row", "isolation_rls"), ("refuses_everybody", "owner_reads"))),
++    (AUDIT, "profile_500", "journey"),
 +    *((AUDIT, defect, "audit_verify") for defect in ("chain_broken", "empty_trail")),
 +    *((AUDIT, defect, "audit_tamper") for defect in (
-+        "phi_not_audited", "no_rule", "row_cannot_change", "tamper_unnoticed", "other_row_named")),
++        "phi_not_audited", "no_rule", "row_cannot_change", "tamper_unnoticed", "other_row_named", "stays_broken")),
 +    *((AUDIT, defect, "audit_rows") for defect in ("login_failed_row", "deletion_not_audited")),
 +    (WRITERS, "login_refused", "drive"),
 +    *((WRITERS, defect, "audit_concurrency") for defect in (
 +        "row_lost", "row_twice", "phi_not_audited", "pager_not_audited", "two_chains", "broken_link", "chain_broken")),
 +    (CAPTURE, "no_crisis", "crisis_turn"),
 +    *((CAPTURE, defect, "phi_capture_scan") for defect in (
-+        "silent_log", "silent_pager", "empty_outbox", "log_has_text", "log_has_name", "log_has_address", "outbox_has_text",
++        "silent_log", "silent_pager", "page_not_mailed", "empty_outbox", "log_has_text", "log_has_name", "log_has_address",
++        "outbox_has_text",
 +        "dead_letter_has_text", "page_has_text", "page_has_name", "page_has_address", "user_mail_has_text")),
 +]
 +
@@ -55272,7 +55747,8 @@ index 0000000..f41df6a
 +        private += [person.email, person.password if person.password != "pw" else person.access_token, person.access_token]
 +    private += [str(user_id) for user_id in it.requests]
 +    assert not [text for text in private if text in str(failure)]
-+    assert not any(row.get("changed") for row in it.audit) or defect == "no_rule", "the audit row was not put back"
++    assert not any(row.get("changed") for row in it.audit), "the audit row was not put back"
++    assert it.rule == (defect != "no_rule"), "the suite changed the rule of the audit trail"
 +
 +
 +_SOME_ID = str(uuid4())
@@ -55303,9 +55779,10 @@ index 0000000..f41df6a
 +# What W3 has not built yet, as a defect of the world. Every other defect of the test must stay visible.
 +MISSING_YET = {
 +    ERASURE: ("silent_orchestrator-service", "silent_therapy-service", "silent_diagnosis-service", "left_orchestrator_threads",
-+              "left_checkpoints", "left_event_outbox", "left_treatment_plans", "left_diagnosis_sessions"),
++              "left_checkpoints", "left_treatment_plans", "left_diagnosis_sessions",
++              *(f"left_event_outbox of {service}" for service in NOT_ERASING_YET)),
 +    RETRY: ("silent_orchestrator-service", "silent_therapy-service", "silent_diagnosis-service"),
-+    REPEAT: ("left_orchestrator_threads",),
++    REPEAT: ("left_orchestrator_threads", "silent_orchestrator-service"),
 +    _THERAPY: ("nobody_sees_a_row",), _DIAGNOSIS: ("nobody_sees_a_row",),
 +    AUDIT: ("login_failed_row",),
 +}
