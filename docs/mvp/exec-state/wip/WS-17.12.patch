@@ -2270,10 +2270,10 @@ index 0000000..81620c4
 +- **For good (hand-off to WS-16.20):** the model should choose its risks from a closed field of the answer's schema, so that no free name has to be read.
 diff --git a/docs/mvp/exec-state/reports/WS-17.12-report.md b/docs/mvp/exec-state/reports/WS-17.12-report.md
 new file mode 100644
-index 0000000..49be261
+index 0000000..3c83557
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-17.12-report.md
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,79 @@
 +# WS-17.12 report: session ownership, server-owned roles and clinician scoping in memory
 +
 +Status: DONE_WITH_CONCERNS (the first concern needs a decision). Base tree `9972673e2713fb82cdd2155278f4e2108aab5f52`; the head tree is in the agent's return. Early W3 lane, held until W1 and W2 close.
@@ -2330,6 +2330,29 @@ index 0000000..49be261
 +- The live stack, `mypy`, and the 500 body of a failed access check: only that the error is raised and the service is not reached.
 +- Access through an acknowledged crisis on the memory routes; it is tested in the shared package (WS-07.8).
 +- One real-infra run was cut off by my own time limit. It left one Postgres container, which I removed; I matched it to my run by inference (created 13 s into that run, a migrated schema without rows, no connections), not by a label that names the run.
++
++## Fix round 1 (WS-17.12-R0-SPEC-1)
++The finding is right: nothing pinned the ruling for a token other than a plain `user` one. The code already refused these cases, so this round adds tests only (7 cases in `test_mvp_143_session_ownership.py`, now 42) and changes no source.
++- `test_mvp_285_no_user_token_may_send_an_assistant_message` (6 cases): an assigned clinician, and one who is also an admin, for the patient; a clinician, admin, superadmin and therapist for themselves. Each gets the 403 of the role check (the text is compared, so the 403 of the access check does not count) and nothing is stored. The same caller may then write there as `user`, so it is the role that was refused. An admin for a patient is not a case here: the access check refuses that, and the 059 file covers it.
++- `test_mvp_285_an_assigned_clinician_cannot_claim_the_assistant_role_in_the_metadata`: the other way to the same label, on `/session/message` and `/store`.
++
++**RED.** The new tests pass on the current code, so there was no RED without a mutation. I broke the ruling in seven ways on a copy (deleted). The 35 older cases of this file passed under all seven; the new cases failed under each:
++
++| Mutation | Older cases | New cases |
++|---|---|---|
++| check only tokens with the `user` role | 35 passed | 6 failed |
++| clinicians exempt | 35 passed | 3 failed |
++| admins exempt | 35 passed | 2 failed |
++| check only self-writes | 35 passed | 2 failed |
++| check only writes for somebody else, or by a `user` token | 35 passed | 4 failed |
++| `/store` keeps a metadata role `assistant` | 35 passed | 1 failed |
++| `/session/message` takes `assistant` from the metadata | 35 passed | 1 failed |
++
++The 059 file was not run against the mutations (nine minutes a run on the busy machine), nor was the rest of the memory suite.
++
++**GREEN and regression.** 42 passed. `services/memory_service/tests` 2237 passed; `tests/realinfra/memory-service` 56 passed (REQUIRE_REALINFRA=1); `test_session_lifecycle.py` 9; `tests/contracts` 9; `test_service_conformance.py` 21 passed. Ruff is clean on the changed file.
++
++Concern 1 above stays open: an assigned clinician can still write into the patient's memory as `user`.
 diff --git a/docs/mvp/exec-state/reports/WS-18.12-report.md b/docs/mvp/exec-state/reports/WS-18.12-report.md
 new file mode 100644
 index 0000000..be7cbea
@@ -2915,10 +2938,10 @@ index 30861ac..5361517 100644
  
 diff --git a/services/memory_service/tests/test_mvp_143_session_ownership.py b/services/memory_service/tests/test_mvp_143_session_ownership.py
 new file mode 100644
-index 0000000..6d6b856
+index 0000000..83063e4
 --- /dev/null
 +++ b/services/memory_service/tests/test_mvp_143_session_ownership.py
-@@ -0,0 +1,354 @@
+@@ -0,0 +1,390 @@
 +"""MVP-143/MVP-285 (+ MVP-120 scoping): session and role integrity (WS-17.12)."""
 +from __future__ import annotations
 +
@@ -3127,6 +3150,42 @@ index 0000000..6d6b856
 +    assert sent.status_code == 201, sent.text
 +    [record] = memory_service_inmem._tier_3_session[UUID(user_id)]
 +    assert record.metadata["role"] == "assistant"
++
++
++@pytest.mark.parametrize("roles,for_a_patient", [
++    (["clinician"], True), (["clinician", "admin"], True),
++    (["clinician"], False), (["admin"], False), (["superadmin"], False), (["therapist"], False),
++], ids=lambda v: "+".join(v) if isinstance(v, list) else ("patient" if v else "own"))
++def test_mvp_285_no_user_token_may_send_an_assistant_message(
++    token_client, memory_service_inmem, roster, roles, for_a_patient
++) -> None:
++    """Whatever its roles, and also where the caller may write to the memory."""
++    caller = str(uuid4())
++    subject = str(uuid4()) if for_a_patient else caller
++    roster.assigned.add((caller, subject))
++    headers = _user_headers(caller, *roles)
++    refused = token_client.post(f"{BASE}/session/message", json=_message(subject, "assistant"), headers=headers)
++    assert refused.status_code == 403, refused.text
++    assert refused.json() == {"detail": "Only a service may add an assistant message"}
++    assert memory_service_inmem._tier_3_session == {} and memory_service_inmem._tier_2_working == {}
++    # It is the role that is refused: the same caller may write there as the user
++    allowed = token_client.post(f"{BASE}/session/message", json=_message(subject, "user"), headers=headers)
++    assert allowed.status_code == 201, allowed.text
++
++
++def test_mvp_285_an_assigned_clinician_cannot_claim_the_assistant_role_in_the_metadata(
++    token_client, memory_service_inmem, roster
++) -> None:
++    clinician, patient = str(uuid4()), str(uuid4())
++    roster.assigned.add((clinician, patient))
++    claimed = {"metadata": {"role": "assistant"}}
++    for path, body in (("/session/message", _message(patient, "user")),
++                       ("/store", {"user_id": patient, "content": "synthetic"})):
++        response = token_client.post(BASE + path, json={**body, **claimed},
++                                     headers=_user_headers(clinician, "clinician"))
++        assert response.status_code == 201, response.text
++    records = memory_service_inmem._tier_3_session[UUID(patient)]
++    assert [record.metadata.get("role") for record in records] == ["user", None]
 +
 +
 +def test_mvp_285_nobody_may_send_a_system_message(token_client, memory_service_inmem) -> None:

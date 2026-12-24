@@ -11,6 +11,14 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-24 (08:11 UTC): WS-05.12, WS-05.22, WS-04.10, WS-08.8 and WS-12.F2 held; WS-14.15, WS-14.16 and WS-10.11 corrected
+- At 08:11 UTC: 117 of 334 tasks done (W1 50 of 69 without F tasks; W2 1 of 77; W3 0 of 64). 95 held in `exec-state/pending/`; 9 in progress; 113 not started.
+- Held since 06:02: WS-05.12 (W3), WS-05.22 (W1), WS-04.10 (W3), WS-08.8 (W3), WS-12.F2 (W1).
+- Corrected: WS-14.15 and WS-14.16 (the old error-text wrapper is gone; shared code logs only the error type since WS-14.13). WS-10.11 (its stand-in runtime now uses the real ServiceRuntime).
+- Reviewed clean, final check running: WS-10.10, WS-03.8 and WS-17.12.
+- New W2 task WS-10.F1: LangGraph checkpoint tables show the node name `crisis_handler` beside a thread id with the user id; use a keyed hash or neutral node names.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-24 (06:02 UTC): WS-16.4 and WS-17.11 held; WS-05.12, WS-05.22 and WS-04.10 finished in review
 - At 06:02 UTC: 117 of 334 tasks done (W1 50 of 69 without F tasks; W2 1 of 77; W3 0 of 64). 92 held in `exec-state/pending/`; 9 in progress; 116 not started.
 - Held (after the controller's check): WS-16.4 (W2; 2,819 tests; the word lists are frozen) and WS-17.11 (W3, memory erasure). Finished and clean, the check running: WS-05.12, WS-05.22 and WS-04.10.

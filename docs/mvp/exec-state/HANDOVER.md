@@ -2,16 +2,14 @@
 
 Written by the scribe agent, documentation only. Updated for 2026-12-24 at about 01:15 UTC. Each fact names its source in brackets. Anything I could not confirm is marked **not confirmed**.
 
-## 1. Where things stand (06:02 UTC, 2026-12-24)
+## 1. Where things stand (08:11 UTC, 2026-12-24)
 
-- **Branch:** `claude/sleepy-bell-1va8qc`. HEAD is `982fda9` (the latest commit: WS-12.10, 12.11, 15.6, 08.7, 05.10, 13.14 and 18.12 held). `main` is `1a720d3` and must not be touched without the owner. Whether the branch is pushed is **not confirmed**. [git log]
-- **Commit rule:** at most one commit an hour unless urgent; the controller commits. The next commit is at 06:29 UTC. [owner rule; controller]
+- **Branch:** `claude/sleepy-bell-1va8qc`. HEAD is `58a227b` (program state: WS-16.4 and WS-17.11 held; WS-05.22, 05.12 and 04.10 reviewed). `main` is `1a720d3` and must not be touched without the owner. Whether the branch is pushed is **not confirmed**. [git log]
+- **Commit rule:** at most one commit an hour unless urgent; the controller commits. [owner rule]
 - **Uncommitted in the main tree** (the controller's files; they go into the next commit): the scribe's three files, the controller scripts, `wip/`, and the modified `CLAUDE.md`, `docs/mvp/*`, `services/diagnosis_service/*`, `src/solace_infrastructure/runtime/*`, `tests/bootstrap/*`. [git status]
 - **Agents and worktrees are alive.** They are gone only when this session's machine is gone. Check `ps` and `docker ps` before you start a lane, and run one check at a time. Worktrees are not durable copies: the patches in `exec-state/wip/` and `exec-state/pending/` are.
-- **Lane table:** `/tmp/claude-0/s/817651089420/scratchpad/w123/lanes.txt` (the controller's list, with workflow ids and worktrees). Its copy in the repo is `exec-state/tools/cloud/controller/lanes.txt`.
-- **Rehearsals (controller's reports; the scribe has not checked them):**
-  - W1: `stack.sh` and `w1land.sh` apply today's branch plus the merged lexicon, WS-12.6 to 12.9, 16.F2, 10.2 to 10.8, 11.2 to 11.5, 11.3 and 10.16 without a conflict.
-  - W2: the joined W1 code plus the 45 held W2 patches (worktree `w2land`): 24,044 tests pass in 16 suites. One red is the known therapy case that waits for lexicon batch E1. One real clash, in a WS-10.11 test whose stand-in runtime was outdated, is fixed in `pending/WS-10.11.patch` and green twice.
+- **Lane table:** `/tmp/claude-0/s/817651089420/scratchpad/w123/lanes.txt` (copied into section 3).
+- **Rehearsals (controller's reports; the scribe has not checked them):** W1 by `stack.sh` and `w1land.sh` applies without a conflict. W2: the joined W1 code plus the 45 held W2 patches passed 24,044 tests in 16 suites (`w2land`). The corrected WS-14.15 and WS-14.16 joined with WS-08.8 pass 1267 user-service, 47 erasure and 161 real-infrastructure tests.
 - **Deadline:** W1 to W3 engineering by 2026-12-25 19:00 UTC, quality first. [owner, 10:55 UTC on 2026-12-23]
 
 Counts per wave, from the task rows in `docs/mvp/TRACKER.md` (334 rows, by section header). W1 without the F tasks is 50 of 69 landed.
@@ -19,16 +17,17 @@ Counts per wave, from the task rows in `docs/mvp/TRACKER.md` (334 rows, by secti
 | Wave | Done | Built and reviewed, held (review) | Being built (in-progress) | Not started (todo) | Total |
 |---|---|---|---|---|---|
 | W0 | 65 | 0 | 0 | 0 | 65 (55 phase tasks plus 10 F tasks) |
-| W1 | 51 (50 without F) | 17 | 2 | 0 | 70 (69 without F) |
-| W2 | 1 | 49 | 3 | 24 | 77 |
-| W3 | 0 | 26 | 4 | 34 | 64 |
+| W1 | 51 (50 without F) | 18 | 1 | 0 | 70 (69 without F) |
+| W2 | 1 | 49 | 4 | 23 | 77 |
+| W3 | 0 | 28 | 4 | 32 | 64 |
 | W4 | 0 | 0 | 0 | 26 | 26 |
 | W5 | 0 | 0 | 0 | 32 | 32 |
-| **Total** | **117** | **92** | **9** | **116** | **334** |
+| **Total** | **117** | **95** | **9** | **113** | **334** |
 
-- Open: W1 19 task rows (17 held, 2 running: WS-12.3 and WS-05.22). The F tasks WS-12.F2, WS-12.F3 and WS-05.F2 are not in the tracker; all three are running (`ws12f2`, `ws12f3`, `ws05f2`). WS-05.F2 is the last W1 task and its live runs are done by the controller. W2 76 open, W3 64 open. W4 and W5 (58) come after, per owner.
-- Pending held patches: 91 files in `exec-state/pending/`. [ls pending]
-- **Finished and clean in review; the controller's check is running:** WS-05.12 (stub sign-in, W3), WS-05.22 (phrase recall suite; its live runs come at the W1 barrier), WS-04.10 (audit trail in every service, W3).
+- Open: W1 19 task rows (18 held, 1 running: WS-12.3). The F tasks WS-12.F2 (held), WS-12.F3 and WS-05.F2 (running) are not in the tracker. W2 76 open, W3 64 open. W4 and W5 (58) come after, per owner.
+- Pending held patches: 95 files in `exec-state/pending/`. [ls pending]
+- **Reviewed clean, the controller's final check running:** WS-10.10 (W2), WS-03.8 (W3), WS-17.12 (W3).
+- **Held as patches since 06:02:** WS-05.12 (W3), WS-05.22 (W1), WS-04.10 (W3), WS-08.8 (W3), WS-12.F2 (W1). Corrected: WS-14.15 and WS-14.16 (the old error-text wrapper is gone; shared code logs only the error type since WS-14.13), WS-10.11 (its stand-in runtime now uses the real ServiceRuntime; 45 passed twice).
 
 ## 2. How to resume in a new session
 
@@ -58,33 +57,35 @@ Counts per wave, from the task rows in `docs/mvp/TRACKER.md` (334 rows, by secti
     - `task-lane3.js` (W1), `task-lane-w2b.js` (W2), `task-lane-w3.js` (W3): one task through implement, two-lens review, skeptic panel, fix rounds and re-review. No git writes.
     - `lanes.txt`: unfinished lanes, with workflow id, worktree and hold condition (updated by save-state).
 
-## 3. What is running now (the controller's lane table and the tracker's in-progress rows)
+## 3. What is running now (the controller's lane table, `w123/lanes.txt`, and the tracker's in-progress rows)
 
-| Task | What it does | Worktree | Notes |
-|---|---|---|---|
-| WS-12.3 part D | Crisis lexicon v1 | `lexm` | W1. Part D is in review: 17 findings (11 important) are with the skeptics or in the fix round. W1 lands after parts D and E close. Tree `f2622b1` (earlier). |
-| WS-12.3 items E3 and E5 | Closing batch E: start-up load time; speed tests | `lexe` | W1 critical. Join with part D and items E1 and E2 (E1, E2 follow when part D closes). |
-| WS-05.22 | Deployed-configuration phrase-set recall E2E | `ws0522` | W1. Finished and clean; its live runs come at the W1 barrier. The controller's check is running. |
-| WS-12.F2, WS-12.F3 | Barrier tasks (W1) | `ws12f2`, `ws12f3` | Running early on the joined W1 code (commit `03e385e`). Not in the tracker. |
-| WS-05.F2 | The last W1 task; the controller does its live runs | `ws05f2` | Running (workflow `wld9x33su`). Not in the tracker. |
-| WS-10.10 | Durable, encrypted Postgres checkpointer with TTL, prune and erasure | `orc8` | W2. Running on `wip/WS-10.10.patch` (base `481d315`). |
-| WS-15.7 | Risk-aware fallback replies and visible LLM degradation | `ws157` | W2. Running. |
-| WS-16.5 | One categories-only `safety.crisis.detected` per diagnosis turn | `ws165` | W2. Started. |
-| WS-03.8 | Per-environment SOPS and age secrets rendered into root-only tmpfs | `ws038` | W3. Running. |
-| WS-04.10 | Audit trail in every service (AUDIT_HMAC_KEY a required secret) | `ws0410` | W3. Finished and clean; the controller's check is running. |
-| WS-05.12 | Stub OIDC provider for Google sign-in tests | `ws0512` | W3. Finished and clean; the controller's check is running. |
-| WS-08.8 | Logout and revocation (W3) | `ws088` | W3. Running. Do not merge with WS-08.13 (`W3-order.md` section 6). Next: WS-08.9 to 08.14. |
-| WS-17.12 | Session ownership, server-owned roles and clinician scoping in memory | `ws1712` | W3. Started. |
+| Task | Worktree | Workflow run | Wave | State |
+|---|---|---|---|---|
+| WS-12.3 part D (fix round) | `lexm` | `wf_befaa9fb-242` | W1 | Being built or reviewed; lands on the branch. |
+| WS-12.3-E items E3 and E5 (lexicon load time and speed) | `lexe` | `wf_31ec9e5c-243` | W1 | Critical; join with part D and items E1 and E2. |
+| WS-12.F3 | `ws12f3` | `wf_2b4bfdc7-2ad` | W1 | Land with W1. Not in the tracker. |
+| WS-05.F2 | `ws05f2` | `wf_f4080582-e97` | W1 | Land last in W1, after its live runs. Not in the tracker. |
+| WS-10.10 | `orc8` | `wf_f8fea211-35f` | W2 | Reviewed clean; the final check runs, then hold. |
+| WS-15.7 | `ws157` | `wf_49409fa0-1bc` | W2 | Hold. |
+| WS-16.5 | `ws165` | `wf_9501a8fe-f48` | W2 | Hold. |
+| WS-11.7 | `ws117` | `wf_efa4c3ec-7a6` | W2 | Hold (thread ownership on the chat, history, batch and WebSocket paths). |
+| WS-03.8 | `ws038` | `wf_0b4dfc53-c8f` | W3 | Reviewed clean; the final check runs, then hold. |
+| WS-17.12 | `ws1712` | `wf_7034c3c1-3f1` | W3 | Reviewed clean; the final check runs, then hold. |
+| WS-08.9 | `ws089` | `wf_51b4b206-7d3` | W3 | Hold. Next: WS-08.10 to 08.14. |
+| WS-04.11 | `ws0411` | `wf_049d18bf-779` | W3 | Hold. |
+| WS-10.F1 (new, W2) | not yet started | not yet started | W2 | LangGraph checkpoint tables show the node name `crisis_handler` beside a thread id with the user id: use a keyed hash or neutral node names. Not in the tracker. |
 
-Held since 05:15: WS-16.4 (W2; 2,819 tests; the word lists are frozen; WS-16.20 will let the model choose risks from a closed field) and WS-17.11 (W3, memory erasure).
+Held since 06:02: WS-05.12, WS-05.22 (W1), WS-04.10, WS-08.8, WS-12.F2 (W1). Held earlier (see below): WS-16.4 and WS-17.11.
 
-Held since 04:23 (already recorded): WS-12.10 and WS-12.11 (the safety chain 12.6 to 12.11 is complete), WS-15.6 and WS-08.7 (W2), WS-05.10 (W2), WS-13.14 and WS-18.12 (W3).
+Not started: WS-10.F1 (above) and WS-05.F2 (running). Old lane WS-10.10 is finished and being verified for its hold.
 
 ## 4. Held patches (built and reviewed, not on the branch)
 
 Sources: tracker notes, `plan/W2-order.md` section 5, `plan/W3-order.md` section 6, readiness files, ledger.
 
-**Held since 05:15:** WS-16.4 (W2) and WS-17.11 (W3). **Joint-rehearsal note:** WS-10.11's patch is updated (`pending/WS-10.11.patch`) for a clash in one of its tests, green twice.
+**Held since 06:02:** WS-05.12 (W3), WS-05.22 (W1), WS-04.10 (W3), WS-08.8 (W3), WS-12.F2 (W1). Corrected at 08:11: `pending/WS-14.15.patch` and `pending/WS-14.16.patch` (the error-text wrapper is gone), and `pending/WS-10.11.patch` (the real ServiceRuntime in its stand-in).
+
+**Held since 05:15:** WS-16.4 (W2) and WS-17.11 (W3).
 
 **Held since 04:23:** WS-12.10 and WS-12.11 (W1; the safety chain 12.6 to 12.11 is complete), WS-15.6 and WS-08.7 (W2), WS-05.10 (W2), WS-13.14 and WS-18.12 (W3).
 
@@ -126,18 +127,18 @@ Sources: tracker notes, `plan/W2-order.md` section 5, `plan/W3-order.md` section
 
 ## 5. Next steps in order
 
-**Until W1 closes (17 held, 2 running, and the F tasks WS-12.F2, WS-12.F3 and WS-05.F2):**
-1. The 06:29 commit (controller): the held WS-16.4 and WS-17.11, the finished WS-05.12, WS-05.22 and WS-04.10 after their check, the updated `pending/WS-10.11.patch`, `wip/` via `save-state.sh`, and the docs.
-2. WS-12.3: fix the 17 review findings of part D, finish closing batch E (E3 and E5 running; E1 and E2 after part D), then close and land.
+**Until W1 closes (18 held, 1 running, plus WS-12.F3 and WS-05.F2):**
+1. The 08:29 commit (controller): the W1 and W3 holds listed in section 4, the finished WS-10.10, WS-03.8 and WS-17.12 after their check, the corrected patches, `wip/` via `save-state.sh`, and the docs.
+2. WS-12.3: finish part D's fix round, then closing batch E (E3 and E5 running in `lexe`; E1 and E2 after part D), then close and land.
 3. The safety chain 12.6 to 12.11 lands together (held). WS-12.9's two file deletions land with it.
 4. Land WS-12.6 and WS-16.F2, then the chat stack in the order of section 4, WS-11.3 last, with WS-10.16. Repeat the landing rehearsal (`stack.sh`, `w1land.sh`) on the real landing.
-5. WS-05.22 after the lexicon closes; WS-12.F2 and WS-12.F3 (running); WS-05.F2 last, after its live runs at the W1 barrier.
+5. WS-12.F3 (running) and WS-05.22 (held; its live runs come at the barrier); WS-05.F2 last, after its live runs.
 6. W1 barrier (E1 to E8), run here.
 7. To-do at the W1 close: update the wording of DECISIONS.md D-05, D-06, D-21, D-22, D-28 and D-29. They still say sign-off before go-live; the 10:45 UTC ruling moved it to after the launch.
 
-**Then W2 (76 open):** running: WS-10.10, WS-15.7, WS-16.5. Held: WS-15.5, WS-02.9, WS-17.9, WS-08.5, WS-08.6, WS-10.13, WS-10.14, WS-10.16, WS-15.6, WS-08.7, WS-05.10, WS-16.4. The W2 landing rehearsal (`w2land`) passed on the joined W1 code (24,044 tests in 16 suites; one known red waits for lexicon batch E1). Critical path (`W2-order.md`): 09.7, 09.8, 04.8, 10.10, 11.7, 11.8, 11.9, 11.10, 11.13, 11.15. WS-06.F3 (move `CrisisPublishRetrier` into `solace_events`) before therapy and diagnosis go live; its brief is **not confirmed**. One full stack at a time.
+**Then W2 (76 open):** running: WS-10.10 (final check), WS-15.7, WS-16.5, WS-11.7. New: WS-10.F1 (checkpoint node names and the user id). Held: WS-15.5, WS-02.9, WS-17.9, WS-08.5, WS-08.6, WS-10.13, WS-10.14, WS-10.16, WS-15.6, WS-08.7, WS-05.10, WS-16.4. Critical path (`W2-order.md`): 09.7, 09.8, 04.8, 10.10, 11.7, 11.8, 11.9, 11.10, 11.13, 11.15. WS-06.F3 (move `CrisisPublishRetrier` into `solace_events`) before therapy and diagnosis go live; its brief is **not confirmed**. One full stack at a time.
 
-**Then W3 (64 open):** running: WS-03.8, WS-04.10 (finished), WS-05.12 (finished), WS-08.8, WS-17.12. Held: WS-03.7 with WS-05.13, WS-06.11, WS-14.13, WS-14.16, WS-13.14, WS-18.12, WS-17.11, WS-09.9 to 09.11. For the W3 landing: `AUDIT_HMAC_KEY` is needed in the set-up of tests that start an audited service, and databases made before WS-09.10 must be recreated (`handoffs.md`).
+**Then W3 (64 open):** running: WS-03.8 (final check), WS-17.12 (final check), WS-08.9, WS-04.11. Held: WS-03.7 with WS-05.13, WS-06.11, WS-14.13, WS-14.16, WS-13.14, WS-18.12, WS-17.11, WS-05.12, WS-04.10, WS-08.8, WS-09.9 to 09.11. For the W3 landing: `AUDIT_HMAC_KEY` is needed in the set-up of tests that start an audited service, and databases made before WS-09.10 must be recreated (`handoffs.md`).
 
 **Then** W4 (26) and W5 (32) and AWS, after W3 engineering, per owner.
 

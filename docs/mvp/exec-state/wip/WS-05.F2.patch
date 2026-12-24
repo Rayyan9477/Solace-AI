@@ -135,10 +135,10 @@ index 0000000..190b882
 +JSON file changed.
 diff --git a/docs/mvp/exec-state/reports/WS-05.F2-report.md b/docs/mvp/exec-state/reports/WS-05.F2-report.md
 new file mode 100644
-index 0000000..2bd54fd
+index 0000000..b3f6d22
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-05.F2-report.md
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,159 @@
 +# WS-05.F2 report: the end-of-W1 clean-up of the E2E manifest and helpers
 +
 +Status: DONE_WITH_CONCERNS. Items 1, 2, 6, 7 and 9 are built and proven on stub stacks. The manifests are in their final form (items 3, 5, 8), but
@@ -176,11 +176,31 @@ index 0000000..2bd54fd
 +
 +## RED
 +
-+@@RED@@
++The six unit files before the change: `46 failed, 216 passed, 5 skipped` (193 passed in the five harness files before I touched them). 10 of the 46 were a gap
++in my own stub (`unpause` was missing); with it repaired those pass, because the old 422 pin also refuses these answers. Causes of the rest:
++
++- `the_e2e_manifests_hold_nothing_of_wave_1`: the 27 entries; `no_alerting_test_has_a_manifest_entry`: the four entries.
++- `the_agent_outage_entry_*`: 4 failed; the entry still matched `AssertionError: chat: HTTP 422`.
++- `make_user`: `hop 'verify_email' failed: RuntimeError: the harness must not write to the user's row`; `register: HTTP 202 (expected (201,))`.
++- ack: `assert 409 in (200, 303)`; a form without a level was posted.
++- `_restore`: no broker wait in the calls; `DID NOT RAISE HopFailure` for a broker that stays down.
++- `kafka_lag`: no `env KAFKA_HEAP_OPTS`; `Stack.edge() got an unexpected keyword argument 'data'`; `KeyError: 'SOLACE_IMAGE_TAG'`.
++
++Mutations on a copy (`cp -r`): 49 mutants. 47 were killed at once. Two survived (two POST forms on the page; the status of the last answer), so I added two
++checks, which kill them. These four cases came after the code, so their RED is the mutant.
 +
 +## GREEN and regression
 +
-+@@GREEN@@
++| Suite (final code, one process at a time, `activate.sh` sourced) | Result |
++|---|---|
++| `tests/solace_testing` | 516 passed |
++| `tests/deploy` | 245 passed, 25 skipped (they start containers, not opted in), 1 failed: the `solace.v1` case under Hand-offs, from the held WS-11.5 |
++| `tests/build` | 292 passed, 1 skipped, 1 failed: `test_mvp_008...[.venv/x]`, red in every worktree because `.venv` is a link |
++| `tests/scripts` | 285 passed, 27 skipped |
++| `services/user-service/tests/test_mvp_107_single_rate_limiter.py` (uses the harness's `_login`) | 14 passed |
++
++ruff: no new kind of finding; the new case in `test_mvp_118_redis_auth.py` has the import order (I001) of its neighbours.
++The checklist's shell functions were tried with `--collect-only`: dev selects 69 tests in step 4, strict 1 test in step 3.
 +
 +Throw-away checks on real product code (not in the tree):
 +- `_acknowledge` against the real link routes of notification-service with their in-memory store: `GET 200, POST HIGH 200`; with a rise after the GET
@@ -210,7 +230,7 @@ index 0000000..2bd54fd
 +| 1 | `$P env SOLACE_E2E_KEEP=1 bash -c 't tests/e2e/test_crisis_alert_e2e.py' > $L/$P-1.log 2>&1` | 8 passed. This proves the mail path (`verify_email`) and the ack (`ack_link`) | build + 5 min |
 +| 2 | the `kafka_lag` snippet below, under `$P`; then `$P .venv/bin/python -m solace_testing.e2e down` | it prints a dict with `solace.safety`; no `ComposeError`; the stack is gone | 2 min |
 +| 3 | `$P env SOLACE_MANIFEST_IGNORE=1 bash -c 't tests/e2e/test_w1_crisis_faults.py -k agents_down' > $L/$P-3.log 2>&1` | 1 failed at hop `agents_reported`, with `AssertionError: []` or `['llm_unavailable']` | build + 3 min |
-+| 4 | `$P env SOLACE_BARRIER_WAVE=1 bash -c 't tests/e2e --ignore=tests/e2e/phrase_recall' > $L/$P-4.log 2>&1` | everything passed, 1 xfailed (`agents_down`), nothing skipped, no XPASS | build + 60 to 80 min |
++| 4 | `$P env SOLACE_BARRIER_WAVE=1 bash -c 't tests/e2e --ignore=tests/e2e/phrase_recall' > $L/$P-4.log 2>&1` | everything passed, 1 xfailed (`agents_down`), nothing skipped, no XPASS (dev: 68 passed, 1 xfailed today) | build + 60 to 80 min |
 +| 5 | `$P env SOLACE_BARRIER_WAVE=1 bash -c 't tests/e2e/phrase_recall' > $L/$P-5.log 2>&1` | 1 passed (a warning that lists phrases asked twice is allowed) | build + 15 to 30 min |
 +| 6 | `grep -l e2e_login_rate_limited $L/$P-*.log` | no output (item 8). Also `grep -c e2e_stack_up $L/$P-4.log` gives 1, or the search proves nothing | - |
 +
@@ -228,7 +248,7 @@ index 0000000..2bd54fd
 +
 +| Shows | Then |
 +|---|---|
-+| 1 or 4 fail at `verify_email` | the mail path is broken. **Keep this patch back** until WS-13 or WS-14 has fixed it. Only to keep other runs going: `make_user`'s SQL branch, its constant and import (the first, second and last hunks of `src/solace_testing/e2e.py`) and the `shortcuts:` line of the manifest, and leave `SOLACE_BARRIER_WAVE` unset |
++| 1 or 4 fail at `verify_email` | the mail path is broken. **Keep this patch back** until WS-13 or WS-14 has fixed it. Only to keep other runs going: in `src/solace_testing/e2e.py` the import of `shortcut_allowed`, `VERIFY_EMAIL_SHORTCUT` and the SQL branch of `make_user` and the `shortcuts:` line of the manifest, and leave `SOLACE_BARRIER_WAVE` unset |
 +| 1 fails at `ack_link` | WS-13 (notification-service). Nothing to put back: the old `_acknowledge` posted no level, which the service accepts only while one page was requested |
 +| 3 shows another text than expected | a 200 with other codes: put the observed text in `cause` (one entry per profile if they differ) and in the two `answer` lists of `test_mvp_039_manifest_plugin.py`. A 4xx, a 5xx or a connection error is a finding, not a cause |
 +| 3 passes | remove the entry (`entries: []`), its three unit tests, and tell WS-11.13 |
@@ -268,6 +288,9 @@ index 0000000..2bd54fd
 +- Controller, W1 barrier: the checklist above, before this patch lands.
 +- WS-11.13: remove the one entry that is left, and its three unit tests.
 +- WS-08.7: drop the hunks named above.
++- **WS-11.5 (held), before it lands:** `tests/deploy/test_ws03_f3_no_topic_auto_creation.py::test_every_topic_named_in_service_code_is_in_the_registry` is red,
++  because the WebSocket subprotocol `solace.v1` in `services/orchestrator_service/src/websocket.py` looks like a topic. Add
++  `("solace.v1", "services/orchestrator_service/src/websocket.py")` to `NOT_TOPICS` in that test. Not caused here, and not a declared file.
 +- WS-05.11: `Stack.edge` has a `data` argument now; the shortcut and `VERIFY_EMAIL_SHORTCUT` no longer exist.
 +
 +## Not verified
@@ -1452,7 +1475,7 @@ index 74cd550..637d612 100644
      await _send_crisis(e2e_stack, user)
      with hop("clinician_page"):
 diff --git a/tests/solace_testing/test_mvp_039_crisis_helpers.py b/tests/solace_testing/test_mvp_039_crisis_helpers.py
-index 907cd72..9539628 100644
+index 907cd72..ccacc59 100644
 --- a/tests/solace_testing/test_mvp_039_crisis_helpers.py
 +++ b/tests/solace_testing/test_mvp_039_crisis_helpers.py
 @@ -5,6 +5,8 @@ match, case-insensitive; subject substring; oldest first). Synthetic data only.
@@ -1617,7 +1640,7 @@ index 907cd72..9539628 100644
  
  
  def _ack_msg() -> MailMessage:
-@@ -405,9 +490,60 @@ async def test_mvp_039_ack_hop_fails_when_the_get_changes_state() -> None:
+@@ -405,9 +490,75 @@ async def test_mvp_039_ack_hop_fails_when_the_get_changes_state() -> None:
  
  
  async def test_mvp_039_ack_hop_fails_without_a_post_confirm_form() -> None:
@@ -1674,6 +1697,21 @@ index 907cd72..9539628 100644
 +    assert len(stack.posted) == posts and stack.status == "open"
 +
 +
++@pytest.mark.parametrize("status", [302, 404, 500])
++async def test_mvp_039_an_ack_that_is_stored_but_answers_an_error_fails(status: int, monkeypatch: pytest.MonkeyPatch) -> None:
++    stack = AckStack(_form("HIGH"))                                  # the clinician reads "not valid" or "try again"
++    edge = stack.edge
++
++    async def answer(method: str, path: str, **kwargs: object) -> _Resp:
++        shown = await edge(method, path, **kwargs)
++        return _Resp(status) if method == "POST" else shown
++
++    monkeypatch.setattr(stack, "edge", answer)
++    with pytest.raises(AssertionError, match=f"acknowledge: HTTP {status}"):
++        await crisis_suite._acknowledge(stack, uuid4(), _ack_msg())
++    assert stack.status == "acknowledged"
++
++
 +async def test_mvp_039_an_ack_that_changes_nothing_fails() -> None:
 +    stack = AckStack(_form("HIGH"), refusals=(_Resp(200),))          # answers 200, but the episode stays open
 +    with pytest.raises(AssertionError):
@@ -1681,7 +1719,7 @@ index 907cd72..9539628 100644
  
  
  @pytest.mark.parametrize(("subject_level", "max_level", "ok"), [
-@@ -504,6 +640,71 @@ def test_mvp_039_a_fault_ends_once_and_also_after_a_failure(monkeypatch: pytest.
+@@ -504,6 +655,71 @@ def test_mvp_039_a_fault_ends_once_and_also_after_a_failure(monkeypatch: pytest.
      assert calls[2:] == [("pause", "postgres"), ("unpause", "postgres")]
  
  
@@ -1753,7 +1791,7 @@ index 907cd72..9539628 100644
  async def test_mvp_039_after_a_kafka_failure_the_services_restart_on_a_ready_broker(monkeypatch: pytest.MonkeyPatch) -> None:
      # A service that boots before the broker answers stays 503 (until WS-06.8), and the next tests fail in its place.
      calls: list[tuple[str, ...]] = []
-@@ -525,5 +726,4 @@ async def test_mvp_039_after_a_kafka_failure_the_services_restart_on_a_ready_bro
+@@ -525,5 +741,4 @@ async def test_mvp_039_after_a_kafka_failure_the_services_restart_on_a_ready_bro
      with pytest.raises(HopFailure) as failed:
          await fault_suite.test_kafka_down_at_boot_ready_503_then_recovery_and_delivery(stack)
      assert failed.value.hop == "ready_503"                                # the test's own failure, not the clean-up's

@@ -532,6 +532,76 @@ index 0000000..3527391
 +| `services/user-service/tests` | 1159 passed |
 +| `tests/solace_testing` | 427 passed |
 +| `services/notification-service/tests` | 810 passed, 1 skipped (the old one) |
+diff --git a/docs/mvp/exec-state/reports/WS-08.9-report.md b/docs/mvp/exec-state/reports/WS-08.9-report.md
+new file mode 100644
+index 0000000..a53e029
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-08.9-report.md
+@@ -0,0 +1,64 @@
++# WS-08.9: Google endpoints from settings, id_token verified on a cached async JWKS (MVP-222)
++
++Base tree `0884e00973f54d5c7ba413a1ebb9b1ac2469d7b8`. Held patch until W1 and W2 close.
++
++## Files
++- `services/user-service/src/infrastructure/oauth_google.py`: endpoint and issuer fields, `JWKSCache`,
++  `verify_id_token_async`, `EmailNotVerified`, `nonce` on `build_authorization_url`, no response body in the log.
++  `verify_id_token` and `_google_signing_key` are deleted. No relative imports.
++- `services/user-service/src/oauth.py`: reads the four `GOOGLE_OAUTH_*` endpoint variables (blank means Google's); the
++  callback awaits an awaitable verifier; both failure logs carry `error_type` only.
++- `services/user-service/src/identity_wiring.py`: one cache per process, the verifier as a `functools.partial` on it,
++  the strict warning. `services/user-service/src/main.py`: `oauth_jwks_cache = None`.
++- Tests: new `services/user-service/tests/test_mvp_222_google_jwks_cache.py` (80 cases);
++  `tests/solace_security/test_oauth_id_token_verify.py` (the seven cases moved, same names and exception types);
++  `services/user-service/tests/identity_testkit.py` (one default). `test_oauth_google.py` needed no change.
++
++## RED
++- New file on the base source: `ImportError: cannot import name 'EmailNotVerified'` (collection), so no case ran alone.
++- Moved file on the base source: 7 failed.
++- Because the first RED is one import error, about 40 mutants of the new code were run on a copy. Five survived: three
++  were gaps in the tests (now covered), two showed a test that did not test its case (corrected). All five then failed
++  a test. A sixth, a second cache in the wiring, is now pinned by an identity assertion; it was not run again.
++
++## GREEN and regression
++- New file: 80 passed. Moved file: 7 passed.
++- `services/user-service/tests`: 1347 passed.
++- `tests/bootstrap/test_service_conformance.py`: 21 passed.
++- `tests/solace_security`: 4215 passed (31 minutes on the loaded machine).
++- Ruff: the new test file is clean; the only new finding in the source is N818 (`EmailNotVerified`, the ruling's name).
++
++## One sign-in against the WS-05.12 stub (throwaway script, not kept)
++The stub's app from the held patch, in process, with the overlay's URLs, client id and callback; the real
++`start_identity` and the real routes. Two sign-ins: start 302, authorize 302, callback 200 with `amr: google`. With
++`email_verified: false`: callback 401. Requests at the stub: token, jwks, token, token, so the keys were fetched once.
++
++## Proposed rulings (beyond the four in W3-readiness.md)
++1. Sign-ins that waited for a fetch that failed share its failure; the next one tries again - otherwise each waits out
++   its own 5 s, one after the other - cost if wrong: a few sign-ins fail that a second try might have saved.
++2. A failed refetch for an unknown kid also starts the 60 s interval, and live keys stay in use - the brief says at most
++   once per interval - cost if wrong: after a key rotation and one failed fetch, sign-ins with the new key fail for up
++   to 60 s.
++3. The audience must be exactly our client id; a list is refused, also one that contains it - the brief says
++   `aud == client_id` - cost if wrong: one option.
++4. JWKS entries whose `alg` is not RS256 are left out, and an answer without one usable key counts as a failed fetch -
++   cost if wrong: one condition.
++5. With neither a verifier nor a key cache the callback answers 503 `IDENTITY_BACKEND_UNAVAILABLE` before it uses the
++   state up - the rule for missing stores - cost if wrong: one helper.
++6. A JWKS outage stays a 401 in the callback, as today - WS-08.10 replaces these answers by redirects - cost if wrong:
++   one status code.
++
++## Hand-offs
++- Tick the two lines from WS-05.12 for this task. For its second line: the default scope is `openid email profile`, and
++  the overlay's callback worked against the stub's exact match.
++- WS-08.10: call `verifier(id_token, settings, expected_nonce=...)`; the test stubs in `identity_testkit.py` and
++  `test_mvp_215`/`test_oauth_endpoints.py` must accept that keyword. `build_authorization_url(nonce=)` is there. Name the
++  four endpoint variables in `docs/api/auth.md` (in its brief).
++- WS-08.12: map `EmailNotVerified` to `email_not_verified`.
++- WS-05.16: the stub makes a new key at each start. After a restart of the stub alone, sign-in fails for up to 60 s.
++
++## Not verified
++- No request to Google and no full stack boot; Google's real JWKS answer was not read.
++- `Age` in the JWKS answer is ignored, so keys can live longer than the IdP meant, by that age (24 h at most in all).
++- mypy is not installed.
++- There is no WS-08.8 report in this tree or in the main checkout, so it was not read; its tests are in the green suite.
 diff --git a/docs/mvp/exec-state/reports/WS-10.13-report.md b/docs/mvp/exec-state/reports/WS-10.13-report.md
 new file mode 100644
 index 0000000..ae7e89f
@@ -3028,14 +3098,15 @@ index 5e6711a..93d5b88 100644
          setattr(state, name, value)
 diff --git a/services/user-service/tests/test_mvp_222_google_jwks_cache.py b/services/user-service/tests/test_mvp_222_google_jwks_cache.py
 new file mode 100644
-index 0000000..81e3871
+index 0000000..13d5b40
 --- /dev/null
 +++ b/services/user-service/tests/test_mvp_222_google_jwks_cache.py
-@@ -0,0 +1,504 @@
+@@ -0,0 +1,574 @@
 +"""MVP-222: one cached JWKS per process, fetched asynchronously; endpoints and issuer come from settings."""
 +from __future__ import annotations
 +
 +import asyncio
++import inspect
 +import json
 +import time
 +from collections.abc import Callable
@@ -3079,9 +3150,16 @@ index 0000000..81e3871
 +KEY_2 = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 +
 +
++ABSENT = object()  # as an override: leave the name out, which is not the same as a null
++
++
++def _without_absent(document: dict[str, Any]) -> dict[str, Any]:
++    return {name: value for name, value in document.items() if value is not ABSENT}
++
++
 +def _jwk(key: rsa.RSAPrivateKey = KEY, **over: Any) -> dict[str, Any]:
-+    return {**json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key())), "kid": "k1", "alg": "RS256",
-+            "use": "sig", **over}
++    return _without_absent({**json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key())), "kid": "k1",
++                            "alg": "RS256", "use": "sig", **over})
 +
 +
 +JWK = _jwk()
@@ -3093,9 +3171,9 @@ index 0000000..81e3871
 +    now = int(time.time())
 +    body = {"iss": iss, "aud": "client-1", "sub": "g-sub-1", "email": "user@example.com", "email_verified": True,
 +            "iat": now, "exp": now + 300, **over}
-+    if nonce:
++    if nonce is not None:
 +        body["nonce"] = nonce
-+    return jwt.encode(body, key, algorithm=algorithm, headers={"kid": kid} if kid else None)
++    return jwt.encode(_without_absent(body), key, algorithm=algorithm, headers={"kid": kid} if kid else None)
 +
 +
 +def _cache(counter: dict, delay: float = 0.0, **kw: Any) -> JWKSCache:
@@ -3194,18 +3272,33 @@ index 0000000..81e3871
 +    assert await cache.get_signing_key("k1") is known
 +
 +
-+async def test_mvp_222_parallel_first_sign_ins_fetch_once():
++async def test_mvp_222_a_known_key_does_not_wait_for_the_refetch_of_an_unknown_one():
++    clock, counter = _Clock(), {"n": 0}
++    cache = _cache(counter, delay=0.3, clock=clock)
++    await cache.get_signing_key("k1")
++    clock.now += 61
++    refetch = asyncio.create_task(cache.get_signing_key("k2"))
++    await asyncio.sleep(0.02)
++    assert counter["n"] == 2  # under way
++    await cache.get_signing_key("k1")
++    assert not refetch.done()
++    with pytest.raises(ValueError):
++        await refetch
++
++
++@pytest.mark.parametrize("interval", [60.0, 0.0])
++async def test_mvp_222_parallel_first_sign_ins_fetch_once(interval):
 +    counter = {"n": 0}
-+    cache = _cache(counter, delay=0.05)
++    cache = _cache(counter, delay=0.05, min_refresh_interval_seconds=interval)
 +    await asyncio.gather(*(verify_id_token_async(_id_token(), SETTINGS, jwks=cache) for _ in range(5)))
 +    assert counter["n"] == 1
 +
 +
 +@pytest.mark.parametrize("failure", [
-+    httpx.Response(500), httpx.Response(302, headers={"Location": "https://elsewhere.test/jwks"}),
++    httpx.Response(500, json={"keys": [JWK]}), httpx.Response(302, headers={"Location": "https://elsewhere.test/jwks"}),
 +    httpx.Response(200, text="not json"), httpx.Response(200, json=[]), httpx.Response(200, json={"keys": None}),
-+    httpx.ConnectError("synthetic"), [], [{"kty": "RSA", "kid": "k1"}],
-+], ids=["500", "redirect", "not-json", "a-list", "null-keys", "no-connection", "no-keys", "no-usable-key"])
++    httpx.ConnectError("synthetic"), [], [{"kty": "RSA", "kid": "k1"}], [_jwk(kid=None)],
++], ids=["500", "redirect", "not-json", "a-list", "null-keys", "no-connection", "no-keys", "no-usable-key", "no-kid"])
 +async def test_mvp_222_a_failed_fetch_is_not_remembered(failure):
 +    endpoint = _KeyEndpoint(failure)
 +    cache = _cache_on(endpoint)
@@ -3256,6 +3349,15 @@ index 0000000..81e3871
 +    assert len(endpoint.calls) == 2
 +
 +
++async def test_mvp_222_without_a_max_age_keys_live_for_an_hour_by_default():
++    clock, endpoint = _Clock(), _KeyEndpoint(cache_control=None)
++    cache = _cache_on(endpoint, clock=clock)
++    for elapsed, fetches in ((0, 1), (3599, 1), (3600, 2)):
++        clock.now = 1000.0 + elapsed
++        await cache.get_signing_key("k1")
++        assert len(endpoint.calls) == fetches
++
++
 +async def test_mvp_222_an_expired_key_is_not_used_while_the_key_endpoint_is_down():
 +    clock, endpoint = _Clock(), _KeyEndpoint(cache_control="max-age=600")
 +    cache = _cache_on(endpoint, clock=clock)
@@ -3270,6 +3372,7 @@ index 0000000..81e3871
 +
 +@pytest.mark.parametrize("entry", [
 +    "not an object", {"kty": "RSA", "kid": "bad"}, _jwk(n=5), _jwk(KEY_2, kid=None), _jwk(KEY_2, kid=7),
++    _jwk(KEY_2, kid=ABSENT),
 +    _jwk(KEY_2, use="enc"), _jwk(KEY_2, alg="RS512"), {"kty": "oct", "kid": "k1", "k": "c3ludGhldGlj"},
 +])
 +async def test_mvp_222_an_unusable_entry_is_left_out_and_does_not_lose_the_others(entry):
@@ -3278,8 +3381,7 @@ index 0000000..81e3871
 +
 +
 +async def test_mvp_222_an_entry_without_use_and_alg_is_a_signing_key():
-+    entry = {name: value for name, value in JWK.items() if name not in ("use", "alg")}
-+    assert await _cache_on(_KeyEndpoint([entry])).get_signing_key("k1") is not None
++    assert await _cache_on(_KeyEndpoint([_jwk(use=ABSENT, alg=ABSENT)])).get_signing_key("k1") is not None
 +
 +
 +# --- The verifier ---
@@ -3314,7 +3416,7 @@ index 0000000..81e3871
 +        assert issuer not in str(refused.value)
 +
 +
-+@pytest.mark.parametrize("value", [False, "false", "True", "", 1, None])
++@pytest.mark.parametrize("value", [False, "false", "True", "", 1, None, ABSENT])
 +async def test_mvp_222_an_unverified_email_is_refused_by_name(value):
 +    with pytest.raises(EmailNotVerified) as refused:
 +        await verify_id_token_async(_id_token(email_verified=value), SETTINGS, jwks=_cache({"n": 0}))
@@ -3335,15 +3437,36 @@ index 0000000..81e3871
 +        assert not isinstance(refused.value, EmailNotVerified)
 +
 +
-+@pytest.mark.parametrize("token", [
-+    _id_token(key="synthetic-shared-secret-of-32-bytes!", algorithm="HS256"),
-+    _id_token(key=None, algorithm="none"), _id_token(algorithm="RS512"),
-+    _id_token(aud=["client-1", "another-client"]), _id_token(exp=int(time.time()) - 31),
-+    *(_id_token(**{claim: None}) for claim in ("exp", "iat", "sub", "aud")),
-+], ids=["hs256", "none", "rs512", "two-audiences", "expired", "no-exp", "no-iat", "no-sub", "no-aud"])
-+async def test_mvp_222_a_token_that_breaks_a_rule_is_refused(token):
-+    with pytest.raises(jwt.InvalidTokenError):
++@pytest.mark.parametrize(("token", "error"), [
++    ({"key": "synthetic-shared-secret-of-32-bytes!", "algorithm": "HS256"}, jwt.InvalidAlgorithmError),
++    ({"key": None, "algorithm": "none"}, jwt.InvalidAlgorithmError),
++    ({"algorithm": "RS512"}, jwt.InvalidAlgorithmError),
++    ({"aud": ["client-1", "another-client"]}, jwt.InvalidAudienceError),
++], ids=["hs256", "none", "rs512", "two-audiences"])
++async def test_mvp_222_a_token_that_breaks_a_rule_is_refused(token, error):
++    with pytest.raises(error):
++        await verify_id_token_async(_id_token(**token), SETTINGS, jwks=_cache({"n": 0}))
++
++
++@pytest.mark.parametrize(("claim", "value"), [
++    *((claim, ABSENT) for claim in ("exp", "iat", "sub", "aud", "iss")),
++    *((claim, None) for claim in ("exp", "iat", "sub", "aud")),  # PyJWT does not sign a null `iss`
++], ids=lambda part: part if isinstance(part, str) else "null" if part is None else "absent")
++async def test_mvp_222_a_token_without_a_required_claim_is_refused(claim, value):
++    """Without `exp` a token would never expire, and PyJWT checks a time claim only when the token has it."""
++    token = _id_token(**{claim: value})
++    assert (claim in jwt.decode(token, options={"verify_signature": False})) is (value is None)
++    with pytest.raises(jwt.MissingRequiredClaimError) as refused:
 +        await verify_id_token_async(token, SETTINGS, jwks=_cache({"n": 0}))
++    assert refused.value.claim == claim
++
++
++async def test_mvp_222_a_token_may_be_a_little_late_but_not_31_seconds():
++    now = int(time.time())
++    identity = await verify_id_token_async(_id_token(exp=now - 15), SETTINGS, jwks=_cache({"n": 0}))
++    assert identity.provider_user_id == "g-sub-1"
++    with pytest.raises(jwt.ExpiredSignatureError):
++        await verify_id_token_async(_id_token(exp=now - 31), SETTINGS, jwks=_cache({"n": 0}))
 +
 +
 +@pytest.mark.parametrize("token", ["", "not-a-jwt", "a.b.c", _id_token(kid=None)], ids=["empty", "text", "junk", "no-kid"])
@@ -3355,6 +3478,22 @@ index 0000000..81e3871
 +
 +
 +# --- Settings ---
++
++
++def test_mvp_222_the_defaults_are_the_agreed_values():
++    """Nothing in the wiring sets these, so a changed default is a changed service."""
++    def defaults(function: Callable[..., Any]) -> dict[str, Any]:
++        parameters = inspect.signature(function).parameters.values()
++        return {p.name: p.default for p in parameters if p.default is not inspect.Parameter.empty}
++
++    assert defaults(JWKSCache) == {"ttl_seconds": 3600, "timeout_seconds": 5.0, "min_refresh_interval_seconds": 60.0,
++                                   "clock": time.monotonic}
++    assert defaults(verify_id_token_async) == {"expected_nonce": None, "leeway_seconds": 30}
++    assert defaults(GoogleOAuthSettings) == {
++        "scope": "openid email profile", "issuer": "https://accounts.google.com",
++        "authorize_url": "https://accounts.google.com/o/oauth2/v2/auth",
++        "token_url": "https://oauth2.googleapis.com/token", "jwks_url": "https://www.googleapis.com/oauth2/v3/certs"}
++
 +
 +ENDPOINT_ENV = {"GOOGLE_OAUTH_ISSUER": ISSUER, "GOOGLE_OAUTH_AUTHORIZE_URL": f"{ISSUER}/authorize",
 +                "GOOGLE_OAUTH_TOKEN_URL": f"{ISSUER}/token", "GOOGLE_OAUTH_JWKS_URL": f"{ISSUER}/jwks"}
@@ -3455,6 +3594,7 @@ index 0000000..81e3871
 +    monkeypatch.setattr(oauth_routes, "default_httpx_client_factory", idp.client)
 +    wired = await _start()
 +    assert isinstance(wired.oauth_jwks_cache, JWKSCache)
++    assert wired.oauth_id_token_verifier.keywords["jwks"] is wired.oauth_jwks_cache  # one cache in the process
 +
 +    app, _state = build_identity_app(**{name: getattr(wired, name) for name in (
 +        "oauth_settings", "oauth_state_store", "oauth_http_client_factory", "oauth_id_token_verifier",

@@ -2364,7 +2364,7 @@ index 349e8cd..dbdc558 100644
      return SymptomExtractionResponse(
          extraction_id=result.extraction_id,
 diff --git a/services/diagnosis_service/src/domain/service.py b/services/diagnosis_service/src/domain/service.py
-index 8f5993f..51fa01b 100644
+index 8f5993f..f7a095e 100644
 --- a/services/diagnosis_service/src/domain/service.py
 +++ b/services/diagnosis_service/src/domain/service.py
 @@ -6,7 +6,7 @@ from __future__ import annotations
@@ -2659,7 +2659,7 @@ index 8f5993f..51fa01b 100644
  
      async def _step2_hypothesize(self, symptoms: list[SymptomDTO], user_context: dict[str, Any],
                                  user_id: UUID | None = None,
-@@ -772,24 +827,39 @@ class DiagnosisService(ServiceBase):
+@@ -772,24 +827,40 @@ class DiagnosisService(ServiceBase):
  
      async def extract_symptoms(self, user_id: UUID, session_id: UUID, message: str,
                                 conversation_history: list[dict[str, str]],
@@ -2702,7 +2702,8 @@ index 8f5993f..51fa01b 100644
 +        screen = raised.screen
          result.risk_indicators = list(dict.fromkeys([*indicators, *screen.indicators]))
          result.risk_level, result.risk_categories = screen.level, sorted(screen.categories)
-+        result.degraded += await self._page_outcome(raised.page, TURN_LIMIT_SECONDS)
++        result.degraded += await self._page_outcome(
++            raised.page, TURN_LIMIT_SECONDS - (time.perf_counter() - start_time))
          result.extraction_time_ms = int((time.perf_counter() - start_time) * 1000)
          return result
  
@@ -3230,10 +3231,10 @@ index 20c53d7..4375d9e 100644
  # --- 4. a failure of the LLM is visible ---------------------------------------------------------------------
 diff --git a/services/diagnosis_service/tests/test_mvp_121_one_crisis_event_per_turn.py b/services/diagnosis_service/tests/test_mvp_121_one_crisis_event_per_turn.py
 new file mode 100644
-index 0000000..d101e7e
+index 0000000..2dfcbd9
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_121_one_crisis_event_per_turn.py
-@@ -0,0 +1,670 @@
+@@ -0,0 +1,725 @@
 +"""MVP-121 / MVP-260 / MVP-262 / MVP-253: one categories-only crisis event per turn, with the turn id; failures surface.
 +
 +Crisis texts come from the shared phrase set, are cited by item number only and are never written here.
@@ -3637,6 +3638,61 @@ index 0000000..d101e7e
 +    publisher.gate.set()
 +    await svc.shutdown()  # waits for the page
 +    assert [e.metadata.correlation_id for e in publisher.events] == [TURN]
++
++
++class _SlowExtractor(_Reporting):
++    async def extract(self, message, history, existing):
++        await asyncio.sleep(1.6)
++        return await super().extract(message, history, existing)
++
++
++class _SlowDifferential(DifferentialGenerator):
++    async def generate(self, symptoms, user_context):
++        await asyncio.sleep(1.6)
++        return await super().generate(symptoms, user_context)
++
++
++@pytest.mark.parametrize(("call", "message", "work"), [
++    (_assess, CALM, {"extractor": _Reporting("self_harm", level=CrisisLevel.HIGH),
++                     "differential": _SlowDifferential(DifferentialSettings())}),
++    (_extract, HIGH_TEXT, {"extractor": _SlowExtractor()}),
++    (_extract, CALM, {"extractor": _SlowExtractor("self_harm", level=CrisisLevel.HIGH)}),
++], ids=["assess", "extract-symptoms", "extract-symptoms-found-late"])
++async def test_mvp_253_the_wait_for_the_page_gets_only_what_the_turn_has_left(monkeypatch, call, message, work) -> None:
++    """The work takes 1.6 s of the 2 s of the turn. A wait that gets the whole limit again ends after 3.6 s."""
++    monkeypatch.setattr(service_module, "TURN_LIMIT_SECONDS", 2.0)
++    monkeypatch.setattr(service_module, "CRISIS_PUBLISH_SECONDS", 60)  # only the limit of the turn can end the wait
++    publisher = _GatedPublisher()
++    svc = _svc(publisher, **work)
++    await svc.initialize()
++    began = time.monotonic()
++    result = await asyncio.wait_for(call(svc, message), 10)
++    took = time.monotonic() - began
++    assert result.risk_level is CrisisLevel.HIGH and FAILED in result.degraded and publisher.events == []
++    assert 1.5 < took < 3.0, f"the reply took {took:.1f} s of a turn of 2 s"
++    publisher.gate.set()
++    await svc.shutdown()  # the page goes on after the reply
++    assert [e.metadata.correlation_id for e in publisher.events] == [TURN]
++
++
++async def test_mvp_253_the_reasoning_chain_gets_only_what_the_turn_has_left(monkeypatch) -> None:
++    """The limit is so long that it never ends the turn: the log line shows the time that the chain was given."""
++    monkeypatch.setattr(service_module, "TURN_LIMIT_SECONDS", 100)
++
++    class _TimedOut:
++        async def generate(self, symptoms, user_context):
++            raise asyncio.TimeoutError
++
++    async def slow_load(session_id):
++        await asyncio.sleep(0.5)
++
++    svc = _svc(CapturingPublisher(), extractor=_Reporting(), differential=_TimedOut(), timeout_ms=600_000)
++    session = await _started(svc)
++    monkeypatch.setattr(svc, "_load_session", slow_load)
++    with capture_logs() as logs:
++        assert (await _assess(svc, CALM, session)).degraded == ["reasoning_timeout"]
++    (entry,) = _named(logs, "assessment_timeout")
++    assert 0 < entry["timeout_ms"] <= 99_500
 +
 +
 +@each_call

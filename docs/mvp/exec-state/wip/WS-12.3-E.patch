@@ -1,3 +1,147 @@
+diff --git a/docs/mvp/exec-state/reports/WS-12.3-E-report.md b/docs/mvp/exec-state/reports/WS-12.3-E-report.md
+new file mode 100644
+index 0000000..a0c2526
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-12.3-E-report.md
+@@ -0,0 +1,138 @@
++# WS-12.3-E: closing batch of the crisis lexicon
++
++This part covers items E3 and E5 only. E1, E2 and E4 are built in another worktree. Texts are cited by id only.
++
++# E3 and E5
++
++## Closing round 1 (2026-12-24)
++
++**Status: DONE.** Worktree `wt/lexe`, base commit `1398a4f`, no git writes.
++
++### The one command
++
++Renew the digest after ANY change of the lexicon YAML, `lexicon.py` or `normalize.py` (repository root, about 30 to 45 s of processor time):
++
++```
++PYTHONPATH=src .venv/bin/python -c "from solace_clinical.lexicon import renew_lint_digest; renew_lint_digest()"
++```
++
++It lints in full, whatever the old digest says, and only then writes `src/solace_clinical/crisis_lexicon_v1.lint.sha256`. When the digest is out
++of date, `test_the_shipped_digest_is_up_to_date` fails and names this command. **The controller must run it after joining E1/E2 with this lane.**
++
++### E3: load time
++
++What the 28 to 38 s were (processor time, one profile): two parses of every pattern, the code generation, and the lint, which was more than a quarter.
++
++- **The lint is a pass of its own** (`_lint_lexicon`) over the finished lexicon. It reads only the text of each compiled pattern and whether the rule pages.
++- **A matching digest skips that pass and nothing else.** YAML, a key said twice, totals, keys, levels, fragments, upper case, clause-crossing
++  constructs, unique ids and the compile of every pattern run on each load. 17 broken lexicons are refused with the lint forced off.
++- **Missing, unreadable, cut or different digest:** the full lint, and one WARNING `crisis_lexicon_linted_in_full` with the reason and the command.
++- **`parse_lexicon` always lints**, so every existing test of a refused pattern still tests the lint. One test lints the shipped lexicon in full
++  whatever the digest says.
++- **Win 1:** a pattern is parsed once; the anchors and the compiled pattern come from one tree (`_compile_parsed`). This uses private parts of `re`,
++  so the lint compares every pattern with `re.compile` (`==` compares code, flags, groups and text), and the digest covers those files.
++- **Win 2:** the garbage collector is off during a load (it cost nearly half of the parse) and is set back as it was, also after a failed load.
++- Nothing is lazy: every pattern is compiled when `load_lexicon` returns.
++
++**What the lint's verdict depends on**, and so what the digest is taken over:
++
++| Part | Why | Proof |
++| --- | --- | --- |
++| YAML bytes | the lexicon | 5 kinds of changed byte |
++| `lexicon.py` | the lint, the clause and exclusion ends | mutation by test and in a real copy of the packages |
++| `normalize.py` | named by the brief; the verdict does not read it today | mutation by test and in a real copy |
++| `re/__init__`, `_parser`, `_compiler`, `_constants`, `_casefix` | the lint reads their trees | mutation of each |
++| the interpreter's tag (`cpython-312`) | the C part of `re`, `str.isalnum` | mutation |
++| each pattern as it runs, and whether its rule pages | covers PyYAML, the fragments and `CrisisLevel` by value | another reading of the file; a changed level |
++
++`test_the_digest_covers_every_module_that_the_lint_runs` finds the modules by tracing a real lint, not from a list. The five `re` files are
++the same bytes in CPython 3.12.9 to 3.12.13, here (3.12.13) and in the pinned image (3.12.16), so one digest serves both.
++
++**Seconds of processor time** (one fresh process each, before and after turn by turn, load 18 to 25):
++
++| | before | after |
++| --- | --- | --- |
++| raised priority | 38.7, 28.0, 38.2 (best 28.0) | 10.0, 14.7, 9.4 (**best 9.4**) |
++| normal priority | 30.4, 38.4, 29.6 (best 29.6) | 12.4, 12.4 (the third fell on my own edit of `normalize.py` and linted in full, as it should: 33.5) |
++
++In the pinned service image: digest accepted, no WARNING, 16.9 s once, with a load above 20. I have no before number for the image.
++
++### E5: speed tests
++
++**The reference method with wall-clock time is not sound here.** With a load of 22 I kept only the samples whose references (0.8 to 1.4 ms) were within
++20 percent of their best: over ten rounds of 6 s the "clean" samples of the two 5 ms cases had medians of 50 to 153 ms, and the least one was 32 ms, for work of
++3 to 4 ms. A sample loses its turn while the short references beside it do not. Dropping disturbed samples of processor time worked, but gave up on two
++long cases (no clean sample in 30 s).
++
++So the tests take **processor time, scaled by the reference beside each sample** (`_scaled_seconds`): fixed work of 0.75 ms (searches that fail and
++word look-ups, none of the screen's code), three times before and three times after; the sample is divided by reference now / reference written, never
++by less than 1. No sample is dropped, so there is nothing to give up on. All budgets keep their numbers.
++
++Lowest, middle and highest of 12 medians with a load of 19 (ms):
++
++| 10,000 characters | wall clock | processor time | scaled (used) | budget |
++| --- | --- | --- | --- | --- |
++| one line | 3.1 / 11.1 / 11.4 | 3.0 / 3.3 / 3.4 | 2.9 / 3.1 / 3.2 | 5 |
++| line breaks | 3.8 / 11.7 / 13.7 | 3.7 / 4.0 / 4.2 | 3.6 / 3.7 / 3.8 | 5 |
++| dense clauses | 14.6 / 41.0 / 59.1 | 14.4 / 15.4 / 15.8 | 13.5 / 13.8 / 14.2 | 50 |
++| dense clauses, line breaks | 20.4 / 57.2 / 77.0 | 19.6 / 20.9 / 21.6 | 18.3 / 18.8 / 19.8 | 50 |
++
++**The 5 ms case with line breaks.** Its cost was one pattern of `repaired_form` (`_QUOTING`, 1.5 of 7.9 ms): it looked behind itself at every character,
++and only the reading with marked breaks gets there. Every alternative now starts at a sign, so the search skips the letters. Least processor time
++under load 5.2 ms before, 3.7 to 4.1 ms after. It reads every text as before (466,000 generated texts; a test keeps 96,000 of them).
++
++**The whole class.** Every timing in `test_screen_text_properties.py` now goes through the one clock; no `perf_counter` is left. The cases with one plain
++run or a ratio measure plainly first and beside the reference when that says no: a busy machine only adds to a plain run.
++`test_recall_danger.py` has its own processor-time helper and is not in this lane's files; it did not fail.
++
++**Proof** (load 15 to 24 from the other lanes, so I added no busy loops):
++
++- Budgets, repeated modifiers, both ratio cases and the clock's own tests: 17 passed, three times in a row, at normal priority.
++- `test_no_pattern_slows_down_on_repeats_of_its_own_words`: passed in all three of its runs (25 to 28 minutes each, raised priority, load 20 to 25).
++- A slow pattern put into a copy of the tree: a nested quantifier (36 ms on its own words) fails the pattern test 3 of 3 times; one that adds
++  about 3 ms for each 10,000 characters fails three budget tests 3 of 3 times.
++- The old tests under the same load: four budget tests plus four modifier cases, 3 runs: 4 failed, 4 passed; 5 failed, 3 passed; 4 failed, 4 passed, with medians of 74 to 295 ms.
++
++### No answer changed
++
++Before and after, over 56,452 texts: the phrase set, the held-out sets, every witness, every literal text of the clinical tests, and 24,000 variants with a line
++break, quotes or brackets. Level, categories, rule ids, negated rule ids and version are equal, byte for byte. Patterns, flags, anchors and the word list are equal too.
++
++### Tests changed
++
++No assertion or number was relaxed. Changed in how they take the time: the four `test_budget_*`, `test_repeated_modifiers_screen_inside_the_budget`,
++`test_no_pattern_slows_down_on_repeats_of_its_own_words`, `test_varied_text_costs_a_small_part_of_running_every_pattern`,
++`test_a_text_that_produces_every_reading_costs_a_bounded_multiple_of_plain_text`, `test_a_long_run_of_combining_marks_costs_in_line_with_its_length`,
++`test_a_repeated_word_that_the_repair_looks_up_costs_in_line_with_the_length`, `test_a_word_read_in_its_context_costs_in_line_with_the_length_of_the_message`,
++`test_no_character_that_normalization_spells_out_makes_a_message_slow`, and the users of `_grows_in_line`. Removed helpers: `_best_median_seconds`,
++`_cpu_seconds`, `_seconds_of`. New: `tests/clinical/test_lexicon_lint_digest.py` (56 cases) and 7 cases for the clock.
++
++### RED, GREEN, mutations
++
++- RED (E3): 47 failed, 5 passed, before the code (most of them because the functions did not exist; the mutations below show the behaviour).
++- GREEN: 56 passed (digest file), 7 passed (clock).
++- Mutations of `lexicon.py` in a copy (`cp -r`), each caught: digest always accepted, no WARNING, an unreadable digest accepted, `lexicon.py`, `normalize.py`,
++  the parser or the compiler left out, YAML bytes, lint input, paging flag or Python tag left out, CR LF counted, renewal without the lint, the collector left
++  off, the lint never run, totals unchecked, lint errors that escape. One more (no flag passed to the code generator) changes nothing: the tree carries the flag.
++
++### Regression
++
++- `tests/clinical`, all of it in four parts (`clinical.sh`, raised priority, load 18 to 25): 2114 + 2113 + 2113 + 2113 = **8453 passed**, no red, also no speed test.
++- `tests/build/test_import_roots.py` and `tests/test_syntax_and_imports.py`: 68 passed, 1 xfailed.
++- ruff: no new finding in `src/solace_clinical`. mypy is not installed here, so the types are not checked.
++
++### Rulings
++
++1. Ruling: a CR LF counts as LF in the digest - git and the Python installer write it on Windows, and Python and the YAML reader read both alike, so an image
++   built on the owner's machine keeps its short start - cost if wrong: none for the verdict, the text that is linted is the same.
++2. Ruling: the digest holds what the lint is given, not the source of PyYAML and `solace_common/enums.py` - an unrelated edit there would only force a
++   renewal - cost if wrong: none, a changed reading changes the digest.
++3. Ruling: processor time with a reference scale and no dropped samples, in place of the method in the brief - the numbers above - cost if wrong: a pattern slower by less than
++   the noise (about 5 percent) is seen later.
++
++### Concerns
++
++- `test_no_pattern_slows_down_on_repeats_of_its_own_words` needs about half an hour of processor time, before and after this change: its texts grow with
++  the square of a pattern's words (up to 20,455). It sets the length of the whole clinical suite.
++- What is left of a load is one parse and the code generation of 7.6 million characters of expanded patterns. It grows with the lexicon.
++- With a digest that is out of date a service starts as slowly as before. The WARNING says so, and the test stops it before it is merged.
 diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 new file mode 100644
 index 0000000..7b2bd71

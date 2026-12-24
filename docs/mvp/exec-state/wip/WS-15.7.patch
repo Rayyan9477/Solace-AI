@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-15.7-report.md b/docs/mvp/exec-state/reports/WS-15.7-report.md
 new file mode 100644
-index 0000000..c7b967a
+index 0000000..d762a2e
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-15.7-report.md
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,102 @@
 +# WS-15.7 report: risk-aware fallback replies and visible LLM degradation (MVP-098, MVP-200)
 +
 +Base tree `74573c016207d07110b99d4d36a88c5355b55676`; the head tree is `WS-15.7:head` in `snapshots.log`. Status: DONE_WITH_CONCERNS (see Concerns).
@@ -60,7 +60,7 @@ index 0000000..c7b967a
 +## Concerns
 +1. The session risk never goes down (WS-15.4), so with the LLM off (D-04, the normal path until the BAA) **every** later reply of an at-risk session is the same check-in. The
 +   brief asks for this, but it is close to the permanent lock that D-06 rejects. Decide in the D-05/D-06 sign-off whether therapy needs the watch window (3 turns or 30 minutes).
-+2. `next_steps`, `technique_applied` and `homework_assigned` still follow the phase, so a check-in can arrive with a technique or homework that its text does not mention.
++2. Closed in fix round 1: a check-in no longer comes with a technique, homework or the next steps of the phase.
 +3. An ELEVATED turn that ends in a failure result (no treatment plan after a restart) or in the 500 above shows no resources; only HIGH and CRITICAL are covered (WS-15.6).
 +
 +## Hand-offs
@@ -72,6 +72,40 @@ index 0000000..c7b967a
 +
 +## Not verified
 +- No real LLM, Bedrock or stack run; no HTTP `/ready` call with the `llm` check (the registration is tested, the endpoint is the runtime's own).
++
++## Fix round 1
++
++| Finding | Change |
++|---|---|
++| SPEC-1 (the half reserve has no test) | The slow-LLM test asserts `llm.calls == 1` for both cases. No production change. |
++| CRITICAL-1 (technique and homework beside the check-in) | `_generate_response` also returns whether the reply is the check-in. If so: no technique, no homework, `next_steps` from the new `generate_safety_next_steps()`. |
++
++- The technique is recorded on the session (and in `techniques_applied`) only after the reply is known, so a dropped one does not count towards CLOSING or in the end
++  summary, and no homework is created. `_select_and_apply_technique` is now `_select_technique`: it selects only.
++- This holds for a missing, failing or empty LLM, a risk from the session or from this turn, WORKING and CLOSING, and a risk that rises during the LLM call.
++- A template below ELEVATED and every LLM reply keep their technique, homework and phase steps.
++
++**RED**
++- CRITICAL-1: 41 failed, 57 passed on the old code. 19 show the technique in the result; 22 stop at the missing `generate_safety_next_steps`.
++- SPEC-1: the code was right, so the RED is the reviewer's mutant (`reserve = FINAL_PERSIST_RESERVE_SECONDS`): it passed before and fails now.
++
++**GREEN**
++- New file: 98 passed. 9 mutants on a copy, all caught, unmutated control green (48 selected cases).
++- At 300 ms the LLM was missed in 1 of 100 turns on the loaded machine. A timed run showed why: the first turn of a process took 400 ms before the LLM call
++  (imports; that is my reading), the other 59 at most 54 ms. The test now runs one untimed turn first.
++
++**Regression**
++- `services/therapy_service/tests`: 787 passed, 1 xfailed (old), 1 failed: `test_danger_to_others_is_flagged` (known, WS-12.3).
++- `tests/contracts` with `tests/integration/test_therapy_flow.py`: 18 passed.
++
++**Rulings (proposed)**
++6. A check-in drops the technique instead of naming it in its text - the check-in asks one thing, whether the user is safe - cost if wrong: one condition.
++7. The wording of the three safety steps is provisional, as in hand-off 5 (X-04, X-15) - cost if wrong: three strings.
++
++**Left open**
++- `TechniqueSelector` notes each selection in its own in-memory history, which lowers the score of that technique for 7 days. A dropped technique is noted too. It only affects
++  the ranking, and `technique_selector.py` is not a declared file. Hand-off: record the use from the caller.
++- An at-risk session whose LLM does answer keeps the phase's `next_steps`, for example "Reflect on today's insights" after a crisis. The finding is about the check-in; not changed.
 diff --git a/services/therapy_service/src/domain/response_generator.py b/services/therapy_service/src/domain/response_generator.py
 index dd72428..c6c5a71 100644
 --- a/services/therapy_service/src/domain/response_generator.py
@@ -559,10 +593,10 @@ index e52cfe4..567eeb3 100644
      await orch.initialize()
 diff --git a/services/therapy_service/tests/test_mvp_098_risk_aware_fallback.py b/services/therapy_service/tests/test_mvp_098_risk_aware_fallback.py
 new file mode 100644
-index 0000000..8362426
+index 0000000..5252cce
 --- /dev/null
 +++ b/services/therapy_service/tests/test_mvp_098_risk_aware_fallback.py
-@@ -0,0 +1,529 @@
+@@ -0,0 +1,537 @@
 +"""MVP-098 / MVP-200: template fallbacks respect session risk, and every LLM fallback is reported and counted."""
 +from __future__ import annotations
 +
@@ -584,7 +618,12 @@ index 0000000..8362426
 +)
 +from services.therapy_service.src.domain.session_manager import SessionManager
 +from services.therapy_service.src.domain.technique_selector import TechniqueSelector
-+from services.therapy_service.src.schemas import RiskLevel, SessionPhase, TechniqueDTO, TherapyModality
++from services.therapy_service.src.schemas import (
++    RiskLevel,
++    SessionPhase,
++    TechniqueDTO,
++    TherapyModality,
++)
 +from solace_clinical import crisis_resources, level_rank, screen_text
 +
 +NORMAL = "Work was stressful this week"
@@ -1019,6 +1058,9 @@ index 0000000..8362426
 +
 +@pytest.mark.parametrize("stubborn, max_ms", [(False, 300), (True, 1500)], ids=["cancellable", "ignores-its-cancellation"])
 +async def test_mvp_200_a_slow_llm_is_given_up_at_the_turn_deadline(stubborn, max_ms) -> None:
++    # The first turn of a process also imports modules, which can take longer than the 150 ms that the LLM gets here.
++    warm, _, warm_uid, warm_start = await _started(_LLMRecording())
++    await warm.process_message(warm_start.session_id, warm_uid, NORMAL, [])
 +    llm = _LLMHangs(stubborn=stubborn)
 +    orch, manager, uid, start = await _started(llm, settings=_settings(max_ms))
 +    manager.get_session(start.session_id).current_risk = RiskLevel.ELEVATED

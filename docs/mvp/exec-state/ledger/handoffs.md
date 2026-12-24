@@ -888,3 +888,31 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-05.22) WS-12: every miss is a clinical-safety finding, sent by phrase index. Do not merge the dev and strict results into one claim.
 - [ ] (from WS-05.22) WS-05.F2: keep tests/e2e/phrase_recall/expected_failures.yaml at 'entries: []'.
 - [ ] (from WS-05.22) CI's manual e2e job and scripts/ci/ci_local.py now include this suite and a second stack build, one after the other.
+- [ ] (from WS-10.10, controller) New small task WS-10.F1 (W2, before its barrier): the checkpoint tables show in clear that a thread had a crisis, because LangGraph's bookkeeping holds node names such as branch:to:crisis_handler beside a thread id that contains the user id. Store a keyed hash of the thread id, or neutral node names. Until then only solace_app and the migrator can read the tables.
+- [ ] (from WS-04.10) Tick in handoffs.md once this lands: lines 48, 66, 367, 519, 587, 621 and 683 (reasons in the report).
+- [ ] (from WS-04.10) WS-03.8 and WS-04.11: AUDIT_HMAC_KEY now has a dev_default in env-contract.yaml and an entry in FORBIDDEN_VALUES.
+- [ ] (from WS-04.10) WS-14.18: still the owner of starting audit_chain_verifier in user-service.
+- [ ] (from WS-08.8) Closes (from WS-08.3) for WS-08.8, and (from WS-14.16) WS-08.8.
+- [ ] (from WS-08.8) WS-14.13 or WS-14.15: test_mvp_216_erasure_retry.py must read error_type instead of error.
+- [ ] (from WS-08.8) WS-08.17: in /auth/reauth an enrolled user must not get through with the password alone or with the Google path alone; count wrong codes in the same StepUpGuard.
+- [ ] (from WS-08.8) WS-08.20 and every route that takes a 'sensitive' token: call verify_reauth_token, then claim it with rotation_store.consume and go on only if kind is 'rotate'. Verifying does not use it up.
+- [ ] (from WS-08.8) WS-08.10: /auth/reauth returns a token, so it needs Cache-Control: no-store too.
+- [ ] (from WS-08.8) WS-08.14: the log events reauth_failed, reauth_session_ended, account_deletion_refused and erased_account_sessions_not_revoked mark the places for audit rows.
+- [ ] (from WS-08.8) WS-05.15 and WS-05.16: DELETE /users/me needs a reauth first and answers 202.
+- [ ] (from WS-08.8) WS-11.15: docs/API-HANDOFF.md does not list /auth/reauth or the account deletion.
+- [ ] (from WS-08.8) Owner of the alert rules: the ERROR event erased_account_sessions_not_revoked has no alert.
+- [ ] (from WS-08.8) WS-14.13 or WS-14.15: test_mvp_216_erasure_retry.py must read error_type (already in the round 0 report).
+- [ ] (from WS-12.F2) After WS-12.3-E: run tests/clinical/test_ws12_f2_clinical_record.py again. The test reads the levels of SH-HURT-SELF, SI-END-LIFE and SI-END-LIFE-INTENT from the lexicon. Check by hand that rope-chair still pages nobody and that no floor moved.
+- [ ] (from WS-12.F2) WS-12.3-D/E: correct 11.7 (LOW shows no resources outside a watch) and the same claim in the header comment of crisis_lexicon_v1.yaml, then drop the last sentence of item 4 in 11.10.
+- [ ] (from WS-12.F2) WS-15.4: update the first banner, 3.2 and the therapy line of 11.10; a test goes red until that is done.
+- [ ] (from WS-12.F2) WS-15.5: remove the therapy gap and question 22; a test goes red until that is done. WS-15.6: remove the last sentence of the therapy gap.
+- [ ] (from WS-12.F2) WS-12.F3: update the line in 11.10 that says it was not finished.
+- [ ] (from WS-12.F2) Owner / X-15: decide question 24. Admitting only users in the US until W3 is the simple way out.
+- [ ] (from WS-12.F2) WS-08.21, WS-07.12 and WS-11.21: update the locale gap, the line above the texts and question 24. The two-way tests go red when WS-08.21 or WS-11.21 lands; no test watches WS-07.12.
+- [ ] (from WS-12.F2) WS-15.23: update the therapy gap and question 22. WS-15.6 changes nothing there; the round 0 hand-off line is corrected.
+- [ ] (from WS-12.F2) WS-10.10: update the watch bullet, the 'Restart' gap and question 5 when the conversation is stored. The test goes red then.
+- [ ] (from WS-12.F2) Any later change of the reply rules (WS-10.8): count the hand-written sets again.
+- [ ] (from WS-12.F2) Owner of docs/runbooks/alerting.md: the steps of CrisisEventPublishFailures speak of Kafka and the outbox only. Add: do not stop or redeploy the orchestrator or the safety service while the database is down, and look for safety_crisis_record_lost and orchestrator_crisis_publish_retry_abandoned in the log afterwards.
+- [ ] (from WS-12.F2) WS-12.3-E: repeat the clinical file after the lexicon lands (unchanged from round 1).
+- [ ] (from WS-12.F2) Any change of the WS-10.8 reply rules: count the sets again, now also the sets of 16, 10, 12 and 30.
+- [ ] (from WS-17.12) WS-17.14: refuse (403) a /session/message by any user token that is not the subject's own; /store must drop role 'user' as well when the caller is not the subject or a service acting for them. Update the clinician cases of test_mvp_059_api_ownership.py, test_mvp_143_session_ownership.py and test_mvp_120_clinician_scope_pg.py.
