@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-12.3-E-report.md b/docs/mvp/exec-state/reports/WS-12.3-E-report.md
 new file mode 100644
-index 0000000..861e967
+index 0000000..49d6e69
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-12.3-E-report.md
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,178 @@
 +# WS-12.3-E: closing batch of the crisis lexicon
 +
 +This part covers items E3 and E5 only. E1, E2 and E4 are built in another worktree. Texts are cited by id only.
@@ -159,11 +159,12 @@ index 0000000..861e967
 +  lint passed this lexicon, so nothing unlinted gets in.
 +- **A named group cannot stand in the lexicon** (`P` is upper case, which the loader refuses), so the names are tested on `_compile_parsed` and on
 +  `_lint_lexicon` directly and not in the small lexicon.
-+- **The scenario of SAFE-1, repeated** on a `cp -r` copy with the shipped lexicon (saved 12 s after the start): @@REAL@@
++- **The scenario of SAFE-1, repeated** on a `cp -r` copy with the shipped lexicon (saved 12 s after the start): the command ends with
++  "the code of the lint changed while this ran; no digest is written", the digest file is untouched, and the next load warns, lints in full and refuses SI-WANT-DIE.
 +
 +**RED** (before the code): 27 failed, 71 passed. 14 of them for code saved during the lint, 3 for the real command in a copy, 6 for names and group counts.
 +4 more were mistakes in my new tests (a text that compiles to the same code), corrected before the code. The new cases of TEST-1 and TEST-3 pass on the old code, which was right; the mutations are their RED.
-+**GREEN:** @@GREEN@@
++**GREEN:** 97 passed without the two shipped cases; those two passed in the regression.
 +
 +**Mutations** (`cp -r` copy, digest test file without the shipped cases, all caught; failures in brackets): only the first rule linted (31), only the first pattern of each
 +rule (37), the last rule left out (31), no comparison (13), `==` only (6), groups not compared (3), names lost (2), index of names lost (1), collector left on (1), pattern
@@ -174,7 +175,8 @@ index 0000000..861e967
 +
 +**No answer changed:** this round does not touch how a pattern is read, compiled or screened; only the lint's comparison and the renewal differ.
 +
-+**Regression:** @@REG@@
++**Regression:** `tests/clinical` in four parts (`clinical.sh`, raised priority, load 17 to 28): 4 x 2124 = **8496 passed**, no red, also no speed test. `tests/build/test_import_roots.py` and
++`tests/test_syntax_and_imports.py`: 68 passed, 1 xfailed. A shipped load with the renewed digest: no lint, 11.6 s of processor time.
 +
 +**Ruling:** the check of the running code compares the whole of `lexicon.py` and not the import of `normalize.py` and `re` - no import-time file reads (the package promises none), and the lint takes nothing
 +from `normalize.py`, while `re` is loaded at the start of Python - cost if wrong: a save of one of these files in the moment between its import and the first line of the renewal is not seen.

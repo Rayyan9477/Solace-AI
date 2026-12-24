@@ -1,3 +1,81 @@
+diff --git a/docs/mvp/exec-state/reports/WS-17.13-report.md b/docs/mvp/exec-state/reports/WS-17.13-report.md
+new file mode 100644
+index 0000000..8caf570
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-17.13-report.md
+@@ -0,0 +1,72 @@
++# WS-17.13 report: no text to an embedding API, and no query or stored text in the logs
++
++Status: DONE_WITH_CONCERNS (one PHI log line in a file I may not edit). Base tree `5dc52f806a869fa0f48cde569e36f2d459538fa7`; the head tree is in `snapshots/snapshots.log` (label `WS-17.13:head`). Early W3 lane, held until W1 and W2 close.
++
++## Files
++All under `services/memory_service/`.
++- `src/domain/service.py`: `_generate_embedding` is gone. Weaviate, when it is on, gets `embedding=[]`. `import os` stays (`initialize()` uses it).
++- `src/main.py`
++  - `MemoryServiceAppSettings.embeddings_provider: Literal["none"]` (`MEMORY_EMBEDDINGS_PROVIDER`); any other value stops the start.
++  - The lifespan logs `memory_semantic_retrieval_disabled` once.
++  - `build_memory_service` refuses `WEAVIATE_ENABLED=true` in strict with `StartupDependencyError("weaviate", ...)`.
++- `src/infrastructure/weaviate_repo.py`, `redis_cache.py`, `rag_pipeline.py`, `src/domain/consolidation.py`, `knowledge_graph.py`, `src/events.py`: every `error=str(e)` is now `error_type=type(e).__name__`. `ConsolidationOutput.error` holds the type too. `triple_added` no longer logs the subject.
++- `src/api.py`: no change. WS-17.4 already logs only `query_present` and `query_length`.
++- `src/infrastructure/hybrid_search.py`: no change. WS-17.10 did it.
++- `tests/test_mvp_145_no_phi_egress.py`: new, 36 cases.
++- `tests/test_mvp_062_erasure_every_store.py`: set-up of one test only. It replaced `_generate_embedding`, which is gone; it now records what reaches `store_vector`. Both assertions are unchanged.
++
++## RED (before any source change)
++**30 failed, 6 passed**: `['https://api...1/embeddings'] == []`; `('domain/service.py', 237)` imports `httpx`; `DID NOT RAISE StartupDependencyError` (4 cases); `DID NOT RAISE ValidationError`; no `memory_semantic_retrieval_disabled`; `SYNTHETIC-PHI-MARKER` in the log lines of the vector store, cache, events, retrieval pipeline, consolidation and knowledge graph.
++
++The 6 that passed guard behaviour that was already right: the query text on `/retrieve` (twice), `/session/message`, `/context`, and the two permitted Weaviate starts. The `/store` case did fail: the error of the vector store quoted the text.
++
++## GREEN and regression
++| Suite | Result |
++|---|---|
++| `test_mvp_145_no_phi_egress.py` with `test_mvp_062...` and `test_ws04_f2...` | 93 passed |
++| `services/memory_service/tests` (final files, includes the new one) | 2273 passed |
++| `tests/integration/test_session_lifecycle.py` | 9 passed |
++| `tests/deploy/test_mvp_002_weaviate_health.py`, `test_env_contract.py` | 23 passed, 1 skipped |
++| `test_mvp_038_lint_gate.py`, `test_import_roots.py` | 17 passed, 1 xfailed |
++
++- The first full memory run had 1 failure, `test_mvp_278_ranking_prints_no_progress_bars`. My new lifespan test left the service's logging set-up behind. It now restores it, with the same fixture as `test_mvp_062`; the full run above is after that fix. The other suites ran before it; only the new test file changed since.
++- Mutations on a copy (deleted), new file only: 13 of 13 killed, among them strict read from only one of the two variables, `str` in place of `Literal`, `f"{e}"` in a log line, `logger.exception`, and an HTTP client import in another module.
++- Ruff: the test files are clean; the sources have the same number of findings as before.
++
++## Proposed rulings
++1. Strict refuses `WEAVIATE_ENABLED=true` (readiness file) - D-04 says writes are off, the text would be stored in clear and nothing reads it - cost if wrong: one check to remove when a vendor is approved.
++2. A blank `MEMORY_EMBEDDINGS_PROVIDER` is refused like any other value - only `none` is approved, and compose sets it - cost if wrong: one validator.
++3. `triple_added` loses its subject, although the readiness file names only the error lines - a subject is the user's own word, and the file is declared - cost if wrong: one field in a debug line.
++
++## Concerns
++1. **`src/domain/semantic_memory.py:240` still logs `subject=subject` (`triple_stored`, debug).** It can be the user's own words. The file is not declared, so I left it. Nothing in the running service builds `SemanticMemoryManager` today.
++2. Outside strict, `WEAVIATE_ENABLED=true` still writes text in clear to Weaviate, and nothing reads it.
++3. A strict deployment that once ran with Weaviate on must now turn it off, and an erasure then skips the vectors of that run (known since WS-17.11). Delete the `weaviate_data` volume in that case. No compose file or overlay turns it on.
++
++## Hand-offs
++- Can be ticked: the line to WS-17.13 from WS-17.4, and the log part of the WS-17.11 line "log error_type in the remaining lines of weaviate_repo.py and redis_cache.py" (its MGET part stays open).
++- Next memory task that may edit `semantic_memory.py` (WS-17.15 or 17.16): drop `subject` from `triple_stored`.
++- Owner of `deploy/env/env-contract.yaml`: the note of `WEAVIATE_ENABLED` should say that strict refuses `true`.
++- No owner: `cache_embedding` and `get_cached_embedding` in `redis_cache.py` have no caller.
++
++## Not verified
++- The live stack, `tests/realinfra/memory-service`, a real Weaviate, and `mypy`.
++- The runtime's own exception handler logs an unexpected error with its traceback; that is outside this service.
++
++## Fix round 1
++**WS-17.13-R0-SPEC-1: half closed. The log line itself is still open.** It is in `src/domain/semantic_memory.py`, which this task may not edit, and the finding gives it to the next memory task.
++
++- **Closed: the guard did not see this kind of field.** New `test_mvp_279_no_log_call_carries_a_field_of_user_text` in `test_mvp_145_no_phi_egress.py` (now 37 cases) reads every log call of the service. It fails when a call carries a name that holds user text (content, query, subject, metadata, ...); a length, a comparison or a type is allowed.
++- **Class check:** all log fields of the service were listed. The only offender is `triple_stored`, and it logs two free-text fields: `subject` and also `predicate`, which the finding does not name (it is an enum in `knowledge_graph.py`, but plain text here).
++- **Still open:** the test pins exactly these two entries. A new offender fails it, and so does fixing the line without deleting the entries.
++- **RED:** with `offenders == []` the test failed on the current code, 1 failed, 1 passed (the exception guard). It is green only because of the two pinned entries; no source file changed in this round.
++- **Mutations** on a copy (deleted): 8 of 8 killed, among them a slice, an f-string, a dict value, and the fixed line with the entries left in.
++- **Limit:** the guard goes by name. Text under a name that is not in `TEXT_NAMES`, or inside a `**dict`, passes.
++
++| Suite | Result |
++|---|---|
++| `services/memory_service/tests` | 2274 passed |
++| `tests/integration/test_session_lifecycle.py` | 9 passed |
++| `tests/deploy/test_mvp_002_weaviate_health.py`, `test_env_contract.py` | 23 passed, 1 skipped |
++
++**Hand-off (replaces the `semantic_memory.py` line above), WS-17.15 or 17.16:** declare `semantic_memory.py` and `test_mvp_145_no_phi_egress.py`; drop `subject` and `predicate` from `triple_stored`; change the pinned list to `[]`.
 diff --git a/services/memory_service/src/domain/consolidation.py b/services/memory_service/src/domain/consolidation.py
 index c35677a..7269265 100644
 --- a/services/memory_service/src/domain/consolidation.py
@@ -379,14 +457,16 @@ index d8a12e0..a2c7f82 100644
      await service.store_memory(content="while it is down", **stored)
 diff --git a/services/memory_service/tests/test_mvp_145_no_phi_egress.py b/services/memory_service/tests/test_mvp_145_no_phi_egress.py
 new file mode 100644
-index 0000000..d067868
+index 0000000..e1fde7d
 --- /dev/null
 +++ b/services/memory_service/tests/test_mvp_145_no_phi_egress.py
-@@ -0,0 +1,343 @@
+@@ -0,0 +1,435 @@
 +"""MVP-145/277/279: no direct embedding egress, honest settings, no query or stored text in logs (WS-17.13)."""
 +from __future__ import annotations
 +
 +import ast
++import logging
++from collections.abc import Iterator
 +from decimal import Decimal
 +from pathlib import Path
 +from types import SimpleNamespace
@@ -394,6 +474,8 @@ index 0000000..d067868
 +
 +import httpx
 +import pytest
++import structlog
++from fastapi import FastAPI
 +from fastapi.testclient import TestClient
 +from pydantic import ValidationError
 +from structlog.testing import capture_logs
@@ -413,6 +495,25 @@ index 0000000..d067868
 +SRC = Path(memory_main.__file__).parent
 +# Clients that could send text to a vendor from inside the service; the LLM gateway lives in src/
 +HTTP_CLIENTS = {"httpx", "requests", "aiohttp", "openai", "anthropic", "urllib3", "urllib.request", "http.client"}
++# Names that hold a user's own words, or a whole object that does
++TEXT_NAMES = {
++    "content", "text", "query", "message", "messages", "summary", "subject", "predicate", "object", "object_value",
++    "topic", "topics", "key_topics", "title", "description", "entity_name", "document", "documents", "facts", "triple",
++    "record", "records", "request", "metadata", "current_message", "initial_context", "assembled_context",
++    # the other free-text fields of the API; the client or the model fills them, so a "type" is no fixed word either
++    "content_type", "session_type", "emotion_detected", "retrieval_query", "priority_topics", "summary_generated",
++    "previous_session_summary", "profile_facts", "knowledge_graph", "recent_sessions", "therapeutic_context",
++    # the same texts under the names the modules give them
++    "obj", "payload", "event_data", "fact", "fact_data", "extracted_facts", "new_content",
++    "query_text", "query_tokens", "rephrased_queries", "keyword", "existing_context", "user_messages", "memory_records",
++    "summary_text", "summary_data", "previous_summary", "key_insights", "progress_notes", "final_context", "profile",
++    "user_profile", "personal_facts", "safety_information", "support_network", "triggers", "trigger", "strategy",
++    "coping_strategies", "diagnosed_conditions", "current_treatments", "topics_detected", "emotional_arc", "emotion",
++    "alias", "aliases", "attributes", "related_entities", "entities_affected", "triples_created", "session_memory",
++    "working_memory", "priority_content",
++}
++# Fields of the API that are text by type only: a role is one of two words, the others name sections of the context
++NOT_TEXT = {"role", "sources_used", "token_breakdown"}
 +
 +
 +class RecordingLogger:
@@ -436,6 +537,19 @@ index 0000000..d067868
 +def _lexicon() -> None:
 +    """The first load takes many seconds of CPU: here, once, not inside a test."""
 +    load_lexicon()
++
++
++@pytest.fixture
++def lifespan_app() -> Iterator[FastAPI]:
++    """The app of the service. Its lifespan replaces the process's logging set-up; later tests get theirs back."""
++    root, configured, config = logging.getLogger(), structlog.is_configured(), structlog.get_config()
++    handlers, level = list(root.handlers), root.level
++    yield memory_main.app
++    root.handlers[:] = handlers
++    root.setLevel(level)
++    structlog.reset_defaults()
++    if configured:
++        structlog.configure(**config)
 +
 +
 +def _modules() -> list[tuple[str, ast.Module]]:
@@ -533,11 +647,11 @@ index 0000000..d067868
 +    assert MemoryServiceAppSettings().embeddings_provider == "none"
 +
 +
-+def test_mvp_277_the_start_says_once_that_semantic_retrieval_is_off(monkeypatch) -> None:
++def test_mvp_277_the_start_says_once_that_semantic_retrieval_is_off(monkeypatch, lifespan_app) -> None:
 +    monkeypatch.delenv("WEAVIATE_ENABLED", raising=False)
 +    recorder = RecordingLogger()
 +    monkeypatch.setattr(memory_main, "logger", recorder)
-+    with TestClient(memory_main.app):
++    with TestClient(lifespan_app):
 +        pass
 +    said = [call for call in recorder.calls if call[1] == "memory_semantic_retrieval_disabled"]
 +    assert said == [("info", "memory_semantic_retrieval_disabled", {"embeddings_provider": "none"})]
@@ -715,6 +829,62 @@ index 0000000..d067868
 +            if isinstance(handler, ast.ExceptHandler) and handler.name:
 +                offenders += [(name, call.lineno) for call in _log_calls(handler) if _names_the_error(call, handler.name)]
 +    assert sorted(set(offenders)) == []
++
++
++def test_mvp_279_no_log_call_carries_a_field_of_user_text() -> None:
++    """A log call may count, compare or name the type of a text, but never carry the text itself."""
++    offenders = [(name, ast.unparse(node.args[0]), text) for name, tree in _modules() for node in _log_calls(tree)
++                 for value in (*node.args, *(kw.value for kw in node.keywords)) for text in sorted(_text_in(value))]
++    # Still open, in a file WS-17.13 may not edit: the task that fixes the line deletes both entries (hand-off)
++    assert offenders == [("domain/semantic_memory.py", "'triple_stored'", "subject"),
++                         ("domain/semantic_memory.py", "'triple_stored'", "predicate")]
++
++
++@pytest.mark.parametrize("expression", [
++    'item["content"]', 'item.get("content", "")', 'item.pop("content")', 'getattr(item, "content")',
++    'item.get(key="content")', 'itemgetter("content")(item)', 'str(item.get("content"))[:20]',
++    'f"{item.get(\'content\')}"', '{"first": item.get("content")}', '[each.get("content") for each in found]',
++    'request.retrieval_query', 'retrieval_query or ""',
++])
++def test_mvp_279_the_guard_sees_a_text_however_it_is_read(expression) -> None:
++    assert _text_in(ast.parse(expression, mode="eval").body) in ({"content"}, {"retrieval_query"})
++
++
++@pytest.mark.parametrize("expression", [
++    'len(item.get("content", ""))', 'bool(item.get("content"))', 'item.get("content") is None',
++    'str(item.get("id"))', 'len(request.retrieval_query or "")', '"content"',
++])
++def test_mvp_279_the_guard_allows_a_length_a_test_or_another_key(expression) -> None:
++    assert _text_in(ast.parse(expression, mode="eval").body) == set()
++
++
++def test_mvp_279_the_guard_knows_every_free_text_field_of_the_api() -> None:
++    """A new ``str`` or ``Any`` field of a request or response is a text, or is listed as not one."""
++    fields = {node.target.id for cls in ast.walk(dict(_modules())["schemas.py"]) if isinstance(cls, ast.ClassDef)
++              for node in cls.body if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
++              and {each.id for each in ast.walk(node.annotation) if isinstance(each, ast.Name)} & {"str", "Any"}}
++    assert {"content", "retrieval_query"} <= fields
++    assert sorted(fields - TEXT_NAMES - NOT_TEXT) == []
++
++
++def _text_in(node: ast.AST) -> set[str]:
++    """The ``TEXT_NAMES`` whose value reaches the log through this expression."""
++    if isinstance(node, ast.Compare):
++        return set()
++    if isinstance(node, ast.Name | ast.Attribute):
++        return {node.id if isinstance(node, ast.Name) else node.attr} & TEXT_NAMES
++    parts = list(ast.iter_child_nodes(node))
++    if isinstance(node, ast.Call):
++        if isinstance(node.func, ast.Name) and node.func.id in ("len", "bool", "type"):
++            return set()
++        parts = [*node.args, *(kw.value for kw in node.keywords)]
++        # Read by key: item.get("content"), getattr(item, "content"), itemgetter("content")(item)
++        keys = parts
++        parts = parts + ([] if isinstance(node.func, ast.Name) else [getattr(node.func, "value", node.func)])
++    else:
++        keys = [node.slice] if isinstance(node, ast.Subscript) else []
++    found = {key.value for key in keys if isinstance(key, ast.Constant)} & TEXT_NAMES
++    return found.union(*(_text_in(part) for part in parts))
 +
 +
 +def _log_calls(tree: ast.AST) -> list[ast.Call]:

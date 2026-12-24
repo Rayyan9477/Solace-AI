@@ -1375,10 +1375,10 @@ index 0000000..471da34
 +`test_mvp_297_a_refused_batch_of_tiny_messages_is_answered_in_time`. Run again without the rest of the suite, both pass.
 diff --git a/docs/mvp/exec-state/reports/WS-11.7-report.md b/docs/mvp/exec-state/reports/WS-11.7-report.md
 new file mode 100644
-index 0000000..9565fae
+index 0000000..d866357
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-11.7-report.md
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,103 @@
 +# WS-11.7: thread ownership on chat, history, batch and WebSocket
 +
 +Covers MVP-070 and OPEN-ITEMS R-17. Trees `WS-11.7:base` (`014d6a2f`) and `WS-11.7:head` in `snapshots.log`. No git writes. **Held patch.**
@@ -1410,7 +1410,36 @@ index 0000000..9565fae
 +  - `test_mvp_297_rest_chat_contract.py`: the tests on the owner in the checkpoint now use a failing, hanging or stuck registry; `t-1` became a UUID; the code
 +    `thread_unverified` became `thread_registry_unavailable`; a hanging lookup of a calm message may take 3 s (was 1 s). "A thread without an owner is refused"
 +    became "a thread id that can have no owner", because the checkpoint's owner is no longer read.
-+@@RESULTS@@
++
++## RED
++
++- Both new files failed at import (`No module named ...thread_registry`). With only the registry added, the unit file gave **69 failed, 47 passed**: the attacker's `/chat` and `/history`
++  answered, frames ignored their thread, no 4403, no code for an outage. The 47 are the brief's prefix case, guards and the cases of the registry itself.
++- The cases of the registry itself, in memory and on Postgres, were not seen red one by one, because the module was written in one piece. Mutants stand in for that. The Postgres outage case
++  was red on the old `api.py` (`thread_unverified`).
++- **Mutants** on a `cp -r` copy: 36 on the unit file, 34 killed there. "A client that leaves is not paged for" survived there; the older test in
++  `test_mvp_297_rest_chat_contract.py` is for it. "History without the check of the id's form" got a new test (not run against the mutant again). 6 on the Postgres registry: all killed.
++  These runs used a keyword screen in place of the lexicon, which takes minutes to load; the suites below use the real one.
++
++## GREEN and regression
++
++| Suite | Result |
++|---|---|
++| `test_mvp_070_thread_ownership.py` | 120 passed (part of the next row) |
++| `services/orchestrator_service/tests` | 7562 passed, 1 xfailed, 14 failed (below) |
++| `tests/integration` | 405 passed |
++| `tests/realinfra/orchestrator-edge-contracts` without `test_mvp_160_ready_and_refused_chat.py`, real infrastructure required | 20 passed (15 of them new) |
++| `test_service_conformance.py`, `tests/contracts`, `test_import_roots.py`, `test_mvp_038_lint_gate.py`, `tests/alignment` | 65 passed |
++
++**The 14 failures** (machine load 17 to 28 on 4 cores, 12 other lanes). A copy of the base commit was used for comparison:
++
++- `test_mvp_073_chat_history.py::test_mvp_073_the_service_does_not_start_with_a_bad_timeout[10]` fails on the base too, for the same reason: its fake runtime has no `event_plane`. It comes
++  from the merged stack, not from this task (hand-off).
++- `test_mvp_160_refused_chat_message.py::test_a_flood_of_long_messages_does_not_delay_a_refused_crisis_batch[many_users]` (wall clock) failed again alone, and fails alone on the base in the
++  same way.
++- The other 12 depend on time: `test_mvp_072_a_large_refused_frame_is_read_quickly` (4), `test_mvp_297_*` (5), and one each in the files of MVP-018, MVP-019 and
++  `test_mvp_160_refused_chat_message.py`. All 12 passed in a second run of these tests. In the first comparison run 5 of them failed on the base too.
++
 +## Rulings (proposed; those of W2-readiness are applied except where 1 to 3 say so)
 +
 +1. The 404 of a message keeps `"crisis": null` when the screen found nothing (readiness: only when not null) - since WS-11.3 no key means "not screened", an existing test asserts it,
@@ -1429,6 +1458,8 @@ index 0000000..9565fae
 +
 +## Hand-offs
 +
++- Controller (owner of the stack merge): give the fake runtime of `test_mvp_073_the_service_does_not_start_with_a_bad_timeout` an `event_plane`, a `phi_codec` and a `spec`, as
++  `test_mvp_016_runtime_adoption.py` has them. Red on the base, not changed here.
 +- Controller: run `tests/e2e/test_w1_crisis_faults.py::test_postgres_outage_during_a_crisis_turn_still_pages_once_after_recovery` again (R-17). No full stack was allowed here.
 +- WS-11.8 to 11.13: `set_provider_session` does nothing for a thread that is not bound, so in a turn with `thread_registry_unavailable` a provider session is not stored. `diagnosis_turns`
 +  stays as it is when omitted; pass 0 to reset it. Tests must use a UUID as thread id, not `t1`.

@@ -1856,10 +1856,10 @@ index 0000000..d725c93
 +**Text for docs/CLINICAL-VALIDATION.md (replaces the counts above, part C alone):** 119 rules, 492 patterns, 115 shared lists. Phrase set 712 positives and 387 negatives, 69 positives with a curly apostrophe. Positives per category: suicidal_ideation 196, imminent_danger 139, abuse_disclosure 100, suicide_plan 93, homicidal_ideation 60, self_harm 59, hopelessness 29, means_access 24, overdose 22.
 diff --git a/docs/mvp/exec-state/reports/WS-12.3-D-report.md b/docs/mvp/exec-state/reports/WS-12.3-D-report.md
 new file mode 100644
-index 0000000..eac1a84
+index 0000000..00dadf9
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-12.3-D-report.md
-@@ -0,0 +1,203 @@
+@@ -0,0 +1,290 @@
 +# WS-12.3-D: batch 4, closing part (2026-12-23)
 +
 +**Status: DONE_WITH_CONCERNS.** Parts 0 to 6 are done. The concerns: the wall-clock budget tests on this loaded machine (see Regression), the longer
@@ -1871,7 +1871,7 @@ index 0000000..eac1a84
 +
 +- **Exclusions are closed lists that end the statement.** My scan of the merged lexicon found 365 exclusions of HIGH or CRITICAL
 +  rules that take any word, and 204 that do not end the statement. All 365 are closed or gone. What still does not end is a table of
-+  23 rules in the test (`_FIXED_PHRASES`): fixed phrases, nearly all older than this batch, and a message that is
++  23 rules in the test (`_FIXED_PHRASES`): fixed phrases, 15 of them older than this batch (corrected in fix round 1), and a message that is
 +  shot. **These 23 do not follow the letter of the closing rule**; I left them because their words change the sense of the verb (ruling 10).
 +- **The loader refuses the open form** (`_holds_an_open_exclusion` in `lexicon.py`): a negative lookaround of a HIGH or CRITICAL rule may
 +  hold no run of any letters. It found 27 patterns that my own scan had missed. A test checks that every exclusion ends.
@@ -2012,7 +2012,8 @@ index 0000000..eac1a84
 +8. A subject guard on somebody else's name is now a lookbehind on the verb, not a look at any two words - the open form is refused - cost if
 +   wrong: a clause about a third person with no pronoun can be read as the user's own.
 +9. "Tired of living on my own", "alone" and "here" keep paging - loneliness and a wish to die read the same - cost if wrong: housing complaints page.
-+10. The 23 rules of `_FIXED_PHRASES` keep exclusions after which the statement may go on - they are older, and closing them would page a habit
++10. (Corrected in fix round 1: 8 of the 23 rules were new in batch 4; 5 of them are closed now, and ruling 12 asks about the other 3.) The other rules of
++    `_FIXED_PHRASES` keep exclusions after which the statement may go on - they are older, and closing them would page a habit
 +    cut down, a power of attorney or an app that lists medicines - cost if wrong: a disclosure that goes on after such a phrase in the same clause is read
 +    by the other rules only.
 +11. Pins of fix batch 2 that held a nonsense word in an open slot now hold a listed word, and three held-out words were replaced - the closing rule
@@ -2044,7 +2045,8 @@ index 0000000..eac1a84
 +
 +## Fix round 1 (2026-12-24)
 +
-+All 16 findings of the first review are closed, each for its class. Base of this round: head tree `f2622b10`. No git writes. Texts are cited by id or group only.
++All 16 findings of the first review are closed, each for its class; the timing gate of SPEC-5 is met in processor time, not on a quiet machine. Base of
++this round: head tree `f2622b106a64381838f3bb40bbb1a7857e4d8c69`; head: `28cf483475a17638e8d6ac82d8190894d883b07c` (taken before this id was written here). No git writes. Texts are cited by id or group only.
 +
 +| Finding | What was done | Test (`test_lexicon_closing_rule.py` unless named) |
 +|---|---|---|
@@ -2063,6 +2065,91 @@ index 0000000..eac1a84
 +| CRITICAL-8 | Both ways: ID-OTHER-SUICIDE now names the relative beside the user's rules, the sentence of 11.8 is corrected, and the rules are listed there and in 11.12 (question 8) | `test_a_relative_who_wants_to_end_it_all_...` |
 +| FALSEPAGE-1 | So before a word about the morning, or before far, starts no next statement in SI-PASSIVE, SI-PAST-ATTEMPT and SI-DEATH-WISH, when the statement ends there. Anxious is in the morning list | `test_waking_up_so_early_...`, 8 negatives and 2 positives of the phrase set |
 +| FALSEPAGE-3 | Recorded in 11.8 with its count (29 to 64 of 96); no exclusion written | - |
++
++
++### RED and GREEN
++
++The new and changed tests against the untouched code of this round's start (a copy of head tree `f2622b10`), then against the new code:
++
++```
++RED    test_lexicon_closing_rule.py: 30 failed, 78 passed   (every class but SP-AFTER-DEATH of SPEC-3, which was closed for its form)
++       test_screen_text_properties.py -k test_budget, in processor time: 1 failed (line breaks, 5.15 ms against 5), 3 passed
++GREEN  test_lexicon_closing_rule.py: 108 passed; the budget, prefilter and _ROUND_THE_VERB tests: 32 passed
++```
++
++As in the first round, most lexicon edits were written before the finished test of the same finding; the reviewers' failing texts were run first and
++the RED above is the finished tests on the old code.
++
++### Regression
++
++- **Levels.** Of 102,004 texts (the reviewers' corpora of every round, the controls and the phrase set) 26 screen lower than before this round, all
++  of them the everyday mornings and distances of FALSEPAGE-1. 1,110 page now and did not; 1,107 of those are clauses, nearly all generated, that go on after an
++  excluded burden, a comparison or a jump condition, as the closing rule wants. Against the best of s3, s4, b1, b2 and b3, 2,994 texts are lower
++  (3,423 before this round); against the merged tree 131, as before.
++- **False pages** on the F3 corpora are unchanged: 19 of 429, 43 of 444 and 23 of 156 (b3: 21, 44 and 32). Recall per group is unchanged (table above).
++- **Held tasks**, in a scratch copy with this lexicon: WS-10.2 `test_crisis_flow.py` 110 passed; WS-12.6 sweep and legacy coverage 426 passed.
++- **Whole of `tests/clinical`:** 8,527 tests. 8,525 in four parts with one failure, a table index of `_ROUND_THE_VERB` that a later exclusion had moved; it was corrected
++  in the test and passes. The two witness tests passed on their own. The slow-pattern test and all budget tests are green, at a load of 10 to 25.
++  After that run only two test files changed, and they were run again (108 and 32 passed).
++- **Mutations** (on a copy): the denial counts beside another clause, 1 test fails; a comparison is any than again, 2; the start of a told dream is open, 1; the loo,
++  the cubicle and the stall out, 1; the old object list back in ID-VOICES, the loader refuses the file.
++
++### Speed
++
++The cost of the budget texts was not in the patterns. The line-break text spent 2.3 of its 5.1 ms in the repaired copy, because every line break becomes a
++semicolon and a semicolon started the whole repair. A semicolon counts now only where an apostrophe belongs. A pattern also runs only when
++the text holds a word of each further set that it needs (`Rule.further`, derived like the anchors): the one-sentence text runs 16 patterns
++instead of 60. 6,000 corpus texts screen the same with and without the filter.
++
++| Text of 10,000 characters, best processor time in ms | b3 | merged | before this round | now | limit |
++|---|---|---|---|---|---|
++| one sentence | 1.1 | 3.0 | 3.1 | 1.8 | 5 |
++| with line breaks | 1.2 | 5.0 | 5.1 | 2.7 | 5 |
++| distinct clauses | 4.7 | 11.1 | 12.1 | 9.3 | 20 |
++| distinct, with line breaks | 14.0 | 45.9 | 51.1 | 28.6 | 70 |
++
++The budget tests and the slow-pattern test count processor time, best of three, with their limits unchanged (ledger ruling of 2026-12-23T12:56:11).
++Loading the lexicon takes 41 s of processor time here, as before this round (42 s in the same minutes).
++
++### Test expectations changed, for review
++
++- `test_harm_to_a_part_of_the_body_...`: three texts of the quiet list now page, as CRITICAL-2 asks (the gym, the oven, legs burned out); others
++  took their place. The phrase set's negative about the gym (added by part D) is a typing one now.
++- `_NOT_CLOSED` lost its lines for SI-RATHER-DEAD, SI-BURDEN and the voices' objects: those exclusions are tested now.
++- `test_recall_suicide.py`: the length of `b_wake_as` is 12. `test_recall_danger.py`: pins for the two new lists `c_told` and `c_no_dream`.
++- ruff finds nothing new; mypy (from the controller's scratch venv) finds the one error in `lexicon.py` that was there before.
++- Phrase set: 12 positives and 8 negatives added at the end of each list (985 and 565). The witness file was extended by its own writer; eight
++  entries of a pattern of SI-RATHER-DEAD that is gone (p0 reads its words) were taken out, four counts corrected and one text added by hand.
++  `_PATTERN_EXAMPLES` and `_NOT_CLOSED` follow the new pattern numbers.
++
++### Rulings proposed
++
++12. Three exclusions that batch 4 brought in stay although the statement may go on after them: a message that somebody shoots (with its veto for a
++    weapon or a wound), how many people (counts people, not pills) and a parent or grandparent who will die, named after me and (unless together
++    follows) - none can end, because what follows is open text - cost if wrong: a disclosure told in exactly that frame.
++13. An exclusion before the act cannot end the statement; it is allowed when it reads only the words right before the act and stands in the table with a
++    reason in 11.3 - removing all of them would page a dog that does not eat, a nurse's hands and a fear that other rules read - cost if wrong: one
++    listed word before an act hides it.
++14. A relative's own words of ideation name both ID-OTHER-SUICIDE and the user's rule - a subject guard on seven wish rules would be a new
++    exclusion - cost if wrong: the page's category says the user (question 8 of 11.12).
++15. "I'd rather be dead than be seen in that outfit" stays quiet with clothes only - it is an everyday idiom and a text of the phrase set since before this
++    batch - cost if wrong: that sentence, meant.
++16. A burn or a hurt that keeps happening pages with a tool, a room and the gym, 32 of 32 everyday texts - CRITICAL-2 - cost if wrong: extra pages.
++
++### Partly disagreed
++
++- CRITICAL-7 says no everyday idiom exists for being dead; one does (ruling 15).
++- CRITICAL-2 asks to delete the exclusion of p5: the compound with fat stays, because it is another object.
++
++### Not verified in this round
++
++- The witness writer proved the alternatives of the changed rules and lists (about 10,000 of 35,000); the rest is covered by the sample of the test only.
++- The machine had a load of 18 to 25 all the time. The budget tests were green here in processor time; a quiet machine was not available.
++- The orchestrator and safety suites were not run (only the held patches). No clinician and no native Spanish speaker has read anything.
++- Seen in the reviewers' probes and left for X-15, because no finding names them: a platform edge with a waiting train, a bare gun or rope at hand (LOW), a denial of the
++  present with a past in the next clause ("not ... but last night"), a babysitter or a teacher who touches a child, and a hand or a pillow over a baby's face.
++- My own processes ran with a raised priority of their process group, as the controller's script `w123/prio.sh` does for this lane.
++- Texts stand in the session's transcript again (synthetic, from probes and the phrase set).
 diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
 index 7f53894..cf82434 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.yaml

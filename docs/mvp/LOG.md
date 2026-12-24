@@ -11,6 +11,15 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-24 (10:10 UTC): first live run of the W1 code; WS-13.F3 added; WS-17.12, WS-03.8, WS-08.9, WS-15.7, WS-16.5, WS-12.F3 and WS-05.F2 held
+- At 10:10 UTC: 117 of 334 tasks done (W1 50 of 69 without F tasks; W2 1 of 77; W3 0 of 64). 101 held in `exec-state/pending/`; 7 in progress; 109 not started.
+- Held since 09:06 after the controller's final check: WS-17.12, WS-03.8, WS-08.9 (W3); WS-15.7, WS-16.5 (W2); WS-12.F3 and WS-05.F2 (W1; WS-05.F2 only after its live runs are green on the final word list).
+- First live run of the joined W1 code (controller's report; worktree `w1live`, dev profile): the stack came up healthy. The 8 cases of the crisis E2E first failed at `verify_email` because notification-service refused the test addresses. Fixed as the new W1 task WS-13.F3 (in `pending/`, two-lens review running). Then 8 passed. Steps 4 and 5 and the strict profile follow and must be repeated on the final word list.
+- WS-11.5 patch corrected (`solace.v1` in NOT_TOPICS). Started: WS-08.10 (W3).
+- New rule: the controller's hold check runs only the changed test files plus the shared gates (`light-hold.sh`); the full suites run in the lane and again on the joined code before landing.
+- Left in W1 to build: only WS-12.3 (part D fix round; then E1, E2, E4; E3 and E5 in re-review).
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-24 (09:06 UTC): WS-10.10 held; WS-17.12, WS-12.F3, WS-15.7 and WS-16.5 finished; WS-03.8 must run again
 - At 09:06 UTC: 117 of 334 tasks done (W1 50 of 69 without F tasks; W2 1 of 77; W3 0 of 64). 96 held in `exec-state/pending/`; 11 in progress; 110 not started.
 - Held: WS-10.10 (W2). Finished clean, check running or queued: WS-17.12 (W3), WS-12.F3 (W1), WS-15.7 and WS-16.5 (W2).

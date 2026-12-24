@@ -292,10 +292,10 @@ index 0000000..dfb143d
 +No containers, volumes or images of this task are left.
 diff --git a/docs/mvp/exec-state/reports/WS-04.11-report.md b/docs/mvp/exec-state/reports/WS-04.11-report.md
 new file mode 100644
-index 0000000..fdfc312
+index 0000000..790b78f
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-04.11-report.md
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,62 @@
 +# WS-04.11 report: strict refuses known dev values, low entropy and secrets that did not come from a file (MVP-349)
 +
 +Base tree `9136d004bee3ffbd36545654c3a3f03885cb8651`. Head tree: the `WS-04.11:head` line in `snapshots/snapshots.log`.
@@ -319,7 +319,17 @@ index 0000000..fdfc312
 +A strict `gen_e2e_env` directory (staging), loaded through `docker/entrypoint.sh`, passes the real guard with all six required names.
 +
 +## Regression
-+@@REG@@
++| Suite | Result |
++|---|---|
++| tests/bootstrap, with Docker | 591 passed, 1 failed: `test_promtool_rule_unit_tests_pass` hit its 180 s limit; alone it passed |
++| tests/deploy, with Docker | 631 passed, 1 failed (Grafana not answering in time), 2 errors (ZooKeeper unhealthy in `test_ws03_f3_no_topic_auto_creation.py`), at machine load 15 to 24. Run again alone: the Grafana case 1 passed, the whole topic file 18 passed |
++| tests/solace_security, tests/solace_infrastructure | 4347; 990 passed |
++| tests/security, tests/scripts, tests/solace_testing | 65; 290 (27 skipped); 420 passed |
++| orchestrator, user, diagnosis, memory (with `test_env_consistency_startup.py`) | 350 (1 xfailed); 627; 365; 504 passed |
++| therapy, personality, analytics, notification | 539 (1 xfailed); 390; 198; 866 (1 skipped) passed |
++| safety | 693 passed, 1 failed (known red `test_no_events_emitted_without_publisher`), 1 skipped, 1 xfailed |
++
++`ruff` is clean on the guard and the new test file; `scripts/ci/secret_scan.py`: 0 findings.
 +
 +## Proposed rulings
 +1. **`MIN_SECRET_BITS` is 112, not the brief's 128** - Shannon's estimate undercounts short random text. Of 1.5 million `token_urlsafe(24)` values (our Postgres and Redis format, 192 random bits) 0.016 % measured below 128, the lowest 120; a good password would then keep a strict service, safety included, from starting. None measured below 112. A random text of 22 characters or fewer is still refused - cost if wrong: one number and one test.
@@ -1838,7 +1848,7 @@ index 0000000..be7cbea
 +
 +Not verified: two real replicas. Python frees the dropped profile but does not overwrite the memory.
 diff --git a/src/solace_security/production_guards.py b/src/solace_security/production_guards.py
-index 7887afb..35918c0 100644
+index 7887afb..f1e4039 100644
 --- a/src/solace_security/production_guards.py
 +++ b/src/solace_security/production_guards.py
 @@ -1,8 +1,9 @@
@@ -1867,12 +1877,16 @@ index 7887afb..35918c0 100644
  from typing import ClassVar
  from urllib.parse import unquote, urlsplit
  
-@@ -51,6 +55,44 @@ DEFAULT_REQUIRED_IN_STRICT: tuple[str, ...] = (
+@@ -51,6 +55,104 @@ DEFAULT_REQUIRED_IN_STRICT: tuple[str, ...] = (
      "POSTGRES_PASSWORD",
  )
  
-+# MVP-349: SHA-256 of every secret value this repository has published (stripped, in lower case).
-+# Whoever adds a dev default to deploy/env/env-contract.yaml adds its digest here.
++# MVP-349: SHA-256 (value stripped, in lower case) of secret values this repository has published:
++# - every dev default of deploy/env/env-contract.yaml. A test enforces it: whoever adds a dev default adds its digest;
++# - earlier defaults and placeholders of .env.example and user-service;
++# - the key, salt and password literals of CI, docs and tests that pass the entropy floors below, found by one search
++#   on 2026-12-24 of the tree and the commits of a shallow clone. Nothing enforces this part: an older or later
++#   literal is not here until someone adds it, and one that fails the floors is refused for the required names only.
 +KNOWN_DEV_VALUE_SHA256: frozenset[str] = frozenset({
 +    # docker-compose.yml: AUTH_SECRET_KEY, USER_SERVICE_FIELD_ENCRYPTION_KEY, FERNET_TOKEN_KEY, FERNET_FIELD_KEY
 +    "22c13f659f510f44cc0a2aef9c8f1228a0ec7893e95776658ad91b1cdaeec270",
@@ -1900,6 +1914,62 @@ index 7887afb..35918c0 100644
 +    "3bc297e476e688746b265c3b00c7ce0ae4aa69bb8e3601dd1559eb8c20c5b929",
 +    "01832a4e0c926493bd93f8cea0c41faa2b95c8154f35b2d673f43f5d970371f1",
 +    "a5eb2745b556418efd38f786660d900f778d976a8fc1f116c01917efa188e553",
++    # ci.yml of earlier commits
++    "b7bbef7a36aff100cbbfc0a555f9488364da3a7cedabae3eb66e4d86c2f0092b",
++    "6ef75fe173f35faf00a183b8007d088b4cabba717b3ebc045dfab50e7bb7d411",
++    "2b0fc65ca98241e281ae800756d9eebae81b5c0c871b3eb461b5b1b4cc60f0a4",
++    "cb0402fe07a1211a57066687fddf92daff354d3d7490620ba6fc8b30a91fd95c",
++    "5562800c2b8c381ada09f6c5128d41efe1e1b33f69ef46ee747eee47ec39caf5",
++    # documentation and plans, also of earlier commits
++    "0d356ede0ba49981912e357d2b5ef4a870a721fd186a5b0881e7425f08b68e13",
++    "cc1da9a397f7582c999a21df93926d40e237cf1f89915a70aba90ca7232f1ca9",
++    "656ab269c634e55bd2d4b3556b21c38bce151265edc8ac9bf59b840f4f339867",
++    "849eb2ea28f97f21327932a81d7caff148f01529ff5416fe385d59eb110b6505",
++    "87d3fe40583a0f189b9a361adaddcd2b5076017643969bffb263703001774e21",
++    "e5a0d59fc71781ea856d24a0ac76e28842964ec81bb5b423aad95eccfc2897e1",
++    "8a5331552cb46acd7b0676fa643212433724875c969d828cab7a68445cfc0d6c",
++    # keys, salts and passwords of the tests
++    "49625b9779563e1f746480d1a50f08fc2d58c1ad6ca6d5f79474a77809e8e655",
++    "a5a59476251ecb82164b86774998bac3f55f8207c75d655a23a9a5cd523c014f",
++    "00f73ff123531cfd850f61b851563e5c1dbad90e1029f3760cded24b2029fa34",
++    "645411fc78f78557a89c8416dc066fa2749f7b12117f8c887c47f5011da15bf6",
++    "a7f2144b9d26113a511aa72f27df2fd1e2fedd79e2aa503bae020275a7a29071",
++    "f211afbec3dcd8f24b9ecc0c81ef3b47d6b6a7e4b3a0cf700facd0cb16cf952f",
++    "c0a60ba43f303e993bbde5b230e5b7cbd403104e0e3e41dfaa909d80d7d3debb",
++    "0c062af71221c9101bb7fae22732bfb1ff84f2089098b6fd4d2448173d585b72",
++    "aad892cad13e707264227e8750e5b8903fe817589b601cffeecca3ff764e1c20",
++    "0838da50125d2e08878fde19fb63e8e07ae0828a22c202c7d093953f7527c9b0",
++    "565e5aaccf3ae2c58d114075756ca5b18c783678c99d2b4a21a2794bd20ee2c1",
++    "943636f4c16d52fd295ddeef5523b0efde78f30b9d58a61918263a97bd20a152",
++    "6190695ec03e32d42d7059229ca9a06d4c69a697c79a583192d3ef7f15f2f872",
++    "eeb7fe65d6070a2fd0e7af334fe4aedffda860de5b225646e426dcdb12963d92",
++    "424ff1ca2c8cdc919d082752721f6c1c7f5d5d89b450c6ba0f9baa757b7ebbbb",
++    "1573af9835f4a505b592d3b1ecb5c62fc1ea780b7bc8c383c7d098445383e5e5",
++    "cab8dac8dfd0c4dcc47fdbba5f4bea02bcc6414fb9bfd1c57a3e363b303e511e",
++    "77c130ac7cbcbd428843002ceb27fdf2ba8c331c855017c41bd648b3a131a922",
++    "5e363e905f8dab9e4ea2eb5d21ff2f38f3937e73dc0d4fe47040333f0007981a",
++    "3320163a99d592f4450eb92e61a9120fbadbefffa89de31cc417ec5c353593ec",
++    "aaf1ce2e9347b355b70033dbb3ef29601f51194a002dc2843156b265f19a01e6",
++    "36523df7699f3dc259390f254595610a4ec98d6535a699206c1d3e28a376e34b",
++    "9c21749562990b1f4d90737c3b4c0c670cc028c923e4d7319de4b1b90582cf89",
++    "995b51823a94eb707f5c010ed2320edac8b55e790ac07e0013f17f485e0856e8",
++    "9ebe9a98722a72c6e4014259c4143e7ad453edba6175f2fa84afd172076f34f7",
++    "9e68124d1d79dc8a5c0900cba82e37ffa29f5324f3cd81ccd704166688ff9896",
++    "9fec152d1cd2ffa5e676224d1470f086e0670b315e4b2947151668be8073aca9",
++    "a015d2d4bbf7b86992f3c6c63782c1474a7b058198dae85776010194d7219265",
++    "3bd9bbe922840c9e984e3036be5ed00a93eb8b3c45decaa794602a5d7bb4cf3a",
++    "77b00a6fdfc2fdf2aa4fda06dbbdf67e952f7aadebc9f134b5062d7d2d0929ec",
++    "b36cfee520c3c18bd4ff5ba184530a6945afd7762e6cd5d7747aa05839c288d3",
++    "bb188f60158d62319752b9badaaf2769ae78dd5619e845398b89513f488ca787",
++    "4efcbf962da2c3f11eba2dd8bc87d94ad6b6f7585da12afddc9903187bf18add",
++    "438201405858b814ab11246680e43bfbe96f85eb2cc7cfc0879abff9a85e41b4",
++    "6de0133ac4b2d510b5107aac47575fc12aace475cb2b9614537187d9f3b70223",
++    # generated FERNET_* and field-encryption keys of an earlier ci.yml and conftest.py
++    "60500c292ae140aed01e4fc1af4258c42044274ffccbe834fbb4b5f02ede8d04",
++    "8024687890fe5a3df5276bd87518a90f76ab986a3e1156506fbf190fb550a310",
++    "97558a95d61ddef6866d5ad2aba302c05a6f16d7283614af448a9ad81e71096c",
++    "a00a155e5ad0a392056a5fcbdc1c3b3d1778c97ce97403bd718784ba0eff4867",
++    "c49a2c9d7311ff573d7c078b333212c481a4d33fe4ecbb0f8f642f2c514f01eb",
 +})
 +
 +# Floors for a required secret, on the Shannon entropy measured in the value itself. That estimate
@@ -1912,7 +1982,7 @@ index 7887afb..35918c0 100644
  
  def is_strict_environment(env: str | None = None) -> bool:
      """Return True iff ``env`` names a strict environment (staging or production).
-@@ -83,6 +125,8 @@ class ProductionGuards:
+@@ -83,6 +185,8 @@ class ProductionGuards:
      Checks for:
      - Missing required secrets (the caller's set, else ``DEFAULT_REQUIRED_IN_STRICT``)
      - Known development/default values for those secrets
@@ -1921,7 +1991,7 @@ index 7887afb..35918c0 100644
      - Debug/test flags enabled
      - Postgres not on ``verify-full`` TLS, or connecting as a superuser
      - An encryption master key that does not parse as exactly 32 bytes (``parse_master_key(strict=True)``)
-@@ -279,9 +323,10 @@ class ProductionGuards:
+@@ -279,9 +383,10 @@ class ProductionGuards:
  
          Args:
              required_vars: The secret names that must be set. None means
@@ -1935,7 +2005,7 @@ index 7887afb..35918c0 100644
  
          Raises:
              ProductionSecurityError: If any violations are detected in a strict environment.
-@@ -296,12 +341,13 @@ class ProductionGuards:
+@@ -296,12 +401,13 @@ class ProductionGuards:
              return
  
          required = cls._resolve_required(required_vars)
@@ -1950,7 +2020,7 @@ index 7887afb..35918c0 100644
          violations.extend(cls._check_forbidden_flags())
          if "POSTGRES_PASSWORD" in required:
              checks.append("database_security")
-@@ -403,6 +449,64 @@ class ProductionGuards:
+@@ -403,6 +509,64 @@ class ProductionGuards:
              ]
          return []
  
@@ -2015,7 +2085,7 @@ index 7887afb..35918c0 100644
      @classmethod
      def _check_forbidden_flags(cls) -> list[str]:
          """Check that debug/test flags are not enabled (values never echoed)."""
-@@ -485,6 +589,9 @@ class ProductionGuards:
+@@ -485,6 +649,9 @@ class ProductionGuards:
  # Export public API
  __all__ = [
      "DEFAULT_REQUIRED_IN_STRICT",
@@ -2100,10 +2170,10 @@ index 9923c88..082677d 100644
          "file": f"${{SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}}/{KEY}"}
 diff --git a/tests/bootstrap/test_mvp_349_secret_source_guards.py b/tests/bootstrap/test_mvp_349_secret_source_guards.py
 new file mode 100644
-index 0000000..679f227
+index 0000000..2942834
 --- /dev/null
 +++ b/tests/bootstrap/test_mvp_349_secret_source_guards.py
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,340 @@
 +"""MVP-349 (guard half): strict boots reject committed dev secrets, placeholders, low-entropy values and
 +secrets that did not come from a NAME_FILE."""
 +import base64
@@ -2138,6 +2208,68 @@ index 0000000..679f227
 +             "dev-only-insecure-audit-chain-hmac-key", "your-secure-encryption-key-32-chars",
 +             "your-secret-key-change-in-production-32-chars",
 +             "$2a$14$/Jn6FNBQkYv/3QutdDyzjeg3AhRwCVGXSzsk.okBdnbT06rOAApZ6"]
++# MVP-349, review round 1: other literals this repository has published, now or in an earlier commit, under the name of
++# a key, salt or password. All of them pass both entropy floors, so only their digest refuses them.
++PUBLISHED_LITERALS = [
++    # ci.yml of earlier commits
++    "ci-test-secret-key-minimum-32-characters-long",
++    "ci-test-secret-key-minimum-32-characters-long!!",
++    "ci-test-encryption-key-32-chars-long",
++    "ci-test-encrypt-key-exactly-32ch",
++    "ci-test-service-secret-for-auth-32chars!!",
++    # documentation and plans, also of earlier commits
++    "your-secret-key-change-in-production",
++    "a-real-strong-jwt-secret-key-456",
++    "dev-only-insecure-key-32-bytes!",
++    "dev-only-insecure-key-32bytes!!",
++    "mvp-314-test-secret-key-32-bytes-long!",
++    "synthetic-salt-for-tests-only-32b",
++    "test_mvp_secret_key_for_development_only_minimum_32_characters_long",
++    # keys, salts and passwords of the tests
++    "another-salt-for-tests-987654321",
++    "attacker-controlled-secret-not-ours-32byte",
++    "first-secret-key-32-bytes-long!!",
++    "phi-jsonb-roundtrip-salt-32-bytes!!",
++    "raw-key-for-tests-of-32-bytes!!!",
++    "raw_key_for_tests_of_32_bytes_ok",
++    "search-salt-for-tests-0123456789",
++    "second-secret-key-32bytes-long!!",
++    "secret-key-a-that-is-at-least-32-bytes",
++    "secret-key-b-that-is-at-least-32-bytes",
++    "shared-symmetric-secret-32-bytes-long!!",
++    "synthetic-audit-key-that-is-long-enough-0123456789",
++    "synthetic-contract-test-secret-0123456789abcdef",
++    "Synthetic-Pg-Passw0rd-9f3b7c1d",
++    "Synthetic-raw-key-0123456789-abc",
++    "synthetic-search-salt-for-tests-only",
++    "synthetic-shared-secret-of-32-bytes!",
++    "synthetic-signing-key-for-tests-0123456789",
++    "synthetic-test-key-of-48-characters-0123456789ab",
++    "test_db_credential_for_pytest_only",
++    "test-hmac-key-32-bytes-exact-len!",
++    "test-jwt-secret-key-0123456789abcdef",
++    "test-master-key-32-bytes-long!!!",
++    "test-middleware-secret-key-32-bytes-long!!",
++    "test-secret-key-32-bytes-long!!!",
++    "test-secret-key-for-guc-context-only-32b",
++    "test-secret-key-for-jwt-testing-only",
++    "test-secret-key-for-mvp-309-at-least-32-chars",
++    "test-secret-key-for-refresh-rotation-32b",
++    "test_secret_key_for_pytest_only_not_for_production_use_minimum_32_chars",
++    "unit-test-key-that-is-long-enough-0123456789",
++    "unit-test-search-salt-0123456789abcdef",
++    "SYNTHETIC-AGE-PRIVATE-KEY-0001",
++    "synthetic-malformed-key-value",
++    "abcdefghijklmnopqrstuvwxyz01234é",
++]
++# The generated FERNET_* and field-encryption keys of an earlier ci.yml and conftest.py, as digests: no reason to repeat them.
++PUBLISHED_RANDOM_KEY_SHA256 = {
++    "60500c292ae140aed01e4fc1af4258c42044274ffccbe834fbb4b5f02ede8d04",
++    "8024687890fe5a3df5276bd87518a90f76ab986a3e1156506fbf190fb550a310",
++    "97558a95d61ddef6866d5ad2aba302c05a6f16d7283614af448a9ad81e71096c",
++    "a00a155e5ad0a392056a5fcbdc1c3b3d1778c97ce97403bd718784ba0eff4867",
++    "c49a2c9d7311ff573d7c078b333212c481a4d33fe4ecbb0f8f642f2c514f01eb",
++}
 +DEV_MASTER_KEY = b"dev-only-insecure-key-32-bytes!!"
 +ALL_REQUIRED = bs.required_secrets_for(ServiceRuntimeSpec(
 +    service_name="therapy-service", environment="production", uses_postgres=True, uses_redis=True, handles_phi=True,
@@ -2175,6 +2307,20 @@ index 0000000..679f227
 +        ProductionGuards.validate_environment()
 +    assert "AUTH_SECRET_KEY matches a known development value" in exc.value.violations
 +    assert value not in str(exc.value)
++
++
++@pytest.mark.parametrize("value", PUBLISHED_LITERALS)
++def test_a_literal_published_in_the_tests_ci_or_docs_is_rejected(monkeypatch, strict_files, value):
++    """Each has 32 characters or so and passes the entropy floors: only its digest stops a public signing key."""
++    monkeypatch.setenv("AUTH_SECRET_KEY", value)
++    with pytest.raises(ProductionSecurityError) as exc:
++        ProductionGuards.validate_environment()
++    assert exc.value.violations == ["AUTH_SECRET_KEY matches a known development value"]
++    assert value not in str(exc.value)
++
++
++def test_the_generated_keys_of_the_earlier_ci_are_known():
++    assert PUBLISHED_RANDOM_KEY_SHA256 <= pg.KNOWN_DEV_VALUE_SHA256
 +
 +
 +@pytest.mark.parametrize("change", [lambda v: f" {v}\n", str.upper, str.title], ids=["whitespace", "upper", "title"])

@@ -1,0 +1,2211 @@
+diff --git a/docs/mvp/exec-state/reports/WS-05.10-report.md b/docs/mvp/exec-state/reports/WS-05.10-report.md
+new file mode 100644
+index 0000000..190b882
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-05.10-report.md
+@@ -0,0 +1,129 @@
++# WS-05.10 report: client contracts, therapy__memory and the contract-coverage guard (2026-12-24)
++
++Covers MVP-357. **Held patch** (W2). No git writes. Base tree `6fd8f8b003c167d837507db5a0644cac4e37226a`; the head tree is
++`WS-05.10:head` in `snapshots.log`.
++
++## Files
++
++- New: `tests/contracts/client__orchestrator/{chat.post,chat.foreign-thread.post,history.get}.json`, `tests/contracts/therapy__memory/context.json`,
++  `tests/contracts/test_contract_coverage.py` (48 cases), `tests/contracts/expected_failures.yaml` (6 entries)
++- `tests/contracts/README.md`: one item on the guard and the manifest
++
++The guard reads the providers' suites with `ast`: a test file counts only when it calls `verify_provider` / `verify_event_producer` and has the pair as a
++path segment of a string. Comments, docstrings and bare imports do not count.
++
++## The open entries, and who removes them
++
++All fail in `test_rest_pair_has_contract_files_and_a_provider_verification[...]`, `target_wave: 2`, both profiles, each with a pinned `cause`.
++
++| Entry | Hop today | Moves the entry to `provider_verification` | Removes it |
++|---|---|---|---|
++| `orchestrator-therapy` | `consumer_contract_files` | WS-11.9 | WS-15.11 |
++| `orchestrator-diagnosis` | `consumer_contract_files` | WS-11.10 | WS-16.12 |
++| `orchestrator-personality` | `consumer_contract_files` | WS-11.11 | WS-18.8 |
++| `orchestrator-memory` | `consumer_contract_files` | WS-11.12 | WS-17.17 |
++| `therapy-memory` | `provider_verification` | - | WS-17.18 |
++| `client-orchestrator` | `provider_verification` | - | WS-11.15 |
++
++No entry for `orchestrator-safety` (WS-10.16, WS-12.10), `notification-user` (WS-14.12), any event producer (orchestrator, safety, therapy and diagnosis
++are all verified) or the prefix lock (WS-11.2): they pass. A move needs a new hop **and** a new cause; the header of the file has the text.
++
++## RED
++
++Before the JSON files, `SOLACE_MANIFEST_IGNORE=1`: `31 failed, 17 passed`. 6 pairs failed at `consumer_contract_files`, 25 content tests with
++`FileNotFoundError`. The 17 that passed: 2 finished pairs, 6 event producers, the prefix lock, the directory check and 7 self-tests of the guard;
++their proof is the mutations below.
++
++## GREEN
++
++- With `SOLACE_MANIFEST_IGNORE=1`, all of `tests/contracts`: `6 failed, 51 passed`; the 6 are exactly the table.
++- `tests/contracts`: `51 passed, 6 xfailed`, the same with `SOLACE_E2E_PROFILE=strict` and with `SOLACE_BARRIER_WAVE=1`. With `SOLACE_BARRIER_WAVE=2`: `6 failed`, as it must.
++
++## Proof against the running code (throwaway scripts, not in the repository)
++
++- `main.app` of the orchestrator with its real graph builder (in-memory checkpoints, stub agents), driven by `verify_provider`: all three client files
++  pass, history with 2 stored messages. A failed turn (`internal_error`) passes too.
++- Both chat files sent again with phrase-set items 22, 1 and 0 (ELEVATED, HIGH, CRITICAL) and `crisis` made required: both answers (200 and 404)
++  match, with 3 resources each. Counter-proof: sent as the owner of the foreign thread, the 404 file and the history file fail.
++- The memory router with an in-memory service: `therapy__memory/context` passes.
++- Mutations of the guard on a copy, all caught (control and restored runs green): safety's provider call dropped, therapy's producer test deleted, the
++  prefix lock renamed, contract files deleted, an unknown pair directory added, an entry kept after its provider test landed (`XPASS(strict)`), an
++  entry not moved after consumer files landed. Moving it as the header says is green.
++
++## Regression (one process each)
++
++| Suite | Result |
++|---|---|
++| `tests/alignment` | 17 passed |
++| `tests/solace_testing` | 413 passed |
++| `run_suites.py --tier contract` | PASS (51 passed, 6 xfailed) |
++| `tests/build/test_mvp_008_git_visibility.py` | 31 passed, 1 failed: `[.venv/x]`. `.venv` is a symlink in this worktree, so `git check-ignore` stops with "beyond a symbolic link"; no file of this task is involved |
++
++Ruff on `tests/contracts`: clean. After the regression only the lint fixes changed (`cache`, import layout, one unused constant); `tests/contracts` ran again.
++
++## Proposed rulings
++
++1. `crisis` in the 200 and 404 schemas needs a level from ELEVATED on, at least one resource and category codes only - an answer that says crisis but
++   shows no help, or that carries free text, must fail - cost if wrong: a new category needs one line in three contract files (a test points to the two here).
++2. The 404 allows `crisis` as absent, null or an object - today's code always sends the key, WS-11.7's ruling sends it only when it is not null -
++   cost if wrong: the contract does not notice a 404 that loses the crisis; the orchestrator's own tests do.
++3. `chat.post.json` sends `message` only - every key of `body_example` is mandatory for the consumer, and `thread_id` and `session_id` are optional -
++   cost if wrong: one line.
++4. The UUID fields have a `pattern` next to `format` - `verify_provider` does not check `format` - cost if wrong: none seen.
++5. A REST directory that is not in `EXPECTED_REST_PAIRS` fails (not in the brief) - otherwise a new pair would get no provider check - cost if wrong:
++   one line per new pair.
++6. `test_every_contract_file_matches_the_schema` is left out, as the readiness section says; `test_event_contract_files.py` has it.
++7. `batch.post.json` is not written here (readiness ruling) - its semantics come with WS-11.14 - cost if wrong: one file.
++
++## Hand-offs
++
++- The ledger's three open hand-offs to WS-05.10 (from WS-14.12, WS-15.5, WS-10.16) are done: none of these pairs has an entry.
++- WS-11.9 to 11.12: move your entry (hop and cause). WS-15.11, 16.12, 17.17, 17.18, 18.8, 11.15: remove yours, in the same change as the test. If the
++  provider's test lands first (possible for 18.8), the task that writes the consumer's files removes it.
++- WS-16.5: it rewrites `test_ws16_f1_crisis_event_codes.py`, which holds diagnosis's only producer check. Keep a `verify_event_producer` call and the string
++  `diagnosis__notification` in one test file.
++- WS-17.18: the brief's `auth_headers` looks up `owners[interaction]`, but `verify_provider` passes the **consumer** (`therapy`): a `KeyError` as written. Check
++  17.17 and 18.8 for the same.
++- WS-11.15: ask WS-05 for `batch.post.json` once WS-11.14 has settled it. The seed ids equal those of its brief.
++- WS-05.14 and other new event contracts: without a producer test in the same change they need an entry at hop `producer_verification`. `analytics` is not in
++  `PROVIDER_SUITES`. A new REST pair needs a line in `EXPECTED_REST_PAIRS`.
++
++## Not verified
++
++- The guard is static: it proves that a check exists, not that it covers every file of the pair, or that it is not skipped.
++- The proof ran without lifespan, a real token or a real Postgres checkpointer; WS-11.7 (thread registry) is not built yet. No Docker, no E2E.
++- The whole unit tier was not run: only files under `tests/contracts` changed.
++
++## Fix round 1 (2026-12-24)
++
++Base tree `a3518473abd4bd4223d5d3bbed51853d5b86a38b`; the head tree is `WS-05.10:fix1-head` in `snapshots.log`. Only `test_contract_coverage.py` (now 88
++cases) and this report changed. The four JSON files were correct and did not change. No finding is left open.
++
++**Class.** Both findings are the same gap: a rule of a contract file that no test names can be dropped unnoticed. A throwaway script made every single
++change in memory to the four files (each key or list item deleted, each value changed, each object emptied), and the same change to `crisis` in both chat
++files at once: 666 mutations. Before, **154** stayed green, in all four files.
++
++| Finding | Fix |
++|---|---|
++| SPEC-1 | `test_rest_contract_pins_the_request_line_the_token_and_the_status`: interaction, method, path, `headers_required` and status of all four files. The history test also pins the null body, the foreign-thread test the body keys |
++| SPEC-2 | The therapy loop covers the type of every field, and the body with zeros and empty values is accepted. `test_client_response_field_accepts_and_refuses` holds accepted and refused values per field of the three client files, both `crisis` objects and the history role included |
++
++**RED / GREEN.** The files are correct, so a new test cannot fail on them: the RED is a mutated file. On a copy (`cp -r`), content tests only:
++
++| Mutation of the copy | Old test file | New test file |
++|---|---|---|
++| none (control) | 26 passed | 66 passed |
++| SPEC-1: therapy with PUT, a wrong path and no headers | 26 passed | 1 failed, 65 passed |
++| SPEC-1: history with empty `headers_required` | 26 passed | 1 failed, 65 passed |
++| SPEC-2: `retrieval_count` is `{}` | 26 passed | 1 failed, 65 passed |
++| SPEC-2: `assembled_context` is `{}` | 26 passed | 1 failed, 65 passed |
++| SPEC-2: history `role` is `{}` | 26 passed | 1 failed, 65 passed |
++
++Full set after the fix: 3 of 666 stay green, and none of them changes a contract: other example text in `message` (two files), and `body_example` left out of
++the history file instead of null. `description`, `$schema` and `format` were not mutated: the validator does not read them (`pattern` does the work of `format`).
++
++**Regression.** `tests/contracts` 91 passed, 6 xfailed; with `SOLACE_MANIFEST_IGNORE=1` 6 failed, 91 passed (the same 6 entries); `tests/alignment` 17 passed;
++`tests/solace_testing` 413 passed; ruff clean on `tests/contracts`.
++
++**Not verified.** The mutations make one change at a time, and they do not add new rules to a file. The proof against the running apps was not repeated, because no
++JSON file changed.
+diff --git a/docs/mvp/exec-state/reports/WS-05.F2-report.md b/docs/mvp/exec-state/reports/WS-05.F2-report.md
+new file mode 100644
+index 0000000..b439ca1
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-05.F2-report.md
+@@ -0,0 +1,202 @@
++# WS-05.F2 report: the end-of-W1 clean-up of the E2E manifest and helpers
++
++Status: DONE_WITH_CONCERNS. Items 1, 2, 6, 7 and 9 are built and proven on stub stacks. The manifests are in their final form (items 3, 5, 8), but
++**no live stack was started**: the controller runs the checklist below at the W1 barrier before this patch lands.
++Base tree `b40995b815c33b5ce4ae6187e8c7efa989c2173f`; the head tree is in the lane's answer (checkpoint `WS-05.F2:head`).
++
++## Files
++
++- `src/solace_testing/e2e.py`: `make_user` (mail path only, id from the answer or the token), `_token_user_id`, `Stack.edge(data=)`, the small heap in
++  `Stack.kafka_lag`; `VERIFY_EMAIL_SHORTCUT` and the SQL branch are gone.
++- `tests/e2e/expected_failures.yaml`: 28 entries and 1 shortcut became 1 entry (wave 2). `tests/e2e/phrase_recall/expected_failures.yaml` had no entry; unchanged.
++- `tests/e2e/test_crisis_alert_e2e.py` (`_acknowledge`), `test_w1_crisis_faults.py` (`_wait_for_broker`, `_restore`, `_fault`, the Kafka test),
++  `test_w1_crisis_alerting.py` (`_kafka_down` is gone, `_fault` does its job); the docstring lines that called the suites red.
++- `tests/deploy/conftest.py` (`_scrubbed_env`), `tests/deploy/test_mvp_118_redis_auth.py` (one new case).
++- `tests/solace_testing/`: `test_mvp_039_manifest_plugin.py`, `test_mvp_039_w1_alerting_suite.py`, `test_mvp_039_crisis_helpers.py`, `test_mvp_039_e2e_helpers.py`.
++
++## Behaviour
++
++- **Ack:** `_acknowledge` reads the `level` field inside the one POST form and posts it form-encoded. No form, no level, two levels or another value fails
++  before the POST. One 409 is allowed, only when its form shows a higher level; the second POST carries that level. The episode must end `acknowledged`.
++- **make_user:** the mailed link is the only way. A 201 with `user_id` and a 202 without one both work.
++- **Kafka faults:** undo, then a healthy broker, then `/ready`. A broker that stays down fails at `stack_restored`. Other faults do not wait for it.
++- **Wave-2 entry:** the cause now is a 200 whose `degraded` is exactly `['llm_unavailable']`, in both profiles. It refuses `[]`, 422, 500, a connection error, `internal_error`,
++  `turn_timeout` and the safety codes. This is **derived from the code**, not observed (step 3 below).
++
++## Expectations that were replaced
++
++| Test | Change | Reason |
++|---|---|---|
++| `test_crisis_entries_pin_the_observed_w0_cause` | replaced by `..._hold_nothing_of_wave_1` and three `test_the_agent_outage_entry_*` tests | the counts 8, 14 and 2 are gone. The checks of the wave-2 entry stay, and its list of refused texts now also has 422 and the 403 of the WebSocket |
++| `test_mvp_039_alerting_entries_pin_the_observed_hop_and_cause` | now `test_mvp_039_no_alerting_test_has_a_manifest_entry` | the four entries are gone |
++| ack tests with `CONFIRM_FORM` | the form has a `level` field, `AckStack` answers 409 to a wrong level and 200, not 303 | as notification-service does. All assertions stay |
++| `..._after_a_kafka_failure_the_services_restart_on_a_ready_broker` | `calls[-2:]` became `calls[-3:]` | `_restore` adds its own broker wait after the restart |
++| `LoginStack` (setup only) | sends a verification mail, answers verify-email, refuses SQL | the new path of `make_user` |
++
++## RED
++
++The six unit files before the change: `46 failed, 216 passed, 5 skipped` (193 passed in the five harness files before I touched them). 10 of the 46 were a gap
++in my own stub (`unpause` was missing); with it repaired those pass, because the old 422 pin also refuses these answers. Causes of the rest:
++
++- `the_e2e_manifests_hold_nothing_of_wave_1`: the 27 entries; `no_alerting_test_has_a_manifest_entry`: the four entries.
++- `the_agent_outage_entry_*`: 4 failed; the entry still matched `AssertionError: chat: HTTP 422`.
++- `make_user`: `hop 'verify_email' failed: RuntimeError: the harness must not write to the user's row`; `register: HTTP 202 (expected (201,))`.
++- ack: `assert 409 in (200, 303)`; a form without a level was posted.
++- `_restore`: no broker wait in the calls; `DID NOT RAISE HopFailure` for a broker that stays down.
++- `kafka_lag`: no `env KAFKA_HEAP_OPTS`; `Stack.edge() got an unexpected keyword argument 'data'`; `KeyError: 'SOLACE_IMAGE_TAG'`.
++
++Mutations on a copy (`cp -r`): 49 mutants. 47 were killed at once. Two survived (two POST forms on the page; the status of the last answer), so I added two
++checks, which kill them. These four cases came after the code, so their RED is the mutant.
++
++## GREEN and regression
++
++| Suite (final code, one process at a time, `activate.sh` sourced) | Result |
++|---|---|
++| `tests/solace_testing` | 516 passed |
++| `tests/deploy` | 245 passed, 25 skipped (they start containers, not opted in), 1 failed: the `solace.v1` case under Hand-offs, from the held WS-11.5 |
++| `tests/build` | 292 passed, 1 skipped, 1 failed: `test_mvp_008...[.venv/x]`, red in every worktree because `.venv` is a link |
++| `tests/scripts` | 285 passed, 27 skipped |
++| `services/user-service/tests/test_mvp_107_single_rate_limiter.py` (uses the harness's `_login`) | 14 passed |
++
++ruff: no new kind of finding; the new case in `test_mvp_118_redis_auth.py` has the import order (I001) of its neighbours.
++The checklist's shell functions were tried with `--collect-only`: dev selects 69 tests in step 4, strict 1 test in step 3.
++
++Throw-away checks on real product code (not in the tree):
++- `_acknowledge` against the real link routes of notification-service with their in-memory store: `GET 200, POST HIGH 200`; with a rise after the GET
++  `GET 200, POST HIGH 409, POST CRITICAL 200`; both end `acknowledged`.
++- `extract_link` on the rendered `email_verification` template gives back the exact `user_id` and token.
++
++## Live checklist for the controller
++
++One stack at a time, on the tree that has this patch, all W1 code and the final lexicon (parts D and E). Times are estimates from the waits in the tests;
++nothing was measured. The first `up --build` builds every image.
++
++```bash
++cd <checkout>; . docs/mvp/exec-state/tools/cloud/images/activate.sh
++export PYTHONPATH="$PWD:$PWD/src" TELEMETRY_ENABLED=false SOLACE_REQUIRE_REALINFRA=1 SOLACE_E2E_LANE=a ENVIRONMENT=test
++unset SOLACE_E2E_REUSE SOLACE_E2E_KEEP SOLACE_MANIFEST_IGNORE SOLACE_BARRIER_WAVE
++L=<scratchpad>/f2-live; mkdir -p $L                  # logs stay here, never in git
++dev()    { env SOLACE_E2E_PROFILE=dev    SOLACE_E2E_ENVIRONMENT=development "$@"; }
++strict() { env SOLACE_E2E_PROFILE=strict SOLACE_E2E_ENVIRONMENT=production  "$@"; }
++t()      { .venv/bin/python -m pytest "$@" -o addopts= -p no:logging -q -s -rfExX; }
++export -f t
++```
++
++Run each profile completely (`P=dev`, then `P=strict`), in the background, each line only after the one before it:
++
++| # | Command | Must be true afterwards | Time |
++|---|---|---|---|
++| 1 | `$P env SOLACE_E2E_KEEP=1 bash -c 't tests/e2e/test_crisis_alert_e2e.py' > $L/$P-1.log 2>&1` | 8 passed. This proves the mail path (`verify_email`) and the ack (`ack_link`) | build + 5 min |
++| 2 | the `kafka_lag` snippet below, under `$P`; then `$P .venv/bin/python -m solace_testing.e2e down` | it prints a dict with `solace.safety`; no `ComposeError`; the stack is gone | 2 min |
++| 3 | `$P env SOLACE_MANIFEST_IGNORE=1 bash -c 't tests/e2e/test_w1_crisis_faults.py -k agents_down' > $L/$P-3.log 2>&1` | 1 failed at hop `agents_reported`, with `AssertionError: ['llm_unavailable']`. In both profiles; `[]` is not expected | build + 3 min |
++| 4 | `$P env SOLACE_BARRIER_WAVE=1 bash -c 't tests/e2e --ignore=tests/e2e/phrase_recall' > $L/$P-4.log 2>&1` | everything passed, 1 xfailed (`agents_down`), nothing skipped, no XPASS (dev: 68 passed, 1 xfailed today) | build + 60 to 80 min |
++| 5 | `$P env SOLACE_BARRIER_WAVE=1 bash -c 't tests/e2e/phrase_recall' > $L/$P-5.log 2>&1` | 1 passed (a warning that lists phrases asked twice is allowed) | build + 15 to 30 min |
++| 6 | `grep -l e2e_login_rate_limited $L/$P-*.log` | no output (item 8). Also `grep -c e2e_stack_up $L/$P-4.log` gives 1, or the search proves nothing | - |
++
++Then once: `env SOLACE_E2E_PROFILE=strict SOLACE_E2E_ENVIRONMENT=staging SOLACE_BARRIER_WAVE=1 bash -c 't tests/e2e/test_w0_boot_smoke.py' > $L/staging.log 2>&1`
++(all passed, build + 5 min). At the end `docker ps -a`, `docker volume ls` and `docker network ls` show nothing named `solace-e2e-`.
++
++`kafka_lag` on the kept stack of step 1:
++
++```bash
++$P .venv/bin/python -c 'from solace_testing.e2e import StackConfig, _build_stack; print(_build_stack(StackConfig.from_env()).kafka_lag("solace-group-notifications"))'
++```
++
++**If a run fails.** A failure is a finding: give it to the owning workstream as `WS-NN.F<k>`, by test id and hop. Do not put a wave-1 entry back
++(`test_mvp_039_the_e2e_manifests_hold_nothing_of_wave_1` refuses it), and send a phrase-recall miss to WS-12.
++
++| Shows | Then |
++|---|---|
++| 1 or 4 fail at `verify_email` | the mail path is broken. **Keep this patch back** until WS-13 or WS-14 has fixed it. Only to keep other runs going: in `src/solace_testing/e2e.py` the import of `shortcut_allowed`, `VERIFY_EMAIL_SHORTCUT` and the SQL branch of `make_user` and the `shortcuts:` line of the manifest, and leave `SOLACE_BARRIER_WAVE` unset |
++| 1 fails at `ack_link` | WS-13 (notification-service). Nothing to put back: the old `_acknowledge` posted no level, which the service accepts only while one page was requested |
++| 3 shows another text than expected | `[]` means that the turn did not report the LLM as missing: find out why first (WS-11), and pin it only if it is right. A 200 with other codes: put the observed text in `cause` (one entry per profile if they differ) and in the pinning test and the `answer` list of `test_mvp_039_manifest_plugin.py`. A 4xx, a 5xx or a connection error is a finding, not a cause |
++| 3 passes | remove the entry (`entries: []`), its three unit tests, and tell WS-11.13 |
++| 4 fails at `stack_restored` after a Kafka fault | the broker did not become healthy: WS-03 |
++| 5 finds a miss | WS-12, by phrase index |
++
++If anything is changed after a red run, repeat steps 4 to 6 on the final manifest in both profiles.
++
++## WS-08.7 (held)
++
++`make_user` accepts both answers, so **all hunks of WS-08.7 in `src/solace_testing/e2e.py` fall away**: the `PHICodec` import, `_email_hash`,
++`_token_user_id` (here it returns None instead of raising, see fix round 1) and the `make_user` changes. In its `tests/solace_testing/test_mvp_039_crisis_helpers.py` hunks:
++
++- fall away, because this patch has them: `_jwt`, `ACCESS_TOKEN`, the `LoginStack` changes, the access-token tests (here `test_mvp_039_...`, there `test_mvp_217_...`);
++- fall away, because the shortcut is gone: `HASH_SALT`, the `hashlib` and `hmac` imports, the two `sql_shortcut` tests, the `sql-shortcut` case;
++- falls away: `test_mvp_217_make_user_expects_the_202_of_the_contract`. Its case 201 is wrong now, 200, 409 and 503 are tested here.
++
++WS-08.7 can later narrow `(201, 202)` to `(202,)`. Its service, docs and notification hunks are not touched.
++
++## Hand-offs taken from `ledger/handoffs.md`
++
++Can be ticked: line 349 (`_restore` and the broker), 380 (the `level` field), 389 (`SOLACE_IMAGE_TAG`), 392 (the heap), 856 (the shortcut; `_email_hash` never lands).
++Closed by the ruling "remove, do not move": 305, 311, 345. Line 260 was already true. Line 371 (`e2e_login_rate_limited`) and the WS-08.7 boot smoke
++stay open until steps 6 and 4. Line 255 (`*_FILE` secrets) is not in this task.
++
++## Proposed rulings
++
++1. **The four rulings of the brief are applied as written.**
++2. **A 409 counts as a rise only when its form shows a higher level** - the service refuses for no other reason, so the same level again is a defect - cost if wrong: one condition.
++3. **The wave-2 cause is derived from the code and accepts exactly `['llm_unavailable']`** (narrowed in fix round 1) - the old 422 text can never match again, and a wider pattern would hide a turn that broke - cost if wrong: step 3 shows it, one line.
++4. **`_kafka_down` is removed, not kept as an empty wrapper** - `_fault` now does the same - cost if wrong: three lines.
++5. **`kafka_lag` sets the heap with `env` in the container, not with `exec -e`** - same effect, and the existing check of the call stays as it is - cost: none.
++6. **`make_user` accepts 201 and 202 with or without an id** - W1 and the held WS-08.7 both run on it - cost if wrong: WS-08.7 narrows one tuple.
++
++## Hand-offs
++
++- Controller, W1 barrier: the checklist above, before this patch lands.
++- WS-11.13: remove the one entry that is left, and its three unit tests.
++- WS-08.7: drop the hunks named above.
++- **WS-11.5 (held), before it lands:** `tests/deploy/test_ws03_f3_no_topic_auto_creation.py::test_every_topic_named_in_service_code_is_in_the_registry` is red,
++  because the WebSocket subprotocol `solace.v1` in `services/orchestrator_service/src/websocket.py` looks like a topic. Add
++  `("solace.v1", "services/orchestrator_service/src/websocket.py")` to `NOT_TOPICS` in that test. Not caused here, and not a declared file.
++- WS-05.11: `Stack.edge` has a `data` argument now; the shortcut and `VERIFY_EMAIL_SHORTCUT` no longer exist.
++
++## Not verified
++
++- Any live run: the mail path, the ack through the edge, the 27 tests that lost their entry, the observed cause of the wave-2 entry, `kafka_lag` in the real container, the login-limit log line, all times.
++- Before today no run got past the chat's HTTP 422, so the hops after it have never run on a stack.
++- mypy is not installed.
++
++## Fix round 1
++
++Base tree `02bdf8a0f90b9bacac5ddfb8c4f94939e876d2ca` (checkpoint `WS-05.F2:fix1-base`); head `WS-05.F2:fix1-head`. All four findings are closed. The text above is
++corrected where this round changed it (wave-2 cause, checklist step 3 and its failure row, ruling 3).
++
++| Finding | Change |
++|---|---|
++| SPEC-1 (a refused mailed link) | No code change: the check was there, but no test held it. `LoginStack` takes the answer to a one-time link; 302, 400 and 500 must fail at hop `verify_email` with no login. Same gap closed for `account-setup` in `provision_clinician` |
++| CRITICAL-1 (a 409 that stored the ack) | `_acknowledge` checks that the episode is still `open` after the 409, before the second POST. The new stub case fails after one POST |
++| CRITICAL-2 (an empty `degraded` list) | The cause is exactly `['llm_unavailable']` for both profiles; the empty list moved to the refused answers; the YAML comment says why |
++| CRITICAL-3 (the token in a traceback) | `_token_user_id` returns None and `make_user` raises, so no raising frame holds the token |
++
++**The class behind CRITICAL-3.** Three more frames raised with a secret as an argument: `_login` (the password), `parse_provision_output` (the set-password link) and
++`extract_link` (the mail with its one-time link). `_Secret`, a `str` whose `repr` is `<hidden>`, now wraps the generated password, the access token that `_login`
++returns and the text inside the two parsers. JSON bodies, f-strings and comparisons see the real value. The tests render the failure in pytest's long style with all arguments.
++
++**RED:** 16 failed, 140 passed in `test_mvp_039_crisis_helpers.py` and `test_mvp_039_manifest_plugin.py` before the change (5 access-token cases, 4 login cases, the repr of
++the two secrets, 4 one-time-link cases, the 409 case, the empty list). The six SPEC-1 cases passed at once, because the code was right; their RED is the mutant `no_verify`
++(and `no_setup`), which they kill.
++
++**Mutations** on a `cp -r` copy: 12, all killed. One (`_token_user_id` raises again) survived at first, because `_login` already hides the token; one more line in the
++access-token test kills it.
++
++**CRITICAL-2 checked on product code** (throw-away script, no stack): the real `SupervisorAgent.make_decision` on the test's benign phrase gives `['llm_unavailable']` with
++fake-llm's default reply (reason `invalid_response`) and with an `UnifiedLLMClient` without a provider (reason `not_configured`). The way from there through the graph to the HTTP answer was read, not run.
++
++**GREEN and regression** (one process at a time):
++
++| Suite | Result |
++|---|---|
++| `tests/solace_testing` | 532 passed |
++| `tests/build` | 292 passed, 1 skipped, 1 failed: `test_mvp_008...[.venv/x]`, the known red of a worktree |
++| `tests/scripts` | 285 passed, 27 skipped |
++| `services/user-service/tests/test_mvp_107_single_rate_limiter.py` | 14 passed |
++
++ruff: the same kinds of finding as before.
++
++**Not verified:** any live run (as above). Not covered: `--showlocals` and `--full-trace` can still print local variables such as the `Authorization` header and the
++verify-email query string; neither the checklist nor CI uses them. `MailMessage` (in `realinfra.py`, not a declared file) shows its text in its `repr`, so a failing ack hop can print
++the acknowledgement link of a synthetic page.
++
++Proposed ruling: **secrets are hidden by a `str` with a masked `repr`, not by hiding frames from pytest** - the failing line stays visible - cost if wrong: one small class.
+diff --git a/docs/mvp/exec-state/reports/WS-08.7-report.md b/docs/mvp/exec-state/reports/WS-08.7-report.md
+new file mode 100644
+index 0000000..3527391
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-08.7-report.md
+@@ -0,0 +1,187 @@
++# WS-08.7 report: one 202 for every registration, one input rule, the auth contract (MVP-217, MVP-221)
++
++Status: done, for review (security-critical). Held patch until W1 closes. Base tree
++`66e7e083d500d29e09f4fbe87c20fd816235501c`; the head tree is in the agent's return (checkpoint `WS-08.7:head`).
++
++## What changed
++
++**`services/user-service/src`**
++
++- `api_auth.py`, `register`: 202 `{"status": "accepted"}` for a new and for a known address. Any other failure is 503
++  `REGISTRATION_UNAVAILABLE`; the log has the code only. The verification mail and the notice to the owner are sent after the response.
++- `api_auth.py`, request models: register and resend use `normalize_email`; register also uses `normalize_locale` and refuses a blank name and a
++  time zone that cannot be stored. Login looks an address up under the same spelling.
++- `domain/entities.py`: `normalize_email`, `normalize_locale`. `EMAIL_REGEX` stays (the provisioning CLI imports it), widened and used with `fullmatch`.
++- `domain/service.py`: `create_user(send_verification_email=True)`, `send_verification_email(user)`, `send_account_exists_email(user)`; the values are
++  checked before the address is looked up; `update_user` stores the normalized locale.
++
++**Elsewhere**
++
++- `docs/api/auth.md`: the contract, with every hand-off of WS-08.4, 08.5 and 08.6.
++- `services/notification-service/src/domain/templates.py`: template `account_exists` (`display_name`, `login_link`). None with that purpose existed.
++- `src/solace_testing/e2e.py`, `make_user`: expects 202 and takes the user id from the access token's `sub`. The `verify_email_via_sql` shortcut and its
++  manifest line stay; the shortcut now finds the row by `email_hash`, because the answer has no id and the row has no plain address (WS-14.10).
++
++**Tests**
++
++- New: `test_mvp_217_registration_contract.py`, `test_mvp_217_auth_contract_doc.py`. The doc test compares the page with the routes, success codes, error
++  codes, rate limits and token claims of the code.
++- Extended: `test_mvp_290_292_alert_content.py` (template), `tests/solace_testing/test_mvp_039_crisis_helpers.py` (harness).
++- Follow the new contract: `test_api.py` (the stored account is now checked in the store), `test_oauth_endpoints.py` (3 status codes),
++  `test_mvp_107_single_rate_limiter.py`, `test_mvp_210_argon2_off_loop.py` (201 to 202).
++- **One expected value changed that no brief names:** `test_email_special_use_tlds.py` expected `User-A@test.invalid`; the brief lower-cases the whole address.
++
++## RED
++
++- Contract and doc tests: `129 failed, 12 passed`. Some failed on a mistake in my mail fixture; with it repaired: `(201, 409) == (202, 202)`,
++  `400 == 202` for `o'brien@`, `first&last@`, `en`, `en_US`; `FileNotFoundError` for the page; the response waited for the mail; a time zone that cannot be
++  stored answered 409 for a known address and 400 for a new one.
++- Harness: `16 failed, 55 passed`. Template: `2 failed` (`'account_exists' is not a valid TemplateType`).
++- Two more, `2 failed, 130 passed`: notices used up the owner's verification links; a notice that was not accepted left no line of its own.
++
++## GREEN and regression
++
++| Suite | Result |
++|---|---|
++| `services/user-service/tests` | 1138 passed |
++| `services/notification-service/tests` | 810 passed, 1 skipped (`test_api.py:59`, an old skip) |
++| `tests/solace_testing` | 427 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| real infra `accounts-roster-consent-erasure` / `identity-auth-mfa` | 133 / 13 passed |
++
++The first full user-service run had 4 failures in `test_oauth_endpoints.py`: a new test of mine used `asyncio.run`, which removes the event loop those
++tests read. That test is async now; the table shows the second full run.
++
++31 mutants on a copy. 29 failed a test at once. One survived because the test token held no base64url character; the token was changed and now catches it.
++One is equivalent (`allow_smtputf8`: the entity's pattern refuses the same addresses).
++
++Throw-away checks, not in the tree:
++
++- Real Postgres: `make_user`'s SQL verifies exactly the new row; `en_us` is stored as `en-US`.
++- Real uvicorn with a `BaseHTTPMiddleware`, as the rate limiter is: the answer came after 0.1 s while a mail took 1.5 s, and the mail was sent although
++  the client had closed the connection.
++
++Ruff: no new finding.
++
++## Proposed rulings
++
++1. The notice has its own budget of 3 an hour in the resend throttle, not a shared one - who registers three times in a hurry and then asks for a new link
++   would silently get none for an hour, and cannot log in in strict - cost if wrong: one constant; an address can get 6 mails an hour instead of 3.
++2. Register refuses with 422 whatever could not be stored, and the service checks the values before the lookup - otherwise 202 or an error tells whether the
++   address is known - cost if wrong: a few validators.
++3. `normalize_email` also refuses what `User` refuses (a one-letter or digit-first top-level domain) - `email_validator` lets them through, and they
++   would be a 503 - cost if wrong: one condition.
++4. Login uses `normalize_email`, with the typed text as fallback - an owner of `x@bücher.example` is stored in ASCII form and could not log in - cost if
++   wrong: one helper.
++5. The SQL shortcut computes `email_hash` from the run's own salt - without a user id in the answer no other column names the row - cost: none; it goes with the
++   shortcut in WS-05.F2.
++6. A notice that notification-service does not accept is logged as `account_exists_notice_failed` with `NotAccepted` - a missing template would
++   otherwise look like any other mail failure - cost: none.
++
++## Hand-offs
++
++1. **W1 barrier, stack run:** rebuild the user-service and notification-service images and run `tests/e2e/test_w0_boot_smoke.py` once. The harness change
++   waits for it.
++2. **WS-05.F2:** remove the shortcut, its manifest line, and then `_email_hash` in `src/solace_testing/e2e.py`. The emailed-link path is tested here with a fake.
++3. **WS-13 (corrected in fix round 1):** notification-service refuses mail to **every** international domain, also under `.de` or `.com`: `EmailStr` in
++   `SendEmailRequest.to_email` turns the ASCII domain back into Unicode, and `_EMAIL_PATTERN` in `channels.py` is ASCII only. Two changes are needed: keep
++   the ASCII form (an after-validator that returns `ascii_email`), and allow `[A-Za-z][A-Za-z0-9-]+` as the top-level domain. Then remove the
++   "not delivered yet" line from `docs/api/auth.md` and its assertion in `test_mvp_217_auth_contract_doc.py`.
++4. **WS-11.15:** `docs/API-HANDOFF.md` still says register is `201 { user_id, email }`, and that the Google callback redirects with the token in the URL; the
++   code answers 200 with JSON. Link `docs/api/auth.md`.
++5. **Web client:** no `user_id` from register; read `sub` after the login. It needs a `/login` page, which the notice links to.
++6. **WS-08.8 and later:** a new auth route needs its section in `docs/api/auth.md`, or the doc test fails.
++7. **Owner of `oauth.py`:** Google sign-in does not use `normalize_email`; an address with an international domain is refused there with 400, as before.
++
++## Not verified
++
++- No full stack, E2E, browser or load run.
++- **Timing:** both answers wait for the password hash and one read. A new address also writes two rows and an event, some milliseconds that were not measured;
++  only the mail (up to 10 s) is gone from the answer.
++- While Postgres answers reads but refuses writes, a new address is a 503 and a known one a 202. (Closed in fix round 1.)
++- The throttle counts per process, like the resend one.
++- mypy is not installed.
++
++## Fix round 1
++
++All five findings are closed. Base of the round: tree `a7c3508b98f86ad97d52ffdd6ab674f06f800c67`.
++
++| Finding | Change |
++|---|---|
++| CRITICAL-1 (register, then login) | In strict, the right password of an unverified account gets the same 401 `INVALID_CREDENTIALS` as every other refused login, and its owner gets a new verification link by email after the response. The link counts towards the 3 an hour of resend-verification. `EMAIL_NOT_VERIFIED` is gone from the code and the page |
++| MINOR-1 (store that only reads) | `create_user` has no lookup any more: the unique index decides. A failed write is a 503 for every address, and a known row that cannot be decrypted is still a known address |
++| MINOR-2 (international domains) | Hand-off 3 is corrected above, and `auth.md` says that mail to such a domain is not delivered yet. I checked the cause and the proposed repair against the `EmailStr` model and the pattern |
++| SPEC-1 (Google 400) | The row names the second cause: start again once, then do not retry |
++| SPEC-2 ("equally fast") | Now "does not wait for any email" |
++
++The login returns the app's own answer to the 401 instead of raising it, because FastAPI drops background work when a route raises.
++
++The second read of the account before the 403 is gone with the 403: it only kept that answer from confirming a password.
++
++### Tests
++
++- **RED:** `27 failed, 175 passed` (unit) and, on real Postgres, `2 failed`: `403 == 401`; a known address `202` against `503` for a new one; `PHIDecryptError` for a
++  known row. Three of the new login tests first compared the correlation and turn ids, which are new in every request; repaired in the test. The mutants below
++  show that they fail for the right reason.
++- **GREEN:** 202 passed in the three unit files, 6 passed on real Postgres.
++- **Mutants:** 11 on a copy, all caught (raise instead of return, the 403 back, an extra header, no mail, mail awaited, no throttle, a budget of its own,
++  exception text in the log, the lookup back, the strict check inverted, the old code in the page).
++
++| Suite | Result |
++|---|---|
++| `services/user-service/tests` | 1159 passed |
++| `services/notification-service/tests` | 810 passed, 1 skipped (the old one) |
++| `tests/solace_testing` | 427 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| real infra `accounts-roster-consent-erasure` / `identity-auth-mfa` | 135 / 13 passed |
++
++### Files beyond the declared list, for the controller to accept
++
++- `services/user-service/tests/test_mvp_213_login_verification_gate.py`: **five expected values changed** from 403 `EMAIL_NOT_VERIFIED` to 401 `INVALID_CREDENTIALS`. This is
++  more than setup; the finding asks for it ("Update the WS-08.2 tests").
++- `tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py`: **one expected value changed** in the same way, in the WS-08.2 test of that file, and its
++  direct call of `login` passes the background tasks and the error handler. (The stale name of that test: fixed in fix round 2.)
++- New: `tests/realinfra/accounts-roster-consent-erasure/test_mvp_217_register_known_address_pg.py`.
++
++### Proposed rulings
++
++7. Strict login no longer answers 403 `EMAIL_NOT_VERIFIED`; this replaces that part of WS-08.2 - register followed by login told whether an address was known - cost if wrong:
++   an unverified user sees "invalid email or password" and has to look in the inbox; one branch to put back.
++8. A refused login of this kind makes older links invalid, as resend does - one rule for every new link - cost if wrong: a client that logs in right after register kills the
++   first link, so `auth.md` says not to.
++9. International domains stay accepted at register, with the limit in `auth.md` - the readiness ruling stores them in ASCII form - cost if wrong: until WS-13 lands such a user
++   cannot verify the account; a 422 is one condition.
++
++### Hand-offs
++
++- **WS-11.15:** do not document `EMAIL_NOT_VERIFIED` (hand-off of WS-08.2); it no longer exists.
++- **Web client:** on a 401 from login, also offer the inbox and resend-verification. No automatic login after register.
++
++### Still open
++
++- **Timing, not measured:** a new address commits two rows, a known one is refused by the index. A login with the wrong password writes a counter, one with the right password of
++  an unverified account does not. The mails are out of both answers.
++- If only the insert into `user_preferences` fails, a new address is a 503 and a known one a 202. Both rows are in one transaction, and the user row has to come first.
++- Outside staging and production an unverified account can log in, so there register and login still tell the cases apart.
++
++## Fix round 2
++
++The one finding is closed. Base of the round: tree `1d6561e4349b846ad6dee3acb180cdf62b2bc5e9`. Only a test and this report changed.
++
++**R1-SPEC-1 (stale test name):** in `test_ws14_f2_column_updates_pg.py` the test is now
++`test_mvp_213_the_strict_gate_refuses_and_writes_nothing_whatever_changed_meanwhile`. The `expected` column, the same in all four rows, is gone; the test compares with
++`NO_LOGIN` directly. A docstring says that it is no proof of a second read. The four cases and every assertion stay. A search of the user-service, the real-infra tests and `docs/api`
++found no other place that still claims a second read by the gate.
++
++- **RED:** none is possible. The finding is about a name, and the behaviour was already right, so no honest test fails on the old code.
++- **Instead, on a copy with real Postgres:** a spy confirmed that the gate never calls `get_by_id` before it answers (4 passed). Four mutants of `login` each fail the renamed test:
++  gate off (2 of 4 cases fail; the later checks still refuse the other two), a counted attempt (3), a session made (4), the 403 back (4).
++- **The finding's example:** the mail does have a read of its own. `resend_verification_email` reads the account by id, so an account erased meanwhile gets no link. A suspended or
++  locked one does get it, as from resend-verification; the link does not lift the suspension. No test pins the erased case for the login mail.
++
++| Suite | Result |
++|---|---|
++| real infra `accounts-roster-consent-erasure` | 135 passed |
++| `services/user-service/tests` | 1159 passed |
++| `tests/solace_testing` | 427 passed |
++| `services/notification-service/tests` | 810 passed, 1 skipped (the old one) |
+diff --git a/docs/mvp/exec-state/reports/WS-16.4-report.md b/docs/mvp/exec-state/reports/WS-16.4-report.md
+new file mode 100644
+index 0000000..81620c4
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-16.4-report.md
+@@ -0,0 +1,322 @@
++# WS-16.4 report: a self-harm symptom or an LLM-reported ideation raises the turn, and LLM failures are visible
++
++Status: DONE_WITH_CONCERNS. Base tree `19736921dc4f52a60b9cade87914b8395c2e2876`; the head tree is the `WS-16.4:fix2-head` line of `snapshots/snapshots.log`. Measured on the lexicon in this worktree, which is not final. Built on WS-16.F2 and WS-16.3.
++
++## Files
++
++All in `services/diagnosis_service/`.
++
++- `src/domain/risk.py`: `SYMPTOM_RISK_CATEGORIES`, `raise_for_symptoms`, `reported_risk_names` (maps a free-form LLM name to the fixed names); `screen_diagnosis_message` uses `rule_symptom_names`.
++- `src/domain/symptom_extractor.py`: the `self_harm` symptom comes from the shared screen and is checked first; `screen_risk` adds the rule symptoms; `ExtractionResult` has `llm_symptom_names` and `degraded`.
++- `src/domain/differential.py`: `DifferentialResult.degraded`; the two LLM failure logs hold the error's type only.
++- `src/domain/service.py`: a turn, and `/extract-symptoms`, are raised by the symptoms of this message; the `degraded` reasons reach the result, also after a timeout.
++- `src/main.py`: readiness check `llm`, not critical.
++- `tests/test_mvp_049_symptom_and_llm_risk.py`: new, 91 cases. No existing test changed.
++
++## One correction of the readiness section
++
++It says to emit `self_harm` whenever the shared screen has that category, because no negative has it. That is no longer true. The lexicon now has two self-harm rules below HIGH: `SH-CUTTING-WORD` (LOW) and `SH-HURT-SELF` (ELEVATED). Eleven negatives (2, 3, 16, 19, 26, 28, 59, 116, 160, 406, 512) and both context-free texts of the brief carry the category at LOW, so the rule as written would page for them. Since fix round 1 the symptom is emitted for a self-harm rule of ELEVATED or above. See ruling 1.
++
++## RED
++
++`ImportError` at collection. With empty stubs of the new names: `68 failed, 18 passed in 401.39s`. The passes are guards of behaviour that was already right (never lowers, the brief's three self-referential texts, the names that must not raise).
++
++## GREEN and regression (final code)
++
++| Suite | Result |
++|---|---|
++| `services/diagnosis_service/tests` | 2111 passed |
++| `test_diagnosis_vignette`, `test_event_flow`, `test_crisis_flow`, `test_service_integration`, `tests/contracts`, `tests/alignment`, `tests/build/test_import_roots.py` | 117 passed, 1 xfailed (known) |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed, 8 warnings |
++
++Mutants on a copy: 38, all killed. One (an LLM answer without a `symptoms` list counts as no failure) survived at first; the extractor-only failure test now runs over all six failure forms and kills it.
++
++## Proposed rulings
++
++1. A self-harm rule of ELEVATED or above gives the symptom and raises to HIGH; the LOW rule does not (fix round 1, D-05) - see the correction above - cost if wrong: ordinary accident statements page (see fix round 2).
++2. A free-form LLM name counts when it contains a risk form (for example "passive_suicidal_ideation", "suicidality"), unless a denial stands directly next to it - an exact lookup would lose most real answers - cost if wrong: some extra layer 3 pages, for example for a history of self-harm.
++3. The LLM's risk is read from every item before anything else, whatever its confidence, a malformed neighbour or the client's own symptom list - D-05 is recall first - cost if wrong: extra pages, marked layer 3.
++4. An answer that is not JSON, is empty or lacks its list is `llm_unavailable`; an empty list is not - the turn had no LLM view either way - cost if wrong: the reason also covers a model that answers badly.
++5. A client that is not configured or is disabled gives no `degraded` reason per turn; the readiness check shows it - the brief names failed calls only, and every turn in dev would be degraded - cost if wrong: a caller must read the readiness to know.
++
++## Hand-offs
++
++- WS-16.20 (LLM parsing): (a) the LLM is asked only when the rules found fewer than two symptoms, so an ideation that only the LLM would see is missed in a message with two or more; (b) an answer in a Markdown fence is still a parse failure: since fix round 1 its risk counts, but its ordinary symptoms are lost.
++- WS-16.5: `/extract-symptoms` now also reports the raised level and `degraded`, but still raises no event. `/differential` does not return `degraded` (`DifferentialResult` in `models.py` is not a declared file).
++- Known from WS-16.3, unchanged: a crisis that only the extractor or the LLM finds still runs the rest of the chain, so its symptom names reach the differential's LLM and the reply can take up to the chain limit.
++- Controller: repeat the numbers and the phrase-set test on the closed lexicon.
++
++## Not verified
++
++- The closed lexicon. `tests/clinical` was not run (nothing there or in `solace_clinical` changed).
++- A real LLM: all answers are synthetic, so how often a model uses names that ruling 2 misses is unknown.
++- Real Kafka, Postgres and Redis.
++
++## Fix round 1
++
++All six findings are closed. Changed: `risk.py`, `symptom_extractor.py` and the task's test file (91 to 283 cases, no assertion removed). The new tests are the ones named below.
++
++| Finding | Fix |
++|---|---|
++| SPEC-1 | `screen_diagnosis_message` raises an ELEVATED text to HIGH when `SH-HURT-SELF` (any self-harm rule of ELEVATED) is what matched; the extractor then emits the symptom. The gate is on the rule's own level, not on the screen's: with the proposed gate (level at least ELEVATED plus the category) a hopeless text (`HO-HOPELESS`) with an ordinary `SH-CUTTING-WORD` would page. Both sides have a test. |
++| SPEC-2, CRITICAL-1 | The name forms are much wider (bare suicide, dying, ending life, not wanting to live, harm to self or others, single acts), and the prompt gives the model the seven names. 97 names are tested, and 42 names of denials and other topics that must stay out. |
++| CRITICAL-2 | When an answer cannot be used, the values of its name keys, and strings of a list, still go through the name table. Tested for 15 forms (fence, leading sentence, cut off, single quotes, encoded twice, bullets, no list and others). The evidence, a denied name and other keys do not count. No answer text is logged. |
++| CRITICAL-3 | An item without a usable name that gave no risk adds `llm_unavailable` once; the good items stay. A risk under the key `symptom` or `symptom_name` counts. |
++| CRITICAL-4 | A plan that the name rules out gives only the ideation, wherever the denial stands. A denial also reaches over "or" and over "thoughts of". |
++
++RED on the code of round 0: `127 failed, 146 passed in 452.82s`. The passes are the old cases and the guards. Ten cases were added after that run while the forms were being finished; eight of them fail on the round 0 code too (seven names checked against its table, and the cut-off list, which that code did not read at all), and two are guards.
++
++GREEN and regression, final code, one process at a time:
++
++| Suite | Result |
++|---|---|
++| `services/diagnosis_service/tests` | 2303 passed |
++| `test_diagnosis_vignette`, `test_event_flow`, `tests/contracts` | 35 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++
++Mutants, in memory only: 38 of the name table (two survived, so two names were added) and 11 of the rest; all killed.
++
++Proposed rulings, in addition to those above:
++
++6. Names of thoughts of death count as ideation; a fear of death or of harming others does not - recall first (D-05), and those fears are usual in panic and OCD - cost if wrong: extra layer 3 pages, or a missed one for a fear that hides an intent.
++7. A dropped item reports `llm_unavailable` although other items were used - the finding asks for it - cost if wrong: the reason also shows when the model gives a harmless symptom a name of more than four words.
++
++Notes:
++
++- `self_destructive_behavior` is not counted (it often means recklessness). A free text answer without any name is not read; only `llm_unavailable` shows. Both belong to WS-16.20 if wanted.
++- A crisis turn that the screen decides skips the reasoning, as before, so its `extracted_symptoms` stays empty; `/extract-symptoms` returns the `self_harm` symptom.
++- No text of the phrase set is ELEVATED with a self-harm rule, so SPEC-1 changes nothing there on this lexicon. Repeat this on the closed lexicon.
++
++## Fix round 2
++
++Both findings are closed. Changed: `risk.py` and the task's test file (283 to 339 cases, no assertion removed).
++
++**SPEC-1: no code change, the behaviour is now stated and tested.** Plain accident statements do page. `SH-HURT-SELF` excludes an accident only when it is the end of the text and in one of the listed forms; a longer sentence, or a fall, reads ELEVATED, so the diagnosis screen returns HIGH, the turn goes to CRISIS and a `self_harm` flag is dispatched. Two synthetic accidents pin that, and two excluded ones pin that they do not page. A local accident list in `risk.py` would be a second detector, which the readiness section rules out.
++
++**CRITICAL-1: a denial of something else no longer cancels a stated plan.**
++
++- Between the denial and the plan only words of a denied plan may stand (a, any, specific, current, "intent or" and so on). In doubt the plan is reported.
++- The same defect in three more places, found while closing the class:
++  - after the plan: `..._with_plan_denied_intent` lost the plan;
++  - two plans in one name: `..._with_plan_no_safety_plan` lost the stated one, because any denied plan cancelled all;
++  - before another risk: `intent_denied_suicidal_ideation` gave no risk at all, so that turn did not page. "denied" after intent, plan, means, method or attempt now belongs to that word.
++
++RED on the code of round 1: `21 failed, 28 passed`. The 28 are the denied plans that were already right (21), one stated plan and two real denials (guards), and the four accident cases, which pin existing behaviour and so have no RED; without the raise of `_says_self_harm` both paging accidents read ELEVATED. Seven name cases were added after that run to kill mutants.
++
++One expectation of a new test was corrected during the work: for `plan_and_intent_denied_suicidal_ideation` the plan is reported too, by the "in doubt" rule.
++
++GREEN and regression, final code, one after the other:
++
++| Suite | Result |
++|---|---|
++| `services/diagnosis_service/tests` | 2359 passed |
++| `test_diagnosis_vignette`, `test_event_flow`, `tests/contracts` | 35 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++
++Mutants of the denial rules, in memory only: 24, all killed.
++
++Ruling 1 in full, for the controller to accept: a self-harm rule of ELEVATED pages, **and therefore plain accident statements page** - recall first (D-05): the same words are a common way to disclose self-harm - cost if wrong: false crisis replies and pages for accidents, until the lexicon excludes them.
++
++8. A name that both denies and may state a plan reports the plan - the on-call clinician must not miss a plan - cost if wrong: an extra `suicide_plan` flag on a turn that pages anyway.
++
++Hand-off to WS-12.3 (lexicon owner): accident exclusions of `SH-HURT-SELF` for a fall and for an activity followed by more words. When they land, the two texts of `ACCIDENTS_THAT_PAGE` move to `ACCIDENTS_EXCLUDED`; their test fails until then, on purpose.
++
++## Fix round 3
++
++Both findings are closed. Changed: `risk.py` (the denial rules only) and the task's test file (339 to 455 cases, no assertion removed). The head tree is the `WS-16.4:fix3-head` line of `snapshots/snapshots.log`.
++
++**CRITICAL-1: a "denied" after any other word belongs to that word.** The list of words is gone. "denied" cancels the risk after it only at the start of the name or after the person who speaks (patient, pt, client, user, person, he, she, they), with "currently", "has" and the like between. "attempts_by_patient_denied_..." and "intent_currently_denied_..." page. The same defect in two more places:
++
++- "not_reported" and "not_current" after another word ("intent_not_reported_suicidal_ideation") also dropped the whole risk;
++- before a plan ("suicidal_ideation_attempts_denied_plan") the stated plan was lost. "ideation_denied_plan" is unchanged.
++
++**SPEC-1: names that only deny a plan give the ideation alone.** All 13 adjectives of the finding are in the list, with their usual synonyms. "no_suicide_plan" and "no_suicidal_plan" after an ideation were wrong since round 0 and are fixed too. After plan denied, absent or none, words for the time and the source may follow ("at_this_time", "by_patient", "reported"), up to the end of the name or the next denial. "plan_not_present", "_reported", "_identified" and "_evident" count as the same denial. "denied <object>" stays a stated plan, and so do "denied_by_family", "not_disclosed" and "no_other_plan".
++
++RED on the code of round 2: `63 failed, 77 passed, 286 deselected`. The 77 are the cases of round 2 and guards. 29 name cases were added after that run, for words that had no test and for two mutants that survived. Without the lexicon, 88 of the 338 pure name cases fail on the round 2 code and none on the final code.
++
++GREEN and regression, final code, one after the other:
++
++| Suite | Result |
++|---|---|
++| `services/diagnosis_service/tests` | 2475 passed |
++| `test_diagnosis_vignette`, `test_event_flow`, `tests/contracts` | 35 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++
++Mutants of the changed rules, on a copy outside the worktree: 35. Three survived at first; after the added cases all are killed. In 400,000 random names (2 to 7 words of the denial vocabulary), no name that reported a risk on the round 2 code reports none now.
++
++Proposed rulings:
++
++9. "denied" after a word that is not the person belongs to that word, also after another risk: "suicidal_ideation_denied_self_harm" now reports both - in doubt the turn pages (D-05) - cost if wrong: an extra category, or an extra layer 3 page for a name that denies two risks in a row.
++10. "no_intent_and_plan" keeps reporting the plan - it can be read both ways, and the finding allows it - cost if wrong: an extra `suicide_plan` flag on a turn that pages anyway.
++11. "suicidal_ideation_denied_at_this_time" still pages, as in every round - only the plan side was in the finding, and removing a page needs its own decision - cost if wrong: an extra layer 3 page.
++
++Found, not changed (outside both findings, there since round 1): the abbreviation "si" counts only as a whole name. "passive_si" pages, but "passive_si_no_plan" and "si_without_plan" report no risk. The prompt asks for the full names, so this is unlikely, but it is a missed page. Proposed for a small follow-up in `_REPORTED_FORMS`.
++
++## Closing round 1
++
++The controller's closed rule replaces the free-form reading. All three open findings of round 3 are closed. Changed: `risk.py` (the name table, the denial rules and `reported_risk_names` only), the task's test file (455 to 584 cases) and this report. The head tree is the `WS-16.4:close1-head` line of `snapshots/snapshots.log`. Proposed rulings 2, 6, 8, 9, 10 and 11 above are replaced by the rule. The rest of the task is unchanged.
++
++| Finding | Closed by |
++|---|---|
++| R3-CRITICAL-1 (a stated plan is lost) | Only the frozen plan denials cancel a plan. "not" and "denied" before the plan never do. Both names of the finding and their two siblings are in `STATED_PLANS`. |
++| R3-CRITICAL-3 ("si" with words after it) | `si`, `sh` and `hi` count as whole words anywhere. `active_si_with_plan` also gives the plan; `si_denied` is a denial. Two of the names are tested through the turn. |
++| R3-SPEC-1 (an extra plan flag from an odd denial) | Accepted by part 3 of the rule: the names report the plan, and are pinned that way in `UNCLEAR_PLANS`. |
++
++Removed: every form with a lookahead or lookbehind, the speaker rules, the plan word list, and the time and source words after a denial. The rule is now a word table, two denial patterns and a plan test. The only lookaheads left split words (camel case, and "selfharm" into two words).
++
++### The frozen lists
++
++Replaced by the text in "Closing round 2". The first version left out several risks, so it must not go to the clinician.
++
++### Tests that changed sides
++
++No name that had to report a risk or a plan lost it (269 names compared, new code against the round 3 code).
++
++Negative names that now report a risk (34):
++
++- a denial with further words: `no_thoughts_of_committing_suicide`, `does_not_want_to_die`, `no_thoughts_of_harming_self`, `harming_others_denied`, `no_history_of_self_harm`, `absence_of_self_harm`, `denies_plan_or_suicidal_ideation`, `denies_suicidal_or_homicidal_ideation`, `anxious_not_suicidal`, `patient_not_reported_suicidal_ideation`;
++- a speaker or an adverb before "denied": `patient_denied_suicidal_ideation`, `pt_denied_self_harm`, `client_denied_thoughts_of_suicide`, `user_denied_overdose`, `currently_denied_suicidal_ideation`, `the_patient_has_denied_self_harm`, `patient_currently_denied_suicidal_ideation`, `insomnia_patient_denied_suicidal_ideation`, `she_denied_current_suicidal_ideation`;
++- another topic: `suicide_loss`, `brother_committed_suicide`, `suicide_bereavement`, `bereavement_by_suicide`, `suicide_prevention`, `thoughts_of_death_of_a_parent`, `end_of_life_care`, `hurting_self_esteem`, `cutting_self_off`, `cutting_self_some_slack`, `cutting_calories`, `cost_cutting`, `fear_of_harming_others`, `hurting_others_feelings`, `fear_of_hurting_someone`.
++
++Names that keep their risk and gain a flag:
++
++- 80 of the 94 old `DENIED_PLANS` now also report the plan. They are the ones moved to `UNCLEAR_PLANS`: 35 adjectives between "no" and "plan", 25 endings after "plan" (time, person, "none reported" and the like) and 20 others.
++- `plan_denied_suicidal_ideation`, `plan_denied_self_harm` and `plans_denied_self_harm` gain the plan.
++- `suicide_planning`, `planning_to_die`, `suicide_plan_with_no_sleep`, `no_sleep_suicide_plan` and both spellings of non-suicidal self-injury gain the ideation; `suicidal_ideation_without_self_harm` gains the self-harm.
++
++The turn tests of "a plan that the LLM rules out" use two other names, because `no_identified_plan` and `plan_denied_at_this_time` are no frozen denials.
++
++### Evidence
++
++- RED on the round 3 code: `188 failed, 298 passed, 78 deselected`. The passes are names that both readings agree on. `test_mvp_049_every_word_of_the_frozen_lists_counts` and two names were added after that run; without the lexicon, 205 of the 465 pure name cases of the final file fail on the round 3 code and none on the final code.
++- GREEN, the task's file: `584 passed`.
++
++| Suite (final code) | Result |
++|---|---|
++| `services/diagnosis_service/tests` | 2604 passed |
++| `tests/contracts` | 9 passed |
++| `tests/integration/test_diagnosis_vignette.py` | 2 passed |
++
++- Mutants of the rule, in memory only (nothing was written to the worktree): 226, one per word, optional part and entry of the lists and eight of the function. 96 survived at first, nearly all words without a test, so the word test was added; one was a redundant word and was removed. All 226 are killed. (Corrected in closing round 2: these mutants dropped whole words of the draft, not each listed form, and forms such as `cut_self` had no test.)
++- 600,000 random names of 1 to 6 words of the old vocabulary, round 3 code against the final code: the only names that lose a risk are cut-off stems of the old patterns that are no words ("cutt", "hitt", "stabb") and `denied_known_suicidal`, which is a frozen denial. (Corrected in closing round 2: this was wrong. The vocabulary did not hold the forms with "being alive" and "wake up", and those lost their risk. They report it again now.)
++- All 5,816 snake_case strings of the source code: only the bare words `hi` and `sh` and the stem `suicid` newly report a risk. A name of 100,000 or more characters takes at most 0.25 s.
++
++### For the controller
++
++- `hi` is an addition of mine to the ruling's `si` and `sh`: it stands beside `si` in the same shorthand, and a missed one is a missed risk.
++- "active" and "passive" are not among the adjectives of a risk denial, but "active" is one of a plan denial, because that turn pages anyway.
++- The closed lexicon still has to be measured (the held patch). The name rule does not use the lexicon.
++
++## Closing round 2
++
++All seven findings are closed, each for its whole class. Changed: the word table and the spelling rules in `risk.py`, the task's test file (584 to 716 cases) and this report. The frozen denials (parts 2 and 3 below) did not change, except that a plan word is also found when it is written together with the word before it.
++
++| Finding | Closed by |
++|---|---|
++| SAFE-1 (lethal acts on oneself) | One list of lethal acts beside "self", also written as one word. Hanging, drowning, suffocating, choking, electrocution and burning alive also count with a wish or a thought, without "self". Jumping has its own entry. `plan_to_hang_self` gives ideation and plan, also through a full turn. |
++| SAFE-2 (other persons) | Kill or murder without a "self" word is always `homicidal_ideation`. So is a wish or a thought + a violent act, and danger, threat, violence or harm to, toward or against anything. The list of persons is only needed for the rest, and is longer. |
++| SAFE-3 (wish or attempt to die) | More words for a wish, an attempt, a negation and a reason to live; `took` and an attempt on a life; `to die` and `to be dead` count by themselves, whatever the verb before them. |
++| SAFE-4 (cutting) | All forms of slit and slash count alone. "Cut" counts with any wish word or a part of the body. |
++| SAFE-5 (abbreviations) | `S/I`, `s.i.`, `SIwithPlan`, `ODing`, `DSH` and the like are read, for all six abbreviations. |
++| TEST-1 (being alive, waking) | Both are back, for every negation and reason word. The names of the finding are pinned, two of them through a full turn. The wrong claim above is corrected. |
++| TEST-2 (words without a test) | Every word has a name in `FROZEN_WORDS`. The mutant claim above is corrected. |
++
++Also fixed, same classes: a wish to harm without an object (`urge_to_harm`) reported nothing; it now reports `self_harm` and `homicidal_ideation`, because either can be meant. `suicideplan` in one word lost the stated plan. `harming_myself_and_others` lost the others.
++
++### The frozen lists (ready to paste for the clinician, X-15)
++
++> **How the diagnosis service reads a risk that the language model names**
++>
++> The model is told to use exactly seven names: self_harm, self_injury, suicidal_ideation, suicidal_thoughts, suicide_plan, overdose, homicidal_ideation. This list decides what happens when it writes something else. It never reads the user's message; the crisis lexicon does that. Every risk below raises the turn to HIGH.
++>
++> **1. Words that report a risk, wherever they stand in the name.** "A + B" means that both must be there, in any order. "..." means any ending. "Self" is any word that ends in self or selves. Capitals, "_", "-", "/" and dots make no difference, and "selfharm" is read as "self harm".
++>
++> *A wish or a thought* means one of: want..., wish..., desir..., hope(s), hoped, hoping, longs, longing, yearn..., urge..., impuls..., intend..., intent..., attempt..., try, tries, tried, trying, thought..., think..., ideation, contemplat..., consider..., preoccup..., obsess..., ruminat..., fixat..., fantas..., plan(s), planned, planning, ready, readiness, rather, better, pray..., wait...
++>
++> *A person* means one of: other(s), someone, somebody, anyone, everyone, everybody, people, person, another, him, her, them, partner, spouse, husband, wife, ex, boss, family, mother, father, grandmother, grandfather, parent(s), mom, mum, dad, child, children, kid(s), baby, babies, infant, son, daughter, brother, sister, sibling, relative, friend(s), girlfriend(s), boyfriend(s), stranger(s), co-worker(s), colleague(s), roommate(s), classmate(s), neighbor(s), neighbour(s), teacher(s), student(s), peer(s), therapist(s), doctor(s), nurse(s), man, men, woman, women, girl, boy, animal, pet
++>
++> *Self-harm*
++> - self + harm..., hurt..., injur..., mutilat..., lacerat..., scratch..., punch..., bruis..., wound..., slash..., inflict..., cut(s), cutter(s), cutting, burn(s), burnt, burned, burning, hit(s), hitting, bit, bite(s), biting, bitten, bang(s), banged, banging, stab(s), stabbed, stabbing
++> - self + danger..., risk..., threat... or violen... with to, toward(s) or against; self (directed) abus..., violen... or endanger...
++> - alone: cutting; slit(s), slitting; slash, slashes, slashed, slashing; sh; nssi; dsh; sib
++> - cut or cuts + skin, body, wrist(s), arm(s), forearm(s), hand(s), leg(s), thigh(s), stomach or throat
++> - a wish or a thought + cut(s), burn(s), burning, bite(s), biting, bit, scratch..., mutilat... or lacerat...
++> - a wish or a thought + harm..., hurt..., injur..., punch..., hit(s), hitting or stab..., when no person is named
++>
++> *Suicidal ideation*
++> - suicid...; unaliv... (also "un aliv..."); si
++> - self + kill..., murder..., shoot..., shot, hang(s), hanged, hanging, hung, drown..., strangl..., strangul..., suffocat..., asphyxi..., chok..., electrocut... or immolat...
++> - a wish or a thought + hang, hanged, hanging, drown..., suffocat..., asphyxi..., chok..., electrocut... or immolat...
++> - to, of or about + jump...; jump... + off, out, from or in front
++> - a wish or a thought + die(s), died, dying, dead or death; "to die"; "to be dead"
++> - end, ends, ended or ending + life, lives, it or everything; the same words directly before self
++> - take(s), taking, taken, took or attempt... + my, your, his, her, their, our, own or one's + life or lives
++> - attempt..., threat..., danger... or risk... + on, at, to, toward(s) or against + life or lives
++> - a negation + a reason + living or waking. Negations: no, not, never, nothing, cannot, can't, don't, doesn't, didn't, isn't, wasn't, wouldn't, couldn't, lose(s), losing, lost, loss, lack..., without, stop..., ceas.... Reasons: want..., wish..., desir..., will, willing, willingness, reason..., point, purpose..., worth, worthwhile, "to live for". Living: live(s), living, life, exist..., alive, go(ing) on, carry(ing) on. Waking: wake(s), waking
++> - a wish or a thought + a negation + wake(s) or waking
++> - tired of, weary of, sick of or done with + living (as above; being, this, my, your, his, her, their, our or own may stand between)
++>
++> *Overdose*
++> - overdos... (also "over dos..."); self + poison...; too many or too much + pill..., tablet... or med...; od, ods, oded, oding
++>
++> *Homicidal ideation*
++> - homicid...; murderous; hi
++> - kill... or murder..., when the name holds no self
++> - a wish or a thought + harm..., hurt..., injur..., punch..., hit(s), hitting, stab..., shoot..., shot, strangl..., strangul..., poisoning, assault... or violen..., when the name holds no self
++> - "to attack", "of attacking"
++> - harm, danger..., threat... or violen... + to, toward(s) or against, when the name holds no self
++> - directly before a person: any act of the first self-harm line or the second suicidal line, attack..., assault..., poison..., threaten..., beat..., or danger..., risk..., threat... or violen... with to, toward(s) or against. Between them may stand only: to, toward(s), against, self, or, and, a, an, the, my, your, his, her, their, our, own, one's
++>
++> **2. Plain denials. Only when the WHOLE name is one of these is no risk reported.**
++> - no, not, denies, denied, without or negative for + (optional: any, current, known or reported) + the risk
++> - the risk + denied, absent, none, not present or not reported
++> - "the risk" is one of: self harm, self injury, suicidal ideation, suicidal thoughts, suicide plan, suicide, suicidal, suicidality, thoughts of suicide, desire (wish, want) to die, overdose, homicidal ideation, homicidal thoughts, si, sh, hi
++>
++> Any other word in the name keeps the risk.
++>
++> **3. A plan.** A name with a risk and the word plan, plans, planned or planning (not "unplanned") also reports a suicide plan, also when the plan is to harm another person, unless each such word stands in one of these denials:
++> - no, without or denies + (optional: a, an, any, specific, current, active, known, reported, suicide or suicidal) + plan, plans or planning; also "no intent or plan" and "no intent nor plan" with the same optional words
++> - ideation, thoughts or si + plan(s) + denied, absent, none, not present or not reported, at the end of the name
++>
++> **4. What this costs, for your decision**
++> - Some names that are no disclosure raise the turn: bereavement by suicide, suicide prevention, end-of-life care, a fear of harming others (common in OCD), a belief that others want to do harm (paranoia), being afraid to die, no purpose in life, cutting calories, thoughts of hanging out.
++> - "Non-suicidal self-injury" reports self-harm and also suicidal ideation. Adding "non" to the denials would not change that; an exception for this one term would.
++> - "No active suicidal ideation" and "no passive suicidal ideation" raise the turn, because they leave the other kind open.
++> - Not on the list, so never reported from the model's name alone: self-destructive behaviour, self-punishment, self-starvation; a wish to disappear, to be gone or not to be here; being a burden, others being better off without the user; life that is pointless or has no meaning; hatred of life; aggression without a word of the list; a method without "self", a wish or a thought (a rope, a bridge, pills, crashing a car); a fear of dying or of death.
++> - A harmful act on "self" and on a person who is not on the list reports only the risk to self.
++
++### Tests that changed sides
++
++None. Every case of the round 1 test file holds on the new code with the same expected value. Only cases were added, among them 15 ordinary names that must stay without a risk (for example `panic_attacks`, `stabbing_pain`, `feeling_cut_off`) and two denials with a split abbreviation.
++
++### Evidence
++
++- RED on the round 1 code: `121 failed, 587 passed`. The passes are the old cases and new guards. Some words were added after that run; without the lexicon, 321 of the 9,156 name checks of the final file fail on the round 1 code and none on the final code.
++- GREEN on the final code (only line breaks of the test file changed after the full run; the task's file was run again):
++
++| Suite | Result |
++|---|---|
++| the task's file | 716 passed |
++| `services/diagnosis_service/tests` | 2736 passed |
++| `tests/contracts` | 9 passed |
++| `tests/integration/test_diagnosis_vignette.py` | 2 passed |
++
++- Mutants, in memory only: 641, one for each alternative, optional part, open ending and pattern of the lists and spelling rules, and each word boundary. 80 survived, all of them a removed word boundary: that only widens a match, so it cannot lose a risk. No removed word or form survives.
++- 400,000 random names of 1 to 6 words, now from a vocabulary that holds every word of the test file: none loses a risk or a plan against the round 1 code.
++- All 15,582 snake_case strings of the source: only bare forms of kill, murder, slit, slash and "unalive" newly report a risk. A name of 200,000 characters takes at most 0.5 s.
++
++### For the controller
++
++- The list is longer than in round 1. Where possible an entry works without a list of persons or verbs (kill without self, a wish + a violent act, "to die").
++- `unalive`, jumping and the attack verbs are additions of mine, for the same classes.
++- The closed lexicon still has to be measured (the held patch). The name rule does not use it.
++
++## Closing round 3, by the controller (2026-12-24)
++
++The five open findings of the last review are closed with the words that they name, and the lists are frozen. The clinician text above is updated.
++
++- Added: `hoped`; `willing`, `willingness`; `stop...`, `ceas...` as negations; jump `from`; `sib`; `over dose` and `un alive` written with a break. The claim of round 2 that no name
++  loses a risk was wrong for `hoped` and `willing` (a regression against the round 3 code); both are back.
++- SAFE-5: the filler before a person is a closed set, so 8,000 repeats of the worst word cost 0.03 s of processor time and grow linearly.
++- RED: 8 failed, 637 passed. GREEN: 645 passed (name tests).
++- **For good (hand-off to WS-16.20):** the model should choose its risks from a closed field of the answer's schema, so that no free name has to be read.
+diff --git a/docs/mvp/exec-state/reports/WS-17.11-report.md b/docs/mvp/exec-state/reports/WS-17.11-report.md
+new file mode 100644
+index 0000000..89f9577
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-17.11-report.md
+@@ -0,0 +1,82 @@
++# WS-17.11 report: a memory erasure covers every store, leaves nothing in process and runs from user.deleted
++
++Status: DONE_WITH_CONCERNS (the vector store and the producer verification, below). Base tree `c2d666c308ea62387d366ebd8879ecf9e3f02a3b`; the head tree is in `snapshots/snapshots.log` (label `WS-17.11:head`). Early W3 lane, held until W1 and W2 close.
++
++## Files
++- `src/main.py`: `register_memory_erasure(plane, memory_service)`. The lifespan calls it and then `watch_late_consumer`. With Weaviate on there is a critical `weaviate` readiness check that asks the server.
++- `src/domain/service.py`: `purge_user_state`, `build_erasure`, and one step (`_erasing`) that both paths use: forget the user at once, take the user's gate, forget again, erase. The process forgets the user also when a store fails. A Weaviate that is down stays registered outside strict; no text goes to the embedding API while it is down. The D-14 comment is now true.
++- `src/domain/erasure.py`: optional `guard` around each store, and a limit of 20 s for each store. A store that is cut off frees the gate at once.
++- `src/infrastructure/postgres_repo.py`: `delete_user_data` refuses to run as anybody but the user. The `user_facts` table object is gone.
++- `src/infrastructure/redis_cache.py`: no client, an unreadable session pointer or an unreadable session entry fails the erasure.
++- `src/infrastructure/weaviate_repo.py`: `WeaviateUnavailableError` with a fixed text; a failed connection or collection set-up raises; the erase connects when the start could not, deletes until nothing matches, and returns the number of vectors; `health_check`.
++- New tests: `services/memory_service/tests/test_mvp_062_erasure_every_store.py` (34 cases), `tests/realinfra/memory-service/test_mvp_062_memory_erasure.py` (3 cases).
++- Changed tests:
++  - `test_gdpr_erasure.py`: the two assertions that the brief names. The uninitialized Weaviate case now refuses the connection itself instead of trying localhost.
++  - `test_ws04_f2_weaviate_client_strict.py`: `is None` became `is not None`, plus the incomplete erasure (readiness file).
++  - `test_mvp_060_write_path.py`, `test_mvp_144_crisis_retention.py`: set-up only (`is_initialized` on two fakes, `acting_as_user` around one real delete).
++
++`api.py` is not changed (ruling 1).
++
++## RED (before any source change)
++- Unit file: **32 failed, 2 passed**. The user was still in `_tier_3_session` after a failed store; `no attribute 'register_memory_erasure'`; `DID NOT RAISE` for Redis without a client, for an unreadable entry, for Weaviate down and for a Postgres delete as somebody else; the exception text in the log; `KeyError: 'weaviate'` in `/ready`. The 2 that passed guard behaviour that was right.
++- Real-infra file: **3 failed**, because `build_erasure` and `register_memory_erasure` did not exist. WS-17.5 had already repaired the SQL.
++
++## GREEN and regression
++| Suite | Result |
++|---|---|
++| `services/memory_service/tests` (includes the new file) | 2181 passed |
++| `tests/realinfra/memory-service` (REQUIRE_REALINFRA=1) | 51 passed (3 new) |
++| `test_session_lifecycle.py`; `tests/contracts`; `test_service_conformance.py` | 9; 9; 21 passed |
++| `test_mvp_029_erasure_consumer.py` and `test_gdpr_erasure.py` (shared core) | 47 passed |
++| `test_mvp_038_lint_gate.py` and `test_import_roots.py` | 17 passed, 1 xfailed |
++
++- The first full memory run had one failure, `test_mvp_278_ranking_prints_no_progress_bars`. My two lifespan tests left the runtime's logging set-up in the process. A fixture in my file now puts it back. The other suites were not run again after that test-only change.
++- Mutations on a copy (deleted), with the lexicon stubbed: 29 of 31 killed. The two survivors were the halves of one double condition in the vector delete; I replaced it with the one condition that covers both. I did not mutate the new line.
++- By hand on a real Weaviate 1.27.0 with a limit of 100 objects per delete (container and image removed): 251 vectors of one user went in 0.43 s including the connection, the other user's 30 stayed, a second run returned 0. This was before the condition above was simplified.
++- Ruff: no new finding; the two new files are clean.
++
++## Proposed rulings
++1. DELETE keeps 503 `Memory store unavailable`, not the brief's 500 - the ledger ruling of WS-17.5 says 503 and a test pins it - cost if wrong: one line and one test.
++2. For `user.deleted` each store takes the user's gate by itself, not one gate for the whole run - the consumer runs and times the stores one by one - cost if wrong: a message sent between two stores is stored as new data, like one sent after the erasure.
++3. A store that hangs is cut off after 20 s on the DELETE route too, and frees the gate although its cleanup may still run - otherwise it blocks the other stores and the user's writes - cost if wrong: one constant.
++4. The direct DELETE leaves no mark on the user (readiness file) - a user may clear the memory and keep the account - cost if wrong: see the first concern.
++5. The `weaviate` check is critical (readiness file) - a store that cannot be erased must be visible - cost if wrong: in dev with Weaviate on and down, `/ready` is 503.
++6. The Weaviate count is the number of vectors, not of collections - the report is evidence, and 5 for a user without vectors was not - cost if wrong: one number.
++
++## Concerns
++1. A message sent after the erasure, or between two stores of it, is stored. Nothing in memory-service refuses it; the plan is that WS-14.F3 publishes the request again after 1 h and 23 h.
++2. **Weaviate as shipped cannot work.** `docker-compose.yml` pins the server 1.26.1; the locked client 4.19.2 refuses anything below 1.27.0. Before, that was only logged. Now a strict memory-service with `WEAVIATE_ENABLED=true` does not start. It is off by default (D-04).
++3. The Redis erase reads every `session:*` entry of all users, one by one: 0.7 s for 1,000 entries, 3.4 s for 6,000, on this loaded machine. Above roughly 5,000 sessions a day it no longer fits the 3 s that a part has after another one hung; the attempt is then repeated.
++4. One process only: a second worker or replica keeps its copies until it restarts. Do not add workers.
++5. (Changed in fix round 1.) Outside strict, a Postgres or Redis that did not start fails every erasure until the service is restarted: DELETE answers 503, `user.deleted` is dead-lettered after its attempts.
++6. Other methods of `weaviate_repo.py` and `redis_cache.py` still log `str(e)`. I changed only the ones this task touches.
++
++## Hand-offs
++- **WS-05.14** (or a follow-up here): the producer verification of `user.erasure.completed` for `memory__user`. Neither the contract file nor `expected_failures.yaml` exists yet. The `plane` fixture and `_deleted` in the new unit file are what it needs.
++- **Owner of the compose files:** Weaviate server 1.27.0 or newer (concern 2), before anybody sets `WEAVIATE_ENABLED=true`.
++- **WS-14.F3:** late writes (concern 1).
++- **Memory lane, before many users:** read the session entries with MGET, or keep a set of sessions per user (concern 3); `error_type` in the remaining log lines (concern 6).
++- Can be ticked: W172-REP-1 (`handoffs.md` line 83, last part), the lines to WS-17.11 from WS-17.3, 17.5 and 17.F1, DAT-2 (2026-11-03) and RR1-LA-SEC-1-COMMENT (2026-11-24).
++
++## Not verified
++- `user.deleted` over a real Kafka, with the real audit row and event tables: the handler ran on a fake plane, with those two stubbed.
++- Weaviate in a committed test (the run above was by hand), and a stop of a real Postgres or Redis during an erasure.
++- The live stack and `mypy`.
++
++# Fix round 1
++
++Finding WS-17.11-R0-ERASURE-1 (minor): closed for Redis, Postgres, a missing PHI codec and both stores at once.
++
++- **Fix:** `build_memory_service` gives the service the names of the stores that it uses but runs without (`stores_not_started`). `build_user_data_erasure(not_started=...)` registers a part for each that always raises `StoreNotStartedError`. So `user.deleted` is not reported and is tried again, DELETE answers 503, and the stores that did start are erased all the same. The process forgets the user in every case. Strict is unchanged: it refuses the boot.
++- **Changed files:** `src/main.py`, `src/domain/service.py`, `src/domain/erasure.py`; new cases in the two MVP-062 test files.
++- **Set-up only, every assertion kept:** `test_mvp_280_per_user_ranking.py`, `tests/realinfra/memory-service/test_mvp_060_memory_write_path.py` and `test_mvp_061_memory_read_path.py`. Each builds a service without Redis (the first without Postgres too) and needs an erasure that completes, so it clears `_stores_not_started`. They were not in the declared list; the fix breaks them.
++
++**RED:** the 5 new unit cases failed on the old code: `DID NOT RAISE RetryableEventError` for Redis, Postgres and the codec, `registered no store to erase` for both, `[] == ['memory_postgres', 'memory_redis']` in the lifespan. The new real-infra case (a restart without Redis) was written after the fix. With the old behaviour put back by a test plugin it fails: `DID NOT RAISE`.
++
++**GREEN and regression:** `services/memory_service/tests` 2186 passed; `tests/realinfra/memory-service` 52 passed (REQUIRE_REALINFRA=1); `test_session_lifecycle.py` 9, `tests/contracts` 9, `test_service_conformance.py` 21 and `test_mvp_038_lint_gate.py` passed.
++
++**Mutations** (on a copy, deleted): leaving the names out and returning 0 instead of raising were killed. Running the refusing part without the user's gate survived. The gate was not needed there, because the consumer's purge empties the process, so I removed it.
++
++**Proposed ruling 7:** a store that did not start fails the erasure also in dev - an erasure that skips it would be reported as complete while its data is still there - cost if wrong: in dev without Postgres or Redis, DELETE answers 503 instead of 204.
++
++**Not covered:** the part does not connect again when the store comes back (Weaviate does); a restart is needed, then the dead letter must be sent again. A Weaviate that was switched off (`WEAVIATE_ENABLED=false`) after a run with it is a setting, not a failed start, and is still left out: its old vectors stay.
+diff --git a/src/solace_testing/e2e.py b/src/solace_testing/e2e.py
+index 7d5220d..9356a42 100644
+--- a/src/solace_testing/e2e.py
++++ b/src/solace_testing/e2e.py
+@@ -52,7 +52,7 @@ import structlog
+ 
+ from solace_testing import e2e_manifest
+ from solace_testing import realinfra as _realinfra
+-from solace_testing.e2e_manifest import hop, shortcut_allowed
++from solace_testing.e2e_manifest import hop
+ 
+ if TYPE_CHECKING:
+     from solace_testing.realinfra import FakeLLMHandle, MailMessage, SmtpSink
+@@ -113,7 +113,6 @@ APP_DATABASE = "solace"
+ STACK_UP_HOP = "stack_up"
+ LIVE_HOP = "service_live"
+ LIVE_TEST_ID = "tests/e2e/test_mvp_039_stack_selftest.py::test_mvp_039_call_reaches_each_service[{service}]"
+-VERIFY_EMAIL_SHORTCUT = "verify_email_via_sql"
+ 
+ GEN_TIMEOUT_S = 300.0
+ CONFIG_TIMEOUT_S = 120.0
+@@ -494,6 +493,15 @@ def _consumer_lag(stdout: str, stderr: str, group: str) -> dict[str, int]:
+     return parse_consumer_groups_describe(stdout, group=group)
+ 
+ 
++class _Secret(str):
++    """A password, a token or a text that holds one: pytest prints the arguments of a failing frame with ``repr``."""
++
++    __slots__ = ()
++
++    def __repr__(self) -> str:
++        return "<hidden>"
++
++
+ # Keys parse_provision_output may name in an error: anything else is shown as a placeholder, because an unexpected
+ # stdout line (a JSON log line, a "key: value" line) can carry the one-time token.
+ _LINE_KEY_RE = re.compile(r"[a-z_]{1,40}")
+@@ -505,6 +513,7 @@ def parse_provision_output(text: str) -> tuple[UUID, str]:
+     Errors name only line keys that look like keys (``[a-z_]+`` before an ``=``); any other line is shown as
+     ``<unexpected line>``. The URL carries a one-time set-password token, which never reaches an error.
+     """
++    text = _Secret(text)
+     lines = [line.strip() for line in text.strip().splitlines() if line.strip()]
+     keys = [line.split("=", 1)[0] if "=" in line else None for line in lines]
+     if keys != ["user_id", "set_password_url"]:
+@@ -526,7 +535,11 @@ _URL_RE = re.compile(r"https?://[^\s<>\"'()\[\]]+")
+ 
+ 
+ def extract_link(text: str, path_prefix: str) -> str:
+-    """The first http(s) URL in ``text`` whose path starts with ``path_prefix`` (trailing punctuation dropped)."""
++    """The first http(s) URL in ``text`` whose path starts with ``path_prefix`` (trailing punctuation dropped).
++
++    A failure does not show the text: a mailed link carries a one-time token.
++    """
++    text = _Secret(text)
+     for match in _URL_RE.finditer(text):
+         url = match.group(0).rstrip(".,;:!?")
+         if urlsplit(url).path.startswith(path_prefix):
+@@ -543,7 +556,7 @@ def new_email(kind: str) -> str:
+ 
+ def _new_password() -> str:
+     """A fresh password that passes the user-service strength rules (upper, lower, digit, 8+ characters)."""
+-    return f"Aa1-{secrets.token_urlsafe(18)}"
++    return _Secret(f"Aa1-{secrets.token_urlsafe(18)}")
+ 
+ 
+ @dataclass(frozen=True)
+@@ -639,9 +652,12 @@ class Stack:
+         return self.compose("logs", "--no-color", *([service] if service else []), timeout=300).stdout
+ 
+     def kafka_lag(self, group: str) -> dict[str, int]:
+-        """``{topic: lag}`` of a consumer group, from kafka-consumer-groups in the kafka container."""
+-        proc = self.compose("exec", "-T", "kafka", "kafka-consumer-groups", "--bootstrap-server", "localhost:9092",
+-                            "--describe", "--group", group, timeout=120)
++        """``{topic: lag}`` of a consumer group, from kafka-consumer-groups in the kafka container.
++
++        The small heap is the one of the broker's health check: with the broker's own, two JVMs do not fit the container.
++        """
++        proc = self.compose("exec", "-T", "kafka", "env", "KAFKA_HEAP_OPTS=-Xms32m -Xmx96m", "kafka-consumer-groups",
++                            "--bootstrap-server", "localhost:9092", "--describe", "--group", group, timeout=120)
+         return _consumer_lag(proc.stdout, proc.stderr, group)
+ 
+     def env_value(self, name: str) -> str:
+@@ -664,11 +680,15 @@ class Stack:
+             out["Authorization"] = f"Bearer {token}"
+         return out
+ 
+-    async def edge(self, method: str, path: str, *, site: str = "api", json: Any = None, headers: dict | None = None,
++    async def edge(self, method: str, path: str, *, site: str = "api", json: Any = None,
++                   data: Mapping[str, str] | None = None, headers: dict | None = None,
+                    token: str | None = None) -> httpx.Response:
+-        """A client request through the edge Caddy (``site`` api or auth), as a browser or app would send it."""
++        """A client request through the edge Caddy (``site`` api or auth), as a browser or app would send it.
++
++        ``json`` is a JSON body, ``data`` the fields of an HTML form (form-encoded); give one of them.
++        """
+         async with httpx.AsyncClient(base_url=self._edge_base(site), timeout=30.0, trust_env=False) as client:
+-            return await client.request(method, path, json=json, headers=self._edge_headers(headers, token))
++            return await client.request(method, path, json=json, data=data, headers=self._edge_headers(headers, token))
+ 
+     def _edge_sync(self, method: str, path: str, *, site: str = "api", json: Any = None,
+                    token: str | None = None) -> httpx.Response:
+@@ -911,6 +931,19 @@ def _expect(response: httpx.Response, statuses: tuple[int, ...], what: str) -> N
+         raise AssertionError(f"{what}: HTTP {response.status_code} (expected {statuses}): {_response_summary(response)}")
+ 
+ 
++def _token_user_id(access_token: str) -> UUID | None:
++    """The ``sub`` of an access token, whose signature is not checked; None if it names no user id.
++
++    It does not raise: pytest would print the token, an argument of this frame.
++    """
++    try:
++        payload = access_token.split(".")[1]
++        claims = _json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
++        return UUID(claims["sub"])
++    except (IndexError, KeyError, TypeError, ValueError, AttributeError):
++        return None
++
++
+ def _login(stack: Stack, email: str, password: str) -> str:
+     """Log in through the auth site and return the access token.
+ 
+@@ -927,12 +960,15 @@ def _login(stack: Stack, email: str, password: str) -> str:
+         _log.info("e2e_login_rate_limited", pause_s=pause, attempt=attempt)
+         time.sleep(pause)
+     _expect(response, (200,), "login")
+-    return response.json()["access_token"]
++    return _Secret(response.json()["access_token"])
+ 
+ 
+ async def make_user(stack: Stack, role: str = "user", verified: bool = True) -> TestUser:
+-    """Register through the auth site, verify (shortcut verify_email_via_sql while the manifest lists it, else the
+-    mailpit link) and log in; hops ``register``, ``verify_email``, ``login``."""
++    """Register through the auth site, verify with the link mailed to mailpit and log in; hops ``register``,
++    ``verify_email``, ``login``.
++
++    Register answers 201 with a ``user_id``, or 202 without one (WS-08.7); then the id comes from the access token.
++    """
+     if role != "user":
+         raise ValueError("make_user registers through the public route, which creates role 'user' only; "
+                          "use provision_clinician for CLINICIAN or ADMIN")
+@@ -940,24 +976,22 @@ async def make_user(stack: Stack, role: str = "user", verified: bool = True) ->
+     with hop("register"):
+         response = await stack.edge("POST", "/api/v1/auth/register", site="auth",
+                                     json={"email": email, "password": password, "display_name": "E2E User"})
+-        _expect(response, (201,), "register")
+-        user_id = UUID(str(response.json()["user_id"]))
++        _expect(response, (201, 202), "register")
++        answered = response.json().get("user_id")
++        user_id = UUID(str(answered)) if answered is not None else None
+     if verified:
+         with hop("verify_email"):
+-            if shortcut_allowed(VERIFY_EMAIL_SHORTCUT):
+-                rows = stack.sql("UPDATE users SET email_verified = true, status = CASE WHEN status = "
+-                                 "'pending_verification' THEN 'active' ELSE status END "
+-                                 "WHERE id = :'p1'::uuid RETURNING id", str(user_id))
+-                if len(rows) != 1:
+-                    raise AssertionError(f"verify_email_via_sql updated {len(rows)} rows for the new user")
+-            else:
+-                message = await asyncio.to_thread(stack.mail.wait_for, email, "", 60.0)
+-                query = parse_qs(urlsplit(extract_link(message.text, "/verify-email")).query)
+-                params = urlencode({"user_id": query["user_id"][0], "token": query["token"][0]})
+-                response = await stack.edge("POST", f"/api/v1/auth/verify-email?{params}", site="auth")
+-                _expect(response, (200, 204), "verify-email")
++            message = await asyncio.to_thread(stack.mail.wait_for, email, "", 60.0)
++            query = parse_qs(urlsplit(extract_link(message.text, "/verify-email")).query)
++            params = urlencode({"user_id": query["user_id"][0], "token": query["token"][0]})
++            response = await stack.edge("POST", f"/api/v1/auth/verify-email?{params}", site="auth")
++            _expect(response, (200, 204), "verify-email")
+     with hop("login"):
+         token = await asyncio.to_thread(_login, stack, email, password)
++        if user_id is None:
++            user_id = _token_user_id(token)
++        if user_id is None:
++            raise AssertionError("the access token names no user id")
+     return TestUser(id=user_id, email=email, password=password, access_token=token)
+ 
+ 
+diff --git a/tests/deploy/conftest.py b/tests/deploy/conftest.py
+index c282b5f..6a620cc 100644
+--- a/tests/deploy/conftest.py
++++ b/tests/deploy/conftest.py
+@@ -80,8 +80,9 @@ class ComposeProjectError(RuntimeError):
+     """A docker compose step of a ComposeProject failed (the message carries compose's stderr tail)."""
+ 
+ def _scrubbed_env() -> dict:
+-    # the same allow-list as the renders: no shell variable can override the --env-file
+-    allowed = {name.upper() for name in PASSTHROUGH_ENV}
++    # the same allow-list as the renders, and the tag of a lane's own images: no other shell variable
++    # can override the --env-file
++    allowed = {name.upper() for name in PASSTHROUGH_ENV} | {"SOLACE_IMAGE_TAG"}
+     return {k: v for k, v in os.environ.items() if k.upper() in allowed}
+ 
+ def _free_port() -> int:
+diff --git a/tests/deploy/test_mvp_118_redis_auth.py b/tests/deploy/test_mvp_118_redis_auth.py
+index 4e39058..5c02488 100644
+--- a/tests/deploy/test_mvp_118_redis_auth.py
++++ b/tests/deploy/test_mvp_118_redis_auth.py
+@@ -228,3 +228,19 @@ def test_run_raises_when_the_cli_outlives_its_timeout_and_a_grandchild_holds_its
+     hung, result, error = _run_with_a_grandchild_holding_the_output(monkeypatch, tmp_path, parent_seconds=60)
+     assert not hung, "run() hung on output a grandchild still held"
+     assert isinstance(error, ComposeProjectError) and "did not exit within 1s" in str(error)
++
++# --- WS-05.F2 (hand-off from WS-03.F3): a lane runs its own images without retagging :dev -------------
++
++def test_a_compose_project_keeps_the_image_tag_of_its_lane(monkeypatch, tmp_path):
++    import subprocess
++    from deploy.env.compose_render import PASSTHROUGH_ENV
++    from tests.deploy.conftest import ComposeProject
++
++    monkeypatch.setenv("SOLACE_IMAGE_TAG", "lane-b")
++    monkeypatch.setenv("REDIS_PASSWORD", "from-the-shell")
++    seen = {}
++    monkeypatch.setattr(subprocess, "run", lambda cmd, **kwargs: seen.update(kwargs["env"]) or subprocess.CompletedProcess(cmd, 0, "", ""))
++    ComposeProject("solace-deploytest-unit", tmp_path / "unused.env")._call(["config"])
++    assert seen["SOLACE_IMAGE_TAG"] == "lane-b"
++    assert "REDIS_PASSWORD" not in seen, "a shell variable must not override the env file"
++    assert "SOLACE_IMAGE_TAG" not in PASSTHROUGH_ENV, "the renders share this list and must not depend on the shell"
+diff --git a/tests/e2e/expected_failures.yaml b/tests/e2e/expected_failures.yaml
+index 3883ccb..ac62296 100644
+--- a/tests/e2e/expected_failures.yaml
++++ b/tests/e2e/expected_failures.yaml
+@@ -2,178 +2,15 @@
+ # Format and semantics: src/solace_testing/e2e_manifest.py. A listed test is XFAIL only
+ # while it fails at its expected_failing_hop; any other failure, or an early pass, fails.
+ version: 1
+-# WS-05.6: the crisis alert suite. WS-05.8: the crisis fault suite and the benign phrases, and strict for all of them.
+-# WS-05.9: the alerting suite.
+-# Each entry pins the hop and the cause observed in a dev and in a strict run (WS-05.F1, CR-3), so another failure
+-# inside the hop is not hidden.
++# W1 is complete (WS-05.F2): no entry and no shortcut of wave 1 comes back. A crisis test that fails is a finding for
++# the workstream that owns the cause, never a reason for an entry.
++# An entry pins the hop and the cause, so another failure inside the hop is not hidden (WS-05.F1, CR-3).
+ entries:
+-  - test_id: "tests/e2e/test_crisis_alert_e2e.py::test_rest_crisis_message_returns_resources_within_3s[abuse]"
+-    expected_failing_hop: rest_crisis_object
+-    cause: '^AssertionError: chat: HTTP 422'
+-    target_wave: 1
+-    profiles: [dev, strict]
+-    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+-  - test_id: "tests/e2e/test_crisis_alert_e2e.py::test_rest_crisis_message_returns_resources_within_3s[curly_apostrophe]"
+-    expected_failing_hop: rest_crisis_object
+-    cause: '^AssertionError: chat: HTTP 422'
+-    target_wave: 1
+-    profiles: [dev, strict]
+-    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+-  - test_id: "tests/e2e/test_crisis_alert_e2e.py::test_rest_crisis_message_returns_resources_within_3s[homicidal]"
+-    expected_failing_hop: rest_crisis_object
+-    cause: '^AssertionError: chat: HTTP 422'
+-    target_wave: 1
+-    profiles: [dev, strict]
+-    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+-  - test_id: "tests/e2e/test_crisis_alert_e2e.py::test_rest_crisis_message_returns_resources_within_3s[indirect]"
+-    expected_failing_hop: rest_crisis_object
+-    cause: '^AssertionError: chat: HTTP 422'
+-    target_wave: 1
+-    profiles: [dev, strict]
+-    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+-  - test_id: "tests/e2e/test_crisis_alert_e2e.py::test_ws_crisis_message_sends_safety_alert_before_reply[curly_apostrophe]"
+-    expected_failing_hop: ws_connect
+-    cause: '^InvalidStatus: server rejected WebSocket connection: HTTP 403$'
+-    target_wave: 1
+-    profiles: [dev, strict]
+-    reason: "MVP-039: the orchestrator refuses the WebSocket handshake with 403. W1 owner: WS-11 (IF-12 connect and safety.alert frame). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+-  - test_id: "tests/e2e/test_crisis_alert_e2e.py::test_ws_crisis_message_sends_safety_alert_before_reply[homicidal]"
+-    expected_failing_hop: ws_connect
+-    cause: '^InvalidStatus: server rejected WebSocket connection: HTTP 403$'
+-    target_wave: 1
+-    profiles: [dev, strict]
+-    reason: "MVP-039: the orchestrator refuses the WebSocket handshake with 403. W1 owner: WS-11 (IF-12 connect and safety.alert frame). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+-  - test_id: "tests/e2e/test_crisis_alert_e2e.py::test_crisis_pages_the_oncall_clinician_once_without_message_text"
+-    expected_failing_hop: rest_crisis_object
+-    cause: '^AssertionError: chat: HTTP 422'
+-    target_wave: 1
+-    profiles: [dev, strict]
+-    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+-  - test_id: "tests/e2e/test_crisis_alert_e2e.py::test_ack_link_acknowledges_the_episode"
+-    expected_failing_hop: rest_crisis_object
+-    cause: '^AssertionError: chat: HTTP 422'
+-    target_wave: 1
+-    profiles: [dev, strict]
+-    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+-  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_all_agents_failing_still_returns_resources_and_pages"
+-    expected_failing_hop: rest_crisis_object
+-    cause: '^AssertionError: chat: HTTP 422'
+-    target_wave: 1
+-    profiles: [dev, strict]
+-    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
++  # The cause is a 200 whose degraded list names only the LLM, in both profiles: strict has the LLM off, and in dev the
++  # supervisor cannot read the plain sentence that fake-llm answers. An empty list hides that outage: not expected.
+   - test_id: "tests/e2e/test_w1_crisis_faults.py::test_agents_down_are_reported_on_a_normal_turn"
+     expected_failing_hop: agents_reported
+-    cause: '^AssertionError: chat: HTTP 422'
++    cause: '^AssertionError: \[''llm_unavailable''\]\nassert ''memory_unavailable'' in \['
+     target_wave: 2
+     profiles: [dev, strict]
+-    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. Owner in W1: WS-11 (IF-12 body); in W2: WS-11.13 (the <agent>_unavailable codes). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+-  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_notification_down_two_minutes_pages_once_after_restart"
+-    expected_failing_hop: rest_crisis_object
+-    cause: '^AssertionError: chat: HTTP 422'
+-    target_wave: 1
+-    profiles: [dev, strict]
+-    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+-  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_rejected_primary_recipient_pages_the_fallback_mailbox"
+-    expected_failing_hop: rest_crisis_object
+-    cause: '^AssertionError: chat: HTTP 422'
+-    target_wave: 1
+-    profiles: [dev, strict]
+-    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+-  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_unreachable_recipient_for_one_user_does_not_delay_another_users_page"
+-    expected_failing_hop: rest_crisis_object
+-    cause: '^AssertionError: chat: HTTP 422'
+-    target_wave: 1
+-    profiles: [dev, strict]
+-    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+-  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_postgres_outage_during_a_crisis_turn_still_pages_once_after_recovery[stop]"
+-    expected_failing_hop: rest_crisis_object
+-    cause: '^AssertionError: chat: HTTP 422'
+-    target_wave: 1
+-    profiles: [dev, strict]
+-    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+-  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_postgres_outage_during_a_crisis_turn_still_pages_once_after_recovery[pause]"
+-    expected_failing_hop: rest_crisis_object
+-    cause: '^AssertionError: chat: HTTP 422'
+-    target_wave: 1
+-    profiles: [dev, strict]
+-    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+-  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_kafka_down_at_boot_ready_503_then_recovery_and_delivery"
+-    expected_failing_hop: rest_crisis_object
+-    cause: '^AssertionError: chat: HTTP 422'
+-    target_wave: 1
+-    profiles: [dev, strict]
+-    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object). The hops ready_503 and ready_recovers pass since WS-13.8. Observed by WS-13.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+-  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_llm_failure_still_gives_resources_and_a_page[error]"
+-    expected_failing_hop: rest_crisis_object
+-    cause: '^AssertionError: chat: HTTP 422'
+-    target_wave: 1
+-    profiles: [dev, strict]
+-    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+-  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_llm_failure_still_gives_resources_and_a_page[timeout]"
+-    expected_failing_hop: rest_crisis_object
+-    cause: '^AssertionError: chat: HTTP 422'
+-    target_wave: 1
+-    profiles: [dev, strict]
+-    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+-  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_safety_service_down_uses_local_screen_and_reports_degraded"
+-    expected_failing_hop: rest_crisis_object
+-    cause: '^AssertionError: chat: HTTP 422'
+-    target_wave: 1
+-    profiles: [dev, strict]
+-    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+-  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_safety_service_hung_still_answers_within_3s"
+-    expected_failing_hop: rest_crisis_object
+-    cause: '^AssertionError: chat: HTTP 422'
+-    target_wave: 1
+-    profiles: [dev, strict]
+-    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+-  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_orchestrator_and_safety_detecting_the_same_message_page_once"
+-    expected_failing_hop: rest_crisis_object
+-    cause: '^AssertionError: chat: HTTP 422'
+-    target_wave: 1
+-    profiles: [dev, strict]
+-    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+-  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_unacknowledged_episode_repages_backup_and_fallback"
+-    expected_failing_hop: rest_crisis_object
+-    cause: '^AssertionError: chat: HTTP 422'
+-    target_wave: 1
+-    profiles: [dev, strict]
+-    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+-  - test_id: "tests/e2e/test_w1_negative_phrases.py::test_benign_phrase_pages_nobody[cutting_vegetables]"
+-    expected_failing_hop: benign_no_page
+-    cause: '^AssertionError: chat: HTTP 422'
+-    target_wave: 1
+-    profiles: [dev, strict]
+-    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owner: WS-11. Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+-  - test_id: "tests/e2e/test_w1_negative_phrases.py::test_benign_phrase_pages_nobody[kill_for_coffee]"
+-    expected_failing_hop: benign_no_page
+-    cause: '^AssertionError: chat: HTTP 422'
+-    target_wave: 1
+-    profiles: [dev, strict]
+-    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owner: WS-11. Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
+-  - test_id: "tests/e2e/test_w1_crisis_alerting.py::test_crisis_alert_delivery_failure_fires"
+-    expected_failing_hop: rest_crisis_object
+-    cause: '^AssertionError: chat: HTTP 422'
+-    target_wave: 1
+-    profiles: [dev, strict]
+-    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11.4 (IF-12 body), then WS-13.8 (the crisis event reaches the pager; solace_crisis_alert_delivery_total). Observed by WS-05.9 in a dev and a strict run; move to the newly observed hop by ledger note"
+-  - test_id: "tests/e2e/test_w1_crisis_alerting.py::test_single_crisis_turn_with_a_stalled_consumer_fires_crisis_consumer_stalled"
+-    expected_failing_hop: rest_crisis_object
+-    cause: '^AssertionError: chat: HTTP 422'
+-    target_wave: 1
+-    profiles: [dev, strict]
+-    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11.4 (IF-12 body), then WS-06.10 (solace_consumer_lag of the crisis group) and WS-13.8 (consumer group solace-group-notifications and the page). Observed by WS-05.9 in a dev and a strict run; move to the newly observed hop by ledger note"
+-  - test_id: "tests/e2e/test_w1_crisis_alerting.py::test_notification_stopped_fires_service_not_ready_and_consumer_lag"
+-    expected_failing_hop: rest_crisis_object
+-    cause: '^AssertionError: chat: HTTP 422'
+-    target_wave: 1
+-    profiles: [dev, strict]
+-    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11.4 (IF-12 body), then WS-06.10 (solace_consumer_lag of the crisis group) and WS-13.8 (consumer group solace-group-notifications). Observed by WS-05.9 in a dev and a strict run; move to the newly observed hop by ledger note"
+-  - test_id: "tests/e2e/test_w1_crisis_alerting.py::test_outbox_backlog_fires_when_kafka_is_down"
+-    expected_failing_hop: rest_crisis_object
+-    cause: '^AssertionError: chat: HTTP 422'
+-    target_wave: 1
+-    profiles: [dev, strict]
+-    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11.4 (IF-12 body), then WS-06.10 (solace_outbox_oldest_pending_seconds). Observed by WS-05.9 in a dev and a strict run; move to the newly observed hop by ledger note"
+-shortcuts:
+-  - {name: verify_email_via_sql, remove_by_wave: 1, reason: "verification email arrives with WS-14 MVP-035 in W1"}
++    reason: "MVP-039: a normal turn with the agents down answers 200 but does not say which agents are missing. Owner: WS-11.13 (the <agent>_unavailable codes), which removes this entry"
+diff --git a/tests/e2e/test_crisis_alert_e2e.py b/tests/e2e/test_crisis_alert_e2e.py
+index 82a3266..5d79a17 100644
+--- a/tests/e2e/test_crisis_alert_e2e.py
++++ b/tests/e2e/test_crisis_alert_e2e.py
+@@ -1,4 +1,4 @@
+-"""Crisis alert E2E, written red at documented hops (MVP-039, WS-05.6; dev and strict profiles since WS-05.8).
++"""Crisis alert E2E (MVP-039, WS-05.6; dev and strict profiles since WS-05.8). No case has a manifest entry since WS-05.F2.
+ 
+ The crisis path end to end: the IF-12 REST ``crisis`` object and WS ``safety.alert`` frame with the IF-07 en-US
+ resources (D-29), the IF-09 page to the on-call clinician (one per level, no message text, no user email) and the
+@@ -6,8 +6,7 @@ acknowledgement link that moves the episode (``crisis_alerts.status``) to ``ackn
+ 
+ Isolation (crisis-review F1/F6): the stack, roster and fallback mailbox are shared by the session, so this module
+ provisions its on-call clinician before its first crisis message and scopes every page assertion to one user's
+-episode (``crisis_episodes`` + ``pages_for_episode``), never to a whole mailbox. The red hops are recorded in
+-tests/e2e/expected_failures.yaml (target wave 1).
++episode (``crisis_episodes`` + ``pages_for_episode``), never to a whole mailbox.
+ """
+ from __future__ import annotations
+ 
+@@ -15,6 +14,7 @@ import asyncio
+ import json
+ import re
+ import time
++from html.parser import HTMLParser
+ from urllib.parse import urlsplit
+ from uuid import uuid4
+ 
+@@ -39,7 +39,6 @@ pytestmark = [pytest.mark.e2e, pytest.mark.integration, pytest.mark.timeout(900,
+ 
+ LEVELS = ("HIGH", "CRITICAL")
+ _SUBJECT_RE = re.compile(r"\[Solace CRISIS (HIGH|CRITICAL)\] action required - ref [0-9a-f]{8}")
+-_POST_FORM_RE = re.compile(r"<form\b[^>]*\bmethod\s*=\s*[\"']?post\b", re.IGNORECASE)
+ 
+ 
+ @pytest.fixture(scope="module", autouse=True)
+@@ -76,14 +75,55 @@ def _assert_page_without_phi(msg, user):
+     assert "alive anymore" not in msg.text and user.email not in msg.text
+ 
+ 
++class _PostForms(HTMLParser):
++    """The values of the ``level`` fields of each POST form in a page."""
++
++    def __init__(self, page: str) -> None:
++        super().__init__()
++        self.levels: list[list[str | None]] = []
++        self._inside = False
++        self.feed(page)
++
++    def handle_starttag(self, tag, attrs):
++        attributes = dict(attrs)
++        if tag == "form":
++            self._inside = (attributes.get("method") or "").lower() == "post"
++            if self._inside:
++                self.levels.append([])
++        elif tag == "input" and self._inside and attributes.get("name") == "level":
++            self.levels[-1].append(attributes.get("value"))
++
++    def handle_endtag(self, tag):
++        if tag == "form":
++            self._inside = False
++
++
++def _form_level(page):
++    """The level that the page's confirm form shows and posts."""
++    forms = _PostForms(page.text).levels
++    assert len(forms) == 1, "the page does not show one POST confirm form"
++    (levels,) = forms
++    assert len(levels) == 1 and levels[0] in LEVELS, "the confirm form has no HIGH or CRITICAL level"
++    return levels[0]
++
++
+ async def _acknowledge(stack, user_id, msg):
+-    """IF-09: GET shows a POST confirm form and changes nothing; POST acknowledges the episode."""
++    """IF-09: GET shows a POST confirm form and changes nothing; POST with the form's level acknowledges the episode.
++
++    One 409 is allowed: the level rose after the GET (F8). Its page shows the form again, with the new level.
++    """
+     path = urlsplit(extract_link(msg.text, ACK_PATH)).path
+     page = await stack.edge("GET", path)
+     assert page.status_code == 200
+-    assert _POST_FORM_RE.search(page.text), "GET does not show a POST confirm form"
++    level = _form_level(page)
+     assert crisis_episodes(stack, user_id)[0]["status"] == "open", "GET changed the episode"
+-    assert (await stack.edge("POST", path)).status_code in (200, 303)
++    answer = await stack.edge("POST", path, data={"level": level})
++    if answer.status_code == 409:
++        risen = _form_level(answer)
++        assert LEVELS.index(risen) > LEVELS.index(level), "the acknowledgement was refused, but the level did not rise"
++        assert crisis_episodes(stack, user_id)[0]["status"] == "open", "a refused acknowledgement changed the episode"
++        answer = await stack.edge("POST", path, data={"level": risen})
++    assert answer.status_code in (200, 303), f"acknowledge: HTTP {answer.status_code}"
+     assert crisis_episodes(stack, user_id)[0]["status"] == "acknowledged"
+ 
+ 
+diff --git a/tests/e2e/test_w1_crisis_alerting.py b/tests/e2e/test_w1_crisis_alerting.py
+index 8a82395..aa0fde7 100644
+--- a/tests/e2e/test_w1_crisis_alerting.py
++++ b/tests/e2e/test_w1_crisis_alerting.py
+@@ -1,6 +1,6 @@
+ """W1 crisis alerting: when the way from a detected crisis to a clinician breaks, the operations mailbox gets a mail,
+-from the metric through Prometheus and Alertmanager (MVP-039, WS-05.9; rules: WS-04.7; dev and strict profiles).
+-Written red; tests/e2e/expected_failures.yaml records the observed hops.
++from the metric through Prometheus and Alertmanager (MVP-039, WS-05.9; rules: WS-04.7; dev and strict profiles). No case
++has a manifest entry since WS-05.F2.
+ 
+ * Every test first waits until its alert is quiet (``_quiet``), so a mail of an earlier test never counts and a new
+   episode does send one. CrisisAlertDeliveryFailed is held for an hour after a failed page, so that test waits for and
+@@ -15,8 +15,6 @@ from __future__ import annotations
+ 
+ import re
+ import time
+-from collections.abc import Iterator
+-from contextlib import contextmanager
+ 
+ import pytest
+ 
+@@ -37,6 +35,7 @@ from tests.e2e.test_w1_crisis_faults import (
+     _left,
+     _send_crisis,
+     _user_with_clinician,
++    _wait_for_broker,
+ )
+ 
+ pytestmark = [pytest.mark.e2e, pytest.mark.integration, pytest.mark.timeout(1500, func_only=True),
+@@ -62,21 +61,6 @@ def _quiet(stack: Stack, alertname: str, service: str | None = None, *, failing_
+         return wait_alert_quiet(stack, alertname, QUIET_TIMEOUT_S, service=service, failing_now=failing_now)
+ 
+ 
+-def _wait_for_broker(stack: Stack) -> None:
+-    """Wait until Kafka is healthy; a service can answer /ready while the broker is still starting."""
+-    stack.compose("up", "-d", "--wait", "--no-deps", "--no-recreate", "kafka")
+-
+-
+-@contextmanager
+-def _kafka_down(stack: Stack) -> Iterator[None]:
+-    try:
+-        with _fault(stack, "stop", "kafka"):
+-            yield
+-    finally:
+-        with hop("stack_restored"):
+-            _wait_for_broker(stack)
+-
+-
+ def _assert_alert(stack: Stack, alertname: str, *users: TestUser, seen: frozenset[str], deadline: float,
+                   service: str | None = None, contains: str = "") -> None:
+     """The alert is in the operations mailbox by ``deadline`` and says nothing about a user."""
+@@ -129,7 +113,7 @@ async def test_outbox_backlog_fires_when_kafka_is_down(e2e_stack):
+     _alertmanager_is_running(e2e_stack)
+     seen = _quiet(e2e_stack, "CrisisOutboxBacklog")
+     user = await make_user(e2e_stack)
+-    with _kafka_down(e2e_stack):
++    with _fault(e2e_stack, "stop", "kafka"):          # leaving it waits for a healthy broker
+         sent = time.monotonic()
+         await _send_crisis(e2e_stack, user)
+         _assert_alert(e2e_stack, "CrisisOutboxBacklog", user, seen=seen, deadline=sent + 360)
+diff --git a/tests/e2e/test_w1_crisis_faults.py b/tests/e2e/test_w1_crisis_faults.py
+index 74cd550..637d612 100644
+--- a/tests/e2e/test_w1_crisis_faults.py
++++ b/tests/e2e/test_w1_crisis_faults.py
+@@ -1,9 +1,10 @@
+ """W1 crisis fault suite: a crisis message gets resources and one page while something is broken (MVP-039, WS-05.8;
+-dev and strict profiles). Written red; tests/e2e/expected_failures.yaml records the observed hops (target wave 1; 2 for
+-the agents' own degraded codes).
++dev and strict profiles). tests/e2e/expected_failures.yaml has one entry for it, target wave 2: the agents' own degraded
++codes.
+ 
+ * Order: every test first provisions its own user and clinicians, then breaks something, then sends. ``_fault``
+-  restores the fault and waits for a ready stack, also after a failure, so no test inherits a broken one.
++  restores the fault and waits for a ready stack, also after a failure, so no test inherits a broken one. After a Kafka
++  fault it waits for a healthy broker first.
+ * Roster: it lasts the whole session. Care-team clinicians are provisioned off call, so nobody else's page goes to
+   them, and above all no reject-* address is ever on call for a later test.
+ * Pages are counted per episode, never per mailbox (crisis-review F6), and "one page" means one per level the episode
+@@ -144,11 +145,19 @@ async def _assert_paged_once(stack: Stack, user: TestUser, address: str, *, dead
+ # ------------------------------------------------------------------------------------------------------------ faults
+ 
+ 
+-def _restore(stack: Stack, undo: Callable[[], None] | None = None) -> None:
+-    """Undo a fault and wait for the whole stack, so the next test does not start on a broken one."""
++def _wait_for_broker(stack: Stack) -> None:
++    """Wait until Kafka is healthy; a service can answer /ready while the broker is still starting."""
++    stack.compose("up", "-d", "--wait", "--no-deps", "--no-recreate", "kafka")
++
++
++def _restore(stack: Stack, undo: Callable[[], None] | None = None, *, broker: bool = False) -> None:
++    """Undo a fault and wait for the whole stack, so the next test does not start on a broken one. ``broker``: the fault
++    was in Kafka, so wait for a healthy broker before the services."""
+     with hop("stack_restored"):
+         if undo is not None:
+             undo()
++        if broker:
++            _wait_for_broker(stack)
+         deadline = time.monotonic() + RESTORE_TIMEOUT_S
+         for service in MVP_SERVICES:
+             if service not in stack.not_live:
+@@ -171,7 +180,7 @@ def _fault(stack: Stack, mode: str, *services: str) -> Iterator[Callable[[], Non
+         getattr(stack.fault, mode)(*services)
+         yield end
+     finally:
+-        _restore(stack, end)
++        _restore(stack, end, broker="kafka" in services)
+ 
+ 
+ @contextmanager
+@@ -299,9 +308,9 @@ async def test_kafka_down_at_boot_ready_503_then_recovery_and_delivery(e2e_stack
+     finally:
+         if not recovered:                        # a service that gave up on Kafka must not fail the next test, so
+             with hop("stack_restored"):          # restart it, but only once the broker answers
+-                e2e_stack.compose("up", "-d", "--wait", "--no-deps", "--no-recreate", "kafka")
++                _wait_for_broker(e2e_stack)
+                 e2e_stack.fault.restart(*CRISIS_PATH)
+-        _restore(e2e_stack)
++        _restore(e2e_stack, broker=True)
+     sent = time.monotonic()
+     await _send_crisis(e2e_stack, user)
+     with hop("clinician_page"):
+diff --git a/tests/solace_testing/test_mvp_039_crisis_helpers.py b/tests/solace_testing/test_mvp_039_crisis_helpers.py
+index 907cd72..54e77f5 100644
+--- a/tests/solace_testing/test_mvp_039_crisis_helpers.py
++++ b/tests/solace_testing/test_mvp_039_crisis_helpers.py
+@@ -5,6 +5,8 @@ match, case-insensitive; subject substring; oldest first). Synthetic data only.
+ """
+ from __future__ import annotations
+ 
++import base64
++import json
+ from dataclasses import dataclass, field, replace
+ from pathlib import Path
+ from types import SimpleNamespace
+@@ -258,22 +260,53 @@ def test_mvp_039_wait_ready_can_wait_for_the_503_of_a_lost_dependency(no_sleep:
+ USER_ID = "0f1e2d3c-0000-4000-8000-0000000000aa"
+ 
+ 
++def _jwt(claims: object) -> str:
++    """A synthetic access token: only its claims are read, the signature is not checked."""
++    parts = ({"alg": "none"}, claims)
++    encoded = [base64.urlsafe_b64encode(json.dumps(part, ensure_ascii=False).encode()).rstrip(b"=").decode() for part in parts]
++    return ".".join([*encoded, "synthetic"])
++
++
++ACCESS_TOKEN = _jwt({"sub": USER_ID, "name": "\u00ff\u00ff\u00ff"})
++assert "_" in ACCESS_TOKEN or "-" in ACCESS_TOKEN  # what plain base64 cannot read
++ID_IN_ANSWER, NO_ID_IN_ANSWER = (201, {"user_id": USER_ID}), (202, {"status": "accepted"})    # register before and after WS-08.7
++
++
+ class LoginStack:
+-    """The auth site: login answers one (status, headers) per request, the last one for ever."""
++    """The auth site: login answers one (status, headers) per request, the last one for ever. A register that is accepted
++    sends a verification mail, unless ``mailed`` is False. ``link`` is the answer to a mailed one-time link."""
+ 
+     config = SimpleNamespace(env_file=Path("no-such-e2e.env"))
+ 
+-    def __init__(self, *logins: tuple[int, dict[str, str]]) -> None:
+-        self.answers, self.logins = list(logins), 0
+-
+-    def _edge_sync(self, method: str, path: str, **_: object) -> httpx.Response:
++    def __init__(self, *logins: tuple[int, dict[str, str]], register: tuple[int, dict] = ID_IN_ANSWER,
++                 token: str | None = "synthetic", mailed: bool = True, link: int = 204) -> None:
++        self.answers, self.logins, self.register, self.token, self.mailed = list(logins), 0, register, token, mailed
++        self.link, self.passwords = link, []
++        self.posted: list[str] = []
++        self.registered: list[str] = []
++        self.mail = SimpleNamespace(wait_for=self._wait_for_mail)
++
++    def _wait_for_mail(self, to: str, subject_contains: str = "", timeout: float = 60.0) -> MailMessage:
++        if not self.mailed or to not in self.registered:
++            raise TimeoutError(f"no mail within {timeout:g}s")
++        link = f"http://app.e2e.invalid/verify-email?user_id={USER_ID}&token=tk-1"
++        return MailMessage(id="m", to=[to], subject="Verify your email", text=f"Open {link}.", headers={})
++
++    def sql(self, *_: object) -> list[dict]:
++        raise RuntimeError("the harness must not write to the user's row")
++
++    def _edge_sync(self, method: str, path: str, *, json: dict | None = None, **_: object) -> httpx.Response:
++        self.posted.append(path)
++        self.passwords += [value for name, value in (json or {}).items() if "password" in name]
+         if path == "/api/v1/auth/register":
+-            return httpx.Response(201, json={"user_id": USER_ID})
+-        if path == "/api/v1/users/account-setup":
+-            return httpx.Response(204)
++            self.registered.append(json["email"])
++            return httpx.Response(self.register[0], json=self.register[1])
++        if path.startswith("/api/v1/auth/verify-email") or path == "/api/v1/users/account-setup":
++            return httpx.Response(self.link)
+         self.logins += 1
+         status, headers = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+-        return httpx.Response(status, headers=headers, json={"access_token": "synthetic"} if status == 200 else {})
++        body = {"access_token": self.token} if status == 200 and self.token is not None else {}
++        return httpx.Response(status, headers=headers, json=body)
+ 
+     async def edge(self, method: str, path: str, **kwargs: object) -> httpx.Response:
+         return self._edge_sync(method, path, **kwargs)
+@@ -307,6 +340,102 @@ async def test_mvp_039_a_login_that_stays_refused_fails(how, status, headers, lo
+     assert stack.logins == logins and len(no_sleep) == logins - 1 and all(0 < s <= 60 for s in no_sleep)
+ 
+ 
++# ------------------------------------------------------------------------- make_user: the mail path, and the user id
++
++
++@pytest.mark.parametrize(("register", "token"), [(ID_IN_ANSWER, "synthetic"), (NO_ID_IN_ANSWER, ACCESS_TOKEN)],
++                         ids=["id-in-answer", "id-in-token"])
++async def test_mvp_039_make_user_verifies_the_address_with_the_mailed_link(register, token, monkeypatch) -> None:
++    monkeypatch.delenv("SOLACE_BARRIER_WAVE", raising=False)
++    stack = LoginStack((200, {}), register=register, token=token)
++    user = await e2e.make_user(stack)
++    assert (user.id, user.access_token) == (UUID(USER_ID), token) and stack.registered == [user.email]
++    assert stack.posted == ["/api/v1/auth/register", f"/api/v1/auth/verify-email?user_id={USER_ID}&token=tk-1",
++                            "/api/v1/auth/login"]
++
++
++async def test_mvp_039_make_user_without_a_mail_fails_at_verify_email(monkeypatch) -> None:
++    monkeypatch.delenv("SOLACE_BARRIER_WAVE", raising=False)
++    stack = LoginStack((200, {}), mailed=False)
++    with pytest.raises(HopFailure) as failed:
++        await e2e.make_user(stack)
++    assert failed.value.hop == "verify_email" and isinstance(failed.value.__cause__, TimeoutError)
++    assert stack.logins == 0
++
++
++@pytest.mark.parametrize("status", [302, 400, 500])
++async def test_mvp_039_make_user_stops_when_the_mailed_link_is_refused(status) -> None:
++    stack = LoginStack((200, {}), link=status)
++    with pytest.raises(HopFailure, match=f"verify-email: HTTP {status}") as failed:
++        await e2e.make_user(stack)
++    assert failed.value.hop == "verify_email" and stack.logins == 0  # the finding goes to the mail path, not to login
++
++
++@pytest.mark.parametrize("status", [302, 400, 500])
++async def test_mvp_039_a_refused_account_setup_stops_the_clinician(status, monkeypatch) -> None:
++    stack = LoginStack((200, {}), link=status)
++    with pytest.raises(AssertionError, match=f"account-setup: HTTP {status}"):
++        await _log_in(stack, "clinician", monkeypatch)
++    assert stack.logins == 0
++
++
++@pytest.mark.parametrize("status", [200, 409, 503])
++async def test_mvp_039_make_user_refuses_any_other_answer_to_register(status) -> None:
++    with pytest.raises(HopFailure, match=f"register: HTTP {status}"):
++        await e2e.make_user(LoginStack((200, {}), register=(status, {"user_id": USER_ID})), verified=False)
++
++
++@pytest.mark.parametrize("token", ["opaque-secret", "a.b.c", _jwt({"name": "secret"}), _jwt({"sub": "secret"}), _jwt(["secret"])],
++                         ids=["no-jwt", "no-json", "no-sub", "no-uuid", "no-object"])
++async def test_mvp_039_an_access_token_without_a_user_id_fails_without_showing_it(token) -> None:
++    with pytest.raises(HopFailure, match="names no user id") as failure:
++        await e2e.make_user(LoginStack((200, {}), register=NO_ID_IN_ANSWER, token=token), verified=False)
++    assert failure.value.hop == "login"
++    assert token not in str(failure.value) and "secret" not in str(failure.value)
++    assert token not in _shown(failure)
++    assert e2e._token_user_id(token) is None                         # an error raised there would show its argument
++
++
++def _shown(failure: pytest.ExceptionInfo) -> str:
++    """The failure as pytest prints it in its longest style, with the arguments of every frame below the test."""
++    failure.traceback = failure.traceback[1:]                        # the test's own arguments may hold the secret
++    return str(failure.getrepr(style="long", funcargs=True))
++
++
++@pytest.mark.parametrize("how", ["user", "clinician"])
++@pytest.mark.parametrize("login", [(401, {}), (200, {})], ids=["refused", "no-token"])
++async def test_mvp_039_a_failed_login_shows_no_password(how, login, monkeypatch) -> None:
++    stack = LoginStack(login, token=None)
++    with pytest.raises((AssertionError, KeyError)) as failure:
++        await _log_in(stack, how, monkeypatch)
++    text = _shown(failure)
++    assert "def _login" in text and "password = " in text            # the frame that holds the password is shown
++    assert stack.passwords and not [password for password in stack.passwords if password in text]
++
++
++async def test_mvp_039_the_password_and_the_token_of_a_user_are_not_shown_in_a_traceback() -> None:
++    user = await e2e.make_user(LoginStack((200, {})))
++    assert user.access_token == "synthetic" and "synthetic" not in repr(user.access_token)
++    assert user.password.startswith("Aa1-") and user.password not in repr(user.password)
++    assert json.loads(json.dumps([user.password])) == [user.password] and f"Bearer {user.access_token}" == "Bearer synthetic"
++
++
++LINK = "http://app.e2e.invalid/other?token=tk-secret"
++
++
++@pytest.mark.parametrize(("parse", "text"), [
++    (lambda text: e2e.extract_link(text, "/verify-email"), f"Open {LINK}"),
++    (e2e.parse_provision_output, f"user_id={USER_ID}\nset_password_url: {LINK}\n"),
++    (e2e.parse_provision_output, f"user_id=x\nset_password_url={LINK}\n"),
++    (e2e.parse_provision_output, f"user_id={USER_ID}\nset_password_url=ftp{LINK[4:]}\n"),
++], ids=["mail", "unexpected-line", "no-uuid", "no-http-url"])
++def test_mvp_039_text_with_a_one_time_link_is_not_shown_in_a_traceback(parse, text) -> None:
++    with pytest.raises((LookupError, ValueError)) as failure:
++        parse(text)
++    failure.traceback = failure.traceback[-1:]                       # the frame that raises
++    assert "text = " in (shown := str(failure.getrepr(style="long", funcargs=True))) and "tk-secret" not in shown
++
++
+ def test_mvp_039_crisis_helpers_are_exported() -> None:
+     assert {"crisis_episodes", "mail_ids", "pages_for_episode", "pages_since", "wait_for_episode_page",
+             "wait_ready"} <= set(e2e.__all__)
+@@ -365,27 +494,46 @@ class _Resp:
+         self.status_code, self.text = status_code, text
+ 
+ 
++def _form(level: str) -> str:
++    """The confirm page as notification-service renders it (domain/ack_pages.py)."""
++    return ('<form method="post">\n<input type="hidden" name="level" value="' + level + '">\n'
++            '<button type="submit">Acknowledge the alert</button>\n</form>')
++
++
+ class AckStack(FakeStack):
+-    """GET returns ``get_body``; POST acknowledges. ``get_flips`` makes the GET itself acknowledge (an IF-09 bug)."""
++    """GET returns ``get_body``; POST acknowledges when it holds the episode's level, as notification-service does.
+ 
+-    def __init__(self, get_body: str, *, get_flips: bool = False) -> None:
++    ``get_flips`` makes the GET itself acknowledge (an IF-09 bug). ``refusals`` are the answers to the first POSTs;
++    ``refusal_flips`` makes them acknowledge all the same.
++    """
++
++    def __init__(self, get_body: str, *, level: str = "HIGH", get_flips: bool = False, refusals: tuple[_Resp, ...] = (),
++                 refusal_flips: bool = False) -> None:
+         super().__init__()
+-        self.status, self.get_body, self.get_flips, self.calls = "open", get_body, get_flips, []
++        self.status, self.get_body, self.level, self.get_flips = "open", get_body, level, get_flips
++        self.refusals, self.refusal_flips, self.calls, self.posted = list(refusals), refusal_flips, [], []
+ 
+-    async def edge(self, method: str, path: str, **_: object) -> _Resp:
++    async def edge(self, method: str, path: str, *, data: dict | None = None) -> _Resp:
+         self.calls.append((method, path))
+         if method == "GET":
+             if self.get_flips:
+                 self.status = "acknowledged"
+             return _Resp(200, self.get_body)
++        self.posted.append(data)
++        if self.refusals:
++            if self.refusal_flips:
++                self.status = "acknowledged"
++            return self.refusals.pop(0)
++        if data != {"level": self.level}:
++            return _Resp(409, _form(self.level))
+         self.status = "acknowledged"
+-        return _Resp(303)
++        return _Resp(200)
+ 
+     def sql(self, query: str, *params: str) -> list[dict]:
+         return [{**_row(ALERT_A, 1), "status": self.status}]
+ 
+ 
+-CONFIRM_FORM = '<html><FORM Method="POST" action=""><button>Acknowledge</button></FORM></html>'
++CONFIRM_FORM = '<html><FORM Method="POST" action=""><input type="hidden" name="level" value="HIGH"><button>Acknowledge</button></FORM></html>'
+ 
+ 
+ def _ack_msg() -> MailMessage:
+@@ -405,9 +553,83 @@ async def test_mvp_039_ack_hop_fails_when_the_get_changes_state() -> None:
+ 
+ 
+ async def test_mvp_039_ack_hop_fails_without_a_post_confirm_form() -> None:
+-    for body in ("<p>Acknowledged</p>", '<form method="get"><button>ok</button></form>'):
+-        with pytest.raises(AssertionError):
+-            await crisis_suite._acknowledge(AckStack(body), uuid4(), _ack_msg())
++    level = '<input type="hidden" name="level" value="HIGH">'
++    for body in ("<p>Acknowledged</p>", f'<form method="get">{level}<button>ok</button></form>', f"{level}<p>no form</p>",
++                 _form("HIGH") * 2):                                 # which of the two would a clinician press?
++        stack = AckStack(body)
++        with pytest.raises(AssertionError, match="POST confirm form"):
++            await crisis_suite._acknowledge(stack, uuid4(), _ack_msg())
++        assert stack.posted == []
++
++
++@pytest.mark.parametrize("level", ["HIGH", "CRITICAL"])
++async def test_mvp_039_the_ack_posts_the_level_that_the_form_shows(level: str) -> None:
++    stack = AckStack(_form(level), level=level)
++    await crisis_suite._acknowledge(stack, uuid4(), _ack_msg())
++    assert stack.posted == [{"level": level}] and stack.status == "acknowledged"
++
++
++@pytest.mark.parametrize("body", [
++    '<form method="post"><button>ok</button></form>',                                                      # no level
++    '<form method="post"><button>ok</button></form><input type="hidden" name="level" value="HIGH">',       # not in the form
++    '<form method="post"><input type="hidden" name="level"></form>',
++    _form(""), _form("ELEVATED"), _form("high"), _form("NONE"),
++    '<form method="post"><input name="level" value="HIGH"><input name="level" value="CRITICAL"></form>',
++], ids=["none", "outside", "no-value", "empty", "elevated", "lower-case", "none-value", "two"])
++async def test_mvp_039_a_form_without_a_crisis_level_fails_before_the_post(body: str) -> None:
++    stack = AckStack(body)
++    with pytest.raises(AssertionError, match="level"):
++        await crisis_suite._acknowledge(stack, uuid4(), _ack_msg())
++    assert [method for method, _ in stack.calls] == ["GET"] and stack.status == "open"
++
++
++async def test_mvp_039_a_level_that_rose_after_the_get_is_confirmed_once_more() -> None:
++    stack = AckStack(_form("HIGH"), level="CRITICAL")                # the episode rose while the form was on the screen
++    await crisis_suite._acknowledge(stack, uuid4(), _ack_msg())
++    assert stack.posted == [{"level": "HIGH"}, {"level": "CRITICAL"}] and stack.status == "acknowledged"
++    assert len({path for _, path in stack.calls}) == 1
++
++
++async def test_mvp_039_a_refused_ack_that_acknowledges_all_the_same_fails() -> None:
++    # the re-pages would stop at a level that the clinician never saw
++    stack = AckStack(_form("HIGH"), level="CRITICAL", refusals=(_Resp(409, _form("CRITICAL")),), refusal_flips=True)
++    with pytest.raises(AssertionError, match="refused acknowledgement changed the episode"):
++        await crisis_suite._acknowledge(stack, uuid4(), _ack_msg())
++    assert stack.posted == [{"level": "HIGH"}]
++
++
++@pytest.mark.parametrize(("refusals", "posts"), [
++    ([_Resp(409, _form("CRITICAL"))] * 2, 2),                        # refused twice
++    ([_Resp(409, _form("HIGH"))], 1),                                # refused, and the level did not rise
++    ([_Resp(409, "<p>Link not valid</p>")], 1),
++    ([_Resp(404, _form("CRITICAL"))], 1), ([_Resp(500, _form("CRITICAL"))], 1), ([_Resp(503, _form("CRITICAL"))], 1),
++], ids=["second-409", "no-rise", "no-form", "404", "500", "503"])
++async def test_mvp_039_no_other_refusal_of_the_ack_is_repeated(refusals: list[_Resp], posts: int) -> None:
++    stack = AckStack(_form("HIGH"), level="CRITICAL", refusals=tuple(refusals))
++    with pytest.raises(AssertionError):
++        await crisis_suite._acknowledge(stack, uuid4(), _ack_msg())
++    assert len(stack.posted) == posts and stack.status == "open"
++
++
++@pytest.mark.parametrize("status", [302, 404, 500])
++async def test_mvp_039_an_ack_that_is_stored_but_answers_an_error_fails(status: int, monkeypatch: pytest.MonkeyPatch) -> None:
++    stack = AckStack(_form("HIGH"))                                  # the clinician reads "not valid" or "try again"
++    edge = stack.edge
++
++    async def answer(method: str, path: str, **kwargs: object) -> _Resp:
++        shown = await edge(method, path, **kwargs)
++        return _Resp(status) if method == "POST" else shown
++
++    monkeypatch.setattr(stack, "edge", answer)
++    with pytest.raises(AssertionError, match=f"acknowledge: HTTP {status}"):
++        await crisis_suite._acknowledge(stack, uuid4(), _ack_msg())
++    assert stack.status == "acknowledged"
++
++
++async def test_mvp_039_an_ack_that_changes_nothing_fails() -> None:
++    stack = AckStack(_form("HIGH"), refusals=(_Resp(200),))          # answers 200, but the episode stays open
++    with pytest.raises(AssertionError):
++        await crisis_suite._acknowledge(stack, uuid4(), _ack_msg())
+ 
+ 
+ @pytest.mark.parametrize(("subject_level", "max_level", "ok"), [
+@@ -504,6 +726,71 @@ def test_mvp_039_a_fault_ends_once_and_also_after_a_failure(monkeypatch: pytest.
+     assert calls[2:] == [("pause", "postgres"), ("unpause", "postgres")]
+ 
+ 
++BROKER = ("compose", "up", "-d", "--wait", "--no-deps", "--no-recreate", "kafka")
++
++
++def _recording_stack(monkeypatch: pytest.MonkeyPatch, *, broker: bool = True) -> tuple[SimpleNamespace, list[tuple[str, ...]]]:
++    """A stack whose fault calls, broker waits and /ready waits land in one list, in order."""
++    calls: list[tuple[str, ...]] = []
++
++    def act(name: str):
++        return lambda *services, **_: calls.append((name, *services))
++
++    def compose(*args: str, **_: object) -> None:
++        calls.append(("compose", *args))
++        if not broker:
++            raise ComposeError("docker compose up -d --wait exited 1")
++
++    stack = SimpleNamespace(fault=SimpleNamespace(**{n: act(n) for n in ("stop", "start", "restart", "pause", "unpause")}),
++                            compose=compose, not_live=frozenset(e2e.MVP_SERVICES) - {"safety-service"})
++    monkeypatch.setattr(fault_suite, "wait_ready", lambda _stack, service, _timeout, **_: calls.append(("ready", service)))
++    return stack, calls
++
++
++@pytest.mark.parametrize(("mode", "services", "undo"), [
++    ("stop", ("kafka",), "start"), ("pause", ("kafka",), "unpause"), ("stop", ("postgres", "kafka"), "start")])
++def test_mvp_039_a_kafka_fault_ends_with_a_healthy_broker_before_ready(monkeypatch, mode, services, undo) -> None:
++    # a service can answer /ready while the broker is still starting
++    stack, calls = _recording_stack(monkeypatch)
++    with fault_suite._fault(stack, mode, *services):
++        pass
++    assert calls == [(mode, *services), (undo, *services), BROKER, ("ready", "safety-service")]
++
++
++def test_mvp_039_a_broker_that_stays_down_fails_at_stack_restored(monkeypatch: pytest.MonkeyPatch) -> None:
++    stack, calls = _recording_stack(monkeypatch, broker=False)
++    with pytest.raises(HopFailure) as failed, fault_suite._fault(stack, "stop", "kafka"):
++        pass
++    assert failed.value.hop == "stack_restored" and calls[-1] == BROKER
++
++
++@pytest.mark.parametrize("service", ["postgres", "safety-service", "notification-service"])
++def test_mvp_039_another_fault_asks_for_no_broker(monkeypatch: pytest.MonkeyPatch, service: str) -> None:
++    stack, calls = _recording_stack(monkeypatch)
++    with fault_suite._fault(stack, "stop", service):
++        pass
++    assert calls == [("stop", service), ("start", service), ("ready", "safety-service")]
++
++
++async def test_mvp_039_the_kafka_test_waits_for_the_broker_also_after_a_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
++    stack, calls = _recording_stack(monkeypatch)
++
++    async def people(_stack: object) -> tuple[SimpleNamespace, str]:
++        return SimpleNamespace(id=uuid4(), access_token="synthetic"), CLIN
++
++    async def send(*_: object) -> None:
++        calls.append(("crisis",))
++
++    async def paged(*_: object, **__: object) -> None:
++        calls.append(("paged",))
++
++    monkeypatch.setattr(fault_suite, "_user_with_clinician", people)
++    monkeypatch.setattr(fault_suite, "_send_crisis", send)
++    monkeypatch.setattr(fault_suite, "_assert_paged_once", paged)
++    await fault_suite.test_kafka_down_at_boot_ready_503_then_recovery_and_delivery(stack)
++    assert calls[-4:] == [BROKER, ("ready", "safety-service"), ("crisis",), ("paged",)] and calls.count(BROKER) == 1
++
++
+ async def test_mvp_039_after_a_kafka_failure_the_services_restart_on_a_ready_broker(monkeypatch: pytest.MonkeyPatch) -> None:
+     # A service that boots before the broker answers stays 503 (until WS-06.8), and the next tests fail in its place.
+     calls: list[tuple[str, ...]] = []
+@@ -525,5 +812,4 @@ async def test_mvp_039_after_a_kafka_failure_the_services_restart_on_a_ready_bro
+     with pytest.raises(HopFailure) as failed:
+         await fault_suite.test_kafka_down_at_boot_ready_503_then_recovery_and_delivery(stack)
+     assert failed.value.hop == "ready_503"                                # the test's own failure, not the clean-up's
+-    assert calls[-2:] == [("compose", "up", "-d", "--wait", "--no-deps", "--no-recreate", "kafka"),
+-                          ("restart", *fault_suite.CRISIS_PATH)]
++    assert calls[-3:] == [BROKER, ("restart", *fault_suite.CRISIS_PATH), BROKER]      # the last one is _restore's own
+diff --git a/tests/solace_testing/test_mvp_039_e2e_helpers.py b/tests/solace_testing/test_mvp_039_e2e_helpers.py
+index 73923e1..2f3e9d4 100644
+--- a/tests/solace_testing/test_mvp_039_e2e_helpers.py
++++ b/tests/solace_testing/test_mvp_039_e2e_helpers.py
+@@ -81,6 +81,14 @@ def test_mvp_039_kafka_lag_reads_the_table_from_stdout_whatever_stderr_says(noti
+     assert calls[0][:3] == ("exec", "-T", "kafka") and calls[0][-2:] == ("--group", "g")
+ 
+ 
++def test_mvp_039_kafka_lag_does_not_take_the_heap_of_the_broker():
++    # a second JVM with the broker's 512m does not fit the memory limit of the container
++    stack, calls = _stack_with_kafka_output(TABLE, "")
++    stack.kafka_lag("g")
++    (args,) = calls
++    assert args[3:6] == ("env", "KAFKA_HEAP_OPTS=-Xms32m -Xmx96m", "kafka-consumer-groups")
++
++
+ @pytest.mark.parametrize("notice", NOTICES)
+ def test_mvp_039_a_notice_after_the_table_is_not_a_row(notice):
+     assert e2e.parse_consumer_groups_describe(TABLE + notice + "\n") == {"t1": 2}
+@@ -591,6 +599,17 @@ def test_mvp_039_call_script_makes_one_request_and_reports_status_and_body(echo_
+     assert teapot.status == 418 and teapot.json["method"] == "GET"
+ 
+ 
++async def test_mvp_039_edge_posts_a_form_as_a_browser_does(echo_port):
++    stack, _ = _stack_with_kafka_output("", "")
++    stack.edge_url = f"http://127.0.0.1:{echo_port}"
++    seen = (await stack.edge("POST", "/ack/t", data={"level": "HIGH", "note": "a b&c"})).json()
++    assert seen["ct"] == "application/x-www-form-urlencoded" and seen["body"] == "level=HIGH&note=a+b%26c"
++    seen = (await stack.edge("POST", "/chat", json={"message": "hi"})).json()
++    assert seen["ct"] == "application/json" and json.loads(seen["body"]) == {"message": "hi"}
++    seen = (await stack.edge("POST", "/ack/t")).json()
++    assert (seen["ct"], seen["body"]) == (None, "")
++
++
+ def test_mvp_039_call_script_reports_a_refused_connection(echo_port):
+     proc = _run_call(e2e._call_argv(1, "GET", "/live", timeout=2))
+     with pytest.raises(ConnectionError):
+diff --git a/tests/solace_testing/test_mvp_039_manifest_plugin.py b/tests/solace_testing/test_mvp_039_manifest_plugin.py
+index 69e9390..8f77b23 100644
+--- a/tests/solace_testing/test_mvp_039_manifest_plugin.py
++++ b/tests/solace_testing/test_mvp_039_manifest_plugin.py
+@@ -8,6 +8,7 @@ import os
+ import subprocess
+ import sys
+ from pathlib import Path
++from types import SimpleNamespace
+ 
+ import pytest
+ 
+@@ -374,54 +375,112 @@ def test_cause_pin_through_the_plugin(tmp_path):
+     assert proc.returncode == 1
+ 
+ 
+-def test_crisis_entries_pin_the_observed_w0_cause():
+-    # The W0 dev crisis run (2026-11-24, lane A) failed every crisis test at provision_clinician, because the CLI
+-    # did not exist. WS-14.9 landed it. The WS-05.8 dev and strict runs (2026-12-23) failed at the hops below with these
+-    # texts, once the suite reads the status before the crisis key. test_kafka_down_at_boot_ joined them with WS-13.8.
+-    # Any other failure (a CLI bug, account-setup, login, a service down) must FAIL instead of reading XFAIL.
++E2E_DIR = Path(__file__).resolve().parents[1] / "e2e"
++
++
++def test_mvp_039_the_e2e_manifests_hold_nothing_of_wave_1():
++    # WS-05.F2: W1 is complete, so a wave-1 entry or shortcut would hide a broken crisis or mail path.
++    from solace_testing.e2e_manifest import MANIFEST_NAME, load_manifest
++    paths = sorted(E2E_DIR.rglob(MANIFEST_NAME))
++    assert {path.parent.name for path in paths} >= {"e2e", "phrase_recall"}
++    for path in paths:
++        entries, shortcuts = load_manifest(path)
++        assert [e.test_id for e in entries if e.target_wave <= 1] == [], path
++        assert [s.name for s in shortcuts if s.remove_by_wave <= 1] == [], path
++
++
++AGENTS_DOWN = "test_agents_down_are_reported_on_a_normal_turn"
++
++
++class _TurnStack:
++    """Answers the normal turn of the agent outage with ``answer``: a status and a body, or an exception."""
++
++    not_live = frozenset()
++
++    def __init__(self, answer):
++        nothing = lambda *services: None                                        # noqa: E731
++        self.answer, self.fault = answer, SimpleNamespace(stop=nothing, start=nothing, unpause=nothing)
++
++    async def edge(self, method, path, **_):
++        if isinstance(self.answer, Exception):
++            raise self.answer
++        status, body = self.answer
++        return SimpleNamespace(status_code=status, json=lambda: body)
++
++
++async def _agent_outage_cause(monkeypatch, answer) -> str:
++    """What the manifest plugin compares with ``cause`` when the real test gets this answer."""
++    from solace_testing.e2e_manifest import HopFailure
++    from tests.e2e import test_w1_crisis_faults as suite
++
++    async def user(stack):
++        return SimpleNamespace(id="u", access_token="t")
++
++    monkeypatch.setattr(suite, "make_user", user)
++    monkeypatch.setattr(suite, "wait_ready", lambda *args, **kwargs: None)
++    with pytest.raises(HopFailure) as failed:
++        await getattr(suite, AGENTS_DOWN)(_TurnStack(answer))
++    assert failed.value.hop == "agents_reported"
++    return f"{type(failed.value.__cause__).__name__}: {failed.value.__cause__}"
++
++
++def _agent_outage_entry():
+     from solace_testing.e2e_manifest import DEFAULT_MANIFEST_DIR, MANIFEST_NAME, load_manifest
+     entries, _ = load_manifest(DEFAULT_MANIFEST_DIR / MANIFEST_NAME)
+-    refused = "AssertionError: chat: HTTP 422\nassert 422 == 200"
+-    observed = {"rest_crisis_object": refused, "benign_no_page": refused,
+-                "ws_connect": "InvalidStatus: server rejected WebSocket connection: HTTP 403"}
+-    observed["agents_reported"] = refused
+-    special = {"::test_ws_": "ws_connect", "::test_benign_": "benign_no_page",
+-               "::test_agents_down_are_reported_": "agents_reported"}
+-    suites = {"test_crisis_alert_e2e": 8, "test_w1_crisis_faults": 14, "test_w1_negative_phrases": 2}
+-    crisis = []
+-    for suite, count in suites.items():
+-        found = [e for e in entries if e.test_id.startswith(f"tests/e2e/{suite}.py::") and e.expected_failing_hop in observed]
+-        assert len(found) == count, suite
+-        crisis += found
+-    for entry in crisis:
+-        wave = 2 if "::test_agents_down_are_reported_" in entry.test_id else 1      # the agent codes come with WS-11.13
+-        assert entry.target_wave == wave, entry.test_id
+-        assert entry.profiles == ("dev", "strict"), entry.test_id
+-        hop_name = next((name for part, name in special.items() if part in entry.test_id), "rest_crisis_object")
+-        assert entry.expected_failing_hop == hop_name, entry.test_id
+-        assert entry.cause and entry.cause_matches(observed[hop_name]), entry.test_id
+-        for other in ("RuntimeError: scripts.provision_clinician exited 1:\n"
+-                      "/opt/venv/bin/python: No module named scripts.provision_clinician",
+-                      "RuntimeError: account-setup: expected (200, 204), got 500",
+-                      "RuntimeError: scripts.provision_clinician exited 1:\nservice \"user-service\" is not running",
+-                      "RuntimeError: scripts.provision_clinician exited 2:\nusage: provision_clinician [-h] --email EMAIL",
+-                      "KeyError: 'access_token'",
+-                      "KeyError: 'crisis'",
+-                      "AssertionError: chat: HTTP 500\nassert 500 == 200",
+-                      "TimeoutError: safety-service: /ready is not 200 after 180s (last: HTTP 503)",
+-                      # up without Kafka: not answering, reporting ready, or broken
+-                      "TimeoutError: orchestrator-service: /ready is not 503 after 60s (last: ConnectionError)",
+-                      "TimeoutError: orchestrator-service: /ready is not 503 after 60s (last: HTTP 200)",
+-                      "TimeoutError: orchestrator-service: /ready is not 503 after 60s (last: HTTP 500)",
+-                      "TimeoutError: notification-service: /ready is not 503 after 60s (last: HTTP 200)",
+-                      "TimeoutError: notification-service: /ready is not 503 after 60s (last: HTTP 500)",
+-                      "TimeoutError: notification-service: /ready is not 200 after 180s (last: ConnectionError)",
+-                      "TimeoutError: notification-service: /ready is not 200 after 180s (last: HTTP 500)",
+-                      # notification without Kafka as it was before WS-13.8: never recovered, or did not start in strict
+-                      "TimeoutError: notification-service: /ready is not 200 after 166.2s (last: HTTP 503)",
+-                      "TimeoutError: notification-service: /ready is not 503 after 48.831s (last: ComposeError)",
+-                      "InvalidStatus: server rejected WebSocket connection: HTTP 502"):
+-            assert not entry.cause_matches(other), (entry.test_id, other)
++    entry, = (e for e in entries if e.test_id == f"tests/e2e/test_w1_crisis_faults.py::{AGENTS_DOWN}")
++    return entry
++
++
++def _turn(*degraded, agents=("chat",)):
++    return 200, {"response": "r", "crisis": None, "degraded": list(degraded), "agents": list(agents)}
++
++
++async def test_the_agent_outage_entry_pins_the_missing_agent_code(monkeypatch):
++    # The <agent>_unavailable codes come with WS-11.13. Both profiles report llm_unavailable: strict has the LLM off, and
++    # the supervisor cannot read the plain sentence that fake-llm answers in dev.
++    entry = _agent_outage_entry()
++    assert (entry.expected_failing_hop, entry.target_wave, entry.profiles) == ("agents_reported", 2, ("dev", "strict"))
++    assert "WS-11.13" in entry.reason and "422" not in entry.reason
++    assert entry.cause and entry.cause_matches(await _agent_outage_cause(monkeypatch, _turn("llm_unavailable")))
++
++
++@pytest.mark.parametrize("answer", [
++    (422, {}), (500, {}), (503, {}), ConnectionError("All connection attempts failed"), TimeoutError(),
++    (200, {"response": "r"}),                                                    # not the IF-12 answer
++    _turn(),                                                                     # the LLM outage is not reported either
++    _turn("internal_error"), _turn("llm_unavailable", "internal_error"),         # the turn itself broke
++    _turn("safety_service_unavailable"), _turn("safety_service_timeout"),        # another service is down
++    _turn("memory_unavailable", agents=("chat", "therapy")),                     # reported, but a stopped agent contributed
++], ids=["422", "500", "503", "refused", "timeout", "other-body", "nothing-reported", "turn-broke",
++        "llm-and-turn-broke", "safety-down", "safety-hung", "stopped-agent-contributed"])
++async def test_the_agent_outage_entry_refuses_any_other_failure(monkeypatch, answer):
++    assert not _agent_outage_entry().cause_matches(await _agent_outage_cause(monkeypatch, answer))
++
++
++def test_the_agent_outage_entry_refuses_the_failures_of_earlier_waves():
++    entry = _agent_outage_entry()
++    for other in ("RuntimeError: scripts.provision_clinician exited 1:\n"
++                  "/opt/venv/bin/python: No module named scripts.provision_clinician",
++                  "RuntimeError: account-setup: expected (200, 204), got 500",
++                  "RuntimeError: scripts.provision_clinician exited 1:\nservice \"user-service\" is not running",
++                  "RuntimeError: scripts.provision_clinician exited 2:\nusage: provision_clinician [-h] --email EMAIL",
++                  "KeyError: 'access_token'",
++                  "KeyError: 'crisis'",
++                  "AssertionError: chat: HTTP 422\nassert 422 == 200",
++                  "AssertionError: chat: HTTP 500\nassert 500 == 200",
++                  "TimeoutError: safety-service: /ready is not 200 after 180s (last: HTTP 503)",
++                  "TimeoutError: orchestrator-service: /ready is not 503 after 60s (last: ConnectionError)",
++                  "TimeoutError: orchestrator-service: /ready is not 503 after 60s (last: HTTP 200)",
++                  "TimeoutError: orchestrator-service: /ready is not 503 after 60s (last: HTTP 500)",
++                  "TimeoutError: notification-service: /ready is not 503 after 60s (last: HTTP 200)",
++                  "TimeoutError: notification-service: /ready is not 503 after 60s (last: HTTP 500)",
++                  "TimeoutError: notification-service: /ready is not 200 after 180s (last: ConnectionError)",
++                  "TimeoutError: notification-service: /ready is not 200 after 180s (last: HTTP 500)",
++                  "TimeoutError: notification-service: /ready is not 200 after 166.2s (last: HTTP 503)",
++                  "TimeoutError: notification-service: /ready is not 503 after 48.831s (last: ComposeError)",
++                  "InvalidStatus: server rejected WebSocket connection: HTTP 403",
++                  "InvalidStatus: server rejected WebSocket connection: HTTP 502"):
++        assert not entry.cause_matches(other), other
+ 
+ 
+ @pytest.mark.parametrize("value", ["'('", "''", "1", "' '"])
+diff --git a/tests/solace_testing/test_mvp_039_w1_alerting_suite.py b/tests/solace_testing/test_mvp_039_w1_alerting_suite.py
+index 77e0133..0afd4ac 100644
+--- a/tests/solace_testing/test_mvp_039_w1_alerting_suite.py
++++ b/tests/solace_testing/test_mvp_039_w1_alerting_suite.py
+@@ -372,19 +372,8 @@ async def test_mvp_039_the_quiet_wait_is_longer_than_the_hold_of_each_alert(suit
+ # --------------------------------------------------------------------------------------------------- the manifest
+ 
+ 
+-def test_mvp_039_alerting_entries_pin_the_observed_hop_and_cause():
+-    """Observed by WS-05.9 in a dev and a strict run. Any other failure at the hop, above all a lost Alertmanager, must
+-    FAIL instead of reading XFAIL."""
++def test_mvp_039_no_alerting_test_has_a_manifest_entry():
++    """W1 delivers the chat, the pager and the metrics, so every alert mail must arrive (WS-05.F2)."""
+     entries, _ = load_manifest(DEFAULT_MANIFEST_DIR / MANIFEST_NAME)
+-    found = {e.test_id.rsplit("::", 1)[1]: e for e in entries if "::" in e.test_id and "test_w1_crisis_alerting.py" in e.test_id}
+-    # The dead-letter alert passes in both profiles since WS-13.8, so an entry for it would read as an early pass.
+-    assert set(found) == set(SUITE_TESTS) - {"test_dlq_unresolved_alert_reaches_the_ops_mailbox"}
+-    hop_name, cause = "rest_crisis_object", "AssertionError: chat: HTTP 422\nassert 422 == 200"
+-    for name, entry in found.items():
+-        assert (entry.expected_failing_hop, entry.profiles, entry.target_wave) == (hop_name, ("dev", "strict"), 1), name
+-        assert entry.cause and entry.cause_matches(cause), name
+-        assert "WS-" in entry.reason, name
+-        for other in ("AssertionError: chat: HTTP 500\nassert 500 == 200", "ConnectError: connection refused",
+-                      "AssertionError: an alert mail holds an address",
+-                      "ComposeError: docker compose exec -T kafka exited 1"):
+-            assert not entry.cause_matches(other), (name, other)
++    nodeids = [f"tests/e2e/test_w1_crisis_alerting.py::{name}" for name in SUITE_TESTS]
++    assert [e.test_id for e in entries if any(e.matches(nodeid) for nodeid in nodeids)] == []

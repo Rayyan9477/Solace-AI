@@ -6,17 +6,17 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 ## Current state
 
-*Edit this section by hand when the phase changes. Last updated 2026-12-24 09:06 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
+*Edit this section by hand when the phase changes. Last updated 2026-12-24 10:10 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
 
-- **Phase:** W0 passed (barrier tree `fe7022d`, 2026-11-24). W1 is open: 49 of 69 tasks are done (without the F tasks), and WS-12.3 (crisis lexicon v1) is in its last part and closing batch. No W1 chat task is on the branch yet: they are held patches. W2 is 1 of 77 and W3 is 0 of 64; both are being built and held. Work is on branch `claude/sleepy-bell-1va8qc` (HEAD `9a56e4b`, pushed). `main` is `1a720d3` and is untouched.
-- **Counts (09:06 UTC, from the task rows in TRACKER.md):** 117 of 334 done (W1 50 of 69 without the F tasks); 96 built and reviewed and held in `exec-state/pending/`; 11 in progress; 110 not started.
+- **Phase:** W0 passed (barrier tree `fe7022d`, 2026-11-24). W1 is open: 49 of 69 tasks are done (without the F tasks), and WS-12.3 (crisis lexicon v1) is in its last part and closing batch. No W1 chat task is on the branch yet: they are held patches. W2 is 1 of 77 and W3 is 0 of 64; both are being built and held. Work is on branch `claude/sleepy-bell-1va8qc` (HEAD `9fd5a2c`, pushed). `main` is `1a720d3` and is untouched.
+- **Counts (10:10 UTC, from the task rows in TRACKER.md):** 117 of 334 done (W1 50 of 69 without the F tasks); 101 built and reviewed and held in `exec-state/pending/`; 7 in progress; 109 not started.
 - **Decided today (owner, 2026-12-23):**
   - The provisional crisis values are accepted for building (gate R-33 open).
   - Clinician sign-off (X-15, X-04) comes after a controlled launch.
   - D13: the shared revocation check fails open on a Redis error for access and service tokens, and refuses refresh and API-key tokens.
   - Target: W1 to W3 engineering by 2026-12-25 19:00 UTC, with quality first.
-- **Held since 08:11:** WS-10.10 (W2). **Reviewed clean, final check running or queued:** WS-17.12, WS-12.F3, WS-15.7 and WS-16.5. **WS-03.8** must run again in full (its check hit the 2-hour limit). **Running:** WS-12.3 (part D fix round; closing batch E), WS-05.F2, WS-11.7, WS-15.9, WS-16.6, WS-17.13, WS-08.9 and WS-04.11. New: WS-15.F1 and WS-10.F1. Unfinished work is saved as patches in `exec-state/wip/`.
-- **Next:** finish WS-12.3 part D's fix round and closing batch E, then land it; land the safety chain 12.6 to 12.11 and WS-16.F2; then the W1 chat stack (WS-10.2 to 10.8, 11.4, 11.5, 11.2 and 11.3, WS-11.3 last; WS-10.16 with them); then WS-12.F3 and WS-05.F2 (last); then the W1 barrier, run here. Order and migration-slot rules: [HANDOVER section 4](exec-state/HANDOVER.md).
+- **Held since 09:06:** WS-17.12, WS-03.8, WS-08.9, WS-15.7, WS-16.5, WS-12.F3 and WS-05.F2 (the last only after its live runs). **First live run of the joined W1 code (dev):** the 8 crisis E2E cases first failed on test addresses at `verify_email`; fixed as WS-13.F3 (in review); then 8 passed. Steps 4 and 5 and the strict profile are still to run on the final word list. **Running:** WS-12.3 (part D fix round; E3 and E5 in re-review), WS-11.7, WS-15.9, WS-16.6, WS-04.11, WS-08.10 and WS-17.13. New: WS-13.F3, WS-15.F1 and WS-10.F1. Unfinished work is saved as patches in `exec-state/wip/`.
+- **Next:** finish WS-12.3 (part D's fix round; E1, E2, E4) and land it; land the safety chain 12.6 to 12.11, WS-16.F2, WS-13.F3 and WS-12.6; then the W1 chat stack (WS-10.2 to 10.8, 11.4, 11.5, 11.2 and 11.3, WS-11.3 last; WS-10.16 with them); then the live checks on the final word list (dev, then strict); then WS-12.F3 and WS-05.F2 (last); then the W1 barrier, run here. Order and migration-slot rules: [HANDOVER section 4](exec-state/HANDOVER.md).
 - **Owner actions open:** X-05 (named on-call clinicians; blocks go-live), X-07 (public age keys by the end of W3), X-14 (cloud egress host), X-01, X-03, X-06, X-08 and X-09. See [OPEN-ITEMS.md](OPEN-ITEMS.md).
 
 ## Progress

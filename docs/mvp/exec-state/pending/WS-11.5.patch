@@ -2022,3 +2022,19 @@ index 684eadb..36f24ee 100644
 -            assert resp["response"] == "echo:hi"
 +            assert resp["content"] == "echo:hi"
              assert "seq" not in resp
+diff --git a/tests/deploy/test_ws03_f3_no_topic_auto_creation.py b/tests/deploy/test_ws03_f3_no_topic_auto_creation.py
+index 23ed65c..7472ad2 100644
+--- a/tests/deploy/test_ws03_f3_no_topic_auto_creation.py
++++ b/tests/deploy/test_ws03_f3_no_topic_auto_creation.py
+@@ -26,7 +26,10 @@ SETTING = "KAFKA_AUTO_CREATE_TOPICS_ENABLE"
+ COMPOSE_FILES = sorted([*REPO.glob("docker-compose*.yml"), *REPO.glob("infrastructure/**/compose/*.yml")])
+ REGISTERED = {config.name for config in TOPIC_CONFIGS.values()}
+ # strings that look like a topic and never reach Kafka: the default of a memory-service setting that nothing reads
+-NOT_TOPICS = {("solace.", "services/memory_service/src/config.py")}
++NOT_TOPICS = {
++    ("solace.", "services/memory_service/src/config.py"),
++    ("solace.v1", "services/orchestrator_service/src/websocket.py"),  # the WebSocket subprotocol
++}
+ RUNBOOKS = sorted((REPO / "docs" / "runbooks").glob("*.md"))
+ 
+ 

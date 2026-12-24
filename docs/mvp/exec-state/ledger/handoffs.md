@@ -931,3 +931,42 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-16.5) WS-16.11: _publish_crisis alone publishes and raises the flag; the docstring of tests/integration/test_diagnosis_vignette.py still names SafetyFlagRaisedEvent. /extract-symptoms has no time limit of its own for an ordinary message that waits for the LLM: give it the 7.5 s turn limit in WS-16.7.
 - [ ] (from WS-08.9) WS-08.10: call verifier(id_token, settings, expected_nonce=...); the stub verifiers in identity_testkit.py must accept that keyword; build_authorization_url(nonce=) exists; name the four GOOGLE_OAUTH_* endpoint variables in docs/api/auth.md; a key-endpoint outage (401 today) becomes error=oauth_failed.
 - [ ] (from WS-08.9) WS-08.12: catch EmailNotVerified (a ValueError) and map it to email_not_verified. WS-05.16: after a restart of the stub alone, Google sign-in can fail for up to 60 s (new signing key). Tick the two WS-05.12 lines for WS-08.9 at landing.
+- [ ] (from WS-17.12) Can be ticked, all to WS-17.12: from WS-17.4 (ownership check moved into MemoryService, private attribute access gone), both lines from WS-17.6 (session_limit is 1 to 50; no upper bound for time_range_hours is needed), from WS-07.8 (the check is awaited and never guards a deletion), from WS-17.9 (who may send which role). The W2 gap 'staff get empty reads and 503 on writes' is closed.
+- [ ] (from WS-17.12) WS-11.12 (chat path): send assistant turns to /session/message with an on-behalf-of token, and never a system turn (422).
+- [ ] (from WS-17.12) WS-17.14: _authorize is async and DELETE has its own _authorize_deletion; both need the requested subject set as their first line. A foreign session is now refused inside the service, after the route's log line.
+- [ ] (from WS-15.7) WS-15.9: _dict_to_session refuses a stored session with an unknown risk level, and max_risk ranks an unknown level as 0; both should count it as HIGH. The ELEVATED turn that fails because the treatment plan is lost after a restart belongs there too.
+- [ ] (from WS-15.7) WS-15.23: the shared therapy_crisis prompt names the US line for every locale. For another locale the LLM can name it, and the local resources are added only when the turn itself screens ELEVATED.
+- [ ] (from WS-15.7) WS-11.9: degraded can also hold llm_unavailable and llm_timeout.
+- [ ] (from WS-15.7) Owner of the alert rules on solace_llm_fallback_total: with the LLM disabled every turn counts as reason=unavailable, and /ready shows llm as not ok without failing.
+- [ ] (from WS-15.7) X-04 / X-15: a clinician has to confirm the wording of the safety check-in and of the resources added to an LLM reply.
+- [ ] (from WS-15.7) Owner of technique_selector.py: record technique use from the caller, once the reply has offered the technique, instead of inside select_technique.
+- [ ] (from WS-15.7) X-04 / X-15: a clinician also has to confirm the wording of the three safety next steps in ResponseGenerator.generate_safety_next_steps; it is provisional.
+- [ ] (from WS-03.8) Owner (X-07): make one age key pair per environment, keep a second copy offline, and create deploy/secrets/<env>.sops.yaml with docs/runbooks/secrets.md. Owner (X-01): run DEPLOY.md sections 5 and 6 on the host.
+- [ ] (from WS-03.8) Owner: before the first start on a database with data, look at waiting orchestrator rows in event_outbox; before real users, set up an external watcher for Prometheus, Alertmanager and the mail relay (DEPLOY.md 6.4).
+- [ ] (from WS-03.8) WS-03.13: keep DAC_OVERRIDE for postgres, redis, weaviate and the backup containers (ROOT_READERS_WITH_DAC_OVERRIDE), or they cannot read 0400 files owned by uid 1000.
+- [ ] (from WS-03.8) WS-03.9 and WS-03.10: a new container that reads a secret as a non-root user needs an entry in SECRET_READER_UIDS; root is the default.
+- [ ] (from WS-03.8) WS-04.11: SECRET_READER_UIDS['alertmanager'] is 65534.
+- [ ] (from WS-03.8) WS-09.11: when AUDIT_HMAC_RETIRED_KEYS_JSON is read by the code, update the AUDIT_HMAC_KEY row of the table 'Rotate a secret' in docs/runbooks/secrets.md.
+- [ ] (from WS-03.8) Owner of scripts/generate_jwt_keys.py and .dockerignore: comments still name .env.prod; the script prints the private key and should write it into the SOPS file before the RS256 cut-over.
+- [ ] (from WS-03.8) WS-04 or WS-12: no alert rule reads solace_crisis_resources_fallback_total yet.
+- [ ] (from WS-03.8) Done here, can be ticked in handoffs.md: lines 225, 233, 296 and 344 (both as documented pre-start checks), 558, 779, 786, 787.
+- [ ] (from WS-03.8) WS-11.21, then WS-15.23: when a user's locale reaches a crisis reply, rewrite KNOWN-LIMITATIONS 1.6 and update test_no_reply_passes_a_users_locale_yet and test_limitations_say_which_crisis_resources_every_user_is_shown in tests/deploy/test_mvp_352_deploy_runbook.py.
+- [ ] (from WS-03.8) Owner of scripts/generate_jwt_keys.py: the script still prints the private key and names .env.prod. No runbook uses it any more; new_jwt_key in docs/runbooks/secrets.md replaces it.
+- [ ] (from WS-03.8) Operator: after any change of a secret, make a new checkpoint before shipping. DEPLOY.md section 5 now refuses a tree whose encrypted file differs from the checked one.
+- [ ] (from WS-05.F2) WS-11.5 (held), before it lands: add ("solace.v1", "services/orchestrator_service/src/websocket.py") to NOT_TOPICS in tests/deploy/test_ws03_f3_no_topic_auto_creation.py.
+- [ ] (from WS-05.F2) WS-08.7 (held): all its hunks in src/solace_testing/e2e.py fall away. In tests/solace_testing/test_mvp_039_crisis_helpers.py the _jwt, ACCESS_TOKEN, LoginStack and access-token hunks are already here. The sql_shortcut tests, HASH_SALT and test_mvp_217_make_user_expects_the_202_of_the_contract fall away too.
+- [ ] (from WS-05.F2) WS-11.13: remove the one manifest entry that is left, and its three unit tests in test_mvp_039_manifest_plugin.py.
+- [ ] (from WS-05.F2) WS-05.11: Stack.edge now has a data argument; VERIFY_EMAIL_SHORTCUT and the shortcut no longer exist.
+- [ ] (from WS-05.F2) Ledger handoffs.md: lines 349, 380, 389, 392 and 856 can be ticked. Lines 305, 311 and 345 are closed by the ruling 'remove, do not move'. Line 260 was already true. Line 371 stays open until checklist step 6.
+- [ ] (from WS-05.F2) WS-08.7: its _token_user_id hunk still falls away; the version here returns None instead of raising, and make_user raises.
+- [ ] (from WS-05.F2) Owner of src/solace_testing/realinfra.py: consider field(repr=False) for MailMessage.text, so that a traceback shows no one-time link.
+- [ ] (from WS-13.F3) At the landing of WS-08.7: remove the 'not delivered yet' line for international domains from docs/api/auth.md and its assertion in test_mvp_217_auth_contract_doc.py, and tick the four hand-offs of WS-08.7 about _EMAIL_PATTERN and SendEmailRequest.to_email (WS-13.18 and WS-13).
+- [ ] (from WS-16.5) WS-06.F3: use the shared retrier in DiagnosisService._capture_crisis_event.
+- [ ] (from WS-16.5) WS-16.11: _publish_crisis alone publishes and raises the flag, so _silenced works; the docstring of tests/integration/test_diagnosis_vignette.py still names SafetyFlagRaisedEvent.
+- [ ] (from WS-16.5) WS-13.6: a repeated message carries the caller's turn id as correlation_id; the folding of repeats is there.
+- [ ] (from WS-16.5) WS-16.7: the CAS conflict of a crisis turn is still a 500.
+- [ ] (from WS-16.5) Tick: the hand-offs to WS-16.5 from WS-03.6, WS-16.F1, WS-16.F2, WS-16.3 (both) and WS-05.10. verify_event_producer and diagnosis__notification are together in test_mvp_357_event_contracts.py.
+- [ ] (from WS-16.5) WS-16.6 (add services/diagnosis_service/src/domain/risk.py to its files): the comment on UNCLASSIFIED_CRISIS (lines 21-22) says "its event pages with an empty indicator list", which is no longer true. New text: "It is no category code: the event carries ``imminent_danger`` in its place." Do not bring back an empty list.
+- [ ] (from WS-08.9) WS-08.10: call verifier(id_token, settings, expected_nonce=...). The stub verifiers in identity_testkit.py must accept that keyword (the one in test_oauth_endpoints.py already does). build_authorization_url(nonce=) exists. Name the four GOOGLE_OAUTH_* endpoint variables in docs/api/auth.md.
+- [ ] (from WS-08.9) WS-08.12: catch EmailNotVerified (a ValueError) and map it to email_not_verified.
+- [ ] (from WS-08.9) WS-05.16: the stub makes a new signing key at each start, so after restarting only the stub, sign-in can fail for up to 60 s.

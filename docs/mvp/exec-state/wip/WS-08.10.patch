@@ -1,3 +1,216 @@
+diff --git a/docs/API-HANDOFF.md b/docs/API-HANDOFF.md
+index 32f0581..763b380 100644
+--- a/docs/API-HANDOFF.md
++++ b/docs/API-HANDOFF.md
+@@ -49,21 +49,25 @@ sequenceDiagram
+     participant U as User-Service
+     participant G as Google
+ 
+-    F->>U: GET /api/v1/auth/oauth/google/start
+-    U-->>F: 302 Location: accounts.google.com/... (state + PKCE stashed)
++    F->>U: GET /api/v1/auth/oauth/google/start?redirect_uri=...
++    U-->>F: 302 Location: accounts.google.com/... (state + PKCE stashed, state cookie set)
+     F->>G: User consents on Google
+     G->>U: 302 /api/v1/auth/oauth/google/callback?code=...&state=...
+     U->>G: POST /token  (code + code_verifier)
+     G-->>U: { id_token, access_token }
+-    U->>U: verify id_token, link-or-create local user, issue JWT
+-    U-->>F: 302 {frontend_redirect_uri}?access_token=...
++    U->>U: verify id_token, link-or-create local user
++    U-->>F: 302 {redirect_uri}?code=... (one-time code) or ?error=...
++    F->>U: POST /api/v1/auth/oauth/google/exchange {code}
++    U-->>F: 200 { access_token, refresh_token }
+ ```
+ 
+ - **Redirect URI** (register with Google Cloud Console):
+   `https://auth.{domain}/api/v1/auth/oauth/google/callback`
+-- **State nonce** + **PKCE code_verifier** are retained in a signed
+-  short-lived cookie on the user-service; the frontend does not need
+-  to manage them.
++- **State**, **nonce** and **PKCE code_verifier** are kept on the server; a
++  short-lived cookie ties them to the browser that started. The frontend
++  does not need to manage them.
++- The rules for `redirect_uri`, the error values and the check that the
++  frontend has to make are in [`docs/api/auth.md`](api/auth.md).
+ - **Apple Sign In**: deferred post-MVP (per product decision to avoid
+   the $99/yr Apple Developer enrollment for the demo).
+ 
+diff --git a/docs/api/auth.md b/docs/api/auth.md
+index 110d7ca..cb5c374 100644
+--- a/docs/api/auth.md
++++ b/docs/api/auth.md
+@@ -260,26 +260,80 @@ Limit: 30 a minute, together with logout.
+ 
+ ## Google sign-in
+ 
+-Both routes are a 404 `NOT_FOUND` unless the operator configured Google.
++All three routes are a 404 `NOT_FOUND` unless the operator configured Google. The steps:
++
++1. Open `/start` in the browser, as a page and not with `fetch`, with the address in your app to come back to.
++2. The user signs in at Google, which sends the browser to `/callback`, and that sends it to your address with `?code=...` or
++   `?error=...`. No token is ever in a URL.
++3. Your page posts the code to `/exchange` within 60 seconds and gets the token pair.
++
++**Check in step 3 that your app started this sign-in.** Otherwise somebody can send a user a link with the code of a foreign account,
++and the user then writes in that account. Put a random value of your own in the query of `redirect_uri`, for example
++`https://app.example/auth/done?attempt=<random>`, keep it in `sessionStorage`, and post the code only if the two are equal. Then remove
++the query from the address bar (`history.replaceState`).
+ 
+ ### `GET /api/v1/auth/oauth/google/start`
+ 
+-Open it in the browser. Answer: `302` to Google. Limit: 30 a minute, together with the callback.
++Query: `redirect_uri`, URL-encoded. Answer: `302` to Google.
++
++- Its origin (scheme, host and port) must be on the operator's list; the path is yours to choose. Only `https` and `http` addresses work, so
++  a mobile app needs an https app link: another app on the phone could claim a scheme such as `myapp://` and receive the code.
++- An address with a fragment (`#`), a user name, a backslash, a `*` or a space is refused. Your own query is kept, except for
++  parameters named `code`, `error` or `link_code`.
++- The answer sets the cookie `solace_oauth_state` (HttpOnly, SameSite=Lax, 10 minutes, and Secure when the callback is https). It ties the
++  sign-in to this browser, so start and callback have to run in the same one.
++
++| Status | Code | Meaning |
++|---|---|---|
++| 400 | `REDIRECT_URI_NOT_ALLOWED` | `redirect_uri` is missing or not on the list. Correct the client or the operator's list |
++| 503 | `IDENTITY_BACKEND_UNAVAILABLE` | The sign-in could not be started. Try again later |
++
++Limit: 30 a minute, together with callback and exchange.
+ 
+ ### `GET /api/v1/auth/oauth/google/callback`
+ 
+-Google sends the browser here with `code` and `state`. Answer: `200` with a token pair as JSON. It creates the account on the first
+-sign-in, already verified, or signs in to the account with that address.
++Google sends the browser here; an app never calls it. It creates the account on the first sign-in, already verified, or finds the
++account with that address. Answer: `302` to your `redirect_uri` with one of these added:
++
++| Parameter | Meaning | What to do |
++|---|---|---|
++| `code` | The one-time code | Post it to `/exchange` within 60 seconds |
++| `error` = `account_unavailable` | The account is suspended, locked or deleted | Offer support |
++| `error` = `oauth_failed` | The user cancelled, Google or this service did not answer as expected, or no account could be created from the Google identity (an international domain, for example) | Start again once; if it ends the same way, do not retry, and offer registration with another address or support |
++
++Without a valid sign-in there is no address to go back to, so these two are JSON and no redirect:
+ 
+ | Status | Code | Meaning |
+ |---|---|---|
+-| 400 | `BAD_REQUEST` | `state` is unknown, used or older than 10 minutes, or no account could be created from the Google identity (an international domain, for example). Start again once; if it ends the same way, do not retry, and offer registration with another address or support |
+-| 401 | `UNAUTHORIZED` | Google's identity token could not be verified |
+-| 403 | `FORBIDDEN` | The account is suspended, locked or deleted |
+-| 502 | `HTTP_502` | Google did not answer as expected. Start again |
+-| 503 | `IDENTITY_BACKEND_UNAVAILABLE` | No session could be started. Try again later |
++| 400 | `OAUTH_STATE_MISMATCH` | The sign-in is unknown, used or older than 10 minutes, or was started in another browser. Start again. With two tabs open at once, only the one that started last can finish |
++| 503 | `IDENTITY_BACKEND_UNAVAILABLE` | The sign-in could not be checked. Start again later |
++
++Limit: 30 a minute, together with start and exchange.
++
++### `POST /api/v1/auth/oauth/google/exchange`
++
++Body: `{"code": "<code of the redirect>"}`. Answer: `200` with a token pair whose `amr` is `["google"]`. The code works once, whatever
++the answer is.
++
++| Status | Code | Meaning | What to do |
++|---|---|---|---|
++| 400 | `INVALID_CODE` | The code is unknown, used or older than 60 seconds | Start the sign-in again |
++| 401 | `ACCOUNT_UNAVAILABLE` | The account was suspended, locked or deleted in the meantime | Offer support |
++| 503 | `IDENTITY_BACKEND_UNAVAILABLE` | No session could be started, and the code may be used up | Start the sign-in again later |
++
++Limit: 30 a minute, together with start and callback.
++
++### Settings of the operator
++
++| Variable of user-service | Content |
++|---|---|
++| `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` | The OAuth client at Google. Google sign-in is off unless both are set |
++| `GOOGLE_OAUTH_REDIRECT_URI` | The callback above, exactly as registered at Google: `https://auth.<domain>/api/v1/auth/oauth/google/callback` |
++| `OAUTH_ALLOWED_REDIRECT_ORIGINS` | The origins that `redirect_uri` may name, separated by commas, for example `https://app.example`. No paths and no `*` |
++| `GOOGLE_OAUTH_ISSUER`, `GOOGLE_OAUTH_AUTHORIZE_URL`, `GOOGLE_OAUTH_TOKEN_URL`, `GOOGLE_OAUTH_JWKS_URL` | Google's own when blank. A test stack points them at its stub |
+ 
+-Limit: 30 a minute, together with start.
++With Google sign-in on, staging and production do not start without the second and the third row. Development falls back to
++`http://localhost:8001/api/v1/auth/oauth/google/callback` and `http://localhost:3000`.
+ 
+ ## Keys
+ 
+diff --git a/docs/mvp/exec-state/reports/WS-08.10-report.md b/docs/mvp/exec-state/reports/WS-08.10-report.md
+new file mode 100644
+index 0000000..b7a48aa
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-08.10-report.md
+@@ -0,0 +1,75 @@
++# WS-08.10: Google sign-in returns by an allow-listed 302 with a one-time code, bound to the browser (MVP-104, MVP-223)
++
++Base tree `67349236a6ef57ace1970b31ba8ca497592b72bc`; the head tree is the `WS-08.10:head` checkpoint. Held patch until W1 and W2 close.
++
++## Files
++- `services/user-service/src/oauth.py`: allow-list, `PendingAuthorization`, both state stores, both one-time code stores,
++  `OAuthConfigError`, the cookie, the redirecting callback, `POST /auth/oauth/google/exchange`, `no_store`.
++- `services/user-service/src/identity_wiring.py`, `src/main.py`: the code store and the allow-list, wrong settings stop the start.
++- `services/user-service/src/api_auth.py`: `Cache-Control: no-store` on login, refresh and reauth (hand-off of WS-08.8).
++- `docs/api/auth.md` (Google section), `docs/API-HANDOFF.md` section 2.2 (it still promised tokens in the URL).
++- New `services/user-service/tests/test_mvp_104_oauth_code_handoff.py` (155 cases).
++- Existing tests that follow the new contract:
++  - set-up only: `identity_testkit.py` (new helper `google_sign_in`), `test_mvp_210_*`, `test_mvp_214_*`, `test_mvp_229_*`;
++  - `test_oauth_endpoints.py`, `test_mvp_215_*`: suspended and locked are a redirect to `error=account_unavailable`, not a 403;
++  - `test_mvp_212_*`: an account that ends during the sign-in is 401 `ACCOUNT_UNAVAILABLE` at the exchange, not a 403;
++  - `test_mvp_222_*`: a 401 or 502 of the callback is `error=oauth_failed`; its stub IdP now repeats the nonce;
++  - `test_mvp_217_auth_contract_doc.py`: the "start again, do not retry" line moved from the `BAD_REQUEST` row to `oauth_failed`.
++
++## RED
++New file on the base source: 150 failed, 2 passed (the two say that strict asks for nothing while Google is off, which was
++already so). Reasons: `/start` accepted every address and set no cookie (`KeyError: 'set-cookie'`), another browser's callback was
++let in, the callback answered with JSON (200, 401, 502, 422), `/exchange` was 404, the stores and `OAuthConfigError` did not exist.
++
++## GREEN and regression
++| Suite | Result |
++|---|---|
++| new file | 155 passed |
++| `services/user-service/tests` | 1511 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| `tests/solace_security` (id_token verifier, rate limits) | 103 passed |
++| `tests/deploy/test_mvp_042_notification_env.py` | 93 passed, 4 skipped (their own conditions; not touched here) |
++
++45 mutants on a copy (deleted since). 41 failed a test at once. Four survived: GET then DELETE in place of GETDEL in both Redis
++stores (fakeredis never let the parallel calls overlap), a backslash and a DEL character in `redirect_uri`. The tests were
++corrected and all four now fail.
++
++One throwaway run against the WS-05.12 stub from its held patch, in process, with the overlay's http URLs and a strict spec on
++fakeredis: two sign-ins, each start 302, authorize 302, callback 302 with `attempt` and `code`, exchange 200 with `amr: google`.
++
++## Rulings (proposed; the six of W3-readiness.md are followed)
++1. The app has to check that it started the sign-in, by a random value in the query of `redirect_uri`; `docs/api/auth.md` says so -
++   the cookie ends at the callback, so a link with somebody else's one-time code would still sign a user in to a foreign account,
++   and `/exchange {code}` is a fixed contract - cost if wrong: one more field in `/exchange`.
++2. `OAUTH_STATE_MISMATCH` does not clear the cookie - it can belong to a sign-in that this browser started (second tab, or an
++   attacker's link in between) - cost if wrong: one line.
++3. A missing state or code store is 503 before the state is used; the store that the route used to make for itself is gone - it
++   would not be shared between instances - cost if wrong: one helper.
++4. After state and cookie match, every fault goes back to the app as `error=oauth_failed`, also an unexpected one (one ERROR line
++   with the error type) - a JSON 500 would strand the browser - cost if wrong: one except clause.
++5. An entry of `OAUTH_ALLOWED_REDIRECT_ORIGINS` that is no plain origin stops the start in every environment while Google is on,
++   also one with a path - a path would look like a limit and not be checked - cost if wrong: one condition.
++6. `no-store` also on `/start`, login and refresh, by the rule for all WS-08 tasks - cost if wrong: one header.
++7. Strict names a plain http callback or origin in the existing warning `google_oauth_endpoint_not_https` - one warning for one
++   kind of fault - cost if wrong: one event name.
++8. An entry in Redis that cannot be read (from the release before) counts as an unknown state, 400 - cost if wrong: none.
++
++## Hand-offs
++- Closes (from WS-08.8) `/auth/reauth` no-store and (from WS-08.9) WS-08.10.
++- WS-08.11: the session's `ip_address` is now set in `google_oauth_exchange`.
++- WS-08.12: use `svc.oauth_code_store.put(code, {..., "flow": "link"}, ttl_seconds=300)` and refuse any other flow in `/link`; `/exchange`
++  already refuses `link`. `_answer_url(uri, error=..., link_code=...)` and the dropped names cover `link_code`. `EmailNotVerified` is caught
++  in `_finish_callback` with every other verifier error (`oauth_failed`). `_link_or_create_user` and `_mark_email_verified` are unchanged. Add
++  `Depends(no_store)` to `/link`.
++- WS-05.16: values `code`, `error=account_unavailable`, `error=oauth_failed`; the cookie is not Secure with the overlay's http callback;
++  `/start` needs `redirect_uri=http://app.e2e.invalid/...`; start and callback need one cookie jar.
++- WS-08.14: log events for audit rows: `google_oauth_login_succeeded`, `google_oauth_login_blocked`, `google_oauth_state_mismatch`,
++  `google_oauth_code_refused`, `google_oauth_redirect_refused`.
++- WS-11.15: `docs/API-HANDOFF.md` 2.2 is corrected here and links to `docs/api/auth.md`; 2.1 still says that register answers 201.
++- Mobile and web team: only http(s) addresses work (an https app link), and ruling 1.
++
++## Not verified
++- No real browser, no request to Google, no full stack; GETDEL ran on fakeredis only (compose has Redis 7, GETDEL needs 6.2).
++- The real-infra twin `test_ws14_f2_column_updates_pg.py` was not run; the two functions it calls are unchanged.
++- A sign-in is now three requests against the shared limit of 30 a minute per address, so 10 sign-ins a minute behind one NAT.
++- Until WS-08.12 the account is still found by its email address (MVP-102). mypy is not installed.
 diff --git a/docs/mvp/exec-state/reports/WS-08.8-report.md b/docs/mvp/exec-state/reports/WS-08.8-report.md
 new file mode 100644
 index 0000000..8d16a3b
@@ -97,12 +310,963 @@ index 0000000..8d16a3b
 +Regression: `services/user-service/tests` 1266 passed, 1 failed (the same `test_mvp_216_erasure_retry.py` case as above, not mine);
 +`tests/bootstrap/test_service_conformance.py` 21 passed; real infra `identity-auth-mfa` 13 passed, `accounts-roster-consent-erasure` 161 passed.
 +The last three ran before the refresh cases were added to the test file. No container was left behind.
+diff --git a/services/user-service/src/api_auth.py b/services/user-service/src/api_auth.py
+index 0dd472e..327545b 100644
+--- a/services/user-service/src/api_auth.py
++++ b/services/user-service/src/api_auth.py
+@@ -59,7 +59,7 @@ from .api_deps import (
+     in_strict_environment,
+     token_error_message,
+ )
+-from .oauth import oauth_router
++from .oauth import no_store, oauth_router
+ 
+ logger = structlog.get_logger(__name__)
+ router = APIRouter()
+@@ -503,6 +503,7 @@ async def register(
+ @router.post(
+     "/auth/login",
+     response_model=TokenResponse,
++    dependencies=[Depends(no_store)],
+     tags=["Authentication"],
+ )
+ async def login(
+@@ -638,6 +639,7 @@ async def login(
+ @router.post(
+     "/auth/refresh",
+     response_model=TokenResponse,
++    dependencies=[Depends(no_store)],
+     tags=["Authentication"],
+ )
+ async def refresh_token(
+@@ -763,6 +765,7 @@ async def refresh_token(
+ @router.post(
+     "/auth/reauth",
+     response_model=ReauthResponse,
++    dependencies=[Depends(no_store)],
+     tags=["Authentication"],
+ )
+ async def reauth(
+diff --git a/services/user-service/src/identity_wiring.py b/services/user-service/src/identity_wiring.py
+index 0fff083..f240073 100644
+--- a/services/user-service/src/identity_wiring.py
++++ b/services/user-service/src/identity_wiring.py
+@@ -3,8 +3,8 @@ Solace-AI User Service - identity composition.
+ 
+ Builds the identity half of the user service on the IF-01 runtime: the JWT key manager and
+ token blacklist, the password service, the session manager, the refresh rotation store, the
+-step-up guard, the authentication service, the Google OAuth state store and the cache of Google's
+-signing keys. Every Redis-backed store uses the runtime's one Redis client
++step-up guard, the authentication service, the Google OAuth state and code stores and the cache of
++Google's signing keys. Every Redis-backed store uses the runtime's one Redis client
+ (``runtime.redis``). Split verbatim out of ``main.build_user_service_state`` (WS-14.3).
+ 
+ ``start_identity`` fills ``app.state.service`` (the ``ServiceState`` that ``main`` created) and
+@@ -93,7 +93,7 @@ def build_session_security(
+     else:
+         logger.warning(
+             "identity_redis_unavailable",
+-            hint="Using in-memory token blacklist, sessions, refresh rotation, step-up failures and OAuth state (dev/test only)",
++            hint="Using in-memory token blacklist, sessions, refresh rotation, step-up failures and OAuth state and codes (dev/test only)",
+         )
+         blacklist = InMemoryTokenBlacklist()
+         session_manager = SessionManager(session_config)
+@@ -112,12 +112,13 @@ def build_session_security(
+ async def start_identity(runtime: Any, app: FastAPI) -> None:
+     """Compose the identity stores and services onto ``app.state.service``.
+ 
+-    The token blacklist, the session manager, the refresh rotation, the step-up failures and the OAuth state store all
+-    share the runtime's one Redis client. Without it (no ``REDIS_URL``), a strict environment refuses to start; dev
+-    and test log one ``identity_redis_unavailable`` warning and use in-memory stores.
++    The token blacklist, the session manager, the refresh rotation, the step-up failures and the OAuth state and code
++    stores all share the runtime's one Redis client. Without it (no ``REDIS_URL``), a strict environment refuses to
++    start; dev and test log one ``identity_redis_unavailable`` warning and use in-memory stores.
+ 
+     Raises:
+-        StartupDependencyError: in a strict environment when ``runtime.redis`` is None.
++        StartupDependencyError: in a strict environment when ``runtime.redis`` is None; when Google sign-in is on and
++            its redirect settings are wrong, or missing in a strict environment.
+     """
+     state = app.state.service
+     settings = state.settings
+@@ -213,21 +214,35 @@ async def start_identity(runtime: Any, app: FastAPI) -> None:
+ 
+     # OAuth (REV-22, config-gated). Feature is OFF unless GOOGLE_OAUTH_CLIENT_ID +
+     # GOOGLE_OAUTH_CLIENT_SECRET are set — otherwise oauth_settings stays None and the
+-    # /auth/oauth/google/* routes 404. The state store uses the runtime's Redis client
+-    # (multi-instance callbacks land on any worker); in-memory only outside strict.
++    # /auth/oauth/google/* routes 404. The state and code stores use the runtime's Redis client
++    # (multi-instance callbacks land on any worker); in-memory only outside strict, where a missing
++    # client has already stopped the start (build_session_security).
+     from .oauth import (
++        allowed_redirect_origins_from_env,
+         google_oauth_settings_from_env,
+         default_httpx_client_factory,
+         InMemoryOAuthStateStore,
++        InMemoryOneTimeCodeStore,
++        OAuthConfigError,
+         RedisOAuthStateStore,
++        RedisOneTimeCodeStore,
+     )
+     from .infrastructure.oauth_google import JWKSCache, verify_id_token_async
+ 
+-    state.oauth_settings = google_oauth_settings_from_env()
++    strict = _is_strict(runtime.spec.environment)
++    try:
++        state.oauth_settings = google_oauth_settings_from_env(strict=strict)
++        if state.oauth_settings is not None:
++            state.oauth_allowed_origins = allowed_redirect_origins_from_env()
++    except OAuthConfigError as exc:
++        raise StartupDependencyError("google_oauth", str(exc)) from None
+     if state.oauth_settings is not None:
+         state.oauth_state_store = (
+             RedisOAuthStateStore(redis_client) if redis_client is not None else InMemoryOAuthStateStore()
+         )
++        state.oauth_code_store = (
++            RedisOneTimeCodeStore(redis_client) if redis_client is not None else InMemoryOneTimeCodeStore()
++        )
+         state.oauth_http_client_factory = default_httpx_client_factory
+         # One key cache per process; a caller passes (id_token, settings, expected_nonce=...).
+         state.oauth_jwks_cache = JWKSCache(
+@@ -241,10 +256,13 @@ async def start_identity(runtime: Any, app: FastAPI) -> None:
+                 ("GOOGLE_OAUTH_AUTHORIZE_URL", state.oauth_settings.authorize_url),
+                 ("GOOGLE_OAUTH_TOKEN_URL", state.oauth_settings.token_url),
+                 ("GOOGLE_OAUTH_JWKS_URL", state.oauth_settings.jwks_url),
++                ("GOOGLE_OAUTH_REDIRECT_URI", state.oauth_settings.redirect_uri),  # the state cookie is then not Secure
+             )
+             if urlsplit(url).scheme != "https"
+         ]
+-        if not_https and _is_strict(runtime.spec.environment):
++        if any(scheme != "https" for scheme, _ in state.oauth_allowed_origins):
++            not_https.append("OAUTH_ALLOWED_REDIRECT_ORIGINS")
++        if not_https and strict:
+             logger.warning("google_oauth_endpoint_not_https", settings=not_https)
+         logger.info("google_oauth_enabled")
+ 
+diff --git a/services/user-service/src/main.py b/services/user-service/src/main.py
+index ef5ea8f..60941f5 100644
+--- a/services/user-service/src/main.py
++++ b/services/user-service/src/main.py
+@@ -116,6 +116,8 @@ class ServiceState:
+         # oauth_settings is None the /auth/oauth/google/* routes return 404.
+         self.oauth_settings: Any = None
+         self.oauth_state_store: Any = None
++        self.oauth_code_store: Any = None
++        self.oauth_allowed_origins: Any = None
+         self.oauth_http_client_factory: Any = None
+         self.oauth_id_token_verifier: Any = None
+         self.oauth_jwks_cache: Any = None
+diff --git a/services/user-service/src/oauth.py b/services/user-service/src/oauth.py
+index 24fb5af..813f999 100644
+--- a/services/user-service/src/oauth.py
++++ b/services/user-service/src/oauth.py
+@@ -2,21 +2,24 @@
+ 
+ This is the *flow* layer on top of the already-landed C.3b primitives in
+ ``src/infrastructure/oauth_google.py`` (authorization-URL builder, PKCE, token
+-exchange, and the RS256 id_token SIGNATURE verifier on a cached JWKS). It exposes two routes:
++exchange, and the RS256 id_token SIGNATURE verifier on a cached JWKS). It exposes three routes:
+ 
+-    GET /api/v1/auth/oauth/google/start
+-        Generate a CSRF ``state`` + PKCE verifier/challenge (S256), persist them
+-        server-side under a short TTL via an injectable store seam, then redirect
+-        the browser to Google's consent screen.
++    GET /api/v1/auth/oauth/google/start?redirect_uri=
++        Check ``redirect_uri`` against the allow-list, generate a CSRF ``state``, a nonce and a
++        PKCE verifier/challenge (S256), persist them server-side under a short TTL, bind them to
++        the browser by a cookie, then redirect the browser to Google's consent screen.
+ 
+     GET /api/v1/auth/oauth/google/callback
+-        Validate ``state`` (reject on mismatch/expiry / single-use), exchange the
+-        authorization ``code`` for tokens at Google's token endpoint (injectable
+-        HTTP client), VERIFY the id_token signature via the existing verifier, then
+-        LINK-OR-CREATE the local user and mint the normal Solace access + refresh
+-        tokens — exactly as password login does.
++        Validate ``state`` and the cookie (single-use), exchange the authorization ``code`` at
++        Google's token endpoint (injectable HTTP client), VERIFY the id_token via the existing
++        verifier, then LINK-OR-CREATE the local user and redirect the browser to the app's
++        ``redirect_uri`` with a one-time ``code``, or with an ``error`` (MVP-104, MVP-223).
+ 
+-CONFIG-GATE: both routes are inert (HTTP 404) unless Google OAuth is configured
++    POST /api/v1/auth/oauth/google/exchange
++        Take the one-time code and mint the normal Solace access + refresh tokens. Tokens are
++        only ever in this answer: no URL, history entry or proxy log holds them.
++
++CONFIG-GATE: all routes are inert (HTTP 404) unless Google OAuth is configured
+ (``GOOGLE_OAUTH_CLIENT_ID`` + ``GOOGLE_OAUTH_CLIENT_SECRET``). The routes are
+ always *registered* but resolve ``oauth_settings`` from app state at request
+ time; when that is ``None`` they 404, so existing suites and the frontend
+@@ -25,19 +28,26 @@ time; when that is ``None`` they 404, so existing suites and the frontend
+ from __future__ import annotations
+ 
+ import functools
++import hashlib
++import hmac
+ import inspect
++import json
+ import os
++import re
+ import secrets
+ import time
++from dataclasses import asdict, dataclass
+ from typing import Any, Callable
++from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+ from uuid import UUID
+ 
+ import structlog
+-from fastapi import APIRouter, HTTPException, Request, status
++from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+ from fastapi.responses import RedirectResponse
++from pydantic import BaseModel, Field
+ 
+ from .api import TokenResponse
+-from .api_deps import identity_backend_or_503
++from .api_deps import identity_backend_or_503, in_strict_environment
+ from .infrastructure.jwt_service import identity_backend
+ from .infrastructure.oauth_google import (
+     GOOGLE_AUTH_URL,
+@@ -58,16 +68,46 @@ logger = structlog.get_logger(__name__)
+ # callback must be received. Short by design: the round trip is interactive.
+ OAUTH_STATE_TTL_SECONDS = 600
+ 
++# How long the app has to exchange the one-time code. It sits in a URL, so it is short.
++OAUTH_CODE_TTL_SECONDS = 60
++
++# The cookie that binds a pending authorization to the browser that started it (MVP-223).
++OAUTH_STATE_COOKIE = "solace_oauth_state"
++_COOKIE_PATH = "/api/v1/auth/oauth/google"
++
++# The query parameters in which the callback answers. A caller's own of these names are dropped.
++_ANSWER_PARAMETERS = frozenset({"code", "error", "link_code"})
++
++# The flow of a code that /exchange turns into tokens. A code of any other flow must not work there.
++_LOGIN_FLOW = "login"
++
++_DEV_REDIRECT_URI = "http://localhost:8001/api/v1/auth/oauth/google/callback"
++_DEV_REDIRECT_ORIGINS = "http://localhost:3000"
++
+ oauth_router = APIRouter()
+ 
+ 
+ # --------------------------------------------------------------------------- #
+ # State + PKCE store seam                                                      #
+ # --------------------------------------------------------------------------- #
+-# The ``state`` -> ``code_verifier`` binding created at /start must survive to
+-# /callback. It is deliberately behind a tiny async seam so a single process
+-# uses the in-memory default while a multi-instance deployment injects a
+-# Redis-backed implementation (the browser can hit any instance on callback).
++# What /start knows must survive to /callback. It is deliberately behind a tiny
++# async seam so a single process uses the in-memory default while a
++# multi-instance deployment injects a Redis-backed implementation (the browser
++# can hit any instance on callback).
++
++
++@dataclass(frozen=True)
++class PendingAuthorization:
++    """What /start remembers under ``state`` until the callback.
++
++    ``binding_hash`` is the sha256 of the browser's cookie, so reading the store is not enough to
++    finish somebody's sign-in.
++    """
++
++    code_verifier: str
++    redirect_uri: str
++    nonce: str
++    binding_hash: str
+ 
+ 
+ class InMemoryOAuthStateStore:
+@@ -80,21 +120,23 @@ class InMemoryOAuthStateStore:
+ 
+     def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
+         self._clock = clock
+-        # state -> (code_verifier, expires_at_monotonic)
+-        self._entries: dict[str, tuple[str, float]] = {}
++        # state -> (pending, expires_at_monotonic)
++        self._entries: dict[str, tuple[PendingAuthorization, float]] = {}
+ 
+-    async def put(self, state: str, code_verifier: str, *, ttl_seconds: int = OAUTH_STATE_TTL_SECONDS) -> None:
+-        self._entries[state] = (code_verifier, self._clock() + ttl_seconds)
++    async def put(
++        self, state: str, pending: PendingAuthorization, *, ttl_seconds: int = OAUTH_STATE_TTL_SECONDS,
++    ) -> None:
++        self._entries[state] = (pending, self._clock() + ttl_seconds)
+ 
+-    async def pop(self, state: str) -> str | None:
+-        """Single-use: remove and return the verifier, or ``None`` if missing/expired."""
++    async def pop(self, state: str) -> PendingAuthorization | None:
++        """Single-use: remove and return the entry, or ``None`` if missing/expired."""
+         entry = self._entries.pop(state, None)
+         if entry is None:
+             return None
+-        code_verifier, expires_at = entry
+-        if self._clock() > expires_at:
++        pending, expires_at = entry
++        if self._clock() >= expires_at:
+             return None
+-        return code_verifier
++        return pending
+ 
+     def __len__(self) -> int:  # test/introspection convenience
+         return len(self._entries)
+@@ -103,9 +145,8 @@ class InMemoryOAuthStateStore:
+ class RedisOAuthStateStore:
+     """Redis-backed pending-authorization store (multi-instance safe).
+ 
+-    ``redis_client`` is anything implementing async ``set(key, value, ex=...)``,
+-    ``get(key)`` and ``delete(key)`` (e.g. ``redis.asyncio.Redis``). TTL is
+-    enforced by Redis key expiry; ``pop`` deletes on read for single use.
++    TTL is enforced by Redis key expiry; ``pop`` is one GETDEL, so of two callbacks
++    with the same state only one gets the entry.
+     """
+ 
+     _PREFIX = "oauth:google:state:"
+@@ -113,19 +154,127 @@ class RedisOAuthStateStore:
+     def __init__(self, redis_client: Any) -> None:
+         self._redis = redis_client
+ 
+-    async def put(self, state: str, code_verifier: str, *, ttl_seconds: int = OAUTH_STATE_TTL_SECONDS) -> None:
+-        await self._redis.set(self._PREFIX + state, code_verifier, ex=ttl_seconds)
++    async def put(
++        self, state: str, pending: PendingAuthorization, *, ttl_seconds: int = OAUTH_STATE_TTL_SECONDS,
++    ) -> None:
++        await self._redis.set(self._PREFIX + state, json.dumps(asdict(pending)), ex=ttl_seconds)
+ 
+-    async def pop(self, state: str) -> str | None:
+-        key = self._PREFIX + state
+-        code_verifier = await self._redis.get(key)
+-        if code_verifier is None:
++    async def pop(self, state: str) -> PendingAuthorization | None:
++        stored = await self._redis.getdel(self._PREFIX + state)
++        if stored is None:
+             return None
+         try:
+-            await self._redis.delete(key)
+-        except Exception:  # best-effort single-use; expiry still bounds reuse
+-            logger.warning("oauth_state_delete_failed", state_present=True)
+-        return code_verifier
++            return PendingAuthorization(**json.loads(stored))
++        except (TypeError, ValueError):  # written by a version with another format: start again
++            logger.warning("oauth_state_unreadable")
++            return None
++
++
++# --------------------------------------------------------------------------- #
++# One-time codes                                                               #
++# --------------------------------------------------------------------------- #
++# The callback hands the browser a code in the URL, and the app exchanges it by
++# POST. The stores keep only the code's hash: a dump of them gives no usable code.
++# The payload names its ``flow``; whoever takes a code must check it.
++
++
++def _code_hash(code: str) -> str:
++    # surrogatepass: JSON can hold a lone surrogate, and a code that nobody issued is unknown, not an error.
++    return hashlib.sha256(code.encode("utf-8", "surrogatepass")).hexdigest()
++
++
++class InMemoryOneTimeCodeStore:
++    """One process only: development and tests."""
++
++    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
++        self._clock = clock
++        # sha256 of the code -> (payload, expires_at_monotonic)
++        self._entries: dict[str, tuple[dict[str, Any], float]] = {}
++
++    async def put(self, code: str, payload: dict[str, Any], *, ttl_seconds: int = OAUTH_CODE_TTL_SECONDS) -> None:
++        now = self._clock()
++        self._entries = {key: entry for key, entry in self._entries.items() if entry[1] > now}
++        self._entries[_code_hash(code)] = (payload, now + ttl_seconds)
++
++    async def take(self, code: str) -> dict[str, Any] | None:
++        """Single-use: remove and return the payload, or ``None`` if unknown, used or expired."""
++        payload, expires_at = self._entries.pop(_code_hash(code), (None, 0.0))
++        return payload if self._clock() < expires_at else None
++
++
++class RedisOneTimeCodeStore:
++    """All instances. ``take`` is one GETDEL, so a code sent twice at once is still used once."""
++
++    _PREFIX = "oauth:google:code:"
++
++    def __init__(self, redis: Any) -> None:
++        self._redis = redis
++
++    async def put(self, code: str, payload: dict[str, Any], *, ttl_seconds: int = OAUTH_CODE_TTL_SECONDS) -> None:
++        await self._redis.set(self._PREFIX + _code_hash(code), json.dumps(payload), ex=ttl_seconds)
++
++    async def take(self, code: str) -> dict[str, Any] | None:
++        stored = await self._redis.getdel(self._PREFIX + _code_hash(code))
++        return None if stored is None else json.loads(stored)
++
++
++# --------------------------------------------------------------------------- #
++# Where the browser may be sent                                                #
++# --------------------------------------------------------------------------- #
++
++
++class OAuthConfigError(RuntimeError):
++    """The Google sign-in settings are unsafe or incomplete. The text names variables, never their values."""
++
++
++# Python and a browser read a URL with one of these differently, so the check would not be about the browser's target.
++_UNSAFE_IN_URL = re.compile(r"[\x00-\x20\x7f\\*#]")
++_DEFAULT_PORTS = {"http": 80, "https": 443}
++
++
++def _origin(url: str) -> tuple[str, str] | None:
++    """The (scheme, host[:port]) of an absolute http(s) URL in lower case without a default port; else None."""
++    if _UNSAFE_IN_URL.search(url):
++        return None
++    try:
++        parts = urlsplit(url)
++        host, port = parts.hostname, parts.port
++    except ValueError:
++        return None
++    if parts.scheme not in _DEFAULT_PORTS or not host or "@" in parts.netloc:
++        return None
++    if ":" in host:
++        host = f"[{host}]"  # IPv6
++    if port is None or port == _DEFAULT_PORTS[parts.scheme]:
++        return parts.scheme, host
++    return parts.scheme, f"{host}:{port}"
++
++
++def parse_allowed_origins(raw: str) -> frozenset[tuple[str, str]]:
++    """The comma-separated origins of ``OAUTH_ALLOWED_REDIRECT_ORIGINS`` as (scheme, host[:port]).
++
++    Raises:
++        OAuthConfigError: an entry is not a plain http(s) origin. A path is refused, because it would not be checked.
++    """
++    origins = set()
++    for entry in filter(None, (part.strip() for part in raw.split(","))):
++        origin = _origin(entry)
++        if origin is None or "?" in entry or urlsplit(entry).path not in ("", "/"):
++            raise OAuthConfigError("OAUTH_ALLOWED_REDIRECT_ORIGINS must list only http(s) origins (scheme://host[:port])")
++        origins.add(origin)
++    return frozenset(origins)
++
++
++def redirect_allowed(uri: str, allowed: frozenset[tuple[str, str]]) -> bool:
++    """Whether the browser may be sent to ``uri`` with a code: its origin is listed. The path is the app's own."""
++    return _origin(uri) in allowed
++
++
++def _answer_url(redirect_uri: str, **answer: str) -> str:
++    """``redirect_uri`` with the answer added. The caller's own query stays, except for the names of an answer."""
++    parts = urlsplit(redirect_uri)
++    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k not in _ANSWER_PARAMETERS]
++    return urlunsplit(parts._replace(query=urlencode([*query, *answer.items()])))
+ 
+ 
+ # --------------------------------------------------------------------------- #
+@@ -133,29 +282,38 @@ class RedisOAuthStateStore:
+ # --------------------------------------------------------------------------- #
+ 
+ 
+-def google_oauth_settings_from_env() -> GoogleOAuthSettings | None:
++def google_oauth_settings_from_env(*, strict: bool | None = None) -> GoogleOAuthSettings | None:
+     """Build ``GoogleOAuthSettings`` from the environment, or ``None`` if disabled.
+ 
+     The feature is OFF unless BOTH ``GOOGLE_OAUTH_CLIENT_ID`` and
+-    ``GOOGLE_OAUTH_CLIENT_SECRET`` are present. ``GOOGLE_OAUTH_REDIRECT_URI``
+-    defaults to the local callback path for dev but should be set explicitly in
+-    any real deployment. The endpoints and the issuer are Google's unless
++    ``GOOGLE_OAUTH_CLIENT_SECRET`` are present. ``GOOGLE_OAUTH_REDIRECT_URI`` and
++    ``OAUTH_ALLOWED_REDIRECT_ORIGINS`` have a localhost default in development and test
++    only. The endpoints and the issuer are Google's unless
+     ``GOOGLE_OAUTH_AUTHORIZE_URL``, ``_TOKEN_URL``, ``_JWKS_URL`` or ``_ISSUER``
+     names another; a blank value means Google's.
++
++    Args:
++        strict: whether the environment is strict; read from the environment when None.
++
++    Raises:
++        OAuthConfigError: in strict, when one of the two redirect settings is missing or blank.
+     """
+     client_id = os.getenv("GOOGLE_OAUTH_CLIENT_ID", "").strip()
+     client_secret = os.getenv("GOOGLE_OAUTH_CLIENT_SECRET", "").strip()
+     if not client_id or not client_secret:
+         return None
+-    redirect_uri = os.getenv(
+-        "GOOGLE_OAUTH_REDIRECT_URI",
+-        "http://localhost:8001/api/v1/auth/oauth/google/callback",
+-    ).strip()
++    redirect_uri = os.getenv("GOOGLE_OAUTH_REDIRECT_URI", "").strip()
++    if in_strict_environment() if strict is None else strict:
++        missing = [] if redirect_uri else ["GOOGLE_OAUTH_REDIRECT_URI"]
++        if not parse_allowed_origins(os.getenv("OAUTH_ALLOWED_REDIRECT_ORIGINS", "")):
++            missing.append("OAUTH_ALLOWED_REDIRECT_ORIGINS")
++        if missing:
++            raise OAuthConfigError(f"Google sign-in is on, so staging and production need {' and '.join(missing)}")
+     scope = os.getenv("GOOGLE_OAUTH_SCOPE", "openid email profile").strip()
+     return GoogleOAuthSettings(
+         client_id=client_id,
+         client_secret=client_secret,
+-        redirect_uri=redirect_uri,
++        redirect_uri=redirect_uri or _DEV_REDIRECT_URI,
+         scope=scope,
+         authorize_url=os.getenv("GOOGLE_OAUTH_AUTHORIZE_URL", "").strip() or GOOGLE_AUTH_URL,
+         token_url=os.getenv("GOOGLE_OAUTH_TOKEN_URL", "").strip() or GOOGLE_TOKEN_URL,
+@@ -164,6 +322,11 @@ def google_oauth_settings_from_env() -> GoogleOAuthSettings | None:
+     )
+ 
+ 
++def allowed_redirect_origins_from_env() -> frozenset[tuple[str, str]]:
++    """The allow-list. Call it after ``google_oauth_settings_from_env``, which refuses a missing one in strict."""
++    return parse_allowed_origins(os.getenv("OAUTH_ALLOWED_REDIRECT_ORIGINS", "").strip() or _DEV_REDIRECT_ORIGINS)
++
++
+ def default_httpx_client_factory() -> Any:
+     """Create a real ``httpx.AsyncClient`` for the production token exchange and the JWKS fetch."""
+     import httpx
+@@ -182,11 +345,19 @@ def _require_oauth_settings(request: Request) -> GoogleOAuthSettings:
+     return settings
+ 
+ 
+-def _state_store(request: Request) -> Any:
+-    store = getattr(request.app.state.service, "oauth_state_store", None)
++def _backend_unavailable() -> HTTPException:
++    return HTTPException(
++        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
++        detail={"code": "IDENTITY_BACKEND_UNAVAILABLE", "message": "Sign-in service is unavailable, try again later"},
++    )
++
++
++def _store(svc: Any, name: str) -> Any:
++    """The wired store, or 503: a store made here would not be shared with the other instances."""
++    store = getattr(svc, name, None)
+     if store is None:
+-        store = InMemoryOAuthStateStore()
+-        request.app.state.service.oauth_state_store = store
++        logger.error("google_oauth_store_missing", store=name)
++        raise _backend_unavailable()
+     return store
+ 
+ 
+@@ -198,68 +369,136 @@ def _id_token_verifier(svc: Any) -> Callable[..., Any]:
+     jwks = getattr(svc, "oauth_jwks_cache", None)
+     if jwks is None:
+         logger.error("google_oauth_key_cache_missing")
+-        raise HTTPException(
+-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+-            detail={"code": "IDENTITY_BACKEND_UNAVAILABLE", "message": "Sign-in service is unavailable, try again later"},
+-        )
++        raise _backend_unavailable()
+     return functools.partial(verify_id_token_async, jwks=jwks)
+ 
+ 
++def no_store(response: Response) -> None:
++    """Route dependency for an answer that carries a token: no cache may keep it."""
++    response.headers["Cache-Control"] = "no-store"
++
++
++class OAuthExchangeRequest(BaseModel):
++    """The one-time code of a Google sign-in."""
++
++    code: str = Field(..., description="The code from the redirect_uri's query")
++
++
+ # --------------------------------------------------------------------------- #
+ # Endpoints                                                                    #
+ # --------------------------------------------------------------------------- #
+ 
+ 
+-@oauth_router.get("/auth/oauth/google/start", tags=["OAuth"])
+-async def google_oauth_start(request: Request) -> RedirectResponse:
+-    """Begin Google sign-in: persist state + PKCE, redirect to the consent screen."""
++@oauth_router.get(
++    "/auth/oauth/google/start",
++    status_code=status.HTTP_302_FOUND,
++    response_class=RedirectResponse,
++    tags=["OAuth"],
++)
++async def google_oauth_start(request: Request, redirect_uri: str = "") -> RedirectResponse:
++    """Begin Google sign-in: persist state + PKCE + nonce, bind them to this browser, redirect to the consent screen."""
+     settings = _require_oauth_settings(request)
+-    store = _state_store(request)
++    svc = request.app.state.service
++    if not redirect_allowed(redirect_uri, getattr(svc, "oauth_allowed_origins", None) or frozenset()):
++        logger.warning("google_oauth_redirect_refused")
++        raise HTTPException(
++            status_code=status.HTTP_400_BAD_REQUEST,
++            detail={"code": "REDIRECT_URI_NOT_ALLOWED", "message": "This redirect_uri is not allowed"},
++        )
++    store = _store(svc, "oauth_state_store")
+ 
+-    auth_req = build_authorization_url(settings)
+-    await store.put(auth_req.state, auth_req.code_verifier, ttl_seconds=OAUTH_STATE_TTL_SECONDS)
++    nonce, binding = secrets.token_urlsafe(24), secrets.token_urlsafe(32)
++    auth_req = build_authorization_url(settings, nonce=nonce)
++    pending = PendingAuthorization(
++        code_verifier=auth_req.code_verifier,
++        redirect_uri=redirect_uri,
++        nonce=nonce,
++        binding_hash=hashlib.sha256(binding.encode()).hexdigest(),
++    )
++    with identity_backend_or_503("google_start"), identity_backend("oauth_state_put"):
++        await store.put(auth_req.state, pending, ttl_seconds=OAUTH_STATE_TTL_SECONDS)
+ 
+     logger.info("google_oauth_start")
+-    return RedirectResponse(url=auth_req.url, status_code=status.HTTP_302_FOUND)
++    response = _redirect(auth_req.url)
++    response.set_cookie(
++        OAUTH_STATE_COOKIE, binding, max_age=OAUTH_STATE_TTL_SECONDS, path=_COOKIE_PATH,
++        secure=_cookie_is_secure(settings), httponly=True, samesite="lax",
++    )
++    return response
+ 
+ 
+ @oauth_router.get(
+     "/auth/oauth/google/callback",
+-    response_model=TokenResponse,
++    status_code=status.HTTP_302_FOUND,
++    response_class=RedirectResponse,
+     tags=["OAuth"],
+ )
+-async def google_oauth_callback(request: Request, code: str, state: str) -> TokenResponse:
+-    """Complete Google sign-in: validate state, exchange code, verify id_token, link-or-create.
++async def google_oauth_callback(
++    request: Request, state: str = "", code: str = "", error: str = "",
++) -> RedirectResponse:
++    """Complete Google sign-in: validate state + cookie, exchange code, verify id_token, link-or-create.
+ 
+-    Returns the standard Solace access + refresh token pair, identical to
+-    password login, so the frontend can treat the result the same way.
++    Sends the browser back to the app with a one-time code for ``/exchange``, or with an ``error``. Until the state and
++    the cookie match there is no redirect: the request may be somebody else's (login CSRF).
+     """
+     settings = _require_oauth_settings(request)
+     svc = request.app.state.service
+-    store = _state_store(request)
++    state_store = _store(svc, "oauth_state_store")
++    code_store = _store(svc, "oauth_code_store")
+     verifier = _id_token_verifier(svc)
+ 
+-    # 1. Validate + consume state (CSRF + single-use + expiry).
+-    code_verifier = await store.pop(state)
+-    if not code_verifier:
++    # Consume the state first: a callback in the wrong browser uses it up as well.
++    with identity_backend_or_503("google_callback"), identity_backend("oauth_state_pop"):
++        pending = await state_store.pop(state)
++    binding = request.cookies.get(OAUTH_STATE_COOKIE, "")
++    if pending is None or not hmac.compare_digest(
++        hashlib.sha256(binding.encode()).hexdigest(), pending.binding_hash
++    ):
++        # The cookie stays: it can belong to a sign-in that this browser really started.
++        logger.warning("google_oauth_state_mismatch", known_state=pending is not None, has_cookie=bool(binding))
+         raise HTTPException(
+             status_code=status.HTTP_400_BAD_REQUEST,
+-            detail="Invalid or expired OAuth state",
++            detail={"code": "OAUTH_STATE_MISMATCH", "message": "This sign-in was not started here or has expired. Start again."},
+         )
+ 
+-    # 2. Exchange the authorization code for tokens (injectable HTTP client).
++    if error or not code:
++        # The user pressed Cancel, or Google refused. Its text is the caller's to choose, so it is not logged.
++        logger.info("google_oauth_not_granted")
++        answer = {"error": "oauth_failed"}
++    else:
++        try:
++            answer = await _finish_callback(svc, settings, verifier, code_store, code=code, pending=pending)
++        except HTTPException as exc:
++            blocked = exc.status_code == status.HTTP_403_FORBIDDEN
++            logger.warning("google_oauth_callback_refused", status=exc.status_code)
++            answer = {"error": "account_unavailable" if blocked else "oauth_failed"}
++        except Exception as exc:  # the browser is in the middle of a sign-in: a JSON 500 would strand it
++            logger.error("google_oauth_callback_failed", error_type=type(exc).__name__)
++            answer = {"error": "oauth_failed"}
++
++    response = _redirect(_answer_url(pending.redirect_uri, **answer))
++    response.delete_cookie(
++        OAUTH_STATE_COOKIE, path=_COOKIE_PATH, secure=_cookie_is_secure(settings), httponly=True, samesite="lax",
++    )
++    return response
++
++
++async def _finish_callback(
++    svc: Any, settings: GoogleOAuthSettings, verifier: Callable[..., Any], code_store: Any, *, code: str,
++    pending: PendingAuthorization,
++) -> dict[str, str]:
++    """Google's ``code`` turned into one of ours: the answer for the app's URL. No session exists yet."""
++    # 1. Exchange the authorization code for tokens (injectable HTTP client).
+     client_factory = getattr(svc, "oauth_http_client_factory", None) or default_httpx_client_factory
+     http_client = client_factory()
+     try:
+         tokens = await exchange_code_for_tokens(
+-            settings, code=code, code_verifier=code_verifier, http_client=http_client,
++            settings, code=code, code_verifier=pending.code_verifier, http_client=http_client,
+         )
++        id_token = tokens.get("id_token")
+     except Exception as exc:
+         logger.warning("google_oauth_token_exchange_failed", error_type=type(exc).__name__)
+-        raise HTTPException(
+-            status_code=status.HTTP_502_BAD_GATEWAY,
+-            detail="Google token exchange failed",
+-        )
++        return {"error": "oauth_failed"}
+     finally:
+         aclose = getattr(http_client, "aclose", None)
+         if aclose is not None:
+@@ -267,37 +506,72 @@ async def google_oauth_callback(request: Request, code: str, state: str) -> Toke
+                 await aclose()
+             except Exception:  # noqa: BLE001 - closing a client must not mask the flow
+                 pass
+-
+-    id_token = tokens.get("id_token")
+     if not id_token:
+-        raise HTTPException(
+-            status_code=status.HTTP_502_BAD_GATEWAY,
+-            detail="Google token response missing id_token",
+-        )
++        logger.warning("google_oauth_id_token_missing")
++        return {"error": "oauth_failed"}
+ 
+-    # 3. VERIFY the id_token signature via the existing verifier (injectable for tests).
++    # 2. VERIFY the id_token via the existing verifier (injectable for tests). The nonce binds it to this sign-in.
+     try:
+-        verified = verifier(id_token, settings)
++        verified = verifier(id_token, settings, expected_nonce=pending.nonce)
+         identity: GoogleIdentity = await verified if inspect.isawaitable(verified) else verified
+     except Exception as exc:
+         logger.warning("google_oauth_id_token_invalid", error_type=type(exc).__name__)
+-        raise HTTPException(
+-            status_code=status.HTTP_401_UNAUTHORIZED,
+-            detail="Google id_token verification failed",
+-        )
++        return {"error": "oauth_failed"}
+ 
+-    # 4. Link-or-create the local account.
++    # 3. Link-or-create the local account.
+     user = await _link_or_create_user(svc, identity)
+ 
+-    # 4b. Enforce the SAME account-status gate as password login: a SUSPENDED /
++    # 4. An account that may not sign in gets no code. /exchange asks again.
++    if not _sign_in_allowed(user, user.user_id):
++        return {"error": "account_unavailable"}
++
++    # 5. Hand the browser a one-time code. The flow keeps it apart from other codes in the same store.
++    one_time_code = secrets.token_urlsafe(32)
++    await code_store.put(
++        one_time_code, {"user_id": str(user.user_id), "amr": ["google"], "flow": _LOGIN_FLOW},
++        ttl_seconds=OAUTH_CODE_TTL_SECONDS,
++    )
++    logger.info("google_oauth_callback_succeeded", user_id=str(user.user_id))
++    return {"code": one_time_code}
++
++
++@oauth_router.post(
++    "/auth/oauth/google/exchange",
++    response_model=TokenResponse,
++    dependencies=[Depends(no_store)],
++    tags=["OAuth"],
++)
++async def google_oauth_exchange(request_data: OAuthExchangeRequest, request: Request) -> TokenResponse:
++    """Exchange the one-time code of the callback for the standard token pair, identical to password login.
++
++    The code works once, whatever the answer. The account is read again: it can have ended since the callback.
++    """
++    _require_oauth_settings(request)
++    svc = request.app.state.service
++    code_store = _store(svc, "oauth_code_store")
++
++    with identity_backend_or_503("google_exchange"), identity_backend("oauth_code_take"):
++        payload = await code_store.take(request_data.code)
++    if payload is None or payload.get("flow") != _LOGIN_FLOW:
++        logger.warning("google_oauth_code_refused", known_code=payload is not None)
++        raise HTTPException(
++            status_code=status.HTTP_400_BAD_REQUEST,
++            detail={"code": "INVALID_CODE", "message": "This code is invalid, used or expired. Sign in again."},
++        )
++    user_id = UUID(payload["user_id"])
++
++    # Enforce the SAME account-status gate as password login: a SUSPENDED /
+     # INACTIVE / locked account MUST NOT obtain tokens via the Google flow (authz
+     # bypass caught in Wave-5 adversarial verify). A Google-verified email already
+     # satisfies email-verification, so a residual "Email verification required" does
+     # not block here; suspension and lockout DO.
+-    _require_sign_in_allowed(user)
++    with identity_backend_or_503("google_exchange", user_id=user_id), identity_backend("account_read"):
++        user = await svc.user_repository.get_by_id(user_id)
++    if not _sign_in_allowed(user, user_id):
++        raise _account_unavailable()
+ 
+-    # 5. Issue the normal Solace tokens (mirror the password-login path).
+-    with identity_backend_or_503("google_login", user_id=user.user_id), identity_backend("session_create"):
++    # Issue the normal Solace tokens (mirror the password-login path).
++    with identity_backend_or_503("google_exchange", user_id=user_id), identity_backend("session_create"):
+         session = await svc.session_manager.create_session(
+             user=user,
+             ip_address=request.client.host if request.client else None,
+@@ -307,16 +581,15 @@ async def google_oauth_callback(request: Request, code: str, state: str) -> Toke
+     # As in password login: a deletion or a suspension that was stored before this session existed is seen here, and a
+     # deletion that is stored after this read ends this session too.
+     try:
+-        with identity_backend_or_503("google_login", user_id=user.user_id), identity_backend("account_recheck"):
+-            current = await svc.user_repository.get_by_id(user.user_id)
+-        if current is None:
+-            raise _account_deleted(user.user_id)
+-        _require_sign_in_allowed(current)
++        with identity_backend_or_503("google_exchange", user_id=user_id), identity_backend("account_recheck"):
++            current = await svc.user_repository.get_by_id(user_id)
++        if not _sign_in_allowed(current, user_id):
++            raise _account_unavailable()
+     except HTTPException:
+         try:
+             await svc.session_manager.revoke_session(session.session_id)  # no token names it yet
+         except Exception as exc:
+-            logger.error("login_session_revoke_failed", user_id=str(user.user_id), error_type=type(exc).__name__)
++            logger.error("login_session_revoke_failed", user_id=str(user_id), error_type=type(exc).__name__)
+         raise
+ 
+     token_pair = svc.jwt_service.generate_token_pair(
+@@ -324,11 +597,11 @@ async def google_oauth_callback(request: Request, code: str, state: str) -> Toke
+         email=user.email,
+         role=user.role.value,
+         session_id=session.session_id,
+-        amr=("google",),
++        amr=tuple(payload["amr"]),
+         not_after=svc.session_manager.ends_at(session),
+     )
+     try:
+-        request.app.state.service.increment_stat("logins")
++        svc.increment_stat("logins")
+     except Exception:  # stat counter is best-effort
+         pass
+ 
+@@ -341,28 +614,38 @@ async def google_oauth_callback(request: Request, code: str, state: str) -> Toke
+     )
+ 
+ 
+-def _not_permitted() -> HTTPException:
++def _redirect(url: str) -> RedirectResponse:
++    """A 302 whose URL holds a state or a code, so no cache may keep it."""
++    return RedirectResponse(url=url, status_code=status.HTTP_302_FOUND, headers={"Cache-Control": "no-store"})
++
++
++def _cookie_is_secure(settings: GoogleOAuthSettings) -> bool:
++    """A browser never sends a Secure cookie to a plain http callback (development, the E2E stack)."""
++    return urlsplit(settings.redirect_uri).scheme == "https"
++
++
++def _account_unavailable() -> HTTPException:
+     return HTTPException(
+-        status_code=status.HTTP_403_FORBIDDEN,
+-        detail="Account is not permitted to sign in",
++        status_code=status.HTTP_401_UNAUTHORIZED,
++        detail={"code": "ACCOUNT_UNAVAILABLE", "message": "This account cannot be used at the moment"},
+     )
+ 
+ 
+ def _account_deleted(user_id: UUID) -> HTTPException:
+     logger.warning("google_oauth_login_blocked", user_id=str(user_id), reason="Account has been deleted")
+-    return _not_permitted()
++    return HTTPException(
++        status_code=status.HTTP_403_FORBIDDEN,
++        detail="Account is not permitted to sign in",
++    )
+ 
+ 
+-def _require_sign_in_allowed(user: Any) -> None:
+-    """403 for an account that is suspended, inactive or locked."""
+-    can_login, login_error = user.can_login()
+-    if not can_login and login_error != "Email verification required":
+-        logger.warning(
+-            "google_oauth_login_blocked",
+-            user_id=str(user.user_id),
+-            reason=login_error,
+-        )
+-        raise _not_permitted()
++def _sign_in_allowed(user: Any | None, user_id: UUID) -> bool:
++    """False for an account that is gone, suspended, inactive or locked."""
++    can_login, login_error = user.can_login() if user is not None else (False, "Account not found")
++    if can_login or login_error == "Email verification required":
++        return True
++    logger.warning("google_oauth_login_blocked", user_id=str(user_id), reason=login_error)
++    return False
+ 
+ 
+ async def _link_or_create_user(svc: Any, identity: GoogleIdentity) -> Any:
+@@ -378,8 +661,8 @@ async def _link_or_create_user(svc: Any, identity: GoogleIdentity) -> Any:
+         # Consistency with the create branch: a Google-verified email satisfies the
+         # local email-verification requirement, so promote a still-unverified /
+         # PENDING_VERIFICATION local account to verified + ACTIVE. Account-status
+-        # enforcement (suspension / lockout) is NOT done here — the callback does it
+-        # via can_login() before issuing tokens.
++        # enforcement (suspension / lockout) is NOT done here — the callback and the
++        # exchange do it via can_login().
+         if identity.email_verified and not user.email_verified:
+             user = await _mark_email_verified(svc, user)
+         return user
+diff --git a/services/user-service/tests/identity_testkit.py b/services/user-service/tests/identity_testkit.py
+index 93d5b88..1fe8893 100644
+--- a/services/user-service/tests/identity_testkit.py
++++ b/services/user-service/tests/identity_testkit.py
+@@ -37,7 +37,7 @@ from src.domain.value_objects import AccountStatus, UserRole
+ from src.infrastructure.jwt_service import InMemoryTokenBlacklist, JWTConfig, JWTService
+ from src.infrastructure.oauth_google import GoogleIdentity, GoogleOAuthSettings
+ from src.infrastructure.password_service import PasswordConfig, PasswordService
+-from src.oauth import InMemoryOAuthStateStore
++from src.oauth import InMemoryOAuthStateStore, InMemoryOneTimeCodeStore, parse_allowed_origins
+ 
+ SECRET = "test_secret_key_for_pytest_only_not_for_production_use_minimum_32_chars"  # noqa: S105 - synthetic
+ PASSWORD = "Correct-Horse-9"  # noqa: S105 - synthetic
+@@ -85,7 +85,7 @@ def build_identity_state(**overrides: Any) -> IdentityTestState:
+         rotation_store=InMemoryRefreshRotationStore(),
+         failure_counter=failure_counter, step_up_guard=StepUpGuard(failure_counter, revoker),
+         oauth_settings=None, oauth_state_store=None, oauth_http_client_factory=None, oauth_id_token_verifier=None,
+-        oauth_jwks_cache=None,
++        oauth_jwks_cache=None, oauth_code_store=None, oauth_allowed_origins=None,
+     )
+     for name, value in overrides.items():
+         setattr(state, name, value)
+@@ -152,24 +152,37 @@ class _FakeGoogleHttpClient:
+ 
+ 
+ def enable_google_oauth(state: IdentityTestState, *, identity: GoogleIdentity,
+-                        settings: GoogleOAuthSettings | None = None) -> None:
++                        settings: GoogleOAuthSettings | None = None,
++                        allowed_origins: tuple[str, ...] = ("https://app.example",)) -> None:
+     """Turn Google sign-in on; every id_token verifies as ``identity``."""
+     state.oauth_settings = settings or GoogleOAuthSettings(
+         client_id="test-google-client-id", client_secret="test-google-client-secret",  # noqa: S106 - synthetic
+         redirect_uri=f"{BASE_URL}/api/v1/auth/oauth/google/callback",
+     )
+     state.oauth_state_store = InMemoryOAuthStateStore()
++    state.oauth_code_store = InMemoryOneTimeCodeStore()
++    state.oauth_allowed_origins = parse_allowed_origins(",".join(allowed_origins))
+     state.oauth_http_client_factory = _FakeGoogleHttpClient
+-    state.oauth_id_token_verifier = lambda id_token, oauth_settings: identity
++    state.oauth_id_token_verifier = lambda id_token, oauth_settings, *, expected_nonce: identity
+ 
+ 
+-async def google_round_trip(client: httpx.AsyncClient) -> httpx.Response:
+-    start = await client.get("/api/v1/auth/oauth/google/start")
++async def google_round_trip(client: httpx.AsyncClient, *,
++                            redirect_uri: str = "https://app.example/auth/done") -> httpx.Response:
++    """From /start to the callback's answer: a redirect to the app with a one-time code or an error."""
++    start = await client.get("/api/v1/auth/oauth/google/start", params={"redirect_uri": redirect_uri})
+     assert start.status_code == 302, start.text
+     state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
+     return await client.get("/api/v1/auth/oauth/google/callback", params={"code": "synthetic-code", "state": state})
+ 
+ 
++async def google_sign_in(client: httpx.AsyncClient) -> httpx.Response:
++    """The round trip and the exchange of its code; the answer holds the tokens."""
++    callback = await google_round_trip(client)
++    assert callback.status_code == 302, callback.text
++    code = parse_qs(urlparse(callback.headers["location"]).query)["code"][0]
++    return await client.post("/api/v1/auth/oauth/google/exchange", json={"code": code})
++
++
+ async def ticks_during(awaitable: Awaitable[Any]) -> tuple[Any, int]:
+     """Run `awaitable` while a 20 ms ticker counts how often the event loop was free."""
+     ticks = 0
 diff --git a/services/user-service/tests/test_mvp_104_oauth_code_handoff.py b/services/user-service/tests/test_mvp_104_oauth_code_handoff.py
 new file mode 100644
-index 0000000..4b36836
+index 0000000..7ee21af
 --- /dev/null
 +++ b/services/user-service/tests/test_mvp_104_oauth_code_handoff.py
-@@ -0,0 +1,752 @@
+@@ -0,0 +1,777 @@
 +"""MVP-104 / MVP-223: allow-listed 302 handoff with a one-time code; the callback must come from the same browser."""
 +from __future__ import annotations
 +
@@ -119,7 +1283,14 @@ index 0000000..4b36836
 +import httpx
 +import pytest
 +from fastapi import FastAPI
-+from identity_testkit import bearer, build_identity_app, claims, client_for, enable_google_oauth, seed_user
++from identity_testkit import (
++    bearer,
++    build_identity_app,
++    claims,
++    client_for,
++    enable_google_oauth,
++    seed_user,
++)
 +from runtime_fakes import fake_runtime
 +from structlog.testing import capture_logs
 +
@@ -191,6 +1362,21 @@ index 0000000..4b36836
 +    raise ConnectionError("synthetic-secret")
 +
 +
++class _TakingTurns:
++    """A Redis client that lets the other tasks run after every command, as a real connection does (fakeredis does not)."""
++
++    def __init__(self, client: Any) -> None:
++        self._client = client
++
++    def __getattr__(self, name: str) -> Any:
++        async def command(*args: Any, **kwargs: Any) -> Any:
++            answer = await getattr(self._client, name)(*args, **kwargs)
++            await asyncio.sleep(0)
++            return answer
++
++        return command
++
++
 +class _DownStore:
 +    put = pop = take = staticmethod(_down)
 +
@@ -234,7 +1420,8 @@ index 0000000..4b36836
 +
 +async def test_mvp_104_two_parallel_exchanges_of_one_code_give_one_session():
 +    app, state = _google_app()
-+    state.oauth_code_store = oauth_routes.RedisOneTimeCodeStore(fakeredis.aioredis.FakeRedis(decode_responses=True))
++    state.oauth_code_store = oauth_routes.RedisOneTimeCodeStore(
++        _TakingTurns(fakeredis.aioredis.FakeRedis(decode_responses=True)))
 +    async with client_for(app) as c:
 +        code = await _code(c)
 +        answers = await asyncio.gather(*(c.post(EXCHANGE, json={"code": code}) for _ in range(5)))
@@ -291,7 +1478,8 @@ index 0000000..4b36836
 +    "myapp://app.example/x", "//app.example/x", "/auth/done", "https:app.example/x", "https:///app.example/x",
 +    "https://evil.example\\@app.example/x", "https://app.example\\x", "https://app.example/x#frag", "https://app.example/x#",
 +    " https://app.example/x", "https://app.example/x\r\nSet-Cookie: a=b", "https://app.exa\tmple/x", "https://app.example/a b",
-+    "https://app.example/x\x00", "https://*.example/x", "https://app.example:99999/x", "https://app.example:x/x",
++    "https://app.example/x\x00", "https://app.example/x\x7f", "https://app.example/a\\b", "https://app.example/*",
++    "https://*.example/x", "https://app.example:99999/x", "https://app.example:x/x",
 +    "https://[::1/x",
 +]
 +
@@ -479,7 +1667,7 @@ index 0000000..4b36836
 +    """A browser would never send it back; development and the E2E stack have no TLS."""
 +    app, state = build_identity_app()
 +    enable_google_oauth(state, identity=IDENTITY, settings=GoogleOAuthSettings(
-+        client_id="c", client_secret="s", redirect_uri=f"http://localhost:8001{CALLBACK}"))  # noqa: S106 - synthetic
++        client_id="c", client_secret="s", redirect_uri=f"http://localhost:8001{CALLBACK}"))
 +    async with client_for(app, base_url="http://localhost:8001") as c:
 +        assert "secure" not in (await _start(c)).headers["set-cookie"].lower()
 +        assert "code" in _q((await _round_trip(c)).headers["location"])
@@ -737,7 +1925,7 @@ index 0000000..4b36836
 +
 +
 +async def test_mvp_104_redis_keeps_a_pending_authorization_for_one_use(redis):
-+    store = oauth_routes.RedisOAuthStateStore(redis)
++    store = oauth_routes.RedisOAuthStateStore(_TakingTurns(redis))
 +    await store.put("st", _pending(), ttl_seconds=600)
 +    [key] = await redis.keys("*")
 +    assert 590 < await redis.ttl(key) <= 600
@@ -746,7 +1934,8 @@ index 0000000..4b36836
 +
 +
 +async def test_mvp_104_redis_keeps_a_code_hashed_for_one_use_and_60_seconds(redis):
-+    store, payload = oauth_routes.RedisOneTimeCodeStore(redis), {"user_id": "u", "amr": ["google"], "flow": "login"}
++    store = oauth_routes.RedisOneTimeCodeStore(_TakingTurns(redis))
++    payload = {"user_id": "u", "amr": ["google"], "flow": "login"}
 +    await store.put("raw-code", payload)
 +    [key] = await redis.keys("*")
 +    key_text = key if isinstance(key, str) else key.decode()
@@ -855,3 +2044,574 @@ index 0000000..4b36836
 +        f"GOOGLE_OAUTH_{name}" for name in ("CLIENT_ID", "CLIENT_SECRET", "REDIRECT_URI", "ISSUER", "AUTHORIZE_URL",
 +                                            "TOKEN_URL", "JWKS_URL")}
 +    assert sorted(name for name in names if f"`{name}`" not in section) == []
+diff --git a/services/user-service/tests/test_mvp_210_argon2_off_loop.py b/services/user-service/tests/test_mvp_210_argon2_off_loop.py
+index 0a78084..b39ffab 100644
+--- a/services/user-service/tests/test_mvp_210_argon2_off_loop.py
++++ b/services/user-service/tests/test_mvp_210_argon2_off_loop.py
+@@ -17,7 +17,7 @@ from identity_testkit import (
+     build_identity_state,
+     client_for,
+     enable_google_oauth,
+-    google_round_trip,
++    google_sign_in,
+     login,
+     seed_user,
+     ticks_during,
+@@ -107,7 +107,7 @@ async def test_mvp_210_google_signup_hash_does_not_block_the_event_loop():
+     enable_google_oauth(state, identity=GoogleIdentity(provider_user_id="g-new", email="new@example.com",
+                                                        email_verified=True))
+     async with client_for(app) as c:
+-        response, ticks = await ticks_during(google_round_trip(c))
++        response, ticks = await ticks_during(google_sign_in(c))
+     assert response.status_code == 200, response.text
+     assert ticks >= 8
+     assert _off_loop(passwords) == ["hash"]
+diff --git a/services/user-service/tests/test_mvp_212_session_bound_refresh.py b/services/user-service/tests/test_mvp_212_session_bound_refresh.py
+index 1766d3c..a050ed9 100644
+--- a/services/user-service/tests/test_mvp_212_session_bound_refresh.py
++++ b/services/user-service/tests/test_mvp_212_session_bound_refresh.py
+@@ -20,7 +20,7 @@ from identity_testkit import (
+     claims,
+     client_for,
+     enable_google_oauth,
+-    google_round_trip,
++    google_sign_in,
+     login,
+     reauth_headers,
+     seed_user,
+@@ -263,7 +263,7 @@ async def test_mvp_212_google_tokens_carry_the_session_and_method():
+     enable_google_oauth(state, identity=GoogleIdentity(provider_user_id="g-1", email="new@example.com",
+                                                        email_verified=True))
+     async with client_for(app) as c:
+-        tokens = (await google_round_trip(c)).json()
++        tokens = (await google_sign_in(c)).json()
+         access = claims(tokens["access_token"])
+         assert (access["amr"], access["mfa"]) == (["google"], False)
+         assert await state.session_manager.validate_session(UUID(access["sid"]))
+@@ -381,7 +381,7 @@ async def test_mvp_212_a_failing_session_store_is_503_on_every_sign_in_route(mon
+             answers = [
+                 await c.post("/api/v1/auth/login", json={"email": "alice@example.com", "password": PASSWORD}),
+                 await c.post(REFRESH, json={"refresh_token": tokens["refresh_token"]}),
+-                await google_round_trip(c),
++                await google_sign_in(c),
+             ]
+     assert [_error(r) for r in answers] == [(503, "IDENTITY_BACKEND_UNAVAILABLE")] * 3
+     assert "synthetic-secret" not in repr(logs) + "".join(r.text for r in answers)
+@@ -616,7 +616,7 @@ async def test_mvp_212_a_replay_whose_family_revocation_failed_names_the_user_an
+ 
+ 
+ async def _google_app(monkeypatch, meanwhile):
+-    """``meanwhile(state, user_id)`` runs after the callback read the account and before its session exists."""
++    """``meanwhile(state, user_id)`` runs after the exchange read the account and before its session exists."""
+     app, state = build_identity_app()
+     user = await seed_user(state)
+     enable_google_oauth(state, identity=GoogleIdentity(provider_user_id="g-1", email="alice@example.com",
+@@ -645,8 +645,8 @@ async def _suspend(state, user_id) -> None:
+ async def test_mvp_212_a_google_sign_in_overtaken_by_the_end_of_the_account_is_refused(monkeypatch, meanwhile):
+     app, state, user = await _google_app(monkeypatch, meanwhile)
+     async with client_for(app) as c:
+-        r = await google_round_trip(c)
+-    assert r.status_code == 403 and "access_token" not in r.text
++        r = await google_sign_in(c)
++    assert _error(r) == (401, "ACCOUNT_UNAVAILABLE") and "access_token" not in r.text
+     assert await state.session_manager.get_user_sessions(user.user_id) == [] and "logins" not in state.stats
+ 
+ 
+@@ -656,7 +656,7 @@ async def test_mvp_212_a_google_sign_in_that_cannot_recheck_the_account_is_503(m
+ 
+     app, state, user = await _google_app(monkeypatch, _database_down)
+     async with client_for(app) as c:
+-        r = await google_round_trip(c)
++        r = await google_sign_in(c)
+     assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE") and "synthetic-secret" not in r.text
+     assert await state.session_manager.get_user_sessions(user.user_id) == []
+ 
+diff --git a/services/user-service/tests/test_mvp_214_absolute_session_limit.py b/services/user-service/tests/test_mvp_214_absolute_session_limit.py
+index c46b716..8c5b5b5 100644
+--- a/services/user-service/tests/test_mvp_214_absolute_session_limit.py
++++ b/services/user-service/tests/test_mvp_214_absolute_session_limit.py
+@@ -16,7 +16,7 @@ from identity_testkit import (
+     claims,
+     client_for,
+     enable_google_oauth,
+-    google_round_trip,
++    google_sign_in,
+     login,
+     seed_user,
+ )
+@@ -185,7 +185,7 @@ async def test_the_tokens_of_a_sign_in_end_with_the_session(how):
+     enable_google_oauth(state, identity=GoogleIdentity(provider_user_id="g-1", email="alice@example.com",
+                                                        email_verified=True))
+     async with client_for(app) as c:
+-        tokens = await login(c) if how == "password" else (await google_round_trip(c)).json()
++        tokens = await login(c) if how == "password" else (await google_sign_in(c)).json()
+     session = state.session_manager._sessions[_sid(tokens)]
+     assert claims(tokens["refresh_token"])["exp"] == int((session.created_at + timedelta(days=2)).timestamp())
+ 
+diff --git a/services/user-service/tests/test_mvp_215_lockout_state.py b/services/user-service/tests/test_mvp_215_lockout_state.py
+index 8d67c25..b5eb6dc 100644
+--- a/services/user-service/tests/test_mvp_215_lockout_state.py
++++ b/services/user-service/tests/test_mvp_215_lockout_state.py
+@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlparse
+ import pytest
+ from fastapi.testclient import TestClient
+ from fixtures import InMemoryUserPreferencesRepository, InMemoryUserRepository
+-from test_oauth_endpoints import _build_oauth_app, _stub_verifier_for
++from test_oauth_endpoints import HTTPS, START, _build_oauth_app, _stub_verifier_for
+ 
+ from src.domain.entities import User
+ from src.domain.service import UserService
+@@ -151,13 +151,13 @@ async def test_mvp_215_store_failures_during_an_active_lock_do_not_extend_it(use
+ async def test_mvp_219_google_callback_refuses_a_locked_pending_account():
+     email = "locked-pending@example.com"
+     app = _build_oauth_app(store=InMemoryOAuthStateStore(), verifier=_stub_verifier_for(email))
+-    with TestClient(app) as client:
++    with TestClient(app, base_url=HTTPS) as client:
+         # Verified but not yet active, so the callback does not activate the account.
+         await app.state.service.user_repository.save(_user(
+             email=email, status=AccountStatus.PENDING_VERIFICATION, login_attempts=5, locked_until=_future()))
+-        start = client.get("/api/v1/auth/oauth/google/start", follow_redirects=False)
++        start = client.get(START, follow_redirects=False)
+         state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
+         response = client.get("/api/v1/auth/oauth/google/callback", params={"code": "c-1", "state": state},
+                               follow_redirects=False)
+-    assert response.status_code == 403, response.text
+-    assert "access_token" not in response.json()
++    assert response.status_code == 302, response.text
++    assert response.headers["location"] == "https://app.example/auth/done?error=account_unavailable"
+diff --git a/services/user-service/tests/test_mvp_217_auth_contract_doc.py b/services/user-service/tests/test_mvp_217_auth_contract_doc.py
+index 81d0b26..f2a30bc 100644
+--- a/services/user-service/tests/test_mvp_217_auth_contract_doc.py
++++ b/services/user-service/tests/test_mvp_217_auth_contract_doc.py
+@@ -93,8 +93,8 @@ def test_the_page_promises_no_more_than_the_service_does():
+     assert "does not wait for any email" in register and "equally fast" not in register
+     assert "not delivered yet" in register  # international domains, until notification-service keeps the ASCII form
+     callback = _section("GET", "/api/v1/auth/oauth/google/callback")
+-    [bad_request] = [line for line in callback.splitlines() if "`BAD_REQUEST`" in line]
+-    assert "Start again" in bad_request and "do not retry" in bad_request
++    [failed] = [line for line in callback.splitlines() if "`oauth_failed`" in line]
++    assert "Start again" in failed and "do not retry" in failed
+ 
+ 
+ def test_the_claims_table_is_that_of_a_real_access_token():
+diff --git a/services/user-service/tests/test_mvp_222_google_jwks_cache.py b/services/user-service/tests/test_mvp_222_google_jwks_cache.py
+index 13d5b40..2f53143 100644
+--- a/services/user-service/tests/test_mvp_222_google_jwks_cache.py
++++ b/services/user-service/tests/test_mvp_222_google_jwks_cache.py
+@@ -2,6 +2,7 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import functools
+ import inspect
+ import json
+ import time
+@@ -34,10 +35,16 @@ from src.infrastructure.oauth_google import (
+     verify_id_token_async,
+ )
+ from src.main import ServiceState
+-from src.oauth import InMemoryOAuthStateStore, google_oauth_settings_from_env
++from src.oauth import (
++    InMemoryOAuthStateStore,
++    InMemoryOneTimeCodeStore,
++    google_oauth_settings_from_env,
++    parse_allowed_origins,
++)
+ 
+ ISSUER = "https://idp.test"
+ CALLBACK = "/api/v1/auth/oauth/google/callback"
++START = "/api/v1/auth/oauth/google/start?redirect_uri=https://app.example/done"
+ SETTINGS = GoogleOAuthSettings(client_id="client-1", client_secret="s",
+                                redirect_uri="https://auth.example/cb",
+                                issuer=ISSUER, jwks_url=f"{ISSUER}/jwks", token_url=f"{ISSUER}/token",
+@@ -399,7 +406,8 @@ def _set_env(monkeypatch, **endpoints: str) -> None:
+     for name in ENDPOINT_ENV:
+         monkeypatch.delenv(name, raising=False)
+     for name, value in {"GOOGLE_OAUTH_CLIENT_ID": "client-1", "GOOGLE_OAUTH_CLIENT_SECRET": "s",
+-                        "GOOGLE_OAUTH_REDIRECT_URI": f"https://auth.example{CALLBACK}", **endpoints}.items():
++                        "GOOGLE_OAUTH_REDIRECT_URI": f"https://auth.example{CALLBACK}",
++                        "OAUTH_ALLOWED_REDIRECT_ORIGINS": "https://app.example", **endpoints}.items():
+         monkeypatch.setenv(name, value)
+ 
+ 
+@@ -453,16 +461,17 @@ async def test_token_exchange_failure_never_logs_the_response_body():
+ 
+ 
+ class _StubIdP:
+-    """Token and key endpoint of an IdP behind one transport."""
++    """Token and key endpoint of an IdP behind one transport. ``nonce`` is that of the last /start."""
+ 
+-    def __init__(self, id_token: Callable[[], str] = _id_token) -> None:
++    def __init__(self, id_token: Callable[..., str] = _id_token) -> None:
+         self.id_token = id_token
++        self.nonce = ""
+         self.asked: list[str] = []
+ 
+     async def __call__(self, request: httpx.Request) -> httpx.Response:
+         self.asked.append(str(request.url))
+         if request.url.path == "/token":
+-            return httpx.Response(200, json={"id_token": self.id_token()})
++            return httpx.Response(200, json={"id_token": self.id_token(nonce=self.nonce)})
+         return httpx.Response(200, json={"keys": [JWK]}, headers={"Cache-Control": "max-age=3600"})
+ 
+     def client(self) -> httpx.AsyncClient:
+@@ -478,10 +487,18 @@ async def _start(*, environment: str = "test", redis: Any = None) -> ServiceStat
+     return app.state.service
+ 
+ 
+-async def _sign_in(client: httpx.AsyncClient) -> httpx.Response:
+-    start = await client.get("/api/v1/auth/oauth/google/start")
+-    state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
+-    return await client.get(CALLBACK, params={"code": "synthetic-code", "state": state})
++async def _sign_in(client: httpx.AsyncClient, idp: _StubIdP) -> httpx.Response:
++    start = await client.get(START)
++    query = parse_qs(urlsplit(start.headers["location"]).query)
++    idp.nonce = query["nonce"][0]
++    return await client.get(CALLBACK, params={"code": "synthetic-code", "state": query["state"][0]})
++
++
++def _answer(callback: httpx.Response) -> str:
++    """``code``, or the error, of the callback's redirect to the app."""
++    assert callback.status_code == 302, callback.text
++    [(name, [value])] = parse_qs(urlsplit(callback.headers["location"]).query).items()
++    return value if name == "error" else name
+ 
+ 
+ async def test_mvp_222_the_wired_service_signs_in_at_the_configured_idp_and_fetches_its_keys_once(monkeypatch):
+@@ -494,13 +511,12 @@ async def test_mvp_222_the_wired_service_signs_in_at_the_configured_idp_and_fetc
+ 
+     app, _state = build_identity_app(**{name: getattr(wired, name) for name in (
+         "oauth_settings", "oauth_state_store", "oauth_http_client_factory", "oauth_id_token_verifier",
+-        "oauth_jwks_cache")})
++        "oauth_jwks_cache", "oauth_code_store", "oauth_allowed_origins")})
+     async with client_for(app) as client:
+-        start = await client.get("/api/v1/auth/oauth/google/start")
++        start = await client.get(START)
+         assert start.headers["location"].startswith(f"{ISSUER}/authorize?")
+         for _ in range(2):
+-            response = await _sign_in(client)
+-            assert response.status_code == 200, response.text
++            assert _answer(await _sign_in(client, idp)) == "code"
+     assert idp.asked == [SETTINGS.token_url, SETTINGS.jwks_url, SETTINGS.token_url]
+ 
+     with pytest.raises(ValueError):  # the wired verifier takes the nonce from its caller
+@@ -515,7 +531,8 @@ async def test_mvp_222_without_google_sign_in_there_is_no_key_cache(monkeypatch)
+ def _oauth_app(idp: _StubIdP, **overrides: Any) -> FastAPI:
+     app, _state = build_identity_app(**{
+         "oauth_settings": SETTINGS, "oauth_state_store": InMemoryOAuthStateStore(),
+-        "oauth_http_client_factory": idp.client,
++        "oauth_http_client_factory": idp.client, "oauth_code_store": InMemoryOneTimeCodeStore(),
++        "oauth_allowed_origins": parse_allowed_origins("https://app.example"),
+         "oauth_jwks_cache": JWKSCache(SETTINGS.jwks_url, client_factory=idp.client), **overrides})
+     return app
+ 
+@@ -523,38 +540,39 @@ def _oauth_app(idp: _StubIdP, **overrides: Any) -> FastAPI:
+ async def test_mvp_222_the_callback_verifies_with_the_states_cache_when_no_verifier_is_set():
+     idp = _StubIdP()
+     async with client_for(_oauth_app(idp)) as client:
+-        assert (await _sign_in(client)).status_code == 200
+-        idp.id_token = lambda: _id_token(key=KEY_2)
+-        assert (await _sign_in(client)).status_code == 401
++        assert _answer(await _sign_in(client, idp)) == "code"
++        idp.id_token = functools.partial(_id_token, key=KEY_2)
++        assert _answer(await _sign_in(client, idp)) == "oauth_failed"
+ 
+ 
+ async def test_mvp_222_without_a_cache_the_callback_answers_503_and_keeps_the_state():
+     idp, store = _StubIdP(), InMemoryOAuthStateStore()
+     async with client_for(_oauth_app(idp, oauth_jwks_cache=None, oauth_state_store=store)) as client:
+-        response = await _sign_in(client)
++        response = await _sign_in(client, idp)
+     assert response.status_code == 503 and "IDENTITY_BACKEND_UNAVAILABLE" in response.text
+     assert idp.asked == [] and len(store) == 1
+ 
+ 
+-@pytest.mark.parametrize(("failing", "status", "event"), [
+-    ("oauth_http_client_factory", 502, "google_oauth_token_exchange_failed"),
+-    ("oauth_id_token_verifier", 401, "google_oauth_id_token_invalid"),
++@pytest.mark.parametrize(("failing", "error_type", "event"), [
++    ("oauth_http_client_factory", "ConnectError", "google_oauth_token_exchange_failed"),
++    ("oauth_id_token_verifier", "ValueError", "google_oauth_id_token_invalid"),
+ ])
+-async def test_mvp_222_a_refused_sign_in_logs_the_error_type_only(failing, status, event):
++async def test_mvp_222_a_refused_sign_in_logs_the_error_type_only(failing, error_type, event):
+     class _Client:
+         async def post(self, url: str, **kwargs: Any) -> httpx.Response:
+             raise httpx.ConnectError("synthetic-secret-xyz")
+ 
+-    async def verifier(id_token: str, settings: GoogleOAuthSettings) -> None:
++    async def verifier(id_token: str, settings: GoogleOAuthSettings, *, expected_nonce: str) -> None:
+         raise ValueError("synthetic-secret-xyz")
+ 
+     replacement = {"oauth_http_client_factory": _Client, "oauth_id_token_verifier": verifier}[failing]
+-    async with client_for(_oauth_app(_StubIdP(), **{failing: replacement})) as client:
++    idp = _StubIdP()
++    async with client_for(_oauth_app(idp, **{failing: replacement})) as client:
+         with structlog.testing.capture_logs() as logs:
+-            response = await _sign_in(client)
+-    assert response.status_code == status and "synthetic-secret-xyz" not in repr(logs) + response.text
++            response = await _sign_in(client, idp)
++    assert _answer(response) == "oauth_failed" and "synthetic-secret-xyz" not in repr(logs) + response.text
+     (entry,) = (e for e in logs if e["event"] == event)
+-    assert entry["error_type"] == {502: "ConnectError", 401: "ValueError"}[status]
++    assert entry["error_type"] == error_type
+ 
+ 
+ @pytest.mark.parametrize(("environment", "url", "warned"), [
+diff --git a/services/user-service/tests/test_mvp_229_reauth_and_account_deletion.py b/services/user-service/tests/test_mvp_229_reauth_and_account_deletion.py
+index 38554c5..2803af4 100644
+--- a/services/user-service/tests/test_mvp_229_reauth_and_account_deletion.py
++++ b/services/user-service/tests/test_mvp_229_reauth_and_account_deletion.py
+@@ -24,7 +24,7 @@ from identity_testkit import (
+     claims,
+     client_for,
+     enable_google_oauth,
+-    google_round_trip,
++    google_sign_in,
+     login,
+     reauth_headers,
+     seed_user,
+@@ -500,7 +500,7 @@ async def test_mvp_229_no_log_line_holds_the_password_or_a_token():
+ async def test_mvp_229_a_fresh_google_sign_in_can_delete_the_account():
+     app, state = await _google_app()
+     async with client_for(app) as c:
+-        tokens = (await google_round_trip(c)).json()
++        tokens = (await google_sign_in(c)).json()
+         ra = await c.post(REAUTH, headers=bearer(tokens["access_token"]), json={"purpose": "account_delete"})
+         assert ra.status_code == 200, ra.text
+         r = await c.delete(ME, headers={**bearer(tokens["access_token"]), "X-Reauth-Token": ra.json()["reauth_token"]})
+@@ -510,7 +510,7 @@ async def test_mvp_229_a_fresh_google_sign_in_can_delete_the_account():
+ async def test_mvp_229_an_older_google_sign_in_has_to_be_repeated_and_counts_as_no_failure():
+     app, state = await _google_app()
+     async with client_for(app) as c:
+-        tokens = (await google_round_trip(c)).json()
++        tokens = (await google_sign_in(c)).json()
+         await _age_session(state, tokens, 290)
+         assert (await c.post(REAUTH, headers=bearer(tokens["access_token"]), json={})).status_code == 200
+         await _age_session(state, tokens, 301)
+@@ -526,7 +526,7 @@ async def test_mvp_229_a_google_reauth_does_not_clear_the_wrong_passwords():
+     """Otherwise four guesses, one Google re-authentication and four more guesses would go on for five minutes."""
+     app, state = await _google_app()
+     async with client_for(app) as c:
+-        headers = bearer((await google_round_trip(c)).json()["access_token"])
++        headers = bearer((await google_sign_in(c)).json()["access_token"])
+         for _ in range(4):
+             assert _error(await c.post(REAUTH, headers=headers, json={"password": WRONG}))[1] == "INVALID_CREDENTIALS"
+         assert (await c.post(REAUTH, headers=headers, json={})).status_code == 200
+@@ -548,7 +548,7 @@ async def test_mvp_229_a_password_session_needs_its_password():
+ async def test_mvp_229_a_google_session_that_cannot_be_dated_gives_no_token(monkeypatch, outage, answer):
+     app, state = await _google_app()
+     async with client_for(app) as c:
+-        tokens = (await google_round_trip(c)).json()
++        tokens = (await google_sign_in(c)).json()
+         if outage:
+             monkeypatch.setattr(state.session_manager, "get_session", _down)
+         else:
+diff --git a/services/user-service/tests/test_oauth_endpoints.py b/services/user-service/tests/test_oauth_endpoints.py
+index 81f4ff4..d84a216 100644
+--- a/services/user-service/tests/test_oauth_endpoints.py
++++ b/services/user-service/tests/test_oauth_endpoints.py
+@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
+ from src.main import ServiceState
+ from src.api import router as api_router
+ from src.api_auth import auth_router
+-from src.oauth import InMemoryOAuthStateStore
++from src.oauth import InMemoryOAuthStateStore, InMemoryOneTimeCodeStore, parse_allowed_origins
+ from src.infrastructure.jwt_service import (
+     JWTService, JWTConfig, InMemoryTokenBlacklist,
+ )
+@@ -43,6 +43,18 @@ _TEST_SETTINGS = GoogleOAuthSettings(
+ )
+ 
+ 
++HTTPS = "https://testserver"  # the state cookie is Secure
++APP = "https://app.example/auth/done"
++START = f"/api/v1/auth/oauth/google/start?redirect_uri={APP}"
++
++
++def _exchange(client: TestClient, callback: Any) -> Any:
++    """Post the one-time code of the callback's redirect."""
++    assert callback.status_code == 302, callback.text
++    [code] = parse_qs(urlparse(callback.headers["location"]).query)["code"]
++    return client.post("/api/v1/auth/oauth/google/exchange", json={"code": code})
++
++
+ class _FakeTokenResponse:
+     status_code = 200
+     text = "{}"
+@@ -108,6 +120,8 @@ def _build_oauth_app(
+         # OAuth wiring (inert unless configured)
+         state.oauth_settings = _TEST_SETTINGS if configured else None
+         state.oauth_state_store = _store
++        state.oauth_code_store = InMemoryOneTimeCodeStore()
++        state.oauth_allowed_origins = parse_allowed_origins("https://app.example")
+         state.oauth_http_client_factory = lambda: _client
+         state.oauth_id_token_verifier = verifier or _stub_verifier_for("someone@example.com")
+ 
+@@ -128,13 +142,13 @@ def _build_oauth_app(
+ class TestConfigGate:
+     def test_start_returns_404_when_unconfigured(self) -> None:
+         app = _build_oauth_app(configured=False)
+-        with TestClient(app) as c:
+-            resp = c.get("/api/v1/auth/oauth/google/start", follow_redirects=False)
++        with TestClient(app, base_url=HTTPS) as c:
++            resp = c.get(START, follow_redirects=False)
+             assert resp.status_code == 404
+ 
+     def test_callback_returns_404_when_unconfigured(self) -> None:
+         app = _build_oauth_app(configured=False)
+-        with TestClient(app) as c:
++        with TestClient(app, base_url=HTTPS) as c:
+             resp = c.get(
+                 "/api/v1/auth/oauth/google/callback",
+                 params={"code": "x", "state": "y"},
+@@ -158,8 +172,8 @@ class TestProductionAppGate:
+         from src.main import create_app
+ 
+         app = create_app()
+-        with TestClient(app) as c:
+-            resp = c.get("/api/v1/auth/oauth/google/start", follow_redirects=False)
++        with TestClient(app, base_url=HTTPS) as c:
++            resp = c.get(START, follow_redirects=False)
+             assert resp.status_code == 404
+ 
+ 
+@@ -167,8 +181,8 @@ class TestStart:
+     def test_start_redirects_to_google_and_persists_state(self) -> None:
+         store = InMemoryOAuthStateStore()
+         app = _build_oauth_app(store=store)
+-        with TestClient(app) as c:
+-            resp = c.get("/api/v1/auth/oauth/google/start", follow_redirects=False)
++        with TestClient(app, base_url=HTTPS) as c:
++            resp = c.get(START, follow_redirects=False)
+             assert resp.status_code in (302, 307)
+             location = resp.headers["location"]
+             assert location.startswith(GOOGLE_AUTH_URL)
+@@ -178,14 +192,14 @@ class TestStart:
+             qs = parse_qs(urlparse(location).query)
+             state = qs["state"][0]
+             assert len(store) == 1
+-            verifier = store._entries[state][0]
++            verifier = store._entries[state][0].code_verifier
+             assert verifier and isinstance(verifier, str)
+ 
+ 
+ class TestCallback:
+     def test_callback_rejects_unknown_state(self) -> None:
+         app = _build_oauth_app()
+-        with TestClient(app) as c:
++        with TestClient(app, base_url=HTTPS) as c:
+             resp = c.get(
+                 "/api/v1/auth/oauth/google/callback",
+                 params={"code": "abc", "state": "never-issued"},
+@@ -201,9 +215,9 @@ class TestCallback:
+             http_client=client_obj,
+             verifier=_stub_verifier_for("newuser@example.com", sub="sub-new-1", name="New User"),
+         )
+-        with TestClient(app) as c:
++        with TestClient(app, base_url=HTTPS) as c:
+             # /start to obtain a valid persisted state
+-            start = c.get("/api/v1/auth/oauth/google/start", follow_redirects=False)
++            start = c.get(START, follow_redirects=False)
+             state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
+ 
+             resp = c.get(
+@@ -211,6 +225,8 @@ class TestCallback:
+                 params={"code": "auth-code-1", "state": state},
+                 follow_redirects=False,
+             )
++            assert "access_token" not in resp.text + resp.headers["location"]
++            resp = _exchange(c, resp)
+             assert resp.status_code == 200, resp.text
+             body = resp.json()
+             assert body["access_token"]
+@@ -243,7 +259,7 @@ class TestCallback:
+             store=store,
+             verifier=_stub_verifier_for("existing@example.com", sub="sub-existing"),
+         )
+-        with TestClient(app) as c:
++        with TestClient(app, base_url=HTTPS) as c:
+             svc_state = None
+             # Pre-create a user with the same email via the register endpoint
+             reg = c.post(
+@@ -256,13 +272,14 @@ class TestCallback:
+             )
+             assert reg.status_code == 202, reg.text
+ 
+-            start = c.get("/api/v1/auth/oauth/google/start", follow_redirects=False)
++            start = c.get(START, follow_redirects=False)
+             state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
+             resp = c.get(
+                 "/api/v1/auth/oauth/google/callback",
+                 params={"code": "code-2", "state": state},
+                 follow_redirects=False,
+             )
++            resp = _exchange(c, resp)
+             assert resp.status_code == 200, resp.text
+             assert resp.json()["access_token"]
+ 
+@@ -276,14 +293,14 @@ class TestCallback:
+     def test_callback_state_is_single_use(self) -> None:
+         store = InMemoryOAuthStateStore()
+         app = _build_oauth_app(store=store, verifier=_stub_verifier_for("oneuse@example.com"))
+-        with TestClient(app) as c:
+-            start = c.get("/api/v1/auth/oauth/google/start", follow_redirects=False)
++        with TestClient(app, base_url=HTTPS) as c:
++            start = c.get(START, follow_redirects=False)
+             state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
+             first = c.get(
+                 "/api/v1/auth/oauth/google/callback",
+                 params={"code": "c1", "state": state}, follow_redirects=False,
+             )
+-            assert first.status_code == 200
++            assert _exchange(c, first).status_code == 200
+             # replay of the same state must now fail (consumed)
+             replay = c.get(
+                 "/api/v1/auth/oauth/google/callback",
+@@ -299,7 +316,7 @@ class TestCallback:
+         from src.domain.entities import AccountStatus
+         store = InMemoryOAuthStateStore()
+         app = _build_oauth_app(store=store, verifier=_stub_verifier_for("susp@example.com"))
+-        with TestClient(app) as c:
++        with TestClient(app, base_url=HTTPS) as c:
+             reg = c.post("/api/v1/auth/register", json={
+                 "email": "susp@example.com", "password": "Password123", "display_name": "Susp"})
+             assert reg.status_code == 202, reg.text
+@@ -312,12 +329,13 @@ class TestCallback:
+                 await svc.user_repository.overwrite(u)
+             asyncio.get_event_loop().run_until_complete(_suspend())
+ 
+-            start = c.get("/api/v1/auth/oauth/google/start", follow_redirects=False)
++            start = c.get(START, follow_redirects=False)
+             state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
+             resp = c.get("/api/v1/auth/oauth/google/callback",
+                          params={"code": "c-susp", "state": state}, follow_redirects=False)
+-            assert resp.status_code == 403, resp.text
+-            assert "access_token" not in resp.json()
++            assert resp.status_code == 302, resp.text
++            assert resp.headers["location"] == f"{APP}?error=account_unavailable"
++            assert "access_token" not in resp.text
+ 
+     def test_callback_rejects_locked_account(self) -> None:
+         """Regression (Wave-5 verify): a locked-out local account must NOT obtain
+@@ -327,7 +345,7 @@ class TestCallback:
+         from src.domain.entities import AccountStatus
+         store = InMemoryOAuthStateStore()
+         app = _build_oauth_app(store=store, verifier=_stub_verifier_for("locked@example.com"))
+-        with TestClient(app) as c:
++        with TestClient(app, base_url=HTTPS) as c:
+             reg = c.post("/api/v1/auth/register", json={
+                 "email": "locked@example.com", "password": "Password123", "display_name": "Locked"})
+             assert reg.status_code == 202, reg.text
+@@ -341,8 +359,9 @@ class TestCallback:
+                 await svc.user_repository.overwrite(u)
+             asyncio.get_event_loop().run_until_complete(_lock())
+ 
+-            start = c.get("/api/v1/auth/oauth/google/start", follow_redirects=False)
++            start = c.get(START, follow_redirects=False)
+             state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
+             resp = c.get("/api/v1/auth/oauth/google/callback",
+                          params={"code": "c-lock", "state": state}, follow_redirects=False)
+-            assert resp.status_code == 403, resp.text
++            assert resp.status_code == 302, resp.text
++            assert resp.headers["location"] == f"{APP}?error=account_unavailable"

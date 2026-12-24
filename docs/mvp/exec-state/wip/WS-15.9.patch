@@ -1,3 +1,80 @@
+diff --git a/docs/mvp/exec-state/reports/WS-15.9-report.md b/docs/mvp/exec-state/reports/WS-15.9-report.md
+new file mode 100644
+index 0000000..b332c9c
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-15.9-report.md
+@@ -0,0 +1,71 @@
++# WS-15.9 report: durable treatment plans, CAS rebase on a missing key, risk recorded at session end (MVP-190, MVP-192, MVP-196)
++
++Base tree `cc01790cf70d02a87d3f40792a8ae97a0e00d410`; the head tree is `WS-15.9:head` in `snapshots.log`. Status: DONE_WITH_CONCERNS (see Concerns).
++
++## Files
++- `services/therapy_service/src/domain/service.py`: `_get_plan`, the cache of 1024 plans, the plan is stored before the session starts, the complete session record, an answer
++  for a session at risk without a plan, erasure drops this process's copies, `get_user_progress` lets `PHIDecryptError` through.
++- `services/therapy_service/src/infrastructure/redis_session_repository.py`: rebase to version 0 when the key is gone; the version is raised after `EXEC`; every save keeps the
++  stored risk and flags; an unknown stored risk level counts as HIGH.
++- New: `services/therapy_service/tests/test_mvp_190_durable_plans_and_risk.py` (40 cases), `tests/realinfra/therapy-service/test_mvp_096_end_session_real_pg.py` (4 cases).
++- Set-up only, assertions kept: `test_end_session_persistence.py` (its `MagicMock` unit of work has no awaitable plan repository; it now uses the memory one).
++- **Assertions changed**, because this task ends the behaviour that they pinned:
++  - `test_mvp_195_shared_lexicon_screen.py`, two tests: an ELEVATED turn without a plan is answered now, no longer `TREATMENT_PLAN_NOT_FOUND`. The NONE case still pins the failure.
++  - `test_mvp_201_crisis_reply_integrity.py::test_ws_15_6_two_writes_that_broke_together_leave_the_stored_version`: during `EXEC` the cached version is the stored one, not one more.
++
++## RED (base code)
++- New unit file: 37 failed, 2 passed. Causes: the turn after a restart fails; no plan row; the progress of a stored plan is not used; `SessionPersistConflict` on a lost key; a stored
++  CRITICAL overwritten with NONE; the version already 2 during `EXEC`; `current_risk` NONE and empty lists in the record. The two that passed are guards.
++- One case (`a_cached_plan_without_a_row...`) failed for a typo of mine in that run. Its RED is the mutation "end-no-missing-plan".
++- Real Postgres: 4 failed, among them `ForeignKeyViolationError ... therapy_sessions_treatment_plan_id_fkey`.
++
++## GREEN
++- New unit file 40 passed; `tests/realinfra/therapy-service` 33 passed (4 new, 29 of WS-15.3 and 15.8).
++- 44 mutations on a copy, all caught, unmutated control green before and after. The first run missed one (risk not normalized without a session store); the test was extended.
++
++## Regression
++| Suite | Result |
++|---|---|
++| services/therapy_service/tests | 827 passed, 1 xfailed (old), 1 failed: `test_danger_to_others_is_flagged` (known, lexicon closing batch) |
++| tests/contracts, tests/integration/test_therapy_flow.py | 18 passed |
++| tests/bootstrap/test_service_conformance.py -k therapy | 2 passed |
++| test_service_integration.py, test_phi_encryption_activation.py | 43 passed |
++| tests/build -k "lint or import" | 39 passed, 1 xfailed |
++| ruff | new files clean; the counts of the two source files are unchanged |
++
++## Behaviour
++| Turn (not HIGH or CRITICAL) | No plan row | Plan cannot be read, or the read passes the turn's deadline |
++|---|---|---|
++| session or message at ELEVATED or above | safety check-in, resources of the locale, `treatment_plan_unavailable` | the same |
++| no risk | `TREATMENT_PLAN_NOT_FOUND`, as before | 500 (an outage is not "not found") |
++
++HIGH and CRITICAL messages do not need a plan, as before. A cached plan needs no database read.
++
++## Rulings (proposed; the four of the readiness section are applied)
++1. Every save, and every load of a cached session, takes over the stored risk and flags also when the stored version is equal or lower - the rebase starts versions again, so another
++   worker's re-created session can have the same version and a higher risk, which would be overwritten - cost if wrong: a few lines; the risk only goes up.
++2. A session at risk without a plan gets the check-in and not the LLM - nothing of it depends on the plan - cost if wrong: a fixed text instead of an LLM reply.
++3. The plan read of a turn is bounded by the turn's deadline (WS-15.7) - otherwise a silent Postgres passes the 8 s of the hop - cost if wrong: one argument.
++4. `start_session` raises (500) when the id is cached for another user, until WS-15.14 gives the caller a new id - a new plan would replace that user's plan. On Postgres row level security
++   refuses the same case (tested) - cost if wrong: a 500 for a guessed id.
++5. `erase_user_data` also drops the user's live sessions and cached plans of this process, even after an incomplete erasure - with the rebase and readiness ruling 3 a later turn or session end would
++   write them back - cost if wrong: WS-15.13 replaces the helper.
++6. `summary` and `next_session_focus` stay empty when the caller asked for no summary - cost if wrong: two generic sentences are missing from the record.
++7. A stored session with no risk field at all also counts as HIGH - cost if wrong: one check-in too many.
++
++## Concerns
++1. A plan stored again at session end (readiness ruling 3) comes from the cached DTO: goals, PHQ-9 scores and dates of the lost row are gone. Reached only when the row was deleted elsewhere.
++2. A live session from before this change whose plan is neither stored nor cached cannot end on Postgres (500), until its key expires after 24 h.
++
++## Hand-offs
++1. **WS-15.13:** another worker (or a turn that is already running) can still write an erased session back, because a missing key is re-created, and store a cached plan again at session end. The marker has to cover
++   `save_session_cas_merge`, `_store_missing_plan` and the plan save in `start_session`. `TreatmentPlanner._plans` still keeps every new plan in memory without a bound. Replace `_drop_cached_user_data`.
++2. **WS-15.14:** replace the `PermissionError` in `start_session`.
++3. **WS-15.11:** `test_mvp_197_missing_plan_is_409` holds for a turn without risk only; at risk the route answers 200. `api.py` logs `error=str(e)`, and a database error can quote the row that `start_session` now writes.
++4. **WS-11.9:** one more reason in `degraded`: `treatment_plan_unavailable`.
++5. **WS-15.F1:** an ELEVATED turn whose session cannot be read and is not cached still ends in a 500 without resources.
++6. **WS-16.7:** apply rulings 1 and 5 with the same rebase in diagnosis.
++7. **WS-15.11 or 15.15:** `get_user_progress` still reports an empty history for errors other than `PHIDecryptError`, and logs their text.
++
++## Not verified
++- Two workers against a real Redis (fakeredis only), a full stack, an image build, `mypy`.
 diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
 index 6caeb2d..b53e437 100644
 --- a/services/therapy_service/src/domain/service.py
@@ -382,19 +459,22 @@ index 6caeb2d..b53e437 100644
                  logger.warning("progress_repository_query_failed", error=str(e))
  
 diff --git a/services/therapy_service/src/infrastructure/redis_session_repository.py b/services/therapy_service/src/infrastructure/redis_session_repository.py
-index b0b0927..480b890 100644
+index b0b0927..4b9cddb 100644
 --- a/services/therapy_service/src/infrastructure/redis_session_repository.py
 +++ b/services/therapy_service/src/infrastructure/redis_session_repository.py
-@@ -14,7 +14,7 @@ session state to this store on every mutation and reads-through on a cache miss
+@@ -14,8 +14,9 @@ session state to this store on every mutation and reads-through on a cache miss
       check under Redis ``WATCH`` → ``MULTI/EXEC``), and ``save_session_cas_merge``
       which, on a conflict, reloads the committed state, MERGES the load-bearing
       safety fields (:func:`merge_safety_fields` — union ``safety_flags``, monotonic
 -     ``current_risk``) and retries — so a concurrent write can never clobber a
-+     ``current_risk``) and retries (a key that is gone is re-created, MVP-192) — so a concurrent write can never clobber a
-      ``safety_flags``/``current_risk`` escalation (the clinically load-bearing race);
+-     ``safety_flags``/``current_risk`` escalation (the clinically load-bearing race);
++     ``current_risk``) and retries (a key that is gone is re-created, MVP-192) — so a
++     concurrent write can never clobber a ``safety_flags``/``current_risk`` escalation
++     (the clinically load-bearing race);
    2. ``SessionManager`` intentionally stays synchronous (its in-process dict is the
       per-request working copy → aliasing preserved); durability is driven from the
-@@ -32,6 +32,7 @@ Principles: Repository Pattern, Dependency Inversion
+      already-async orchestrator, which no-ops when no store is injected;
+@@ -32,6 +33,7 @@ Principles: Repository Pattern, Dependency Inversion
  from __future__ import annotations
  
  import json
@@ -402,7 +482,7 @@ index b0b0927..480b890 100644
  from datetime import datetime, timezone
  from typing import Any
  from uuid import UUID
-@@ -41,6 +42,7 @@ from pydantic import Field
+@@ -41,6 +43,7 @@ from pydantic import Field
  from pydantic_settings import BaseSettings, SettingsConfigDict
  
  from ..domain.models import SessionState
@@ -410,7 +490,7 @@ index b0b0927..480b890 100644
  from ..domain.session_manager import SessionRepository
  from ..schemas import (
      HomeworkDTO,
-@@ -119,7 +121,7 @@ def _dict_to_session(data: dict[str, Any]) -> SessionState:
+@@ -119,7 +122,7 @@ def _dict_to_session(data: dict[str, Any]) -> SessionState:
          homework_assigned=[HomeworkDTO(**h) for h in data.get("homework_assigned", [])],
          messages=data.get("messages", []),
          phase_history=data.get("phase_history", []),
@@ -419,7 +499,7 @@ index b0b0927..480b890 100644
          safety_flags=data.get("safety_flags", []),
          engagement_score=data.get("engagement_score", 0.0),
          session_rating=data.get("session_rating"),
-@@ -144,8 +146,9 @@ _RISK_ORDER: dict[str, int] = {
+@@ -144,8 +147,9 @@ _RISK_ORDER: dict[str, int] = {
  
  def max_risk(a: RiskLevel, b: RiskLevel) -> RiskLevel:
      """Return the higher of two risk levels — in-session escalation is monotonic,
@@ -431,7 +511,7 @@ index b0b0927..480b890 100644
  
  
  def merge_safety_fields(target: SessionState, committed: SessionState) -> None:
-@@ -225,6 +228,10 @@ class RedisSessionRepository(SessionRepository):
+@@ -225,6 +229,10 @@ class RedisSessionRepository(SessionRepository):
          load-bearing safety fields (:func:`merge_safety_fields`), and retry. A new
          session (key absent, base version 0) commits under the same WATCH and
          increments the per-user counter exactly once.
@@ -442,7 +522,7 @@ index b0b0927..480b890 100644
          """
          if not self._initialized or self._client is None:
              raise RuntimeError("therapy session redis not initialized; cannot CAS-save")
-@@ -240,13 +247,15 @@ class RedisSessionRepository(SessionRepository):
+@@ -240,13 +248,15 @@ class RedisSessionRepository(SessionRepository):
              try:
                  await pipe.watch(key)
                  existing = await pipe.get(key)
@@ -463,7 +543,7 @@ index b0b0927..480b890 100644
                  pipe.multi()
                  pipe.set(key, payload, ex=ttl)
                  pipe.sadd(index_key, str(session.session_id))
-@@ -255,13 +264,13 @@ class RedisSessionRepository(SessionRepository):
+@@ -255,13 +265,13 @@ class RedisSessionRepository(SessionRepository):
                      pipe.incr(count_key)
                      pipe.expire(count_key, ttl)
                  await pipe.execute()  # WatchError if `key` changed between watch and exec
@@ -478,7 +558,7 @@ index b0b0927..480b890 100644
                  logger.info("therapy_session_cas_conflict", session_id=str(session.session_id))
                  return False
  
-@@ -275,14 +284,18 @@ class RedisSessionRepository(SessionRepository):
+@@ -275,14 +285,18 @@ class RedisSessionRepository(SessionRepository):
          (:func:`merge_safety_fields` — union ``safety_flags``, keep the higher
          ``current_risk``), rebases onto the committed version, and retries. Only the
          safety fields are merged; other fields remain last-writer-wins (the
@@ -531,10 +611,10 @@ index 3647cd1..7bc7d9d 100644
      orchestrator = TherapyOrchestrator(
 diff --git a/services/therapy_service/tests/test_mvp_190_durable_plans_and_risk.py b/services/therapy_service/tests/test_mvp_190_durable_plans_and_risk.py
 new file mode 100644
-index 0000000..bdf36df
+index 0000000..25728f7
 --- /dev/null
 +++ b/services/therapy_service/tests/test_mvp_190_durable_plans_and_risk.py
-@@ -0,0 +1,529 @@
+@@ -0,0 +1,533 @@
 +"""MVP-190 / MVP-192 / MVP-196: plans survive restarts, CAS re-creates an expired key, and session end records the risk."""
 +from __future__ import annotations
 +
@@ -818,8 +898,11 @@ index 0000000..bdf36df
 +    began = time.monotonic()
 +    result = await asyncio.wait_for(orch.process_message(sid, uid, ELEVATED_TEXT, []), timeout=5)
 +    assert _is_checkin(result) and time.monotonic() - began < 3
++    orch, uid, sid, _ = await _without_plan("hanging", settings=settings)
++    began = time.monotonic()
 +    with pytest.raises(TimeoutError):
-+        await asyncio.wait_for(orch.process_message(sid, uid, NORMAL.upper(), []), timeout=5)
++        await asyncio.wait_for(orch.process_message(sid, uid, NORMAL, []), timeout=5)
++    assert time.monotonic() - began < 3
 +
 +
 +# ---- MVP-192: the compare-and-set write ----
@@ -941,9 +1024,9 @@ index 0000000..bdf36df
 +    assert saved.safety_flags and set(saved.safety_flags) <= CATEGORIES
 +
 +
-+async def _ended(generate_summary: bool = True, **state) -> tuple[TherapySessionEntity, object]:
++async def _ended(generate_summary: bool = True, orchestrator: dict | None = None, **state) -> tuple[TherapySessionEntity, object]:
 +    uow, uid = create_unit_of_work("memory"), uuid4()
-+    orch = _orch(uow, fakeredis.FakeServer())
++    orch = _orch(uow, fakeredis.FakeServer(), **(orchestrator or {}))
 +    start = await orch.start_session(uid, uuid4(), {})
 +    session = orch._session_manager.get_session(start.session_id)
 +    for name, value in state.items():
@@ -974,8 +1057,9 @@ index 0000000..bdf36df
 +    assert saved.safety_flags == ["self_harm"] and saved.current_risk == RiskLevel.CRITICAL
 +
 +
-+async def test_mvp_196_an_unknown_risk_is_recorded_as_high() -> None:
-+    saved, _ = await _ended(current_risk="SEVERE?")
++@pytest.mark.parametrize("orchestrator", [{}, {"session_store": None}], ids=["store", "no-store"])
++async def test_mvp_196_an_unknown_risk_is_recorded_as_high(orchestrator) -> None:
++    saved, _ = await _ended(orchestrator=orchestrator, current_risk="SEVERE?")
 +    assert saved.current_risk is RiskLevel.HIGH
 +
 +

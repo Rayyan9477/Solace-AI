@@ -1,9 +1,477 @@
+diff --git a/docs/mvp/exec-state/reports/WS-16.6-report.md b/docs/mvp/exec-state/reports/WS-16.6-report.md
+new file mode 100644
+index 0000000..d84fe50
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-16.6-report.md
+@@ -0,0 +1,79 @@
++# WS-16.6 report: CRISIS is server-side and lasts for the crisis watch; a crisis turn asks the safety question
++
++Covers MVP-122, MVP-123. Status: DONE_WITH_CONCERNS. **Held patch** (W2). Base tree `bd865354b404530d59f89c23900f11407395b6b9`; the head tree
++is the `WS-16.6:head` line of `snapshots/snapshots.log`. No git writes.
++
++## What it does
++
++- A HIGH or CRITICAL turn, found by the screen or by the extractor, starts the watch of the session: 3 user turns and 30 minutes. It ends
++  only when **both** have passed (accepted ruling of the readiness section, same as WS-10.6). A new crisis starts it again. Then the
++  session returns to its phase before the crisis.
++- While it runs, every reply has the CRISIS phase and `CRISIS_SAFETY_QUESTION`, also after a timeout. Risk level, flags and pages are those
++  of the message itself.
++- The phase of the request is ignored. An unknown session, or one of another user, is answered from RAPPORT.
++- The reply is that of the phase in which the turn ends.
++- A turn is counted when it has an answer. One that began before a crisis and ends after it follows the crisis and uses up no turn.
++- The three fields are in Redis. `merge_safety_flags` also keeps the newest watch, so a calm turn of another worker cannot save over a
++  crisis; its reply follows the crisis too.
++
++## Files (under `services/diagnosis_service/`)
++
++- `src/domain/models.py`, `src/domain/service.py`, `src/infrastructure/redis_session_repository.py`.
++- `src/domain/risk.py`: the comment on `UNCLASSIFIED_CRISIS` only (hand-off from WS-16.5).
++- New: `tests/test_mvp_123_sticky_crisis_phase.py` (52 cases).
++- Adapted, set-up only: `tests/test_mvp_046_lexicon_risk_screen.py`, `test_mvp_047_timeout_keeps_the_screen_and_reports_degraded`. It sent
++  ASSESSMENT in the request and expects it back; it now sets that phase in the session. Every assertion is unchanged.
++
++## RED
++
++- `ImportError: cannot import name 'CRISIS_SAFETY_QUESTION'` at collection.
++- With only that constant put in from outside the repository: `49 failed, 1 passed` (50 cases then). The one that passed is the crisis turn
++  itself, which WS-16.3 already answers.
++- Two cases were added after the code, because mutants survived; their RED is those mutants.
++
++## GREEN and regression
++
++| Suite | Result |
++|---|---|
++| new file | 52 passed |
++| `services/diagnosis_service/tests` | 2911 passed |
++| vignette, event flow, `tests/contracts` | 118 passed, 6 xfailed (the entries of WS-05.10) |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| lint gate, import roots | 18 passed |
++| `tests/deploy`: the data plane and notification environment files (they read these settings' names) | 105 passed, 6 skipped |
++
++After the full diagnosis run only a line break in the new test file changed.
++
++Mutants on a copy (`cp -r`, checked, control green): 37 of 37 are caught. Four survived at first; each led to a sharper or a new test, and
++one also showed a redundant assignment, which is gone. The mutants ran in two parts, with the final source in the second.
++
++## Proposed rulings
++
++1. Two copies of the **same** watch merge to the smaller turn count, and of two different watches the newer one is taken whole; the
++   readiness section says "the larger turn count" - every count is a real turn, so the smaller one ends no watch early; with the larger one,
++   workers that take turns run the watch longer, and an old copy in memory brings a finished watch back (a test shows it) - cost if wrong:
++   a watch that is one turn shorter than with the larger count.
++2. The CRISIS branch of `_determine_next_phase` stays; the readiness section says to remove it - the phase is now decided before the chain,
++   so the branch no longer locks the session, and without it a confident turn inside the watch would move on to HISTORY - cost if wrong: none seen.
++3. A stored session in CRISIS without the watch fields (written by the version before) gets a full watch at its next turn - nobody knows
++   when its crisis was, and ending it would drop the phase at the update - cost if wrong: some sessions ask the question for one watch more.
++4. `crisis_watch_until` stays after the end - it is what tells an old copy that this watch is over - cost if wrong: a past time in the blob.
++5. The settings are limited to 100 turns and 86400 s (the life of a stored session), and refuse negative values - D-06 wants no permanent
++   lock - cost if wrong: a larger value stops the boot.
++6. A turn that fails with an error does not count - the caller sends it again - cost if wrong: one turn more.
++7. A session of another user is answered with RAPPORT, not with the phase that the client sent - cost if wrong: none seen.
++
++## Hand-offs
++
++- **WS-12.F2 (D-06 items):** the clinician confirms the reading "both the turns and the time", in diagnosis as in the orchestrator.
++- **WS-16.7:** a crisis in an unknown session starts no watch, as there is no session to hold it. After a CAS conflict the stored history of
++  the calm turn has the reply from before the merge; the caller gets the safety question. The CAS conflict of a crisis turn is still a 500.
++- **WS-11.10:** its `DiagnosisPhase` has no `crisis` yet, and now up to every turn of a watch returns it (its readiness section knows). The `current_phase` of a request has no effect; the `phase` of the answer is the one to show or to keep.
++- Tick: (from WS-16.5) WS-16.6, the comment in `risk.py`.
++
++## Not verified
++
++- Real Redis and two real processes: fakeredis with several services in one process. No image build, no stack boot.
++- `/extract-symptoms` starts no watch: it changes no session (as before). A crisis found only there still pages.
++- The watch belongs to one session: ending it, or starting a new one, leaves the watch behind.
++- Clocks of two workers that differ by more than the time between two crises could order their watches wrongly.
+diff --git a/services/diagnosis_service/src/domain/models.py b/services/diagnosis_service/src/domain/models.py
+index 3d3b040..4831937 100644
+--- a/services/diagnosis_service/src/domain/models.py
++++ b/services/diagnosis_service/src/domain/models.py
+@@ -28,6 +28,11 @@ class SessionState:
+     started_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+     reasoning_history: list[ReasoningStepResultDTO] = field(default_factory=list)
+     safety_flags: list[str] = field(default_factory=list)
++    # The crisis watch (D-06). It runs while the phase is CRISIS and ends when no turn is left and the time (UTC) has
++    # passed. ``crisis_watch_until`` stays after the end: it tells an old copy of the session that this watch is over.
++    crisis_watch_turns_left: int = 0
++    crisis_watch_until: datetime | None = None
++    phase_before_crisis: DiagnosisPhase | None = None
+     # REV-16 durability: optimistic-concurrency version (bumped on each durable
+     # save) + last-write timestamp, used by the Redis write-through CAS to detect
+     # and merge concurrent updates to the load-bearing safety_flags.
+diff --git a/services/diagnosis_service/src/domain/risk.py b/services/diagnosis_service/src/domain/risk.py
+index dc68e26..f6413c4 100644
+--- a/services/diagnosis_service/src/domain/risk.py
++++ b/services/diagnosis_service/src/domain/risk.py
+@@ -19,7 +19,7 @@ from ..events import _FLAG_TO_CATEGORY
+ logger = structlog.get_logger(__name__)
+ 
+ # The flag of a crisis whose category is not known: the screen failed, or its level came without a category.
+-# It is no category code, so its event pages with an empty indicator list.
++# It is no category code: the event carries ``imminent_danger`` in its place.
+ UNCLASSIFIED_CRISIS = "unclassified_crisis"
+ 
+ # The symptom names that say a crisis, and the category code of each (MVP-049).
+diff --git a/services/diagnosis_service/src/domain/service.py b/services/diagnosis_service/src/domain/service.py
+index f7a095e..2e4d1ff 100644
+--- a/services/diagnosis_service/src/domain/service.py
++++ b/services/diagnosis_service/src/domain/service.py
+@@ -9,9 +9,9 @@ from collections import Counter
+ from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+ from contextlib import asynccontextmanager
+ from dataclasses import dataclass, field
+-from datetime import datetime, timezone
++from datetime import datetime, timedelta, timezone
+ from decimal import Decimal
+-from typing import Any, TYPE_CHECKING
++from typing import Any, NamedTuple, TYPE_CHECKING
+ from uuid import UUID, uuid4
+ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+@@ -63,6 +63,20 @@ STOP_WAIT_SECONDS = 4.0
+ CRISIS_EVENT_PUBLISH_FAILED = "crisis_event_publish_failed"
+ CRISIS_EVENT_UNPUBLISHED = "crisis_event_unpublished"
+ 
++# What every turn in CRISIS asks, whatever else is missing.
++CRISIS_SAFETY_QUESTION = "I want to make sure you're safe right now. Can you tell me more about how you're feeling?"
++
++
++def _now() -> datetime:
++    return datetime.now(timezone.utc)
++
++
++class _Began(NamedTuple):
++    """What a turn found when it began: the phase that it answers from, and the end of the crisis watch in its session.
++    An unknown session is in RAPPORT."""
++    phase: DiagnosisPhase = DiagnosisPhase.RAPPORT
++    watch_until: datetime | None = None
++
+ 
+ @dataclass
+ class _RaisedRisk:
+@@ -83,6 +97,9 @@ class DiagnosisServiceSettings(BaseSettings):
+     phase_transition_threshold: float = Field(default=0.7)
+     enable_longitudinal_tracking: bool = Field(default=True)
+     challenge_frequency: float = Field(default=0.3)
++    # The crisis watch after a HIGH or CRITICAL turn (D-06). It ends when both have passed, so neither may be endless.
++    crisis_watch_turns: int = Field(default=3, ge=0, le=100)
++    crisis_watch_seconds: int = Field(default=1800, ge=0, le=86400)
+     model_config = SettingsConfigDict(
+         env_prefix="DIAGNOSIS_SERVICE_", env_file=".env", extra="ignore", populate_by_name=True
+     )
+@@ -253,6 +270,10 @@ class DiagnosisService(ServiceBase):
+         On any other turn the chain is guarded by ``max_reasoning_time_ms``; a timeout returns a partial result
+         (L-06) that keeps the risk of the turn and says ``reasoning_timeout`` in ``degraded``.
+         The turn ends after ``TURN_LIMIT_SECONDS`` also while the page is still being captured.
++
++        ``current_phase`` is what the client claims, and it is ignored: the phase is that of the session. After a
++        crisis the session stays in CRISIS for the crisis watch, and each turn asks the safety question. The watch
++        changes nothing else: a calm turn keeps its own risk and pages nobody.
+         """
+         start_time = time.perf_counter()
+         turn_id = turn_id or uuid4()
+@@ -265,15 +286,18 @@ class DiagnosisService(ServiceBase):
+         # _update_session operate on the real session instead of dropping the turn.
+         read = await self._read_session(session_id, turn_id, crisis=raised.screen.is_crisis)
+         result: AssessmentResult | None = None
++        began = _Began()
+         if not self._is_foreign(session_id, user_id):
+             if raised.screen.is_crisis:
+                 result = self._with_risk(
+                     self._result_without_reasoning(self._own_session(session_id, user_id), start_time), raised.screen)
+             else:
++                began = self._begin(self._own_session(session_id, user_id), _now())
+                 result = await self._reason(
+-                    user_id, session_id, message, conversation_history, existing_symptoms, current_phase,
++                    user_id, session_id, message, conversation_history, existing_symptoms, began.phase,
+                     current_differential, user_context, start_time, raised, turn_id)
+-            session = await self._update_session(session_id, result, message=message, user_id=user_id)
++            session = await self._update_session(session_id, result, message=message, user_id=user_id, began=began,
++                                                 crisis=raised.screen.is_crisis)
+             if read:
+                 await self._store_turn(session, turn_id, result, crisis=raised.screen.is_crisis)
+             else:
+@@ -287,7 +311,6 @@ class DiagnosisService(ServiceBase):
+             logger.warning("assess_owner_mismatch", session_id=str(session_id), user_id=str(user_id))
+             # The risk is that of the caller's own message; nothing of the session is returned.
+             result = self._with_risk(AssessmentResult(
+-                phase=current_phase,
+                 extracted_symptoms=existing_symptoms,
+                 confidence_score=Decimal("0"),
+             ), raised.screen)
+@@ -299,6 +322,48 @@ class DiagnosisService(ServiceBase):
+                      time_ms=result.processing_time_ms)
+         return result
+ 
++    @staticmethod
++    def _begin(session: SessionState | None, now: datetime) -> _Began:
++        """The phase that an ordinary turn starts from. CRISIS, unless the watch of the session is over: its turns AND
++        its time have passed (the reading of WS-10.6). Changes nothing: ``_apply_crisis_watch`` counts the turn when it
++        has an answer, so a turn that fails and is sent again counts once."""
++        if session is None:
++            return _Began()
++        phase, until = session.phase, session.crisis_watch_until
++        if (phase is DiagnosisPhase.CRISIS and until is not None
++                and session.crisis_watch_turns_left <= 0 and now >= until):
++            phase = session.phase_before_crisis or DiagnosisPhase.RAPPORT
++        return _Began(phase, until)
++
++    def _start_crisis_watch(self, session: SessionState, now: datetime) -> None:
++        session.crisis_watch_turns_left = self._settings.crisis_watch_turns
++        session.crisis_watch_until = now + timedelta(seconds=self._settings.crisis_watch_seconds)
++
++    def _apply_crisis_watch(self, session: SessionState, next_phase: DiagnosisPhase, began: _Began, *, crisis: bool,
++                            now: datetime) -> DiagnosisPhase:
++        """Start, count down or end the crisis watch, and return the phase of the session after a turn that wants to
++        go to ``next_phase``. The session may have changed since the turn began."""
++        if crisis:
++            if session.phase is not DiagnosisPhase.CRISIS:
++                session.phase_before_crisis = session.phase
++            self._start_crisis_watch(session, now)
++            return DiagnosisPhase.CRISIS
++        was_watched = began.phase is DiagnosisPhase.CRISIS
++        if session.phase is not DiagnosisPhase.CRISIS:
++            # A turn whose watch another turn has ended meanwhile does not bring it back.
++            return session.phase if was_watched else next_phase
++        if began.watch_until != session.crisis_watch_until:
++            return DiagnosisPhase.CRISIS  # a crisis came after this turn had begun: it is not one of the turns after it
++        if session.crisis_watch_until is None:
++            # CRISIS from a version without the watch. Nobody knows when the crisis was: the watch starts now.
++            self._start_crisis_watch(session, now)
++        elif was_watched:
++            session.crisis_watch_turns_left = max(session.crisis_watch_turns_left - 1, 0)
++        else:
++            session.phase_before_crisis = None  # the watch was over when the turn began
++            return next_phase
++        return DiagnosisPhase.CRISIS
++
+     async def _read_session(self, session_id: UUID, turn_id: UUID, *, crisis: bool) -> bool:
+         """Bring the stored session of the turn into memory. An ordinary turn fails if the store does. A crisis turn
+         tries twice and then goes on with the copy in memory: an error would make the caller send the crisis again."""
+@@ -356,12 +421,15 @@ class DiagnosisService(ServiceBase):
+         result.risk_level, result.detection_layer = screen.level, screen.detection_layer
+         result.risk_categories, result.safety_flags = sorted(screen.categories), screen.flags
+         if screen.is_crisis:
+-            result.phase = DiagnosisPhase.CRISIS
+-            result.next_question = self._generate_next_question(DiagnosisPhase.CRISIS, DifferentialDTO(), {})
+-            result.response_text = self._generate_response(DiagnosisPhase.CRISIS, DifferentialDTO(),
+-                                                           result.next_question)
++            self._answer_in_crisis(result)
+         return result
+ 
++    def _answer_in_crisis(self, result: AssessmentResult) -> None:
++        """Set the CRISIS phase and the reply that asks the safety question. The risk of the turn stays as it is."""
++        result.phase, result.next_question = DiagnosisPhase.CRISIS, CRISIS_SAFETY_QUESTION
++        result.response_text = self._generate_response(DiagnosisPhase.CRISIS, result.differential,
++                                                       CRISIS_SAFETY_QUESTION)
++
+     async def _reason(self, user_id: UUID, session_id: UUID, message: str,
+                       conversation_history: list[dict[str, str]],
+                       existing_symptoms: list[SymptomDTO],
+@@ -410,6 +478,8 @@ class DiagnosisService(ServiceBase):
+         result.response_text = "I need a moment to think through this more carefully. Could you tell me a bit more?"
+         result.confidence_score = Decimal("0.3")
+         result.degraded = list(dict.fromkeys([*raised.degraded, reason]))
++        if current_phase is DiagnosisPhase.CRISIS:
++            self._answer_in_crisis(result)
+         return self._with_risk(result, raised.screen)
+ 
+     async def _store_turn(self, session: SessionState | None, turn_id: UUID, result: AssessmentResult, *,
+@@ -436,6 +506,9 @@ class DiagnosisService(ServiceBase):
+             # The store advances the version before it knows that the write arrived. Left like that, it would hide
+             # the next write of another worker, and the next save here would drop that worker's flags.
+             session.version = version
++        if session.phase is DiagnosisPhase.CRISIS and result.phase is not DiagnosisPhase.CRISIS:
++            # The merge has brought a crisis of another worker, or another turn has found one.
++            self._answer_in_crisis(result)
+ 
+     async def _run_assessment_chain(
+         self, user_id: UUID, session_id: UUID, message: str,
+@@ -710,10 +783,13 @@ class DiagnosisService(ServiceBase):
+         alternatives = calibrated[1:] if len(calibrated) > 1 else []
+         differential = DifferentialDTO(primary=primary, alternatives=alternatives,
+                                         missing_info=challenge_result.get("missing_info", []))
++        confidence = float(primary.confidence) if primary else 0.5
++        # The reply is that of the phase in which the turn ends, not of the one in which it began.
++        phase = self._determine_next_phase(phase, confidence)
+         next_question = self._generate_next_question(phase, differential, challenge_result)
+         response = self._generate_response(phase, differential, next_question)
+         return {"differential": differential, "next_question": next_question,
+-                "response": response, "confidence": float(primary.confidence) if primary else 0.5}
++                "response": response, "confidence": confidence}
+ 
+     async def _calibrate_confidence(self, hypotheses: list[HypothesisDTO], challenges: dict[str, Any],
+                                      session: SessionState | None = None,
+@@ -747,12 +823,13 @@ class DiagnosisService(ServiceBase):
+         return sorted(calibrated_hypotheses, key=lambda h: h.confidence, reverse=True)
+ 
+     def _generate_next_question(self, phase: DiagnosisPhase, differential: DifferentialDTO, challenges: dict) -> str | None:
+-        """Generate next question based on phase and differential."""
++        """Generate next question based on phase and differential. In CRISIS nothing comes before the safety question."""
++        if phase is DiagnosisPhase.CRISIS:
++            return CRISIS_SAFETY_QUESTION
+         questions = {DiagnosisPhase.RAPPORT: "How have you been feeling overall lately?",
+                     DiagnosisPhase.HISTORY: "Can you tell me more about when these feelings started?",
+                     DiagnosisPhase.ASSESSMENT: "On a scale of 0-10, how would you rate the intensity?",
+-                    DiagnosisPhase.DIAGNOSIS: "Based on what we've discussed, does this resonate with you?",
+-                    DiagnosisPhase.CRISIS: "I want to make sure you're safe right now. Can you tell me more about how you're feeling?"}
++                    DiagnosisPhase.DIAGNOSIS: "Based on what we've discussed, does this resonate with you?"}
+         if differential.missing_info:
+             return f"Could you tell me more about {differential.missing_info[0]}?"
+         return questions.get(phase)
+@@ -777,6 +854,7 @@ class DiagnosisService(ServiceBase):
+         phases = [DiagnosisPhase.RAPPORT, DiagnosisPhase.HISTORY, DiagnosisPhase.ASSESSMENT,
+                  DiagnosisPhase.DIAGNOSIS, DiagnosisPhase.CLOSURE]
+         idx = phases.index(current) if current in phases else 0
++        # No confidence leads out of CRISIS: only the crisis watch ends it, and it did so before the turn if it was over.
+         if current == DiagnosisPhase.CRISIS:
+             return DiagnosisPhase.CRISIS
+         if confidence >= self._settings.phase_transition_threshold and idx < len(phases) - 1:
+@@ -784,9 +862,10 @@ class DiagnosisService(ServiceBase):
+         return current
+ 
+     async def _update_session(self, session_id: UUID, result: AssessmentResult,
+-                              message: str | None = None, *, user_id: UUID) -> SessionState | None:
++                              message: str | None = None, *, user_id: UUID, began: _Began = _Began(),
++                              crisis: bool = False) -> SessionState | None:
+         """Update the user's session with the assessment result and return it. None if nothing was updated: the
+-        session is unknown, or it belongs to another user."""
++        session is unknown, or it belongs to another user. The result follows a session that is in CRISIS."""
+         async with self._session_lock:
+             session = self._active_sessions.get(session_id)
+             if session is None:
+@@ -810,7 +889,9 @@ class DiagnosisService(ServiceBase):
+                 return None
+             if session.user_id != user_id:
+                 return None
+-            session.phase = result.phase
++            session.phase = self._apply_crisis_watch(session, result.phase, began, crisis=crisis, now=_now())
++            if session.phase is DiagnosisPhase.CRISIS:
++                self._answer_in_crisis(result)
+             # Append user message and generated response to session messages (M-07)
+             if message is not None:
+                 session.messages.append({"role": "user", "content": message})
+diff --git a/services/diagnosis_service/src/infrastructure/redis_session_repository.py b/services/diagnosis_service/src/infrastructure/redis_session_repository.py
+index b2f9a87..c36f636 100644
+--- a/services/diagnosis_service/src/infrastructure/redis_session_repository.py
++++ b/services/diagnosis_service/src/infrastructure/redis_session_repository.py
+@@ -12,8 +12,9 @@ therapy service's REV-16 store:
+   * optimistic concurrency: a ``version`` field + :meth:`try_save_session` (version
+     check under Redis ``WATCH`` -> ``MULTI/EXEC``);
+   * :meth:`save_session_cas_merge` — on a conflict, reload the committed state,
+-    UNION the ``safety_flags`` (:func:`merge_safety_flags`) and retry, so a
+-    concurrent write can never clobber a safety escalation.
++    UNION the ``safety_flags``, keep the newest crisis watch
++    (:func:`merge_safety_flags`) and retry, so a concurrent write can never
++    clobber a safety escalation.
+ 
+ Wired into ``DiagnosisService`` via ``_persist_session`` / ``_load_session``.
+ Live multi-instance / real-Redis verification is a Stage-3 (B.3) task.
+@@ -59,6 +60,9 @@ def _session_to_dict(session: SessionState) -> dict[str, Any]:
+         "started_at": session.started_at.isoformat(),
+         "reasoning_history": [r.model_dump(mode="json") for r in session.reasoning_history],
+         "safety_flags": session.safety_flags,
++        "crisis_watch_turns_left": session.crisis_watch_turns_left,
++        "crisis_watch_until": session.crisis_watch_until.isoformat() if session.crisis_watch_until else None,
++        "phase_before_crisis": session.phase_before_crisis.value if session.phase_before_crisis else None,
+         "version": session.version,
+         "updated_at": session.updated_at.isoformat(),
+     }
+@@ -83,6 +87,18 @@ def _dict_to_session(data: dict[str, Any]) -> SessionState:
+             ReasoningStepResultDTO.model_validate(r) for r in data.get("reasoning_history", [])
+         ],
+         safety_flags=data.get("safety_flags", []),
++        # A blob of a version without the crisis watch lacks these three.
++        crisis_watch_turns_left=data.get("crisis_watch_turns_left", 0),
++        crisis_watch_until=(
++            datetime.fromisoformat(data["crisis_watch_until"])
++            if data.get("crisis_watch_until")
++            else None
++        ),
++        phase_before_crisis=(
++            DiagnosisPhase(data["phase_before_crisis"])
++            if data.get("phase_before_crisis")
++            else None
++        ),
+         version=data.get("version", 0),
+         updated_at=(
+             datetime.fromisoformat(data["updated_at"])
+@@ -94,11 +110,40 @@ def _dict_to_session(data: dict[str, Any]) -> SessionState:
+ 
+ def merge_safety_flags(target: SessionState, committed: SessionState) -> None:
+     """Union the ``safety_flags`` of ``committed`` INTO ``target`` so a concurrent
+-    update can never LOSE a safety signal (REV-16). Diagnosis carries no risk-level
+-    scalar, so only the flag set is merged."""
++    update can never LOSE a safety signal (REV-16), and keep the newest crisis watch
++    of the two. Diagnosis carries no risk-level scalar, so nothing else is merged."""
+     for flag in committed.safety_flags:
+         if flag not in target.safety_flags:
+             target.safety_flags.append(flag)
++    _merge_crisis_watch(target, committed)
++
++
++def _watch_order(session: SessionState) -> datetime:
++    """Where the last crisis watch of a copy stands in time. Each watch has its own end. CRISIS without one comes from
++    a version that knows no watch: nobody can say that it is over, so it counts as the newest."""
++    if session.crisis_watch_until is not None:
++        return session.crisis_watch_until
++    return (datetime.max if session.phase is DiagnosisPhase.CRISIS else datetime.min).replace(tzinfo=timezone.utc)
++
++
++def _merge_crisis_watch(target: SessionState, committed: SessionState) -> None:
++    """Bring the newer watch of ``committed`` into ``target``, with its CRISIS phase or with its end.
++
++    Two copies of the same watch: each has counted real turns down from the same number, so the smaller count is the
++    better one and still ends no watch early. A watch that has ended in one copy is over, or an old copy in the memory
++    of another worker would bring it back."""
++    ours, theirs = _watch_order(target), _watch_order(committed)
++    if theirs < ours:
++        return
++    in_crisis = target.phase is DiagnosisPhase.CRISIS
++    if theirs == ours and (not in_crisis or committed.phase is DiagnosisPhase.CRISIS):
++        target.crisis_watch_turns_left = min(target.crisis_watch_turns_left, committed.crisis_watch_turns_left)
++        return
++    if in_crisis or committed.phase is DiagnosisPhase.CRISIS:
++        target.phase = committed.phase
++    target.crisis_watch_turns_left = committed.crisis_watch_turns_left
++    target.crisis_watch_until = committed.crisis_watch_until
++    target.phase_before_crisis = committed.phase_before_crisis
+ 
+ 
+ class SessionPersistConflict(RuntimeError):
+@@ -174,8 +219,8 @@ class DiagnosisSessionStore:
+ 
+     async def save_session_cas_merge(self, session: SessionState, max_retries: int = 5) -> None:
+         """Durable write-through that never loses a safety flag (REV-16). On a CAS
+-        conflict, reload committed state, UNION the ``safety_flags`` into ``session``,
+-        rebase onto the committed version, and retry. Raises
++        conflict, reload committed state, UNION the ``safety_flags`` into ``session``
++        with the newest crisis watch, rebase onto the committed version, and retry. Raises
+         :class:`SessionPersistConflict` if it cannot converge."""
+         for _ in range(max_retries):
+             if await self.try_save_session(session):
+diff --git a/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py b/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py
+index cd326ab..5fc1110 100644
+--- a/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py
++++ b/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py
+@@ -268,8 +268,9 @@ async def test_mvp_047_a_turn_without_reasoning_keeps_the_differential_of_the_se
+ async def test_mvp_047_timeout_keeps_the_screen_and_reports_degraded() -> None:
+     svc, uid, start = await _started(_HangingLLM())
+     known = SymptomDTO(symptom_id=uuid4(), name="synthetic", description="synthetic", symptom_type=SymptomType.POSITIVE)
+-    result = await asyncio.wait_for(_assess(svc, uid, start.session_id, ELEVATED, existing_symptoms=[known],
+-                                            current_phase=DiagnosisPhase.ASSESSMENT), timeout=2.0)
++    svc._active_sessions[start.session_id].phase = DiagnosisPhase.ASSESSMENT  # the phase of the request is ignored
++    result = await asyncio.wait_for(_assess(svc, uid, start.session_id, ELEVATED, existing_symptoms=[known]),
++                                    timeout=2.0)
+     assert result.phase is DiagnosisPhase.ASSESSMENT and result.extracted_symptoms == [known]
+     screen = screen_diagnosis_message(ELEVATED)
+     assert result.degraded == ["reasoning_timeout"] and "reasoning_timeout" not in result.safety_flags
 diff --git a/services/diagnosis_service/tests/test_mvp_123_sticky_crisis_phase.py b/services/diagnosis_service/tests/test_mvp_123_sticky_crisis_phase.py
 new file mode 100644
-index 0000000..57dba7c
+index 0000000..1f7d335
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_123_sticky_crisis_phase.py
-@@ -0,0 +1,525 @@
+@@ -0,0 +1,542 @@
 +"""MVP-122 / MVP-123: a crisis turn asks the safety question, and CRISIS stays server-side for the crisis watch (D-06).
 +
 +The watch is 3 user turns and 30 minutes and ends only when both have passed, as in the orchestrator (WS-10.6). It
@@ -177,6 +645,7 @@ index 0000000..57dba7c
 +    await _turn(svc, uid, sid, CRISIS_TEXT)
 +    await _turn(svc, uid, sid, CRISIS_TEXT)  # the second crisis must not take CRISIS for the phase before it
 +    assert [(await _turn(svc, uid, sid, CALM)).phase for _ in range(3)] == [CRISIS, HISTORY, HISTORY]
++    assert svc._active_sessions[sid].phase_before_crisis is None
 +
 +
 +@pytest.mark.asyncio
@@ -322,6 +791,7 @@ index 0000000..57dba7c
 +    await _turn(svc, uid, sid, CRISIS_TEXT)
 +    result = await _turn(svc, uid, sid, CALM)
 +    assert _asks_for_safety(result) and result.differential.primary.name == "synthetic"
++    assert svc._determine_next_phase(CRISIS, 1.0) is CRISIS
 +
 +
 +# --- 3. turns at the same time ------------------------------------------------------------------------------
@@ -367,6 +837,19 @@ index 0000000..57dba7c
 +    release.set()
 +    assert _asks_for_safety(await turn)
 +    assert svc._active_sessions[sid].phase is RAPPORT and (await _turn(svc, uid, sid, CALM)).phase is RAPPORT
++
++
++@pytest.mark.asyncio
++async def test_mvp_123_a_watched_turn_that_times_out_after_the_watch_still_asks_for_safety() -> None:
++    extractor = _Extractor()
++    svc = _svc(DiagnosisServiceSettings(max_reasoning_time_ms=200), extractor=extractor)
++    uid, sid = await _started(svc)
++    await _turn(svc, uid, sid, CRISIS_TEXT)
++    turn, _ = await _held_turn(svc, extractor, uid, sid)
++    svc._active_sessions[sid].phase = RAPPORT  # another turn ends the watch
++    result = await turn
++    assert _asks_for_safety(result) and result.degraded == ["reasoning_timeout"]
++    assert svc._active_sessions[sid].phase is RAPPORT
 +
 +
 +@pytest.mark.asyncio
@@ -498,13 +981,15 @@ index 0000000..57dba7c
 +    ((CRISIS, 1, NEW, HISTORY), (CRISIS, 2, NEW, HISTORY), (CRISIS, 1, NEW, HISTORY)),
 +    ((HISTORY, 0, NEW), (CRISIS, 2, NEW, RAPPORT), (HISTORY, 0, NEW, None)),
 +    ((CRISIS, 0, NEW, RAPPORT), (HISTORY, 0, NEW), (HISTORY, 0, NEW, None)),
++    ((HISTORY, 0, OLD), (RAPPORT, 0, NEW), (HISTORY, 0, NEW, None)),
 +    ((HISTORY,), (CRISIS,), (CRISIS, 0, None, None)),
 +    ((HISTORY, 0, NEW), (CRISIS,), (CRISIS, 0, None, None)),
 +    ((CRISIS,), (HISTORY, 0, NEW), (CRISIS, 0, None, None)),
 +    ((HISTORY,), (RAPPORT,), (HISTORY, 0, None, None)),
 +], ids=["new-crisis", "crisis-after-an-ended-watch", "later-crisis", "earlier-crisis", "crisis-over-calm",
 +        "crisis-over-an-ended-watch", "stale-older-watch", "same-watch-counted-there", "same-watch-counted-here",
-+        "ended-here", "ended-there", "unknown-watch", "unknown-watch-over-an-ended-one", "unknown-watch-here", "calm"])
++        "ended-here", "ended-there", "newer-watch-ended-there",
++        "unknown-watch", "unknown-watch-over-an-ended-one", "unknown-watch-here", "calm"])
 +def test_mvp_123_the_merge_keeps_the_newest_watch(target, committed, expected) -> None:
 +    merged, other = _copy(*target), _copy(*committed)
 +    merge_safety_flags(merged, other)
