@@ -150,6 +150,20 @@ index 234a8bd..8c89334 100644
 -# secret: yes | required in strict: yes | format: urlsafe24 | the Grafana admin password; no committed default, and the strict render fails without it.
 +# secret: yes | required in strict: as a file | format: urlsafe24 | the Grafana admin password; no committed default, and strict Grafana does not start without it.
  GRAFANA_ADMIN_PASSWORD=
+diff --git a/Caddyfile b/Caddyfile
+index 688523a..24bf524 100644
+--- a/Caddyfile
++++ b/Caddyfile
+@@ -9,7 +9,8 @@
+ #   CADDY_AUTH_SITE     the user-service site address: auth.<DOMAIN> / http://auth.localhost:8088
+ #   DOMAIN              the primary domain (ops dashboards and the apex)
+ #   CADDY_ADMIN_EMAIL   the ACME (Let's Encrypt) contact
+-#   BASIC_AUTH_HASH     bcrypt hash for the ops dashboards (single-quote it in the env file)
++#   BASIC_AUTH_HASH     bcrypt hash for the ops dashboards, loaded from /run/secrets/BASIC_AUTH_HASH
++#                       (single quotes matter only in a dev .env)
+ #
+ # Rules (MVP-250, IF-18):
+ #   - upstream health checks probe /live, which never depends on downstream services, and
 diff --git a/README.md b/README.md
 index 3cb78e1..0b4547f 100644
 --- a/README.md
@@ -2243,10 +2257,10 @@ index 438922c..c892437 100644
  # =============================================================================
 diff --git a/docs/mvp/exec-state/reports/WS-03.7-report.md b/docs/mvp/exec-state/reports/WS-03.7-report.md
 new file mode 100644
-index 0000000..f46f4a2
+index 0000000..f112fe2
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-03.7-report.md
-@@ -0,0 +1,254 @@
+@@ -0,0 +1,264 @@
 +# WS-03.7 report: file-delivered secrets in both profiles, optional generated dev values (MVP-349, MVP-348)
 +
 +Base tree `4701e44dbbce2d4de7a09d8c729a8cd8300cbceb`. `WS-03.7:done` tree (before WS-05.13): `6f3bb7faf918f01a3d3eda3fa708e54014475c01`. Head: the `WS-03.7:head` checkpoint, which also holds WS-05.13 (see its report).
@@ -2425,7 +2439,13 @@ index 0000000..f46f4a2
 +- Patch, on the same copy with its two texts, plus the Caddy and runbook tests: 71 passed, 42 Docker cases skipped.
 +- 3 of 3 mutations of the renderer killed on the copy.
 +
-+@@SUITES@@
++| Run | Result |
++|---|---|
++| `tests/deploy` with Docker (build shim, tag `ws037`) | 419 passed, 1 failed: `test_mvp_045_kafka_heap.py::test_strict_kafka_is_healthy_inside_its_memory_limit` (the ZooKeeper container did not become healthy). That file alone, straight after: passed |
++| `tests/bootstrap/test_mvp_036_alert_rules.py` with Docker | 58 passed, **1 failed in all three runs**: `test_promtool_rule_unit_tests_pass`. The last two stopped at the test's own limit of 180 s; the output of the first was not kept. |
++| `tests/security`; `tests/scripts`; `tests/solace_testing` | 65 passed; 290 passed, 27 skipped; 420 passed |
++
++The promtool failure is this VM's load (20 to 24), not the rules: the same `promtool` command without the limit answered `SUCCESS`, exit 0, after 6 minutes, and no round of this task touched `infrastructure/prometheus`. The limit is unchanged. **The controller should run that one test again on a quieter machine.**
 +
 +**Not verified:** no stack was started in this round; only a comment line and generated comments changed. `test_w1_crisis_alerting.py` and the whole `tests/e2e` run still wait for the W1 stack.
 +
@@ -2501,6 +2521,10 @@ index 0000000..f46f4a2
 ++    text = " ".join(header.replace("#", " ").split())
 ++    assert "loaded from /run/secrets/BASIC_AUTH_HASH" in text and "only in a dev .env" in text
 +````
++
++## Controller addition at the hold (2026-12-23)
++
++R0-COMPOSE-3 is closed: the ready patch for `docs/runbooks/alerting.md` and `Caddyfile` with its two tests is applied (RED without the two texts, GREEN with them).
 diff --git a/docs/mvp/exec-state/reports/WS-05.13-report.md b/docs/mvp/exec-state/reports/WS-05.13-report.md
 new file mode 100644
 index 0000000..656f6e8
@@ -2557,6 +2581,32 @@ index 0000000..656f6e8
 +
 +## Fix round 1
 +See the section of the same name in the WS-03.7 report. In this task: `test_an_empty_or_missing_secret_file_stops_the_service` also runs for notification-service with an empty `EMAIL_SMTP_PASSWORD`, and waits up to 300 s for the recovery.
+diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
+index 0ee4981..67da2fc 100644
+--- a/docs/runbooks/alerting.md
++++ b/docs/runbooks/alerting.md
+@@ -12,7 +12,7 @@ Prometheus evaluates `infrastructure/prometheus/rules/solace.yml` every 15 secon
+ 
+ ## Set up
+ 
+-Every `docker compose` command in this runbook needs the production env file and the same three compose files. Go to the repository root and set both once in each shell (Compose 2.24 or later, as for `docker-compose.prod.yml`):
++Every `docker compose` command in this runbook needs the production env file, which holds the settings but no secret, and the same three compose files. Go to the repository root and set both once in each shell (Compose 2.24 or later, as for `docker-compose.prod.yml`):
+ 
+ ```bash
+ export COMPOSE_ENV_FILES=.env.prod
+@@ -34,9 +34,11 @@ Without `docker-compose.observability.yml` the rules still run, but nobody is ma
+ | `ALERTMANAGER_EMAIL_TO` | The operations mailbox. Required. A person must watch it at all hours. |
+ | `ALERTMANAGER_EMAIL_FROM` | The sender. Required by the container, although the env contract does not enforce it. |
+ | `ALERTMANAGER_SMTP_SMARTHOST` | The relay, as `host:port`. Required. Port 587 uses STARTTLS, port 465 uses TLS from the start. |
+-| `ALERTMANAGER_SMTP_USERNAME`, `ALERTMANAGER_SMTP_PASSWORD` | The relay login. Set both or neither. With only a password, the login is left out. |
++| `ALERTMANAGER_SMTP_USERNAME` | The relay login. Set it only together with the password file below; empty means no login. |
+ | `ALERTMANAGER_SMTP_REQUIRE_TLS` | `true` (default) or `false`. `false` turns TLS off and is only for a local mail sink: the container refuses it for any host that is not a plain compose service name or `localhost`, and together with a login. |
+ 
++**The relay password is a file, not a line of the env file.** Write it into the file `ALERTMANAGER_SMTP_PASSWORD` in `SOLACE_SECRETS_DIR`; staging and production ignore a line of that name in the env file. The file must exist, and an empty one means no login. After a change run `docker compose up -d --force-recreate`: a plain `up -d` keeps the old value ([secrets runbook](secrets.md)).
++
+ **Use a different mail provider from `EMAIL_SMTP_HOST` (D-12).** If both use the same relay, an outage that stops the crisis pages also stops the mail that reports it.
+ 
+ The container exits with code 64 and names the variable when a setting makes mail impossible or unencrypted. It then restarts in a loop, so check it after every deploy, and send a test alert:
 diff --git a/docs/runbooks/clinician-onboarding.md b/docs/runbooks/clinician-onboarding.md
 index 816bd24..a742f52 100644
 --- a/docs/runbooks/clinician-onboarding.md
@@ -3073,10 +3123,26 @@ index 7d5220d..eb4d6b9 100644
      if on_call:
          args.append("--on-call")
 diff --git a/tests/bootstrap/test_mvp_036_alert_rules.py b/tests/bootstrap/test_mvp_036_alert_rules.py
-index fcaa868..0746936 100644
+index fcaa868..95a9abd 100644
 --- a/tests/bootstrap/test_mvp_036_alert_rules.py
 +++ b/tests/bootstrap/test_mvp_036_alert_rules.py
-@@ -325,3 +325,54 @@ def test_special_characters_survive_and_the_password_stays_in_its_file():
+@@ -163,6 +163,15 @@ def test_runbook_commands_use_the_production_env_file_and_all_three_compose_file
+     # -f or --env-file on one command would replace the exported values
+     assert not re.search(r"docker compose (-f|--file|--env-file)", doc)
+ 
++def test_runbook_says_that_the_relay_password_is_a_file():
++    # strict ignores the env line: a login set next to it leaves Alertmanager in a restart loop (WS-03.7)
++    setup = _section("Set up")
++    row = next(line for line in setup.splitlines() if line.startswith("| `ALERTMANAGER_SMTP_USERNAME`"))
++    assert "ALERTMANAGER_SMTP_PASSWORD" not in row and "password file" in row
++    note = next(line for line in setup.splitlines() if "`SOLACE_SECRETS_DIR`" in line)
++    assert "`ALERTMANAGER_SMTP_PASSWORD`" in note and "ignore" in note and "empty one means no login" in note
++    assert "docker compose up -d --force-recreate" in note
++
+ def test_fragment_header_gives_the_full_start_command():
+     header = (REPO / "docker-compose.observability.yml").read_text(encoding="utf-8").split("\nservices:")[0]
+     assert "docker compose --env-file .env.prod " + " ".join(f"-f {f}" for f in STRICT_FILES) + " up -d" in header
+@@ -325,3 +334,54 @@ def test_special_characters_survive_and_the_password_stays_in_its_file():
      assert path == "/run/alertmanager/smtp_password"
      out = _alertmanager(env, f'RENDER_ONLY=1 {RENDER} && stat -c %a {path} {CONFIG} && test "$(cat {path})" = "$ALERTMANAGER_SMTP_PASSWORD"')
      assert out.returncode == 0 and out.stdout.split() == ["600", "600"]
@@ -3601,7 +3667,7 @@ index 79f4954..b80378c 100644
      assert pw == env["POSTGRES_PASSWORD"]
      assert "password" not in pw.lower()
 diff --git a/tests/deploy/test_mvp_117_basic_auth_hash.py b/tests/deploy/test_mvp_117_basic_auth_hash.py
-index 62ac86b..de3439e 100644
+index 62ac86b..f192180 100644
 --- a/tests/deploy/test_mvp_117_basic_auth_hash.py
 +++ b/tests/deploy/test_mvp_117_basic_auth_hash.py
 @@ -5,8 +5,9 @@ from tests.deploy.conftest import REPO
@@ -3630,6 +3696,16 @@ index 62ac86b..de3439e 100644
      assert default.startswith("$$2") and default.count("$$") == 3 and "$" not in default.replace("$$", "")
  
  def test_runbook_explains_why_the_hash_is_single_quoted():
+@@ -35,3 +35,9 @@ def test_runbook_explains_why_the_hash_is_single_quoted():
+     line = next(row for row in text.splitlines() if row.startswith("BASIC_AUTH_HASH="))
+     assert line.startswith("BASIC_AUTH_HASH='") and line.rstrip().endswith("'")
+     assert "single quote" in text.lower() or "single-quote" in text.lower()
++
++
++def test_caddyfile_header_names_the_hash_file():
++    header = (REPO / "Caddyfile").read_text(encoding="utf-8").split("\n{", 1)[0]
++    text = " ".join(header.replace("#", " ").split())
++    assert "loaded from /run/secrets/BASIC_AUTH_HASH" in text and "only in a dev .env" in text
 diff --git a/tests/deploy/test_mvp_118_redis_auth.py b/tests/deploy/test_mvp_118_redis_auth.py
 index 4e39058..63710cb 100644
 --- a/tests/deploy/test_mvp_118_redis_auth.py

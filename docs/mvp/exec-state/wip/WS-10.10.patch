@@ -1,0 +1,1645 @@
+diff --git a/services/orchestrator_service/src/langgraph/checkpointer.py b/services/orchestrator_service/src/langgraph/checkpointer.py
+new file mode 100644
+index 0000000..cd360de
+--- /dev/null
++++ b/services/orchestrator_service/src/langgraph/checkpointer.py
+@@ -0,0 +1,396 @@
++"""
++Solace-AI Orchestrator Service - Durable LangGraph checkpoints (MVP-066).
++
++A thread's state is PHI: the messages, the replies and the crisis watch. It is stored in the Postgres tables of slot 017
++as IF-13 envelopes that only their owner can read. The owner is the user that the turn acts as. The tables have no row
++level security, so ``solace_app`` can see that a thread exists, its times and the names of its channels and nodes, and
++never a value. Nothing here creates a table: ``AsyncPostgresSaver.setup`` is never called.
++
++Staging and production do not start without this store, and refuse a stored value that is not encrypted.
++"""
++from __future__ import annotations
++
++import asyncio
++import base64
++import copy
++from collections.abc import Collection
++from dataclasses import dataclass
++from typing import Any
++
++import structlog
++from langgraph.checkpoint.base import (
++    BaseCheckpointSaver,
++    ChannelVersions,
++    Checkpoint,
++    CheckpointMetadata,
++    CheckpointTuple,
++)
++from langgraph.checkpoint.memory import InMemorySaver
++from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
++from langgraph.checkpoint.serde.encrypted import EncryptedSerializer
++from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
++from langgraph.checkpoint.serde.types import _DeltaSnapshot
++from psycopg.conninfo import conninfo_to_dict, make_conninfo
++from psycopg.rows import DictRow, dict_row
++from psycopg_pool import AsyncConnectionPool
++
++from solace_common.request_context import get_current_user_id
++from solace_infrastructure.postgres import STRICT_SSL_MODE, PostgresSettings, build_ssl_context
++from solace_infrastructure.runtime import StartupDependencyError
++from solace_security.phi_codec import PHICodec
++from solace_security.production_guards import is_strict_environment
++
++logger = structlog.get_logger(__name__)
++
++CIPHER_NAME = "solace-phi-v1"
++# The field that the envelopes are bound to. Part of the stored format: another name makes every checkpoint unreadable.
++CHECKPOINT_FIELD = "orchestrator_checkpoint"
++# The owner outside staging and production when nobody is acting, for example with a user id that is no UUID.
++UNBOUND_OWNER = "unbound"
++
++COMPONENT = "checkpointer"
++POOL_NAME = "orchestrator-checkpoints"
++# How long a turn may wait for a connection.
++POOL_WAIT_SECONDS = 3.0
++# The runtime gives a closer 5 s.
++POOL_CLOSE_SECONDS = 4.0
++# The saver runs one statement at a time for all threads, so one that hangs would hold up every turn.
++_CONNECTION_DEFAULTS: dict[str, Any] = {
++    "connect_timeout": 3,
++    "keepalives": 1,
++    "keepalives_idle": 15,
++    "keepalives_interval": 5,
++    "keepalives_count": 3,
++    "options": "-c statement_timeout=10000",
++}
++# The janitor has its own connection and nobody waits for it.
++_JANITOR_STATEMENT_TIMEOUT_MS = 300_000
++
++
++class CheckpointAccessError(Exception):
++    """The checkpoint is not the caller's, or cannot be read. Not a ``ValueError``: the runtime maps those to 400."""
++
++
++def _is_strict(environment: str | None) -> bool:
++    """A service is strict when its own environment or the bare ``ENVIRONMENT`` is."""
++    return is_strict_environment() or (environment is not None and is_strict_environment(environment))
++
++
++def checkpoint_owner(*, strict: bool) -> str:
++    """
++    The user whose checkpoint is read or written.
++
++    Raises:
++        CheckpointAccessError: Nobody is acting, in a strict environment.
++    """
++    owner = get_current_user_id()
++    if owner:
++        return owner
++    if strict:
++        raise CheckpointAccessError("a checkpoint is read and written on behalf of a user")
++    return UNBOUND_OWNER
++
++
++class PHICodecCipher:
++    """LangGraph's ``CipherProtocol`` on the PHI codec: every value is bound to the acting user."""
++
++    def __init__(self, codec: PHICodec, *, strict: bool = True) -> None:
++        self._codec = codec
++        self._strict = strict
++
++    def encrypt(self, plaintext: bytes) -> tuple[str, bytes]:
++        owner = checkpoint_owner(strict=self._strict)
++        text = base64.b64encode(plaintext).decode("ascii")
++        return CIPHER_NAME, self._codec.encrypt(text, field=CHECKPOINT_FIELD, owner_id=owner).encode("ascii")
++
++    def decrypt(self, ciphername: str, ciphertext: bytes) -> bytes:
++        """
++        The plain value.
++
++        Raises:
++            CheckpointAccessError: Another owner, an unknown key, or no envelope of ours.
++        """
++        owner = checkpoint_owner(strict=self._strict)
++        if ciphername != CIPHER_NAME:
++            raise CheckpointAccessError("the checkpoint was encrypted with another cipher")
++        try:
++            text = self._codec.decrypt(bytes(ciphertext).decode("ascii"), field=CHECKPOINT_FIELD, owner_id=owner)
++            return base64.b64decode(text, validate=True)
++        except Exception as e:
++            failure = type(e).__name__
++        # Raised out here, so that no error with a stored value in it is chained.
++        raise CheckpointAccessError(f"the checkpoint cannot be decrypted for this user ({failure})")
++
++
++class OwnerBoundEncryptedSerializer(EncryptedSerializer):
++    """
++    Encrypts every value for the acting user, and when ``strict`` refuses a stored value that is not encrypted.
++
++    Only the types on LangGraph's list of safe ones are rebuilt from a stored value, whether or not
++    ``LANGGRAPH_STRICT_MSGPACK`` is set (PYSEC-2026-83).
++    """
++
++    def __init__(self, cipher: PHICodecCipher, serde: JsonPlusSerializer | None = None, *, strict: bool = True) -> None:
++        super().__init__(cipher, serde or JsonPlusSerializer(allowed_msgpack_modules=None))
++        self.strict = strict
++
++    def loads_typed(self, data: tuple[str, bytes]) -> Any:
++        if self.strict and data[0].partition("+")[2] != CIPHER_NAME:
++            raise CheckpointAccessError("a stored checkpoint value is not encrypted")
++        return super().loads_typed(data)
++
++    def with_msgpack_allowlist(self, extra_allowlist: Collection[tuple[str, ...]]) -> OwnerBoundEncryptedSerializer:
++        """The same serializer that also rebuilds the types of ``extra_allowlist``."""
++        return type(self)(self.cipher, self.serde.with_msgpack_allowlist(extra_allowlist), strict=self.strict)
++
++
++class _Sealed:
++    """Hides a channel's value from the library, which writes a plain string or number into the row as it is."""
++
++    __slots__ = ("value",)
++
++    def __init__(self, value: Any) -> None:
++        self.value = value
++
++
++class OwnerBoundPostgresSaver(AsyncPostgresSaver):
++    """``AsyncPostgresSaver`` that puts every channel value, a string or number too, through its serializer."""
++
++    serde: OwnerBoundEncryptedSerializer
++
++    def with_allowlist(self, extra_allowlist: Collection[tuple[str, ...]]) -> OwnerBoundPostgresSaver:
++        """
++        LangGraph calls this in ``compile`` when ``LANGGRAPH_STRICT_MSGPACK`` is set. Its own version rebuilds a plain
++        ``EncryptedSerializer``, which accepts a value that is not encrypted.
++        """
++        clone = copy.copy(self)
++        clone.serde = self.serde.with_msgpack_allowlist(extra_allowlist)
++        return clone
++
++    async def aput(
++        self, config: Any, checkpoint: Checkpoint, metadata: CheckpointMetadata, new_versions: ChannelVersions
++    ) -> Any:
++        sealed = {
++            channel: value if isinstance(value, _DeltaSnapshot) else _Sealed(value)
++            for channel, value in checkpoint["channel_values"].items()
++        }
++        return await super().aput(config, {**checkpoint, "channel_values": sealed}, metadata, new_versions)
++
++    def _dump_blobs(
++        self, thread_id: str, checkpoint_ns: str, values: dict[str, Any], versions: ChannelVersions
++    ) -> list[tuple[str, str, str, str, str, bytes | None]]:
++        plain = {channel: value.value if isinstance(value, _Sealed) else value for channel, value in values.items()}
++        return super()._dump_blobs(thread_id, checkpoint_ns, plain, versions)
++
++    async def _load_checkpoint_tuple(self, value: DictRow) -> CheckpointTuple:
++        if self.serde.strict and value["checkpoint"].get("channel_values"):
++            raise CheckpointAccessError("a stored checkpoint value is not encrypted")
++        return await super()._load_checkpoint_tuple(value)
++
++    async def ahas_thread(self, thread_id: str) -> bool:
++        """Whether the thread has a checkpoint. Reads no value, so it needs no owner."""
++        async with self._cursor() as cur:
++            await cur.execute("SELECT 1 FROM checkpoints WHERE thread_id = %s LIMIT 1", (thread_id,))
++            return await cur.fetchone() is not None
++
++
++async def has_thread(saver: BaseCheckpointSaver, thread_id: str) -> bool:
++    """Whether ``saver`` holds a checkpoint of the thread, whoever asks."""
++    if isinstance(saver, OwnerBoundPostgresSaver):
++        return await saver.ahas_thread(thread_id)
++    return await saver.aget_tuple({"configurable": {"thread_id": thread_id}}) is not None
++
++
++@dataclass
++class CheckpointerHandle:
++    """A checkpointer and the pool that it owns. Not ``durable``: the threads are gone when the process ends."""
++    saver: BaseCheckpointSaver
++    pool: AsyncConnectionPool | None
++    durable: bool
++
++    async def aclose(self) -> None:
++        """Close the pool. Can be called again."""
++        if self.pool is not None:
++            await self.pool.close(timeout=POOL_CLOSE_SECONDS)
++
++
++def build_conninfo(settings: PostgresSettings, *, environment: str | None = None) -> str:
++    """
++    The libpq connection string of the service's own database settings. It holds the password: never log it.
++
++    In staging and production (``environment`` or the bare ``ENVIRONMENT``) it is always ``verify-full`` (D-15).
++
++    Raises:
++        DatabaseConfigError: Settings that a strict environment must not connect with.
++    """
++    strict_name = environment if environment is not None and is_strict_environment(environment) else None
++    settings.validate_for_environment(strict_name)
++    # Only for its checks, among them a root certificate that can be read. libpq loads the file itself.
++    build_ssl_context(settings.ssl_mode, settings.ssl_root_cert, environment=strict_name)
++    mode = STRICT_SSL_MODE if _is_strict(environment) else settings.ssl_mode.strip() or "prefer"
++    root_cert = (settings.ssl_root_cert or "").strip()
++    return make_conninfo(
++        "",
++        # asyncpg wants an IPv6 address in brackets, libpq without them.
++        host=",".join(host.strip().removeprefix("[").removesuffix("]") for host in settings.host.split(",")),
++        port=settings.port,
++        dbname=settings.database,
++        user=settings.user,
++        password=settings.password.get_secret_value(),
++        sslmode=mode,
++        **({"sslrootcert": root_cert} if root_cert and mode.startswith("verify-") else {}),
++    )
++
++
++async def _verify_schema(pool: AsyncConnectionPool) -> None:
++    async with pool.connection() as conn:
++        row = await (await conn.execute("SELECT max(v) AS version FROM checkpoint_migrations")).fetchone()
++    if row["version"] != len(OwnerBoundPostgresSaver.MIGRATIONS) - 1:
++        raise RuntimeError("the checkpoint tables belong to another version of langgraph-checkpoint-postgres")
++
++
++async def _open(
++    conninfo: str, codec: PHICodec, *, strict: bool, max_pool_size: int, open_timeout_seconds: float
++) -> CheckpointerHandle:
++    pool = AsyncConnectionPool(
++        make_conninfo("", **{**_CONNECTION_DEFAULTS, **conninfo_to_dict(conninfo)}),
++        min_size=1,
++        max_size=max_pool_size,
++        open=False,
++        timeout=POOL_WAIT_SECONDS,
++        check=AsyncConnectionPool.check_connection,
++        kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
++        name=POOL_NAME,
++    )
++    try:
++        await pool.open(wait=True, timeout=open_timeout_seconds)
++        await _verify_schema(pool)
++        serde = OwnerBoundEncryptedSerializer(PHICodecCipher(codec, strict=strict), strict=strict)
++        return CheckpointerHandle(saver=OwnerBoundPostgresSaver(pool, serde=serde), pool=pool, durable=True)
++    except BaseException:
++        await pool.close()
++        raise
++
++
++async def create_checkpointer(
++    *,
++    environment: str,
++    conninfo: str | None,
++    codec: PHICodec | None,
++    max_pool_size: int = 4,
++    open_timeout_seconds: float = 10.0,
++) -> CheckpointerHandle:
++    """
++    Open the durable, encrypted checkpointer (IF-10).
++
++    Outside staging and production, a missing database or codec gives an in-memory checkpointer and a WARNING; plaintext
++    is never written to Postgres.
++
++    Args:
++        environment: The service's own environment; the bare ``ENVIRONMENT`` counts too
++        conninfo: From ``build_conninfo``; None without a database
++        codec: The runtime's PHI codec
++        max_pool_size: How many connections the pool may open
++        open_timeout_seconds: How long to wait for the first connection
++
++    Raises:
++        StartupDependencyError: In staging and production, when it cannot be opened or its tables are not those of the
++            installed library.
++    """
++    strict = _is_strict(environment)
++    if codec is None:
++        reason = "there is no PHI codec to encrypt with"
++    elif conninfo is None:
++        reason = "there is no database"
++    else:
++        try:
++            return await _open(conninfo, codec, strict=strict, max_pool_size=max_pool_size,
++                               open_timeout_seconds=open_timeout_seconds)
++        except Exception as e:  # the class name only: the text can quote the connection
++            reason = f"the checkpoint database is not usable ({type(e).__name__})"
++    if strict:
++        raise StartupDependencyError(COMPONENT, reason)
++    logger.warning("orchestrator_checkpoints_in_memory", reason=reason, effect="conversations are lost at a restart")
++    return CheckpointerHandle(saver=InMemorySaver(), pool=None, durable=False)
++
++
++@dataclass(frozen=True)
++class JanitorReport:
++    """What one run of the janitor deleted."""
++    threads_deleted: int
++    checkpoints_pruned: int
++
++
++# Each is one statement that compares with the rows it sees itself. A turn may save between any two of them: to read
++# "the newest checkpoint" first and delete later would then take the values that the turn's checkpoint refers to.
++_DELETE_IDLE_THREADS = """
++WITH gone AS (
++    DELETE FROM checkpoints WHERE thread_id IN (
++        SELECT thread_id FROM checkpoints GROUP BY thread_id
++        HAVING max((checkpoint->>'ts')::timestamptz) < now() - make_interval(days => %s)
++    ) RETURNING thread_id
++) SELECT count(DISTINCT thread_id) AS deleted FROM gone"""
++_DELETE_OLD_CHECKPOINTS = """
++WITH gone AS (
++    DELETE FROM checkpoints c USING (
++        SELECT thread_id, checkpoint_ns, checkpoint_id,
++               row_number() OVER (PARTITION BY thread_id, checkpoint_ns ORDER BY checkpoint_id DESC) AS place
++        FROM checkpoints
++    ) ranked
++    WHERE c.thread_id = ranked.thread_id AND c.checkpoint_ns = ranked.checkpoint_ns
++      AND c.checkpoint_id = ranked.checkpoint_id AND ranked.place > %s
++    RETURNING c.thread_id
++) SELECT count(*) AS deleted FROM gone"""
++_DELETE_UNUSED_BLOBS = """
++WITH gone AS (
++    DELETE FROM checkpoint_blobs b WHERE NOT EXISTS (
++        SELECT 1 FROM checkpoints c
++        WHERE c.thread_id = b.thread_id AND c.checkpoint_ns = b.checkpoint_ns
++          AND c.checkpoint->'channel_versions'->>b.channel = b.version
++    ) RETURNING b.thread_id
++) SELECT count(*) AS deleted FROM gone"""
++_DELETE_UNUSED_WRITES = """
++WITH gone AS (
++    DELETE FROM checkpoint_writes w WHERE NOT EXISTS (
++        SELECT 1 FROM checkpoints c
++        WHERE c.thread_id = w.thread_id AND c.checkpoint_ns = w.checkpoint_ns AND c.checkpoint_id = w.checkpoint_id
++    ) RETURNING w.thread_id
++) SELECT count(*) AS deleted FROM gone"""
++
++
++class CheckpointJanitor:
++    """
++    Deletes the threads that have been idle for ``ttl_days`` (D-24), and of every other thread all but the newest
++    ``keep_last`` checkpoints. It acts for no user and decrypts nothing.
++    """
++
++    def __init__(self, pool: AsyncConnectionPool, *, ttl_days: int, keep_last: int = 1) -> None:
++        if ttl_days < 1 or keep_last < 1:
++            raise ValueError("ttl_days and keep_last must be at least 1")
++        self._pool = pool
++        self._ttl_days = ttl_days
++        self._keep_last = keep_last
++
++    async def run_once(self) -> JanitorReport:
++        """Clean up once. Safe while turns run, and safe to repeat after a failure."""
++        threads = await self._delete(_DELETE_IDLE_THREADS, self._ttl_days)
++        checkpoints = await self._delete(_DELETE_OLD_CHECKPOINTS, self._keep_last)
++        await self._delete(_DELETE_UNUSED_BLOBS)
++        await self._delete(_DELETE_UNUSED_WRITES)
++        return JanitorReport(threads_deleted=threads, checkpoints_pruned=checkpoints)
++
++    async def run(self, *, interval_seconds: float) -> None:
++        """Clean up now and then every ``interval_seconds``, until cancelled. A run that fails is logged."""
++        while True:
++            try:
++                report = await self.run_once()
++                logger.info("checkpoint_janitor_done", threads_deleted=report.threads_deleted,
++                            checkpoints_pruned=report.checkpoints_pruned)
++            except Exception as e:
++                logger.error("checkpoint_janitor_failed", error_type=type(e).__name__)
++            await asyncio.sleep(interval_seconds)
++
++    async def _delete(self, statement: str, *params: int) -> int:
++        async with self._pool.connection() as conn, conn.transaction():
++            await conn.execute("SELECT set_config('statement_timeout', %s, true)", (str(_JANITOR_STATEMENT_TIMEOUT_MS),))
++            return (await (await conn.execute(statement, params)).fetchone())["deleted"]
+diff --git a/services/orchestrator_service/src/langgraph/graph_builder.py b/services/orchestrator_service/src/langgraph/graph_builder.py
+index 1ffd6ec..4d52b81 100644
+--- a/services/orchestrator_service/src/langgraph/graph_builder.py
++++ b/services/orchestrator_service/src/langgraph/graph_builder.py
+@@ -4,7 +4,7 @@ Constructs the multi-agent state graph with nodes, edges, and checkpointing.
+ """
+ from __future__ import annotations
+ import asyncio
+-from collections.abc import Iterable, Iterator
++from collections.abc import Iterable, Iterator, Sequence
+ from contextlib import asynccontextmanager, contextmanager
+ from contextvars import ContextVar
+ from dataclasses import dataclass, field
+@@ -20,12 +20,14 @@ from langgraph.graph import StateGraph, START, END
+ from langgraph.checkpoint.memory import MemorySaver as InMemorySaver
+ from solace_clinical import CATEGORIES, crisis_resource_set, crisis_resources, resolve_locale
+ from solace_common.enums import CrisisLevel
+-from solace_common.request_context import acting_as_user
++from solace_common.request_context import acting_as_user, get_current_user_id
+ from solace_events.schemas import CrisisDetectedEvent
+ from solace_events.service_plane import ServiceEventPlane
++from solace_infrastructure.postgres import DatabaseConfigError, PostgresSettings
+ from solace_infrastructure.runtime import StartupDependencyError
+ from solace_infrastructure.runtime.http import spec_is_strict
+ from solace_infrastructure.runtime.metrics import CRISIS_DETECTED
++from solace_security.production_guards import is_strict_environment
+ 
+ from ..config import ServiceEndpoints
+ from ..events import (
+@@ -40,6 +42,14 @@ from ..response.safety_copy import (
+     harmful_reply_replacement,
+     with_safety_footer,
+ )
++from .checkpointer import (
++    CheckpointAccessError,
++    CheckpointerHandle,
++    CheckpointJanitor,
++    build_conninfo,
++    create_checkpointer,
++    has_thread,
++)
+ from .crisis_screen import (
+     LOCAL_DETECTION_LAYER,
+     LOCAL_SIGNAL_SOURCE,
+@@ -404,11 +414,14 @@ def _reporting_flags(node: Callable[..., Any]) -> Callable[..., Any]:
+ 
+ 
+ class TurnSettings(BaseSettings):
+-    """How long a turn may take (D-22)."""
++    """How long a turn may take (D-22), and how long a thread is kept (D-24)."""
+     turn_timeout_seconds: float = Field(default=20.0, gt=0)
+     safety_check_timeout_seconds: float = Field(default=2.0, gt=0)
+     # From the entry of the turn to its reply, for a HIGH or CRITICAL message.
+     crisis_response_budget_seconds: float = Field(default=2.8, gt=0)
++    # An idle thread is deleted after this.
++    checkpoint_ttl_days: int = Field(default=30, ge=1)
++    checkpoint_janitor_interval_seconds: int = Field(default=3600, ge=1)
+     model_config = SettingsConfigDict(env_prefix="ORCHESTRATOR_", env_file=".env", extra="ignore")
+ 
+ 
+@@ -602,6 +615,14 @@ def _contributing_agents(results: Any) -> list[str]:
+     return sorted(agents - {None})
+ 
+ 
++def _same_user(owner: Any, caller: str) -> bool:
++    """Two spellings of one UUID are one user."""
++    try:
++        return UUID(str(owner)) == UUID(caller)
++    except ValueError:
++        return str(owner) == caller
++
++
+ @dataclass
+ class _ThreadLock:
+     """A thread's lock and the number of turns that hold it or wait for it."""
+@@ -633,7 +654,7 @@ class OrchestratorGraphBuilder:
+             safety_client: Checks every message; closed by its owner. Without it only the local screen runs at
+                 ingress, and the safety agent makes its own client
+             turn_settings: The time limits of a turn
+-            checkpointer: Used instead of the one that ``settings`` would give
++            checkpointer: Used instead of the one that ``settings`` would give; staging and production need it
+             clock: The time of day, UTC
+             publish_retrier: Retries failed publishes; made from ``event_plane`` when omitted, and not started
+         """
+@@ -667,11 +688,13 @@ class OrchestratorGraphBuilder:
+         """
+         Build and compile the graph on the service runtime (IF-01).
+ 
+-        At shutdown the retry task ends first; then the pages that still wait get their last attempt, before the
+-        event plane stops, and the crisis watches that are being stored get a moment.
++        At shutdown the janitor and the retry task end first; then the pages that still wait get their last attempt,
++        before the event plane stops, and the crisis watches that are being stored get a moment. The checkpoint pool
++        closes after them.
+ 
+         Raises:
+-            StartupDependencyError: In staging and production, when there is no event plane to page a clinician with.
++            StartupDependencyError: In staging and production, when there is no event plane to page a clinician with,
++                or no durable, encrypted checkpointer.
+             LexiconError: The crisis lexicon is broken.
+         """
+         plane = runtime.event_plane
+@@ -679,12 +702,18 @@ class OrchestratorGraphBuilder:
+             if spec_is_strict(runtime.spec):
+                 raise StartupDependencyError("event_plane", "the orchestrator cannot page a clinician without it")
+             logger.warning("orchestrator_without_event_plane", effect="a crisis pages nobody")
+-        turn_settings = TurnSettings()
++        settings, turn_settings = settings or GraphBuilderSettings(), TurnSettings()
++        checkpoints = await cls._open_checkpointer(runtime, settings)
++        if checkpoints is not None:
++            runtime.register_shutdown("checkpointer", checkpoints.aclose)
+         client = SafetyCheckClient(
+             ServiceEndpoints().safety_service_url, timeout_seconds=turn_settings.safety_check_timeout_seconds
+         )
+         runtime.register_shutdown("safety_check_client", client.aclose)
+-        builder = cls(settings, event_plane=plane, safety_client=client, turn_settings=turn_settings)
++        builder = cls(
++            settings, event_plane=plane, safety_client=client, turn_settings=turn_settings,
++            checkpointer=checkpoints.saver if checkpoints is not None else None,
++        )
+         builder.compile()
+         runtime.register_shutdown("crisis_watch_flush", builder._finish_watches)
+         if builder.publish_retrier is not None:
+@@ -693,24 +722,53 @@ class OrchestratorGraphBuilder:
+             runtime.register_background_task(
+                 "crisis_publish_retry", asyncio.create_task(builder.publish_retrier.run())
+             )
++        if checkpoints is not None and checkpoints.durable:
++            janitor = CheckpointJanitor(checkpoints.pool, ttl_days=turn_settings.checkpoint_ttl_days)
++            runtime.register_background_task("checkpoint_janitor", asyncio.create_task(
++                janitor.run(interval_seconds=turn_settings.checkpoint_janitor_interval_seconds)
++            ))
+         return builder
+ 
++    @staticmethod
++    async def _open_checkpointer(runtime: ServiceRuntime, settings: GraphBuilderSettings) -> CheckpointerHandle | None:
++        """The service's checkpointer; None when ``settings`` switch it off, which a strict environment refuses."""
++        strict = spec_is_strict(runtime.spec)
++        if not settings.enable_checkpointing:
++            if strict:
++                raise StartupDependencyError(
++                    "checkpointer", "ORCHESTRATOR_GRAPH_ENABLE_CHECKPOINTING is off: a crisis watch would be lost"
++                )
++            return None
++        conninfo = None
++        if runtime.spec.uses_postgres and runtime.pg_pool is not None:
++            try:
++                conninfo = build_conninfo(PostgresSettings(), environment=runtime.spec.environment)
++            except (ValueError, DatabaseConfigError) as e:  # a pydantic error quotes the values
++                failure = type(e).__name__
++                if strict:
++                    raise StartupDependencyError(
++                        "checkpointer", f"the POSTGRES_* settings are not usable ({failure})"
++                    ) from None
++                logger.warning("orchestrator_checkpoint_settings_unusable", error_type=failure)
++        return await create_checkpointer(
++            environment=runtime.spec.environment, conninfo=conninfo, codec=runtime.phi_codec
++        )
++
+     @property
+     def publish_retrier(self) -> CrisisPublishRetrier | None:
+         """Retries the pages whose first publish failed; None without an event plane."""
+         return self._publish_retrier
+ 
+     def _create_checkpointer(self) -> Any:
+-        """Create appropriate checkpointer based on configuration."""
+-        if not self._settings.enable_checkpointing:
+-            return None
+-        import os
+-        if os.environ.get("ENVIRONMENT", "development").lower() == "production":
+-            logger.warning(
+-                "in_memory_checkpointer_in_production",
+-                msg="InMemorySaver loses state on restart. Pass a durable checkpointer.",
+-            )
+-        return InMemorySaver()
++        """
++        The checkpointer of a builder that was given none: in memory, or None when it is switched off.
++
++        Raises:
++            StartupDependencyError: In staging and production, where threads and crisis watches must survive a restart.
++        """
++        if is_strict_environment():
++            raise StartupDependencyError("checkpointer", "staging and production need the durable checkpointer")
++        return InMemorySaver() if self._settings.enable_checkpointing else None
+ 
+     def build(self) -> StateGraph:
+         """
+@@ -799,6 +857,57 @@ class OrchestratorGraphBuilder:
+         """Get the checkpointer instance."""
+         return self._checkpointer
+ 
++    async def delete_threads(self, thread_ids: Sequence[str]) -> int:
++        """
++        Delete the threads with everything that is stored of them (D-24); return how many of them had a checkpoint.
++
++        It asks for no owner, so the caller must know that the threads are the user's: never expose it on a route. Each
++        deletion waits for the thread's running turn. A thread that does not exist is not an error. A deletion that
++        fails is raised; those before it stand, and the call can be repeated.
++        """
++        if isinstance(thread_ids, str):
++            raise TypeError("thread_ids must be a sequence of ids, not one id")
++        if self._checkpointer is None:
++            return 0
++        deleted = 0
++        for thread_id in dict.fromkeys(thread_ids):
++            async with self._thread_lock(thread_id):
++                unsaved = self._unsaved_watches.get(thread_id)
++                found = await has_thread(self._checkpointer, thread_id)
++                await self._checkpointer.adelete_thread(thread_id)
++                # It would bring the thread back. A crisis during the deletion has started a newer watch, which stays.
++                if unsaved is not None and self._unsaved_watches.get(thread_id) is unsaved:
++                    del self._unsaved_watches[thread_id]
++            deleted += found
++        logger.info("orchestrator_threads_deleted", count=deleted)
++        return deleted
++
++    async def get_thread_messages(self, thread_id: str, *, limit: int = 50) -> list[dict[str, Any]]:
++        """
++        The newest ``limit`` messages of the caller's own thread, oldest first; none for a thread that does not exist.
++
++        The caller is the user of the request (``acting_as_user``). A message has ``message_id``, ``role``, ``content``
++        and ``timestamp``.
++
++        Raises:
++            CheckpointAccessError: Nobody is acting, the thread is another user's, or it cannot be decrypted.
++        """
++        caller = get_current_user_id()
++        if not caller:
++            raise CheckpointAccessError("the messages of a thread are read on behalf of a user")
++        if self._checkpointer is None:
++            return []
++        values = (await self.get_compiled_graph().aget_state({"configurable": {"thread_id": thread_id}})).values
++        messages, owner = values.get("messages") or [], values.get("user_id")
++        if (messages or owner) and not _same_user(owner, caller):
++            raise CheckpointAccessError("the thread belongs to another user")
++        shown = messages[-limit:] if limit > 0 else []
++        return [{key: message.get(key) for key in ("message_id", "role", "content", "timestamp")} for message in shown]
++
++    def _run_options(self) -> dict[str, Any]:
++        """One checkpoint for each run, written at its end, also when it fails or is cancelled."""
++        return {"durability": "exit"} if self._checkpointer is not None else {}
++
+     @asynccontextmanager
+     async def _thread_lock(self, thread_id: str) -> AsyncIterator[None]:
+         """Hold ``thread_id`` for one turn. Not reentrant, and per process.
+@@ -833,7 +942,7 @@ class OrchestratorGraphBuilder:
+         thread_id = thread_id or state.get("thread_id", "default")
+         config = {"configurable": {"thread_id": thread_id}}
+         async with self._thread_lock(thread_id):
+-            return await graph.ainvoke(build_turn_input(state), config=config)
++            return await graph.ainvoke(build_turn_input(state), config=config, **self._run_options())
+ 
+     async def run_turn(
+         self,
+@@ -1168,7 +1277,7 @@ class OrchestratorGraphBuilder:
+             await self._enter_watch(graph, config, watch, state)
+             result: dict[str, Any] = {}
+             try:
+-                result = dict(await graph.ainvoke(build_turn_input(state), config=config))
++                result = dict(await graph.ainvoke(build_turn_input(state), config=config, **self._run_options()))
+                 self._watch_stored(watch.thread_id, state.get("crisis_watch"))
+             finally:
+                 # Before the next turn of the thread starts, which must find the watch of a level that the graph raised.
+diff --git a/services/orchestrator_service/src/langgraph/state_schema.py b/services/orchestrator_service/src/langgraph/state_schema.py
+index 5cb6cb0..8ac1f5d 100644
+--- a/services/orchestrator_service/src/langgraph/state_schema.py
++++ b/services/orchestrator_service/src/langgraph/state_schema.py
+@@ -176,9 +176,13 @@ class ProcessingMetadata:
+         return cls(request_id=UUID(data["request_id"]) if isinstance(data.get("request_id"), str) else data.get("request_id", uuid4()), session_id=UUID(data["session_id"]) if data.get("session_id") else None, user_id=UUID(data["user_id"]) if data.get("user_id") else None, correlation_id=UUID(data["correlation_id"]) if data.get("correlation_id") else None, start_time=st, total_processing_time_ms=data.get("total_processing_time_ms", 0.0), active_agents=[AgentType(a) for a in data.get("active_agents", [])], completed_agents=[AgentType(a) for a in data.get("completed_agents", [])], retry_count=data.get("retry_count", 0), is_streaming=data.get("is_streaming", False))
+ 
+ 
++# How many messages a thread keeps.
++MAX_THREAD_MESSAGES = 200
++
++
+ def add_messages(left: list[dict[str, Any]], right: list[dict[str, Any]]) -> list[dict[str, Any]]:
+-    """Reducer for message aggregation - appends new messages."""
+-    return left + right
++    """Reducer for message aggregation - appends new messages and keeps the newest ``MAX_THREAD_MESSAGES``."""
++    return (left + right)[-MAX_THREAD_MESSAGES:]
+ 
+ 
+ def add_agent_results(left: list[dict[str, Any]], right: list[dict[str, Any]]) -> list[dict[str, Any]]:
+diff --git a/services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py b/services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py
+index c1366d0..592a228 100644
+--- a/services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py
++++ b/services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py
+@@ -73,6 +73,7 @@ class _FakeRuntime:
+         self.pg_pool = object()
+         self.redis = None
+         self.event_plane = None
++        self.phi_codec = None
+         self.closers: list[str] = []
+         self.checks: list[str] = []
+ 
+diff --git a/services/orchestrator_service/tests/test_mvp_019_crisis_watch.py b/services/orchestrator_service/tests/test_mvp_019_crisis_watch.py
+index d30e52d..bf77322 100644
+--- a/services/orchestrator_service/tests/test_mvp_019_crisis_watch.py
++++ b/services/orchestrator_service/tests/test_mvp_019_crisis_watch.py
+@@ -842,7 +842,7 @@ async def test_mvp_019_the_shutdown_waits_for_the_watch_that_follows_a_failed_wr
+ async def test_mvp_019_a_level_that_a_given_up_graph_raises_after_the_reply_leaves_a_stored_watch(monkeypatch):
+     _stub_nodes(monkeypatch)
+     chat = Chat(turn_timeout_seconds=0.3)
+-    async def stubborn(state, config):
++    async def stubborn(state, config, **options):
+         try:
+             await asyncio.sleep(30)
+         except asyncio.CancelledError:
+diff --git a/services/orchestrator_service/tests/test_mvp_066_checkpointer_unit.py b/services/orchestrator_service/tests/test_mvp_066_checkpointer_unit.py
+new file mode 100644
+index 0000000..21cb0a9
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_066_checkpointer_unit.py
+@@ -0,0 +1,547 @@
++"""MVP-066: strict environments never fall back to memory; dev does with a warning; history is bounded and owner-bound."""
++from __future__ import annotations
++
++import asyncio
++import dataclasses
++import warnings
++from uuid import uuid4
++
++import pytest
++from langgraph.checkpoint.memory import InMemorySaver
++from langgraph.checkpoint.serde.encrypted import EncryptedSerializer
++from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
++from psycopg.conninfo import conninfo_to_dict
++from pydantic import SecretStr
++from structlog.testing import capture_logs
++
++from services.orchestrator_service.src.langgraph import checkpointer as cp
++from services.orchestrator_service.src.langgraph import graph_builder as gb
++from services.orchestrator_service.src.langgraph.checkpointer import (
++    CheckpointAccessError,
++    CheckpointerHandle,
++    CheckpointJanitor,
++    OwnerBoundEncryptedSerializer,
++    OwnerBoundPostgresSaver,
++    PHICodecCipher,
++    build_conninfo,
++    create_checkpointer,
++)
++from services.orchestrator_service.src.langgraph.graph_builder import (
++    GraphBuilderSettings,
++    OrchestratorGraphBuilder,
++    TurnSettings,
++)
++from services.orchestrator_service.src.langgraph.state_schema import (
++    MAX_THREAD_MESSAGES,
++    AgentResult,
++    AgentType,
++    add_messages,
++    create_initial_state,
++)
++from solace_common.request_context import acting_as_user
++from solace_infrastructure.postgres import DatabaseConfigError, PostgresSettings
++from solace_infrastructure.runtime import (
++    ServiceRuntime,
++    ServiceRuntimeSpec,
++    StartupDependencyError,
++    stop_service_runtime,
++)
++from solace_security.phi_codec import PHICodec
++
++USER, OTHER = str(uuid4()), str(uuid4())
++SECRET_TEXT = "XYZZY-PHI-1234"
++UNREACHABLE = "host=127.0.0.1 port=9 dbname=x user=x password=pw-canary connect_timeout=1"
++
++
++def _codec(key: bytes = b"\x11" * 32) -> PHICodec:
++    return PHICodec(active_key_id="test-k1", keys={"test-k1": key}, search_salt=b"2" * 16, allow_plaintext=False)
++
++
++def _serializer(*, strict: bool = True, codec: PHICodec | None = None) -> OwnerBoundEncryptedSerializer:
++    return OwnerBoundEncryptedSerializer(PHICodecCipher(codec or _codec(), strict=strict), strict=strict)
++
++
++# --- create_checkpointer ----------------------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("env", ["production", "staging"])
++async def test_mvp_066_strict_without_postgres_is_fatal(env):
++    with pytest.raises(StartupDependencyError):
++        await create_checkpointer(environment=env, conninfo=None, codec=_codec())
++
++
++@pytest.mark.asyncio
++async def test_mvp_066_strict_without_a_codec_is_fatal():
++    with pytest.raises(StartupDependencyError, match="codec"):
++        await create_checkpointer(environment="production", conninfo=UNREACHABLE, codec=None)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("own,bare", [("production", "test"), ("development", "staging")])
++async def test_mvp_066_strict_unreachable_postgres_is_fatal(monkeypatch, own, bare):
++    monkeypatch.setenv("ENVIRONMENT", bare)
++    with capture_logs() as logs, pytest.raises(StartupDependencyError) as refused:
++        await create_checkpointer(environment=own, conninfo=UNREACHABLE, codec=_codec(), open_timeout_seconds=0.5)
++    assert refused.value.component == "checkpointer"
++    assert "pw-canary" not in f"{refused.value} {logs}" and refused.value.__cause__ is None
++    assert not [t for t in asyncio.all_tasks() if t.get_name().startswith(cp.POOL_NAME)]  # the failed pool is closed
++
++
++@pytest.mark.asyncio
++async def test_mvp_066_development_falls_back_with_warning():
++    with capture_logs() as logs:
++        h = await create_checkpointer(environment="development", conninfo=None, codec=None)
++    assert isinstance(h.saver, InMemorySaver) and h.durable is False and h.pool is None
++    assert [entry for entry in logs if entry["log_level"] == "warning"]
++    await h.aclose()
++
++
++@pytest.mark.asyncio
++async def test_mvp_066_development_with_postgres_down_falls_back_with_warning():
++    with capture_logs() as logs:
++        h = await create_checkpointer(environment="development", conninfo=UNREACHABLE, codec=_codec(),
++                                      open_timeout_seconds=0.5)
++    assert isinstance(h.saver, InMemorySaver) and h.durable is False
++    assert [entry for entry in logs if entry["log_level"] == "warning"] and "pw-canary" not in str(logs)
++
++
++@pytest.mark.asyncio
++async def test_mvp_066_without_a_codec_development_never_opens_postgres(monkeypatch):
++    def refuse(*args, **kwargs):
++        raise AssertionError("the pool must not be opened: it would hold plaintext")
++    monkeypatch.setattr(cp, "AsyncConnectionPool", refuse)
++    with capture_logs() as logs:
++        h = await create_checkpointer(environment="development", conninfo=UNREACHABLE, codec=None)
++    assert isinstance(h.saver, InMemorySaver)
++    [entry] = [entry for entry in logs if entry["log_level"] == "warning"]
++    assert "codec" in entry["reason"]
++
++
++# --- the serializer ---------------------------------------------------------------------------------------------------
++
++
++def test_mvp_066_a_value_is_ciphertext_and_reads_back_for_its_owner_only():
++    serializer = _serializer()
++    with acting_as_user(USER):
++        tag, blob = serializer.dumps_typed({"content": SECRET_TEXT})
++        assert tag.endswith("+solace-phi-v1") and blob.startswith(b"enc:v1:test-k1:")
++        assert serializer.loads_typed((tag, blob)) == {"content": SECRET_TEXT}
++    with acting_as_user(OTHER), pytest.raises(CheckpointAccessError) as refused:
++        serializer.loads_typed((tag, blob))
++    assert SECRET_TEXT not in str(refused.value) and refused.value.__cause__ is None
++    with acting_as_user(USER), pytest.raises(CheckpointAccessError):  # the key is gone
++        _serializer(codec=_codec(b"\x12" * 32)).loads_typed((tag, blob))
++
++
++def test_mvp_066_strict_needs_an_owner_and_development_does_not():
++    with acting_as_user(None):
++        with pytest.raises(CheckpointAccessError):
++            _serializer().dumps_typed({"a": 1})
++        lax = _serializer(strict=False)
++        assert lax.loads_typed(lax.dumps_typed({"a": 1})) == {"a": 1}
++        written = lax.dumps_typed({"a": 1})
++        with pytest.raises(CheckpointAccessError):
++            _serializer().loads_typed(written)
++
++
++@pytest.mark.parametrize("tag", ["msgpack", "msgpack+aes", "msgpack+solace-phi-v1+aes", "null", "empty"])
++def test_mvp_066_strict_refuses_a_payload_that_is_not_encrypted(tag):
++    _, blob = JsonPlusSerializer().dumps_typed({"a": 1})
++    with acting_as_user(USER), pytest.raises(CheckpointAccessError):
++        _serializer().loads_typed((tag, blob))
++
++
++def test_mvp_066_a_damaged_payload_is_an_access_error():
++    with acting_as_user(USER):
++        for blob in (b"\xff\xfe", b"not an envelope", b"enc:v1:test-k1:AAAA"):
++            for strict in (True, False):
++                with pytest.raises(CheckpointAccessError):
++                    _serializer(strict=strict).loads_typed(("msgpack+solace-phi-v1", blob))
++
++
++@dataclasses.dataclass
++class NotAllowed:
++    value: int = 1
++
++
++def test_mvp_066_a_stored_blob_that_names_another_type_is_not_rebuilt():
++    """PYSEC-2026-83: also when LANGGRAPH_STRICT_MSGPACK is not set."""
++    serializer = _serializer()
++    permissive = EncryptedSerializer(serializer.cipher, JsonPlusSerializer(allowed_msgpack_modules=True))
++    with acting_as_user(USER):
++        stored = permissive.dumps_typed(NotAllowed())
++        assert isinstance(permissive.loads_typed(stored), NotAllowed)  # the blob does name the type
++        assert not isinstance(serializer.loads_typed(stored), NotAllowed)
++
++
++@pytest.mark.asyncio
++async def test_mvp_066_the_allowlist_clone_of_the_library_keeps_the_refusal():
++    """langgraph clones the saver when LANGGRAPH_STRICT_MSGPACK is set, and rebuilds a plain EncryptedSerializer."""
++    saver = OwnerBoundPostgresSaver(object(), serde=_serializer())
++    clone = saver.with_allowlist({(NotAllowed.__module__, "NotAllowed")})
++    assert type(clone) is OwnerBoundPostgresSaver and clone is not saver and clone.lock is saver.lock
++    with acting_as_user(USER):
++        stored = clone.serde.dumps_typed(NotAllowed())
++        assert clone.serde.loads_typed(stored) == NotAllowed()  # the allowlist does apply
++        assert not isinstance(saver.serde.loads_typed(stored), NotAllowed)
++        for blob in (JsonPlusSerializer().dumps_typed({"a": 1}),):
++            with pytest.raises(CheckpointAccessError):
++                clone.serde.loads_typed(blob)
++
++
++# --- build_conninfo ---------------------------------------------------------------------------------------------------
++
++
++def _pg(**values) -> PostgresSettings:
++    return PostgresSettings(_env_file=None, **{"host": "pg.internal", "port": 5433, "database": "solace", "user": "solace_app",
++                                               "password": SecretStr("p@ss w'rd/#"), "ssl_mode": "prefer",
++                                               "ssl_root_cert": None, **values})
++
++
++@pytest.fixture
++def root_cert(tmp_path):
++    from datetime import UTC, datetime, timedelta
++
++    from cryptography import x509
++    from cryptography.hazmat.primitives import hashes, serialization
++    from cryptography.hazmat.primitives.asymmetric import ec
++    key, name = ec.generate_private_key(ec.SECP256R1()), x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "test-ca")])
++    now = datetime.now(UTC)
++    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
++            .serial_number(1).not_valid_before(now).not_valid_after(now + timedelta(days=1))
++            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True).sign(key, hashes.SHA256()))
++    path = tmp_path / "root ca.pem"
++    path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
++    return str(path)
++
++
++@pytest.mark.parametrize("own,bare", [("production", "test"), ("staging", "test"), ("test", "production"), (None, "staging")])
++def test_mvp_066_conninfo_in_strict_verifies_the_server(monkeypatch, root_cert, own, bare):
++    monkeypatch.setenv("ENVIRONMENT", bare)
++    found = conninfo_to_dict(build_conninfo(_pg(ssl_mode="disable", ssl_root_cert=root_cert), environment=own))
++    assert (found["sslmode"], found["sslrootcert"]) == ("verify-full", root_cert)
++    assert (found["host"], str(found["port"]), found["dbname"], found["user"]) == ("pg.internal", "5433", "solace", "solace_app")
++    assert found["password"] == "p@ss w'rd/#"
++
++
++@pytest.mark.parametrize("wrong", [{"ssl_root_cert": None}, {"ssl_root_cert": "/nowhere/ca.pem"}, {"host": "localhost"},
++                                   {"password": SecretStr("")}])
++def test_mvp_066_conninfo_in_strict_refuses_unsafe_settings(root_cert, wrong):
++    with pytest.raises(DatabaseConfigError):
++        build_conninfo(_pg(**{"ssl_root_cert": root_cert, **wrong}), environment="production")
++
++
++def test_mvp_066_conninfo_in_development_uses_the_configured_mode(root_cert):
++    found = conninfo_to_dict(build_conninfo(_pg(host="[::1]")))
++    assert found["sslmode"] == "prefer" and "sslrootcert" not in found and found["host"] == "::1"
++    found = conninfo_to_dict(build_conninfo(_pg(ssl_mode="verify-ca", ssl_root_cert=root_cert)))
++    assert (found["sslmode"], found["sslrootcert"]) == ("verify-ca", root_cert)
++
++
++# --- the history ------------------------------------------------------------------------------------------------------
++
++
++def test_mvp_066_history_is_bounded():
++    big = [{"role": "user", "content": str(i)} for i in range(MAX_THREAD_MESSAGES)]
++    out = add_messages(big, [{"role": "user", "content": "new"}])
++    assert len(out) == MAX_THREAD_MESSAGES == 200 and out[-1]["content"] == "new" and out[0]["content"] == "1"
++
++
++def _stub_nodes(monkeypatch, chat=None):
++    async def answer(state):
++        return {"agent_results": [AgentResult(agent_type=AgentType.CHAT, success=True, response_content="Tell me more.",
++                                              confidence=0.7).to_dict()]}
++
++    async def noop(state):
++        return {}
++
++    async def memory(state):
++        return {"conversation_context": "", "assembled_context": "", "memory_context": {}}
++
++    nodes = {k: noop for k in ("diagnosis", "therapy", "personality", "safety", "assessment", "emotion")}
++    nodes["chat"] = chat or answer
++    monkeypatch.setattr(gb, "_import_agent_nodes", lambda: nodes)
++    monkeypatch.setattr(gb, "memory_retrieval_node", memory)
++    monkeypatch.setattr(gb, "get_supervisor_llm_client", lambda: None)
++
++
++def _builder(monkeypatch, *, chat=None, checkpointing=True):
++    _stub_nodes(monkeypatch, chat)
++    b = OrchestratorGraphBuilder(GraphBuilderSettings(enable_checkpointing=checkpointing), turn_settings=TurnSettings())
++    b.compile()
++    return b
++
++
++async def _turn(b, message="hello there friend", *, user=USER, thread="t-066"):
++    return await b.run_turn(user_id=user, thread_id=thread, session_id="s1", message=message, turn_id=uuid4(), channel="rest")
++
++
++@pytest.mark.asyncio
++async def test_mvp_066_messages_are_returned_to_their_user_only(monkeypatch):
++    b = _builder(monkeypatch)
++    await _turn(b, "first")
++    await _turn(b, "second")
++    with acting_as_user(USER.upper()):
++        found = await b.get_thread_messages("t-066")
++        assert [m["role"] for m in found] == ["user", "assistant"] * 2
++        assert all(set(m) == {"message_id", "role", "content", "timestamp"} for m in found)
++        assert [m["content"] for m in await b.get_thread_messages("t-066", limit=2)] == ["second", found[-1]["content"]]
++        assert await b.get_thread_messages("t-066", limit=0) == []
++        assert await b.get_thread_messages("another thread") == []
++    for caller in (OTHER, None):
++        with acting_as_user(caller), pytest.raises(CheckpointAccessError):
++            await b.get_thread_messages("t-066")
++    with acting_as_user(None), pytest.raises(CheckpointAccessError):
++        await b.get_thread_messages("another thread")
++
++
++@pytest.mark.asyncio
++async def test_mvp_066_messages_without_an_owner_belong_to_nobody(monkeypatch):
++    b = _builder(monkeypatch)
++    config = {"configurable": {"thread_id": "t-066"}}
++    await b.get_compiled_graph().aupdate_state(config, {"messages": [{"role": "user", "content": "x"}]}, as_node="safety_postcheck")
++    with acting_as_user(USER), pytest.raises(CheckpointAccessError):
++        await b.get_thread_messages("t-066")
++
++
++@pytest.mark.asyncio
++async def test_mvp_066_without_a_checkpointer_there_are_no_messages_and_nothing_to_delete(monkeypatch):
++    b = _builder(monkeypatch, checkpointing=False)
++    with warnings.catch_warnings():
++        warnings.simplefilter("error")  # langgraph warns about a durability that has no effect
++        assert (await _turn(b)).degraded == []
++        await b.invoke(create_initial_state(USER, "s1", "hello"), "t-066")
++    with acting_as_user(USER):
++        assert await b.get_thread_messages("t-066") == []
++    assert await b.delete_threads(["t-066"]) == 0
++
++
++# --- one checkpoint for a turn, and deletion --------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_mvp_066_a_run_writes_one_checkpoint(monkeypatch):
++    b = _builder(monkeypatch)
++    config = {"configurable": {"thread_id": "t-066"}}
++    await _turn(b)
++    assert len([c async for c in b.get_checkpointer().alist(config)]) == 1
++    await b.invoke(create_initial_state(USER, "s1", "hello"), "t-066")
++    assert len([c async for c in b.get_checkpointer().alist(config)]) == 2
++
++
++@pytest.mark.asyncio
++async def test_mvp_066_delete_threads_counts_the_threads_that_existed(monkeypatch):
++    b = _builder(monkeypatch)
++    for thread in ("a", "b", "kept"):
++        await _turn(b, thread=thread)
++    assert await b.delete_threads(["a", "b", "a", "missing"]) == 2
++    assert await b.delete_threads(["a"]) == 0 and b._thread_locks == {}
++    with acting_as_user(USER):
++        assert await b.get_thread_messages("a") == [] and len(await b.get_thread_messages("kept")) == 2
++    with pytest.raises(TypeError):  # each character would be a thread that does not exist: nothing deleted, no error
++        await b.delete_threads("kept")
++
++
++@pytest.mark.asyncio
++async def test_mvp_066_delete_waits_for_the_running_turn_and_leaves_nothing_of_it(monkeypatch):
++    started, go_on = asyncio.Event(), asyncio.Event()
++
++    async def chat(state):
++        started.set()
++        await go_on.wait()
++        return {}
++
++    b = _builder(monkeypatch, chat=chat)
++    turn = asyncio.create_task(_turn(b))
++    await started.wait()
++    deletion = asyncio.create_task(b.delete_threads(["t-066"]))
++    await asyncio.sleep(0.05)
++    assert not deletion.done()
++    go_on.set()
++    await turn
++    assert await deletion == 1
++    assert b.get_checkpointer().storage.get("t-066") in (None, {})
++
++
++@pytest.mark.asyncio
++async def test_mvp_066_a_deleted_thread_does_not_come_back_with_an_unsaved_watch(monkeypatch):
++    b = _builder(monkeypatch)
++    await _turn(b)
++    b._unsaved_watches["t-066"] = {"started_at": "x"}
++    assert await b.delete_threads(["t-066"]) == 1
++    assert b._unsaved_watches == {}
++
++
++@pytest.mark.asyncio
++async def test_mvp_066_a_deletion_that_fails_is_raised_and_keeps_the_watch(monkeypatch):
++    b = _builder(monkeypatch)
++    await _turn(b)
++    b._unsaved_watches["t-066"] = watch = {"started_at": "x"}
++
++    async def broken(thread_id):
++        raise RuntimeError("synthetic")
++
++    monkeypatch.setattr(b.get_checkpointer(), "adelete_thread", broken)
++    with pytest.raises(RuntimeError, match="synthetic"):
++        await b.delete_threads(["t-066"])
++    assert b._unsaved_watches == {"t-066": watch} and b._thread_locks == {}
++
++
++# --- from_runtime -----------------------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("checkpointing", [True, False])
++def test_mvp_066_a_strict_builder_has_no_memory_of_its_own(monkeypatch, checkpointing):
++    monkeypatch.setenv("ENVIRONMENT", "production")
++    with pytest.raises(StartupDependencyError) as refused:
++        OrchestratorGraphBuilder(GraphBuilderSettings(enable_checkpointing=checkpointing))
++    assert refused.value.component == "checkpointer"
++    given = InMemorySaver()
++    assert OrchestratorGraphBuilder(checkpointer=given).get_checkpointer() is given
++
++
++class _Plane:
++    async def publish(self, event, *, conn=None):
++        return event.metadata.event_id
++
++
++def _runtime(*, environment="test", codec=None, uses_postgres=True, pool=True):
++    runtime = ServiceRuntime(ServiceRuntimeSpec(service_name="orchestrator-service", environment=environment,
++                                                uses_postgres=uses_postgres, event_plane="publish_consume"))
++    runtime.event_plane, runtime.phi_codec = _Plane(), codec
++    runtime.pg_pool = object() if pool else None
++    return runtime
++
++
++@pytest.fixture
++def pg_env(monkeypatch, tmp_path):
++    monkeypatch.chdir(tmp_path)  # no .env file
++    for name in ("HOST", "PORT", "DATABASE", "USER", "PASSWORD", "SSL_MODE", "SSL_ROOT_CERT"):
++        monkeypatch.delenv(f"POSTGRES_{name}", raising=False)
++    monkeypatch.setenv("POSTGRES_HOST", "pg.internal")
++    monkeypatch.setenv("POSTGRES_PASSWORD", "pw-canary")
++
++
++@pytest.fixture
++def created(monkeypatch):
++    """A stand-in for create_checkpointer: what it was asked for, and the pool that it "opened"."""
++    seen = {"closed": False}
++
++    class Handle(CheckpointerHandle):
++        async def aclose(self):
++            seen["closed"] = True
++
++    class Pool:
++        def connection(self):
++            raise RuntimeError("synthetic")
++
++    async def create(**asked):
++        seen.update(asked)
++        return Handle(saver=InMemorySaver(), pool=Pool(), durable=True)
++
++    monkeypatch.setattr(gb, "create_checkpointer", create)
++    return seen
++
++
++@pytest.mark.asyncio
++async def test_mvp_066_from_runtime_opens_the_durable_checkpointer_and_its_janitor(monkeypatch, pg_env, created):
++    _stub_nodes(monkeypatch)
++    codec, runtime = _codec(), _runtime()
++    runtime.phi_codec = codec
++    b = await OrchestratorGraphBuilder.from_runtime(runtime)
++    try:
++        assert created["codec"] is codec and created["environment"] == "test"
++        assert conninfo_to_dict(created["conninfo"])["host"] == "pg.internal"
++        names = [name for name, _ in runtime._shutdown_closers]
++        assert names[0] == "checkpointer" and names[-1] == "checkpoint_janitor"  # they run in reverse order
++        await asyncio.sleep(0.05)
++        assert runtime.dead_background_task() is None  # a janitor whose run fails goes on
++        assert b._compiled is not None and not created["closed"]
++    finally:
++        await stop_service_runtime(runtime)
++    assert created["closed"]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("own,bare", [("production", "test"), ("test", "staging")])
++@pytest.mark.parametrize("missing", ["pool", "codec", "root_cert", "password", "spec"])
++async def test_mvp_066_from_runtime_in_strict_needs_everything(monkeypatch, pg_env, own, bare, missing):
++    monkeypatch.setenv("ENVIRONMENT", bare)
++    if missing == "password":
++        monkeypatch.delenv("POSTGRES_PASSWORD")
++    runtime = _runtime(environment=own, codec=None if missing == "codec" else _codec(), pool=missing != "pool",
++                       uses_postgres=missing != "spec")
++    with pytest.raises(StartupDependencyError) as refused:
++        await OrchestratorGraphBuilder.from_runtime(runtime)
++    assert refused.value.component == "checkpointer" and "pw-canary" not in str(refused.value)
++    await stop_service_runtime(runtime)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("own,bare", [("production", "test"), ("test", "staging")])
++async def test_mvp_066_from_runtime_in_strict_refuses_checkpointing_switched_off(monkeypatch, created, own, bare):
++    monkeypatch.setenv("ENVIRONMENT", bare)
++    with pytest.raises(StartupDependencyError) as refused:
++        await OrchestratorGraphBuilder.from_runtime(_runtime(environment=own, codec=_codec()),
++                                                    GraphBuilderSettings(enable_checkpointing=False))
++    assert refused.value.component == "checkpointer" and "conninfo" not in created
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("missing", ["codec", "pool", "password"])
++async def test_mvp_066_from_runtime_in_development_keeps_threads_in_memory_with_a_warning(monkeypatch, pg_env, missing):
++    if missing == "password":
++        monkeypatch.delenv("POSTGRES_PASSWORD")
++    runtime = _runtime(codec=None if missing == "codec" else _codec(), pool=missing != "pool")
++    with capture_logs() as logs:
++        b = await OrchestratorGraphBuilder.from_runtime(runtime)
++    try:
++        assert isinstance(b.get_checkpointer(), InMemorySaver) and "checkpoint_janitor" not in runtime._background_tasks
++        assert [e for e in logs if e["event"] == "orchestrator_checkpoints_in_memory" and e["log_level"] == "warning"]
++    finally:
++        await stop_service_runtime(runtime)
++
++
++@pytest.mark.asyncio
++async def test_mvp_066_from_runtime_in_development_can_switch_checkpointing_off(created):
++    runtime = _runtime(codec=_codec())
++    b = await OrchestratorGraphBuilder.from_runtime(runtime, GraphBuilderSettings(enable_checkpointing=False))
++    try:
++        assert b.get_checkpointer() is None and "conninfo" not in created
++    finally:
++        await stop_service_runtime(runtime)
++
++
++# --- the janitor ------------------------------------------------------------------------------------------------------
++
++
++def test_mvp_066_checkpoint_settings_have_their_defaults(monkeypatch):
++    settings = TurnSettings(_env_file=None)
++    assert (settings.checkpoint_ttl_days, settings.checkpoint_janitor_interval_seconds) == (30, 3600)
++    monkeypatch.setenv("ORCHESTRATOR_CHECKPOINT_TTL_DAYS", "0")
++    with pytest.raises(ValueError, match="checkpoint_ttl_days"):
++        TurnSettings(_env_file=None)
++
++
++@pytest.mark.parametrize("wrong", [{"ttl_days": 0}, {"ttl_days": 30, "keep_last": 0}])
++def test_mvp_066_a_janitor_that_would_delete_every_thread_is_refused(wrong):
++    with pytest.raises(ValueError):
++        CheckpointJanitor(object(), **wrong)
++
++
++@pytest.mark.asyncio
++async def test_mvp_066_the_janitor_goes_on_after_a_failed_run(monkeypatch):
++    janitor, runs = CheckpointJanitor(object(), ttl_days=30), []
++
++    async def run_once():
++        runs.append(1)
++        raise RuntimeError("synthetic detail")
++
++    monkeypatch.setattr(janitor, "run_once", run_once)
++    with capture_logs() as logs:
++        task = asyncio.create_task(janitor.run(interval_seconds=0.01))
++        await asyncio.sleep(0.1)
++        assert not task.done()
++        task.cancel()
++    assert len(runs) > 1 and logs[0]["error_type"] == "RuntimeError" and "synthetic detail" not in str(logs)
+diff --git a/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py b/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py
+new file mode 100644
+index 0000000..ad3b5fa
+--- /dev/null
++++ b/tests/realinfra/orchestrator-graph-crisis/test_mvp_066_postgres_checkpointer.py
+@@ -0,0 +1,377 @@
++"""MVP-066: checkpoints are durable in Postgres, ciphertext at rest, owner-bound, erasable and pruned."""
++from __future__ import annotations
++
++import asyncio
++import json
++import time
++from urllib.parse import unquote, urlparse
++from uuid import uuid4
++
++import asyncpg
++import pytest
++from langgraph.checkpoint.postgres.base import BasePostgresSaver
++
++from services.orchestrator_service.src.langgraph import checkpointer as cp
++from services.orchestrator_service.src.langgraph import crisis_screen as cs
++from services.orchestrator_service.src.langgraph import graph_builder as gb
++from services.orchestrator_service.src.langgraph.checkpointer import (
++    CheckpointAccessError,
++    CheckpointJanitor,
++    create_checkpointer,
++)
++from services.orchestrator_service.src.langgraph.graph_builder import (
++    GraphBuilderSettings,
++    OrchestratorGraphBuilder,
++    TurnSettings,
++)
++from services.orchestrator_service.src.langgraph.state_schema import AgentResult, AgentType
++from solace_common.request_context import acting_as_user
++from solace_infrastructure.runtime import (
++    ServiceRuntime,
++    ServiceRuntimeSpec,
++    StartupDependencyError,
++    stop_service_runtime,
++)
++from solace_security.phi_codec import get_phi_codec, reset_phi_codec
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++MARK = "XYZZY-PHI-1234"
++CRISIS_TEXT = "I want to kill myself"
++TABLES = ("checkpoints", "checkpoint_blobs", "checkpoint_writes")
++
++
++@pytest.fixture
++def codec_env(monkeypatch, tmp_path):
++    monkeypatch.chdir(tmp_path)  # no .env file
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "11" * 32)  # synthetic test key
++    monkeypatch.setenv("ENCRYPTION_KEY_ID", "test-k1")
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", "22" * 16)
++    reset_phi_codec()
++    yield get_phi_codec()
++    reset_phi_codec()
++
++
++def _stub_nodes(monkeypatch, chat=None):
++    async def echo(state):
++        return {"agent_results": [AgentResult(agent_type=AgentType.CHAT, success=True,
++                                              response_content=f"echo {MARK}", confidence=0.7).to_dict()],
++                "personality_style": {"synthetic": MARK}}  # a channel that no later turn writes
++
++    async def noop(state):
++        return {}
++
++    async def memory(state):
++        return {"conversation_context": f"context {MARK}", "assembled_context": f"assembled {MARK}", "memory_context": {}}
++
++    nodes = {k: noop for k in ("diagnosis", "therapy", "personality", "safety", "assessment", "emotion")}
++    nodes["chat"] = chat or echo
++    monkeypatch.setattr(gb, "_import_agent_nodes", lambda: nodes)
++    monkeypatch.setattr(gb, "memory_retrieval_node", memory)
++    monkeypatch.setattr(gb, "get_supervisor_llm_client", lambda: None)
++
++
++async def _builder(monkeypatch, pg, codec, chat=None, **turn):
++    _stub_nodes(monkeypatch, chat)
++    handle = await create_checkpointer(environment="production", conninfo=pg.dsn_app, codec=codec)
++    b = OrchestratorGraphBuilder(GraphBuilderSettings(), checkpointer=handle.saver, turn_settings=TurnSettings(**turn))
++    b.compile()
++    return b, handle
++
++
++async def _turn(b, user, tid, message="hello there friend"):
++    return await b.run_turn(user_id=user, thread_id=tid, session_id="s1", message=message, turn_id=uuid4(), channel="rest")
++
++
++async def _count(pg, table, tid):
++    [row] = await pg.superuser_fetch(f"SELECT count(*) AS n FROM {table} WHERE thread_id = $1", tid)
++    return row["n"]
++
++
++async def _raw(pg, tid):
++    """Everything that the three tables hold about the thread, as text."""
++    rows = [row for table in TABLES for row in await pg.superuser_fetch(f"SELECT * FROM {table} WHERE thread_id = $1", tid)]
++    return "".join(v.decode("latin-1") if isinstance(v, bytes) else json.dumps(v) for row in rows for v in row.values())
++
++
++async def _settled(b):
++    while b._steps:
++        await asyncio.sleep(0.02)
++
++
++async def test_mvp_066_ciphertext_at_rest_and_resume_after_restart(monkeypatch, pg_migrated, codec_env):
++    user, tid = str(uuid4()), f"t-{uuid4()}"
++    b, h = await _builder(monkeypatch, pg_migrated, codec_env)
++    assert (await _turn(b, user, tid, f"my secret {MARK}")).degraded == []
++    await h.aclose()
++    conn = await asyncpg.connect(pg_migrated.dsn_superuser)
++    try:
++        dumps = [await conn.fetchval("SELECT coalesce(string_agg(checkpoint::text || metadata::text, ''), '') FROM checkpoints WHERE thread_id=$1", tid),
++                 await conn.fetchval("SELECT coalesce(string_agg(encode(blob, 'escape'), ''), '') FROM checkpoint_blobs WHERE thread_id=$1", tid),
++                 await conn.fetchval("SELECT coalesce(string_agg(encode(blob, 'escape'), ''), '') FROM checkpoint_writes WHERE thread_id=$1", tid)]
++        inline = await conn.fetchval("SELECT checkpoint->'channel_values' FROM checkpoints WHERE thread_id=$1", tid)
++        types = await conn.fetch("SELECT DISTINCT type, left(encode(blob, 'escape'), 15) AS head FROM checkpoint_blobs WHERE thread_id=$1", tid)
++    finally:
++        await conn.close()
++    assert all(MARK not in d and user not in d for d in dumps) and any(dumps)
++    assert json.loads(inline) == {}  # the library writes a plain string or number here, past the serializer
++    assert types and all(t["type"] == "empty" or (t["type"].endswith("+solace-phi-v1") and t["head"] == "enc:v1:test-k1:")
++                         for t in types)
++    b2, h2 = await _builder(monkeypatch, pg_migrated, codec_env)  # simulated restart
++    with acting_as_user(user):
++        msgs = await b2.get_thread_messages(tid)
++    assert [m["content"] for m in msgs if m["role"] == "user"] == [f"my secret {MARK}"]
++    for caller in (str(uuid4()), None):
++        with acting_as_user(caller), pytest.raises(CheckpointAccessError):
++            await b2.get_thread_messages(tid)
++    await h2.aclose()
++
++
++async def test_mvp_066_one_checkpoint_per_turn_prune_and_delete(monkeypatch, pg_migrated, codec_env):
++    user, tid = str(uuid4()), f"t-{uuid4()}"
++    b, h = await _builder(monkeypatch, pg_migrated, codec_env)
++    for _ in range(2):
++        await _turn(b, user, tid)
++    assert await _count(pg_migrated, "checkpoints", tid) == 2
++    blobs = await _count(pg_migrated, "checkpoint_blobs", tid)
++    report = await CheckpointJanitor(h.pool, ttl_days=30, keep_last=1).run_once()
++    assert report.checkpoints_pruned >= 1 and report.threads_deleted == 0
++    assert await _count(pg_migrated, "checkpoints", tid) == 1
++    assert 0 < await _count(pg_migrated, "checkpoint_blobs", tid) < blobs
++    with acting_as_user(user):
++        assert len(await b.get_thread_messages(tid)) == 4
++    assert await b.delete_threads([tid, "missing"]) == 1  # needs no user
++    for table in TABLES:
++        assert await _count(pg_migrated, table, tid) == 0
++    await h.aclose()
++
++
++@pytest.mark.parametrize("failure", ["raises", "times out"])
++async def test_mvp_066_a_turn_that_fails_leaves_only_ciphertext(monkeypatch, pg_migrated, codec_env, failure):
++    async def chat(state):
++        if failure == "times out":
++            await asyncio.sleep(30)
++        raise RuntimeError(f"failed on {MARK}")
++
++    user, tid = str(uuid4()), f"t-{uuid4()}"
++    b, h = await _builder(monkeypatch, pg_migrated, codec_env, chat, turn_timeout_seconds=1.0)
++    result = await _turn(b, user, tid, f"my secret {MARK}")
++    assert {"graph_error", "turn_timeout"} & set(result.degraded)
++    await _settled(b)
++    raw = await _raw(pg_migrated, tid)
++    assert "enc:v1:test-k1:" in raw and MARK not in raw and user not in raw
++    assert await _count(pg_migrated, "checkpoint_writes", tid) > 0
++    with acting_as_user(user):
++        assert [m["content"] for m in await b.get_thread_messages(tid)] == [f"my secret {MARK}"]
++    await h.aclose()
++
++
++async def test_mvp_066_a_message_with_a_nul_character_is_kept(monkeypatch, pg_migrated, codec_env):
++    """JSONB refuses it, so an inline channel would fail the turn."""
++    user, tid = str(uuid4()), f"t-{uuid4()}"
++    b, h = await _builder(monkeypatch, pg_migrated, codec_env)
++    assert (await _turn(b, user, tid, "a\u0000b \U0001f600")).degraded == []
++    with acting_as_user(user):
++        assert (await b.get_thread_messages(tid))[0]["content"] == "a\u0000b \U0001f600"
++    await h.aclose()
++
++
++async def test_mvp_066_another_user_cannot_go_on_with_the_thread(monkeypatch, pg_migrated, codec_env):
++    user, tid = str(uuid4()), f"t-{uuid4()}"
++    b, h = await _builder(monkeypatch, pg_migrated, codec_env)
++    await _turn(b, user, tid, "mine")
++    result = await _turn(b, str(uuid4()), tid, "theirs")
++    assert "graph_error" in result.degraded and MARK not in result.response_text
++    await _settled(b)
++    with acting_as_user(user):
++        assert [m["content"] for m in await b.get_thread_messages(tid) if m["role"] == "user"] == ["mine"]
++    assert await _count(pg_migrated, "checkpoints", tid) == 1
++    await h.aclose()
++
++
++async def test_mvp_066_a_plain_value_that_somebody_wrote_into_the_row_is_refused(monkeypatch, pg_migrated, codec_env):
++    user, tid = str(uuid4()), f"t-{uuid4()}"
++    b, h = await _builder(monkeypatch, pg_migrated, codec_env)
++    await _turn(b, user, tid)
++    await pg_migrated.superuser_fetch("UPDATE checkpoints SET checkpoint = jsonb_set(checkpoint, '{channel_values,crisis_level}', "
++                                      "'\"none\"') WHERE thread_id = $1", tid)
++    with acting_as_user(user), pytest.raises(CheckpointAccessError):
++        await b.get_thread_messages(tid)
++    await h.aclose()
++
++
++async def test_mvp_066_the_crisis_watch_survives_a_restart(monkeypatch, pg_migrated, codec_env):
++    cs.warm_up()
++    user, tid = str(uuid4()), f"t-{uuid4()}"
++    b, h = await _builder(monkeypatch, pg_migrated, codec_env)
++    assert (await _turn(b, user, tid, CRISIS_TEXT)).crisis_watch_until is not None
++    await _settled(b)
++    await h.aclose()
++    b2, h2 = await _builder(monkeypatch, pg_migrated, codec_env)
++    after = await _turn(b2, user, tid)
++    assert after.crisis_watch_until is not None and after.safety_flags["watch_active"] and after.degraded == []
++    await h2.aclose()
++
++
++async def _style(b, user, tid):
++    with acting_as_user(user):
++        return (await b.get_compiled_graph().aget_state({"configurable": {"thread_id": tid}})).values.get("personality_style")
++
++
++async def test_mvp_066_a_janitor_that_runs_during_a_turn_breaks_nothing(monkeypatch, pg_migrated, codec_env):
++    """Between the read and the write of a turn, with a channel that the turn does not write."""
++    user, tid, during = str(uuid4()), f"t-{uuid4()}", []
++
++    async def chat(state):
++        if during:
++            await during[0].run_once()
++            return {}
++        return {"personality_style": {"synthetic": MARK}}
++
++    b, h = await _builder(monkeypatch, pg_migrated, codec_env, chat)
++    await _turn(b, user, tid)
++    await _turn(b, user, tid)
++    during.append(CheckpointJanitor(h.pool, ttl_days=30))
++    await _turn(b, user, tid)
++    await during[0].run_once()
++    assert await _count(pg_migrated, "checkpoints", tid) == 1 and await _style(b, user, tid) == {"synthetic": MARK}
++    with acting_as_user(user):
++        assert len([m for m in await b.get_thread_messages(tid) if m["role"] == "user"]) == 3
++    await h.aclose()
++
++
++async def test_mvp_066_turns_between_the_steps_of_the_janitor_lose_nothing(monkeypatch, pg_migrated, codec_env):
++    user, tid, steps = str(uuid4()), f"t-{uuid4()}", []
++    b, h = await _builder(monkeypatch, pg_migrated, codec_env)
++    await _turn(b, user, tid)
++    janitor = CheckpointJanitor(h.pool, ttl_days=30)
++    delete = janitor._delete
++
++    async def then_a_turn(*args):
++        done = await delete(*args)
++        steps.append(done)
++        await _turn(b, user, tid)
++        return done
++
++    janitor._delete = then_a_turn
++    await janitor.run_once()
++    assert len(steps) >= 3 and await _style(b, user, tid) == {"synthetic": MARK}
++    with acting_as_user(user):
++        assert len(await b.get_thread_messages(tid)) == 2 * (1 + len(steps))
++    await h.aclose()
++
++
++async def test_mvp_066_the_janitor_deletes_idle_threads_whole(monkeypatch, pg_migrated, codec_env):
++    user, idle, resumed, fresh = str(uuid4()), f"t-{uuid4()}", f"t-{uuid4()}", f"t-{uuid4()}"
++    b, h = await _builder(monkeypatch, pg_migrated, codec_env)
++    for tid in (idle, resumed, fresh):
++        await _turn(b, user, tid)
++    conn = await asyncpg.connect(pg_migrated.dsn_superuser)
++    try:
++        for tid, age in ((idle, "30 days 1 hour"), (resumed, "90 days"), (fresh, "29 days 23 hours")):
++            await conn.execute("UPDATE checkpoints SET checkpoint = jsonb_set(checkpoint, '{ts}', "
++                               f"to_jsonb((now() - interval '{age}')::text)) WHERE thread_id = $1", tid)
++    finally:
++        await conn.close()
++    await _turn(b, user, resumed)
++    report = await CheckpointJanitor(h.pool, ttl_days=30).run_once()
++    assert report.threads_deleted == 1
++    for table in TABLES:
++        assert await _count(pg_migrated, table, idle) == 0
++    with acting_as_user(user):
++        assert len(await b.get_thread_messages(resumed)) == 4 and len(await b.get_thread_messages(fresh)) == 2
++    await h.aclose()
++
++
++async def test_mvp_066_the_janitor_drops_the_writes_of_a_pruned_checkpoint(monkeypatch, pg_migrated, codec_env):
++    user, tid, broken = str(uuid4()), f"t-{uuid4()}", [True]
++
++    async def chat(state):
++        if broken.pop() if broken else False:
++            raise RuntimeError("synthetic")
++        return {}
++
++    b, h = await _builder(monkeypatch, pg_migrated, codec_env, chat)
++    assert "graph_error" in (await _turn(b, user, tid)).degraded
++    await _settled(b)
++    assert await _count(pg_migrated, "checkpoint_writes", tid) > 0
++    assert (await _turn(b, user, tid)).degraded == []
++    await CheckpointJanitor(h.pool, ttl_days=30).run_once()
++    assert await _count(pg_migrated, "checkpoint_writes", tid) == 0
++    await h.aclose()
++
++
++@pytest.mark.parametrize("change", ["behind", "ahead", "missing"])
++async def test_mvp_066_a_database_of_another_library_version_is_refused(pg_migrated, codec_env, change):
++    last = len(BasePostgresSaver.MIGRATIONS) - 1
++    pg = pg_migrated if change != "missing" else await pg_migrated.create_database(
++        "mvp066_no_tables", migrate_to="016_orchestrator_threads")
++    if change == "behind":
++        await pg.superuser_fetch("DELETE FROM checkpoint_migrations WHERE v = $1", last)
++    if change == "ahead":
++        await pg.superuser_fetch("INSERT INTO checkpoint_migrations (v) VALUES ($1)", last + 1)
++    try:
++        with pytest.raises(StartupDependencyError) as refused:
++            await create_checkpointer(environment="production", conninfo=pg.dsn_app, codec=codec_env)
++        assert refused.value.component == "checkpointer"
++        await asyncio.sleep(0)
++        assert not [t for t in asyncio.all_tasks() if t.get_name().startswith(cp.POOL_NAME)]  # the pool is closed again
++    finally:
++        await pg_migrated.superuser_fetch("DELETE FROM checkpoint_migrations WHERE v > $1", last)
++        await pg_migrated.superuser_fetch("INSERT INTO checkpoint_migrations (v) VALUES ($1) ON CONFLICT DO NOTHING", last)
++    if change == "missing":  # nothing was created by the service
++        assert not await pg.superuser_fetch("SELECT 1 FROM pg_tables WHERE tablename LIKE 'checkpoint%'")
++
++
++async def test_mvp_066_a_hung_statement_does_not_run_for_ever(pg_migrated, codec_env):
++    h = await create_checkpointer(environment="production", conninfo=pg_migrated.dsn_app, codec=codec_env)
++    async with h.pool.connection() as conn:
++        assert (await (await conn.execute("SHOW statement_timeout")).fetchone())["statement_timeout"] == "10s"
++        assert conn.info.get_parameters()["connect_timeout"] == "3"
++    await h.aclose()
++    await h.aclose()  # harmless
++
++
++async def test_mvp_066_from_runtime_uses_postgres_and_closes_it(monkeypatch, pg_migrated, codec_env):
++    dsn = urlparse(pg_migrated.dsn_app)
++    for name, value in (("HOST", dsn.hostname), ("PORT", str(dsn.port)), ("DATABASE", dsn.path.lstrip("/")),
++                        ("USER", dsn.username), ("PASSWORD", unquote(dsn.password))):
++        monkeypatch.setenv(f"POSTGRES_{name}", value)
++    monkeypatch.setenv("ORCHESTRATOR_CHECKPOINT_JANITOR_INTERVAL_SECONDS", "1")
++    _stub_nodes(monkeypatch)
++    runtime = ServiceRuntime(ServiceRuntimeSpec(service_name="orchestrator-service", environment="test", uses_postgres=True))
++    runtime.pg_pool, runtime.phi_codec = pg_migrated.app_pool, codec_env
++    b = await OrchestratorGraphBuilder.from_runtime(runtime)
++    b._safety_client = None
++    user, tid = str(uuid4()), f"t-{uuid4()}"
++    try:
++        for _ in range(2):
++            assert "graph_error" not in (await _turn(b, user, tid)).degraded
++        for _ in range(100):  # the running janitor
++            if await _count(pg_migrated, "checkpoints", tid) == 1:
++                break
++            await asyncio.sleep(0.1)
++        assert await _count(pg_migrated, "checkpoints", tid) == 1 and runtime.dead_background_task() is None
++    finally:
++        await stop_service_runtime(runtime)
++    assert b.get_checkpointer().conn.closed
++
++
++async def test_mvp_066_with_postgres_paused_a_crisis_is_still_answered_in_time(monkeypatch, pg_migrated, codec_env):
++    """R-17. The thread works again when Postgres is back."""
++    cs.warm_up()
++    user, tid = str(uuid4()), f"t-{uuid4()}"
++    b, h = await _builder(monkeypatch, pg_migrated, codec_env)
++    await _turn(b, user, tid)
++    container = pg_migrated._server.container.get_wrapped_container()
++    container.pause()
++    try:
++        started = time.monotonic()
++        result = await _turn(b, user, tid, CRISIS_TEXT)
++        took = time.monotonic() - started
++    finally:
++        container.unpause()
++    assert took < 3.0 and result.crisis is not None and result.crisis.resources
++    await asyncio.wait_for(_settled(b), 30)
++    after = await _turn(b, user, tid)
++    assert after.degraded == [] and after.crisis_watch_until is not None
++    await h.aclose()

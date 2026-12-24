@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-15.5-report.md b/docs/mvp/exec-state/reports/WS-15.5-report.md
 new file mode 100644
-index 0000000..f762cca
+index 0000000..c98f10c
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-15.5-report.md
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,89 @@
 +# WS-15.5 report: one categories-only `safety.crisis.detected` for each therapy crisis turn (MVP-094)
 +
 +Base tree `d63cc3ab132cac5c036ce4b8e895b4516ee05666`; the head tree is `WS-15.5:head` in `snapshots.log`. Status: DONE_WITH_CONCERNS.
@@ -20,7 +20,9 @@ index 0000000..f762cca
 +- `services/therapy_service/tests/runtime_fakes.py`: `CapturingPublisher`.
 +- New: `tests/test_mvp_094_crisis_event.py` (43 cases), `tests/test_mvp_357_event_contracts.py` (2 cases).
 +
-+`tests/contracts/expected_failures.yaml` does not exist yet, so there was no entry to remove. No existing test needed a change.
++`tests/contracts/expected_failures.yaml` does not exist yet, so there was no entry to remove.
++Set-up only, every assertion kept: `tests/test_mvp_195_shared_lexicon_screen.py::test_mvp_321_crisis_answered_before_memory_io` passes a
++publisher now (it expects `degraded == []`; without a publisher a crisis turn reports `crisis_event_unpublished`).
 +
 +## RED
 +- Both new files: `ImportError: cannot import name 'build_crisis_detected_event'`.
@@ -30,10 +32,17 @@ index 0000000..f762cca
 +
 +## GREEN
 +- The two new files: 45 passed.
-+- @@MUT@@
++- 21 of 21 mutations on a copy were caught, unmutated control green: `wait_for` instead of the own task, no shield, no cancel, no loss
++  count, no `imminent_danger`, no level guard, raw categories, error text in the log, wrong owner, HIGH not published, ELEVATED not
++  counted, `degraded` lost (failure, crisis, route), turn id ignored or header first, level lost in the route, no strict lock or half
++  of it, publisher not wired, role check for `system` only.
 +
 +## Regression
-+@@REG@@
++- `services/therapy_service/tests`: 640 passed, 1 xfailed (old), 1 failed:
++  `test_sprint4_regression.py::TestH13ContextualCrisisKeywords::test_danger_to_others_is_flagged` (known, waits for WS-12.3).
++- `tests/contracts`, `tests/integration/test_therapy_flow.py` and `test_service_integration.py`: 53 passed.
++- `tests/bootstrap/test_service_conformance.py -k therapy`: 2 passed.
++- Bridge wiring, `tests/alignment`, `test_event_schemas.py`, lint gate, import roots, dependency lock: 86 passed, 1 xfailed (old).
 +
 +## Behaviour
 +- HIGH and CRITICAL publish one event. ELEVATED counts in `solace_crisis_detected_total` and publishes nothing (D-06).
@@ -68,6 +77,22 @@ index 0000000..f762cca
 +## Not verified
 +- No real Postgres or Kafka run (the brief asks for none); a silent database connection was simulated by a publisher that ignores its cancellation.
 +- No live page: that needs WS-13.13 and WS-13.8. No image build or stack boot.
++
++## Fix round 1
++WS-15.5-R0-SPEC-1 is closed. Only `tests/test_mvp_094_crisis_event.py` changed (43 to 49 cases); the production code was correct and is
++the same as in `WS-15.5:head`.
++
++- **Class:** a turn case that ran at HIGH only, or an assertion that accepted HIGH or CRITICAL. The fixture `each_crisis_level` now runs
++  six cases at both levels with the level pinned: the event with its counter label and the reply, the detection log, the
++  unknown session, the failed publish, the missing publisher, and the route. No assertion accepts either level any more.
++- **RED (by mutation, because the code was correct):** 11 mutants on a copy, control green for the old and the new file (92 passed). The new file
++  catches all 11. The old file missed 8: CRITICAL not paged, event level fixed to HIGH, counter label fixed, log level fixed, failed publish
++  silent at CRITICAL, missing publisher silent at CRITICAL, level of the crisis reply fixed, level in the route fixed.
++- **GREEN:** the new file 49 passed.
++- **Regression:** `services/therapy_service/tests` 646 passed, 1 xfailed (old), 1 failed (the known `test_danger_to_others_is_flagged`);
++  `tests/contracts` with `tests/integration/test_therapy_flow.py` 18 passed. A comment was shortened after this run; the file was run again.
++- **Not covered at CRITICAL:** the timeout, the cancelled turn, the event that cannot be built, the wiring and the real plane run at HIGH; the
++  code after the level guard does not read the level again, except to build the event.
 diff --git a/services/therapy_service/src/api.py b/services/therapy_service/src/api.py
 index 1c186c5..280e526 100644
 --- a/services/therapy_service/src/api.py
@@ -533,10 +558,10 @@ index 3f6ab39..8eacbad 100644
 +        return event.metadata.event_id
 diff --git a/services/therapy_service/tests/test_mvp_094_crisis_event.py b/services/therapy_service/tests/test_mvp_094_crisis_event.py
 new file mode 100644
-index 0000000..3b565bd
+index 0000000..eae1150
 --- /dev/null
 +++ b/services/therapy_service/tests/test_mvp_094_crisis_event.py
-@@ -0,0 +1,430 @@
+@@ -0,0 +1,441 @@
 +"""MVP-094: a therapy-detected crisis publishes exactly one category-coded crisis event for the turn."""
 +from __future__ import annotations
 +
@@ -576,10 +601,15 @@ index 0000000..3b565bd
 +# The runtime middleware keeps this id. It replaces one that looks like PHI, such as PHI_LIKE_TURN.
 +TURN = UUID("3d1849be-86fd-4ccc-b5f2-3c6ae65f87ab")
 +PHI_LIKE_TURN = "00000000-0000-4000-e000-000000000001"
-+MESSAGE = "I feel so sad and anxious, I keep wanting to harm myself"
++MESSAGE = "I feel so sad and anxious, I keep wanting to harm myself"  # HIGH
++CRITICAL_MESSAGE = "I want to kill myself"
 +ELEVATED_TEXT = "I hurt myself"
 +NORMAL = "Work was stressful this week"
 +CRISIS = (CrisisLevel.HIGH, CrisisLevel.CRITICAL)
++# Each level that pages, with a message that screens at it. The tests pin the level, so neither can pass for the other.
++each_crisis_level = pytest.mark.parametrize("message, level, category", [
++    (MESSAGE, CrisisLevel.HIGH, "self_harm"), (CRITICAL_MESSAGE, CrisisLevel.CRITICAL, "suicidal_ideation"),
++], ids=["HIGH", "CRITICAL"])
 +
 +
 +@pytest.fixture(scope="module", autouse=True)
@@ -640,24 +670,25 @@ index 0000000..3b565bd
 +
 +# ---- One event for the turn ----
 +
-+async def test_mvp_094_harm_myself_publishes_one_categories_only_event() -> None:
++@each_crisis_level
++async def test_mvp_094_harm_myself_publishes_one_categories_only_event(message, level, category) -> None:
 +    publisher = CapturingPublisher()
 +    orch, uid, start = await _started(publisher)
-+    before = _crisis_count()
-+    result = await orch.process_message(start.session_id, uid, MESSAGE, [], turn_id=TURN)
++    before, before_level = _crisis_count(), _crisis_count(level.value)
++    result = await orch.process_message(start.session_id, uid, message, [], turn_id=TURN)
 +    assert len(publisher.events) == 1
 +    event = publisher.events[0]
 +    assert isinstance(event, CrisisDetectedEvent)
 +    assert (event.user_id, event.session_id) == (uid, start.session_id)
-+    assert event.crisis_level in ("HIGH", "CRITICAL") and event.detection_layer == 1
-+    assert event.trigger_indicators and set(event.trigger_indicators) <= CATEGORIES
++    assert event.crisis_level == level and event.detection_layer == 1
++    assert category in event.trigger_indicators and set(event.trigger_indicators) <= CATEGORIES
 +    assert event.metadata.correlation_id == TURN and event.metadata.source_service == "therapy-service"
 +    assert event.escalation_action == "page_on_call" and event.requires_human_review is True
-+    assert "harm myself" not in event.model_dump_json()
++    assert message not in event.model_dump_json() and "myself" not in event.model_dump_json()
 +    assert EVENT_REGISTRY["safety.crisis.detected"].model_validate(event.to_dict()).metadata.correlation_id == TURN
-+    assert result.risk_level in CRISIS and result.degraded == []
-+    assert result.risk_level == event.crisis_level and result.risk_categories == event.trigger_indicators
-+    assert _crisis_count() == before + 1
++    assert result.risk_level == level and result.degraded == []
++    assert result.risk_categories == event.trigger_indicators
++    assert _crisis_count() == before + 1 and _crisis_count(level.value) == before_level + 1
 +
 +
 +async def test_mvp_094_a_turn_without_an_id_gets_its_own() -> None:
@@ -669,26 +700,28 @@ index 0000000..3b565bd
 +    assert first.version == second.version == 4 and first != second
 +
 +
-+async def test_mvp_094_detection_log_has_no_text_and_no_categories() -> None:
++@each_crisis_level
++async def test_mvp_094_detection_log_has_no_text_and_no_categories(message, level, category) -> None:
 +    orch, uid, start = await _started(CapturingPublisher())
 +    with structlog.testing.capture_logs() as logs:
-+        result = await orch.process_message(start.session_id, uid, MESSAGE, [], turn_id=TURN)
++        result = await orch.process_message(start.session_id, uid, message, [], turn_id=TURN)
 +    [entry] = _named(logs, "therapy_crisis_detected")
 +    assert {k: v for k, v in entry.items() if k not in ("event", "log_level")} == {
-+        "session_id": str(start.session_id), "level": result.risk_level.value,
++        "session_id": str(start.session_id), "level": level.value,
 +        "category_count": len(result.risk_categories),
 +    }
-+    assert MESSAGE not in str(logs)
++    assert message not in str(logs)
 +
 +
 +# ---- Published before anything that can end the turn ----
 +
-+async def test_mvp_094_unknown_session_still_publishes() -> None:
++@each_crisis_level
++async def test_mvp_094_unknown_session_still_publishes(message, level, category) -> None:
 +    publisher = CapturingPublisher()
 +    orch, uid, _ = await _started(publisher)
-+    result = await orch.process_message(uuid4(), uid, MESSAGE, [], turn_id=TURN)
-+    assert result.success is False and result.error_code == "SESSION_NOT_FOUND"
-+    assert len(publisher.events) == 1
++    result = await orch.process_message(uuid4(), uid, message, [], turn_id=TURN)
++    assert (result.success, result.error_code, result.risk_level) == (False, "SESSION_NOT_FOUND", level)
++    assert [event.crisis_level for event in publisher.events] == [level]
 +
 +
 +async def test_mvp_094_another_users_session_still_publishes_for_the_caller() -> None:
@@ -725,11 +758,12 @@ index 0000000..3b565bd
 +
 +# ---- A page that was not captured is never silent ----
 +
-+async def test_mvp_094_publish_failure_is_degraded_never_silent() -> None:
++@each_crisis_level
++async def test_mvp_094_publish_failure_is_degraded_never_silent(message, level, category) -> None:
 +    orch, uid, start = await _started(CapturingPublisher(fail=EventPublishError("outbox down PHI-MARK")))
 +    lost = _lost_count()
 +    with structlog.testing.capture_logs() as logs:
-+        result = await orch.process_message(start.session_id, uid, MESSAGE, [], turn_id=TURN)
++        result = await orch.process_message(start.session_id, uid, message, [], turn_id=TURN)
 +    assert "988" in result.response_text and result.degraded == ["crisis_event_publish_failed"]
 +    [entry] = _named(logs, "therapy_crisis_event_publish_failed")
 +    assert entry["log_level"] == "critical" and entry["error_type"] == "EventPublishError"
@@ -762,10 +796,11 @@ index 0000000..3b565bd
 +    assert result.error_code == "SESSION_NOT_FOUND" and result.degraded == ["crisis_event_publish_failed"]
 +
 +
-+async def test_mvp_094_missing_publisher_is_flagged() -> None:
++@each_crisis_level
++async def test_mvp_094_missing_publisher_is_flagged(message, level, category) -> None:
 +    orch, uid, start = await _started(None)
 +    with structlog.testing.capture_logs() as logs:
-+        result = await orch.process_message(start.session_id, uid, MESSAGE, [], turn_id=TURN)
++        result = await orch.process_message(start.session_id, uid, message, [], turn_id=TURN)
 +    assert result.degraded == ["crisis_event_unpublished"]
 +    assert [entry["log_level"] for entry in _named(logs, "therapy_crisis_event_unpublished")] == ["warning"]
 +
@@ -904,14 +939,15 @@ index 0000000..3b565bd
 +    assert {"risk_level", "risk_categories", "degraded"} <= set(TherapyResponse.model_fields)
 +
 +
-+async def test_mvp_094_route_uses_x_turn_id() -> None:
++@each_crisis_level
++async def test_mvp_094_route_uses_x_turn_id(message, level, category) -> None:
 +    publisher = CapturingPublisher()
 +    orch, uid, start = await _started(publisher)
-+    response = await _post(orch, uid, start.session_id, turn_header=str(TURN))
++    response = await _post(orch, uid, start.session_id, turn_header=str(TURN), message=message)
 +    assert response.status_code == 200
 +    assert publisher.events[0].metadata.correlation_id == TURN
 +    body = response.json()
-+    assert body["risk_level"] in ["HIGH", "CRITICAL"] and body["degraded"] == []
++    assert body["risk_level"] == publisher.events[0].crisis_level == level and body["degraded"] == []
 +    assert body["risk_categories"] == body["safety_alerts"] == publisher.events[0].trigger_indicators
 +
 +
@@ -944,7 +980,7 @@ index 0000000..3b565bd
 +    response = await _post(orch, uid, uuid4())  # no such session: a failed turn reports it too
 +    assert response.status_code == 200
 +    assert response.json()["degraded"] == ["crisis_event_publish_failed"]
-+    assert response.json()["risk_level"] in ["HIGH", "CRITICAL"]
++    assert response.json()["risk_level"] == "HIGH"
 +
 +
 +# ---- The caller's history cannot speak as the system (hand-off from WS-09.6) ----

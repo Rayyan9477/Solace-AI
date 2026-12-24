@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-10.11-report.md b/docs/mvp/exec-state/reports/WS-10.11-report.md
 new file mode 100644
-index 0000000..4e4b6a5
+index 0000000..ade9cb2
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-10.11-report.md
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,86 @@
 +# WS-10.11: the chat LLM gets the thread's history, and an LLM outage is reported
 +
 +Covers MVP-073 and the chat-agent half of CR-7. Base and head trees: `WS-10.11:base`, `WS-10.11:head`. No git writes. **Held patch**, stacked
@@ -48,8 +48,8 @@ index 0000000..4e4b6a5
 +
 +Accepted before (W2-readiness): the metric label is the error's own reason, not `unavailable`; the call has a 10 s limit. Proposed:
 +
-+1. The limit cannot be set above 10 s - safety check (2), memory (3) and classifier (4) can use 9 s of the 20 s turn - cost if wrong: a higher
-+   value in the environment is refused at the first chat turn, not at start-up, because the agent is built then.
++1. The limit cannot be set above 10 s - safety check (2), memory (3) and classifier (4) can use 9 s of the 20 s turn - cost if wrong: a service
++   with a higher value in the environment does not start (since fix round 1; before, every chat turn failed).
 +2. The brief's `LLMUnavailableError("down")` in the outage test is a real reason (`timeout`) here - cost: none.
 +
 +## Hand-offs
@@ -63,6 +63,33 @@ index 0000000..4e4b6a5
 +- A Bedrock call that is given up keeps its worker thread until botocore ends it (10 workers, shared with the supervisor).
 +- The history has no size limit besides 10 messages; ten messages of the maximum length make a long prompt.
 +- If all earlier limits and the chat limit are used up in one turn, 1 s is left; no test runs that sum.
++
++## Fix round 1
++
++Closes `WS-10.11-R0-SPEC-1` and `WS-10.11-R0-HISTORY-1` (one defect: a bad chat-agent setting let the service start, then failed every chat turn).
++
++- `configure_chat_agent_llm`, which `main.py` calls in the lifespan, now builds the `ChatAgent` and keeps it for the turns. Every setting of
++  `ChatAgentSettings` is checked there, not only the timeout, with the LLM on, off or absent. A refused setting changes no module state.
++- The turns use that agent, so a turn does not read the settings again. A new client still replaces the agent.
++- 19 new cases in `test_mvp_073_chat_history.py`: 5 bad values x 3 clients, the real `main.lifespan` with 10 (starts) and 15 (does not start; the
++  runtime, LLM client and event bridge are stubs), the kept agent, and a new client.
++
++RED (old `chat_agent.py`): 17 failed, 28 passed. 15 "DID NOT RAISE ValidationError", the lifespan started with 15, and the turn raised
++`ValidationError`. The two that passed are guards (the start with 10, the new client).
++
++| Suite | Result |
++| --- | --- |
++| the new file | 45 passed |
++| `services/orchestrator_service/tests` | 6807 passed, 1 xfailed (was there before) |
++| `tests/alignment`, `tests/contracts` | 17 passed, 9 passed |
++| `tests/integration` | 344 passed, 46 failed: only `test_crisis_flow.py`, as before |
++| `tests/build/test_import_roots.py`, `test_mvp_038_lint_gate.py` | 14 passed, 4 passed |
++| `tests/bootstrap -k orchestrator` | 2 passed |
++
++Not verified: no start of the real container with a bad value.
++
++Hand-off: the therapy, safety, personality, diagnosis and assessment agents also build their settings on the first turn, with limits on
++`timeout_seconds` and `max_retries`. They were like that before this task and their files are not declared here. Found by reading; not run.
 diff --git a/services/orchestrator_service/src/agents/chat_agent.py b/services/orchestrator_service/src/agents/chat_agent.py
 index 981bc52..7808113 100644
 --- a/services/orchestrator_service/src/agents/chat_agent.py

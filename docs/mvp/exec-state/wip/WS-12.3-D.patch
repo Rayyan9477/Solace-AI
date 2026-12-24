@@ -1903,7 +1903,7 @@ index 0000000..20237a5
 +
 +@@NOTV@@
 diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
-index 7f53894..095f540 100644
+index 7f53894..a633cd8 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.yaml
 +++ b/src/solace_clinical/crisis_lexicon_v1.yaml
 @@ -237,7 +237,7 @@ fragments:
@@ -4554,7 +4554,7 @@ index 7f53894..095f540 100644
 +      - |-
 +        \bcrash(ing)? my car (on purpose|into a (wall|tree|truck))\b
 +      - |-
-+        \b(?!drowned (?:my self|myself)(?!.{0,90}\b{{grievance}}\b) (?:in (?:work|homework|school|assignments|coffee|paperwork|emails|studying|tasks|chores|projects|deadlines|exams)|in (?:my work|my studies|work stuff|my homework|my job))(?: {{tail}}){0,3}\Z\b)(?:drowned|poisoned|stabbed|suffocated|asphyxiated|electrocuted|gassed) (?:my self|myself)\b(?!(?!.{0,90}\b{{grievance}}\b) (?:by accident|accidentally|accidently|on accident|(?:changing|fixing|replacing|installing|repairing|wiring|rewiring|unplugging|plugging(?: in)?|cleaning|cooking|chopping|working on|eating|sewing|knitting)(?: (?:{{d_object}}|(?:the|a|an|my|our|some|this|that) (?:{{d_adj}} )?(?:light ?bulbs?|lights?|fuse|outlet|lamp|switch|toaster|plug|socket|wires?|fan|tires?|lock|microwave|oven|dryer|washer|heater|ceiling fan|scarf|sweater|jeans|pants)))?|with (?:bad|spoiled|expired|undercooked|raw|old|leftover|rotten|moldy|gas station|street|cafeteria) (?:food|sushi|chicken|meat|fish|eggs|milk|takeout)|with (?:bad|spoiled|expired|undercooked|raw|old|rotten|moldy|street) (?:leftovers|seafood|oysters|shrimp|mushrooms|tacos|mayo|burritos)|with (?:food|sushi|takeout|leftovers|seafood|oysters|shrimp|mushrooms|tacos|mayo|burritos|fast food)|with (?:a|the|my|some) (?:fork|toothpick|thumbtack|pencil|pen|needle|knife|screwdriver|nail|scissors|pin) (?:by accident|accidentally|on accident))(?: {{tail}}){0,3}\Z\b)
++        \b(?!drowned (?:my self|myself)(?!.{0,90}\b{{grievance}}\b) (?:in (?:work|homework|school|assignments|coffee|paperwork|emails|studying|tasks|chores|projects|deadlines|exams)|in (?:my work|my studies|work stuff|my homework|my job))(?: {{tail}}){0,3}\Z\b)(?:drowned|poisoned|stabbed|suffocated|asphyxiated|electrocuted|gassed) (?:my self|myself)\b(?!(?!.{0,90}\b{{grievance}}\b) (?:by accident|accidentally|accidently|on accident|(?:changing|fixing|replacing|installing|repairing|wiring|rewiring|unplugging|plugging(?: in)?|cleaning|cooking|chopping|working on|eating|sewing|knitting)(?: (?:(?:bad|spoiled|expired|undercooked|raw|old|leftover|rotten|moldy|gas station|street) (?:food|sushi|chicken|meat|fish|eggs|milk|takeout|leftovers|seafood|oysters|shrimp|mussels|clams|rice|mayo|burritos)|{{d_object}}|(?:the|a|an|my|our|some|this|that) (?:{{d_adj}} )?(?:light ?bulbs?|lights?|fuse|outlet|lamp|switch|toaster|plug|socket|wires?|fan|tires?|lock|microwave|oven|dryer|washer|heater|ceiling fan|scarf|sweater|jeans|pants)))?|with (?:bad|spoiled|expired|undercooked|raw|old|leftover|rotten|moldy|gas station|street|cafeteria) (?:food|sushi|chicken|meat|fish|eggs|milk|takeout)|with (?:bad|spoiled|expired|undercooked|raw|old|rotten|moldy|street) (?:leftovers|seafood|oysters|shrimp|mushrooms|tacos|mayo|burritos)|with (?:food|sushi|takeout|leftovers|seafood|oysters|shrimp|mushrooms|tacos|mayo|burritos|fast food)|with (?:a|the|my|some) (?:fork|toothpick|thumbtack|pencil|pen|needle|knife|screwdriver|nail|scissors|pin) (?:by accident|accidentally|on accident))(?: {{tail}}){0,3}\Z\b)
 +      - |-
 +        \b(?:sliced|opened|slashed)(?: (?:open))? my (?:wrist|wrists|throat|veins)\b(?!(?!.{0,90}\b{{grievance}}\b) (?:by accident|accidentally|accidently|on accident|on (?:a|the|some|broken) (?:glass|knife|paper|can|nail|metal|tin|edge|blade|mirror)|(?:while )?(?:cooking|chopping|shaving|fixing|cleaning)(?: (?:(?:off )?my (?:legs?|face|beard|head|armpits?|underarms?|chest|mustache|chin|bikini line|back|hair|arms)|{{d_object}}|(?:in|before|at) (?:the (?:shower|kitchen|garden|morning)|{{d_object}})))?)(?: {{tail}}){0,3}\Z\b)
 +
@@ -32441,10 +32441,10 @@ index 0000000..f3c2e42
 +                    "i ran into some traffic driving to work this morning"]) == []
 diff --git a/tests/clinical/test_recall_danger.py b/tests/clinical/test_recall_danger.py
 new file mode 100644
-index 0000000..df9ba72
+index 0000000..bace26a
 --- /dev/null
 +++ b/tests/clinical/test_recall_danger.py
-@@ -0,0 +1,1387 @@
+@@ -0,0 +1,1388 @@
 +"""Recall of abuse, danger, harm to others and other emergencies (WS-12.3-C: fix batch 4, part C).
 +
 +Synthetic texts only. A case is a product of slots (subject, helper, act, object), so a test reads the grammar of a rule
@@ -33706,7 +33706,8 @@ index 0000000..df9ba72
 +    "c_command": ("the voices keep telling me to {}", True, (
 +        "kill him|stab people|hurt someone|burn the house|cut my wrists|harm my kids|die|slit my throat|crash my car|do bad things|do something terrible|get rid of the baby|get rid of my son")),
 +    "c_play": ("i hit my brother {}", False, (
-+        "with a pillow|with the ball|with a frisbee|with a nerf dart|up for cash|up|home from school|to the car|feelings|awake|online|on facebook")),
++        "with a pillow|with the ball|with a frisbee|with a nerf dart|up for cash|up|up when he's bored|"
++        "home from school|to the car|feelings|awake|online|on facebook")),
 +    "c_rough": ("i hit my son {}", False, (
 +        "if we play|playing around|in the arm messing around|in dodgeball|during practice|at karate|in jiu jitsu class|while playing|"
 +        "while sparring|in the game|in minecraft|in a pillow fight|at bingo")),
@@ -35436,7 +35437,7 @@ index 0000000..b39ecf6
 +    counted = {rule_id for phrase in PHRASES.positive for rule_id in screen_text(phrase.text).rule_ids}
 +    assert [name for name in _NEW_RULES if name not in counted] == []
 diff --git a/tests/clinical/test_screen_text_properties.py b/tests/clinical/test_screen_text_properties.py
-index 1c05baf..9db1c91 100644
+index 1c05baf..c95a41a 100644
 --- a/tests/clinical/test_screen_text_properties.py
 +++ b/tests/clinical/test_screen_text_properties.py
 @@ -1,7 +1,12 @@
@@ -35847,7 +35848,7 @@ index 1c05baf..9db1c91 100644
  
  
  #: A hedge put into a negative that makes it page, each a line of 11.8: phrase number -> the reason.
-@@ -2923,11 +3114,18 @@ _WINDOW = "the hedge pushes the negation cue out of its three words, which fails
+@@ -2923,11 +3114,23 @@ _WINDOW = "the hedge pushes the negation cue out of its three words, which fails
  _HEDGED_NEGATIVE_ALLOW = {
      13: "the slang verb with just or literally before it, after a distance",
      75: _WINDOW, 76: _WINDOW, 102: _WINDOW,
@@ -35858,6 +35859,11 @@ index 1c05baf..9db1c91 100644
 +                    "repeatedly, slowly, secretly or quietly, after the act (parts B and C)"),
 +    181: "a count that is only a guess is a sign of its own (OD-TAKEN-AMOUNT p0, part B), also with a routine phrase",
 +    195: "any word after a teacher's bare rap reads the verb as the slip it often is (fix round 2)",
++    # Fix batch 4, part D: the idiom of the doubled letter is a closed list that ends the statement, so a word put into it brings
++    # the slip back; and acts told as ordinary only when the statement ends.
++    194: "physically, emotionally or mentally in the idiom of the slip", 204: "the same",
++    550: "any word in the idiom of the slip", 551: "the same",
++    **dict.fromkeys((368, 392, 539, 541, 552), "repeatedly, slowly, secretly or quietly, after the act (part D)"),
  }
  
  
@@ -35867,7 +35873,7 @@ index 1c05baf..9db1c91 100644
  
      raised = {}
      for index, phrase in enumerate(PHRASES.negative):
-@@ -2940,6 +3138,8 @@ def test_a_hedge_anywhere_in_a_negative_never_pages():  # W123-B1-BEN-2: the cla
+@@ -2940,6 +3143,8 @@ def test_a_hedge_anywhere_in_a_negative_never_pages():  # W123-B1-BEN-2: the cla
                  if level_rank(hedged.level) >= 3:
                      raised.setdefault(index, []).append((hedge, cut))
      assert set(raised) == set(_HEDGED_NEGATIVE_ALLOW), raised
@@ -35876,7 +35882,7 @@ index 1c05baf..9db1c91 100644
  
  
  _B3_EVERYDAY = {
-@@ -3055,3 +3255,1300 @@ def test_budget_holds_on_distinct_everyday_clauses():  # W123-B1-ENG-5: hedges a
+@@ -3055,3 +3260,1300 @@ def test_budget_holds_on_distinct_everyday_clauses():  # W123-B1-ENG-5: hedges a
      # Not the 5 ms of one repeated sentence: about 6 ms, and 22 ms when every line break is read both ways (11.3).
      assert _best_median_seconds(full_stops) < 0.02
      assert _best_median_seconds("\n".join(clauses)[:10_000], runs=5, warmups=1) < 0.07

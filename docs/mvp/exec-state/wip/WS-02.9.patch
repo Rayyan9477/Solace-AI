@@ -1,3 +1,61 @@
+diff --git a/docs/mvp/exec-state/reports/WS-02.9-report.md b/docs/mvp/exec-state/reports/WS-02.9-report.md
+new file mode 100644
+index 0000000..14c3d6a
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-02.9-report.md
+@@ -0,0 +1,52 @@
++# WS-02.9: opt-in leak detector that runs; query timeouts are not pool exhaustion
++
++Base tree `56621b472a31a88ed449eeb26eba553f9019935d`. Head tree: the checkpoint `WS-02.9:head`.
++
++## Files
++- `src/solace_infrastructure/database/connection_manager.py`
++- `tests/solace_infrastructure/test_mvp_272_leak_detection.py` (new)
++- `tests/solace_infrastructure/test_mvp_274_acquire_timeouts.py` (new)
++- `database/test_rls_guc.py` not edited (readiness note); it passes unchanged.
++
++## What changed
++- Leak detection is off by default. `enable_leak_detection()` starts the checker on the running loop, raises
++  `RuntimeError` without one, and replaces a finished or foreign-loop checker. `disable_leak_detection()` also
++  works when the checker's loop is closed. New `LEAK_CHECK_INTERVAL_SECONDS = 10.0`.
++- `acquire()`: an `acquired` flag; a `TimeoutError` after the connection is obtained propagates unchanged and is
++  not counted in `connection_timeouts`.
++- `get_pool()` failure (hand-off from WS-02.6): the message carries the driver error's class only, and `cause=`
++  is no longer passed, so `SolaceError` logs no driver text.
++- Test deviation from the brief: `raising=False` on the `LEAK_CHECK_INTERVAL_SECONDS` monkeypatch, so the RED
++  is the brief's expected one and not a missing attribute.
++
++## RED (before the change)
++`7 failed, 2 passed`: stack captured on the hot path; no `potential_connection_leak`; flag True after enable
++without a loop; stale checker kept; `RuntimeError: Event loop is closed` on disable; `DatabaseError` for a body
++timeout; driver text in the pool message. `test_mvp_272_disable_stops_the_checker` passed there only because an
++earlier teardown had cleared the flag; alone it failed (`assert None is not None`). The pool-acquire timeout test
++is a guard and passed before.
++
++## GREEN
++272, 274, `test_mvp_033_default_pool.py`, `test_rls_guc.py`: `61 passed`.
++
++## Regression
++- `tests/solace_infrastructure`: 965 passed
++- user-service: 627 passed; therapy: 539 passed, 1 xfailed; diagnosis: 364 passed
++- `tests/migrations` (real infra): 142 passed
++- `tests/realinfra/event-plane` (real infra): 95 passed
++- ruff: the 4 findings on `connection_manager.py` exist at HEAD too. The new tests keep the brief's `CPM` alias and
++  `asyncio.TimeoutError` (N817, UP041).
++
++## Proposed rulings
++1. Leak detection stays off in every environment and no service turns it on - a debugging aid whose stack walk
++   costs time on the crisis path - if wrong: one call in the bootstrap.
++2. `handoffs.md:78` is closed here - same file, no other owner - if wrong: revert one raise statement.
++3. `raise ... from e` stays on the pool-creation error - operators keep the real reason in a traceback - if wrong:
++   a traceback log (`exc_info`) of an uncaught startup failure still prints the driver text; use `from None`.
++
++## Hand-offs
++- Tick `handoffs.md:78`.
++
++## Not verified
++- No full stack or image build; the leak checker was not run against a real asyncpg pool.
++- Tracebacks of an uncaught pool-creation failure (ruling 3).
 diff --git a/src/solace_infrastructure/database/connection_manager.py b/src/solace_infrastructure/database/connection_manager.py
 index 227dc41..e3bb41e 100644
 --- a/src/solace_infrastructure/database/connection_manager.py
@@ -189,10 +247,10 @@ index 227dc41..e3bb41e 100644
          """Get connection metrics for a specific pool.
 diff --git a/tests/solace_infrastructure/test_mvp_272_leak_detection.py b/tests/solace_infrastructure/test_mvp_272_leak_detection.py
 new file mode 100644
-index 0000000..648c0c2
+index 0000000..292e7a8
 --- /dev/null
 +++ b/tests/solace_infrastructure/test_mvp_272_leak_detection.py
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,235 @@
 +"""MVP-272: no stack walk per acquire when leak detection is off; when on, the checker runs and warns."""
 +from __future__ import annotations
 +
@@ -201,25 +259,47 @@ index 0000000..648c0c2
 +import pytest
 +from structlog.testing import capture_logs
 +
++from solace_common.request_context import reset_current_user_id, set_current_user_id
 +from solace_infrastructure.database.connection_manager import ConnectionPoolManager as CPM
++
++UID = "27200000-0000-4000-8000-000000000272"
 +
 +
 +class _Conn:
-+    async def execute(self, *a):
++    """execute() raises ``set_error`` / ``reset_error`` on the RLS statements and notes if it was tracked then."""
++
++    def __init__(self, set_error: BaseException | None = None, reset_error: BaseException | None = None) -> None:
++        self.set_error, self.reset_error = set_error, reset_error
++        self.tracked: list[bool] = []
++
++    async def execute(self, sql, *args):
++        self.tracked.append(id(self) in CPM._active_connections)
++        error = self.set_error if args else self.reset_error
++        if error is not None:
++            raise error
 +        return "OK"
++
++    def terminate(self) -> None:
++        pass
 +
 +
 +class _CM:
++    def __init__(self, conn: _Conn) -> None:
++        self._conn = conn
++
 +    async def __aenter__(self):
-+        return _Conn()
++        return self._conn
 +
 +    async def __aexit__(self, *exc):
 +        return False
 +
 +
 +class _Pool:
++    def __init__(self, conn: _Conn | None = None) -> None:
++        self._conn = conn or _Conn()
++
 +    def acquire(self, timeout=None):
-+        return _CM()
++        return _CM(self._conn)
 +
 +    def get_size(self):
 +        return 1
@@ -236,6 +316,30 @@ index 0000000..648c0c2
 +    monkeypatch.setattr(CPM, "get_pool", _get_pool)
 +    yield
 +    CPM.disable_leak_detection()
++
++
++@pytest.fixture
++def tracked_pool(fake_pool, monkeypatch):
++    """Serve one given connection for user ``UID``, with a tracking table of the test's own."""
++    monkeypatch.setattr(CPM, "_active_connections", {})
++    CPM.reset_metrics("default")
++
++    def _serve(conn: _Conn) -> _Conn:
++        async def _get_pool(name="default"):
++            return _Pool(conn)
++
++        monkeypatch.setattr(CPM, "get_pool", _get_pool)
++        return conn
++
++    token = set_current_user_id(UID)
++    yield _serve
++    reset_current_user_id(token)
++
++
++def _assert_released(conn: _Conn) -> None:
++    assert conn.tracked[0], "never tracked: the untracking check would be empty"
++    assert CPM._active_connections == {}
++    assert CPM.get_metrics("default").active_connections == 0
 +
 +
 +@pytest.fixture
@@ -278,8 +382,87 @@ index 0000000..648c0c2
 +    CPM.disable_leak_detection()
 +    assert task is not None
 +    with pytest.raises(asyncio.CancelledError):
-+        await task
++        await asyncio.wait_for(task, 1)  # a checker still alive gives TimeoutError, not a hang
 +    assert CPM._leak_check_task is None and CPM._leak_detection_enabled is False
++
++
++async def test_mvp_272_enable_keeps_a_live_checker_and_replaces_an_ended_one(fake_pool) -> None:
++    CPM.enable_leak_detection()
++    first = CPM._leak_check_task
++    CPM.enable_leak_detection()
++    assert first is not None and CPM._leak_check_task is first
++    await asyncio.sleep(0)
++    assert not first.done() and first.cancelling() == 0
++
++    first.cancel()
++    await asyncio.wait({first}, timeout=1)
++    assert first.done() and CPM._leak_detection_enabled is True
++    CPM.enable_leak_detection()
++    second = CPM._leak_check_task
++    assert second is not None and second is not first and not second.done()
++
++
++async def test_mvp_272_released_connection_is_untracked(tracked_pool) -> None:
++    conn = tracked_pool(_Conn())
++    CPM.enable_leak_detection()
++    async with CPM.acquire() as held:
++        assert held is conn
++        assert CPM._active_connections[id(conn)].pool_name == "default"
++    _assert_released(conn)
++
++
++async def test_mvp_272_connection_is_untracked_after_a_body_exception(tracked_pool) -> None:
++    conn = tracked_pool(_Conn())
++    CPM.enable_leak_detection()
++    with pytest.raises(LookupError):
++        async with CPM.acquire():
++            assert id(conn) in CPM._active_connections
++            raise LookupError
++    _assert_released(conn)
++
++
++async def test_mvp_272_connection_is_untracked_after_the_holder_is_cancelled(tracked_pool) -> None:
++    conn = tracked_pool(_Conn())
++    CPM.enable_leak_detection()
++    held = asyncio.Event()
++
++    async def _hold() -> None:
++        async with CPM.acquire():
++            held.set()
++            await asyncio.sleep(3600)
++
++    holder = asyncio.create_task(_hold())
++    await asyncio.wait_for(held.wait(), 1)
++    assert id(conn) in CPM._active_connections
++    holder.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await asyncio.wait_for(holder, 1)
++    _assert_released(conn)
++
++
++@pytest.mark.parametrize("statement", ["set_error", "reset_error"])
++@pytest.mark.parametrize("error", [OSError, asyncio.CancelledError])
++async def test_mvp_272_connection_is_untracked_when_an_rls_statement_fails(tracked_pool, statement, error) -> None:
++    conn = tracked_pool(_Conn(**{statement: error()}))
++    CPM.enable_leak_detection()
++    if statement == "reset_error" and error is OSError:  # a failed reset never fails the request (MVP-058)
++        async with CPM.acquire():
++            pass
++    else:
++        with pytest.raises(error):
++            async with CPM.acquire():
++                assert statement == "reset_error", "the body must not run when the user could not be set"
++    _assert_released(conn)
++
++
++async def test_mvp_272_connection_held_across_disable_is_still_untracked(tracked_pool) -> None:
++    conn = tracked_pool(_Conn())
++    CPM.enable_leak_detection()
++    async with CPM.acquire():
++        assert id(conn) in CPM._active_connections
++        CPM.disable_leak_detection()
++    assert CPM._active_connections == {}
++    assert CPM.get_metrics("default").active_connections == 0
 +
 +
 +def test_mvp_272_enable_without_a_running_loop_leaves_detection_off() -> None:
@@ -305,10 +488,10 @@ index 0000000..648c0c2
 +    assert CPM._leak_check_task is None and CPM._leak_detection_enabled is False
 diff --git a/tests/solace_infrastructure/test_mvp_274_acquire_timeouts.py b/tests/solace_infrastructure/test_mvp_274_acquire_timeouts.py
 new file mode 100644
-index 0000000..9a54fdb
+index 0000000..6754968
 --- /dev/null
 +++ b/tests/solace_infrastructure/test_mvp_274_acquire_timeouts.py
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,116 @@
 +"""MVP-274: a timeout inside the caller's block is not reported as pool exhaustion."""
 +from __future__ import annotations
 +
@@ -318,35 +501,43 @@ index 0000000..9a54fdb
 +from structlog.testing import capture_logs
 +
 +from solace_common.exceptions import DatabaseError
++from solace_common.request_context import reset_current_user_id, set_current_user_id
 +from solace_infrastructure.database import connection_manager as cm
 +from solace_infrastructure.database.connection_manager import ConnectionPoolManager as CPM
 +from solace_infrastructure.postgres import PostgresSettings
 +
 +
 +class _Conn:
-+    async def execute(self, *a):
++    def __init__(self, set_times_out: bool = False) -> None:
++        self._set_times_out = set_times_out
++
++    async def execute(self, sql, *args):
++        if args and self._set_times_out:
++            raise asyncio.TimeoutError()
 +        return "OK"
 +
 +
 +class _CM:
-+    def __init__(self, fail: bool) -> None:
-+        self._fail = fail
++    def __init__(self, fail: bool, set_times_out: bool = False, release_times_out: bool = False) -> None:
++        self._fail, self._set_times_out, self._release_times_out = fail, set_times_out, release_times_out
 +
 +    async def __aenter__(self):
 +        if self._fail:
 +            raise asyncio.TimeoutError()
-+        return _Conn()
++        return _Conn(self._set_times_out)
 +
 +    async def __aexit__(self, *exc):
++        if self._release_times_out:
++            raise asyncio.TimeoutError()
 +        return False
 +
 +
 +class _Pool:
-+    def __init__(self, fail_acquire: bool) -> None:
-+        self._fail = fail_acquire
++    def __init__(self, fail_acquire: bool, **later_timeouts: bool) -> None:
++        self._fail, self._later_timeouts = fail_acquire, later_timeouts
 +
 +    def acquire(self, timeout=None):
-+        return _CM(self._fail)
++        return _CM(self._fail, **self._later_timeouts)
 +
 +    def get_size(self):
 +        return 1
@@ -369,6 +560,29 @@ index 0000000..9a54fdb
 +        async with CPM.acquire("mvp274"):
 +            raise asyncio.TimeoutError()  # e.g. asyncpg command_timeout
 +    assert CPM.get_metrics("mvp274").connection_timeouts == 0
++
++
++async def test_mvp_274_rls_set_timeout_propagates_unchanged(monkeypatch) -> None:
++    _use(monkeypatch, _Pool(fail_acquire=False, set_times_out=True))
++    token = set_current_user_id("27400000-0000-4000-8000-000000000274")
++    try:
++        with pytest.raises(asyncio.TimeoutError):
++            async with CPM.acquire("mvp274"):
++                pytest.fail("the body must not run when the user could not be set")
++    finally:
++        reset_current_user_id(token)
++    metrics = CPM.get_metrics("mvp274")
++    assert metrics.connection_timeouts == 0 and metrics.active_connections == 0
++
++
++async def test_mvp_274_release_timeout_propagates_unchanged(monkeypatch) -> None:
++    _use(monkeypatch, _Pool(fail_acquire=False, release_times_out=True))
++    body_ran = False
++    with pytest.raises(asyncio.TimeoutError):
++        async with CPM.acquire("mvp274"):
++            body_ran = True
++    metrics = CPM.get_metrics("mvp274")
++    assert body_ran and metrics.connection_timeouts == 0 and metrics.active_connections == 0
 +
 +
 +async def test_mvp_274_pool_acquire_timeout_still_maps_to_database_error(monkeypatch) -> None:

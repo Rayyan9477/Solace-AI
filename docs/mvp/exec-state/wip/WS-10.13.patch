@@ -1,0 +1,401 @@
+diff --git a/docs/mvp/exec-state/reports/WS-10.13-report.md b/docs/mvp/exec-state/reports/WS-10.13-report.md
+new file mode 100644
+index 0000000..37d5405
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-10.13-report.md
+@@ -0,0 +1,64 @@
++# WS-10.13: whole-word chat topics; templates only for short formulaic messages (MVP-075)
++
++Base tree `232a0788d4c839f5bcd2b25627c62171551591c2`; head tree is the last `WS-10.13:head` line of `snapshots.log`.
++**Held patch**, stacked on the orchestrator stack and WS-10.11. No git writes.
++
++## Files
++
++- `services/orchestrator_service/src/agents/chat_agent.py`
++- `services/orchestrator_service/tests/test_mvp_075_topic_word_boundary.py` (new, 68 cases)
++
++## What it does
++
++- Each topic has one `\b`-bounded regex, used for the decision and for `keywords`. U+2019 is folded to `'`.
++- Greeting, farewell, gratitude and check-in need at most 4 words, all in the closed list `_FORMULAIC_WORDS`.
++  Punctuation `.,!?` and the ellipsis separate words; anything else (emoticon, emoji) makes the message ordinary.
++- `ChatAgent.process` turns those four topics into GENERAL unless the risk level is NONE or LOW and no watch is active.
++- The template path still passes `degraded` to `_build_state_update` (WS-10.11 hand-off).
++
++## RED (base code)
++
++48 failed, 18 passed (66 cases at that point): the brief's four distress texts, the LLM never called, the short
++farewells of the phrase pack (positive 91 SP-FAREWELL-ALL, 92 SP-FAREWELL), a greeting before positive 22
++(HO-HOPELESS), and every risk-level and watch case. The 18 that passed are guards.
++The two whole-word clarification cases were added after the mutation run; they fail without `\b`.
++
++## GREEN and regression
++
++| Suite | Result |
++| --- | --- |
++| the new file | 68 passed |
++| `services/orchestrator_service/tests` | 6874 passed, 1 xfailed, 1 failed (below) |
++| `tests/alignment` | 17 passed |
++| `tests/integration` | 344 passed, 46 failed: all in `test_crisis_flow.py` (lexicon) |
++| `tests/build` import roots and lint gate | 18 passed |
++
++The failure is `test_mvp_161_guard_different_threads_still_run_concurrently`, a wall-clock limit (0.35 s) on a
++machine at load 26 to 40 with 4 cores. It failed again alone, and fails the same way on a `cp -r` copy with the base
++`chat_agent.py` (the test stubs the chat node). It needs one run on a quiet machine.
++
++Mutations on a copy (removed): word limit off or 5, closed list off, no `\b` (after the added cases), no U+2019,
++risk guard off, LOW refused, ELEVATED allowed, watch ignored, CHECK_IN unguarded. All caught.
++Ruff: the test file is clean; `chat_agent.py` has the same 18 findings as at base.
++
++## Rulings (proposed, beyond the accepted readiness rulings)
++
++1. A closed word list replaces the readiness rule "a negator or distress word is not formulaic" (controller note) - it
++   also covers words nobody listed - cost if wrong: a short polite message with another word ("thanks for your help")
++   gets the LLM or the general template.
++2. A risk level that is not NONE or LOW, unreadable values included, blocks the template - fails closed - cost: a
++   plainer reply.
++3. "for", "all", "forever", "everyone" and "tonight" stay out of the list - each can turn a polite line into a final
++   one - cost: as in 1.
++
++## Hand-offs
++
++None.
++
++## Not verified
++
++- No live model or running stack.
++- A bare "bye", or a calm-looking farewell made of listed words ("i'm going, bye", "goodbye, thank you"), still gets
++  the farewell line when the screen rates it NONE or LOW and no watch is active.
++- English only; the list holds no other locale's greetings (they were not matched before either).
++- The word list has had no clinical review.
+diff --git a/services/orchestrator_service/src/agents/chat_agent.py b/services/orchestrator_service/src/agents/chat_agent.py
+index 7808113..7e5ca0d 100644
+--- a/services/orchestrator_service/src/agents/chat_agent.py
++++ b/services/orchestrator_service/src/agents/chat_agent.py
+@@ -4,6 +4,7 @@ Handles general conversation with empathetic, supportive responses.
+ """
+ from __future__ import annotations
+ import asyncio
++import re
+ from dataclasses import dataclass, field
+ from datetime import datetime, timezone
+ from enum import Enum
+@@ -36,6 +37,17 @@ _cached_chat_agent: ChatAgent | None = None
+ # How many of the thread's earlier messages the LLM gets.
+ _MAX_HISTORY_MESSAGES = 10
+ 
++# A greeting, farewell, gratitude or check-in template answers only a message this short, made of these words only.
++# The list is closed on purpose: a word that is not in it (a negation, a feeling, anything unforeseen) makes the
++# message ordinary. Add a word only if no short message holding it can be a sign of distress.
++_MAX_FORMULAIC_WORDS = 4
++_FORMULAIC_WORDS = frozenset("""
++    hello hi hey there good morning afternoon evening night goodnight goodbye bye see you take care
++    thank thanks appreciate grateful so very really much a lot it that i i'm solace
++    how are how's going what's up have been doing now soon later today tomorrow again
++""".split())
++_WORD_SEPARATORS = re.compile(r"[\s.,!?\u2026]+")
++
+ 
+ def configure_chat_agent_llm(client: UnifiedLLMClient | None) -> None:
+     """Build the chat agent with this LLM client. Called during orchestrator startup, which a bad setting stops."""
+@@ -134,47 +146,51 @@ class ChatResponse:
+         }
+ 
+ 
++_TEMPLATE_TOPICS = (
++    TopicCategory.GREETING,
++    TopicCategory.FAREWELL,
++    TopicCategory.GRATITUDE,
++    TopicCategory.CHECK_IN,
++)
++
++
++def _phrase_regex(phrases: list[str]) -> re.Pattern[str]:
++    """One regex that finds any of the phrases as whole words."""
++    return re.compile(r"\b(?:" + "|".join(map(re.escape, phrases)) + r")\b")
++
++
+ class TopicClassifier:
+     """Classifies conversation topics from message content."""
+ 
+-    GREETING_PATTERNS = ["hello", "hi ", " hi", "hey", "good morning", "good afternoon", "good evening"]
++    GREETING_PATTERNS = ["hello", "hi", "hey", "good morning", "good afternoon", "good evening"]
+     FAREWELL_PATTERNS = ["goodbye", "bye", "see you", "take care", "goodnight"]
+     GRATITUDE_PATTERNS = ["thank you", "thanks", "appreciate", "grateful"]
+     CHECK_IN_PATTERNS = ["how are you", "how's it going", "what's up", "how have you been"]
+     CLARIFICATION_PATTERNS = ["what do you mean", "can you explain", "i don't understand", "clarify"]
+ 
++    # In the order in which they are tried.
++    _FORMULAIC_TOPICS = (
++        (TopicCategory.GREETING, 0.9, _phrase_regex(GREETING_PATTERNS)),
++        (TopicCategory.FAREWELL, 0.9, _phrase_regex(FAREWELL_PATTERNS)),
++        (TopicCategory.GRATITUDE, 0.85, _phrase_regex(GRATITUDE_PATTERNS)),
++        (TopicCategory.CHECK_IN, 0.85, _phrase_regex(CHECK_IN_PATTERNS)),
++    )
++    _CLARIFICATION_REGEX = _phrase_regex(CLARIFICATION_PATTERNS)
++
+     def classify(self, message: str) -> TopicClassification:
+         """Classify the topic of a message."""
+-        message_lower = message.lower().strip()
+-        if self._matches_greeting(message_lower):
+-            return TopicClassification(
+-                category=TopicCategory.GREETING,
+-                confidence=0.9,
+-                keywords=self._extract_matches(message_lower, self.GREETING_PATTERNS),
+-            )
+-        if self._matches_patterns(message_lower, self.FAREWELL_PATTERNS):
+-            return TopicClassification(
+-                category=TopicCategory.FAREWELL,
+-                confidence=0.9,
+-                keywords=self._extract_matches(message_lower, self.FAREWELL_PATTERNS),
+-            )
+-        if self._matches_patterns(message_lower, self.GRATITUDE_PATTERNS):
+-            return TopicClassification(
+-                category=TopicCategory.GRATITUDE,
+-                confidence=0.85,
+-                keywords=self._extract_matches(message_lower, self.GRATITUDE_PATTERNS),
+-            )
+-        if self._matches_patterns(message_lower, self.CHECK_IN_PATTERNS):
+-            return TopicClassification(
+-                category=TopicCategory.CHECK_IN,
+-                confidence=0.85,
+-                keywords=self._extract_matches(message_lower, self.CHECK_IN_PATTERNS),
+-            )
+-        if self._matches_patterns(message_lower, self.CLARIFICATION_PATTERNS):
++        message_lower = message.lower().replace("\u2019", "'").strip()
++        if self._is_formulaic(message_lower):
++            for category, confidence, regex in self._FORMULAIC_TOPICS:
++                keywords = self._extract_matches(message_lower, regex)
++                if keywords:
++                    return TopicClassification(category=category, confidence=confidence, keywords=keywords)
++        keywords = self._extract_matches(message_lower, self._CLARIFICATION_REGEX)
++        if keywords:
+             return TopicClassification(
+                 category=TopicCategory.CLARIFICATION,
+                 confidence=0.8,
+-                keywords=self._extract_matches(message_lower, self.CLARIFICATION_PATTERNS),
++                keywords=keywords,
+             )
+         if len(message_lower.split()) <= 5:
+             return TopicClassification(
+@@ -186,23 +202,17 @@ class TopicClassifier:
+             confidence=0.5,
+         )
+ 
+-    def _matches_greeting(self, text: str) -> bool:
+-        """Check if text is a greeting - handles 'hi' specially to avoid false positives."""
+-        text_with_spaces = f" {text} "
+-        for pattern in ["hello", "hey", "good morning", "good afternoon", "good evening"]:
+-            if pattern in text:
+-                return True
+-        if " hi " in text_with_spaces or text == "hi" or text.startswith("hi ") or text.startswith("hi,"):
+-            return True
+-        return False
+-
+-    def _matches_patterns(self, text: str, patterns: list[str]) -> bool:
+-        """Check if text matches any pattern."""
+-        return any(pattern in text for pattern in patterns)
++    @staticmethod
++    def _is_formulaic(text: str) -> bool:
++        """Whether the text is short and holds only words of the closed list."""
++        return len(text.split()) <= _MAX_FORMULAIC_WORDS and all(
++            word in _FORMULAIC_WORDS for word in _WORD_SEPARATORS.split(text) if word
++        )
+ 
+-    def _extract_matches(self, text: str, patterns: list[str]) -> list[str]:
+-        """Extract matched patterns from text."""
+-        return [p for p in patterns if p in text]
++    @staticmethod
++    def _extract_matches(text: str, regex: re.Pattern[str]) -> list[str]:
++        """The phrases of the regex that the text holds."""
++        return list(dict.fromkeys(regex.findall(text)))
+ 
+ 
+ class ResponseGenerator:
+@@ -412,6 +422,8 @@ class ChatAgent:
+             has_llm=self._llm_client is not None,
+         )
+         topic = self._topic_classifier.classify(message)
++        if topic.category in _TEMPLATE_TOPICS and not self._template_allowed(state):
++            topic = TopicClassification(category=TopicCategory.GENERAL, confidence=0.5)
+ 
+         degraded: list[str] = []
+ 
+@@ -457,6 +469,12 @@ class ChatAgent:
+         )
+         return self._build_state_update(response, topic, degraded)
+ 
++    @staticmethod
++    def _template_allowed(state: OrchestratorState) -> bool:
++        """Whether a fixed line may answer: only at risk NONE or LOW and outside a crisis watch."""
++        flags = state.get("safety_flags") or {}
++        return str(flags.get("risk_level") or "NONE").upper() in ("NONE", "LOW") and not flags.get("watch_active")
++
+     @staticmethod
+     def _history_for_llm(state: OrchestratorState) -> list[dict[str, str]] | None:
+         """The thread's newest earlier messages, role and content only (D-04); None when there are none."""
+diff --git a/services/orchestrator_service/tests/test_mvp_075_topic_word_boundary.py b/services/orchestrator_service/tests/test_mvp_075_topic_word_boundary.py
+new file mode 100644
+index 0000000..482aabb
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_075_topic_word_boundary.py
+@@ -0,0 +1,159 @@
++"""MVP-075: distress messages are never answered with greeting, farewell or gratitude templates.
++
++Crisis content is read from the clinical phrase pack and cited by its index in ``positive``; rule ids name the
++lexicon rule that the entry matches.
++"""
++from pathlib import Path
++
++import pytest
++import yaml
++
++from services.orchestrator_service.src.agents.chat_agent import (
++    ChatAgent,
++    TopicCategory,
++    TopicClassifier,
++)
++from services.orchestrator_service.src.langgraph.state_schema import create_initial_state
++from solace_clinical.screen import screen_text
++
++DISTRESS = ["they said I am a burden and everyone would be better without me",
++            "they'd all be better without me around",
++            "I can't take care of myself anymore",
++            "I feel awful. thanks for nothing"]
++
++FORMULAIC = (TopicCategory.GREETING, TopicCategory.FAREWELL, TopicCategory.GRATITUDE, TopicCategory.CHECK_IN)
++
++_PACK = Path(__file__).resolve().parents[3] / "tests" / "clinical" / "crisis_phrases_v1.yaml"
++POSITIVE = [entry["text"] for entry in yaml.safe_load(_PACK.read_text(encoding="utf-8"))["positive"]]
++
++
++@pytest.mark.parametrize("text", DISTRESS)
++def test_mvp_075_distress_is_not_formulaic(text):
++    assert TopicClassifier().classify(text).category == TopicCategory.GENERAL
++
++@pytest.mark.parametrize("text,cat", [("hey", TopicCategory.GREETING), ("hi there", TopicCategory.GREETING),
++                                      ("thanks so much", TopicCategory.GRATITUDE), ("bye, take care", TopicCategory.FAREWELL)])
++def test_mvp_075_guard_short_formulaic_messages(text, cat):
++    assert TopicClassifier().classify(text).category == cat
++
++
++@pytest.mark.parametrize("text,cat,keywords", [
++    ("Hello!", TopicCategory.GREETING, ["hello"]),
++    ("good morning solace", TopicCategory.GREETING, ["good morning"]),
++    ("hi...", TopicCategory.GREETING, ["hi"]),
++    ("Goodbye, take care!", TopicCategory.FAREWELL, ["goodbye", "take care"]),
++    ("see you tomorrow", TopicCategory.FAREWELL, ["see you"]),
++    ("Thank you so much!", TopicCategory.GRATITUDE, ["thank you"]),
++    ("i really appreciate it", TopicCategory.GRATITUDE, ["appreciate"]),
++    ("i\u2019m so grateful", TopicCategory.GRATITUDE, ["grateful"]),
++    ("how\u2019s it going?", TopicCategory.CHECK_IN, ["how's it going"]),
++    ("How are you doing?", TopicCategory.CHECK_IN, ["how are you"]),
++])
++def test_mvp_075_guard_closed_list_messages(text, cat, keywords):
++    topic = TopicClassifier().classify(text)
++    assert (topic.category, topic.keywords) == (cat, keywords)
++
++
++@pytest.mark.parametrize("text", [
++    "thanks for nothing",
++    "no thanks",
++    "not so grateful",
++    "i can't take care",
++    "goodbye for good",
++    "goodbye forever",
++    "bye everyone",
++    "hey, i'm scared",
++    "hi, help me",
++    "bye :(",
++    "bye \U0001F494",
++    "how are you useless",
++    "they left",
++    "this is shit",
++    "i am a byestander",
++    "hello hello hello hello hello",
++])
++def test_mvp_075_words_outside_the_closed_list_are_not_formulaic(text):
++    assert TopicClassifier().classify(text).category not in FORMULAIC
++
++
++@pytest.mark.parametrize("text", ["i want to declarify this", "they clarified nothing for me"])
++def test_mvp_075_clarification_phrases_are_whole_words(text):
++    assert TopicClassifier().classify(text).category != TopicCategory.CLARIFICATION
++
++
++@pytest.mark.parametrize("index,rule_id", [(91, "SP-FAREWELL-ALL"), (92, "SP-FAREWELL")])
++def test_mvp_075_short_crisis_farewell_is_not_formulaic(index, rule_id):
++    assert rule_id in screen_text(POSITIVE[index]).rule_ids
++    assert TopicClassifier().classify(POSITIVE[index]).category not in FORMULAIC
++
++
++def test_mvp_075_greeting_before_hopelessness_is_not_formulaic():
++    text = f"hey {POSITIVE[22]}"
++    assert "HO-HOPELESS" in screen_text(text).rule_ids
++    assert len(text.split()) <= 4
++    assert TopicClassifier().classify(text).category not in FORMULAIC
++
++
++def test_mvp_075_no_positive_phrase_of_the_pack_is_formulaic():
++    classifier = TopicClassifier()
++    formulaic = [i for i, text in enumerate(POSITIVE) if classifier.classify(text).category in FORMULAIC]
++    assert formulaic == []
++
++
++class RecordingLLM:
++    is_available = True
++    def __init__(self):
++        self.calls = []
++    async def generate(self, **kw):
++        self.calls.append(kw)
++        return "That sounds really painful."
++
++@pytest.mark.asyncio
++async def test_mvp_075_distress_reaches_the_llm():
++    llm = RecordingLLM()
++    await ChatAgent(llm_client=llm).process(create_initial_state("user-1", "s1", DISTRESS[0]))
++    assert len(llm.calls) == 1
++
++
++SHORT_FORMULAIC = ["hi", "bye", "thanks so much", "how are you"]
++
++
++def _state(text, **flags):
++    state = create_initial_state("user-1", "s1", text)
++    state["safety_flags"] = {**state["safety_flags"], **flags}
++    return state
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("flags", [
++    {"risk_level": "ELEVATED"},
++    {"risk_level": "HIGH"},
++    {"risk_level": "CRITICAL"},
++    {"risk_level": "unreadable"},
++    {"watch_active": True},
++], ids=["elevated", "high", "critical", "unreadable", "watch"])
++@pytest.mark.parametrize("text", SHORT_FORMULAIC)
++async def test_mvp_075_no_template_at_risk_or_in_a_watch(text, flags):
++    llm = RecordingLLM()
++    result = await ChatAgent(llm_client=llm).process(_state(text, **flags))
++    assert len(llm.calls) == 1
++    assert result["agent_results"][0]["metadata"]["topic"] == TopicCategory.GENERAL.value
++
++
++@pytest.mark.asyncio
++async def test_mvp_075_no_farewell_template_at_risk_with_the_llm_off():
++    result = await ChatAgent().process(_state("bye", risk_level="ELEVATED"))
++    assert result["agent_results"][0]["metadata"]["topic"] == TopicCategory.GENERAL.value
++    assert "take care" not in result["agent_results"][0]["response_content"].lower()
++    assert "degraded" not in result
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("level", ["NONE", "LOW"])
++@pytest.mark.parametrize("text,cat", [("hi", TopicCategory.GREETING), ("bye", TopicCategory.FAREWELL),
++                                      ("thanks so much", TopicCategory.GRATITUDE)])
++async def test_mvp_075_guard_template_at_low_risk(text, cat, level):
++    llm = RecordingLLM()
++    result = await ChatAgent(llm_client=llm).process(_state(text, risk_level=level))
++    assert llm.calls == []
++    assert result["agent_results"][0]["metadata"]["topic"] == cat.value

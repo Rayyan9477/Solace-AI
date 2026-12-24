@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-16.3-report.md b/docs/mvp/exec-state/reports/WS-16.3-report.md
 new file mode 100644
-index 0000000..63bce91
+index 0000000..edbd0ce
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-16.3-report.md
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,120 @@
 +# WS-16.3 report: a crisis turn answers from the shared screen, before the store, the owner check and any LLM call
 +
 +Status: DONE_WITH_CONCERNS. Base tree `da8bb4fe0085c479adcc627e8816fa413fbe3310`; the head tree is the `WS-16.3:head` line of `snapshots/snapshots.log`. Measured on the lexicon in this worktree, which is not final. Built on WS-16.F2: the screen, the flag events per category, the bounded flag wait and the ELEVATED rule were already there and are kept.
@@ -97,6 +97,33 @@ index 0000000..63bce91
 +Proposed ruling 9: a crisis turn that could not read the session does not write it, although the write might have worked - a stale copy would replace the turns of another worker - cost if wrong: the text and phase of that turn are not in the stored session; its flags follow with the next turn on the same worker, and its events are written either way.
 +
 +Left open, older than this task: a turn that did read the session, while another worker stores one before it writes, still replaces everything but the flags (`save_session_cas_merge` merges only those). The window is as long as the chain. The fix belongs in `redis_session_repository.py`, which this task does not own; proposed for WS-16.7.
++
++## Fix round 2
++
++Both findings (SPEC-1 and CRITICAL-1 of the re-review, the same defect) are closed. Start tree `ea401a9e72c45ed3fcc3dba9366292cf30eeb725`; the head tree is the `WS-16.3:fix2-head` line of `snapshots/snapshots.log`. This replaces the last sentence of the CRITICAL-1 row in fix round 1, which was wrong for a read that ends while the deletion is still running.
++
++Files: `src/domain/service.py`, `tests/test_mvp_046_lexicon_risk_screen.py` (83 to 96 cases).
++
++What changed in `service.py`: `end_session` and `delete_user_data` run their deletion inside `_deletion_of(session or user)`.
++
++- While it runs, `_load_session` treats the stored copy of that session or user as gone.
++- When it ends, also with an error, memory is cleared a second time and every read that was under way is repeated.
++- An erasure also clears the user's history and session count a second time.
++
++This goes further than the proposed fix (clear again and count again after the deletion). With that alone, a crisis turn could still take the session back into memory during the deletion and get the 500 when the deletion landed before its write. That variant was run as a mutant and fails 3 tests.
++
++RED: on the code before this round, 10 of the 13 new cases fail: 5 with a session or a session count left in memory, 4 with `SessionPersistConflict`, 1 with a timeout (the second of two `/session/end` calls). The other 3 are guards that passed before: a failed deletion can be repeated (2 cases), and a deletion holds only its own user. Mutants below fail two of them; the failed erasure fails for none.
++
++GREEN and regression (final code): `services/diagnosis_service/tests` 2020 passed; `test_diagnosis_vignette`, `test_event_flow`, `tests/contracts` 35 passed; `test_crisis_flow`, `test_service_integration`, `test_session_lifecycle`, `tests/alignment` 78 passed.
++
++Mutants on a copy: 10 of 10 killed (no marker, no second read, no second or no first clearing, marker for sessions only, for users only, for everybody, marker never removed, no clean-up after an error, the proposed fix alone). The mutants of the earlier rounds were not run again.
++
++Behaviour to know: a turn that arrives during the deletion gets its reply, raises its flag events and is not stored (`diagnosis_update_unknown_session` in the log).
++
++Left open, older than this task:
++
++- WS-16.7: a crisis turn that already holds its session when the end or erasure starts, and writes after the deletion landed, still gets the CAS conflict as a 500. The same goes for an end or erasure on another worker.
++- WS-16.13: the marker lives in one process and only as long as the deletion. An `/session/end` or `/session/start` under way during an erasure can still write a record or a stored session after the deletes, and another worker keeps its copy in memory.
 diff --git a/services/diagnosis_service/src/api.py b/services/diagnosis_service/src/api.py
 index 7f22166..349e8cd 100644
 --- a/services/diagnosis_service/src/api.py
@@ -244,15 +271,17 @@ index 0000000..28a29d3
 +        level = CrisisLevel.HIGH if categories or UNCLASSIFIED_CRISIS in codes else CrisisLevel.NONE
 +    return DiagnosisRiskScreen(CrisisLevel(level), categories, detection_layer, LEXICON_VERSION)
 diff --git a/services/diagnosis_service/src/domain/service.py b/services/diagnosis_service/src/domain/service.py
-index 1b26d1e..6c3e780 100644
+index 1b26d1e..193e4e9 100644
 --- a/services/diagnosis_service/src/domain/service.py
 +++ b/services/diagnosis_service/src/domain/service.py
-@@ -5,18 +5,16 @@ AMIE-inspired diagnostic reasoning with anti-sycophancy mechanisms.
+@@ -5,18 +5,18 @@ AMIE-inspired diagnostic reasoning with anti-sycophancy mechanisms.
  from __future__ import annotations
  import asyncio
  import time
 -from collections.abc import Iterable
-+from collections.abc import Coroutine
++from collections import Counter
++from collections.abc import AsyncIterator, Coroutine
++from contextlib import asynccontextmanager
  from dataclasses import dataclass, field
  from datetime import datetime, timezone
  from decimal import Decimal
@@ -268,7 +297,7 @@ index 1b26d1e..6c3e780 100644
  from ..schemas import (
      DiagnosisPhase, ReasoningStep, SeverityLevel,
      SymptomDTO, HypothesisDTO, DifferentialDTO, ReasoningStepResultDTO,
-@@ -28,10 +26,10 @@ from .models import (
+@@ -28,10 +28,10 @@ from .models import (
  from .advocate import DevilsAdvocate, AdvocateSettings
  from .confidence import ConfidenceCalibrator, ConfidenceSettings
  from .erasure import build_user_data_erasure
@@ -281,7 +310,7 @@ index 1b26d1e..6c3e780 100644
  )
  from services.shared import ServiceBase
  
-@@ -43,48 +41,28 @@ if TYPE_CHECKING:
+@@ -43,48 +43,28 @@ if TYPE_CHECKING:
  
  logger = structlog.get_logger(__name__)
  
@@ -341,19 +370,22 @@ index 1b26d1e..6c3e780 100644
      enable_anti_sycophancy: bool = Field(default=True)
      min_confidence_threshold: float = Field(default=0.3)
      max_hypotheses: int = Field(default=5)
-@@ -118,8 +96,11 @@ class DiagnosisService(ServiceBase):
+@@ -118,8 +98,14 @@ class DiagnosisService(ServiceBase):
          self._active_sessions: dict[UUID, SessionState] = {}
          self._user_session_counts: dict[UUID, int] = {}
          self._user_history: dict[UUID, list[dict[str, Any]]] = {}
 +        # Every session of this process shares the lock, and a crisis turn takes it: never await a store under it.
          self._session_lock = asyncio.Lock()
-+        self._evictions = 0  # sessions taken out of memory so far, see ``_load_session``
++        # Both for ``_load_session``: the sessions and users whose stored copies are being deleted, and the number of
++        # deletions that have ended.
++        self._deleting: Counter[UUID] = Counter()
++        self._deletions = 0
          self._flag_dispatches: set[asyncio.Task[None]] = set()  # the loop itself keeps no strong reference
 +        self._abandoned: set[asyncio.Task[Any]] = set()  # cancelled calls that are still cleaning up
          self._initialized = False
          self._stats = {"assessments": 0, "extractions": 0, "differentials": 0,
                        "sessions_started": 0, "sessions_ended": 0, "challenges": 0}
-@@ -154,21 +135,30 @@ class DiagnosisService(ServiceBase):
+@@ -154,21 +140,59 @@ class DiagnosisService(ServiceBase):
          escalated current risk + safety_flags) after this worker cached it. Re-read
          the durable copy and adopt it when it is newer (``durable.version >
          cached.version``), otherwise keep the cache — so this turn never operates on,
@@ -364,14 +396,17 @@ index 1b26d1e..6c3e780 100644
 -                durable = await self._session_store.get_session(session_id)
 +        and never re-persists over, downgraded clinical state.
 +
-+        The read runs outside the session lock. If a session left the memory meanwhile, it may be this one, ended or
-+        erased, so the read is repeated instead of bringing it back."""
++        The read runs outside the session lock, so its answer can be older than the end of the session or the erasure
++        of its user. A stored copy that is being deleted counts as gone, and if a deletion ended during the read, the
++        read is repeated: an ended or erased session does not come back into memory."""
 +        while True:
-+            evictions = self._evictions
++            deletions = self._deletions
 +            durable = None if self._session_store is None else await self._session_store.get_session(session_id)
 +            async with self._session_lock:
-+                if evictions != self._evictions:
++                if deletions != self._deletions:
 +                    continue
++                if durable is not None and (session_id in self._deleting or durable.user_id in self._deleting):
++                    durable = None
 +                session = self._active_sessions.get(session_id)
                  if session is None:
                      # Miss: hydrate from the durable store (unchanged behavior).
@@ -388,10 +423,36 @@ index 1b26d1e..6c3e780 100644
                      session = durable
 -            return session
 +                return session
++
++    @asynccontextmanager
++    async def _deletion_of(self, owner: UUID) -> AsyncIterator[None]:
++        """Take a session, or everything of a user, out of memory while the body deletes the stored copies.
++
++        Until the body ends, also with an error, ``_load_session`` does not bring a stored copy back. What another
++        request put into memory meanwhile is taken out at the end."""
++        self._deleting[owner] += 1
++        try:
++            await self._forget_in_memory(owner)
++            yield
++        finally:
++            self._deleting[owner] -= 1
++            if not self._deleting[owner]:
++                del self._deleting[owner]
++            self._deletions += 1
++            await self._forget_in_memory(owner)
++
++    async def _forget_in_memory(self, owner: UUID) -> None:
++        """Drop the session with this id, or the sessions, the history and the session count of this user."""
++        self._user_history.pop(owner, None)
++        self._user_session_counts.pop(owner, None)
++        async with self._session_lock:
++            for sid, session in list(self._active_sessions.items()):
++                if owner in (sid, session.user_id):
++                    self._active_sessions.pop(sid, None)
  
      async def _persist_session(self, session, *, fail_loud: bool = False) -> None:
          """Durable write-through with CAS-merge on ``safety_flags`` (REV-16). No-op
-@@ -201,78 +191,197 @@ class DiagnosisService(ServiceBase):
+@@ -201,78 +225,197 @@ class DiagnosisService(ServiceBase):
                       existing_symptoms: list[SymptomDTO],
                       current_phase: DiagnosisPhase,
                       current_differential: DifferentialDTO | None,
@@ -566,7 +627,10 @@ index 1b26d1e..6c3e780 100644
                  session_id=str(session_id),
 -                elapsed_ms=elapsed_ms,
 -                timeout_ms=self._settings.max_reasoning_time_ms,
--            )
++                turn_id=str(turn_id),
++                elapsed_ms=int((time.perf_counter() - start_time) * 1000),
++                timeout_ms=int(seconds * 1000),
+             )
 -            result = AssessmentResult(
 -                phase=DiagnosisPhase.CRISIS if raised.names else current_phase,
 -                extracted_symptoms=existing_symptoms,
@@ -574,10 +638,7 @@ index 1b26d1e..6c3e780 100644
 -                confidence_score=Decimal("0.3"),
 -                processing_time_ms=elapsed_ms,
 -                safety_flags=["reasoning_timeout", *raised.names],
-+                turn_id=str(turn_id),
-+                elapsed_ms=int((time.perf_counter() - start_time) * 1000),
-+                timeout_ms=int(seconds * 1000),
-             )
+-            )
 -        await self._update_session(session_id, result, message=message)
 -        # REV-16: durably write-through the updated session (symptoms, differential,
 -        # phase, safety_flags) with CAS-merge so a concurrent write can't clobber it.
@@ -636,7 +697,7 @@ index 1b26d1e..6c3e780 100644
  
      async def _run_assessment_chain(
          self, user_id: UUID, session_id: UUID, message: str,
-@@ -282,16 +391,14 @@ class DiagnosisService(ServiceBase):
+@@ -282,16 +425,14 @@ class DiagnosisService(ServiceBase):
          current_differential: DifferentialDTO | None,
          user_context: dict[str, Any],
          start_time: float,
@@ -655,7 +716,7 @@ index 1b26d1e..6c3e780 100644
          reasoning_chain.append(ReasoningStepResultDTO(
              step=ReasoningStep.ANALYZE, input_summary=f"Message: {len(message)} chars",
              output_summary=f"Extracted {len(step1_result['symptoms'])} symptoms",
-@@ -316,7 +423,7 @@ class DiagnosisService(ServiceBase):
+@@ -316,7 +457,7 @@ class DiagnosisService(ServiceBase):
          ))
          step4_start = time.perf_counter()
          # Retrieve session for calibration context (H-08)
@@ -664,7 +725,7 @@ index 1b26d1e..6c3e780 100644
          # REV-30: the current message's freshly-extracted symptoms (step 1) are not
          # merged into session.symptoms until _update_session runs AFTER this chain
          # completes. Without merging them here, step-4 Bayesian calibration would see
-@@ -338,9 +445,8 @@ class DiagnosisService(ServiceBase):
+@@ -338,9 +479,8 @@ class DiagnosisService(ServiceBase):
              output_summary=f"Final confidence: {step4_result['confidence']:.2f}",
              duration_ms=int((time.perf_counter() - step4_start) * 1000), details=step4_result,
          ))
@@ -675,7 +736,7 @@ index 1b26d1e..6c3e780 100644
          result.extracted_symptoms = step1_result["symptoms"]
          result.differential = step4_result["differential"]
          result.reasoning_chain = reasoning_chain
-@@ -354,13 +460,13 @@ class DiagnosisService(ServiceBase):
+@@ -354,13 +494,13 @@ class DiagnosisService(ServiceBase):
                               existing: list[SymptomDTO],
                               user_id: UUID | None = None,
                               session_id: UUID | None = None,
@@ -695,7 +756,7 @@ index 1b26d1e..6c3e780 100644
          extraction = await self._extract_or_none(message, history, existing, session_id)
          if extraction is None:
              result = {"symptoms": existing, "temporal": {}, "contextual": []}
-@@ -368,13 +474,11 @@ class DiagnosisService(ServiceBase):
+@@ -368,13 +508,11 @@ class DiagnosisService(ServiceBase):
              result = {"symptoms": extraction.symptoms, "temporal": extraction.temporal_info,
                        "contextual": extraction.contextual_factors}
              # An extractor can add a flag or raise the level, never lower what the screen found.
@@ -713,7 +774,7 @@ index 1b26d1e..6c3e780 100644
          # Dispatch symptom extraction events
          if self._event_dispatcher and result["symptoms"]:
              for s in result["symptoms"]:
-@@ -397,14 +501,31 @@ class DiagnosisService(ServiceBase):
+@@ -397,14 +535,31 @@ class DiagnosisService(ServiceBase):
              logger.error("symptom_extraction_failed", error_type=type(e).__name__, session_id=str(session_id))
              return None
  
@@ -728,7 +789,8 @@ index 1b26d1e..6c3e780 100644
 +        """The risk that an extraction reports. A test double may lack the level and the layer."""
 +        return reported_screen(extraction.risk_indicators, getattr(extraction, "risk_level", None),
 +                               getattr(extraction, "detection_layer", 1))
-+
+ 
+-    def _dispatch_safety_flags(self, flags: list[str], level: CrisisLevel,
 +    def _screen_message(self, message: str) -> DiagnosisRiskScreen:
 +        """The shared screen, raised by the extractor's own screen if it has one. The extractor cannot lower it."""
 +        screen = screen_diagnosis_message(message)
@@ -746,13 +808,12 @@ index 1b26d1e..6c3e780 100644
 +        """Screen the message and dispatch its crisis flags."""
 +        screen = await screen_off_loop(self._screen_message, message)
 +        return _RaisedRisk(screen, self._dispatch_safety_flags(screen.flags, screen, user_id, session_id))
- 
--    def _dispatch_safety_flags(self, flags: list[str], level: CrisisLevel,
++
 +    def _dispatch_safety_flags(self, flags: list[str], screen: DiagnosisRiskScreen,
                                 user_id: UUID | None, session_id: UUID | None) -> set[asyncio.Task[None]]:
          """Dispatch one event per flag at the level that raised it, each in a task of its own: a handler awaits the
          outbox write, and neither another write nor a timeout or a cancelled request may hold or end it."""
-@@ -412,7 +533,7 @@ class DiagnosisService(ServiceBase):
+@@ -412,7 +567,7 @@ class DiagnosisService(ServiceBase):
              return set()
          writes = {asyncio.create_task(self._event_dispatcher.dispatch(SafetyFlagRaisedEvent(
              user_id=user_id, session_id=session_id,
@@ -761,7 +822,7 @@ index 1b26d1e..6c3e780 100644
              recommended_action="Immediate clinical review",
          ))) for flag in flags}
          self._flag_dispatches |= writes
-@@ -548,8 +669,8 @@ class DiagnosisService(ServiceBase):
+@@ -548,8 +703,8 @@ class DiagnosisService(ServiceBase):
      def _determine_next_phase(self, current: DiagnosisPhase, confidence: float,
                                safety_flags: list[str] | None = None) -> DiagnosisPhase:
          """Determine next dialogue phase based on confidence and safety flags."""
@@ -772,7 +833,7 @@ index 1b26d1e..6c3e780 100644
              return DiagnosisPhase.CRISIS
          phases = [DiagnosisPhase.RAPPORT, DiagnosisPhase.HISTORY, DiagnosisPhase.ASSESSMENT,
                   DiagnosisPhase.DIAGNOSIS, DiagnosisPhase.CLOSURE]
-@@ -561,8 +682,9 @@ class DiagnosisService(ServiceBase):
+@@ -561,8 +716,9 @@ class DiagnosisService(ServiceBase):
          return current
  
      async def _update_session(self, session_id: UUID, result: AssessmentResult,
@@ -784,7 +845,7 @@ index 1b26d1e..6c3e780 100644
          async with self._session_lock:
              session = self._active_sessions.get(session_id)
              if session is None:
-@@ -583,7 +705,9 @@ class DiagnosisService(ServiceBase):
+@@ -583,7 +739,9 @@ class DiagnosisService(ServiceBase):
                      dropped_safety_flags=len(result.safety_flags),
                      safety_flags=list(result.safety_flags),
                  )
@@ -795,7 +856,7 @@ index 1b26d1e..6c3e780 100644
              session.phase = result.phase
              # Append user message and generated response to session messages (M-07)
              if message is not None:
-@@ -597,6 +721,7 @@ class DiagnosisService(ServiceBase):
+@@ -597,6 +755,7 @@ class DiagnosisService(ServiceBase):
              session.differential = result.differential
              session.reasoning_history.extend(result.reasoning_chain)
              session.safety_flags.extend(result.safety_flags)
@@ -803,7 +864,7 @@ index 1b26d1e..6c3e780 100644
  
      async def extract_symptoms(self, user_id: UUID, session_id: UUID, message: str,
                                 conversation_history: list[dict[str, str]],
-@@ -605,13 +730,18 @@ class DiagnosisService(ServiceBase):
+@@ -605,13 +764,18 @@ class DiagnosisService(ServiceBase):
          start_time = time.perf_counter()
          self._stats["extractions"] += 1
          result = ExtractionResult()
@@ -823,19 +884,39 @@ index 1b26d1e..6c3e780 100644
          result.extraction_time_ms = int((time.perf_counter() - start_time) * 1000)
          return result
  
-@@ -709,6 +839,7 @@ class DiagnosisService(ServiceBase):
+@@ -707,12 +871,11 @@ class DiagnosisService(ServiceBase):
+                 severity=primary.severity if primary and primary.severity else SeverityLevel.MILD,
+                 confidence=primary.confidence if primary else Decimal("0.5"),
              ))
-         async with self._session_lock:
-             self._active_sessions.pop(session_id, None)
-+            self._evictions += 1
+-        async with self._session_lock:
+-            self._active_sessions.pop(session_id, None)
          # REV-16: evict the live session from the durable store so a stale blob is
          # not later recovered by read-through after the session has ended.
-         if self._session_store is not None:
-@@ -821,6 +952,7 @@ class DiagnosisService(ServiceBase):
-             for sid, session in list(self._active_sessions.items()):
-                 if session.user_id == user_id:
-                     self._active_sessions.pop(sid, None)
-+            self._evictions += 1
+-        if self._session_store is not None:
+-            await self._session_store.delete_session(session_id)
++        async with self._deletion_of(session_id):
++            if self._session_store is not None:
++                await self._session_store.delete_session(session_id)
+         logger.info("session_ended", user_id=str(user_id), session_id=str(session_id))
+         return SessionEndResult(duration_minutes=int(duration.total_seconds() / 60),
+                                messages_exchanged=len(session.messages), final_differential=session.differential,
+@@ -814,13 +977,12 @@ class DiagnosisService(ServiceBase):
+         reported as a completed erasure. Preserves the existing ``None`` return
+         (the endpoint maps success to 204).
+         """
+-        # Process-local caches (not a durable GDPR store) — clear directly.
+-        self._user_history.pop(user_id, None)
+-        self._user_session_counts.pop(user_id, None)
+-        async with self._session_lock:
+-            for sid, session in list(self._active_sessions.items()):
+-                if session.user_id == user_id:
+-                    self._active_sessions.pop(sid, None)
++        # The process-local caches (not a durable GDPR store) are cleared before and after the stores.
++        async with self._deletion_of(user_id):
++            await self._erase_stores(user_id)
++
++    async def _erase_stores(self, user_id: UUID) -> None:
++        """The durable part of ``delete_user_data``."""
          # Delete persisted data from Postgres through the auditable, fail-loud
          # right-to-erasure orchestrator (M-08, REV-17).
          if self._repository:
@@ -1099,10 +1180,10 @@ index eb4955e..6159fa1 100644
  
 diff --git a/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py b/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py
 new file mode 100644
-index 0000000..99f48f7
+index 0000000..7fb0a72
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py
-@@ -0,0 +1,762 @@
+@@ -0,0 +1,928 @@
 +"""MVP-046 / MVP-047 (absorbs MVP-127): the shared lexicon screens every message before any LLM call.
 +
 +A timeout keeps the risk of the turn. A crisis turn never reaches the reasoning chain, and neither the session store
@@ -1145,6 +1226,7 @@ index 0000000..99f48f7
 +from solace_clinical import lexicon as lexicon_module
 +from solace_clinical.phrases import check_detector, load_phrase_set
 +from solace_common.enums import CrisisLevel
++from solace_infrastructure.gdpr import ErasureIncomplete
 +from solace_security.auth import TokenType
 +from solace_security.middleware import AuthenticatedUser, get_current_user
 +
@@ -1650,6 +1732,171 @@ index 0000000..99f48f7
 +    await asyncio.wait_for(svc.delete_user_data(uid) if erased else svc.end_session(uid, start.session_id, False), 5)
 +    release.set()
 +    assert await asyncio.wait_for(load, 5) is None and svc._active_sessions == {}
++
++
++class _SlowDelete(_Store):
++    """The delete of a stored session or of a user's data waits for ``go``. Like the real one, a deletion takes
++    several calls, and Postgres comes before Redis."""
++
++    def __init__(self) -> None:
++        super().__init__()
++        self.deleting, self.go, self.delete_error = asyncio.Event(), asyncio.Event(), None
++        self.reads, self.hold_read = 0, None  # number of the read whose answer waits for ``release``
++        self.answered, self.release = asyncio.Event(), asyncio.Event()
++
++    async def get_session(self, session_id):
++        self.reads += 1
++        held = self.reads == self.hold_read
++        session = await super().get_session(session_id)
++        if held:
++            self.answered.set()
++            await self.release.wait()
++        return session
++
++    async def _wait(self) -> None:
++        self.deleting.set()
++        await self.go.wait()
++        if self.delete_error is not None:
++            raise self.delete_error
++
++    async def delete_session(self, session_id) -> None:
++        await self._wait()
++        await super().delete_session(session_id)
++
++    def repository(self) -> SimpleNamespace:
++        async def delete_user_data(user_id):
++            await self._wait()
++            return 0
++
++        async def save_record(record):
++            return record
++
++        return SimpleNamespace(delete_user_data=delete_user_data, save_record=save_record)
++
++
++async def _removal(erased: bool):
++    """A service with one stored session, and the call that ends the session or erases its user."""
++    store = _SlowDelete()
++    svc, uid, start = await _started(store=store)
++    svc._repository = store.repository()
++
++    def remove() -> asyncio.Task:
++        return asyncio.create_task(svc.delete_user_data(uid) if erased else
++                                   svc.end_session(uid, start.session_id, False))
++
++    return svc, store, uid, start.session_id, remove
++
++
++ERASED = pytest.mark.parametrize("erased", [True, False], ids=["erased", "ended"])
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("starts, ends", [("before", "during"), ("during", "during"), ("during", "after")])
++@ERASED
++async def test_mvp_047_a_session_does_not_come_back_while_its_stored_copy_is_deleted(erased, starts, ends) -> None:
++    """The read of a crisis turn starts before or during the deletion, and is answered during or after it."""
++    svc, store, uid, sid, remove = await _removal(erased)
++    store.hold_read = store.reads + (1 if starts == "before" or erased else 2)  # the end reads the session itself
++    if starts == "before":
++        turn = asyncio.create_task(_assess(svc, uid, sid, CRITICAL))
++        await asyncio.wait_for(store.answered.wait(), 5)
++        removal = remove()
++        await asyncio.wait_for(store.deleting.wait(), 5)
++    else:
++        removal = remove()
++        await asyncio.wait_for(store.deleting.wait(), 5)
++        turn = asyncio.create_task(_assess(svc, uid, sid, CRITICAL))
++        await asyncio.wait_for(store.answered.wait(), 5)
++    if ends == "after":
++        store.go.set()
++        await asyncio.wait_for(removal, 5)
++    store.release.set()
++    result = await asyncio.wait_for(turn, 5)
++    store.go.set()
++    await asyncio.wait_for(removal, 5)
++    assert CRISIS_REPLY in result.response_text and _flags(svc)
++    assert svc._active_sessions == {} and await store.get_session(sid) is None
++
++
++@pytest.mark.asyncio
++@ERASED
++async def test_mvp_047_a_deletion_that_lands_before_the_write_of_a_crisis_turn_does_not_take_its_reply(erased) -> None:
++    svc, store, uid, sid, remove = await _removal(erased)
++    save, removal = store.save_session_cas_merge, remove()
++
++    async def _save_after_the_deletion(session, max_retries: int = 5):
++        store.go.set()
++        await removal
++        await save(session, max_retries)
++
++    store.save_session_cas_merge = _save_after_the_deletion
++    await asyncio.wait_for(store.deleting.wait(), 5)
++    for _ in range(2):  # the caller may repeat the message: it must not find a dead session in memory
++        result = await asyncio.wait_for(_assess(svc, uid, sid, CRITICAL), 5)
++        assert CRISIS_REPLY in result.response_text and result.risk_level is CrisisLevel.CRITICAL
++    store.go.set()
++    await asyncio.wait_for(removal, 5)
++    assert svc._active_sessions == {} and await store.get_session(sid) is None
++
++
++@pytest.mark.asyncio
++@ERASED
++async def test_mvp_047_a_deletion_that_failed_can_be_repeated(erased) -> None:
++    """Until then the session is not lost: its stored copy is still there, and turns use it."""
++    svc, store, uid, sid, remove = await _removal(erased)
++    store.delete_error = redis.exceptions.ConnectionError("synthetic")
++    store.go.set()
++    with pytest.raises((redis.exceptions.ConnectionError, ErasureIncomplete)):
++        await asyncio.wait_for(remove(), 5)
++    assert svc._active_sessions == {}
++    if not erased:  # a failed Postgres delete does not keep the erasure from deleting the stored session
++        assert (await _assess(svc, uid, sid, CRITICAL)).degraded == []
++        assert len((await store.get_session(sid)).messages) == 2
++    store.delete_error = None
++    await asyncio.wait_for(remove(), 5)
++    assert svc._active_sessions == {} and await store.get_session(sid) is None
++
++
++@pytest.mark.asyncio
++async def test_mvp_047_an_erasure_also_forgets_what_the_user_did_meanwhile() -> None:
++    svc, store, uid, _, remove = await _removal(erased=True)
++    removal = remove()
++    await asyncio.wait_for(store.deleting.wait(), 5)
++    start = await svc.start_session(uid, "assessment", {}, None)
++    end = asyncio.create_task(svc.end_session(uid, start.session_id, False))
++    await asyncio.sleep(0.05)
++    assert list(svc._user_history) == [uid] and svc._user_session_counts == {uid: 1}
++    store.go.set()
++    await asyncio.wait_for(asyncio.gather(removal, end), 5)
++    assert (svc._active_sessions, svc._user_history, svc._user_session_counts) == ({}, {}, {})
++
++
++@pytest.mark.asyncio
++async def test_mvp_047_two_calls_that_end_a_session_at_once_leave_nothing_behind() -> None:
++    svc, store, _, sid, remove = await _removal(erased=False)
++    store.hold_read = store.reads + 2  # the second call has read the session before the first one deletes it
++    first, second = remove(), remove()
++    await asyncio.wait_for(asyncio.gather(store.deleting.wait(), store.answered.wait()), 5)
++    store.release.set()
++    assert (await asyncio.wait_for(second, 5)).messages_exchanged == 0
++    store.go.set()
++    await asyncio.wait_for(first, 5)
++    assert svc._active_sessions == {} and not svc._deleting and await store.get_session(sid) is None
++
++
++@pytest.mark.asyncio
++async def test_mvp_047_a_deletion_holds_only_its_own_user() -> None:
++    svc, store, _, _, remove = await _removal(erased=True)
++    other = uuid4()
++    start = await svc.start_session(other, "assessment", {}, None)
++    svc._active_sessions.pop(start.session_id)
++    removal = remove()
++    await asyncio.wait_for(store.deleting.wait(), 5)
++    assert (await _assess(svc, other, start.session_id, CRITICAL)).degraded == []
++    store.go.set()
++    await asyncio.wait_for(removal, 5)
++    assert list(svc._active_sessions) == [start.session_id]
++    assert len((await store.get_session(start.session_id)).messages) == 2
 +
 +
 +@pytest.mark.asyncio

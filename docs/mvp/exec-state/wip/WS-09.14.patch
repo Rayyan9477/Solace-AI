@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-09.14-report.md b/docs/mvp/exec-state/reports/WS-09.14-report.md
 new file mode 100644
-index 0000000..fbf47ce
+index 0000000..bf3e297
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-09.14-report.md
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,79 @@
 +# WS-09.14 report: UUIDs survive the sanitizer (MVP-189)
 +
 +Status: DONE_WITH_CONCERNS. Base tree `2eef6446ce7cf1e7cda0153195912cbfbfd07847`.
@@ -35,7 +35,7 @@ index 0000000..fbf47ce
 +
 +1. No case change for licence and health-plan numbers (readiness ruling) - privacy before readability - a few short ids such as `a1234567` stay masked.
 +2. The last letter or digit of an escape is no neighbour of a UUID - repr, JSON and URL text would otherwise mask ids, and the module already reads escapes so - a UUID glued to such an escape stays readable.
-+3. A UUID followed by `.`, `+` or `%` and then an address (`<uuid>.jane@host`) is masked - it is part of an e-mail address - that id is lost from the line.
++3. (replaced by fix round 1, ruling 4) A UUID followed by `.`, `+` or `%` and then an address (`<uuid>.jane@host`) is masked - it is part of an e-mail address - that id is lost from the line.
 +
 +## Concerns
 +
@@ -51,6 +51,38 @@ index 0000000..fbf47ce
 +
 +- No real infrastructure and no running stack. mypy was not run.
 +- The unit tier of the other services, `tests/integration` and `tests/build` were not run again.
++
++## Fix round 1
++
++All findings are closed: SPEC-1 and CRITICAL-1 (the same defect) and MINOR-1.
++
++**Cause.** `_UUID_IN_TEXT` guessed with lookaheads whether a UUID is in an email address. It missed the domain side, and three more cases that the review did not list: an escaped character after the UUID (`jane%2B<uuid>\u002btag@host`), more than 64 characters between the UUID and the at sign, and encoded delimiters (MINOR-1).
++
++**Fix (`phi_protection.py` only).** `blank_uuids` now runs the email pattern itself on the text and keeps every UUID that overlaps an address. The lookahead for `.`, `+` and `%` is gone. `PHIDetector`, `_safe_key` and `_looks_like_phi` all get it through `blank_uuids`.
++
++**Not taken as proposed.** The regexes suggested in the findings, tried on a copy, still show `jane` in 4 of the 5 deep local-part cases, and mask `worker@<uuid>`, which is no address.
++
++**RED** (before the source change): `181 failed, 132 passed` in `test_mvp_189_uuid_masking.py`: 112 domain, 5 deep local part, 7 log values and keys, 7 whole log chain, 7 inbound id, 42 encoded delimiter, 1 random texts. The random-text test was rewritten after the fix, because its own floor on the number of addresses was too high. It fails on the old rule in the mutation run. The two "`worker@<uuid>` stays" cases and the five linearity cases were green from the start (guards).
++
++**GREEN:** `313 passed`.
++
++| Suite | Result |
++|---|---|
++| tests/solace_security | 4543 passed |
++| tests/bootstrap | 413 passed, 23 skipped (real infrastructure) |
++| services/orchestrator_service/tests | 2067 passed, 1 xfailed |
++
++**Mutations** (on a copy): no address check, the old lookahead, "any address in the text" and the suggested regexes are caught. `bisect_right(ends, match.end())` survives and is equivalent: no address can end inside a stand-alone UUID.
++
++**Probe, old against new** (150,000 random texts with PHI of each kind next to UUIDs): no email address is shown that was masked before. 29 texts with a date or a `+44` number differ, see the concern. The script's 113 licence hits are its own false alarms (it looks for `D1234567`, which `%3D12345678-...` holds).
++
++**Cost:** 200,000 characters of UUIDs take 0.01 to 0.19 s of CPU time, linear. A short line with a UUID takes about 20 us, measured on a loaded machine.
++
++**Ruling 4** (replaces 3): the email pattern decides which UUIDs are in an address - one definition of an address, so the two cannot differ - the email pattern runs twice on a text with a UUID.
++
++**Concern:** a date or number that its own pattern misses, such as `_02/03/1980` or `9%2B+44 20 7946 0123`, was sometimes masked when a UUID followed, because its last digits and the UUID's looked like a card number. It is now shown, as it always was without a UUID. The gap is in those patterns and older than this task.
++
++**Files:** `src/solace_security/phi_protection.py`, `tests/solace_security/test_mvp_189_uuid_masking.py`, this report. ruff: the test is clean, `phi_protection.py` has the same 5 findings as `HEAD`.
 diff --git a/services/orchestrator_service/tests/test_mvp_297_rest_chat_contract.py b/services/orchestrator_service/tests/test_mvp_297_rest_chat_contract.py
 index 846c26e..b9027c0 100644
 --- a/services/orchestrator_service/tests/test_mvp_297_rest_chat_contract.py
@@ -162,10 +194,18 @@ index 6e2da20..25c85bb 100644
      """Strict when the service's own environment or the deployment's ENVIRONMENT is strict."""
      return is_strict_environment(spec.environment) or is_strict_environment()
 diff --git a/src/solace_security/phi_protection.py b/src/solace_security/phi_protection.py
-index 0b542c0..c3bb33b 100644
+index 0b542c0..2555ee4 100644
 --- a/src/solace_security/phi_protection.py
 +++ b/src/solace_security/phi_protection.py
-@@ -445,6 +445,28 @@ _CARD = rf"(?:\d{{4}}(?:[-\s]|{_ESCAPED_BLANK}|{_escaped('u002d', '2d')}|{_MARKS
+@@ -15,6 +15,7 @@ import contextvars
+ import logging
+ import re
+ from abc import ABC, abstractmethod
++from bisect import bisect_right
+ from collections.abc import Callable, Mapping
+ from datetime import date, datetime, time, timezone
+ from decimal import Decimal
+@@ -445,6 +446,43 @@ _CARD = rf"(?:\d{{4}}(?:[-\s]|{_ESCAPED_BLANK}|{_escaped('u002d', '2d')}|{_MARKS
  _IP = r"(?:\d{1,3}\.){3}\d{1,3}\b"
  _MRN_SEP = rf"(?:[:\s#+]|{_ESCAPED_BLANK}|{_escaped('[nr]', '0[ad]|23|3a')})*+"
  
@@ -173,28 +213,43 @@ index 0b542c0..c3bb33b 100644
 +_UUID = rf"{_HEX}{{8}}-(?:{_HEX}{{4}}-){{3}}{_HEX}{{12}}"
 +_WHOLE_UUID = re.compile(_UUID, re.IGNORECASE)
 +# A UUID that stands on its own; the letter or digit that ends an escape ("\n", "%20") is no
-+# neighbour. Glued to what precedes or follows it, or inside an address ("<uuid>@host",
-+# "<uuid>.jane@host"), it is searched like any other text. The first lookahead keeps the scan fast.
++# neighbour. Glued to what precedes or follows it, it is searched like any other text. The first
++# lookahead keeps the scan fast.
 +_UUID_IN_TEXT = re.compile(
-+    rf"(?={_HEX}{{8}}-)(?:(?<![\w%.+\-])|{_AFTER_ESCAPE}){_UUID}"
-+    rf"(?![\w\-]|{_EMAIL_AT}|[.+%](?:{_EMAIL_CHAR}|%){{0,64}}{_EMAIL_AT})",
++    rf"(?={_HEX}{{8}}-)(?:(?<![\w%.+\-])|{_AFTER_ESCAPE}){_UUID}(?![\w\-]|{_EMAIL_AT})",
 +    re.IGNORECASE,
 +)
++_ADDRESS = re.compile(_EMAIL, re.IGNORECASE)
 +
 +
 +def blank_uuids(text: str) -> str:
 +    """``text`` with each UUID replaced by as many NULs, so that no PHI pattern reads into one.
 +
++    A UUID in an email address, in its local part or its domain, stays: without it the pattern
++    would miss the address, or a part of it. The email pattern itself decides what an address is.
++
 +    Only for searching: positions stay the same, so a match found here is cut from ``text``. A
 +    number after a UUID is still found, which dropping the matches that overlap one would not do.
 +    """
-+    return _UUID_IN_TEXT.sub(lambda match: "\0" * len(match.group()), text)
++    if not _UUID_IN_TEXT.search(text):
++        return text
++    addresses = [match.span() for match in _ADDRESS.finditer(text)]
++    ends = [end for _, end in addresses]
++
++    def blank(match: re.Match[str]) -> str:
++        # The first address that ends after the UUID starts is the only one that can hold it.
++        nearest = bisect_right(ends, match.start())
++        if nearest < len(ends) and addresses[nearest][0] < match.end():
++            return match.group()
++        return "\0" * len(match.group())
++
++    return _UUID_IN_TEXT.sub(blank, text)
 +
 +
  DEFAULT_PATTERNS: list[PHIPattern] = [
      # High-confidence patterns (0.90+) - reliable detection
      PHIPattern(
-@@ -638,8 +660,9 @@ class PHIDetector:
+@@ -638,8 +676,9 @@ class PHIDetector:
                  contains_phi=False, original_text=text, masked_text=text
              )
          matches: list[PHIMatch] = []
@@ -205,7 +260,7 @@ index 0b542c0..c3bb33b 100644
                  value = match.group()
                  masked = self._masker.mask(value, pattern.phi_type)
                  phi_match = PHIMatch(
-@@ -1206,6 +1229,8 @@ class LogEventSanitizer:
+@@ -1206,6 +1245,8 @@ class LogEventSanitizer:
          return value
  
      def _string(self, text: str, rule: _Rule) -> str:
@@ -231,16 +286,18 @@ index 05a78b8..2285aef 100644
      log = structlog.get_logger("t")
 diff --git a/tests/solace_security/test_mvp_189_uuid_masking.py b/tests/solace_security/test_mvp_189_uuid_masking.py
 new file mode 100644
-index 0000000..ce9a313
+index 0000000..f76b831
 --- /dev/null
 +++ b/tests/solace_security/test_mvp_189_uuid_masking.py
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,289 @@
 +"""MVP-189 (absorbs MVP-313): UUIDs are never partially masked by the PHI patterns."""
 +from __future__ import annotations
 +
 +import json
 +import logging
 +import random
++import re
++import time
 +import uuid
 +
 +import pytest
@@ -248,7 +305,13 @@ index 0000000..ce9a313
 +
 +from solace_infrastructure.runtime import ServiceRuntimeSpec, http
 +from solace_infrastructure.runtime import logging as runtime_logging
-+from solace_security.phi_protection import blank_uuids, mask_phi, phi_sanitizer_processor
++from solace_security.phi_protection import (
++    DEFAULT_PATTERNS,
++    PHIType,
++    blank_uuids,
++    mask_phi,
++    phi_sanitizer_processor,
++)
 +
 +_REGISTER = "b1504008-d310-4e84-bacb-e41e216706e9"
 +# Synthetic ids whose groups look like a licence, a card and a health plan number.
@@ -410,6 +473,112 @@ index 0000000..ce9a313
 +@pytest.mark.parametrize("escape", _ESCAPES)
 +def test_mvp_189_an_email_address_after_an_escape_is_still_masked(escape):
 +    assert _REGISTER not in mask_phi(f"{escape}{_REGISTER}@example.com")
++
++
++# --- Fix round 1: an address that holds a UUID anywhere is masked as if the UUID were any text ---
++_AT_SIGNS = ("@", "%40", "%2540", "%252540", "\\x40", "\\u0040", "\\\\u0040")
++_DOMAINS = (".com", ".example.com", ".clinic.org", ".x-1.example.com")
++_ADDRESSES = [f"jane.doe{at}{_REGISTER}.example.com" for at in _AT_SIGNS]
++
++
++@pytest.mark.parametrize("domain", _DOMAINS)
++@pytest.mark.parametrize("at", _AT_SIGNS)
++@pytest.mark.parametrize("uid", [*_FLAGGED, _REGISTER.upper()])
++def test_mvp_189_an_address_whose_domain_starts_with_a_uuid_is_masked(uid, at, domain):
++    masked = mask_phi(f"mail <jane.doe{at}{uid}{domain}> now")
++    assert masked.startswith(f"mail <j*******{at}") and masked.endswith(f"{domain}> now")
++
++
++@pytest.mark.parametrize(
++    "address",
++    [
++        f"jane%2B{_REGISTER}\\u002btag@example.com",
++        f"jane%2B{_REGISTER}\\u00e9@example.com",
++        f"jane\\u00e9{_REGISTER}\\xc3\\xa9@example.com",
++        f"jane%2B{_REGISTER}.{'a' * 80}@example.com",
++        f"jane%2B{_REGISTER}.x%2B{_REGISTER}@{_REGISTER}.example.com",
++    ],
++)
++def test_mvp_189_an_address_with_a_uuid_deep_in_its_local_part_is_masked(address):
++    assert "jane" not in mask_phi(f"mail {address} now")
++
++
++@pytest.mark.parametrize("address", _ADDRESSES)
++def test_mvp_189_an_address_with_a_uuid_domain_is_masked_in_log_values_and_keys(address):
++    line = _log(target=address, error=f"550 mailbox {address} unavailable", by={address: 1})
++    assert "jane.doe" not in repr(line)
++
++
++@pytest.mark.parametrize("address", _ADDRESSES)
++def test_mvp_189_an_address_with_a_uuid_domain_never_passes_the_log_chain(
++    capsys, restored_logging, address
++):
++    runtime_logging.configure_service_logging(
++        ServiceRuntimeSpec(service_name="safety-service", environment="production")
++    )
++    capsys.readouterr()
++    assert runtime_logging._safe_key(address) == "[key]"
++    structlog.get_logger("t").info("e", by={address: 1}, target=address)
++    out = capsys.readouterr().out
++    assert '"target"' in out and "jane.doe" not in out
++
++
++@pytest.mark.parametrize("address", _ADDRESSES)
++def test_mvp_189_an_inbound_id_that_is_an_address_with_a_uuid_domain_looks_like_phi(address):
++    assert http._looks_like_phi(address)
++
++
++@pytest.mark.parametrize("end", ["%20", "%26", "%3D", "%0A", "%2520", "%26email%3D", "%3Cmailto%3A"])
++@pytest.mark.parametrize("at", ["@", "%40"])
++@pytest.mark.parametrize("uid", _FLAGGED)
++def test_mvp_189_a_uuid_before_an_encoded_delimiter_and_an_address_stays(uid, at, end):
++    assert mask_phi(f"id={uid}{end}jane{at}example.com") == f"id={uid}{end}j***{at}example.com"
++
++
++@pytest.mark.parametrize("text", [f"worker@{_REGISTER} up", f"worker%40{_REGISTER}. Done"])
++def test_mvp_189_a_uuid_after_an_at_sign_without_an_address_stays(text):
++    assert mask_phi(text) == text
++
++
++def _email_spans(text):
++    """The email matches of ``text`` with the UUIDs in it blanked, and as it is."""
++    regex = next(re.compile(p.pattern, re.IGNORECASE) for p in DEFAULT_PATTERNS
++                 if p.phi_type == PHIType.EMAIL)  # fmt: skip
++    return [[m.span() for m in regex.finditer(t)] for t in (blank_uuids(text), text)]
++
++
++def test_mvp_189_blanking_never_hides_an_address_from_the_search():
++    rng = random.Random(914)  # noqa: S311 - reproducible test text, not a secret
++    parts = ["jane", "a", "é", ".", "-", "+", "_", " ", "/", "=", ":", "<", "example", ".com", ".org",
++             "%20", "%2B", "%26", "%C3%A9", "\\u00e9", "\\n", "\\u002b", *_AT_SIGNS,
++             *_FLAGGED, *_FLAGGED, _REGISTER.upper()]  # fmt: skip
++    addresses = 0
++    for _ in range(20000):
++        local, domain, rest = (rng.choices(parts, k=rng.randint(0, 4)) for _ in range(3))
++        text = "".join([*local, rng.choice(_AT_SIGNS), *domain, ".com", *rest])
++        blanked, plain = _email_spans(text)
++        covered = {i for start, end in blanked for i in range(start, end)}
++        assert all(covered.issuperset(range(*span)) for span in plain), text
++        addresses += bool(plain)
++    assert addresses > 1000
++
++
++@pytest.mark.parametrize(
++    "unit",
++    [f"{_REGISTER} ", f"%2B{_REGISTER}.", f"a@{_REGISTER}.com ", f"\\n{_REGISTER}\\u00e9", "a@b.co "],
++)
++def test_mvp_189_blanking_stays_linear(unit):
++    def cost(size):
++        text = (unit * (size // len(unit) + 1))[:size]
++        times = []
++        for _ in range(3):
++            start = time.process_time()
++            blank_uuids(text)
++            times.append(time.process_time() - start)
++        return min(times)
++
++    # Four times the text: about 4 times the time, 16 times if the scan were quadratic.
++    assert cost(200_000) < 10 * cost(50_000) + 0.05
 diff --git a/tests/solace_security/test_ws09_f2_phone_masking.py b/tests/solace_security/test_ws09_f2_phone_masking.py
 index 7149c4d..92d9857 100644
 --- a/tests/solace_security/test_ws09_f2_phone_masking.py

@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-06.11-report.md b/docs/mvp/exec-state/reports/WS-06.11-report.md
 new file mode 100644
-index 0000000..fd0165f
+index 0000000..b901782
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-06.11-report.md
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,115 @@
 +# WS-06.11: a user's event rows go at erasure, old event rows are purged, and a service can report its erasure
 +
 +Base tree `fa9c1c1c46c8342577bdfa02a34507f7e9ddb7c2`; the head tree is `WS-06.11:head` in `snapshots.log`.
@@ -61,9 +61,17 @@ index 0000000..fd0165f
 +
 +## Hand-offs
 +
-+- **X-06 (legal review)** (corrected in fix round 1): an erasure keeps two kinds of rows about a crisis page that nobody got.
-+  - An unsent outbox row, with the user id and category codes. Once it is sent, it goes at the next repeated erasure, or 7 days later.
-+  - An unresolved dead letter, with the whole payload. If it is retriable, it ends when the reaper redrives it. A parked one (`is_retriable=False`: rejected, unreadable, or its redrive budget spent) has **no end date**: the reaper never takes it again and no purge takes an unresolved row. It stays until a person resolves it, and then goes at the next repeated erasure, or 30 days later. The payload of a message that failed its schema check can hold more than category codes.
++- **X-06 (legal review)** (corrected in fix rounds 1 and 2): an erasure keeps two kinds of rows about a crisis page that nobody got. Each holds the user id and the event's payload.
++
++  | Kept row | What ends the wait | The row is deleted after that |
++  |---|---|---|
++  | Dead letter, retriable | the reaper redrives it, which only marks it resolved | at the next repeated erasure, or 30 days later |
++  | Dead letter, parked (`is_retriable=False`: rejected, unreadable, or its redrive budget spent) | only a person who resolves it; **no end date** until then | at the next repeated erasure, or 30 days later |
++  | Outbox row, not sent yet | it is sent | at the next repeated erasure, or 7 days later |
++  | Outbox row, FAILED | its dead letter is resolved; the row itself is never sent, the reaper writes a new one, which is a row "not sent yet" | together with that dead letter: at the next repeated erasure, or 30 days later |
++  | Outbox row, FAILED, without any dead letter (an old row, or a process that ran without a dead-letter store) | nothing; **no end date** | a person has to delete it |
++
++  So if the repeated erasure does not run, a payload with the user id is held for 30 days after the redrive. The payload of an outbox row holds category codes; that of a message that failed its schema check can hold more.
 +- **WS-14.F3 / WS-14.13:** repeat `erase_user_events`, and the erasure of the service's own stores with it (see "Not verified": a handler can still run with an event of the user). `EventPlaneNotStartedError` and store errors come out of it, so treat them as "try again".
 +- **WS-06.12:** the same store files changed; nothing here touches the payload path.
 +- **WS-18.13:** its second commit can now call `erase_user_events`.
@@ -97,6 +105,20 @@ index 0000000..fd0165f
 +
 +- Next task that edits `reaper.py`: treat `DeadLetterGoneError` as settled, with an INFO line.
 +- WS-14.F3: the two cases that only the repeated erasure covers are under "Not verified".
++
++## Fix round 2
++
++The finding (CRITICAL-1, X-06 text) is closed. Base of the round: `WS-06.11:fix2-base`; result: `WS-06.11:fix2-head` in `snapshots.log`.
++
++- X-06 above now gives every kept row its end date. The finding named two wrong ones; the check of the others found a third: a FAILED crisis row without any dead letter has no end date. The purge reports such rows each hour (`outbox_failed_rows_without_dead_letter`).
++- The docstring of `erase_user_events` now says the same about FAILED rows. No behaviour changed.
++- New real-infra test, two cases: `test_mvp_054_a_redriven_page_is_kept_until_the_next_erasure_or_30_days`. It lets the reaper redrive two page dead letters and checks each date of the table for them, for the FAILED row and for the new row that was sent.
++- **RED:** the code was right, so the test passed at once. Instead, on a copy, the code was made to do what the old text said:
++  - the redrive deletes the dead letter: both cases fail (the dead letter is gone);
++  - FAILED rows are purged after 7 days: fails (`{'outbox': 2} != {'outbox': 1}`);
++  - FAILED rows are purged without a look at the dead letter: fails (`{'outbox': 3} != {'outbox': 1}`).
++
++**Regression:** `tests/solace_events` 1069 passed, `tests/integration` 297, `tests/contracts` 9, `tests/bootstrap` 388 (23 skipped), notification-service 808 (1 skipped), analytics-service 198, `tests/realinfra/event-plane` 106 passed in one clean run. `tests/realinfra/notification-alert-delivery` was not run in this round.
 diff --git a/src/solace_events/__init__.py b/src/solace_events/__init__.py
 index 5daf1f0..a951186 100644
 --- a/src/solace_events/__init__.py
@@ -874,7 +896,7 @@ index 2c6578e..f6c301d 100644
      "system.health": SystemHealthEvent, "system.error": ErrorOccurredEvent,
      # Homework & treatment events
 diff --git a/src/solace_events/service_plane.py b/src/solace_events/service_plane.py
-index 9e29a4d..e9cc725 100644
+index 9e29a4d..dcf15b2 100644
 --- a/src/solace_events/service_plane.py
 +++ b/src/solace_events/service_plane.py
 @@ -12,7 +12,9 @@ import time
@@ -1012,7 +1034,7 @@ index 9e29a4d..e9cc725 100644
                   **{f"consumer:{name}": group.task for name, group in self._groups.items()}}
          return {name: task for name, task in tasks.items() if task is not None}
  
-@@ -834,6 +857,41 @@ def get_service_event_plane(service_name: str | None = None) -> ServiceEventPlan
+@@ -834,6 +857,42 @@ def get_service_event_plane(service_name: str | None = None) -> ServiceEventPlan
                                      else "no event plane is registered")
  
  
@@ -1021,9 +1043,10 @@ index 9e29a4d..e9cc725 100644
 +
 +    That is its own outbox rows, and the dead letters of its consumer groups and of its outbox. Two kinds stay: the
 +    events of the erasure itself (``PROTOCOL_EVENT_TYPES``), and a crisis page that no clinician got yet
-+    (``CRISIS_PAGE_EVENT_TYPES``). A page goes with the next call after it was sent, or with the retention purge. Its
-+    unresolved dead letter stays, payload included, until the reaper sends it or, once it is parked, a person resolves
-+    it; then it goes in the same two ways.
++    (``CRISIS_PAGE_EVENT_TYPES``). Its outbox row goes with the next call after it was sent, or with the retention
++    purge. Its unresolved dead letter stays, payload included, until the reaper sends it or, once it is parked, a person
++    resolves it; then it goes in the same two ways, together with the FAILED outbox row of that event. A FAILED row
++    without a dead letter stays for good.
 +    Safe to repeat; an error can leave a part undone, so repeat it then.
 +
 +    Repeat it later in any case. A consumer, the reaper or the poller can be working on an event of the user at this
@@ -1069,10 +1092,10 @@ index 8d48ae4..4b96364 100644
          await stop_service_runtime(rt)
 diff --git a/tests/realinfra/event-plane/test_mvp_054_erasure_retention_pg.py b/tests/realinfra/event-plane/test_mvp_054_erasure_retention_pg.py
 new file mode 100644
-index 0000000..ed521f3
+index 0000000..cef8e39
 --- /dev/null
 +++ b/tests/realinfra/event-plane/test_mvp_054_erasure_retention_pg.py
-@@ -0,0 +1,306 @@
+@@ -0,0 +1,342 @@
 +"""MVP-054 (WS-06.11) on real PostgreSQL: the erasure of a user's event rows and the retention purge."""
 +from __future__ import annotations
 +
@@ -1247,6 +1270,42 @@ index 0000000..ed521f3
 +    await dlq.mark_resolved(letter.id, "requeued")
 +    assert await erase_user_events(page.user_id) == 2
 +    assert await _outbox_ids(pg_migrated, service) == set() == await _dlq_ids(pg_migrated, own_group)
++
++
++@pytest.mark.parametrize("end", ["next erasure", "30 days"])
++async def test_mvp_054_a_redriven_page_is_kept_until_the_next_erasure_or_30_days(pg_migrated, end):
++    """The redrive only resolves a dead letter. The legal review (X-06) relies on these end dates."""
++    service, own_group, group = _names()
++    plane = _idle_plane(pg_migrated, service, group)
++    outbox, dlq = PostgresOutboxStore(pg_migrated.app_pool, source_service=service), PostgresDLQStore(pg_migrated.app_pool)
++    page, consumed = _crisis(), _crisis()
++    failed, alone = _row(page, OutboxStatus.FAILED), _row(_crisis(page.user_id), OutboxStatus.FAILED)
++    letters = [_dlq(page, group=own_group), _dlq(consumed.model_copy(update={"user_id": page.user_id}), group=group)]
++    await _save_all(outbox, failed, alone)
++    await _save_all(dlq, *letters)
++    assert await erase_user_events(page.user_id) == 0
++
++    stats = await plane._reaper.run_once()
++    assert (stats.requeued, stats.redriven, stats.resolved) == (1, 1, 2)
++    (sent_id,) = await _outbox_ids(pg_migrated, service) - {failed.id, alone.id}
++    for letter in letters:
++        stored = await dlq.get(letter.id)
++        assert stored.resolved and stored.original_event == letter.original_event  # the whole payload is still there
++        await _backdate(pg_migrated, "event_dead_letter", "resolved_at", letter, 29)
++    await pg_migrated.superuser_fetch(
++        "UPDATE event_outbox SET status = 'PUBLISHED', published_at = now() - interval '8 days' WHERE id = $1", sent_id)
++    assert await RetentionPurger(plane).run_once() == {"outbox": 1, "dlq": 0, "processed_events": 0}
++    assert await _outbox_ids(pg_migrated, service) == {failed.id, alone.id}  # 7 days are for the row that was sent
++    assert await _dlq_ids(pg_migrated, group, own_group) == {letter.id for letter in letters}
++
++    if end == "next erasure":
++        assert await erase_user_events(page.user_id) == 3
++    else:
++        for letter in letters:
++            await _backdate(pg_migrated, "event_dead_letter", "resolved_at", letter, 31)
++        assert await RetentionPurger(plane).run_once() == {"outbox": 1, "dlq": 2, "processed_events": 0}
++    assert await _dlq_ids(pg_migrated, group, own_group) == set()
++    assert await _outbox_ids(pg_migrated, service) == {alone.id}  # a FAILED page without a dead letter has no end date
 +
 +
 +async def test_mvp_054_the_reaper_puts_back_no_event_whose_dead_letter_is_gone(pg_migrated):

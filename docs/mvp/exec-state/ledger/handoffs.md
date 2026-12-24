@@ -693,3 +693,28 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-11.3) Observability owner: alert on the critical log events chat_refused_message_not_screened and chat_refused_messages_left_at_stop.
 - [ ] (from WS-11.3) Owner of services/orchestrator_service/src/api.py: the same silent failure exists for messages that the route itself refuses. When the client has left and _page_refused then raises, _background_ended drops the exception; _owned_threads starts a page and never looks at it. Suggested: log a critical line in _page_refused.
 - [ ] (from WS-11.3) The hand-offs of the earlier rounds stand unchanged in the report: TRUSTED_PROXY_HOPS env rows, stop grace in compose, API-HANDOFF.md, grouping of pages per user in WS-13, and the docstring for the WS-07 owner.
+- [ ] (from WS-10.11) Env contract owner: add a row for ORCHESTRATOR_CHAT_AGENT_LLM_TIMEOUT_SECONDS (default 10, maximum 10); ORCHESTRATOR_SUPERVISOR_LLM_TIMEOUT_SECONDS from WS-10.7 has none either.
+- [ ] (from WS-10.11) WS-10.13 edits chat_agent.py next: keep the degraded argument of _build_state_update on the template path.
+- [ ] (from WS-10.11) Orchestrator agents (WS-10/WS-11 owner): check the settings of the therapy, safety, personality, diagnosis and assessment agents at start-up, as the chat agent now does. The safety agent comes first.
+- [ ] (from WS-10.11) Env contract (WS-03/WS-05 owner), still open from the first round: ORCHESTRATOR_CHAT_AGENT_LLM_TIMEOUT_SECONDS has no row. A value above 10 now stops the service from starting, so the row should state the maximum.
+- [ ] (from WS-08.4) Owner of scripts/ci/suites.py, before merge: list each tests/realinfra/<dir> as its own entry in REALINFRA_PATHS, so that each runs in its own process.
+- [ ] (from WS-08.4) WS-08.5: in RedisSessionManager.update_activity also EXPIRE the index with _index_ttl, or the index can end before the session.
+- [ ] (from WS-08.4) WS-08.5: check the token type before the revocation checks in verify_token; a revoked access token sent to /auth/refresh still reaches the reuse branch.
+- [ ] (from WS-08.4) WS-08.5 or WS-08.13: the Google callback does not read the account again after create_session, as login does, so a sign-in that overlaps an account deletion can keep its session.
+- [ ] (from WS-08.4) WS-08.13 and WS-14.17: use session_revoker.revoke_all; session_manager.revoke_all_user_sessions alone leaves access tokens alive.
+- [ ] (from WS-08.4) WS-08.7 and WS-11.15: docs/api/auth.md does not exist yet; document SESSION_EXPIRED (401), INVALID_TOKEN (401), IDENTITY_BACKEND_UNAVAILABLE (503), and that a password change logs out every device, the current one too.
+- [ ] (from WS-08.4) WS-14: delete_user answers an error when only the event publish fails after the erasure; the route then ends no session.
+- [ ] (from WS-08.4) Owner of services/user-service/src/oauth.py: two warnings (token exchange, id_token) still log error=str(exc).
+- [ ] (from WS-08.4) For the bookkeeper: handoffs.md lines 62, 440, 442 and 643 are done here, line 126 for api_deps.py, auth.py and jwt_service.py, and the session-index item of line 653.
+- [ ] (from WS-08.4) Owner of scripts/ci/suites.py, in the same held patch: replace "tests/realinfra" in REALINFRA_PATHS with its seven directories (accounts-roster-consent-erasure, event-plane, identity-auth-mfa, notification-alert-delivery, realinfra-harness-e2e, safety-detection-lexicon, service-auth-authz), and add a test that compares the list with the directories on disk.
+- [ ] (from WS-08.4) WS-08.6: when it replaces the refresh-reuse branch, answer 503 for a failed family revocation and change the test_mvp_213 assertion with it.
+- [ ] (from WS-08.4) WS-08.13: 'end all sessions' must also read the new Redis set ended_sessions:<uid>; get_user_sessions(active_only=False) already does.
+- [ ] (from WS-08.4) Hand-off 4 of the round 0 report (the Google callback re-reading the account) is closed here.
+- [ ] (from WS-08.4) Withdrawn: the WS-08.4 hand-off to the owner of scripts/ci/suites.py. REALINFRA_PATHS needs no change.
+- [ ] (from WS-08.4) WS-08.5 and later tasks that add tests to tests/realinfra/identity-auth-mfa: import service names through identity_testkit, never from src. The conftest removes src from sys.modules after collection.
+- [ ] (from WS-08.4) Owner of delete_user (WS-14; handoffs.md lines 285 and 626): in this tree a retry after a partial erasure answers USER_NOT_FOUND and erases nothing more. If WS-14.15 closes that, check the new message 'Your account can no longer be found, but ...' with it.
+- [ ] (from WS-12.8) WS-12.9: handle EventPublishError and EventPlaneNotStartedError in check_safety, escalate and filter_output; errors that publish() raises have already counted themselves.
+- [ ] (from WS-12.8) WS-12.9: pass detection_layer, categories and correlation_id to SafetyCheckCompletedEvent in service.py (and correlation_id to the other events), and build the escalation reason with format_escalation_reason.
+- [ ] (from WS-12.8) WS-12.9 (main.py, event_bridge.py): the bridge now only starts or reuses the plane; its 'safety_notification_bridge_registered' log line and the closer-order comment in main.py are out of date.
+- [ ] (from WS-12.8) WS-12.9: the B-3 shutdown drain now concerns only its own retry queue; the publisher holds nothing.
+- [ ] (from WS-12.8) No owner yet: other safety events still map free text (resolution_notes, description, activation_reason, update_reason, change_reason). Nothing publishes them today.

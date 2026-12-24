@@ -1,0 +1,662 @@
+diff --git a/src/solace_infrastructure/gdpr/consumer.py b/src/solace_infrastructure/gdpr/consumer.py
+new file mode 100644
+index 0000000..7eb2952
+--- /dev/null
++++ b/src/solace_infrastructure/gdpr/consumer.py
+@@ -0,0 +1,191 @@
++"""The erasure consumer of every service that holds patient data (IF-16, MVP-029).
++
++    register_user_erasure_consumer(runtime.event_plane, service_name="therapy-service", erasure=erasure)
++    watch_late_consumer(runtime, erasure_group_id("therapy-service"))
++
++On ``user.deleted`` the service erases its stores, its event rows and its caches as that user, writes an audit row and
++publishes ``user.erasure.completed``. An erasure that is not complete is never reported: the event is tried again, and
++then dead-lettered, from where the reaper tries it again.
++
++Every deleter must be safe to repeat: an attempt is cut off after 30 s, and each attempt starts from the beginning.
++
++Not exported by the package, which the domain layers import: this module pulls in the event plane.
++"""
++from __future__ import annotations
++
++from collections.abc import Awaitable, Callable, Iterable
++from datetime import UTC, datetime
++from typing import TYPE_CHECKING
++from uuid import UUID
++
++import structlog
++
++from solace_common.request_context import acting_as_user
++from solace_events.errors import (
++    EventPlaneNotStartedError,
++    EventPublishError,
++    NonRetryableEventError,
++    RetryableEventError,
++)
++from solace_events.schemas import BaseEvent, EventMetadata, UserErasureCompletedKafkaEvent
++from solace_events.service_plane import erase_user_events
++from solace_infrastructure.gdpr.erasure import ErasureIncomplete, UserDataErasure
++from solace_security import audit_runtime
++from solace_security.audit import AuditEventType, AuditOutcome
++
++if TYPE_CHECKING:
++    from solace_events.service_plane import ServiceEventPlane
++    from solace_infrastructure.runtime.bootstrap import ServiceRuntime
++
++logger = structlog.get_logger(__name__)
++
++USER_EVENTS_TOPIC = "solace.users"
++USER_DELETED = "user.deleted"
++# The names under which the parts that are not a registered store are reported.
++EVENT_TABLES = "event_tables"
++CACHES = "caches"
++
++PurgeCaches = Callable[[UUID], Awaitable[None]]
++
++_MAX_AUDIT_TEXT = 128  # the audit trail redacts a longer value
++
++
++def erasure_group_id(service_name: str) -> str:
++    """The consumer group of the service's erasure. One per service: each of them must get every event."""
++    return f"solace-group-erasure-{service_name}"
++
++
++async def handle_user_deleted(
++    event: BaseEvent,
++    *,
++    plane: ServiceEventPlane,
++    service_name: str,
++    erasure: UserDataErasure,
++    purge_caches: PurgeCaches | None = None,
++) -> UserErasureCompletedKafkaEvent | None:
++    """Erase the user of a ``user.deleted`` event and report it; returns the report, or None for another event.
++
++    The report counts what this attempt erased: 0 for what an earlier one already did.
++
++    Raises:
++        RetryableEventError: a part could not be erased, or the report was not captured. The text goes into the dead
++            letter: it names the parts, never the user or the error's text.
++        NonRetryableEventError: the service registered no store.
++    """
++    if event.event_type != USER_DELETED:
++        return None
++    request_id = event.metadata.correlation_id
++    log = logger.bind(service=service_name, erasure_request_id=str(request_id))
++    if not erasure.store_names:
++        log.error("user_erasure_has_no_stores")
++        raise NonRetryableEventError(f"{service_name} registered no store to erase")
++
++    stores, failed = await _erase_all(event.user_id, erasure, purge_caches)
++    if failed:
++        log.warning("user_erasure_incomplete", failed_stores=failed)
++        raise RetryableEventError(f"erasure incomplete in {service_name}: {', '.join(failed)}")
++
++    await audit_runtime.audit(
++        AuditEventType.ACCOUNT_ERASED_IN_SERVICE,
++        actor_id=service_name,
++        actor_type="service",
++        action="erase_user_data",
++        outcome=AuditOutcome.SUCCESS,
++        resource_type="user_data",
++        subject_user_id=str(event.user_id),
++        details={"service": service_name, "stores": _audit_text(stores), "count": sum(stores.values()),
++                 "erasure_request_id": str(request_id)},
++    )
++    completed = UserErasureCompletedKafkaEvent(
++        user_id=event.user_id,
++        service_name=service_name,
++        erasure_request_id=request_id,
++        stores=stores,
++        completed_at=datetime.now(UTC),
++        metadata=EventMetadata(correlation_id=request_id, causation_id=event.metadata.event_id,
++                               source_service=service_name),
++    )
++    try:
++        await plane.publish(completed)
++    except (EventPublishError, EventPlaneNotStartedError) as exc:
++        log.warning("user_erasure_not_reported", error_type=type(exc).__name__)
++        raise RetryableEventError(f"{service_name} could not report its erasure") from None
++    log.info("user_erasure_completed", stores=sorted(stores))
++    return completed
++
++
++async def _erase_all(
++    user_id: UUID, erasure: UserDataErasure, purge_caches: PurgeCaches | None
++) -> tuple[dict[str, int], list[str]]:
++    """Erase every part as the user: the counts, and the names of the parts that failed.
++
++    Like ``UserDataErasure``, it goes on after a failure: a store that stays down must not keep the rest alive.
++    """
++    stores: dict[str, int] = {}
++    failed: list[str] = []
++    with acting_as_user(user_id):
++        try:
++            stores.update((await erasure.erase(str(user_id))).deleted)
++        except ErasureIncomplete as exc:  # it logged each store
++            failed.extend(sorted(exc.failed))
++        try:
++            stores[EVENT_TABLES] = await erase_user_events(user_id)
++        except Exception as exc:
++            failed.append(_part_failed(EVENT_TABLES, exc))
++        if purge_caches is not None:  # last: a cache filled from a store that is still there would survive
++            try:
++                await purge_caches(user_id)
++            except Exception as exc:
++                failed.append(_part_failed(CACHES, exc))
++    return stores, failed
++
++
++def _part_failed(name: str, exc: Exception) -> str:
++    # Type only: a database error can quote a row.
++    logger.error("erasure_store_failed", store=name, error_type=type(exc).__name__)
++    return name
++
++
++def _audit_text(names: Iterable[str]) -> str:
++    """The sorted names, cut to what the audit trail stores."""
++    text = ",".join(sorted(names))
++    if len(text) <= _MAX_AUDIT_TEXT:
++        return text
++    more = ",..."
++    return text[:_MAX_AUDIT_TEXT - len(more) + 1].rpartition(",")[0] + more
++
++
++def register_user_erasure_consumer(
++    plane: ServiceEventPlane,
++    *,
++    service_name: str,
++    erasure: UserDataErasure,
++    purge_caches: PurgeCaches | None = None,
++) -> None:
++    """Erase in this service every user whose account is deleted (see ``handle_user_deleted``).
++
++    ``service_name`` must be the plane's own: the outbox refuses the report of another service. In a lifespan, call
++    ``watch_late_consumer`` next.
++    """
++
++    async def on_user_deleted(event: BaseEvent) -> None:
++        await handle_user_deleted(event, plane=plane, service_name=service_name, erasure=erasure,
++                                  purge_caches=purge_caches)
++
++    plane.subscribe(USER_EVENTS_TOPIC, [USER_DELETED], on_user_deleted, group_id=erasure_group_id(service_name),
++                    max_attempts=5)
++
++
++def watch_late_consumer(runtime: ServiceRuntime, group_id: str) -> None:
++    """Let ``/live`` report a dead consumer of ``group_id``, a group subscribed after the runtime started.
++
++    The runtime registers the tasks of the plane before a service subscribes. Without a plane, or without a running
++    consumer of the group, this does nothing; ``/ready`` reports those.
++    """
++    plane = runtime.event_plane
++    task_name = f"consumer:{group_id}"
++    if plane is None or (task := plane.long_running_tasks().get(task_name)) is None:
++        return
++    runtime.register_background_task(task_name, task)
++    # Closers run in reverse order: this lets the handler in hand finish before the task is cancelled.
++    runtime.register_shutdown("event_plane_drain", plane.stop)
+diff --git a/src/solace_infrastructure/gdpr/erasure.py b/src/solace_infrastructure/gdpr/erasure.py
+index fc4868a..309554a 100644
+--- a/src/solace_infrastructure/gdpr/erasure.py
++++ b/src/solace_infrastructure/gdpr/erasure.py
+@@ -46,7 +46,7 @@ class ErasureReport:
+     """Outcome of a right-to-erasure run for a single user.
+ 
+     ``deleted`` maps store name -> rows removed for the stores that succeeded;
+-    ``failed`` maps store name -> error string for the stores that raised.
++    ``failed`` maps store name -> error type for the stores that raised.
+     ``complete`` is True only when every registered deleter succeeded.
+     """
+ 
+@@ -158,8 +158,10 @@ class UserDataErasure:
+             try:
+                 raw = await deleter(uid)
+             except Exception as exc:  # noqa: BLE001 - collect, then fail loud below
+-                report.failed[name] = str(exc)
+-                logger.error("erasure_store_failed", store=name, user_id=uid, error=str(exc))
++                # Type only: the text of a database error can quote a row (PHI).
++                report.failed[name] = type(exc).__name__
++                logger.error("erasure_store_failed", store=name, user_id=uid,
++                             error_type=type(exc).__name__)
+                 continue
+             # A deleter that succeeded but returned a non-int count is a benign contract
+             # slip — record 0 with a warning rather than marking the (completed) delete failed.
+@@ -193,7 +195,8 @@ class UserDataErasure:
+                 report.audit_emitted = True
+             except Exception as exc:  # noqa: BLE001
+                 report.audit_emitted = False
+-                logger.error("erasure_audit_emit_failed", user_id=uid, error=str(exc))
++                logger.error("erasure_audit_emit_failed", user_id=uid,
++                             error_type=type(exc).__name__)
+ 
+         logger.info(
+             "erasure_complete",
+diff --git a/tests/solace_infrastructure/test_gdpr_erasure.py b/tests/solace_infrastructure/test_gdpr_erasure.py
+index 9639736..57cf5a5 100644
+--- a/tests/solace_infrastructure/test_gdpr_erasure.py
++++ b/tests/solace_infrastructure/test_gdpr_erasure.py
+@@ -12,6 +12,7 @@ guarantees the fail-loud contract the codebase adopted for REV-36/44:
+ from __future__ import annotations
+ 
+ import pytest
++from structlog.testing import capture_logs
+ 
+ from solace_infrastructure.gdpr import (
+     ErasureIncomplete,
+@@ -73,13 +74,18 @@ class TestOneDeleterRaises:
+         async def audit_emit(report: ErasureReport) -> None:
+             audit_calls.append(report)
+ 
+-        with pytest.raises(ErasureIncomplete) as excinfo:
++        with capture_logs() as logs, pytest.raises(ErasureIncomplete) as excinfo:
+             await erasure.erase("user-123", audit_emit=audit_emit)
+ 
+         report = excinfo.value.report
+-        # The failing store is recorded as a failure (with its error text).
++        # The failing store is recorded as a failure, by error type: the text of a
++        # database error can quote a row (PHI), so it is in no report and in no log.
+         assert "safety_assessments" in report.failed
+-        assert "boom" in report.failed["safety_assessments"]
++        assert report.failed["safety_assessments"] == "RuntimeError"
++        assert "boom" not in repr(report.to_dict()) and "boom" not in str(excinfo.value)
++        assert "boom" not in repr(logs)
++        [line] = [entry for entry in logs if entry["event"] == "erasure_store_failed"]
++        assert line["error_type"] == "RuntimeError"
+         # The OTHER two deleters STILL ran and recorded their counts.
+         assert report.deleted == {"postgres_users": 3, "weaviate_vectors": 7}
+         # A partial erasure is NEVER complete...
+@@ -109,11 +115,14 @@ class TestAuditEmitFailure:
+         async def audit_emit(report: ErasureReport) -> None:
+             raise RuntimeError("audit sink down")
+ 
+-        report = await erasure.erase("user-123", audit_emit=audit_emit)
++        with capture_logs() as logs:
++            report = await erasure.erase("user-123", audit_emit=audit_emit)
+ 
+         assert report.complete is True
+         assert report.deleted == {"postgres_users": 3}
+         assert report.audit_emitted is False  # caller can see the audit didn't land
++        [line] = [entry for entry in logs if entry["event"] == "erasure_audit_emit_failed"]
++        assert line["error_type"] == "RuntimeError" and "sink down" not in repr(logs)
+ 
+ 
+ class TestBadDeleterReturn:
+diff --git a/tests/solace_infrastructure/test_mvp_029_erasure_consumer.py b/tests/solace_infrastructure/test_mvp_029_erasure_consumer.py
+new file mode 100644
+index 0000000..d7dc44c
+--- /dev/null
++++ b/tests/solace_infrastructure/test_mvp_029_erasure_consumer.py
+@@ -0,0 +1,373 @@
++"""MVP-029 / IF-16: a PHI service erases a deleted user as that user, audits it and reports completion."""
++from __future__ import annotations
++
++import asyncio
++import json
++from uuid import uuid4
++
++import pytest
++from structlog.testing import capture_logs
++
++from solace_common.request_context import get_current_user_id
++from solace_events.errors import (
++    EventPlaneNotStartedError,
++    EventPublishError,
++    NonRetryableEventError,
++    RetryableEventError,
++)
++from solace_events.schemas import (
++    ConsentChangedKafkaEvent,
++    EventMetadata,
++    UserDeletedKafkaEvent,
++    UserErasureCompletedKafkaEvent,
++)
++from solace_events.service_plane import (
++    ServiceEventPlane,
++    shutdown_service_event_plane,
++    start_service_event_plane,
++)
++from solace_infrastructure.gdpr.consumer import (
++    erasure_group_id,
++    handle_user_deleted,
++    register_user_erasure_consumer,
++    watch_late_consumer,
++)
++from solace_infrastructure.gdpr.erasure import UserDataErasure
++from solace_infrastructure.runtime import ServiceRuntimeSpec
++from solace_infrastructure.runtime.bootstrap import ServiceRuntime, stop_service_runtime
++from solace_security.audit import AuditEventType, AuditOutcome
++from solace_security.audit_runtime import sanitize_details
++
++
++class _Plane:
++    def __init__(self, fail_publish: bool = False) -> None:
++        self.subs: list[dict] = []
++        self.published: list = []
++        self.fail_publish = fail_publish
++
++    def subscribe(self, topic, event_types, handler, *, group_id, max_attempts=5) -> None:
++        self.subs.append({"topic": topic, "event_types": tuple(event_types), "handler": handler, "group_id": group_id,
++                          "max_attempts": max_attempts})
++
++    async def publish(self, event, *, conn=None):
++        if self.fail_publish:
++            raise EventPublishError("broker down")
++        self.published.append(event)
++        return event.metadata.event_id
++
++
++@pytest.fixture
++def audits(monkeypatch):
++    calls: list = []
++
++    async def _audit(event_type, **kwargs) -> None:
++        calls.append((event_type, kwargs))
++
++    async def _erase_events(user_id) -> int:
++        return 2
++
++    monkeypatch.setattr("solace_security.audit_runtime.audit", _audit)
++    monkeypatch.setattr("solace_infrastructure.gdpr.consumer.erase_user_events", _erase_events)
++    return calls
++
++
++def _deleted(uid, req):
++    return UserDeletedKafkaEvent(user_id=uid, reason="user_request",
++                                 metadata=EventMetadata(correlation_id=req, source_service="user-service"))
++
++
++async def test_mvp_029_consumer_erases_as_the_user_audits_and_reports(audits) -> None:
++    plane, seen, purged = _Plane(), [], []
++    erasure = UserDataErasure()
++
++    async def _rows(uid: str) -> int:
++        seen.append(get_current_user_id())
++        return 3
++
++    async def _purge(uid) -> None:
++        purged.append(uid)
++
++    erasure.register("memory_records", _rows)
++    register_user_erasure_consumer(plane, service_name="memory-service", erasure=erasure, purge_caches=_purge)
++    [sub] = plane.subs
++    assert (sub["topic"], sub["event_types"], sub["group_id"]) == (
++        "solace.users", ("user.deleted",), "solace-group-erasure-memory-service")
++    assert sub["max_attempts"] == 5
++    uid, req = uuid4(), uuid4()
++    await sub["handler"](_deleted(uid, req))
++    assert seen == [str(uid)] and get_current_user_id() is None and purged == [uid]
++    [done] = plane.published
++    assert isinstance(done, UserErasureCompletedKafkaEvent)
++    assert (done.user_id, done.service_name, done.erasure_request_id) == (uid, "memory-service", req)
++    assert done.stores == {"memory_records": 3, "event_tables": 2} and done.metadata.correlation_id == req
++    [(event_type, kw)] = audits
++    assert event_type == AuditEventType.ACCOUNT_ERASED_IN_SERVICE and kw["actor_type"] == "service"
++    assert kw["subject_user_id"] == str(uid) and kw["details"]["erasure_request_id"] == str(req)
++
++
++async def test_mvp_029_incomplete_erasure_is_retryable_and_reports_nothing(audits) -> None:
++    plane, erasure = _Plane(), UserDataErasure()
++
++    async def _down(uid: str) -> int:
++        raise RuntimeError("store down for alice@example.test")
++
++    erasure.register("therapy_sessions", _down)
++    register_user_erasure_consumer(plane, service_name="therapy-service", erasure=erasure)
++    uid = uuid4()
++    with pytest.raises(RetryableEventError) as exc:
++        await plane.subs[0]["handler"](_deleted(uid, uuid4()))
++    assert "therapy_sessions" in str(exc.value)
++    assert str(uid) not in str(exc.value) and "alice" not in str(exc.value)
++    assert plane.published == [] and audits == []
++
++
++async def test_mvp_029_a_service_with_no_stores_dead_letters(audits) -> None:
++    plane = _Plane()
++    register_user_erasure_consumer(plane, service_name="safety-service", erasure=UserDataErasure())
++    with pytest.raises(NonRetryableEventError):
++        await plane.subs[0]["handler"](_deleted(uuid4(), uuid4()))
++
++
++async def test_mvp_029_completion_publish_failure_is_retryable(audits) -> None:
++    plane, erasure = _Plane(fail_publish=True), UserDataErasure()
++
++    async def _zero(uid: str) -> int:
++        return 0
++
++    erasure.register("personality_profiles", _zero)
++    register_user_erasure_consumer(plane, service_name="personality-service", erasure=erasure)
++    with pytest.raises(RetryableEventError):
++        await plane.subs[0]["handler"](_deleted(uuid4(), uuid4()))
++
++
++async def test_mvp_029_other_user_events_are_ignored(audits) -> None:
++    plane, erasure = _Plane(), UserDataErasure()
++
++    async def _zero(uid: str) -> int:
++        return 0
++
++    erasure.register("x", _zero)
++    register_user_erasure_consumer(plane, service_name="diagnosis-service", erasure=erasure)
++    await plane.subs[0]["handler"](ConsentChangedKafkaEvent(user_id=uuid4(), consent_type="privacy_policy",
++                                                            action="revoked"))
++    assert plane.published == [] and audits == []
++
++
++# --- beyond the brief's cases ---------------------------------------------------------------------------------------
++
++SECRET = "alice@example.test"
++
++
++def _counts(value: int):
++    async def _delete(uid: str) -> int:
++        return value
++
++    return _delete
++
++
++async def _fails(*_args) -> int:
++    raise RuntimeError(f"store down for {SECRET}")
++
++
++def _erasure(**stores) -> UserDataErasure:
++    erasure = UserDataErasure()
++    for name, deleter in stores.items():
++        erasure.register(name, deleter)
++    return erasure
++
++
++async def test_mvp_029_completion_names_its_cause_and_its_source(audits) -> None:
++    plane, event = _Plane(), _deleted(uuid4(), uuid4())
++    done = await handle_user_deleted(event, plane=plane, service_name="memory-service", erasure=_erasure(rows=_counts(1)))
++    assert plane.published == [done]
++    assert done.metadata.causation_id == event.metadata.event_id
++    assert done.metadata.event_id != event.metadata.event_id
++    assert done.metadata.source_service == "memory-service"
++    assert done.completed_at >= event.metadata.timestamp
++
++
++async def test_mvp_029_audit_row_is_a_success_by_the_service_and_is_storable(audits) -> None:
++    await handle_user_deleted(_deleted(uuid4(), uuid4()), plane=_Plane(), service_name="memory-service",
++                              erasure=_erasure(memory_weaviate=_counts(4), memory_postgres=_counts(3)))
++    [(_, kw)] = audits
++    assert (kw["actor_id"], kw["outcome"]) == ("memory-service", AuditOutcome.SUCCESS)
++    details = kw["details"]
++    assert details["service"] == "memory-service" and details["count"] == 9
++    assert details["stores"] == "event_tables,memory_postgres,memory_weaviate"
++    assert sanitize_details(details) == details
++
++
++async def test_mvp_029_a_long_list_of_stores_is_cut_not_redacted(audits) -> None:
++    stores = {f"personality_store_{i:02}": _counts(1) for i in range(20)}
++    done = await handle_user_deleted(_deleted(uuid4(), uuid4()), plane=_Plane(), service_name="personality-service",
++                                     erasure=_erasure(**stores))
++    [(_, kw)] = audits
++    assert sanitize_details(kw["details"]) == kw["details"]
++    assert kw["details"]["stores"].startswith("event_tables,personality_store_00,")
++    assert kw["details"]["stores"].endswith(",...") and kw["details"]["count"] == 22
++    assert set(done.stores) == {*stores, "event_tables"}
++
++
++async def test_mvp_029_event_rows_and_caches_are_erased_as_the_user(audits, monkeypatch) -> None:
++    order: list = []
++
++    async def _rows(uid: str) -> int:
++        order.append(("rows", get_current_user_id()))
++        return 1
++
++    async def _events(uid) -> int:
++        order.append(("events", get_current_user_id()))
++        return 0
++
++    async def _purge(uid) -> None:
++        order.append(("caches", get_current_user_id()))
++
++    monkeypatch.setattr("solace_infrastructure.gdpr.consumer.erase_user_events", _events)
++    uid = uuid4()
++    await handle_user_deleted(_deleted(uid, uuid4()), plane=_Plane(), service_name="memory-service",
++                              erasure=_erasure(rows=_rows), purge_caches=_purge)
++    assert order == [("rows", str(uid)), ("events", str(uid)), ("caches", str(uid))]
++
++
++@pytest.mark.parametrize(("failing", "named"), [("events", "event_tables"), ("caches", "caches")])
++async def test_mvp_029_failing_event_rows_or_caches_are_retryable_and_report_nothing(
++        audits, monkeypatch, failing, named) -> None:
++    if failing == "events":
++        monkeypatch.setattr("solace_infrastructure.gdpr.consumer.erase_user_events", _fails)
++    plane, uid = _Plane(), uuid4()
++    with capture_logs() as logs, pytest.raises(RetryableEventError) as exc:
++        await handle_user_deleted(_deleted(uid, uuid4()), plane=plane, service_name="memory-service",
++                                  erasure=_erasure(rows=_counts(1)), purge_caches=_fails if failing == "caches" else None)
++    assert named in str(exc.value) and "rows" not in str(exc.value)
++    assert SECRET not in str(exc.value) and str(uid) not in str(exc.value)
++    assert exc.value.__cause__ is None and exc.value.__context__ is None
++    assert SECRET not in repr(logs)
++    assert plane.published == [] and audits == [] and get_current_user_id() is None
++
++
++async def test_mvp_029_one_store_that_is_down_does_not_keep_the_event_rows_and_caches(audits, monkeypatch) -> None:
++    erased: list = []
++
++    async def _events(uid) -> int:
++        erased.append("events")
++        return 0
++
++    async def _purge(uid) -> None:
++        erased.append("caches")
++
++    monkeypatch.setattr("solace_infrastructure.gdpr.consumer.erase_user_events", _events)
++    with pytest.raises(RetryableEventError) as exc:
++        await handle_user_deleted(_deleted(uuid4(), uuid4()), plane=_Plane(), service_name="memory-service",
++                                  erasure=_erasure(memory_weaviate=_fails, memory_postgres=_counts(1)),
++                                  purge_caches=_purge)
++    assert erased == ["events", "caches"]
++    assert "memory_weaviate" in str(exc.value) and "memory_postgres" not in str(exc.value)
++
++
++async def test_mvp_029_a_redelivery_that_finds_no_rows_still_reports(audits, monkeypatch) -> None:
++    async def _no_events(uid) -> int:
++        return 0
++
++    monkeypatch.setattr("solace_infrastructure.gdpr.consumer.erase_user_events", _no_events)
++    plane, event = _Plane(), _deleted(uuid4(), uuid4())
++    for _ in range(2):
++        await handle_user_deleted(event, plane=plane, service_name="memory-service", erasure=_erasure(rows=_counts(0)))
++    assert [done.stores for done in plane.published] == [{"rows": 0, "event_tables": 0}] * 2
++    assert len(audits) == 2
++
++
++async def test_mvp_029_an_event_plane_that_is_not_started_is_retryable(audits) -> None:
++    class _Stopped(_Plane):
++        async def publish(self, event, *, conn=None):
++            raise EventPlaneNotStartedError("not started")
++
++    with pytest.raises(RetryableEventError):
++        await handle_user_deleted(_deleted(uuid4(), uuid4()), plane=_Stopped(), service_name="memory-service",
++                                  erasure=_erasure(rows=_counts(1)))
++
++
++async def test_mvp_029_logs_hold_no_user_and_no_error_text_of_the_handler(audits) -> None:
++    uid, req = uuid4(), uuid4()
++    with capture_logs() as logs:
++        await handle_user_deleted(_deleted(uid, req), plane=_Plane(), service_name="memory-service",
++                                  erasure=_erasure(rows=_counts(1)))
++    [line] = [entry for entry in logs if entry["event"] == "user_erasure_completed"]
++    assert line["service"] == "memory-service" and line["erasure_request_id"] == str(req)
++    assert line["stores"] == ["event_tables", "rows"] and str(uid) not in repr(line)
++
++
++# --- on a real event plane (in memory) ------------------------------------------------------------------------------
++
++SERVICE = "svc-029"
++
++
++@pytest.fixture
++async def real_plane(monkeypatch):
++    monkeypatch.setenv("EVENTS_ENABLED", "true")
++    plane = await start_service_event_plane(SERVICE, pool=None, strict=False, use_mock=True)
++    yield plane
++    await shutdown_service_event_plane()
++
++
++async def _deliver(plane: ServiceEventPlane, event) -> None:
++    consumer = plane._groups[erasure_group_id(SERVICE)].consumer
++    await consumer._process_message("solace.users", 0, 0, json.dumps(event.to_dict()).encode())
++
++
++async def test_mvp_029_late_subscription_erases_and_reports_through_the_plane(real_plane, monkeypatch) -> None:
++    async def _audit(event_type, **kwargs) -> None:
++        return None
++
++    monkeypatch.setattr("solace_security.audit_runtime.audit", _audit)
++    register_user_erasure_consumer(real_plane, service_name=SERVICE, erasure=_erasure(rows=_counts(2)))
++    uid, req = uuid4(), uuid4()
++    await _deliver(real_plane, _deleted(uid, req))
++    [row] = [r for r in real_plane._outbox_store._records.values() if r.event_type == "user.erasure.completed"]
++    assert row.event_payload["erasure_request_id"] == str(req) and row.event_payload["stores"] == {"rows": 2, "event_tables": 0}
++
++
++async def test_mvp_029_the_dead_letter_names_the_store_and_quotes_nothing(real_plane) -> None:
++    register_user_erasure_consumer(real_plane, service_name=SERVICE, erasure=_erasure(rows=_fails))
++    await _deliver(real_plane, _deleted(uuid4(), uuid4()))
++    [record] = real_plane._dlq_store._records.values()
++    assert record.consumer_group == erasure_group_id(SERVICE)
++    assert record.is_retriable and "rows" in record.error_message
++    assert SECRET not in repr(record)
++
++
++def _runtime(plane: ServiceEventPlane | None) -> ServiceRuntime:
++    runtime = ServiceRuntime(ServiceRuntimeSpec(service_name=SERVICE, environment="test"))
++    runtime.event_plane = plane
++    return runtime
++
++
++async def test_mvp_029_live_sees_a_dead_erasure_consumer(real_plane) -> None:
++    runtime, group = _runtime(real_plane), erasure_group_id(SERVICE)
++    register_user_erasure_consumer(real_plane, service_name=SERVICE, erasure=_erasure(rows=_counts(0)))
++    watch_late_consumer(runtime, group)
++    assert runtime.dead_background_task() is None
++    task = real_plane.long_running_tasks()[f"consumer:{group}"]
++    task.cancel()
++    await asyncio.wait({task})
++    assert runtime.dead_background_task() == f"consumer:{group}"
++
++
++async def test_mvp_029_shutdown_drains_the_plane_before_the_task_is_cancelled(real_plane, monkeypatch) -> None:
++    runtime, group, seen = _runtime(real_plane), erasure_group_id(SERVICE), []
++    register_user_erasure_consumer(real_plane, service_name=SERVICE, erasure=_erasure(rows=_counts(0)))
++    task, stop = real_plane.long_running_tasks()[f"consumer:{group}"], real_plane.stop
++
++    async def _stop() -> None:
++        seen.append(task.done())
++        await stop()
++
++    monkeypatch.setattr(real_plane, "stop", _stop)
++    watch_late_consumer(runtime, group)
++    await stop_service_runtime(runtime)
++    assert seen == [False] and task.done()
++
++
++async def test_mvp_029_watching_without_a_plane_or_a_task_does_nothing(real_plane) -> None:
++    for runtime in (_runtime(None), _runtime(real_plane)):
++        watch_late_consumer(runtime, erasure_group_id(SERVICE))
++        assert runtime._background_tasks == {} and runtime._shutdown_closers == []
