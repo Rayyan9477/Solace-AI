@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-18.15-report.md b/docs/mvp/exec-state/reports/WS-18.15-report.md
 new file mode 100644
-index 0000000..773a609
+index 0000000..992c096
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-18.15-report.md
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,140 @@
 +# WS-18.15 report: no fabricated evidence (MVP-300, MVP-305)
 +
 +Status: done, held patch (W5 task started early). Base tree `931d09fa11fc0d077f07e7ea566341249c8a967d`;
@@ -62,11 +62,107 @@ index 0000000..773a609
 +- No real RoBERTa checkpoint exists, so the trained path is tested with stand-ins.
 +- No real-infrastructure run (the brief needs none); the realinfra personality tests use 20+ word texts and were not run.
 +- No full stack, no `mypy`.
++
++## Fix round 1
++
++All five findings are closed. Where this section differs from the text above (rulings 4 and 5, Concern 1), this section
++wins. Files changed: `trait_detector.py`, `roberta_model.py`, `service.py` (docstring only),
++`test_mvp_300_no_fabricated_evidence.py` (now 26 cases), this report. Checkpoint label: `WS-18.15:fix1-head`.
++
++- **IMPORTANT-1:** `_source_weights` returns the configured weights in every combination; the fixed 0.6/0.4 branch is
++  gone. A source with no configured weight now counts 0, not 0.3 (there is none today). Docstring corrected.
++- **SPEC-2:** a case with an LLM weight of 0 pins that its scores, marker and confidence are all absent (and the same
++  for LIWC).
++- **MINOR-1:** a RoBERTa result without `trait_scores` is no evidence. `RoBERTaPersonalityDetector.detect` now measures the
++  cleaned text, as `detect_batch` does, so a gap of spaces inside the text ("o   k") does not reach the model either.
++- **MINOR-2:** a LIWC result is evidence only if the word lists know at least 40% of the text's words. "No match at
++  all" would not cover the finding's own Spanish case, because "no", "me", "he" and "a" are in the English lists.
++- **SPEC-1:** no change of behaviour. Ruling 4 stays, the docstring says what is and is not seen, and a guard test pins it.
++
++RED (new cases on the round 0 code): 7 failed, 19 passed.
++- LLM weight 0 still contributed; `0.8118336886993602 == 0.6230025231286794` for 0.2/0.8, the same value for 0.3/0.3.
++- `at index 1: (TEXT_ANALYSIS,) != ()` for the padded text; the model ran on `'o k'`.
++- LIWC contributed for the nonsense and for the Spanish text.
++- Passed from the start: the 0.6/0.4 split, ordinary English (2) and the erasure case. They are guards.
++
++GREEN: new file 26 passed; `services/personality_service/tests` 711 passed; `tests/contracts` 128 passed, 9 xfailed
++(manifest); `test_sprint6_regression.py` (reads the weight defaults from the source) 6 passed.
++Mutants on a copy (removed), control green: 11 of 11 killed, among them the SPEC-2 mutant (markers from all results).
++ruff: no new finding in `src`; the new file keeps its one N814.
++
++### Proposed rulings
++6. LIWC evidence needs 40% known words. - Measured with the service's lists: 127 English strings from the repo's tests
++   have 43% or more (except two Spanish pattern lists), hand-written Spanish 4 to 35%, French, Portuguese, Italian,
++   Dutch, Tagalog and German under 30% (one German text built from look-alike words had 47%). - Cost if wrong: an English text that is a bare list of nouns (9 to 13%)
++   gives no LIWC evidence, so without the LLM the profile does not move.
++7. SPEC-1: ruling 4 stands, with the narrowed docstring. - Cost if wrong: one read on the no-evidence path.
++
++### Hand-off
++- Multi-locale work (D-29): the 40% limit is a small hand-made measurement, not a language detector. A foreign text made
++  mostly of words that are also English can still pass. Replace it with the user's locale or with per-language lists.
++
++### Concern
++- With `ensemble_weights_llm=0` the LLM is still called and its answer dropped (as before this task). An operator who wants
++  no call sets `enable_llm_detection=false`.
++
++## Fix round 2
++
++Both findings are closed. This section replaces ruling 6, the MINOR-2 text and the first hand-off of fix round 1: the 40%
++limit is gone. Files changed: `trait_detector.py`, `test_mvp_300_no_fabricated_evidence.py` (now 42 cases), this report.
++Checkpoint label: `WS-18.15:fix2-head`.
++
++- **SPEC-1 and MINOR-1 (one defect):** the share of known words cannot tell English from another language. Terse English
++  goes down to 5% known words, Spanish up to 38%. So ruling 6 and the code comment were wrong about the cost.
++- `_can_read` now asks two things:
++  - Do the lists know a word that is only English? "me", "no" and "a" are words of other languages too and do not count.
++  - Is the text not in another language? It is in one when everyday Spanish, Portuguese, French, Italian, German, Dutch
++    or Tagalog words are at least as many as the known words, and at least a fifth of the text. Fewer are names ("Las Vegas").
++- Not taken: the marker rule of MINOR-1. "son" (Spanish, French) gives `relationship_focus`, so it lets such texts in, and
++  terse English without a marker would still be dropped.
++
++RED (new cases on the fix-1 gate): 8 failed (7 terse English texts, among them both examples of the findings and the
++contractions message, and the stored-profile case), 34 passed. The 7 new other-language cases and "words-of-both" passed
++from the start: they are guards, and the mutants below kill them.
++
++GREEN: new file 42 passed; `services/personality_service/tests` 727 passed; `tests/contracts` 128 passed, 9 xfailed
++(manifest). Mutants on a copy (removed), control green: 7 of 7 killed (old gate, any known word, always read, and each part
++of the rule off). The first run let one survive (the majority part off); the "words-of-both" case was added for it.
++ruff: nothing new in `src`; the test file keeps its one N814.
++
++Measured with hand-written texts of about 20 to 30 words (eight have 16 to 19): 56 of 56 English texts are read, 0 of 40 in the
++seven listed languages, 1 of 6 in others (Hindi in Latin letters with the words "office", "stress" and "boss"). 18 of the
++English and 11 of the other texts were written after the word list; two of those 18 (place and family names) led to the
++one-fifth rule. Of the 1568 longer strings in the repo's tests, the 42 unread ones are Spanish patterns, the
++other-language cases, ids, codes and patterns, one of drug names and one of "attacked me|bit me" phrases; none is a message.
++
++### Proposed rulings
++6 (new text). LIWC evidence needs one known English-only word and no majority of other-language words. - The review showed
++   that a share of known words drops real English. - Cost if wrong: an English list of 20 words, none of them in the LIWC
++   lists, gives no LIWC evidence (LIWC has matched nothing in it); a text in an unlisted language that borrows an English
++   list word still counts.
++
++### Hand-off
++- Multi-locale work (D-29): the word list is a small stand-in for the user's locale. It covers seven languages; replace it
++  when the locale reaches this service. Mixed text ("Spanglish") goes to the language with more matched words.
 diff --git a/services/personality_service/src/domain/service.py b/services/personality_service/src/domain/service.py
-index 4cb892a..00b41a7 100644
+index 4cb892a..5e67faf 100644
 --- a/services/personality_service/src/domain/service.py
 +++ b/services/personality_service/src/domain/service.py
-@@ -353,7 +353,10 @@ class PersonalityOrchestrator(ServiceBase):
+@@ -334,8 +334,12 @@ class PersonalityOrchestrator(ServiceBase):
+     async def detect_personality(self, request: DetectPersonalityRequest) -> DetectPersonalityResponse:
+         """Detect personality traits from text.
+ 
++        A detection without evidence answers with neutral scores and does not touch the store.
++
+         Raises:
+-            ProfileErasedError: the user's data has been erased, before or during the detection.
++            ProfileErasedError: the user's data has been erased, before or during the detection. An erasure
++                that this process has not seen (another process, or before a restart) is found only when
++                there is an assessment to store.
+         """
+         self._refuse_erased(request.user_id)
+         start_time = time.perf_counter()
+@@ -353,7 +357,10 @@ class PersonalityOrchestrator(ServiceBase):
          evidence = []
          if request.include_evidence:
              evidence = self._extract_evidence(ocean_scores)
@@ -79,9 +175,18 @@ index 4cb892a..00b41a7 100644
          logger.info("personality_detected", user_id=str(request.user_id), confidence=ocean_scores.overall_confidence, processing_time_ms=round(processing_time_ms, 2))
          return DetectPersonalityResponse(
 diff --git a/services/personality_service/src/domain/trait_detector.py b/services/personality_service/src/domain/trait_detector.py
-index 6052351..503c31c 100644
+index 6052351..438d7dd 100644
 --- a/services/personality_service/src/domain/trait_detector.py
 +++ b/services/personality_service/src/domain/trait_detector.py
+@@ -17,7 +17,7 @@ import structlog
+ from ..schemas import (
+     PersonalityTrait, AssessmentSource, OceanScoresDTO, TraitScoreDTO,
+ )
+-from ..ml.liwc_features import LIWCProcessor
++from ..ml.liwc_features import LIWCDictionary, LIWCProcessor
+ from ..ml.roberta_model import RoBERTaPersonalityDetector
+ 
+ logger = structlog.get_logger(__name__)
 @@ -70,6 +70,7 @@ class TraitDetectionResult:
      scores: dict[PersonalityTrait, float] = field(default_factory=dict)
      confidence: float = 0.5
@@ -90,15 +195,80 @@ index 6052351..503c31c 100644
      timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
  
  
-@@ -144,6 +145,7 @@ class TextBasedDetector:
+@@ -119,9 +120,64 @@ class LIWCFeatureExtractor:
+ 
+ class TextBasedDetector:
+     """Detects OCEAN traits using the full LIWC processor for feature extraction."""
++    _WORDS = re.compile(r"[^\W\d_]+")
++    # Everyday words of the languages next to English that users are likeliest to write. Some are words of the English
++    # lists too ("me", "no", "was"): those speak for neither side. "im", "met" and "plus" are left out: English uses them.
++    _OTHER_LANGUAGE_WORDS = frozenset((
++        # Spanish, Portuguese
++        "de la el los las que y en un una es se mi por para pero como muy lo le su me no he a son al del con mas ya ni te "
++        "hoy ayer siempre nunca nada nadie todo toda todos cuando porque donde estoy esta este eso tengo tiene hay fui soy "
++        "quiero puedo siento mucho mucha poco casi bien mal ella sus dormir trabajo vida ganas miedo "
++        "não um uma os do da meu minha eu mais muito com em nem tudo isso estou tenho hoje sempre quando quero sinto ele "
++        "ela seu sua sem foi noite trabalho amigos "
++        # French, Italian
++        "je et les des du est ce il mon ne pas une au qui sur dans on avec tout tous toute chaque toujours jamais rien "
++        "personne mais ma mes ses nous vous elle suis qu moi peux veux fait sans trop encore soir jour travail aucun aucune "
++        "di che ho è mio mia sono della più i in non gli per si alla nel tutto tutti niente nessuno mai ogni molto anche "
++        "oggi ieri sto questo questa ti ci bene lavoro giorno notte piango "
++        # German, Dutch
++        "ich und der die das ist nicht ein eine mein zu auch aber mich habe wir am an so was will er "
++        "mir du sie den dem auf mit von für bei bin sind kann nur noch schon sehr mehr immer nie nichts alles keine kein "
++        "keiner niemand weg weh weil wenn wie wo heute gestern oft viel ganz jetzt zum zur aus nach arbeit "
++        "ik het een en niet mijn te is we van dat ze zij hij je maar ook nog als voor naar om op uit bij wat geen niets "
++        "altijd nooit heel veel meer moe heb heeft zijn mij nu zo wel weer slecht nergens "
++        # Tagalog
++        "ang ng ako ko sa na at ay mga hindi wala walang naman lang ba po siya niya ka mo ito yung kasi gusto ayaw ayoko "
++        "laging akong kong aking pa din rin si nang dahil kaya pagod"
++    ).split())
++    # Words of the English lists that those languages borrow or spell the same way ("male" is Italian for "badly").
++    _BORROWED_WORDS = frozenset((
++        "stress boss team job control doctor hospital business project office professional pressure panic hobby "
++        "fun game movie music entertainment relax budget bonus cash club partner power master sex sexual lady "
++        "talk live snack lunch dinner food plan top set nice free sure clear ok okay lol omg ah hm hmm uh "
++        "male content patient grave rage cause effort danger hostile mine tense influence complete determine assume suppose "
++        "mate pal kind hand arm face man men her all also still hell of had been want win god effect come late arrive "
++        "visible cure diagnose symptom moment minute area place as serve include continue change offer lose fall ring open "
++        "real major important simple possible large long best certain later last once six million second similar future past "
++        "passion attraction romance sensual idiot song u may far down close week correct bond contrast observe notice stare "
++        "stand let use create bad gain help warm hard half"
++    ).split())
++    # "I am", "he was", "we don't", "I'm": English, although each word alone is in the first list or not in the LIWC lists.
++    _ENGLISH_PAIRS = re.compile(r"\b(?:i|he|we)(?: (?:am|is|was|will|do|\w+n['’]?t)|['’](?:m|s|d|ve|ll|re))\b")
+ 
+     def __init__(self) -> None:
+         self._liwc = LIWCProcessor()
++        self._known_words = frozenset().union(*LIWCDictionary().get_categories().values())
++        self._english_words = self._known_words - self._OTHER_LANGUAGE_WORDS - self._BORROWED_WORDS
++
++    def _can_read(self, text: str) -> bool:
++        """The LIWC lists know a word of the text, and it is English as far as short word lists can tell.
++
++        How many words they know does not matter: terse English can have one in twenty. The text needs an English word
++        that the other languages do not share or borrow. It is still in another language when that one has at least as
++        many words of its own here, and they are a fifth of the text or more; fewer are names ("Las Vegas").
++        """
++        text = text.lower()
++        words = self._WORDS.findall(text)
++        english = sum(word in self._english_words for word in words) + len(self._ENGLISH_PAIRS.findall(text))
++        foreign = sum(word not in self._known_words and (word in self._OTHER_LANGUAGE_WORDS or not word.isascii())
++                      for word in words)
++        return english > foreign or (english > 0 and 5 * foreign < len(words))
+ 
+     async def detect(self, text: str) -> TraitDetectionResult:
+         """Detect traits using full LIWC-based personality analysis."""
+@@ -144,6 +200,7 @@ class TextBasedDetector:
                  scores=scores,
                  confidence=ocean_scores.overall_confidence,
                  evidence=evidence,
-+                has_evidence=bool(ocean_scores.trait_scores),  # none for too few words
++                has_evidence=bool(ocean_scores.trait_scores) and self._can_read(text),  # no scores: too few words
              )
          except Exception as e:
              logger.warning("liwc_detection_failed", error_type=type(e).__name__)
-@@ -152,6 +154,7 @@ class TextBasedDetector:
+@@ -152,6 +209,7 @@ class TextBasedDetector:
                  scores={trait: 0.5 for trait in PersonalityTrait},
                  confidence=0.3,
                  evidence=[],
@@ -106,7 +276,7 @@ index 6052351..503c31c 100644
              )
  
  
-@@ -262,8 +265,9 @@ class TraitDetector:
+@@ -262,8 +320,9 @@ class TraitDetector:
      async def assess(self, text: str, sources: list[AssessmentSource] | None = None) -> DetectionOutcome:
          """Run the requested detectors and name the ones that contributed.
  
@@ -118,7 +288,7 @@ index 6052351..503c31c 100644
          """
          if len(text) < self._settings.min_text_length:
              logger.warning("text_too_short", length=len(text), min_required=self._settings.min_text_length)
-@@ -297,8 +301,8 @@ class TraitDetector:
+@@ -297,8 +356,8 @@ class TraitDetector:
              except Exception as e:
                  logger.warning("llm_detection_failed", error_type=type(e).__name__)
  
@@ -129,15 +299,23 @@ index 6052351..503c31c 100644
              try:
                  roberta_scores = await self._roberta.detect(text)
                  roberta_result = TraitDetectionResult(
-@@ -322,10 +326,16 @@ class TraitDetector:
+@@ -312,6 +371,7 @@ class TraitDetector:
+                     },
+                     confidence=roberta_scores.overall_confidence,
+                     evidence=[m for ts in roberta_scores.trait_scores for m in ts.evidence_markers],
++                    has_evidence=bool(roberta_scores.trait_scores),  # none for a text that is too short
+                 )
+                 results.append(roberta_result)
+             except Exception as e:
+@@ -322,18 +382,22 @@ class TraitDetector:
  
          return DetectionOutcome(self._ensemble_scores(results), self._contributors(results))
  
 +    def _weighted(self, results: list[TraitDetectionResult]) -> list[tuple[TraitDetectionResult, float]]:
 +        """The results that have evidence and a positive weight, each with its weight times confidence."""
 +        backed = [r for r in results if r.has_evidence]
-+        weights = self._source_weights(backed)
-+        weighted = ((r, weights.get(r.source, 0.3) * r.confidence) for r in backed)
++        weights = self._source_weights()
++        weighted = ((r, weights.get(r.source, 0.0) * r.confidence) for r in backed)
 +        return [(r, weight) for r, weight in weighted if weight > 0]
 +
      def _contributors(self, results: list[TraitDetectionResult]) -> tuple[AssessmentSource, ...]:
@@ -149,7 +327,17 @@ index 6052351..503c31c 100644
  
      def _ensemble_scores(self, results: list[TraitDetectionResult]) -> OceanScoresDTO:
          """Combine multiple detection results into ensemble scores.
-@@ -341,22 +351,21 @@ class TraitDetector:
+ 
+-        Uses 3-source weights (RoBERTa=0.5, LLM=0.3, LIWC=0.2) when all
+-        three sources are available. Falls back to 2-source weights
+-        (LLM=0.6, LIWC=0.4) when RoBERTa is absent, or single-source
+-        weights when only one detector produced results.
++        Each result counts with its configured weight (``ensemble_weights_*``)
++        times its confidence, divided by the total of the results that count.
+ 
+         Note: MultimodalFusion (ml/multimodal.py) is available for
+         text+voice+behavioral fusion (1408-dim combined vector).
+@@ -341,22 +405,21 @@ class TraitDetector:
          Wire MultimodalFusion.fuse() when voice/behavioral modalities
          are added.
          """
@@ -176,11 +364,52 @@ index 6052351..503c31c 100644
          trait_scores = self._build_trait_scores(weighted_scores, overall_confidence, all_evidence)
          return OceanScoresDTO(
              openness=weighted_scores[PersonalityTrait.OPENNESS],
+@@ -368,33 +431,13 @@ class TraitDetector:
+             trait_scores=trait_scores,
+         )
+ 
+-    def _source_weights(self, results: list[TraitDetectionResult]) -> dict[AssessmentSource, float]:
+-        """Ensemble weights for the set of sources that gave a result."""
+-        has_roberta = any(r.source == AssessmentSource.TEXT_ANALYSIS for r in results)
+-        has_llm = any(r.source == AssessmentSource.LLM_ZERO_SHOT for r in results)
+-        has_liwc = any(r.source == AssessmentSource.LIWC_FEATURES for r in results)
+-
+-        if has_roberta and has_llm and has_liwc:
+-            # 3-source ensemble
+-            weights = {
+-                AssessmentSource.TEXT_ANALYSIS: self._settings.ensemble_weights_roberta,
+-                AssessmentSource.LLM_ZERO_SHOT: self._settings.ensemble_weights_llm,
+-                AssessmentSource.LIWC_FEATURES: self._settings.ensemble_weights_liwc,
+-            }
+-        elif has_llm and has_liwc:
+-            # 2-source fallback: LLM=0.6, LIWC=0.4
+-            weights = {
+-                AssessmentSource.LLM_ZERO_SHOT: 0.6,
+-                AssessmentSource.LIWC_FEATURES: 0.4,
+-            }
+-        else:
+-            # Single source or other combinations: equal weighting
+-            weights = {
+-                AssessmentSource.TEXT_ANALYSIS: self._settings.ensemble_weights_roberta,
+-                AssessmentSource.LLM_ZERO_SHOT: self._settings.ensemble_weights_llm,
+-                AssessmentSource.LIWC_FEATURES: self._settings.ensemble_weights_liwc,
+-            }
+-        return weights
++    def _source_weights(self) -> dict[AssessmentSource, float]:
++        """The configured ensemble weight of each source, whichever sources gave a result."""
++        return {
++            AssessmentSource.TEXT_ANALYSIS: self._settings.ensemble_weights_roberta,
++            AssessmentSource.LLM_ZERO_SHOT: self._settings.ensemble_weights_llm,
++            AssessmentSource.LIWC_FEATURES: self._settings.ensemble_weights_liwc,
++        }
+ 
+     def _build_trait_scores(self, scores: dict[PersonalityTrait, float], confidence: float, evidence: list[str]) -> list[TraitScoreDTO]:
+         """Build detailed trait score objects."""
 diff --git a/services/personality_service/src/ml/roberta_model.py b/services/personality_service/src/ml/roberta_model.py
-index 1faadbe..bb6f05a 100644
+index 1faadbe..0d55ed2 100644
 --- a/services/personality_service/src/ml/roberta_model.py
 +++ b/services/personality_service/src/ml/roberta_model.py
-@@ -206,6 +206,12 @@ class RoBERTaPersonalityDetector:
+@@ -206,12 +206,18 @@ class RoBERTaPersonalityDetector:
              has_model=self._model is not None,
          )
  
@@ -192,7 +421,16 @@ index 1faadbe..bb6f05a 100644
 +
      async def detect(self, text: str) -> OceanScoresDTO:
          """Detect OCEAN personality traits from text."""
-         if not text or len(text.strip()) < 10:
+-        if not text or len(text.strip()) < 10:
+-            logger.warning("text_too_short_for_roberta", length=len(text))
+-            return self._neutral_scores(confidence=0.2)
+         processed_text = self._preprocessor.preprocess(text)
++        if len(processed_text) < 10:  # as in detect_batch: padding is not text
++            logger.warning("text_too_short_for_roberta", length=len(processed_text))
++            return self._neutral_scores(confidence=0.2)
+         pooled_output = await self._get_embeddings(processed_text)
+         prediction = self._classification_head.forward(pooled_output)
+         return self._prediction_to_scores(prediction)
 diff --git a/services/personality_service/tests/test_mvp_171_detect_sources.py b/services/personality_service/tests/test_mvp_171_detect_sources.py
 index 09e60c3..3cd5322 100644
 --- a/services/personality_service/tests/test_mvp_171_detect_sources.py
@@ -211,10 +449,10 @@ index 09e60c3..3cd5322 100644
      with structlog.testing.capture_logs() as logs:
 diff --git a/services/personality_service/tests/test_mvp_300_no_fabricated_evidence.py b/services/personality_service/tests/test_mvp_300_no_fabricated_evidence.py
 new file mode 100644
-index 0000000..290b774
+index 0000000..2896d9e
 --- /dev/null
 +++ b/services/personality_service/tests/test_mvp_300_no_fabricated_evidence.py
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,381 @@
 +"""MVP-300 / MVP-305: only real evidence shapes scores, confidence and profiles (WS-18.15)."""
 +from __future__ import annotations
 +
@@ -236,11 +474,102 @@ index 0000000..290b774
 +from services.personality_service.src.ml.liwc_features import LIWCProcessor
 +from services.personality_service.src.ml.roberta_model import RoBERTaPersonalityDetector
 +from services.personality_service.src.schemas import AssessmentSource as S
-+from services.personality_service.src.schemas import DetectPersonalityRequest, OceanScoresDTO
++from services.personality_service.src.schemas import (
++    DetectPersonalityRequest,
++    OceanScoresDTO,
++    PersonalityTrait,
++    TraitScoreDTO,
++)
 +from services.personality_service.tests.fixtures import InMemoryPersonalityRepository
 +
 +LONG_TEXT = ("I keep a careful plan for every week and I like to finish my work early so that I can "
 +             "relax with friends and talk about the new ideas we discovered together")
++NONSENSE_TEXT = "zz qq " * 15
++SPANISH_TEXT = ("no he dormido, me duele la cabeza, no me concentro y mi jefe me grita a cada rato, "
++                "no me deja en paz ni un dia")  # "no", "he", "me" and "a" are also English words
++INFORMAL_TEXT = ("cant sleep again lol been scrolling since midnight and my roommate keeps blasting techno "
++                 "through the wall honestly ready to scream tbh")
++# English that a word count could misjudge: most cases are terse, with few words that the LIWC lists hold.
++ANXIOUS_TEXT = ("Feeling anxious, overwhelmed, hopeless. Nothing interests me anymore: painting, cooking, hiking, "
++                "reading novels, seeing friends. Everything seems pointless these days.")
++HARD_ENGLISH = {
++    "panic": ("Panic attacks started happening during meetings. Heart racing, palms sweating, breathing shallow, vision "
++              "blurring, then embarrassment afterwards because coworkers definitely saw everything."),
++    "contractions": ("I'm not sure what's wrong, I've stopped answering texts, haven't showered, didn't eat, won't leave "
++                     "bed, can't explain why it's happening."),
++    "anxious": ANXIOUS_TEXT,
++    "exams": ("Exams start Monday. Chemistry, statistics, organic lab reports, zero sleep, three energy drinks, notes "
++              "scattered everywhere, professors ignoring emails, hands shaking constantly, still revising."),
++    "painting": ("Finished painting yesterday! Bright colors, huge canvas, sunflowers everywhere. Neighbors stopped by, "
++                 "complimented everything, bought two prints. Feeling proud, inspired, energized, ready for bigger projects."),
++    "avoidance": ("Restaurants, parties, crowded trains, supermarkets, elevators, waiting rooms: avoiding everything "
++                  "lately. Sweating, trembling, dizziness, escaping early, apologizing afterwards, isolating again."),
++    "foreign-names": ("Trip through Los Angeles, Las Vegas, San Diego, La Paz. Cheap motels, sunburn, bliss. Photographs "
++                      "everywhere, blisters everywhere, zero regrets."),
++    "words-of-both": ("I was ok and then I was not ok and no one noticed and I went home and I sat on the floor in the "
++                      "dark"),  # "I", "was", "no", "on" and "in" are words of the other languages too
++    # Here every word the lists know is a word of the other languages too: the pairs and contractions are the English.
++    "i-am": ("I am numb. I am exhausted. I am worthless. I am invisible. I am broken. I am failing. I am drowning. "
++             "I am done."),
++    "i-am-so": ("I am so overwhelmed. I am so exhausted. I am crying in class, in bed, in meetings. I was so "
++                "embarrassed. I am so done."),
++    "i-am-once": ("I am numb, exhausted, worthless, invisible, broken, failing, drowning, trembling, shivering, sweating, "
++                  "aching, bored, restless, clumsy, fragile, jealous, bitter, ugly, useless."),
++    "i-m": ("I'm numb. I\u2019m exhausted. I'm worthless. I\u2019m invisible. I'm broken. I'm failing. I'm drowning. I'm "
++            "done. I'm empty."),
++    "he-is": ("He is cruel. He is violent. He is jealous. He was drunk. He was screaming. He was throwing plates. He "
++              "will kick me."),
++    # Other languages borrow "stress", "boss" and "panic"; one word that is only English ("sleep") is enough.
++    "borrowed-words": ("Deadlines everywhere, stress, boss screaming, panic, skipped lunches, trembling fingers, "
++                       "clenched jaw, chewed nails, ruined weekends, cancelled dates, zero sleep."),
++    "i-dont": ("I don't shower. I don't answer texts. I didn't bathe. I won't smile. I dont care anymore. I haven't "
++               "exercised. We don't argue, we don't hug."),
++    "family-words": ("Mi abuela passed away, and I miss her tamales, her laugh, her telenovelas. Mi mama cries nightly. "
++                     "We feel so alone at Christmas."),  # "I", "we", "so" and "at" do not speak for the other language
++}
++# They hold words the English lists know: borrowed ones ("stress", "team"), look-alikes ("content") or shared ones ("me").
++OTHER_LANGUAGES = {
++    "spanish": SPANISH_TEXT,
++    "spanish-loanwords": ("Mi doctor dice que es ansiedad. Tengo miedo de ir al hospital, no puedo controlar los nervios y "
++                          "me pongo mal en el metro."),
++    "portuguese": ("Não consigo dormir, me sinto muito triste, o meu chefe grita comigo o dia todo e a minha "
++                   "família não entende nada do que eu sinto."),
++    "french": ("J'adore la musique, le cinéma, les voyages. Hier soir on a fini un projet important au bureau et je suis "
++               "très content de moi."),
++    "italian": ("Non riesco a dormire, ho sempre mal di testa, il mio capo mi urla contro e la mia famiglia non capisce "
++                "come mi sento ogni giorno."),
++    "german": ("Ich habe Stress im Job, das Team ist nett, aber der Boss will immer mehr, und am Ende bin ich nur noch "
++               "müde und leer."),
++    "dutch": ("Ik voel me alleen, mijn vrienden bellen niet meer en de stress op het werk is te veel, ik wil gewoon rust "
++              "in mijn hoofd."),
++    "tagalog": ("Ang sakit ng ulo ko, wala akong gana kumain, at ayoko nang pumasok sa opisina dahil galit na naman ang "
++                "boss ko sa akin."),
++    # Terse texts drop the everyday words; what the lists know is a borrowed word or a look-alike.
++    "spanish-doctor": ("Tengo ansiedad todo el tiempo. Cuando llego al trabajo siento presión, quiero salir corriendo, "
++                       "pienso cosas feas y duermo fatal. Ayuda, doctor."),
++    "spanish-hospital": ("Hoy fui al hospital con mi mama. Estoy preocupado porque el doctor habla raro y nadie explica "
++                         "nada claro, tengo miedo."),
++    "spanish-terse": ("Cero control, puro stress, jefe gritando, piernas temblando, manos sudando, cabeza explotando, "
++                      "ganas de llorar, noches sin dormir, nadie ayuda, todo mal."),
++    "french-stress": ("Franchement j'en peux plus, tout va mal, personne ne comprend, toujours fatigué, envie de pleurer "
++                      "chaque soir, stress total au travail."),
++    "french-terse": ("Stress permanent, boss horrible, nuits blanches, ventre noué, larmes faciles, amis absents, famille "
++                     "loin, argent rare, aucun projet, aucune envie, rien, vide."),
++    "portuguese-terse": ("Stress total, chefe gritando, cabeça doendo, noites sem dormir, vontade de chorar, ninguém "
++                         "ajuda, tudo errado, dinheiro acabando, amigos sumiram, nada presta."),
++    "italian-male": ("Dormo male, mangio poco, piango spesso, capo cattivo, amici spariti, soldi finiti, testa pesante, "
++                     "nessuno ascolta, sempre stanco, tutto inutile, niente cambia."),
++    "german-terse": ("Bin total fertig, habe Stress, schlafe schlecht, esse kaum, weine oft, niemand versteht mich, Arbeit "
++                     "nervt, Chef schreit, Kopf tut weh, keine Hoffnung mehr."),
++    "german-look-alikes": ("Kind krank, Hand gebrochen, Mann weg, Job weg, alles still, nachts wach, tagsüber leer, "
++                           "Freunde melden sich nie, keiner fragt, wozu noch aufstehen."),
++    "dutch-terse": ("Stress, slecht geslapen, hoofd doet pijn, baas schreeuwt, vrienden weg, geld op, huilen, altijd moe, "
++                    "nergens zin, niemand luistert, alles kapot, kind ziek."),
++    "dutch-help": ("Boss woedend, team kapot, weekend verpest, vriendin vertrokken, kat ziek, salaris laag, huur hoog, "
++                   "slapeloos, hartkloppingen, benauwd, duizelig, hoofdpijn, misselijk, trillend, help alsjeblieft."),
++    "tagalog-terse": ("Stress, pagod, puyat, galit boss, walang pera, walang kaibigan, laging umiiyak, masakit ulo, hindi "
++                      "makatulog, ayaw kumain, gusto lang matulog, sawa."),
++}
 +SHORT_TEXT = "I worry all the time and cannot stop thinking about it"
 +REPLY = ('{"openness": 0.5, "conscientiousness": 0.5, "extraversion": 0.5, "agreeableness": 0.5, '
 +         '"neuroticism": 0.95, "evidence": ["worry_language"]}')
@@ -255,7 +584,7 @@ index 0000000..290b774
 +
 +
 +class _Stub:
-+    """Stands for a tokenizer or a model; no case here runs it."""
++    """Stands for a tokenizer or a model; it cannot run."""
 +
 +    def eval(self) -> None:
 +        pass
@@ -377,7 +706,9 @@ index 0000000..290b774
 +    async def _detect(text: str) -> OceanScoresDTO:
 +        calls.append(text)
 +        return OceanScoresDTO(openness=1.0, conscientiousness=1.0, extraversion=1.0, agreeableness=1.0,
-+                              neuroticism=1.0, overall_confidence=0.9)
++                              neuroticism=1.0, overall_confidence=0.9,
++                              trait_scores=[TraitScoreDTO(trait=PersonalityTrait.OPENNESS, value=1.0,
++                                                          confidence_lower=0.9, confidence_upper=1.0)])
 +
 +    monkeypatch.setattr(detector._roberta, "detect", _detect)
 +    monkeypatch.setattr(RoBERTaPersonalityDetector, "is_trained", trained)
@@ -402,6 +733,107 @@ index 0000000..290b774
 +    user_id = uuid4()
 +    await asyncio.gather(*(orch.detect_personality(_request(user_id)) for _ in range(5)))
 +    assert await orch.get_profile(user_id) is None
++
++
++async def _with_weights(llm: float, liwc: float):
++    detector = await _detector(_FakeLLM(), ensemble_weights_llm=llm, ensemble_weights_liwc=liwc)
++    return await detector.assess(LONG_TEXT)
++
++
++def _markers(outcome) -> set[str]:
++    return {m for ts in outcome.scores.trait_scores for m in ts.evidence_markers}
++
++
++async def test_mvp_300_a_source_with_no_weight_gives_no_scores_markers_or_confidence() -> None:
++    liwc = await LIWCProcessor().process(LONG_TEXT)
++
++    without_llm = await _with_weights(llm=0.0, liwc=0.4)
++    assert without_llm.contributing_sources == (S.LIWC_FEATURES,)
++    assert without_llm.scores.neuroticism == pytest.approx(liwc.neuroticism)
++    assert without_llm.scores.overall_confidence == pytest.approx(liwc.overall_confidence)
++    assert _markers(without_llm) and "worry_language" not in _markers(without_llm)
++
++    without_liwc = await _with_weights(llm=0.6, liwc=0.0)
++    assert without_liwc.contributing_sources == (S.LLM_ZERO_SHOT,)
++    assert without_liwc.scores.neuroticism == pytest.approx(0.95)
++    assert without_liwc.scores.overall_confidence == pytest.approx(0.65)
++    assert _markers(without_liwc) == {"worry_language"}
++
++
++@pytest.mark.parametrize("llm,liwc", [(0.2, 0.8), (0.6, 0.4), (0.3, 0.3)])
++async def test_mvp_300_the_configured_weights_split_llm_and_liwc(llm, liwc) -> None:
++    own = await LIWCProcessor().process(LONG_TEXT)
++    from_llm, from_liwc = llm * 0.65, liwc * own.overall_confidence
++    expected = (0.95 * from_llm + own.neuroticism * from_liwc) / (from_llm + from_liwc)
++    outcome = await _with_weights(llm, liwc)
++    assert outcome.contributing_sources == (S.LIWC_FEATURES, S.LLM_ZERO_SHOT)
++    assert outcome.scores.neuroticism == pytest.approx(expected)
++
++
++@pytest.mark.parametrize("text", ["ok ok" + " " * 60, "o" + " " * 60 + "k"], ids=["padded", "gap-inside"])
++async def test_mvp_300_a_text_too_short_for_roberta_is_no_evidence(monkeypatch, text) -> None:
++    detector = await _detector(ensemble_weights_roberta=0.5)
++    detector._roberta = RoBERTaPersonalityDetector(tokenizer=_Stub(), model=_Stub())
++    detector._roberta._classification_head.load_weights([[1.0] * 8] * 5, [0.0] * 5)
++    runs: list[str] = []
++
++    async def _run(processed_text: str) -> list[float]:
++        runs.append(processed_text)
++        return [0.5] * 8
++
++    monkeypatch.setattr(detector._roberta, "_run_model", _run)
++    outcome = await detector.assess(text)
++    assert (runs, outcome.contributing_sources, outcome.scores.trait_scores) == ([], (), [])
++    assert (await detector.assess(LONG_TEXT)).contributing_sources == (S.LIWC_FEATURES, S.TEXT_ANALYSIS)
++
++
++@pytest.mark.parametrize("text", [NONSENSE_TEXT, *OTHER_LANGUAGES.values()], ids=["nonsense", *OTHER_LANGUAGES])
++async def test_mvp_305_a_text_the_liwc_lists_cannot_read_is_no_evidence(text) -> None:
++    assert (await LIWCProcessor().process(text)).trait_scores  # LIWC itself gives scores for it
++
++    outcome = await (await _detector(_FakeLLM())).assess(text)
++    assert outcome.contributing_sources == (S.LLM_ZERO_SHOT,)
++    assert outcome.scores.neuroticism == pytest.approx(0.95)
++
++    orch = _orch()
++    user_id = uuid4()
++    response = await orch.detect_personality(_request(user_id, text))
++    assert (response.confidence, response.evidence) == (pytest.approx(0.3), [])
++    assert orch._profile_store.get(user_id) is None
++
++
++@pytest.mark.parametrize("text", [LONG_TEXT, INFORMAL_TEXT, *HARD_ENGLISH.values()],
++                         ids=["plain", "informal", *HARD_ENGLISH])
++async def test_mvp_305_ordinary_english_stays_evidence(text) -> None:
++    assert (await (await _detector()).assess(text)).contributing_sources == (S.LIWC_FEATURES,)
++    with_llm = await (await _detector(_FakeLLM())).assess(text)
++    assert with_llm.contributing_sources == (S.LIWC_FEATURES, S.LLM_ZERO_SHOT)
++
++
++async def test_mvp_305_terse_english_builds_a_profile_without_the_llm() -> None:
++    liwc = await LIWCProcessor().process(ANXIOUS_TEXT)
++    orch = _orch()
++    user_id = uuid4()
++    response = await orch.detect_personality(_request(user_id, ANXIOUS_TEXT, include_evidence=True))
++    assert response.confidence == pytest.approx(liwc.overall_confidence)
++    assert "anxiety_language" in response.evidence
++    assert orch._profile_store.get(user_id).ocean_scores.neuroticism == pytest.approx(liwc.neuroticism)
++
++
++async def test_mvp_305_an_erasure_elsewhere_is_seen_once_there_is_something_to_store() -> None:
++    """A detection without evidence does not read the store, so it cannot see another process's tombstone."""
++    repo = InMemoryPersonalityRepository()
++    orch = _orch(repo)
++    user_id = uuid4()
++    await repo.delete_user_data(user_id)
++    queries = repo._stats["queries"]
++    response = await orch.detect_personality(_request(user_id))
++    assert (response.confidence, response.evidence) == (pytest.approx(0.3), [])
++    assert (repo._stats["queries"], repo._profiles) == (queries, {})
++    with pytest.raises(ProfileErasedError):
++        await orch.detect_personality(_request(user_id, LONG_TEXT))
++    with pytest.raises(ProfileErasedError):  # now this process knows
++        await orch.detect_personality(_request(user_id))
 diff --git a/services/personality_service/tests/test_mvp_304_persist_before_cache.py b/services/personality_service/tests/test_mvp_304_persist_before_cache.py
 index d879fa0..16d06f4 100644
 --- a/services/personality_service/tests/test_mvp_304_persist_before_cache.py

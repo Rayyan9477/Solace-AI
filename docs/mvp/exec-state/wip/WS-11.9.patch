@@ -1,3 +1,81 @@
+diff --git a/docs/mvp/exec-state/reports/WS-11.9-report.md b/docs/mvp/exec-state/reports/WS-11.9-report.md
+new file mode 100644
+index 0000000..61a0bff
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-11.9-report.md
+@@ -0,0 +1,72 @@
++# WS-11.9: therapy provider contract and session lifecycle
++
++Covers MVP-022 and MVP-078 (therapy). Trees `WS-11.9:base` (`18d0953b`) and `WS-11.9:head` in `snapshots.log`. No git writes. Built on the
++unreviewed WS-11.8.
++
++## What it does
++
++- One therapy session for each thread: started once, kept in the thread registry, used by every later message.
++- **A lost session is replaced once**, and the message is sent again with the same `Idempotency-Key`. Lost means 404, 409, or 200 without a text. The dead id
++  is cleared first. A second loss ends in the fallback text. Every other failure asks once and keeps the session.
++- **The provider's risk reaches `safety_flags`**, read first and from the raw answer. It survives a body that cannot be read, a failure status (`detail`, WS-15.11), a
++  failed or hanging restart, and `fallback_on_service_error` off. Over two answers of one turn the higher level stands.
++- `active_treatment` holds the session and the plan id that the provider names. It is `None` when the session is lost for good or has ended (`post_session`).
++- The history is `[{role, content}]`: the last 10 texts of user and assistant, without the current message. The start context is `{}` (D-30).
++- The provider's lowercase values parse; a new phase, modality or category no longer costs the reply. Alerts are stored and logged as codes only.
++- The provider's `degraded` codes go into the turn's `degraded`. `get_techniques` reads the list that the provider sends (it expected an object).
++- A registry call has 1 s. When the database is down, the turn uses the session id of the checkpoint, or starts a session, and still gets its reply.
++
++## Files
++
++- `services/orchestrator_service/src/agents/therapy_agent.py`
++- `services/orchestrator_service/src/agents/provider_sessions.py` (**new, not in the brief**): what WS-11.10 shares, as the controller notes ask
++- `tests/contracts/orchestrator__therapy/session_start.json`, `message.json` (new); `tests/contracts/expected_failures.yaml` (own entry, now `provider_verification`)
++- `services/orchestrator_service/tests/test_mvp_078_therapy_contract.py` (new, 88 cases)
++- `services/orchestrator_service/tests/test_agents.py`: lowercase values
++- `services/orchestrator_service/tests/test_mvp_159_agent_transport.py`: therapy starts a session first. Set-up in 4 tests; the list of keys also expects `therapy:start`
++- `services/orchestrator_service/tests/test_mvp_021_obo_headers.py`, **an assertion that changed**: therapy no longer gets the UUID of the client's session, so the
++  therapy case asserts that neither that UUID nor the client's text is in the request. The other providers keep their assertion.
++
++## RED
++
++New file on the base source: **86 failed, 1 passed** (the guard on `initial_message`). Causes: the message went to
++`/sessions/<UUID of the client's session>/message` with no start before it; `'working' is not a valid SessionPhase`, so the canned text was shown; no `safety_flags`, no
++`active_treatment`; a therapy-only HIGH gave no crisis object in `run_turn`; the contract files were missing.
++One case came after the code (a history that does not end with the current message); it pins the survivor of a mutation.
++
++## GREEN and regression
++
++@@RESULTS@@
++
++**Mutations:** 31 on a `cp -r` copy (removed): 29 killed. Of the two survivors one was code without use (removed), the other got the added case.
++
++**Against the real provider** (a script, not committed: the real therapy router, orchestrator and lexicon in this process, with a fake LLM and event publisher): a session starts,
++the second turn reuses it, a HIGH message gives HIGH flags, and after a provider restart the thread goes on in a new session. `verify_provider` passes on both contract files.
++A HIGH message that meets a lost session publishes two crisis events, as W2-readiness expects.
++
++## Rulings (proposed)
++
++The three of W2-readiness are built as written. New:
++
++1. One restart for each turn, also when the lost session was started in the same turn - the readiness text makes no exception - cost: one start and one message more.
++2. The restart has its own key (`<turn>:therapy:restart`) - a provider that honours the key would return the session it has just lost - cost: none known.
++3. When the registry names no session, the id in the checkpointed `active_treatment` is used - a database outage or a restart of a development process keeps the dialogue; the
++   provider checks the owner - cost if wrong: one refused message, then a restart.
++4. A 403 keeps the stored session - it can come from the token - cost if wrong: the thread gets the fallback text until the session is replaced by hand.
++5. An unknown phase reads as `working`, an unknown modality or category as none - none of them decides anything - cost: a new phase is not visible in the metadata.
++6. With `fallback_on_service_error` off, a turn with a provider risk still returns the fallback, because an exception would lose the risk - cost: that setting is not absolute.
++7. The provider's `degraded` codes are passed on unchanged - the hand-offs name them for this task - cost: the client sees codes such as `crisis_event_publish_failed`.
++
++## Hand-offs
++
++- **WS-11.10:** reuse `agents/provider_sessions.py`: `thread_binding`, `store_provider_session(..., diagnosis_turns=)`, `ProviderRisk("diagnosis", (<its code fields>))`,
++  `answer_body`, `conversation_history`. `unauthorized_session` must be taken out before `ProviderRisk.note`, which counts every entry as an alert.
++- **WS-15.11:** verify both files and remove the manifest entry. The seed session is `00000000-0000-4000-b000-000000000001` in `body_example`. An empty `response_text` breaks the
++  contract. The agent already reads the risk in `detail`. When its statuses are in, the rule "200 without a text is a lost session" can go.
++- **WS-15.14:** `active_treatment` holds the plan id of the response.
++- Tick in `handoffs.md`: the rows to WS-11.9 from WS-15.5, 15.6, 15.7, 10.14 and 05.10.
++
++## Not verified
++
++- No full stack, no real HTTP between two processes, no Postgres registry from this agent (the in-memory one and broken ones).
++- If the whole turn is cancelled from outside while the agent waits, a risk noted from a first answer is lost with it; the 10 s of the node end before the 20 s of the turn.
 diff --git a/services/orchestrator_service/src/agents/provider_sessions.py b/services/orchestrator_service/src/agents/provider_sessions.py
 new file mode 100644
 index 0000000..c8c7036

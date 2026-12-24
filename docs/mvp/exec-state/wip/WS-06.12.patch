@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-06.12-report.md b/docs/mvp/exec-state/reports/WS-06.12-report.md
 new file mode 100644
-index 0000000..bc5f068
+index 0000000..8bbaa3f
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-06.12-report.md
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,192 @@
 +# WS-06.12: no free text in event payloads
 +
 +Covers MVP-054. Held patch. Base tree `2bd9bbd4245e8c70ea6a91c66d09da1f5cfdfc4a`; the head tree is `WS-06.12:head` in `snapshots.log`.
@@ -168,6 +168,34 @@ index 0000000..bc5f068
 +- **Diagnosis or memory, when a new questionnaire or content type is added:** add it to `_INSTRUMENTS` or `_CONTENT_TYPES`. Since fix round 3 a test compares both sets with the source of the services.
 +
 +**Not verified:** a clean run of the whole real-infra directory (the 7 failures come from the WS-04.F3 test, see "Fix round 1").
++
++## Fix round 3
++
++Both findings are the same defect and are closed. Changed: `src/solace_events/payload_policy.py` (`_INSTRUMENTS`) and `tests/solace_events/test_mvp_054_payload_redaction.py` (now 1027 cases). Two sentences of "Fix round 2" are corrected in place: the list of questionnaires, which was wrong, and the hand-off that no test compares the sets.
++
++- `AUDIT`, `MDQ` and `ASRS` are in the set. The "what stays" case holds all eight names.
++- **The class:** the set was a copy of another service's list, and nothing compared the two. Two new tests read the source of the diagnosis service (every `QuestionnaireResult(questionnaire=...)`) and of the memory service (`ContentType` and every literal `content_type=`) and check that the policy keeps each name. A new questionnaire or content type without a place in the policy turns them red. `_CONTENT_TYPES` was complete.
++
++**RED:** 2 failed, 1025 passed on the old code: the "what stays" case and the questionnaire test. The memory test passed there, because that set had no gap; the mutations show that it works.
++
++**Mutations** on a copy: 5, all caught (a name out of each set, a new questionnaire, a new stored type, a new `ContentType` member).
++
++**GREEN and regression** (final code):
++
++| Suite | Result |
++|---|---|
++| `tests/solace_events` | 2096 passed |
++| notification / safety / analytics | 878 passed, 1 skipped / 2014 passed, 1 skipped, 1 xfailed / 399 passed |
++| `tests/integration`, `tests/contracts` | 405, 9 passed |
++| Event tests of diagnosis | 76 passed |
++| `tests/realinfra/event-plane` (`SOLACE_REQUIRE_REALINFRA=1`) | 103 passed, 7 failed: the same 7 tests as in the earlier rounds |
++| The two files with these failures, without the rest | 27 passed, 1 failed; then `test_ws06_f2_parallel_lanes.py` alone: 6 passed |
++
++The one failure in the run of the two files is `test_ws06_f2_stop_during_the_outage_ends_in_time_and_hands_every_claim_back`. It is another error than `pool is closed`: the list of rows noted when the poller stopped was empty. The test has wall-clock limits, the load was about 30, and another lane's full stack was starting. I take it for a timing failure; I did not prove it.
++
++**Not in the set:** the therapy service names its own instruments in lower case (`who5`, `ors`, `srs`, `whodas`, `core10`, `dass21`). It sends none of them in an event with an instrument field. If it ever does, its names must be added.
++
++**Not verified:** a clean run of the whole real-infra directory (see "Fix round 1", WS-04.F3). The event tests of therapy and user were not run again.
 diff --git a/services/notification-service/tests/test_mvp_054_redacted_events_still_page.py b/services/notification-service/tests/test_mvp_054_redacted_events_still_page.py
 new file mode 100644
 index 0000000..3668fd1

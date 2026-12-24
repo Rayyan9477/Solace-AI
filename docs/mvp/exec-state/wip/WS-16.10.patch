@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-16.10-report.md b/docs/mvp/exec-state/reports/WS-16.10-report.md
 new file mode 100644
-index 0000000..bb62dc6
+index 0000000..6350726
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-16.10-report.md
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,166 @@
 +# WS-16.10 report: the differential is that of the whole session, no symptom gives no diagnosis, stated timing is kept
 +
 +Covers MVP-124, MVP-125, MVP-131. Status: DONE_WITH_CONCERNS. **Held patch** (W2). Base tree `dc74ab2aa31f334854d0c6ed220cff68cb93c446`; the
@@ -138,6 +138,38 @@ index 0000000..bb62dc6
 +
 +**Limits:** if a session ends directly after two turns at once, without another turn, its record still has the differential of one of them. `/extract-symptoms` does not
 +return `named_again`; its `updated_symptoms` keeps the client's entry as it is.
++
++## Fix round 2
++
++One finding is fixed in the code, the other is closed in the way that the reviewer puts first: ruling 7 above now states the consequence, and it is handed on. Code: `service.py` only.
++Tests: `tests/test_mvp_124_working_set_differential.py` (63 cases now). WS-16.11 is unchanged.
++
++| Finding | Change |
++|---|---|
++| CRITICAL-1 (the reply has ids that the session does not hold) | After its update of the session, every turn answers with the differential that the session holds, and with its confidence (`_answer_with_held`). This covers the message that was sent twice, the catch-up turn that a newer turn overtook, and small talk that a newer turn overtook. |
++| the same class, not in the finding | When the later turn does replace the differential, a hypothesis that both turns have keeps the id of the reply that went out first (`_with_ids_of`). Before, the ids of that reply were lost. |
++| CRITICAL-2 (a statement of improvement raises the severity) | No code change. The scenario was run and is as described; its values are in ruling 7. The proposed code rule (an intensifier directly before the symptom word) would lose "I feel sad and it is unbearable" and "sad all the time", the kind of worsening that round 1 had to keep, and any other rule needs a word list for improvement, which is a clinical decision. |
++
++**RED** on the reviewed code: `4 failed, 59 passed` (two new cases, two that now also check the reply). For CRITICAL-2 there is no test, as no behaviour changed.
++
++**GREEN and regression**, one process at a time: `services/diagnosis_service/tests` 3036 passed; `tests/integration`, clinical alignment and `tests/contracts` 503 passed, 6 xfailed (as before).
++After that one test was made sharper; its file was run again: 63 passed. The bootstrap and import-root suites were not run again.
++Mutants on a copy (control green): 4 of 4 are caught. One (the ids of the alternatives) survived at first and led to the sharper test.
++
++**Hand-offs**
++
++- **Owner of the severity patterns (W5) and the clinician review (X-04, X-15):** the severity of a symptom comes from the first intensifier anywhere in the message, whatever it belongs to, and
++  "less" is not understood. This also holds for the first mention ("I'm really glad I came, I feel a bit sad" gives MODERATELY_SEVERE), which is older than this task. Since round 1 a second
++  mention can raise a known symptom in the same way (ruling 7). Decide how an improvement is recognised, and whether it may lower a severity.
++- **WS-16.7 / controller at the merge:** when `merge_concurrent_turns` takes the differential of another worker, call `_answer_with_held(session, result)` after the save in `_store_turn`; otherwise the
++  reply has the ids of the differential that was given up. `_with_ids_of` serves the opposite case there.
++
++**Limits**
++
++- The `HypothesisGeneratedEvent`s and the `reasoning_chain` of an overtaken turn still have the ids that the turn itself made. The events stay in the process (`to_kafka_event` does not map them) and
++  the chain is a trace of the turn.
++- The question and the text of an overtaken turn stay those of its own reasoning, so it can ask for something that the newer turn has answered (as before).
++- A hypothesis of the earlier reply that the later differential does not have cannot be challenged any more, as after any new differential.
 diff --git a/docs/mvp/exec-state/reports/WS-16.11-report.md b/docs/mvp/exec-state/reports/WS-16.11-report.md
 new file mode 100644
 index 0000000..363c0e1
@@ -297,7 +329,7 @@ index 4831937..2f40934 100644
  
  @dataclass
 diff --git a/services/diagnosis_service/src/domain/service.py b/services/diagnosis_service/src/domain/service.py
-index c1f5979..7a43f2a 100644
+index c1f5979..1d3da3f 100644
 --- a/services/diagnosis_service/src/domain/service.py
 +++ b/services/diagnosis_service/src/domain/service.py
 @@ -35,6 +35,7 @@ from .erasure import build_user_data_erasure
@@ -459,17 +491,29 @@ index c1f5979..7a43f2a 100644
                        "hitop_scores": differential.hitop_scores,
                        "degraded": getattr(differential, "degraded", [])}
          else:
-@@ -794,6 +832,28 @@ class DiagnosisService(ServiceBase):
+@@ -794,6 +832,40 @@ class DiagnosisService(ServiceBase):
                  ))
          return result
  
 +    @staticmethod
 +    def _with_known_ids(hypotheses: list[HypothesisDTO], previous: DifferentialDTO | None) -> list[HypothesisDTO]:
-+        """The hypotheses, each with the id that its name had before: the caller may hold it for ``/challenge``."""
++        """The hypotheses, each with the id that its name had before: the caller may hold it for ``/challenge``.
++
++        A name can stand for several hypotheses (the LLM gives a finer code than the rule). So an id goes to the one of
++        the same code first, never to two, and a hypothesis that has an id of ``previous`` already keeps it."""
 +        if previous is None or previous.primary is None:
 +            return hypotheses
-+        ids = {h.name.lower(): h.hypothesis_id for h in [*reversed(previous.alternatives), previous.primary]}
-+        return [h.model_copy(update={"hypothesis_id": ids.pop(h.name.lower(), h.hypothesis_id)}) for h in hypotheses]
++        taken = {h.hypothesis_id for h in hypotheses}
++        known = [k for k in [previous.primary, *previous.alternatives] if k.hypothesis_id not in taken]
++        ids = {k.hypothesis_id: k.hypothesis_id for k in [previous.primary, *previous.alternatives]}
++        for any_code in (False, True):
++            for h in hypotheses:
++                match = next((k for k in known if k.name.lower() == h.name.lower()
++                              and (any_code or k.dsm5_code == h.dsm5_code)), None)
++                if match is not None and h.hypothesis_id not in ids:
++                    ids[h.hypothesis_id] = match.hypothesis_id
++                    known.remove(match)
++        return [h.model_copy(update={"hypothesis_id": ids.get(h.hypothesis_id, h.hypothesis_id)}) for h in hypotheses]
 +
 +    @classmethod
 +    def _with_ids_of(cls, previous: DifferentialDTO | None, new: DifferentialDTO) -> DifferentialDTO:
@@ -488,7 +532,7 @@ index c1f5979..7a43f2a 100644
      async def _step3_challenge(self, hypotheses: list[HypothesisDTO], symptoms: list[SymptomDTO]) -> dict[str, Any]:
          """Step 3: Challenge - Devil's Advocate adversarial review."""
          if not self._settings.enable_anti_sycophancy:
-@@ -822,17 +882,22 @@ class DiagnosisService(ServiceBase):
+@@ -822,17 +894,22 @@ class DiagnosisService(ServiceBase):
      async def _step4_synthesize(self, hypotheses: list[HypothesisDTO], challenge_result: dict[str, Any],
                                   phase: DiagnosisPhase, message: str,
                                   session: SessionState | None = None,
@@ -520,7 +564,7 @@ index c1f5979..7a43f2a 100644
          next_question = self._generate_next_question(phase, differential, challenge_result)
          response = self._generate_response(phase, differential, next_question)
          return {"differential": differential, "next_question": next_question,
-@@ -893,8 +958,9 @@ class DiagnosisService(ServiceBase):
+@@ -893,8 +970,9 @@ class DiagnosisService(ServiceBase):
          return f"{response} {next_question}" if next_question else response
  
      def _determine_next_phase(self, current: DiagnosisPhase, confidence: float,
@@ -532,7 +576,7 @@ index c1f5979..7a43f2a 100644
          # Safety flags override: escalate to CRISIS immediately. Only a crisis screen gives a turn any.
          if safety_flags:
              return DiagnosisPhase.CRISIS
-@@ -904,7 +970,7 @@ class DiagnosisService(ServiceBase):
+@@ -904,7 +982,7 @@ class DiagnosisService(ServiceBase):
          # No confidence leads out of CRISIS: only the crisis watch ends it, and it did so before the turn if it was over.
          if current == DiagnosisPhase.CRISIS:
              return DiagnosisPhase.CRISIS
@@ -541,7 +585,7 @@ index c1f5979..7a43f2a 100644
              return phases[idx + 1]
          return current
  
-@@ -950,11 +1016,17 @@ class DiagnosisService(ServiceBase):
+@@ -950,11 +1028,17 @@ class DiagnosisService(ServiceBase):
                  session.messages.append({"role": "user", "content": message})
              if result.response_text:
                  session.messages.append({"role": "assistant", "content": result.response_text})
@@ -564,7 +608,7 @@ index c1f5979..7a43f2a 100644
              session.reasoning_history.extend(result.reasoning_chain)
              session.safety_flags.extend(result.safety_flags)
              return session
-@@ -1056,8 +1128,11 @@ class DiagnosisService(ServiceBase):
+@@ -1056,8 +1140,11 @@ class DiagnosisService(ServiceBase):
          duration = datetime.now(timezone.utc) - session.started_at
          summary = self._generate_session_summary(session) if generate_summary else None
          self._store_session_history(user_id, session)
@@ -577,7 +621,7 @@ index c1f5979..7a43f2a 100644
              try:
                  from .entities import DiagnosisRecordEntity
                  primary = session.differential.primary if session.differential else None
-@@ -1081,7 +1156,7 @@ class DiagnosisService(ServiceBase):
+@@ -1081,7 +1168,7 @@ class DiagnosisService(ServiceBase):
                  logger.error("session_record_persist_failed", session_id=str(session_id), error=str(e))
                  raise
          # Dispatch diagnosis recorded event (C-14)
@@ -807,10 +851,10 @@ index 4375d9e..db64948 100644
  @pytest.mark.asyncio
 diff --git a/services/diagnosis_service/tests/test_mvp_124_working_set_differential.py b/services/diagnosis_service/tests/test_mvp_124_working_set_differential.py
 new file mode 100644
-index 0000000..cf08e6f
+index 0000000..60c8b47
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_124_working_set_differential.py
-@@ -0,0 +1,637 @@
+@@ -0,0 +1,693 @@
 +"""MVP-124 / MVP-125 / MVP-131: the differential reflects the whole session, empty input is not a diagnosis, stated timing is kept."""
 +from __future__ import annotations
 +
@@ -908,8 +952,17 @@ index 0000000..cf08e6f
 +    return HypothesisDTO(hypothesis_id=uuid4(), name=name, confidence=confidence, criteria_met=["depressed_mood"])
 +
 +
++def _coded(code: str, confidence: str) -> HypothesisDTO:
++    return _hypothesis("Synthetic", confidence).model_copy(update={"dsm5_code": code})
++
++
 +def _ids(differential) -> dict[str, Any]:
 +    return {h.name: h.hypothesis_id for h in [differential.primary, *differential.alternatives]}
++
++
++def _of_name(name: str, differential) -> dict[str, Any]:
++    """The ids of the hypotheses of one name by their code, in the order of the differential."""
++    return {h.dsm5_code: h.hypothesis_id for h in [differential.primary, *differential.alternatives] if h.name == name}
 +
 +
 +# --- 1. the differential is that of the whole session -------------------------------------------------------
@@ -1000,6 +1053,41 @@ index 0000000..cf08e6f
 +    first = (await _turn(svc, uid, sid, "depressed_mood")).differential.primary
 +    second = (await _turn(svc, uid, sid, "sleep_disturbance")).differential
 +    assert second.primary.hypothesis_id == first.hypothesis_id != second.alternatives[0].hypothesis_id
++
++
++@pytest.mark.asyncio
++async def test_mvp_124_hypotheses_of_one_name_keep_their_ids_when_calibration_reverses_them() -> None:
++    """The LLM gives a disorder under a finer code than the rule, so one name can stand for two hypotheses."""
++    name = "Major Depressive Disorder"
++    llm = _LLM({"hypotheses": [{"name": name, "dsm5_code": "F32.1", "confidence": 0.7, "criteria_met": ["depressed_mood"]}]})
++    dispatcher = CapturingDispatcher()
++    svc, uid, sid = await _svc_and_session(
++        dispatcher=dispatcher, generator=DifferentialGenerator(DifferentialSettings(), llm_client=llm))
++    first = _of_name(name, (await _turn(svc, uid, sid, "I feel sad")).differential)
++    assert list(first) == ["F32.1"]
++    dispatcher.events.clear()
++    reply = (await _turn(svc, uid, sid, "I can't sleep and I have no energy")).differential
++    second = _of_name(name, reply)
++    events = {e.dsm5_code: e.hypothesis_id for e in dispatcher.events
++              if isinstance(e, HypothesisGeneratedEvent) and e.hypothesis_name == name}
++    assert (list(events), list(second)) == (["F32", "F32.1"], ["F32.1", "F32"])  # the order is reversed
++    assert second == events and second["F32"] != second["F32.1"] == first["F32.1"]
++    assert svc._active_sessions[sid].differential == reply
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("code", "keeps"), [("X2", "X2"), ("X3", "X1")])
++async def test_mvp_124_one_of_two_hypotheses_of_one_name_keeps_one_id(code, keeps) -> None:
++    """That of its code, or else that of the first one. The event and the reply have the same."""
++    generator = _Generator(DifferentialResult(hypotheses=[_coded("X1", "0.6"), _coded("X2", "0.5")]),
++                           DifferentialResult(hypotheses=[_coded(code, "0.6")]))
++    dispatcher = CapturingDispatcher()
++    svc, uid, sid = await _svc_and_session(dispatcher=dispatcher, extractor=_Extractor(), generator=generator)
++    first = _of_name("Synthetic", (await _turn(svc, uid, sid, "depressed_mood")).differential)
++    assert list(first) == ["X1", "X2"]
++    second = (await _turn(svc, uid, sid, "sleep_disturbance")).differential.primary
++    [*_, event] = [e for e in dispatcher.events if isinstance(e, HypothesisGeneratedEvent)]
++    assert second.hypothesis_id == event.hypothesis_id == first[keeps]
 +
 +
 +@pytest.mark.asyncio
@@ -1208,14 +1296,26 @@ index 0000000..cf08e6f
 +@pytest.mark.asyncio
 +async def test_mvp_124_a_hypothesis_of_two_turns_at_once_has_one_id() -> None:
 +    """The later turn replaces the differential of the other, whose reply the caller holds already."""
-+    generator = _Generator()
-+    svc, uid, sid = await _svc_and_session(generator=generator)
-+    late, first = await _two_turns_at_once(svc, uid, sid, generator, "I can't sleep", "I feel sad")
++    generator = _Generator(*(DifferentialResult(hypotheses=[_hypothesis(n) for n in ("Synthetic", "Other", own)])
++                             for own in ("First", "Late")))
++    svc, uid, sid = await _svc_and_session(extractor=_Extractor(), generator=generator)
++    late, first = await _two_turns_at_once(svc, uid, sid, generator, "sleep_disturbance", "depressed_mood")
 +    stored = svc._active_sessions[sid].differential
-+    assert stored == late.differential != first.differential
++    assert stored == late.differential
 +    known, ids = _ids(first.differential), _ids(stored)
-+    shared = known.keys() & ids.keys()
-+    assert shared and all(known[name] == ids[name] for name in shared)
++    assert (known.keys(), ids.keys()) == ({"Synthetic", "Other", "First"}, {"Synthetic", "Other", "Late"})
++    assert all(known[name] == ids[name] for name in ("Synthetic", "Other"))
++
++
++@pytest.mark.asyncio
++async def test_mvp_124_hypotheses_of_one_name_of_two_turns_at_once_keep_the_ids_of_the_first_reply() -> None:
++    generator = _Generator(DifferentialResult(hypotheses=[_coded("X2", "0.6"), _coded("X1", "0.3")]),
++                           DifferentialResult(hypotheses=[_coded("X1", "0.6"), _coded("X2", "0.3")]))
++    svc, uid, sid = await _svc_and_session(extractor=_Extractor(), generator=generator)
++    late, first = await _two_turns_at_once(svc, uid, sid, generator, "sleep_disturbance", "depressed_mood")
++    known, ids = _of_name("Synthetic", first.differential), _of_name("Synthetic", late.differential)
++    assert len(set(ids.values())) == 2 and known == ids
++    assert svc._active_sessions[sid].differential == late.differential
 +
 +
 +@pytest.mark.asyncio

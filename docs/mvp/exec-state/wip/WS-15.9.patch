@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-15.9-report.md b/docs/mvp/exec-state/reports/WS-15.9-report.md
 new file mode 100644
-index 0000000..d5aa049
+index 0000000..13cdf0d
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-15.9-report.md
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,162 @@
 +# WS-15.9 report: durable treatment plans, CAS rebase on a missing key, risk recorded at session end (MVP-190, MVP-192, MVP-196)
 +
 +Base tree `cc01790cf70d02a87d3f40792a8ae97a0e00d410`; the head tree is `WS-15.9:head` in `snapshots.log`. Status: DONE_WITH_CONCERNS (see Concerns).
@@ -150,10 +150,11 @@ index 0000000..d5aa049
 +| MINOR-2 | `_running_removals` counts the removals of a session that run. The session is open again only when the last one has failed; `_removed_sessions` holds completed removals only. A running removal can no longer lose its mark to the limit of 4096 either. |
 +| same class | (a) A turn whose write overlapped the removal deletes that write again. When the removal failed in the meantime, it now stores the session once more (`_save_unless_removed`); before, its delete could reach Redis last. (b) A message that reads the session after a restart, while a removal starts, worked on a copy that nobody else knew. It now uses the cached session, or caches its copy until the removal is complete. |
 +
-+- **RED** (code of `WS-15.9:fix2-head`): 34 failed, 10 passed. Causes: risk NONE or no key for a second client, record NONE, the key back in Redis after a successful removal, a running mark lost to the limit. One of the 34 (`..._never_brings_an_erased_session_back[end]`)
-+  failed for a set-up mistake of mine and passes on the old code: it is a guard. Case (b) had its own RED: 6 failed, 2 passed.
++- **RED** (the final test file on the `service.py` of `WS-15.9:fix2-head`): 42 failed, 13 passed. Causes: risk NONE or no key for a second client, record NONE, the key back in Redis after a successful removal, a running mark lost to the limit.
++  The 13 that passed are guards: nothing comes back after an erasure (2), the time bound (1; its RED is the mutations `write-back-unbounded` and `correction-unbounded`), the second of two removals fails (8), a delete that succeeds (2).
 +- **GREEN:** 55 passed. **Mutations** on a copy: 15. 13 were caught at once; 2 survived (`correction-not-on-cancel`, `stale-copy`), the tests were extended and both are caught now. The unmutated control was green before and after.
-+- **Regression:** @@REG@@
++- **Regression:** therapy suite 1000 passed, 1 xfailed (old), 1 failed (`test_danger_to_others_is_flagged`, known); tests/contracts and tests/integration/test_therapy_flow.py 18 passed;
++  tests/realinfra/therapy-service (Docker) 33 passed; therapy conformance cases 2 passed. ruff: the new file is clean, nothing new in `service.py`.
 +
 +**Rulings (proposed)**
 +1. A removal that fails writes the session back also when Redis had already deleted it - the caller was told that the removal failed, and the retry can reach another worker - cost if wrong: a key until the retry or its TTL; the counter `session_count:<user>`, which no service code reads, goes up by one.

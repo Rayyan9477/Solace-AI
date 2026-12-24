@@ -353,7 +353,7 @@ index abd5464..e9703fd 100644
  
      async def change_password(
 diff --git a/services/user-service/src/infrastructure/postgres_repository.py b/services/user-service/src/infrastructure/postgres_repository.py
-index 9a41a42..cdfd0a4 100644
+index 9a41a42..18374ba 100644
 --- a/services/user-service/src/infrastructure/postgres_repository.py
 +++ b/services/user-service/src/infrastructure/postgres_repository.py
 @@ -44,7 +44,7 @@ from solace_infrastructure.database import ConnectionPoolManager
@@ -365,29 +365,36 @@ index 9a41a42..cdfd0a4 100644
  from ..domain.value_objects import (
      AccountStatus,
      ClinicianContact,
-@@ -1062,6 +1062,21 @@ LATE_ROWS_SQL = {
+@@ -1062,6 +1062,28 @@ LATE_ROWS_SQL = {
  }
  
  
 +# No ``user.deleted`` of the user is still to be sent, or was sent less than $1 ago. One that the broker refuses is FAILED
 +# after some minutes, and the reaper sends it again from its dead letter for as long as that is unresolved.
++# The service writes published_at and next_retry_at by its own clock. A time that is too far ahead of the database's comes
++# from a clock that was wrong, and holds nothing up: 5 minutes of difference are allowed, and a dead letter also waits
++# for up to an hour between two tries.
 +_LAST_EVENT_SENT_SQL = """
 +    NOT EXISTS (
 +        SELECT 1 FROM public.event_outbox AS event
 +        WHERE event.aggregate_id = request.user_id AND event.event_type = 'user.deleted'
 +          AND event.source_service = 'user-service'
-+          AND (event.status IN ('PENDING', 'PUBLISHING') OR event.published_at > now() - $1::interval))
++          AND (event.status = 'PUBLISHING'
++               OR (event.status = 'PENDING' AND COALESCE(event.next_retry_at, now()) <= now() + interval '5 minutes')
++               OR (event.published_at > now() - $1::interval
++                   AND event.published_at <= now() + interval '5 minutes')))
 +    AND NOT EXISTS (
 +        SELECT 1 FROM public.event_dead_letter AS letter
 +        WHERE letter.user_id = request.user_id AND letter.event_type = 'user.deleted'
-+          AND letter.consumer_group = 'outbox:user-service' AND NOT letter.resolved)
++          AND letter.consumer_group = 'outbox:user-service' AND NOT letter.resolved
++          AND COALESCE(letter.next_retry_at, now()) <= now() + interval '65 minutes')
 +"""
 +
 +
  class PostgresErasureRequestRepository(ErasureRequestRepository):
      """PostgreSQL implementation of the erasure request repository.
  
-@@ -1147,6 +1162,35 @@ class PostgresErasureRequestRepository(ErasureRequestRepository):
+@@ -1147,6 +1169,35 @@ class PostgresErasureRequestRepository(ErasureRequestRepository):
          async with self._transaction() as conn:
              return await self._read(conn, request_id)
  
@@ -1082,10 +1089,10 @@ index 0000000..4877004
 +        assert getattr(config.ErasureRepeatConfig(), name.lower()) == int(value)
 diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f3_repeated_erasure_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f3_repeated_erasure_pg.py
 new file mode 100644
-index 0000000..b0e0a0a
+index 0000000..f28ec26
 --- /dev/null
 +++ b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f3_repeated_erasure_pg.py
-@@ -0,0 +1,381 @@
+@@ -0,0 +1,405 @@
 +"""WS-14.F3 on Postgres: a repeat and its count commit together, and what was stored after an erasure goes with it."""
 +from __future__ import annotations
 +
@@ -1224,25 +1231,31 @@ index 0000000..b0e0a0a
 +
 +
 +async def _set_event(conn, uid, state: str) -> None:
-+    """Put the user's sent user.deleted into another state, so that no poller or reaper changes it in this test."""
-+    status = state.split()[0]
++    """Put the user's sent user.deleted into another state. Its next try is later, so no poller or reaper changes it,
++    except one "without a time", which is due at once."""
++    status, days_ahead = state.split()[0], timedelta(days=2 if "2 days" in state else 0)
++    if "without a time" in state:
++        days_ahead = None
 +    await conn.execute(
-+        "UPDATE event_outbox SET status = $2::text, published_at = NULL, next_retry_at = now() + interval '1 day', "
-+        "claimed_at = CASE WHEN $2::text = 'PUBLISHING' THEN now() END WHERE aggregate_id = $1", uid, status)
++        "UPDATE event_outbox SET status = $2::text, published_at = NULL, "
++        "next_retry_at = now() + interval '4 minutes' + $3::interval, "
++        "claimed_at = CASE WHEN $2::text = 'PUBLISHING' THEN now() END WHERE aggregate_id = $1", uid, status, days_ahead)
 +    if "dead letter" in state:
 +        resolved = "unresolved" not in state
 +        await conn.execute(
 +            "INSERT INTO event_dead_letter (id, consumer_group, original_topic, dlq_topic, original_event, event_type, "
 +            "event_id, user_id, error_message, error_type, next_retry_at, resolved, resolved_at) "
 +            "SELECT $2, 'outbox:user-service', topic, 'dlq', event_payload, event_type, event_id, aggregate_id, 'x', "
-+            "'x', now() + interval '1 day', $3, CASE WHEN $3 THEN now() END FROM event_outbox WHERE aggregate_id = $1",
-+            uid, uuid4(), resolved)
++            "'x', now() + interval '1 hour' + $4::interval, $3, CASE WHEN $3 THEN now() END FROM event_outbox "
++            "WHERE aggregate_id = $1", uid, uuid4(), resolved, days_ahead)
 +
 +
-+# After ten refused sends, some minutes, the row is FAILED; the reaper sends the event again from its dead letter.
++# After ten refused sends, some minutes, the row is FAILED; the reaper sends the event again from its dead letter. The
++# next try is at most 30 s away for a row and 1 h for a dead letter: 2 days come from a service clock that was ahead.
 +@pytest.mark.parametrize(("state", "repeated"), [
 +    ("PENDING", 0), ("PUBLISHING", 0), ("FAILED with an unresolved dead letter", 0),
-+    ("FAILED with a resolved dead letter", 1), ("FAILED", 1)])
++    ("FAILED with a resolved dead letter", 1), ("FAILED", 1),
++    ("PENDING for 2 days", 1), ("FAILED with an unresolved dead letter for 2 days", 1)])
 +async def test_ws14_f3_a_repeat_waits_for_an_event_that_will_still_be_sent(
 +        svc, superuser_conn, state, repeated) -> None:
 +    uid, request_id = await _erased(svc)
@@ -1252,15 +1265,33 @@ index 0000000..b0e0a0a
 +    assert (await _request(superuser_conn, request_id))["repeat_count"] == repeated
 +
 +
-+@pytest.mark.parametrize("state", ["PENDING", "FAILED with an unresolved dead letter", "just sent"])
++@pytest.mark.parametrize("ahead", [timedelta(hours=3), timedelta(days=2), timedelta(days=365)])
++async def test_ws14_f3_a_service_clock_that_was_ahead_does_not_hold_the_repeats_up(svc, superuser_conn, ahead) -> None:
++    """The service writes published_at by its own clock, and the clock is right again when the repeats are due."""
++    uid, request_id = await _erased(svc)
++    await _sent(superuser_conn, request_id)
++    await superuser_conn.execute(
++        "UPDATE event_outbox SET published_at = published_at + $2 WHERE aggregate_id = $1", uid, ahead)
++    counts = []
++    for hours in (0.98, 1.02, 1.1, 22.98, 23.02, 24):
++        await _requested(superuser_conn, request_id, hours=hours)
++        counts.append(await svc.repeat_due_erasures(DELAYS))
++    assert counts == [0, 1, 0, 0, 1, 0] and len(await _published(superuser_conn, uid)) == 3
++
++
++@pytest.mark.parametrize("state", ["PENDING", "FAILED with an unresolved dead letter", "PENDING without a time",
++                                   "FAILED with an unresolved dead letter without a time", "just sent",
++                                   "just sent by a clock 4 minutes ahead"])
 +async def test_ws14_f3_a_worker_that_read_the_request_earlier_does_not_send_the_next_repeat_at_once(
 +        us, svc, superuser_conn, state) -> None:
 +    """The count is right and the repeat was due when it was read, but not any more when it is recorded."""
 +    uid, request_id = await _erased(svc)
 +    await _requested(superuser_conn, request_id, hours=72)
++    await shutdown_service_event_plane("user-service")  # so that nobody sends an event that is due at once
 +    repeat = us.mod("domain.erasure").ErasureRepeat(request_id, uid, "admin_request", 0)
-+    if state == "just sent":
-+        await superuser_conn.execute("UPDATE event_outbox SET published_at = now() WHERE aggregate_id = $1", uid)
++    if state.startswith("just sent"):
++        await superuser_conn.execute("UPDATE event_outbox SET published_at = now() + $2 WHERE aggregate_id = $1", uid,
++                                     timedelta(minutes=4 if "ahead" in state else 0))
 +    else:
 +        await _set_event(superuser_conn, uid, state)
 +    published = []

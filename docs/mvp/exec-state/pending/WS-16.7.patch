@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-16.7-report.md b/docs/mvp/exec-state/reports/WS-16.7-report.md
 new file mode 100644
-index 0000000..e3a87df
+index 0000000..9bccc0c
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-16.7-report.md
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,184 @@
 +# WS-16.7 report: ownership errors are 403/404, state and challenge read through Redis, persistence never fails a turn
 +
 +Covers MVP-258 and the diagnosis half of MVP-192. Status: DONE_WITH_CONCERNS. **Held patch** (W2). Base tree
@@ -143,6 +143,51 @@ index 0000000..e3a87df
 +  The version must be set after the commit, and a newer copy must go into the cached object.
 +- **WS-16.9:** the codec must keep `incarnation` readable next to `version`: `try_save_session` compares both before it decodes the session.
 +- **WS-16.13:** unchanged; the end or erasure on **another** worker is still open.
++
++## Fix round 2
++
++Both findings are closed; none is disputed. Start tree `b838a308e708f740279b68d3aa8ccdce161b198f`, head: the last `WS-16.7:fix2-head` line of the log.
++This section replaces what fix round 1 says about `incarnation` (ruling 10 and its hand-offs).
++
++| Finding | Fix |
++|---|---|
++| CRITICAL-1 (Redis comes back with an older copy of the key) | `SessionState.write_id` replaces `incarnation`: a new random id with **every** commit. The CAS compares the version and the id. A read takes over the copy of any other write (`is_other_write`) |
++| CRITICAL-2 (turns stored twice) | `_joined_turns` matches whole turns wherever they stand in the stored list, each stored turn once. It replaces `_unstored` and `_joined`, which assumed that the lists only grow |
++
++Needed because a stored copy of another write can now also be an **older** one:
++
++- An older copy does not throw the dialogue phase or the differential back. Its flags and its watch are still merged.
++- A read that is older than a write of this worker is repeated (`_load_session`, next to the check of the deletions).
++- Two workers' turns with the same words and the same reply count as one message pair, but the steps and symptoms of both stay.
++
++**RED** on the start tree: 7 failures for the right reason - the crisis behind a version that was reached again 3 (turn, read, write), the older copy 1 (its
++flags were not taken over), three workers 2, a turn stored further down 1. The case of the same words and steps failed on the first version of this fix.
++Three guards have only mutants as RED: the read that is older than an own write (its first RED was a wrong assertion of the test, corrected), a repeated turn,
++and blobs without a write id.
++
++**Mutants** on a copy (control green): 13 of 14 are caught. The survivor, `write_id` not put back after a failed write (`_persist_session`), changes nothing
++that can be seen: a pair of version and id that fits no stored copy only leads to one more merge.
++
++| Suite after the fix | Result |
++|---|---|
++| `services/diagnosis_service/tests` (the new file has 108 cases) | 3081 passed |
++| vignette, event flow, `tests/contracts` | 118 passed, 6 xfailed (the entries of WS-05.10) |
++| `tests/bootstrap/test_service_conformance.py`; `tests/build`: import roots and lint | 39 passed |
++
++**Rulings:**
++12. Turns are matched by their content, not by an id - the client may set the turn id, and a client that always sends the same one would lose turns - cost
++    if wrong: when two workers store a turn with the same words and the same reply, the history has that pair once. No flag, watch, step or symptom is lost.
++
++**Hand-offs:**
++- **WS-16.9:** the codec must keep `write_id` (not `incarnation`) readable next to `version`: `try_save_session` compares both before it decodes the session. If
++  the 50-message limit cuts the front of the stored list, a copy with the older turns appends **those** again at the end (no longer the whole list): adapt
++  `_joined_turns` with the cap.
++- **WS-15.9 (therapy):** take the id per write, not per key; a read must then cope with a stored copy that is older than the one in memory.
++
++**Still open:**
++- What Redis has lost comes back only from a worker that still has it in memory. If that worker has restarted, a lost crisis watch is gone; the page was sent.
++- The reply that is corrected after a merge (see "Not verified"): a worker that reads the session between the merge and the correction, and reads it again
++  later, has that turn twice, once with each reply.
 diff --git a/services/diagnosis_service/src/api.py b/services/diagnosis_service/src/api.py
 index dbdc558..6011e34 100644
 --- a/services/diagnosis_service/src/api.py

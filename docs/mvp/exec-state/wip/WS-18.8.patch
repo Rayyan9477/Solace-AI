@@ -1,0 +1,635 @@
+diff --git a/services/personality_service/src/api.py b/services/personality_service/src/api.py
+index 135501b..662ba96 100644
+--- a/services/personality_service/src/api.py
++++ b/services/personality_service/src/api.py
+@@ -28,7 +28,9 @@ from solace_security.middleware import (
+     AuthenticatedService,
+     get_current_user,
+     get_current_service,
++    require_service_permission,
+ )
++from solace_security.service_auth import ServicePermission
+ from solace_security import Role, audit_runtime
+ from solace_common.request_context import reset_current_user_id, set_current_user_id
+ 
+@@ -114,7 +116,23 @@ async def _audit_service_access(
+ 
+ _AUDIT_SERVICE = Depends(_audit_service_access)
+ _AUDIT_USER_PATH = Depends(audit_runtime.audit_phi_access("personality", subject=_path_subject))
+-_AUDIT_USER_BODY = Depends(audit_runtime.audit_phi_access("personality", subject=_body_subject))
++
++# WS-18.8: the permissions come from the matrix of solace_security, never from the caller's token.
++_READER = Depends(require_service_permission(ServicePermission.READ_PERSONALITY.value))
++_WRITER = Depends(require_service_permission(ServicePermission.WRITE_PERSONALITY.value))
++
++
++def _require_acting_user(service: AuthenticatedService | None, user_id: UUID) -> None:
++    """Refuse an on-behalf-of call for another person than the one it acts for (D-03).
++
++    A call that acts for nobody is a service's own: its permission is enough. ``None`` is a direct call of a handler.
++    """
++    on_behalf_of = getattr(service, "on_behalf_of", None)
++    if on_behalf_of is not None and on_behalf_of != str(user_id):
++        raise HTTPException(
++            status_code=status.HTTP_403_FORBIDDEN,
++            detail="user_id does not match the acting user",
++        )
+ 
+ 
+ def _store_unavailable() -> HTTPException:
+@@ -137,6 +155,7 @@ def _user_erased() -> HTTPException:
+     status_code=status.HTTP_200_OK,
+     responses={
+         400: {"model": ErrorResponse, "description": "Invalid request"},
++        403: {"model": ErrorResponse, "description": "Not permitted, or not the acting user"},
+         410: {"model": ErrorResponse, "description": "User data has been erased"},
+         422: {"model": ErrorResponse, "description": "Validation error"},
+         503: {"model": ErrorResponse, "description": "Service unavailable"},
+@@ -147,10 +166,11 @@ def _user_erased() -> HTTPException:
+ async def detect_personality(
+     request: DetectPersonalityRequest,
+     orchestrator: OrchestratorDep,
+-    service: AuthenticatedService = Depends(get_current_service),
++    service: AuthenticatedService = _WRITER,
+ ) -> DetectPersonalityResponse:
+     """Detect personality traits from user text."""
+     _requested_subject.set(str(request.user_id))
++    _require_acting_user(service, request.user_id)
+     logger.info("personality_detection_request", user_id=str(request.user_id), text_length=len(request.text))
+     # C.2 RLS: this is a service-to-service call (get_current_service sets no user
+     # GUC), but it reads/writes personality_* rows scoped to request.user_id. Publish
+@@ -182,6 +202,7 @@ async def detect_personality(
+     response_model=GetStyleResponse,
+     status_code=status.HTTP_200_OK,
+     responses={
++        403: {"model": ErrorResponse, "description": "Not permitted, or not the acting user"},
+         404: {"model": ErrorResponse, "description": "Profile not found"},
+         503: {"model": ErrorResponse, "description": "Service unavailable"},
+     },
+@@ -191,10 +212,11 @@ async def detect_personality(
+ async def get_style(
+     request: GetStyleRequest,
+     orchestrator: OrchestratorDep,
+-    service: AuthenticatedService = Depends(get_current_service),
++    service: AuthenticatedService = _READER,
+ ) -> GetStyleResponse:
+     """Get style parameters for user."""
+     _requested_subject.set(str(request.user_id))
++    _require_acting_user(service, request.user_id)
+     logger.info("style_request", user_id=str(request.user_id))
+     # C.2 RLS: set the per-user GUC so RLS admits this user's personality rows
+     # (SELECT is filtered by the same policy as writes).
+@@ -219,6 +241,7 @@ async def get_style(
+     status_code=status.HTTP_200_OK,
+     responses={
+         400: {"model": ErrorResponse, "description": "Invalid request"},
++        403: {"model": ErrorResponse, "description": "Not permitted, or not the acting user"},
+         503: {"model": ErrorResponse, "description": "Service unavailable"},
+     },
+     summary="Adapt response to personality",
+@@ -227,10 +250,11 @@ async def get_style(
+ async def adapt_response(
+     request: AdaptResponseRequest,
+     orchestrator: OrchestratorDep,
+-    service: AuthenticatedService = Depends(get_current_service),
++    service: AuthenticatedService = _READER,
+ ) -> AdaptResponseResponse:
+     """Adapt response content to user personality."""
+     _requested_subject.set(str(request.user_id))
++    _require_acting_user(service, request.user_id)
+     logger.info("adapt_request", user_id=str(request.user_id), base_length=len(request.base_response))
+     # C.2 RLS: set the per-user GUC so RLS admits this user's personality rows.
+     # P2-7: reset the request-scoped GUC in finally (see /detect).
+@@ -289,11 +313,12 @@ async def get_profile(
+ 
+ @router.post(
+     "/profile/update",
+-    dependencies=[_AUDIT_USER_BODY],
++    dependencies=[_AUDIT_SERVICE],
+     response_model=UpdateProfileResponse,
+     status_code=status.HTTP_200_OK,
+     responses={
+         400: {"model": ErrorResponse, "description": "Invalid request"},
++        403: {"model": ErrorResponse, "description": "Not permitted, or not the acting user"},
+         410: {"model": ErrorResponse, "description": "User data has been erased"},
+         503: {"model": ErrorResponse, "description": "Service unavailable"},
+     },
+@@ -303,17 +328,14 @@ async def get_profile(
+ async def update_profile(
+     request: UpdateProfileRequest,
+     orchestrator: OrchestratorDep,
+-    current_user: AuthenticatedUser = Depends(get_current_user),
++    service: AuthenticatedService = _WRITER,
+ ) -> UpdateProfileResponse:
+     """Update user personality profile."""
+     _requested_subject.set(str(request.user_id))
++    _require_acting_user(service, request.user_id)
+     logger.info("profile_update_request", user_id=str(request.user_id), source=request.source.value)
+-    # Enforce ownership: user can only update their own profile
+-    if str(request.user_id) != str(current_user.user_id):
+-        raise HTTPException(
+-            status_code=status.HTTP_403_FORBIDDEN,
+-            detail="Cannot update another user's profile",
+-        )
++    # C.2 RLS: set the per-user GUC so RLS shows and accepts this user's row; reset in finally (see /detect).
++    token = set_current_user_id(str(request.user_id))
+     try:
+         current_profile = await orchestrator.get_profile(request.user_id)
+         previous_version = current_profile.version if current_profile else 0
+@@ -331,6 +353,8 @@ async def update_profile(
+         raise _user_erased() from None
+     except ProfilePersistenceError:
+         raise _store_unavailable() from None
++    finally:
++        reset_current_user_id(token)
+     changed_traits = []
+     if current_profile and updated_profile:
+         for trait in updated_profile.dominant_traits:
+@@ -401,11 +425,11 @@ async def delete_user_data(
+ )
+ async def get_status(
+     orchestrator: OrchestratorDep,
+-    _service: AuthenticatedService = Depends(get_current_service),
++    _service: AuthenticatedService = _READER,
+ ) -> dict:
+     """Get service status and statistics.
+ 
+-    REV-09: gated behind service auth (no unauthenticated operational leak).
++    REV-09: gated behind a service permission (no unauthenticated operational leak).
+     """
+     return await orchestrator.get_status()
+ 
+diff --git a/services/personality_service/src/domain/service.py b/services/personality_service/src/domain/service.py
+index 4cb892a..bd8a52b 100644
+--- a/services/personality_service/src/domain/service.py
++++ b/services/personality_service/src/domain/service.py
+@@ -384,13 +384,17 @@ class PersonalityOrchestrator(ServiceBase):
+         return await self.get_profile(user_id)
+ 
+     async def get_style(self, request: GetStyleRequest) -> GetStyleResponse:
+-        """Get communication style parameters for user."""
++        """Get communication style parameters for user.
++
++        ``custom_params["confidence"]`` repeats ``profile_confidence``: the orchestrator keeps the style of a
++        thread and reads there whether it may use it again (WS-18.8). Only the answer has it, not the profile.
++        """
+         self._request_count += 1
+         profile = await self._get_cached_profile(request.user_id)
+         if not profile or not profile.ocean_scores:
+             return GetStyleResponse(
+                 user_id=request.user_id,
+-                style_parameters=StyleParametersDTO(),
++                style_parameters=StyleParametersDTO(custom_params={"confidence": 0.0}),
+                 recommendations=["Insufficient personality data - using default style"],
+                 profile_confidence=0.0,
+             )
+@@ -401,11 +405,12 @@ class PersonalityOrchestrator(ServiceBase):
+                 if self._profile_store.get(request.user_id) is profile:
+                     await self._cache_profile(replace(profile, style_parameters=style))
+         logger.info("style_retrieved", user_id=str(request.user_id), style_type=style.style_type.value)
++        confidence = profile.ocean_scores.overall_confidence
+         return GetStyleResponse(
+             user_id=request.user_id,
+-            style_parameters=style,
++            style_parameters=style.model_copy(update={"custom_params": {**style.custom_params, "confidence": confidence}}),
+             recommendations=recommendations,
+-            profile_confidence=profile.ocean_scores.overall_confidence,
++            profile_confidence=confidence,
+         )
+ 
+     async def adapt_response(self, request: AdaptResponseRequest) -> AdaptResponseResponse:
+diff --git a/services/personality_service/tests/test_api.py b/services/personality_service/tests/test_api.py
+index cd11b4d..d51cdb3 100644
+--- a/services/personality_service/tests/test_api.py
++++ b/services/personality_service/tests/test_api.py
+@@ -46,7 +46,7 @@ def app(mock_orchestrator: MagicMock):
+         user_id=TEST_USER_ID, token_type=TokenType.ACCESS, roles=["user"],
+     )
+     test_app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(
+-        service_name="test-service", permissions=["personality:read", "personality:write"],
++        service_name="test-service", permissions=["service:read:personality", "service:write:personality"],
+     )
+     return test_app
+ 
+@@ -245,7 +245,8 @@ class TestErrorHandling:
+         test_app = FastAPI()
+         test_app.include_router(router, prefix="/api/v1/personality")
+         # A caller is authenticated before anything else is looked at (the access audit is first).
+-        test_app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(service_name="test-service")
++        test_app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(
++            service_name="test-service", permissions=["service:write:personality"])
+         client = TestClient(test_app, raise_server_exceptions=False)
+         response = client.post(
+             "/api/v1/personality/detect",
+diff --git a/services/personality_service/tests/test_mvp_022_contract_orchestrator_personality.py b/services/personality_service/tests/test_mvp_022_contract_orchestrator_personality.py
+new file mode 100644
+index 0000000..d36c39e
+--- /dev/null
++++ b/services/personality_service/tests/test_mvp_022_contract_orchestrator_personality.py
+@@ -0,0 +1,88 @@
++"""IF-11/IF-20: personality honours the orchestrator's detect and style contracts (WS-18.8)."""
++from __future__ import annotations
++
++from pathlib import Path
++from uuid import uuid4
++
++import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++
++from services.personality_service.src.api import router
++from services.personality_service.src.domain.service import (
++    PersonalityOrchestrator,
++    PersonalityServiceSettings,
++)
++from services.personality_service.src.schemas import (
++    AdaptResponseRequest,
++    DetectPersonalityRequest,
++    GetStyleRequest,
++)
++from solace_security import middleware as mw
++from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager
++from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManager
++from solace_testing.contracts import load_contracts, verify_provider
++
++pytestmark = pytest.mark.contract
++CONTRACTS = Path(__file__).resolve().parents[3] / "tests" / "contracts" / "orchestrator__personality"
++SETTINGS = AuthSettings(secret_key="synthetic-contract-test-key-0123456789abcdef")
++LONG_TEXT = ("I keep a careful plan for every week and I like to finish my work early so that I can "
++             "relax with friends and talk about the new ideas we discovered together")
++
++
++def _orch() -> PersonalityOrchestrator:
++    return PersonalityOrchestrator(settings=PersonalityServiceSettings(enable_llm_detection=False), llm_client=None)
++
++
++def _contract_user() -> str:
++    """The one person that every contract file asks for, whom the token acts for."""
++    [user_id] = {contract.request.body_example["user_id"] for contract in load_contracts(CONTRACTS)}
++    return user_id
++
++
++def _auth_headers(consumer: str) -> dict[str, str]:
++    """The real on-behalf-of token of the consumer: a permission that is taken away must fail this check."""
++    service = f"{consumer}-service"
++    tokens = ServiceTokenManager(SETTINGS, ServiceAuthSettings(service_name=service))
++    credentials = tokens.create_service_token(
++        service, target_service="personality-service", on_behalf_of=_contract_user())
++    return {"Authorization": f"Bearer {credentials.token}"}
++
++
++@pytest.fixture
++def app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
++    manager = JWTManager(SETTINGS, token_blacklist=InMemoryTokenBlacklist())
++    monkeypatch.setattr(mw, "_get_jwt_manager", lambda: manager)
++    app = FastAPI()
++    app.include_router(router, prefix="/api/v1/personality")
++    app.state.personality_orchestrator = _orch()
++    return app
++
++
++def test_if11_personality_satisfies_the_orchestrator_contracts(app) -> None:
++    results = verify_provider(app, CONTRACTS, auth_headers=_auth_headers)
++    assert {result.contract_name for result in results} >= {"detect", "style"}
++
++
++@pytest.mark.parametrize("known", [False, True])
++def test_mvp_022_the_style_answer_carries_the_confidence_where_the_orchestrator_reads_it(app, known) -> None:
++    client, headers = TestClient(app), _auth_headers("orchestrator")
++    user = {"user_id": _contract_user()}
++    if known:
++        detected = client.post("/api/v1/personality/detect", json=user | {"text": LONG_TEXT}, headers=headers)
++        assert detected.status_code == 200
++    body = client.post("/api/v1/personality/style", json=user, headers=headers).json()
++    assert body["style_parameters"]["custom_params"]["confidence"] == body["profile_confidence"]
++    assert (body["profile_confidence"] > 0) is known
++
++
++async def test_mvp_022_the_confidence_belongs_to_the_answer_and_not_to_the_kept_style() -> None:
++    """The profile keeps its style: a confidence written into it would outlive the assessment it came from."""
++    orch, user_id = _orch(), uuid4()
++    await orch.detect_personality(DetectPersonalityRequest(user_id=user_id, text=LONG_TEXT))
++    for _ in range(2):
++        response = await orch.get_style(GetStyleRequest(user_id=user_id))
++        assert response.style_parameters.custom_params == {"confidence": response.profile_confidence}
++    assert orch._profile_store.get(user_id).style_parameters.custom_params == {}
++    adapted = await orch.adapt_response(AdaptResponseRequest(user_id=user_id, base_response="Take one small step."))
++    assert adapted.applied_style.custom_params == {}
+diff --git a/services/personality_service/tests/test_mvp_314_personality_route_permissions.py b/services/personality_service/tests/test_mvp_314_personality_route_permissions.py
+new file mode 100644
+index 0000000..7680078
+--- /dev/null
++++ b/services/personality_service/tests/test_mvp_314_personality_route_permissions.py
+@@ -0,0 +1,197 @@
++"""Supports MVP-314: receiver-side permissions and the acting user on personality routes (WS-18.8)."""
++from __future__ import annotations
++
++from unittest.mock import AsyncMock, MagicMock
++from uuid import uuid4
++
++import pytest
++import structlog
++from fastapi import FastAPI, HTTPException
++from fastapi.testclient import TestClient
++
++from services.personality_service.src.api import router, update_profile
++from services.personality_service.src.domain.service import (
++    PersonalityOrchestrator,
++    PersonalityServiceSettings,
++)
++from services.personality_service.src.schemas import UpdateProfileRequest
++from solace_common.request_context import (
++    get_current_user_id,
++    reset_current_user_id,
++    set_current_user_id,
++)
++from solace_security import middleware as mw
++from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager
++from solace_security.middleware import (
++    AuthenticatedService,
++    find_unguarded_service_routes,
++    get_current_service,
++)
++from solace_security.service_auth import (
++    ServiceAuthSettings,
++    ServicePermission,
++    ServiceTokenManager,
++)
++
++READ, WRITE = ServicePermission.READ_PERSONALITY.value, ServicePermission.WRITE_PERSONALITY.value
++PREFIX = "/api/v1/personality"
++SETTINGS = AuthSettings(secret_key="synthetic-route-permission-key-0123456789")
++PRIOR_USER_ID = "00000000-0000-4000-a000-000000000001"
++LONG_TEXT = ("I keep a careful plan for every week and I like to finish my work early so that I can "
++             "relax with friends and talk about the new ideas we discovered together")
++SCORES = {name: 0.6 for name in
++          ("openness", "conscientiousness", "extraversion", "agreeableness", "neuroticism")}
++BODIES = {  # every route that takes the person from its body, without the user_id
++    "/detect": {"text": LONG_TEXT},
++    "/profile/update": {"ocean_scores": SCORES},
++    "/style": {},
++    "/adapt": {"base_response": "Take one small step today."},
++}
++WRITES, READS = ("/detect", "/profile/update"), ("/style", "/adapt")
++MISMATCH = {"detail": "user_id does not match the acting user"}
++
++
++def _app(service: AuthenticatedService | None = None, orchestrator=None) -> FastAPI:
++    app = FastAPI()
++    app.include_router(router, prefix=PREFIX)
++    app.state.personality_orchestrator = orchestrator or PersonalityOrchestrator(
++        settings=PersonalityServiceSettings(enable_llm_detection=False), llm_client=None)
++    if service is not None:
++        app.dependency_overrides[get_current_service] = lambda: service
++    return app
++
++
++def _post(app: FastAPI, path: str, user_id: str, **kwargs):
++    client = TestClient(app, raise_server_exceptions=False)
++    return client.post(PREFIX + path, json={"user_id": user_id, **BODIES[path]}, **kwargs)
++
++
++def _service(*permissions: str, on_behalf_of: str | None = None) -> AuthenticatedService:
++    return AuthenticatedService(service_name="synthetic-service", permissions=list(permissions),
++                                on_behalf_of=on_behalf_of)
++
++
++# --- the permission of each route --------------------------------------------------------------------------------
++
++
++def test_mvp_314_no_personality_service_route_is_unguarded() -> None:
++    assert find_unguarded_service_routes(_app()) == []
++
++
++@pytest.mark.parametrize("path", WRITES)
++def test_mvp_314_a_reader_cannot_write(path) -> None:
++    app = _app(_service(READ))
++    assert _post(app, path, str(uuid4())).status_code == 403
++    assert app.state.personality_orchestrator._profile_store.count() == 0
++    assert _post(_app(_service(WRITE)), path, str(uuid4())).status_code == 200
++
++
++@pytest.mark.parametrize("path", READS)
++def test_mvp_314_a_read_needs_the_read_permission(path) -> None:
++    assert _post(_app(_service(WRITE)), path, str(uuid4())).status_code == 403
++    assert _post(_app(_service(READ)), path, str(uuid4())).status_code == 200
++
++
++def test_mvp_314_the_status_needs_the_read_permission() -> None:
++    assert TestClient(_app(_service(WRITE))).get(f"{PREFIX}/status").status_code == 403
++    assert TestClient(_app(_service(READ))).get(f"{PREFIX}/status").status_code == 200
++
++
++# --- the acting user ---------------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("path", BODIES)
++def test_mvp_314_obo_principal_acts_only_for_its_user(path) -> None:
++    acting, other = str(uuid4()), str(uuid4())
++    orchestrator = MagicMock(spec=PersonalityOrchestrator)
++    app = _app(_service(READ, WRITE, on_behalf_of=acting), orchestrator)
++    with structlog.testing.capture_logs() as logs:
++        response = _post(app, path, other)
++    assert response.status_code == 403
++    assert response.json() == MISMATCH
++    assert orchestrator.mock_calls == []
++    assert other not in str(logs)  # refused before the line that logs the request
++    app = _app(_service(READ, WRITE, on_behalf_of=acting))
++    assert _post(app, path, acting.upper()).status_code == 200
++
++
++@pytest.mark.parametrize("path", BODIES)
++def test_mvp_314_an_empty_acting_user_is_nobody(path) -> None:
++    app = _app(_service(READ, WRITE, on_behalf_of=""))
++    assert _post(app, path, str(uuid4())).status_code == 403
++
++
++# --- the row level security user of /profile/update --------------------------------------------------------------
++
++
++@pytest.mark.parametrize("error", [None, ValueError("synthetic"), RuntimeError("synthetic")])
++@pytest.mark.parametrize("failing", ["get_profile", "update_profile_from_scores"])
++async def test_mvp_314_a_profile_update_runs_as_the_person_it_changes(failing, error) -> None:
++    """A service token brings no user of its own: without one, RLS hides the row and refuses the write."""
++    target, seen = uuid4(), []
++
++    def _record(fails):
++        def _call(*_args):
++            seen.append(get_current_user_id())
++            if fails and error:
++                raise error
++        return AsyncMock(side_effect=_call)
++
++    orchestrator = MagicMock(spec=PersonalityOrchestrator)
++    for name in ("get_profile", "update_profile_from_scores"):
++        setattr(orchestrator, name, _record(name == failing))
++    token = set_current_user_id(PRIOR_USER_ID)
++    try:
++        request = UpdateProfileRequest(user_id=target, ocean_scores=SCORES)
++        if error is None:
++            await update_profile(request, orchestrator, service=_service(WRITE))
++        else:
++            with pytest.raises((HTTPException, RuntimeError)):
++                await update_profile(request, orchestrator, service=_service(WRITE))
++        assert get_current_user_id() == PRIOR_USER_ID
++    finally:
++        reset_current_user_id(token)
++    assert seen and set(seen) == {str(target)}
++
++
++# --- real tokens and the real permission matrix ------------------------------------------------------------------
++
++
++@pytest.fixture
++def jwt_manager(monkeypatch: pytest.MonkeyPatch) -> JWTManager:
++    manager = JWTManager(SETTINGS, token_blacklist=InMemoryTokenBlacklist())
++    monkeypatch.setattr(mw, "_get_jwt_manager", lambda: manager)
++    return manager
++
++
++def _bearer(service: str, on_behalf_of: str | None = None) -> dict[str, str]:
++    tokens = ServiceTokenManager(SETTINGS, ServiceAuthSettings(service_name=service))
++    credentials = tokens.create_service_token(service, target_service="personality-service", on_behalf_of=on_behalf_of)
++    return {"Authorization": f"Bearer {credentials.token}"}
++
++
++@pytest.mark.parametrize(("service", "allowed"), [
++    ("orchestrator-service", {*WRITES, *READS}), ("therapy-service", set(READS)), ("memory-service", set())])
++@pytest.mark.usefixtures("jwt_manager")
++def test_mvp_314_the_matrix_decides_which_service_may_call(service, allowed) -> None:
++    headers = _bearer(service)
++    answers = {path: _post(_app(), path, str(uuid4()), headers=headers).status_code for path in BODIES}
++    assert answers == {path: 200 if path in allowed else 403 for path in BODIES}
++
++
++@pytest.mark.parametrize("path", BODIES)
++@pytest.mark.usefixtures("jwt_manager")
++def test_mvp_314_a_real_obo_token_reaches_only_its_user(path) -> None:
++    acting = str(uuid4())
++    headers = _bearer("orchestrator-service", on_behalf_of=acting)
++    assert _post(_app(), path, acting, headers=headers).status_code == 200
++    response = _post(_app(), path, str(uuid4()), headers=headers)
++    assert response.status_code == 403
++    assert response.json() == MISMATCH
++
++
++@pytest.mark.parametrize("path", BODIES)
++def test_mvp_314_a_user_token_opens_no_service_route(jwt_manager, path) -> None:
++    user_id = str(uuid4())
++    token = jwt_manager.create_access_token(user_id, roles=["admin"], permissions=[READ, WRITE])
++    assert _post(_app(), path, user_id, headers={"Authorization": f"Bearer {token}"}).status_code == 401
+diff --git a/services/personality_service/tests/test_ws18_f1_access_audit.py b/services/personality_service/tests/test_ws18_f1_access_audit.py
+index b912051..0964023 100644
+--- a/services/personality_service/tests/test_ws18_f1_access_audit.py
++++ b/services/personality_service/tests/test_ws18_f1_access_audit.py
+@@ -64,7 +64,7 @@ AUDITED = {
+     ("POST", "/style"): ("service", AuditEventType.PHI_WRITE, "get_style", 200),
+     ("POST", "/adapt"): ("service", AuditEventType.PHI_WRITE, "adapt_response", 200),
+     ("GET", "/profile/{user_id}"): ("user", AuditEventType.PHI_READ, "get_profile", 200),
+-    ("POST", "/profile/update"): ("user", AuditEventType.PHI_WRITE, "get_profile", 200),
++    ("POST", "/profile/update"): ("service", AuditEventType.PHI_WRITE, "get_profile", 200),
+     ("DELETE", "/user/{user_id}"): ("user", AuditEventType.PHI_DELETE, "delete_user_data", 204),
+ }
+ NO_PERSONAL_DATA = {
+@@ -73,7 +73,7 @@ NO_PERSONAL_DATA = {
+     ("GET", "/styles"): "the fixed list of style names",
+ }
+ SERVICE_ROUTES = [route for route, spec in AUDITED.items() if spec[0] == "service"]
+-BODY_ROUTES = [*SERVICE_ROUTES, ("POST", "/profile/update")]
++BODY_ROUTES = SERVICE_ROUTES  # each of them takes the person from its body
+ PATH_ROUTES = [route for route in AUDITED if "{user_id}" in route[1]]
+ # Every text that FastAPI takes for the same id.
+ SPELLINGS = [LETTERS, LETTERS.upper(), LETTERS.replace("-", ""), f"urn:uuid:{LETTERS}", f"{{{LETTERS}}}"]
+@@ -117,7 +117,9 @@ def _user(user_id: str = PATIENT, **fields) -> AuthenticatedUser:
+ 
+ 
+ def _service(on_behalf_of: str | None = None) -> AuthenticatedService:
+-    return AuthenticatedService(service_name=SERVICE, on_behalf_of=on_behalf_of)
++    return AuthenticatedService(
++        service_name=SERVICE, on_behalf_of=on_behalf_of,
++        permissions=["service:read:personality", "service:write:personality"])
+ 
+ 
+ def _app(orchestrator=None, *, user: AuthenticatedUser | None = None,
+@@ -187,8 +189,7 @@ def test_an_allowed_request_writes_one_row(recorded: list, route) -> None:
+     assert "via_service" not in row["details"] and "on_behalf_of" not in row["details"]
+ 
+ 
+-@pytest.mark.parametrize("route", [("GET", "/profile/{user_id}"), ("POST", "/profile/update"),
+-                                   ("DELETE", "/user/{user_id}")])
++@pytest.mark.parametrize("route", PATH_ROUTES)
+ def test_a_refusal_names_the_person_asked_for_not_the_caller(recorded: list, route) -> None:
+     orchestrator = _orchestrator()
+     assert _call(_app(orchestrator, user=_user(CALLER)), route).status_code == 403
+@@ -208,7 +209,7 @@ def test_the_spelling_of_an_id_does_not_take_the_person_out_of_the_row(recorded:
+ 
+ 
+ @pytest.mark.parametrize("spelling", SPELLINGS)
+-@pytest.mark.parametrize("route", [*PATH_ROUTES, ("POST", "/profile/update")])
++@pytest.mark.parametrize("route", PATH_ROUTES)
+ def test_the_spelling_of_an_id_does_not_take_the_person_out_of_a_refusal(recorded: list, route, spelling) -> None:
+     assert _call(_app(user=_user(CALLER)), route, spelling).status_code == 403
+     _assert_row(recorded, route, actor=("user", CALLER), subject=LETTERS,
+@@ -266,18 +267,39 @@ def test_a_write_for_an_erased_user_is_a_failure_row(recorded: list, route) -> N
+ 
+ 
+ @pytest.mark.parametrize("route", SERVICE_ROUTES)
+-@pytest.mark.parametrize(("acted_for", "named"), [(PATIENT, None), (CALLER, CALLER)])
+-def test_a_service_acting_for_a_user_is_the_actor(recorded: list, route, acted_for, named) -> None:
+-    """WS-18.8 decides who may call; until then the row must say who the service acted for."""
+-    assert _call(_app(service=_service(on_behalf_of=acted_for)), route).status_code == 200
++def test_a_service_acting_for_a_user_is_the_actor(recorded: list, route) -> None:
++    assert _call(_app(service=_service(on_behalf_of=PATIENT)), route).status_code == 200
+     row = _assert_row(recorded, route, actor=("service", SERVICE), subject=PATIENT,
+                       outcome=AuditOutcome.SUCCESS, status_code=200)
+     assert row["details"]["via_service"] == SERVICE
+-    assert row["details"].get("on_behalf_of") == named
++    assert "on_behalf_of" not in row["details"]
+ 
+ 
+-@pytest.mark.parametrize("route", [("GET", "/profile/{user_id}"), ("POST", "/profile/update"),
+-                                   ("DELETE", "/user/{user_id}")])
++@pytest.mark.parametrize("spelling", SPELLINGS)
++@pytest.mark.parametrize("route", SERVICE_ROUTES)
++def test_a_refused_service_leaves_the_person_asked_for_and_the_user_it_acted_for(
++    recorded: list, route, spelling
++) -> None:
++    orchestrator = _orchestrator()
++    app = _app(orchestrator, service=_service(on_behalf_of=CALLER))
++    assert _call(app, route, spelling).status_code == 403
++    row = _assert_row(recorded, route, actor=("service", SERVICE), subject=LETTERS,
++                      outcome=AuditOutcome.DENIED, status_code=403)
++    assert (row["details"]["via_service"], row["details"]["on_behalf_of"]) == (SERVICE, CALLER)
++    assert _stored_subject(recorded) == (LETTERS, None)
++    assert orchestrator.mock_calls == []
++
++
++@pytest.mark.parametrize("route", SERVICE_ROUTES)
++def test_a_service_without_the_permission_is_one_denied_row(recorded: list, route) -> None:
++    """The permission is checked before the body is looked at, so the row names the service and no person."""
++    app = _app(service=AuthenticatedService(service_name=SERVICE))
++    assert _call(app, route).status_code == 403
++    _assert_row(recorded, route, actor=("service", SERVICE), subject=None,
++                outcome=AuditOutcome.DENIED, status_code=403)
++
++
++@pytest.mark.parametrize("route", PATH_ROUTES)
+ def test_a_service_acting_for_a_user_on_a_user_route_is_the_actor(recorded: list, route) -> None:
+     principal = _user(token_type=TokenType.SERVICE, via_service=SERVICE)
+     assert _call(_app(user=principal), route).status_code == AUDITED[route][3]
+diff --git a/tests/contracts/expected_failures.yaml b/tests/contracts/expected_failures.yaml
+index 842dfc2..e1cad1a 100644
+--- a/tests/contracts/expected_failures.yaml
++++ b/tests/contracts/expected_failures.yaml
+@@ -16,11 +16,6 @@ entries:
+     cause: '^AssertionError: no contract file in orchestrator__diagnosis'
+     target_wave: 2
+     reason: "MVP-357: WS-11.10 writes the contract files (then move the entry to provider_verification); WS-16.12 verifies them and removes the entry"
+-  - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[orchestrator-personality]"
+-    expected_failing_hop: provider_verification
+-    cause: '^AssertionError: no personality test verifies orchestrator__personality'
+-    target_wave: 2
+-    reason: "MVP-357: WS-18.8 verifies the pair in the personality suite and removes the entry"
+   - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[orchestrator-memory]"
+     expected_failing_hop: consumer_contract_files
+     cause: '^AssertionError: no contract file in orchestrator__memory'

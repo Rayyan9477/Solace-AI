@@ -218,7 +218,7 @@ index 34e91b5..046f31e 100644
  
  @router.post("/batch", response_model=list[ChatMessageResponse], summary="Process batch of messages",
 diff --git a/services/orchestrator_service/src/langgraph/memory_node.py b/services/orchestrator_service/src/langgraph/memory_node.py
-index 2234e00..05b2d0a 100644
+index 2234e00..d800024 100644
 --- a/services/orchestrator_service/src/langgraph/memory_node.py
 +++ b/services/orchestrator_service/src/langgraph/memory_node.py
 @@ -1,12 +1,13 @@
@@ -263,16 +263,7 @@ index 2234e00..05b2d0a 100644
  
  
  class MemoryNodeSettings(BaseSettings):
-@@ -119,6 +131,8 @@ class MemoryRetrievalNode:
-                     "session_id": str(session_uuid(str(session_id))),
-                     "current_message": current_message,
-                     "token_budget": self._settings.token_budget,
-+                    "include_safety_context": self._settings.include_safety_context,
-+                    "include_therapeutic_context": self._settings.include_therapeutic_context,
-                 },
-                 user_id=str(user_uuid),
-                 idempotency_key=idempotency_key,
-@@ -263,3 +277,59 @@ async def memory_retrieval_node(state: OrchestratorState) -> dict[str, Any]:
+@@ -263,3 +275,59 @@ async def memory_retrieval_node(state: OrchestratorState) -> dict[str, Any]:
      except Exception as e:
          logger.error("memory_node_failed", error_type=type(e).__name__, invalid_settings=invalid_settings(e))
          return MemoryRetrievalNode._build_empty_context(error=type(e).__name__)
@@ -364,10 +355,10 @@ index 2a68010..8388e72 100644
          graph_builder = await OrchestratorGraphBuilder.from_runtime(runtime)
 diff --git a/services/orchestrator_service/tests/test_mvp_065_memory_turn_writes.py b/services/orchestrator_service/tests/test_mvp_065_memory_turn_writes.py
 new file mode 100644
-index 0000000..61db78a
+index 0000000..bf442b0
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_065_memory_turn_writes.py
-@@ -0,0 +1,386 @@
+@@ -0,0 +1,384 @@
 +"""MVP-065: each user and assistant turn is written to the memory service, and a write failure is visible."""
 +from __future__ import annotations
 +
@@ -713,8 +704,6 @@ index 0000000..61db78a
 +        await MemoryRetrievalNode().process(state)
 +    [request] = log
 +    assert_request_matches(_contract("context.json"), request)
-+    body = json.loads(request.content)
-+    assert body["include_safety_context"] is True and body["include_therapeutic_context"] is True
 +
 +
 +# --- The service wires it ---------------------------------------------------------------------------------------
@@ -774,10 +763,10 @@ index 8b78196..dd0d9b1 100644
      cause: '^AssertionError: no memory test verifies therapy__memory'
 diff --git a/tests/contracts/orchestrator__memory/context.json b/tests/contracts/orchestrator__memory/context.json
 new file mode 100644
-index 0000000..7843111
+index 0000000..42d25b0
 --- /dev/null
 +++ b/tests/contracts/orchestrator__memory/context.json
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,64 @@
 +{
 +  "consumer": "orchestrator",
 +  "provider": "memory",
@@ -795,9 +784,7 @@ index 0000000..7843111
 +      "user_id": "00000000-0000-4000-a000-000000000001",
 +      "session_id": "f31dffdc-518d-5aa1-b14c-f480e1cbb0fd",
 +      "current_message": "example message",
-+      "token_budget": 8000,
-+      "include_safety_context": true,
-+      "include_therapeutic_context": true
++      "token_budget": 8000
 +    }
 +  },
 +  "response": {

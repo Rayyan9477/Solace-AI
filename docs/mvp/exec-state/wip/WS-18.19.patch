@@ -1,0 +1,324 @@
+diff --git a/docs/mvp/exec-state/reports/WS-18.19-report.md b/docs/mvp/exec-state/reports/WS-18.19-report.md
+new file mode 100644
+index 0000000..14329dc
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-18.19-report.md
+@@ -0,0 +1,49 @@
++# WS-18.19 report: analytics reports count what they claim to count (MVP-238, 239, 240)
++
++Base tree `ebb5ff522897e1020a1ff2fdd00f2ebbe122bd9f`, head tree `00b0e1bada9bc37168d1af1749bf6b0c0e21c331`.
++
++## Files (`services/analytics-service/`)
++- `src/reports.py`: compliance `safety_check_coverage` is `"not_assessed"`, with raw `safety_assessments` and
++  `messages_received`; engagement reads `events.session.message.received`; clinical outcomes report
++  `total_therapy_sessions_started`.
++- `src/consumer.py`: only `therapy.session.started` and `therapy.intervention.delivered` are counted, each in its
++  own metric; an escalation passes `crisis_level` only when the event has one.
++- `src/aggregations.py`: `track_therapy_session_started`; `track_escalation` labels `risk_level` only when given.
++- new `tests/test_mvp_238_report_correctness.py` (12 cases). No existing test changed.
++
++## RED (before any source change)
++`10 failed, 2 passed`: coverage read `'100%'`; `KeyError: 'safety_assessments'`; `total_messages` `0 == 3`; a session
++start was an `unknown` intervention (other `therapy.*` events too, with an engagement score); no
++`total_therapy_sessions_started`; an escalation was labelled `risk_level='None'` (a null level). The 2 that passed
++hold behaviour that must not change (a sent level keeps its label).
++
++## GREEN and regression
++- New file: `12 passed`. `services/analytics-service/tests`: `570 passed` (558 before). `tests/contracts`:
++  `128 passed, 9 xfailed`.
++- 9 mutants on a copy, all caught.
++- ruff: `src` counts unchanged from base (14, 14, 15); the new test has 3 findings (the brief's `noqa`, `UP017`).
++
++## Rulings (proposed)
++- Every other `therapy.*` event is counted as processed and in no metric (W4-W5-readiness) - it is not an
++  intervention - cost if wrong: milestones and session ends have no dashboard figure.
++- A crisis level that is sent, `"NONE"` included, keeps the `risk_level` label; a null or absent one gives none -
++  only an unknown level is left out - cost if wrong: one label.
++- Dashboard `event_totals` stays counted by arrival since process start (handoffs.md line 503) - it claims no
++  period, and `api.py` is not a declared file - cost if wrong: staff read it as a 24 h figure; a field description
++  in `DashboardResponse` would settle it.
++
++## Hand-offs
++- Tick handoffs.md line 503 (answered by the ruling above).
++- Nothing publishes `session.message.received` (grep of `services/*/src`: only the new readers). Until something
++  does, engagement `total_messages` and compliance `messages_received` read 0 in the running stack. Owner:
++  orchestrator or a later task.
++
++## Concerns
++- `messages_received = 0` beside a non-zero `safety_assessments` reflects the missing publisher, not a quiet system.
++- Not in this task: compliance `escalation_protocol_adherence` is still escalations divided by detected crises, so
++  it can exceed 100% (a manual escalation has no crisis) and reads `0.0%` when there was no crisis. It claims an
++  adherence that analytics cannot match case by case; worth the same `not_assessed` treatment.
++
++## Not verified
++No Docker, no real Kafka, no full stack. The W3-readiness file has no section for this task; W4-W5-readiness was
++used and its claims held.
+diff --git a/services/analytics-service/src/aggregations.py b/services/analytics-service/src/aggregations.py
+index 801644c..3995cc7 100644
+--- a/services/analytics-service/src/aggregations.py
++++ b/services/analytics-service/src/aggregations.py
+@@ -656,7 +656,7 @@ class AnalyticsAggregator:
+         logger.info("crisis_event_tracked", crisis_level=crisis_level, detection_layer=detection_layer)
+ 
+     async def track_escalation(
+-        self, priority: str = "unknown", crisis_level: str = "NONE", timestamp: datetime | None = None
++        self, priority: str = "unknown", crisis_level: str | None = None, timestamp: datetime | None = None
+     ) -> None:
+         """Count one triggered escalation (canonical: safety.escalation.triggered).
+ 
+@@ -665,11 +665,19 @@ class AnalyticsAggregator:
+         endpoint — so the compliance report's escalation_rate reflects real clinician
+         alerts, NOT the crisis event's requires_escalation *recommendation* (which would
+         both under-count direct escalations and over-count when auto-escalation is off).
++
++        The escalation event has no crisis level, so ``risk_level`` is a label only when one is given.
+         """
+-        labels = {"priority": priority, "risk_level": crisis_level}
++        labels = {"priority": priority}
++        if crisis_level is not None:
++            labels["risk_level"] = crisis_level
+         await self._store.record_counter("safety.escalations", labels=labels, timestamp=timestamp)
+         logger.info("escalation_tracked", priority=priority, crisis_level=crisis_level)
+ 
++    async def track_therapy_session_started(self, timestamp: datetime | None = None) -> None:
++        """Count one started therapy session (canonical: therapy.session.started)."""
++        await self._store.record_counter("therapy.sessions_started", timestamp=timestamp)
++
+     async def track_therapy_event(
+         self,
+         modality: str,
+@@ -677,7 +685,7 @@ class AnalyticsAggregator:
+         engagement_score: Decimal | None,
+         timestamp: datetime | None = None,
+     ) -> None:
+-        """Track a therapy-related event."""
++        """Count one delivered intervention (canonical: therapy.intervention.delivered)."""
+         labels = {"modality": modality, "technique": technique}
+         await self._store.record_counter("therapy.interventions", labels=labels, timestamp=timestamp)
+ 
+diff --git a/services/analytics-service/src/consumer.py b/services/analytics-service/src/consumer.py
+index f44c155..fca0f36 100644
+--- a/services/analytics-service/src/consumer.py
++++ b/services/analytics-service/src/consumer.py
+@@ -315,9 +315,10 @@ class AnalyticsEventProcessor:
+             crisis_level = str(payload.get("crisis_level") or payload.get("risk_level") or "NONE")
+             await self._aggregator.track_crisis_event(crisis_level, detection_layer, timestamp=event.timestamp)
+         elif event.event_type == "safety.escalation.triggered":
++            crisis_level = payload.get("crisis_level")
+             await self._aggregator.track_escalation(
+                 priority=str(payload.get("priority", "unknown")),
+-                crisis_level=str(payload.get("crisis_level", "NONE")),
++                crisis_level=None if crisis_level is None else str(crisis_level),
+                 timestamp=event.timestamp,
+             )
+         elif event.event_type == "safety.assessment.completed":
+@@ -330,7 +331,13 @@ class AnalyticsEventProcessor:
+             logger.debug("safety_event_not_counted", event_type=safe_event_type(event.event_type))
+ 
+     async def _handle_therapy_event(self, event: AnalyticsEvent) -> None:
+-        """Handle therapy-related events."""
++        """Count a started session and a delivered intervention, each from its own event."""
++        if event.event_type == "therapy.session.started":
++            await self._aggregator.track_therapy_session_started(timestamp=event.timestamp)
++            return
++        if event.event_type != "therapy.intervention.delivered":
++            logger.debug("therapy_event_not_counted", event_type=safe_event_type(event.event_type))
++            return
+         modality = event.payload.get("modality", "unknown")
+         technique = event.payload.get("technique", "unknown")
+         engagement = event.payload.get("user_engagement_score")
+diff --git a/services/analytics-service/src/reports.py b/services/analytics-service/src/reports.py
+index 8d588fc..124d5be 100644
+--- a/services/analytics-service/src/reports.py
++++ b/services/analytics-service/src/reports.py
+@@ -320,6 +320,12 @@ class ClinicalOutcomesReportGenerator(ReportGenerator):
+             start_time=time_range.start,
+             end_time=time_range.end,
+         )
++        sessions_started = await store.get_aggregated(
++            "therapy.sessions_started",
++            window_type=AggregationWindow.DAY,
++            start_time=time_range.start,
++            end_time=time_range.end,
++        )
+         engagement_metrics = await store.get_aggregated(
+             "therapy.engagement_score",
+             window_type=AggregationWindow.DAY,
+@@ -329,6 +335,7 @@ class ClinicalOutcomesReportGenerator(ReportGenerator):
+ 
+         total_diagnoses = sum(m.count for m in diagnosis_metrics)
+         total_interventions = sum(m.count for m in therapy_metrics)
++        total_sessions_started = sum(m.count for m in sessions_started)
+         avg_engagement = (
+             sum(m.sum_value for m in engagement_metrics) / Decimal(max(1, sum(m.count for m in engagement_metrics)))
+             if engagement_metrics else Decimal("0")
+@@ -340,6 +347,7 @@ class ClinicalOutcomesReportGenerator(ReportGenerator):
+             data={
+                 "total_diagnostic_assessments": total_diagnoses,
+                 "total_therapeutic_interventions": total_interventions,
++                "total_therapy_sessions_started": total_sessions_started,
+                 "average_engagement_score": float(avg_engagement),
+             },
+         )
+@@ -366,6 +374,7 @@ class ClinicalOutcomesReportGenerator(ReportGenerator):
+             summary={
+                 "total_diagnoses": total_diagnoses,
+                 "total_interventions": total_interventions,
++                "total_therapy_sessions_started": total_sessions_started,
+                 "avg_engagement": float(avg_engagement),
+                 "modality_distribution": modality_usage,
+             },
+@@ -444,7 +453,7 @@ class EngagementMetricsReportGenerator(ReportGenerator):
+         store = aggregator.store
+ 
+         messages = await store.get_aggregated(
+-            "events.message.sent",
++            "events.session.message.received",
+             window_type=AggregationWindow.HOUR,
+             start_time=time_range.start,
+             end_time=time_range.end,
+@@ -547,6 +556,13 @@ class ComplianceAuditReportGenerator(ReportGenerator):
+             end_time=time_range.end,
+         )
+ 
++        messages_received = await store.get_aggregated(
++            "events.session.message.received",
++            window_type=AggregationWindow.DAY,
++            start_time=time_range.start,
++            end_time=time_range.end,
++        )
++
+         total_checks = sum(m.count for m in safety_checks)
+         total_crises = sum(m.count for m in crisis_events)
+         total_escalations = sum(m.count for m in escalations)
+@@ -580,7 +596,11 @@ class ComplianceAuditReportGenerator(ReportGenerator):
+             title="Regulatory Compliance Status",
+             description="Key compliance indicators",
+             data={
+-                "safety_check_coverage": f"{min(100, total_checks / max(1, total_crises) * 100):.0f}%",
++                # Analytics sees the assessments that ran, not the messages that went unscreened, so it
++                # cannot state a coverage. The two raw counts stand beside it, unrelated to each other.
++                "safety_check_coverage": "not_assessed",
++                "safety_assessments": total_checks,
++                "messages_received": sum(m.count for m in messages_received),
+                 "escalation_protocol_adherence": f"{escalation_rate * 100:.1f}%",
+                 # A-1 (HIPAA): analytics cannot itself verify retention or audit-chain
+                 # integrity — hardcoding True falsely asserted compliance on a
+diff --git a/services/analytics-service/tests/test_mvp_238_report_correctness.py b/services/analytics-service/tests/test_mvp_238_report_correctness.py
+new file mode 100644
+index 0000000..39fa437
+--- /dev/null
++++ b/services/analytics-service/tests/test_mvp_238_report_correctness.py
+@@ -0,0 +1,112 @@
++"""MVP-238 / MVP-239 / MVP-240: reports count what they claim (WS-18.19)."""
++from __future__ import annotations
++
++import sys
++from datetime import datetime, timezone
++from pathlib import Path
++from uuid import uuid4
++
++import pytest
++
++sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
++from reports import ReportTimeRange, ReportType  # noqa: E402
++
++from solace_events.schemas import EscalationTriggeredEvent, TherapySessionStartedEvent  # noqa: E402
++
++
++def _event(event_type: str, **fields) -> dict:
++    return {"event_type": event_type, "user_id": str(uuid4()), "session_id": str(uuid4()),
++            "metadata": {"event_id": str(uuid4()), "timestamp": datetime.now(timezone.utc).isoformat()}, **fields}
++
++
++async def _report(report_service, report_type: ReportType):
++    return await report_service.generate_report(report_type, ReportTimeRange.for_last_day(), use_cache=False)
++
++
++def _labels(aggregator, metric: str) -> list[dict[str, str]]:
++    return [bucket.labels for bucket in aggregator.store._buckets.get(metric, {}).values()]
++
++
++async def test_mvp_238_compliance_coverage_is_not_assessed(analytics_consumer, report_service) -> None:
++    for _ in range(5):
++        await analytics_consumer.process_event(_event("safety.assessment.completed", risk_level="LOW", detection_layer=1))
++    report = await _report(report_service, ReportType.COMPLIANCE_AUDIT)
++    section = next(s for s in report.sections if s.title == "Regulatory Compliance Status")
++    assert section.data["safety_check_coverage"] == "not_assessed"
++
++
++async def test_mvp_238_compliance_shows_raw_counts_beside_coverage(analytics_consumer, report_service) -> None:
++    for _ in range(2):
++        await analytics_consumer.process_event(_event("safety.assessment.completed", risk_level="LOW", detection_layer=1))
++    for _ in range(3):
++        await analytics_consumer.process_event(_event("session.message.received", content_length=10))
++    report = await _report(report_service, ReportType.COMPLIANCE_AUDIT)
++    section = next(s for s in report.sections if s.title == "Regulatory Compliance Status")
++    assert section.data["safety_assessments"] == 2
++    assert section.data["messages_received"] == 3
++
++
++async def test_mvp_239_engagement_counts_received_messages(analytics_consumer, report_service) -> None:
++    for _ in range(3):
++        await analytics_consumer.process_event(_event("session.message.received", content_length=10))
++    report = await _report(report_service, ReportType.ENGAGEMENT_METRICS)
++    assert report.summary["total_messages"] == 3
++
++
++async def test_mvp_240_only_interventions_count_as_interventions(analytics_consumer, analytics_aggregator) -> None:
++    await analytics_consumer.process_event(_event("therapy.session.started"))
++    await analytics_consumer.process_event(_event("therapy.intervention.delivered", modality="CBT",
++                                                  technique="cognitive_restructuring"))
++    await analytics_consumer.process_event(_event("safety.escalation.triggered", priority="HIGH",
++                                                  escalation_reason="synthetic"))
++    buckets = analytics_aggregator.store._buckets
++    assert [b.labels for b in buckets["therapy.interventions"].values()] == [
++        {"modality": "CBT", "technique": "cognitive_restructuring"}]
++    assert "therapy.sessions_started" in buckets
++    assert [b.labels for b in buckets["safety.escalations"].values()] == [{"priority": "HIGH"}]
++
++
++@pytest.mark.parametrize("event_type", ["therapy.session.ended", "therapy.progress.milestone", "therapy.started"])
++async def test_mvp_240_other_therapy_events_are_no_intervention(
++    analytics_consumer, analytics_aggregator, event_type
++) -> None:
++    assert await analytics_consumer.process_event(_event(event_type, modality="CBT", user_engagement_score="0.5"))
++    assert analytics_aggregator.store._buckets == {}
++    assert analytics_consumer.metrics.events_processed == 1
++
++
++async def test_mvp_240_clinical_report_counts_started_sessions_apart(analytics_consumer, report_service) -> None:
++    for _ in range(2):
++        await analytics_consumer.process_event(_event("therapy.session.started"))
++    await analytics_consumer.process_event(_event("therapy.intervention.delivered", modality="CBT",
++                                                  technique="thought_record"))
++    report = await _report(report_service, ReportType.CLINICAL_OUTCOMES)
++    section = next(s for s in report.sections if s.title == "Clinical Activity Overview")
++    assert report.summary["total_therapy_sessions_started"] == 2
++    assert section.data["total_therapy_sessions_started"] == 2
++    assert report.summary["total_interventions"] == 1
++    assert report.summary["modality_distribution"] == {"CBT": 1}
++
++
++async def test_mvp_240_events_as_the_services_publish_them(analytics_consumer, analytics_aggregator) -> None:
++    """The plane path, with the registered schemas: neither carries the field that was made up before."""
++    await analytics_consumer.handle_event(TherapySessionStartedEvent(
++        user_id=uuid4(), session_id=uuid4(), session_number=1, treatment_plan_id=uuid4()))
++    await analytics_consumer.handle_event(EscalationTriggeredEvent(
++        user_id=uuid4(), session_id=uuid4(), priority="CRITICAL", escalation_reason="synthetic"))
++    assert _labels(analytics_aggregator, "therapy.interventions") == []
++    assert _labels(analytics_aggregator, "therapy.sessions_started") == [{}]
++    assert _labels(analytics_aggregator, "safety.escalations") == [{"priority": "CRITICAL"}]
++
++
++@pytest.mark.parametrize(("crisis_level", "labels"), [
++    (None, {"priority": "HIGH"}),
++    ("CRITICAL", {"priority": "HIGH", "risk_level": "CRITICAL"}),
++    ("NONE", {"priority": "HIGH", "risk_level": "NONE"}),  # a level that was sent is a known level
++])
++async def test_mvp_240_escalation_has_a_risk_level_only_when_the_event_has_one(
++    analytics_consumer, analytics_aggregator, crisis_level, labels
++) -> None:
++    await analytics_consumer.process_event(_event("safety.escalation.triggered", priority="HIGH",
++                                                  crisis_level=crisis_level))
++    assert _labels(analytics_aggregator, "safety.escalations") == [labels]

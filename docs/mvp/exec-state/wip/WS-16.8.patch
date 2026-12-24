@@ -1,0 +1,2549 @@
+diff --git a/services/diagnosis_service/src/domain/entities.py b/services/diagnosis_service/src/domain/entities.py
+index 37066d9..2dde63e 100644
+--- a/services/diagnosis_service/src/domain/entities.py
++++ b/services/diagnosis_service/src/domain/entities.py
+@@ -304,6 +304,8 @@ class DiagnosisRecordEntity(EntityBase):
+     reviewed: bool = False
+     reviewed_by: str | None = None
+     reviewed_at: datetime | None = None
++    requires_clinical_review: bool = False
++    confidence_level: str | None = None
+ 
+     def mark_reviewed(self, reviewer: str) -> None:
+         """Mark diagnosis as reviewed."""
+diff --git a/services/diagnosis_service/src/domain/service.py b/services/diagnosis_service/src/domain/service.py
+index 66c7570..1163a74 100644
+--- a/services/diagnosis_service/src/domain/service.py
++++ b/services/diagnosis_service/src/domain/service.py
+@@ -12,17 +12,19 @@ from dataclasses import dataclass, field
+ from datetime import datetime, timedelta, timezone
+ from decimal import Decimal
+ from typing import Any, NamedTuple, NoReturn, TYPE_CHECKING
+-from uuid import UUID, uuid4
++from uuid import UUID, uuid4, uuid5
+ from pydantic import Field, ValidationInfo, field_validator
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ import structlog
+ 
+ from solace_clinical import level_rank
+ from solace_common.enums import CrisisLevel
++from solace_common.request_context import acting_as_user
+ from solace_events.service_plane import record_publish_failure
+ from solace_infrastructure.runtime.metrics import CRISIS_DETECTED
++from solace_security.phi_codec import PHIDecryptError
+ from ..schemas import (
+-    DiagnosisPhase, ReasoningStep, SeverityLevel,
++    DiagnosisPhase, ReasoningStep,
+     SymptomDTO, HypothesisDTO, DifferentialDTO, ReasoningStepResultDTO,
+ )
+ from .models import (
+@@ -32,13 +34,15 @@ from .models import (
+ )
+ from .advocate import DevilsAdvocate, AdvocateSettings
+ from .confidence import ConfidenceCalibrator, ConfidenceSettings
++from .entities import DiagnosisRecordEntity, DiagnosisSessionEntity, HypothesisEntity, SymptomEntity
+ from .erasure import build_user_data_erasure
+ from .risk import (
+     DiagnosisRiskScreen, raise_for_symptoms, reported_screen, screen_diagnosis_message, screen_off_loop,
+ )
++from .value_objects import ConfidenceScore
+ from ..events import (
+     SERVICE_NAME, EventDispatcher, EventFactory, SymptomExtractedEvent, HypothesisGeneratedEvent,
+-    DiagnosisRecordedEvent, build_crisis_detected_event,
++    DiagnosisRecordedEvent, build_crisis_detected_event, to_kafka_event,
+ )
+ from services.shared import ServiceBase
+ 
+@@ -1069,58 +1073,113 @@ class DiagnosisService(ServiceBase):
+         return f"Welcome to session {session_number}. How have things been for you?"
+ 
+     async def end_session(self, user_id: UUID, session_id: UUID, generate_summary: bool) -> SessionEndResult:
+-        """End a diagnosis session."""
++        """End a diagnosis session.
++
++        The session row, the record and the outbox row of its ``diagnosis.completed`` event are saved in one
++        transaction. If that fails this raises, the session stays, and the caller can end it again. A session without
++        symptoms or without a primary hypothesis is saved without a record and without an event."""
+         self._stats["sessions_ended"] += 1
+         # Unlike a turn, this fails if the store does: the clinical record is written once and must not come from a copy
+         # that may be old, and the stored session could not be deleted either.
+         session = self._checked(await self._load_session(session_id), session_id, user_id, "end_session")
+         duration = datetime.now(timezone.utc) - session.started_at
+         summary = self._generate_session_summary(session) if generate_summary else None
++        await self._save_completed_session(session, summary)
+         self._store_session_history(user_id, session)
+-        # Persist completed session record to repository
+-        if self._repository:
+-            try:
+-                from .entities import DiagnosisRecordEntity
+-                primary = session.differential.primary if session.differential else None
+-                record = DiagnosisRecordEntity(
+-                    user_id=user_id,
+-                    session_id=session_id,
+-                    primary_diagnosis=primary.name if primary else "",
+-                    dsm5_code=primary.dsm5_code if primary else None,
+-                    confidence=primary.confidence if primary else Decimal("0.5"),
+-                    severity=primary.severity if primary and primary.severity else SeverityLevel.MILD,
+-                    symptom_summary=[s.name for s in session.symptoms],
+-                    recommendations=self._generate_recommendations(session),
+-                )
+-                await self._repository.save_record(record)
+-                logger.info("session_record_persisted", session_id=str(session_id))
+-            except Exception as e:
+-                # M1-gate P0: do NOT swallow a clinical-record persistence failure.
+-                # Returning a successful SessionEndResult while the diagnosis record
+-                # never landed silently loses clinical data. Fail loud so the caller
+-                # /API surfaces it (500) and can retry.
+-                logger.error("session_record_persist_failed", session_id=str(session_id), error=str(e))
+-                raise
+-        # Dispatch diagnosis recorded event (C-14)
+-        if self._event_dispatcher:
+-            primary = session.differential.primary if session.differential else None
+-            await self._event_dispatcher.dispatch(DiagnosisRecordedEvent(
+-                user_id=user_id, session_id=session_id,
+-                primary_diagnosis=primary.name if primary else "",
+-                dsm5_code=primary.dsm5_code if primary else None,
+-                severity=primary.severity if primary and primary.severity else SeverityLevel.MILD,
+-                confidence=primary.confidence if primary else Decimal("0.5"),
+-            ))
+         # REV-16: evict the live session from the durable store so a stale blob is
+         # not later recovered by read-through after the session has ended.
+         async with self._deletion_of(session_id):
+             if self._session_store is not None:
+-                await self._session_store.delete_session(session_id)
++                try:
++                    await self._session_store.delete_session(session_id)
++                except Exception as e:
++                    # The clinical record is committed. An error would make the caller end the session, and send its
++                    # event, again. The stored copy goes with its TTL, or when the session is ended again.
++                    logger.error("ended_session_not_deleted", session_id=str(session_id), error_type=type(e).__name__)
+         logger.info("session_ended", user_id=str(user_id), session_id=str(session_id))
+         return SessionEndResult(duration_minutes=int(duration.total_seconds() / 60),
+                                messages_exchanged=len(session.messages), final_differential=session.differential,
+                                summary=summary, recommendations=self._generate_recommendations(session))
+ 
++    async def _save_completed_session(self, session: SessionState, summary: str | None) -> None:
++        """Save the ended session, and its record and event if it has a finding.
++
++        M1-gate P0: a failure is never swallowed. Returning a successful SessionEndResult while the diagnosis record
++        never landed silently loses clinical data."""
++        if self._repository is None:
++            return
++        record = self._completed_record(session)
++        event = None
++        if record is not None:
++            # An end that is repeated has the ids of the first one: it updates the record, and consumers drop its event.
++            event = DiagnosisRecordedEvent(
++                event_id=uuid5(session.session_id, "diagnosis-recorded"),
++                user_id=session.user_id, session_id=session.session_id, record_id=record.id,
++                primary_diagnosis=record.primary_diagnosis, dsm5_code=record.dsm5_code, severity=record.severity,
++                confidence=record.confidence, requires_clinical_review=record.requires_clinical_review)
++            if self._event_publisher is None:
++                logger.warning("diagnosis_completed_event_unpublished", session_id=str(session.session_id))
++        try:
++            # The rows belong to the user of the session, also when a clinician ends it. ``end_session`` has checked
++            # that the session is the one of this user.
++            with acting_as_user(session.user_id):
++                await self._repository.save_completed_session(
++                    self._completed_session(session, summary), record,
++                    event=to_kafka_event(event) if event is not None else None, publish=self._event_publisher)
++        except Exception as e:
++            # Only the type is logged: the error's text may quote the session.
++            logger.error("session_record_persist_failed", session_id=str(session.session_id),
++                         error_type=type(e).__name__)
++            raise
++        logger.info("session_record_persisted", session_id=str(session.session_id), record=record is not None)
++        # Dispatch diagnosis recorded event (C-14), inside this process only
++        if self._event_dispatcher and event is not None:
++            await self._event_dispatcher.dispatch(event)
++
++    def _completed_session(self, session: SessionState, summary: str | None) -> DiagnosisSessionEntity:
++        """The ended session as it is stored."""
++        user_id, session_id = session.user_id, session.session_id
++        primary = session.differential.primary if session.differential else None
++        hypotheses = [primary] if primary else []
++        if session.differential:
++            hypotheses += session.differential.alternatives
++        symptoms = [SymptomEntity(
++            id=s.symptom_id, name=s.name, description=s.description, symptom_type=s.symptom_type, severity=s.severity,
++            onset=s.onset, duration=s.duration, frequency=s.frequency, triggers=s.triggers,
++            extracted_from=s.extracted_from, confidence=s.confidence, session_id=session_id, user_id=user_id,
++        ) for s in session.symptoms]
++        return DiagnosisSessionEntity(
++            id=session_id, user_id=user_id, session_number=session.session_number, phase=session.phase,
++            symptoms=symptoms, hypotheses=[HypothesisEntity(
++                id=h.hypothesis_id, name=h.name, dsm5_code=h.dsm5_code, icd11_code=h.icd11_code,
++                confidence=h.confidence, confidence_level=ConfidenceScore.create(h.confidence).level,
++                criteria_met=h.criteria_met, criteria_missing=h.criteria_missing,
++                supporting_evidence=h.supporting_evidence, contra_evidence=h.contra_evidence, severity=h.severity,
++                hitop_dimensions=h.hitop_dimensions, session_id=session_id,
++            ) for h in hypotheses],
++            primary_hypothesis_id=primary.hypothesis_id if primary else None,
++            messages=list(session.messages), safety_flags=list(dict.fromkeys(session.safety_flags)),
++            started_at=session.started_at, ended_at=_now(), is_active=False, summary=summary,
++            recommendations=self._generate_recommendations(session), created_at=session.started_at,
++        )
++
++    def _completed_record(self, session: SessionState) -> DiagnosisRecordEntity | None:
++        """The diagnosis record of the ended session; None if it has no symptoms or no primary hypothesis."""
++        primary = session.differential.primary if session.differential else None
++        if primary is None or not session.symptoms:
++            return None
++        return DiagnosisRecordEntity(
++            id=uuid5(session.session_id, "diagnosis-record"), user_id=session.user_id, session_id=session.session_id,
++            primary_diagnosis=primary.name, dsm5_code=primary.dsm5_code or None, icd11_code=primary.icd11_code or None,
++            confidence=primary.confidence, confidence_level=ConfidenceScore.create(primary.confidence).level.value,
++            severity=primary.severity, symptom_summary=[s.name for s in session.symptoms],
++            supporting_evidence=primary.supporting_evidence,
++            differential_diagnoses=[h.name for h in session.differential.alternatives],
++            recommendations=self._generate_recommendations(session),
++            # Nothing decides yet whether a clinician has to look at it (WS-16.19). Unknown means yes.
++            requires_clinical_review=True,
++        )
++
+     def _generate_session_summary(self, session: SessionState) -> str:
+         """Generate session summary."""
+         primary = session.differential.primary.name if session.differential and session.differential.primary else "undetermined"
+@@ -1155,8 +1214,10 @@ class DiagnosisService(ServiceBase):
+                     "symptom_count": len(r.symptom_summary),
+                 } for r in records]
+                 return HistoryResult(sessions=sessions)
++            except PHIDecryptError:
++                raise  # a history that cannot be read is not an empty one
+             except Exception as e:
+-                logger.warning("history_repo_load_failed", user_id=str(user_id), error=str(e))
++                logger.warning("history_repo_load_failed", user_id=str(user_id), error_type=type(e).__name__)
+         return HistoryResult(sessions=[])
+ 
+     async def get_session_state(self, session_id: UUID, user_id: UUID | None = None) -> dict[str, Any]:
+diff --git a/services/diagnosis_service/src/events.py b/services/diagnosis_service/src/events.py
+index cb0c719..43d6319 100644
+--- a/services/diagnosis_service/src/events.py
++++ b/services/diagnosis_service/src/events.py
+@@ -3,10 +3,12 @@ Solace-AI Diagnosis Service - Domain Events.
+ Event definitions and dispatcher for diagnosis workflow.
+ """
+ from __future__ import annotations
++import re
+ from collections.abc import Iterable
+ from dataclasses import dataclass, field, replace
+ from datetime import datetime, timezone
+ from decimal import Decimal
++from functools import lru_cache
+ from typing import Any, Callable, Awaitable
+ from uuid import UUID, uuid4
+ import structlog
+@@ -23,6 +25,12 @@ SERVICE_NAME = "diagnosis-service"
+ # Safety flags whose name differs from the solace_clinical category code of the same risk (used by ``domain.risk``).
+ _FLAG_TO_CATEGORY = {"harm_to_others": "homicidal_ideation"}
+ 
++# ``diagnosis.completed`` knows three severities.
++_COMPLETED_SEVERITY = {"MINIMAL": "MILD", "MILD": "MILD", "MODERATE": "MODERATE", "MODERATELY_SEVERE": "MODERATE",
++                       "SEVERE": "SEVERE"}
++_CODE_PATTERN = re.compile(r"[A-Z][0-9]{2}(\.[0-9]{1,3})?")
++_UNSPECIFIED = "unspecified"
++
+ EventHandler = Callable[["DiagnosisEvent"], Awaitable[None]]
+ 
+ 
+@@ -119,6 +127,7 @@ class DiagnosisRecordedEvent(DiagnosisEvent):
+     dsm5_code: str | None = None
+     severity: SeverityLevel = SeverityLevel.MILD
+     confidence: Decimal = Decimal("0.5")
++    requires_clinical_review: bool = False
+ 
+ 
+ @dataclass
+@@ -172,11 +181,23 @@ def _without_user_text(event: DiagnosisEvent) -> DiagnosisEvent:
+     return event
+ 
+ 
++@lru_cache(maxsize=1)
++def _own_disorders() -> frozenset[str]:
++    """The disorder names of the rule-based generator. Any other name is free text of the model."""
++    from .domain.differential import DifferentialGenerator  # the domain package imports this module
++    generator = DifferentialGenerator()
++    return frozenset(generator._format_disorder_name(disorder) for disorder in generator._dsm5_criteria)
++
++
+ def to_kafka_event(event: DiagnosisEvent) -> Any:
+     """Convert local diagnosis event to canonical Kafka event for inter-service messaging.
+ 
+     Maps diagnosis completion events to canonical schemas. Returns None for internal-only events, a safety flag
+     included (the service publishes the crisis event itself), or if solace_events is not available.
++
++    ``diagnosis.completed`` leaves the service, so it holds no free text: a name that the model has made up can quote
++    the user, and is sent as "unspecified", like anything that does not look like a code. The record keeps both.
++    ``stepped_care_level`` 0 means "not instrument-assessed": this service scores no questionnaire.
+     """
+     try:
+         from solace_events.schemas import (
+@@ -201,17 +222,25 @@ def to_kafka_event(event: DiagnosisEvent) -> Any:
+         primary = None
+         if event.primary_diagnosis:
+             severity_str = event.severity.value if hasattr(event.severity, "value") else str(event.severity)
+-            severity_map = {"MILD": "MILD", "MODERATE": "MODERATE", "SEVERE": "SEVERE"}
++            known, code = event.primary_diagnosis in _own_disorders(), event.dsm5_code or ""
++            if event.confidence < Decimal("0.50"):
++                confidence = Confidence.LOW
++            elif event.confidence < Decimal("0.70"):
++                confidence = Confidence.MODERATE
++            elif event.confidence < Decimal("0.85"):
++                confidence = Confidence.HIGH
++            else:
++                confidence = Confidence.VERY_HIGH
+             primary = ClinicalHypothesis(
+-                condition_code=event.dsm5_code or "unspecified",
+-                condition_name=event.primary_diagnosis,
+-                confidence=Confidence.MODERATE,
++                condition_code=code if _CODE_PATTERN.fullmatch(code) else _UNSPECIFIED,
++                condition_name=event.primary_diagnosis if known else _UNSPECIFIED,
++                confidence=confidence,
+                 evidence_summary="",
+-                severity=severity_map.get(severity_str.upper(), "MODERATE"),
++                severity=_COMPLETED_SEVERITY.get(severity_str.upper(), "MODERATE"),
+             )
+         return KafkaDiagnosisCompleted(
+             **base, assessment_id=event.record_id, primary_hypothesis=primary,
+-            stepped_care_level=0,
++            stepped_care_level=0, requires_clinical_review=event.requires_clinical_review,
+         )
+ 
+     return None
+diff --git a/services/diagnosis_service/src/infrastructure/postgres_repository.py b/services/diagnosis_service/src/infrastructure/postgres_repository.py
+index 258cfa8..40a9718 100644
+--- a/services/diagnosis_service/src/infrastructure/postgres_repository.py
++++ b/services/diagnosis_service/src/infrastructure/postgres_repository.py
+@@ -1,8 +1,13 @@
+ """
+ Solace-AI Diagnosis Service - PostgreSQL Repository Implementation.
+ 
+-PostgreSQL-backed repository for diagnosis session and record persistence.
+-Uses asyncpg for async database operations with connection pooling.
++PostgreSQL-backed repository for diagnosis session and record persistence, on the service's one
++default pool (``solace_app``, FORCE row level security): outside ``acting_as_user`` reads return
++nothing and writes are refused.
++
++``DIAGNOSIS_PHI_FIELDS`` is encrypted at rest with the IF-13 codec, bound to ``table.column`` and the
++row's ``user_id``. A JSONB column in it holds one JSON string: the encrypted ``json.dumps`` of its
++value. A stored value that cannot be read raises ``PHIDecryptError``; it is never read as empty.
+ 
+ Architecture Layer: Infrastructure
+ Principles: Repository Pattern, Dependency Inversion
+@@ -10,13 +15,18 @@ Principles: Repository Pattern, Dependency Inversion
+ from __future__ import annotations
+ 
+ import json
++import re
++from collections.abc import Awaitable, Callable
+ from datetime import datetime, timezone
+ from decimal import Decimal
+-from typing import TYPE_CHECKING, Any
++from typing import TYPE_CHECKING, Any, TypeVar
+ from uuid import UUID
+ 
+ import structlog
+ 
++from solace_infrastructure.database import ConnectionPoolManager
++from solace_security.phi_codec import PHICodec, PHIDecryptError
++
+ from ..domain.entities import (
+     DiagnosisRecordEntity,
+     DiagnosisSessionEntity,
+@@ -31,17 +41,21 @@ from ..schemas import (
+ )
+ from .repository import DiagnosisRepositoryPort
+ 
+-try:
+-    from solace_infrastructure.database import ConnectionPoolManager
+-    from solace_infrastructure.feature_flags import FeatureFlags
+-except ImportError:
+-    ConnectionPoolManager = None
+-    FeatureFlags = None
+-
+ if TYPE_CHECKING:
+-    from solace_infrastructure.postgres import PostgresClient
++    from solace_events.schemas import BaseEvent
+ 
+ logger = structlog.get_logger(__name__)
++_J = TypeVar("_J", list, dict)
++
++# Encrypted at rest. The phase, the severity, the confidence and the review fields stay readable.
++DIAGNOSIS_PHI_FIELDS: dict[str, tuple[str, ...]] = {
++    "diagnosis_sessions": ("messages", "safety_flags", "summary", "session_metadata", "recommendations"),
++    "diagnosis_records": (
++        "primary_diagnosis", "dsm5_code", "icd11_code", "symptom_summary", "supporting_evidence",
++        "differential_diagnoses", "clinician_notes", "recommendations", "assessment_scores",
++    ),
++}
++_SESSIONS, _RECORDS = DIAGNOSIS_PHI_FIELDS
+ 
+ 
+ def _decimal_encoder(obj: Any) -> Any:
+@@ -58,60 +72,103 @@ def _decimal_encoder(obj: Any) -> Any:
+ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
+     """PostgreSQL implementation of diagnosis repository."""
+ 
+-    POOL_NAME = "diagnosis_db"
++    POOL_NAME = "default"
+ 
+-    def __init__(self, client: PostgresClient, schema: str = "public") -> None:
+-        import re as _re
+-        assert _re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', schema), f"Invalid schema name: {schema}"
+-        self._client = client
+-        self._schema = schema
++    def __init__(self, codec: PHICodec, schema: str = "public") -> None:
++        if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", schema):
++            raise ValueError(f"Invalid schema name: {schema}")
++        self._codec = codec
+         # Table names from config, not user input
+-        self._sessions_table = f"{schema}.diagnosis_sessions"
+-        self._records_table = f"{schema}.diagnosis_records"
++        self._sessions_table = f"{schema}.{_SESSIONS}"
++        self._records_table = f"{schema}.{_RECORDS}"
+         self._stats = {"sessions_saved": 0, "records_saved": 0, "queries": 0, "deletes": 0}
+ 
+     def _acquire(self):
+-        """Get connection from ConnectionPoolManager or legacy client."""
+-        if ConnectionPoolManager is not None and FeatureFlags is not None and FeatureFlags.is_enabled("use_connection_pool_manager"):
+-            return ConnectionPoolManager.acquire(self.POOL_NAME)
+-        if self._client is not None:
+-            return self._client.acquire()
+-        raise Exception("No database connection available.")
++        """Get a connection from the service's default pool; it carries the acting user for RLS."""
++        return ConnectionPoolManager.acquire(self.POOL_NAME)
++
++    def _transaction(self):
++        """The same connection with an open transaction: every write of the block is kept, or none."""
++        return ConnectionPoolManager.transaction(self.POOL_NAME)
++
++    def _encrypt(self, field: str, value: str | None, owner_id: UUID) -> str | None:
++        return self._codec.encrypt(value, field=field, owner_id=owner_id)
++
++    def _encrypt_json(self, field: str, value: list | dict, owner_id: UUID) -> str | None:
++        return self._encrypt(field, json.dumps(value, default=_decimal_encoder), owner_id)
++
++    def _decrypt(self, row: dict[str, Any], table: str, column: str) -> str | None:
++        return self._codec.decrypt(row[column], field=f"{table}.{column}", owner_id=row["user_id"])
++
++    def _decrypt_json(self, row: dict[str, Any], table: str, column: str, kind: type[_J]) -> _J:
++        """Decrypt a JSONB PHI column. Clear JSON goes through the codec too, which refuses it in strict."""
++        stored = row[column]
++        text = stored if isinstance(stored, str) else json.dumps(stored)
++        text = self._decrypt({**row, column: text}, table, column)
++        try:
++            value = json.loads(text)
++        except ValueError:  # it holds the whole plaintext, so it is not chained
++            value = None
++        if not isinstance(value, kind):
++            raise PHIDecryptError(f"malformed JSON for field {table}.{column}")
++        return value
++
++    async def save_completed_session(
++        self,
++        session: DiagnosisSessionEntity,
++        record: DiagnosisRecordEntity | None,
++        *,
++        event: BaseEvent | None = None,
++        publish: Callable[..., Awaitable[UUID]] | None = None,
++    ) -> None:
++        """Save an ended session, its record if it has one, and the outbox row of ``event``: all of them or none.
++
++        ``publish`` is the event plane's: it writes the outbox row on the connection of this transaction. Its error,
++        like any other, rolls everything back and is raised.
++        """
++        async with self._transaction() as conn:
++            await self._write_session(conn, session)
++            if record is not None:
++                await self._write_record(conn, record)
++            if event is not None and publish is not None:
++                await publish(event, conn=conn)
++        self._stats["sessions_saved"] += 1
++        self._stats["records_saved"] += record is not None
++        logger.debug("completed_session_saved_postgres", session_id=str(session.id), record=record is not None)
+ 
+     async def save_session(self, session: DiagnosisSessionEntity) -> None:
+         """Save a diagnosis session to PostgreSQL."""
++        async with self._transaction() as conn:
++            await self._write_session(conn, session)
++        self._stats["sessions_saved"] += 1
++        logger.debug("session_saved_postgres", session_id=str(session.id))
++
++    async def _write_session(self, conn: Any, session: DiagnosisSessionEntity) -> None:
++        """Insert or update the row of the session on ``conn``."""
+         session.touch()
+ 
+         # JSON storage chosen for MVP simplicity. Relational tables
+         # (diagnosis_symptoms, diagnosis_hypotheses) exist in migration for
+         # future per-symptom/per-hypothesis querying. Migrate to relational
+         # writes post-MVP for optimized clinical analytics queries.
+-        # Serialize symptoms and hypotheses to JSON
+-        symptoms_json = json.dumps(
+-            [self._symptom_to_dict(s) for s in session.symptoms],
+-            default=_decimal_encoder,
+-        )
+-        hypotheses_json = json.dumps(
+-            [self._hypothesis_to_dict(h) for h in session.hypotheses],
+-            default=_decimal_encoder,
+-        )
+-        messages_json = json.dumps(session.messages)
+-        metadata_json = json.dumps(session.metadata, default=_decimal_encoder)
+-        recommendations_json = json.dumps(session.recommendations)
++        details = {
++            "symptoms": [self._symptom_to_dict(s) for s in session.symptoms],
++            "hypotheses": [self._hypothesis_to_dict(h) for h in session.hypotheses],
++        }
++        if session.metadata:
++            details["metadata"] = session.metadata
+ 
+         query = f"""
+             INSERT INTO {self._sessions_table} (
+-                id, user_id, session_number, phase, symptoms, hypotheses,
+-                primary_hypothesis_id, messages, safety_flags, started_at,
+-                ended_at, is_active, summary, recommendations, metadata,
+-                created_at, updated_at, version
++                id, user_id, session_number, phase, primary_hypothesis_id,
++                messages, safety_flags, started_at, ended_at, is_active,
++                summary, recommendations, session_metadata,
++                created_at, updated_at, version, encryption_key_id
+             ) VALUES (
+-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18
++                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17
+             )
+             ON CONFLICT (id) DO UPDATE SET
+                 phase = EXCLUDED.phase,
+-                symptoms = EXCLUDED.symptoms,
+-                hypotheses = EXCLUDED.hypotheses,
+                 primary_hypothesis_id = EXCLUDED.primary_hypothesis_id,
+                 messages = EXCLUDED.messages,
+                 safety_flags = EXCLUDED.safety_flags,
+@@ -119,34 +176,32 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
+                 is_active = EXCLUDED.is_active,
+                 summary = EXCLUDED.summary,
+                 recommendations = EXCLUDED.recommendations,
+-                metadata = EXCLUDED.metadata,
++                session_metadata = EXCLUDED.session_metadata,
+                 updated_at = EXCLUDED.updated_at,
+-                version = EXCLUDED.version
++                version = EXCLUDED.version,
++                encryption_key_id = EXCLUDED.encryption_key_id
+         """
+-        async with self._acquire() as conn:
+-            await conn.execute(
+-                query,
+-                session.id,
+-                session.user_id,
+-                session.session_number,
+-                session.phase.value,
+-                symptoms_json,
+-                hypotheses_json,
+-                session.primary_hypothesis_id,
+-                messages_json,
+-                session.safety_flags,
+-                session.started_at,
+-                session.ended_at,
+-                session.is_active,
+-                session.summary,
+-                recommendations_json,
+-                metadata_json,
+-                session.created_at,
+-                session.updated_at,
+-                session.version,
+-            )
+-            self._stats["sessions_saved"] += 1
+-            logger.debug("session_saved_postgres", session_id=str(session.id))
++        owner = session.user_id
++        await conn.execute(
++            query,
++            session.id,
++            owner,
++            session.session_number,
++            session.phase.value,
++            session.primary_hypothesis_id,
++            self._encrypt_json(f"{_SESSIONS}.messages", session.messages, owner),
++            self._encrypt_json(f"{_SESSIONS}.safety_flags", session.safety_flags, owner),
++            session.started_at,
++            session.ended_at,
++            session.is_active,
++            self._encrypt(f"{_SESSIONS}.summary", session.summary, owner),
++            self._encrypt_json(f"{_SESSIONS}.recommendations", session.recommendations, owner),
++            self._encrypt_json(f"{_SESSIONS}.session_metadata", details, owner),
++            session.created_at,
++            session.updated_at,
++            session.version,
++            self._codec.active_key_id,
++        )
+ 
+     async def get_session(self, session_id: UUID) -> DiagnosisSessionEntity | None:
+         """Get a session by ID from PostgreSQL."""
+@@ -191,31 +246,23 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
+     async def delete_session(self, session_id: UUID) -> bool:
+         """Delete a session from PostgreSQL."""
+         query = f"DELETE FROM {self._sessions_table} WHERE id = $1"
+-        async with self._acquire() as conn:
++        async with self._transaction() as conn:
+             result = await conn.execute(query, session_id)
+-            deleted = result.split()[-1] != "0"
+-            if deleted:
+-                self._stats["deletes"] += 1
+-                logger.debug("session_deleted_postgres", session_id=str(session_id))
+-            return deleted
+-
+-    @staticmethod
+-    def _current_encryption_key_id() -> str:
+-        """Encryption key id for the NOT-NULL column. Uses the configured PHI
+-        encryptor's current key, or a stable default when encryption is off."""
+-        try:
+-            from solace_infrastructure.database.base_models import get_phi_encryptor
+-            enc = get_phi_encryptor()
+-            if enc is not None:
+-                return getattr(
+-                    enc._encryptor._key_manager, "current_key_id", "primary"
+-                ) or "primary"
+-        except Exception:
+-            pass
+-        return "primary"
++        deleted = result.split()[-1] != "0"
++        if deleted:
++            self._stats["deletes"] += 1
++            logger.debug("session_deleted_postgres", session_id=str(session_id))
++        return deleted
+ 
+     async def save_record(self, record: DiagnosisRecordEntity) -> None:
+         """Save a diagnosis record to PostgreSQL."""
++        async with self._transaction() as conn:
++            await self._write_record(conn, record)
++        self._stats["records_saved"] += 1
++        logger.debug("record_saved_postgres", record_id=str(record.id))
++
++    async def _write_record(self, conn: Any, record: DiagnosisRecordEntity) -> None:
++        """Insert or update the row of the record on ``conn``."""
+         record.touch()
+ 
+         query = f"""
+@@ -224,9 +271,10 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
+                 confidence, severity, symptom_summary, supporting_evidence,
+                 differential_diagnoses, recommendations, assessment_scores,
+                 clinician_notes, reviewed, reviewed_by, reviewed_at,
++                requires_clinical_review, confidence_level,
+                 created_at, updated_at, version, encryption_key_id
+             ) VALUES (
+-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21
++                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23
+             )
+             ON CONFLICT (id) DO UPDATE SET
+                 primary_diagnosis = EXCLUDED.primary_diagnosis,
+@@ -243,41 +291,41 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
+                 reviewed = EXCLUDED.reviewed,
+                 reviewed_by = EXCLUDED.reviewed_by,
+                 reviewed_at = EXCLUDED.reviewed_at,
++                requires_clinical_review = EXCLUDED.requires_clinical_review,
++                confidence_level = EXCLUDED.confidence_level,
+                 updated_at = EXCLUDED.updated_at,
+                 version = EXCLUDED.version,
+                 encryption_key_id = EXCLUDED.encryption_key_id
+         """
+-        # REV-04: diagnosis_records.encryption_key_id is NOT NULL with no server
+-        # default; the raw INSERT bypasses the ORM before_insert listener that
+-        # would set it, so provide it explicitly or every insert fails.
+-        key_id = getattr(record, "encryption_key_id", None) or self._current_encryption_key_id()
+-        async with self._acquire() as conn:
+-            await conn.execute(
+-                query,
+-                record.id,
+-                record.user_id,
+-                record.session_id,
+-                record.primary_diagnosis,
+-                record.dsm5_code,
+-                record.icd11_code,
+-                float(record.confidence),
+-                record.severity.value,
+-                record.symptom_summary,
+-                record.supporting_evidence,
+-                record.differential_diagnoses,
+-                record.recommendations,
+-                json.dumps(record.assessment_scores),
+-                record.clinician_notes,
+-                record.reviewed,
+-                record.reviewed_by,
+-                record.reviewed_at,
+-                record.created_at,
+-                record.updated_at,
+-                record.version,
+-                key_id,
+-            )
+-            self._stats["records_saved"] += 1
+-            logger.debug("record_saved_postgres", record_id=str(record.id))
++        owner = record.user_id
++        await conn.execute(
++            query,
++            record.id,
++            owner,
++            record.session_id,
++            self._encrypt(f"{_RECORDS}.primary_diagnosis", record.primary_diagnosis, owner),
++            self._encrypt(f"{_RECORDS}.dsm5_code", record.dsm5_code, owner),
++            self._encrypt(f"{_RECORDS}.icd11_code", record.icd11_code, owner),
++            float(record.confidence),
++            record.severity.value,
++            self._encrypt_json(f"{_RECORDS}.symptom_summary", record.symptom_summary, owner),
++            self._encrypt_json(f"{_RECORDS}.supporting_evidence", record.supporting_evidence, owner),
++            self._encrypt_json(f"{_RECORDS}.differential_diagnoses", record.differential_diagnoses, owner),
++            self._encrypt_json(f"{_RECORDS}.recommendations", record.recommendations, owner),
++            self._encrypt_json(f"{_RECORDS}.assessment_scores", record.assessment_scores, owner),
++            self._encrypt(f"{_RECORDS}.clinician_notes", record.clinician_notes, owner),
++            record.reviewed,
++            record.reviewed_by,
++            record.reviewed_at,
++            # Never left to the default of the column, which says that no clinician has to look (WS-16.2).
++            record.requires_clinical_review,
++            record.confidence_level,
++            record.created_at,
++            record.updated_at,
++            record.version,
++            # REV-04: NOT NULL without a server default.
++            self._codec.active_key_id,
++        )
+ 
+     async def get_record(self, record_id: UUID) -> DiagnosisRecordEntity | None:
+         """Get a diagnosis record by ID from PostgreSQL."""
+@@ -308,16 +356,11 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
+         """Delete all data for a user (GDPR) from PostgreSQL."""
+         deleted_count = 0
+ 
+-        async with self._acquire() as conn:
+-            # Delete sessions
+-            sessions_query = f"DELETE FROM {self._sessions_table} WHERE user_id = $1"
+-            result = await conn.execute(sessions_query, user_id)
+-            deleted_count += int(result.split()[-1])
+-
+-            # Delete records
+-            records_query = f"DELETE FROM {self._records_table} WHERE user_id = $1"
+-            result = await conn.execute(records_query, user_id)
+-            deleted_count += int(result.split()[-1])
++        async with self._transaction() as conn:
++            # The records come first: with the sessions they would go in a cascade that nobody counts.
++            for table in (self._records_table, self._sessions_table):
++                result = await conn.execute(f"DELETE FROM {table} WHERE user_id = $1", user_id)
++                deleted_count += int(result.split()[-1])
+ 
+         self._stats["deletes"] += deleted_count
+         logger.info("user_data_deleted_postgres", user_id=str(user_id), deleted_count=deleted_count)
+@@ -329,7 +372,7 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
+         """Get history of a specific symptom for user from PostgreSQL."""
+         self._stats["queries"] += 1
+         query = f"""
+-            SELECT symptoms FROM {self._sessions_table}
++            SELECT user_id, session_metadata FROM {self._sessions_table}
+             WHERE user_id = $1
+             ORDER BY created_at DESC
+         """
+@@ -337,10 +380,8 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
+         async with self._acquire() as conn:
+             rows = await conn.fetch(query, user_id)
+             for row in rows:
+-                symptoms_data = row["symptoms"]
+-                if isinstance(symptoms_data, str):
+-                    symptoms_data = json.loads(symptoms_data)
+-                for s_data in symptoms_data:
++                details = self._decrypt_json(dict(row), _SESSIONS, "session_metadata", dict)
++                for s_data in details.get("symptoms", []):
+                     if s_data.get("name", "").lower() == symptom_name.lower():
+                         symptoms.append(self._dict_to_symptom(s_data))
+ 
+@@ -482,43 +523,24 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
+ 
+     def _row_to_session(self, row: dict[str, Any]) -> DiagnosisSessionEntity:
+         """Convert a database row to a DiagnosisSessionEntity."""
+-        # Parse JSON fields
+-        symptoms_data = row.get("symptoms", [])
+-        if isinstance(symptoms_data, str):
+-            symptoms_data = json.loads(symptoms_data)
+-
+-        hypotheses_data = row.get("hypotheses", [])
+-        if isinstance(hypotheses_data, str):
+-            hypotheses_data = json.loads(hypotheses_data)
+-
+-        messages = row.get("messages", [])
+-        if isinstance(messages, str):
+-            messages = json.loads(messages)
+-
+-        metadata = row.get("metadata", {})
+-        if isinstance(metadata, str):
+-            metadata = json.loads(metadata)
+-
+-        recommendations = row.get("recommendations", [])
+-        if isinstance(recommendations, str):
+-            recommendations = json.loads(recommendations)
++        details = self._decrypt_json(row, _SESSIONS, "session_metadata", dict)
+ 
+         return DiagnosisSessionEntity(
+             id=row["id"],
+             user_id=row["user_id"],
+             session_number=row.get("session_number", 1),
+             phase=DiagnosisPhase(row.get("phase", "rapport")),
+-            symptoms=[self._dict_to_symptom(s) for s in symptoms_data],
+-            hypotheses=[self._dict_to_hypothesis(h) for h in hypotheses_data],
++            symptoms=[self._dict_to_symptom(s) for s in details.get("symptoms", [])],
++            hypotheses=[self._dict_to_hypothesis(h) for h in details.get("hypotheses", [])],
+             primary_hypothesis_id=row.get("primary_hypothesis_id"),
+-            messages=messages,
+-            safety_flags=row.get("safety_flags", []),
++            messages=self._decrypt_json(row, _SESSIONS, "messages", list),
++            safety_flags=self._decrypt_json(row, _SESSIONS, "safety_flags", list),
+             started_at=row.get("started_at", datetime.now(timezone.utc)),
+             ended_at=row.get("ended_at"),
+             is_active=row.get("is_active", True),
+-            summary=row.get("summary"),
+-            recommendations=recommendations,
+-            metadata=metadata,
++            summary=self._decrypt(row, _SESSIONS, "summary"),
++            recommendations=self._decrypt_json(row, _SESSIONS, "recommendations", list),
++            metadata=details.get("metadata", {}),
+             created_at=row.get("created_at", datetime.now(timezone.utc)),
+             updated_at=row.get("updated_at", datetime.now(timezone.utc)),
+             version=row.get("version", 1),
+@@ -526,28 +548,26 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
+ 
+     def _row_to_record(self, row: dict[str, Any]) -> DiagnosisRecordEntity:
+         """Convert a database row to a DiagnosisRecordEntity."""
+-        assessment_scores = row.get("assessment_scores", {})
+-        if isinstance(assessment_scores, str):
+-            assessment_scores = json.loads(assessment_scores)
+-
+         return DiagnosisRecordEntity(
+             id=row["id"],
+             user_id=row["user_id"],
+             session_id=row["session_id"],
+-            primary_diagnosis=row.get("primary_diagnosis", ""),
+-            dsm5_code=row.get("dsm5_code"),
+-            icd11_code=row.get("icd11_code"),
++            primary_diagnosis=self._decrypt(row, _RECORDS, "primary_diagnosis"),
++            dsm5_code=self._decrypt(row, _RECORDS, "dsm5_code"),
++            icd11_code=self._decrypt(row, _RECORDS, "icd11_code"),
+             confidence=Decimal(str(row.get("confidence", "0.5"))),
+             severity=SeverityLevel.from_string(row.get("severity", "mild")),
+-            symptom_summary=row.get("symptom_summary", []),
+-            supporting_evidence=row.get("supporting_evidence", []),
+-            differential_diagnoses=row.get("differential_diagnoses", []),
+-            recommendations=row.get("recommendations", []),
+-            assessment_scores=assessment_scores,
+-            clinician_notes=row.get("clinician_notes"),
++            symptom_summary=self._decrypt_json(row, _RECORDS, "symptom_summary", list),
++            supporting_evidence=self._decrypt_json(row, _RECORDS, "supporting_evidence", list),
++            differential_diagnoses=self._decrypt_json(row, _RECORDS, "differential_diagnoses", list),
++            recommendations=self._decrypt_json(row, _RECORDS, "recommendations", list),
++            assessment_scores=self._decrypt_json(row, _RECORDS, "assessment_scores", dict),
++            clinician_notes=self._decrypt(row, _RECORDS, "clinician_notes"),
+             reviewed=row.get("reviewed", False),
+             reviewed_by=row.get("reviewed_by"),
+             reviewed_at=row.get("reviewed_at"),
++            requires_clinical_review=row["requires_clinical_review"],
++            confidence_level=row["confidence_level"],
+             created_at=row.get("created_at", datetime.now(timezone.utc)),
+             updated_at=row.get("updated_at", datetime.now(timezone.utc)),
+             version=row.get("version", 1),
+diff --git a/services/diagnosis_service/src/infrastructure/repository.py b/services/diagnosis_service/src/infrastructure/repository.py
+index 4e87c6e..e2d5dd0 100644
+--- a/services/diagnosis_service/src/infrastructure/repository.py
++++ b/services/diagnosis_service/src/infrastructure/repository.py
+@@ -5,7 +5,8 @@ Provides persistence abstraction for diagnosis entities.
+ from __future__ import annotations
+ import os
+ from abc import ABC, abstractmethod
+-from typing import Any
++from collections.abc import Awaitable, Callable
++from typing import TYPE_CHECKING, Any
+ from uuid import UUID
+ import structlog
+ 
+@@ -13,6 +14,10 @@ from ..domain.entities import (
+     DiagnosisSessionEntity, SymptomEntity, DiagnosisRecordEntity,
+ )
+ 
++if TYPE_CHECKING:
++    from solace_events.schemas import BaseEvent
++    from solace_security.phi_codec import PHICodec
++
+ logger = structlog.get_logger(__name__)
+ 
+ 
+@@ -43,6 +48,15 @@ class DiagnosisRepositoryPort(ABC):
+     async def save_record(self, record: DiagnosisRecordEntity) -> None:
+         """Save a diagnosis record."""
+ 
++    @abstractmethod
++    async def save_completed_session(
++        self, session: DiagnosisSessionEntity, record: DiagnosisRecordEntity | None, *,
++        event: BaseEvent | None = None, publish: Callable[..., Awaitable[UUID]] | None = None,
++    ) -> None:
++        """Save an ended session with its record, and publish the event, in one transaction. An error saves nothing.
++
++        ``record`` is None for a session without a diagnosis."""
++
+     @abstractmethod
+     async def get_record(self, record_id: UUID) -> DiagnosisRecordEntity | None:
+         """Get a diagnosis record by ID."""
+@@ -68,34 +82,27 @@ class RepositoryFactory:
+     """Factory for creating repository instances."""
+ 
+     _instance: DiagnosisRepositoryPort | None = None
+-    _postgres_client: Any | None = None
+-    _use_postgres: bool = False
++    _codec: PHICodec | None = None
+     _schema: str = "public"
+ 
+     @classmethod
+-    def configure(
+-        cls,
+-        use_postgres: bool = False,
+-        postgres_client: Any | None = None,
+-        schema: str = "public",
+-    ) -> None:
+-        """Configure the factory for creating repositories."""
+-        cls._use_postgres = use_postgres
+-        cls._postgres_client = postgres_client
++    def configure(cls, codec: PHICodec | None = None, schema: str = "public") -> None:
++        """Configure the factory for creating repositories. The codec encrypts the PHI columns."""
++        cls._codec = codec
+         cls._schema = schema
+         cls._instance = None  # Reset to pick up new config
+ 
+     @classmethod
+-    def create_postgres(cls, client: Any, schema: str = "public") -> DiagnosisRepositoryPort:
++    def create_postgres(cls, codec: PHICodec, schema: str = "public") -> DiagnosisRepositoryPort:
+         """Create PostgreSQL repository."""
+         from .postgres_repository import PostgresDiagnosisRepository
+-        return PostgresDiagnosisRepository(client, schema=schema)
++        return PostgresDiagnosisRepository(codec=codec, schema=schema)
+ 
+     @classmethod
+     def get_default(cls) -> DiagnosisRepositoryPort:
+         """Get default repository instance (singleton).
+ 
+-        Requires PostgreSQL configuration. In-memory repositories are only
++        Requires PostgreSQL configuration and the PHI codec. In-memory repositories are only
+         available through test fixtures.
+         Uses ConnectionPoolManager for pool management.
+         """
+@@ -105,35 +112,15 @@ class RepositoryFactory:
+                 raise RuntimeError(
+                     "For tests, use InMemoryDiagnosisRepository from tests/fixtures.py"
+                 )
+-            # Explicit postgres configuration takes priority
+-            if cls._use_postgres and cls._postgres_client is not None:
+-                from .postgres_repository import PostgresDiagnosisRepository
+-                cls._instance = PostgresDiagnosisRepository(
+-                    cls._postgres_client,
+-                    schema=cls._schema,
+-                )
+-                logger.info("diagnosis_repository_created", type="postgres")
+-            else:
+-                # Auto-detect postgres via ConnectionPoolManager
+-                try:
+-                    from solace_infrastructure.database import ConnectionPoolManager
+-                    from .postgres_repository import PostgresDiagnosisRepository
+-                    cls._instance = PostgresDiagnosisRepository(
+-                        ConnectionPoolManager,
+-                        schema=cls._schema,
+-                    )
+-                    logger.info("diagnosis_repository_created", type="postgres_auto")
+-                except (ImportError, Exception) as e:
+-                    raise RuntimeError(
+-                        "PostgreSQL is required. Set POSTGRES_* environment variables. "
+-                        "For testing, set ENVIRONMENT=test and use test fixtures."
+-                    ) from e
++            if cls._codec is None:
++                raise RuntimeError("the diagnosis repository requires the PHI codec: call configure(codec=...) first")
++            cls._instance = cls.create_postgres(cls._codec, schema=cls._schema)
++            logger.info("diagnosis_repository_created", type="postgres")
+         return cls._instance
+ 
+     @classmethod
+     def reset(cls) -> None:
+         """Reset the singleton instance."""
+         cls._instance = None
+-        cls._postgres_client = None
+-        cls._use_postgres = False
++        cls._codec = None
+         cls._schema = "public"
+diff --git a/services/diagnosis_service/src/main.py b/services/diagnosis_service/src/main.py
+index ff421df..20f5436 100644
+--- a/services/diagnosis_service/src/main.py
++++ b/services/diagnosis_service/src/main.py
+@@ -95,12 +95,13 @@ async def build_diagnosis_components(
+     """Compose the diagnosis service from the runtime's clients and register its checks and stops.
+ 
+     The session store is built on ``runtime.redis`` and never owns a connection: the runtime
+-    closes Redis. In a strict environment a missing event plane, Redis client or Postgres pool
+-    is fatal.
++    closes Redis. In a strict environment a missing event plane, Redis client, PHI codec or Postgres
++    pool is fatal. Elsewhere the service runs without a repository if the pool or the codec is
++    missing, and ``/ready`` says so: nothing is ever stored unencrypted.
+     """
+     from .domain.differential import DifferentialGenerator, DifferentialSettings
+     from .domain.symptom_extractor import SymptomExtractor, SymptomExtractorSettings
+-    from .infrastructure.repository import RepositoryFactory
++    from .infrastructure.postgres_repository import PostgresDiagnosisRepository
+     from services.shared.infrastructure.llm_client import LLMClientSettings, UnifiedLLMClient
+ 
+     strict = is_strict_environment(settings.environment)
+@@ -118,11 +119,19 @@ async def build_diagnosis_components(
+             "redis", "diagnosis session store requires REDIS_URL in strict environments"
+         )
+ 
+-    repository = RepositoryFactory.get_default() if runtime.pg_pool is not None else None
+-    if repository is None and strict:
++    if runtime.phi_codec is None and (strict or is_strict_environment()):
++        raise StartupDependencyError("phi_codec", "diagnosis stores no PHI without its codec in strict environments")
++
++    missing = [name for name, part in (("postgres", runtime.pg_pool), ("phi_codec", runtime.phi_codec)) if part is None]
++    if "postgres" in missing and strict:
+         raise StartupDependencyError(
+             "postgres", "diagnosis repository requires Postgres in strict environments"
+         )
++    repository = None
++    if missing:
++        logger.warning("diagnosis_persistence_disabled", missing=missing)
++    else:
++        repository = PostgresDiagnosisRepository(codec=runtime.phi_codec)
+ 
+     # The crisis screen reads this lexicon on every message. Loading it is slow, so it happens here, once and off the
+     # event loop. A broken lexicon raises and stops the start in every environment.
+@@ -146,7 +155,8 @@ async def build_diagnosis_components(
+         # REV-16: durable live-session store; None when Redis is unavailable outside strict
+         # (the service then keeps sessions in memory and /ready reports not ready).
+         session_store=session_store,
+-        # Crisis events go straight to the outbox: the dispatcher and the bridge would swallow a failure.
++        # Crisis and completion events go straight to the outbox: the dispatcher and the bridge would swallow a
++        # failure, and a completion event shares the transaction of its record.
+         event_publisher=runtime.event_plane.publish if runtime.event_plane is not None else None,
+     )
+     await service.initialize()
+@@ -162,8 +172,10 @@ async def build_diagnosis_components(
+         return True, "ok"
+ 
+     async def _repository_ready() -> tuple[bool, str]:
+-        if repository is None or runtime.pg_pool is None:
++        if runtime.pg_pool is None:
+             return False, "postgres unavailable"
++        if repository is None:
++            return False, "phi codec unavailable"
+         return True, "ok"  # the runtime's own "postgres" check probes this pool
+ 
+     runtime.register_readiness_check("diagnosis_service", _service_ready, critical=True)
+@@ -206,7 +218,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+         if settings.events_enabled:
+             from .infrastructure.event_bridge import initialize_event_bridge
+             bridge = await initialize_event_bridge(postgres_pool=runtime.pg_pool)
+-            components.event_dispatcher.subscribe_all(bridge.bridge_event)
+             app.state.event_bridge = bridge
+             runtime.register_shutdown("diagnosis_event_bridge", bridge.stop)
+             # The runtime stops in reverse order, so the bridge stops before the service. The crisis pages that
+diff --git a/services/diagnosis_service/tests/fixtures.py b/services/diagnosis_service/tests/fixtures.py
+index c01af27..2a044de 100644
+--- a/services/diagnosis_service/tests/fixtures.py
++++ b/services/diagnosis_service/tests/fixtures.py
+@@ -4,6 +4,7 @@ In-memory repository implementations for testing purposes only.
+ """
+ from __future__ import annotations
+ import os
++from collections.abc import Awaitable, Callable
+ from datetime import datetime
+ from typing import Any
+ from uuid import UUID
+@@ -86,6 +87,17 @@ class InMemoryDiagnosisRepository(DiagnosisRepositoryPort):
+         self._stats["records_saved"] += 1
+         logger.debug("record_saved", record_id=str(record.id), user_id=str(record.user_id))
+ 
++    async def save_completed_session(
++        self, session: DiagnosisSessionEntity, record: DiagnosisRecordEntity | None, *, event: Any = None,
++        publish: Callable[..., Awaitable[UUID]] | None = None,
++    ) -> None:
++        """Save an ended session and its record, and publish the event. Nothing is saved if that fails."""
++        if event is not None and publish is not None:
++            await publish(event)
++        await self.save_session(session)
++        if record is not None:
++            await self.save_record(record)
++
+     async def get_record(self, record_id: UUID) -> DiagnosisRecordEntity | None:
+         """Get a diagnosis record by ID."""
+         self._stats["queries"] += 1
+diff --git a/services/diagnosis_service/tests/test_end_session_persistence.py b/services/diagnosis_service/tests/test_end_session_persistence.py
+index c103117..499a0c9 100644
+--- a/services/diagnosis_service/tests/test_end_session_persistence.py
++++ b/services/diagnosis_service/tests/test_end_session_persistence.py
+@@ -1,20 +1,29 @@
+ """M1 gate P0: end_session must not silently swallow a clinical-record persist failure.
+ 
+ REV-04 fixed the specific NOT-NULL trigger that used to guarantee the save failed,
+-but the broad ``try/except`` around ``save_record`` in ``end_session`` still catches
++but the broad ``try/except`` around the save in ``end_session`` still caught
+ *any* persistence failure (pool exhaustion, transient outage, a future constraint),
+-logs a warning, and returns a normal ``SessionEndResult``. The caller sees a
+-successful session end with a summary while the diagnosis record never lands in
++logged a warning, and returned a normal ``SessionEndResult``. The caller saw a
++successful session end with a summary while the diagnosis record never landed in
+ Postgres — clinical data silently lost.
+ 
+ The record write must fail loud so the caller/API surfaces it and can retry.
++
++MVP-128 / MVP-253: the session row, the record and the ``diagnosis.completed`` event go to the repository in one call,
++and a session without symptoms or without a primary hypothesis has neither record nor event.
+ """
+ from __future__ import annotations
+ 
++from contextlib import asynccontextmanager
++from decimal import Decimal
+ from uuid import uuid4
+ 
++import fakeredis.aioredis
+ import pytest
++import redis.exceptions
++from structlog.testing import capture_logs
+ 
++from services.diagnosis_service.src import main as diagnosis_main
+ from services.diagnosis_service.src.domain.differential import (
+     DifferentialGenerator,
+     DifferentialSettings,
+@@ -27,24 +36,51 @@ from services.diagnosis_service.src.domain.symptom_extractor import (
+     SymptomExtractor,
+     SymptomExtractorSettings,
+ )
++from services.diagnosis_service.src.events import DiagnosisRecordedEvent, to_kafka_event
++from services.diagnosis_service.src.infrastructure.postgres_repository import PostgresDiagnosisRepository
++from services.diagnosis_service.src.infrastructure.redis_session_repository import build_session_store
++from services.diagnosis_service.src.main import DiagnosisServiceAppSettings, build_diagnosis_components
++from services.diagnosis_service.src.schemas import (
++    DiagnosisPhase,
++    DifferentialDTO,
++    HypothesisDTO,
++    SeverityLevel,
++)
++from services.diagnosis_service.tests.fixtures import InMemoryDiagnosisRepository
++from services.diagnosis_service.tests.runtime_fakes import CapturingDispatcher, CapturingPublisher, fake_runtime
++from solace_infrastructure.runtime import StartupDependencyError
++
++MARKER = "zqxmarker"
++MESSAGE = f"I feel sad and hopeless and tired all the time {MARKER}"
+ 
+ 
+ class _FailingRepo:
+-    """Repository whose save_record fails (e.g. transient DB outage)."""
++    """Repository whose save_completed_session fails (e.g. transient DB outage)."""
+ 
+-    async def save_record(self, record):  # noqa: ANN001
+-        raise RuntimeError("DB pool exhausted")
++    async def save_completed_session(self, session, record, *, event=None, publish=None):  # noqa: ANN001
++        raise RuntimeError(f"DB pool exhausted {MARKER}")
+ 
+ 
+-def _service_with_repo(repo) -> DiagnosisService:  # noqa: ANN001
++def _service_with_repo(repo, **parts) -> DiagnosisService:  # noqa: ANN001
+     return DiagnosisService(
+         settings=DiagnosisServiceSettings(),
+         symptom_extractor=SymptomExtractor(SymptomExtractorSettings()),
+         differential_generator=DifferentialGenerator(DifferentialSettings()),
+         repository=repo,
++        **parts,
+     )
+ 
+ 
++async def _with_symptoms(service):  # noqa: ANN001
++    """A session with one turn that names symptoms: its user and its id."""
++    await service.initialize()
++    owner = uuid4()
++    sid = (await service.start_session(owner, "assessment", {}, None)).session_id
++    await service.assess(user_id=owner, session_id=sid, message=MESSAGE, conversation_history=[], existing_symptoms=[],
++                         current_phase=DiagnosisPhase.RAPPORT, current_differential=None, user_context={})
++    return owner, sid
++
++
+ @pytest.mark.asyncio
+ async def test_end_session_propagates_persistence_failure() -> None:
+     service = _service_with_repo(_FailingRepo())
+@@ -62,3 +98,218 @@ async def test_end_session_propagates_persistence_failure() -> None:
+         await service.end_session(
+             user_id=owner, session_id=started.session_id, generate_summary=False
+         )
++
++
++@pytest.mark.asyncio
++async def test_end_session_failure_records_no_history() -> None:
++    dispatcher, publisher = CapturingDispatcher(), CapturingPublisher()
++    service = _service_with_repo(_FailingRepo(), event_dispatcher=dispatcher, event_publisher=publisher.publish)
++    owner, sid = await _with_symptoms(service)
++    with capture_logs() as logs, pytest.raises(RuntimeError, match="DB pool exhausted"):
++        await service.end_session(owner, sid, True)
++    assert service._user_history == {} and publisher.events == [] and list(service._active_sessions) == [sid]
++    assert not [e for e in dispatcher.events if isinstance(e, DiagnosisRecordedEvent)]
++    assert [e["error_type"] for e in logs if e["event"] == "session_record_persist_failed"] == ["RuntimeError"]
++    assert MARKER not in str(logs)
++    service._repository = InMemoryDiagnosisRepository()
++    await service.end_session(owner, sid, True)
++    assert len(service._user_history[owner]) == 1 and len(publisher.events) == 1
++
++
++@pytest.mark.asyncio
++async def test_mvp_253_the_event_names_the_record_and_is_sent_once() -> None:
++    dispatcher, publisher, repo = CapturingDispatcher(), CapturingPublisher(), InMemoryDiagnosisRepository()
++    service = _service_with_repo(repo, event_dispatcher=dispatcher, event_publisher=publisher.publish)
++    owner, sid = await _with_symptoms(service)
++    end = await service.end_session(owner, sid, True)
++    [event], [record] = publisher.events, await repo.list_user_records(owner)
++    assert (event.event_type, event.assessment_id, event.session_id, event.user_id) == (
++        "diagnosis.completed", record.id, sid, owner)
++    assert record.primary_diagnosis == end.final_differential.primary.name == event.primary_hypothesis.condition_name
++    # In this process the event is dispatched as before.
++    [local] = [e for e in dispatcher.events if isinstance(e, DiagnosisRecordedEvent)]
++    assert local.record_id == record.id and local.event_id == event.metadata.event_id
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("lacks", ["symptoms", "primary"])
++async def test_mvp_128_a_session_without_a_finding_has_no_record_and_no_event(lacks) -> None:
++    dispatcher, publisher, repo = CapturingDispatcher(), CapturingPublisher(), InMemoryDiagnosisRepository()
++    service = _service_with_repo(repo, event_dispatcher=dispatcher, event_publisher=publisher.publish)
++    owner, sid = await _with_symptoms(service)
++    if lacks == "symptoms":
++        service._active_sessions[sid].symptoms = []
++    else:
++        service._active_sessions[sid].differential = DifferentialDTO()
++    await service.end_session(owner, sid, True)
++    assert publisher.events == [] and await repo.list_user_records(owner) == []
++    assert not [e for e in dispatcher.events if isinstance(e, DiagnosisRecordedEvent)]
++    saved = await repo.get_session(sid)
++    assert saved.is_active is False and saved.ended_at is not None and len(saved.messages) == 2
++
++
++@pytest.mark.asyncio
++async def test_mvp_253_a_record_without_an_event_plane_is_kept_and_said_to_be_unpublished() -> None:
++    repo = InMemoryDiagnosisRepository()
++    service = _service_with_repo(repo)
++    owner, sid = await _with_symptoms(service)
++    with capture_logs() as logs:
++        await service.end_session(owner, sid, True)
++    assert len(await repo.list_user_records(owner)) == 1
++    assert [e["log_level"] for e in logs if e["event"] == "diagnosis_completed_event_unpublished"] == ["warning"]
++
++
++@pytest.mark.asyncio
++async def test_mvp_128_a_stored_session_that_cannot_be_deleted_does_not_fail_an_end_that_is_saved() -> None:
++    """An error would make the caller end the session, and send the event, again."""
++    store = build_session_store(fakeredis.aioredis.FakeRedis(decode_responses=True))
++
++    async def _fail(session_id):
++        raise redis.exceptions.ConnectionError(f"synthetic {MARKER}")
++
++    publisher, repo = CapturingPublisher(), InMemoryDiagnosisRepository()
++    service = _service_with_repo(repo, event_publisher=publisher.publish, session_store=store)
++    owner, sid = await _with_symptoms(service)
++    store.delete_session = _fail
++    with capture_logs() as logs:
++        assert (await service.end_session(owner, sid, True)).messages_exchanged == 2
++    assert service._active_sessions == {} and len(publisher.events) == len(await repo.list_user_records(owner)) == 1
++    assert [(e["log_level"], e["error_type"]) for e in logs if e["event"] == "ended_session_not_deleted"] == [
++        ("error", "ConnectionError")]
++    assert MARKER not in str(logs)
++
++
++# --- the diagnosis.completed event --------------------------------------------------------------------------
++
++
++def _kafka(**fields):
++    return to_kafka_event(DiagnosisRecordedEvent(
++        user_id=uuid4(), session_id=uuid4(), **{"primary_diagnosis": "Panic Disorder", "dsm5_code": "F41.0", **fields}))
++
++
++@pytest.mark.parametrize(("severity", "sent"), [
++    (SeverityLevel.MINIMAL, "MILD"), (SeverityLevel.MILD, "MILD"), (SeverityLevel.MODERATE, "MODERATE"),
++    (SeverityLevel.MODERATELY_SEVERE, "MODERATE"), (SeverityLevel.SEVERE, "SEVERE")])
++def test_mvp_253_the_event_has_the_severity_of_the_record(severity, sent) -> None:
++    assert _kafka(severity=severity).primary_hypothesis.severity == sent
++
++
++@pytest.mark.parametrize(("confidence", "sent"), [
++    ("0", "LOW"), ("0.49", "LOW"), ("0.50", "MODERATE"), ("0.69", "MODERATE"), ("0.70", "HIGH"), ("0.84", "HIGH"),
++    ("0.85", "VERY_HIGH"), ("1", "VERY_HIGH")])
++def test_mvp_253_the_event_has_the_confidence_of_the_record(confidence, sent) -> None:
++    assert _kafka(confidence=Decimal(confidence)).primary_hypothesis.confidence.value == sent
++
++
++def test_mvp_253_the_event_says_whether_a_clinician_has_to_look_and_that_no_instrument_was_used() -> None:
++    assert _kafka().requires_clinical_review is False and _kafka(requires_clinical_review=True).requires_clinical_review
++    assert _kafka().stepped_care_level == 0 and _kafka().assessment_instruments_used == []
++    assert _kafka().primary_hypothesis.evidence_summary == ""
++    assert _kafka(primary_diagnosis="").primary_hypothesis is None
++
++
++@pytest.mark.parametrize(("name", "code", "sent"), [
++    ("Panic Disorder", "F41.0", ("Panic Disorder", "F41.0")),
++    ("Generalized Anxiety Disorder", None, ("Generalized Anxiety Disorder", "unspecified")),
++    (f"Grief: {MARKER}", "F43.21", ("unspecified", "F43.21")),
++    (f"Panic Disorder {MARKER}", f"F41.0 {MARKER}", ("unspecified", "unspecified")),
++    ("Panic Disorder", MARKER, ("Panic Disorder", "unspecified")),
++    ("Panic Disorder", "F41.0\n", ("Panic Disorder", "unspecified")),
++    (f"{MARKER}", "", ("unspecified", "unspecified"))])
++def test_mvp_253_the_free_text_of_the_model_never_leaves_the_service(name, code, sent) -> None:
++    event = _kafka(primary_diagnosis=name, dsm5_code=code)
++    assert (event.primary_hypothesis.condition_name, event.primary_hypothesis.condition_code) == sent
++    assert MARKER not in str(event.to_dict())
++
++
++@pytest.mark.asyncio
++async def test_mvp_253_every_disorder_of_the_rules_keeps_its_name() -> None:
++    generator = DifferentialGenerator(DifferentialSettings())
++    for disorder, criteria in generator._dsm5_criteria.items():
++        sent = _kafka(primary_diagnosis=generator._format_disorder_name(disorder), dsm5_code=criteria["dsm5_code"])
++        assert sent.primary_hypothesis.condition_name == generator._format_disorder_name(disorder)
++        assert sent.primary_hypothesis.condition_code == criteria["dsm5_code"]
++
++
++@pytest.mark.asyncio
++async def test_mvp_128_the_name_of_the_model_stays_in_the_record() -> None:
++    publisher, repo = CapturingPublisher(), InMemoryDiagnosisRepository()
++    service = _service_with_repo(repo, event_publisher=publisher.publish)
++    owner, sid = await _with_symptoms(service)
++    service._active_sessions[sid].differential = DifferentialDTO(
++        primary=HypothesisDTO(hypothesis_id=uuid4(), name=f"Grief {MARKER}", dsm5_code="", confidence="0.6"))
++    await service.end_session(owner, sid, True)
++    [record], [event] = await repo.list_user_records(owner), publisher.events
++    assert record.primary_diagnosis == f"Grief {MARKER}" and record.dsm5_code is None
++    assert MARKER not in str(event.to_dict())
++
++
++# --- the start of the service -------------------------------------------------------------------------------
++
++
++def _runtime(**parts):
++    return fake_runtime(redis=fakeredis.aioredis.FakeRedis(decode_responses=True), pg_pool=object(),
++                        event_plane=CapturingPublisher(), **parts)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("service_env", "bare_env"), [("production", "test"), ("staging", "test"),
++                                                       ("development", "production")])
++async def test_mvp_128_a_strict_start_without_the_phi_codec_is_refused(monkeypatch, service_env, bare_env) -> None:
++    monkeypatch.setenv("ENVIRONMENT", bare_env)
++    with pytest.raises(StartupDependencyError, match="phi_codec"):
++        await build_diagnosis_components(_runtime(environment=service_env),
++                                         DiagnosisServiceAppSettings(environment=service_env))
++
++
++@pytest.mark.asyncio
++async def test_mvp_128_the_repository_gets_the_codec_of_the_runtime(monkeypatch) -> None:
++    monkeypatch.setattr(diagnosis_main, "load_lexicon", lambda: None)
++    codec = object()
++    components = await build_diagnosis_components(_runtime(phi_codec=codec), DiagnosisServiceAppSettings())
++    assert isinstance(components.repository, PostgresDiagnosisRepository) and components.repository._codec is codec
++    assert components.service._repository is components.repository
++
++
++@pytest.mark.asyncio
++async def test_mvp_128_a_dev_start_without_the_phi_codec_stores_no_record_and_is_not_ready(monkeypatch) -> None:
++    monkeypatch.setattr(diagnosis_main, "load_lexicon", lambda: None)
++    runtime = _runtime()
++    with capture_logs() as logs:
++        components = await build_diagnosis_components(runtime, DiagnosisServiceAppSettings())
++    check, critical = runtime.readiness_checks["diagnosis_repository"]
++    assert components.repository is None and critical is True and (await check())[0] is False
++    assert [e["missing"] for e in logs if e["event"] == "diagnosis_persistence_disabled"] == [["phi_codec"]]
++
++
++@pytest.mark.asyncio
++async def test_mvp_253_the_bridge_does_not_send_the_event_a_second_time(monkeypatch) -> None:
++    """The repository captures ``diagnosis.completed`` in the transaction of the record."""
++    monkeypatch.setattr(diagnosis_main, "load_lexicon", lambda: None)
++    bridged = []
++
++    class _Bridge:
++        async def bridge_event(self, event) -> None:
++            bridged.append(event)
++
++        async def stop(self) -> None:
++            pass
++
++    async def _bridge(**kwargs):
++        return _Bridge()
++
++    runtime = _runtime(phi_codec=object())
++
++    @asynccontextmanager
++    async def _service_runtime(app, spec):
++        yield runtime
++
++    monkeypatch.setattr(diagnosis_main, "service_runtime", _service_runtime)
++    monkeypatch.setattr("services.diagnosis_service.src.infrastructure.event_bridge.initialize_event_bridge", _bridge)
++    app = diagnosis_main.create_application()
++    async with diagnosis_main.lifespan(app):
++        service = app.state.diagnosis_service
++        service._repository = InMemoryDiagnosisRepository()
++        owner, sid = await _with_symptoms(service)
++        await service.end_session(owner, sid, True)
++    assert bridged == [] and [e.event_type for e in runtime.event_plane.events] == ["diagnosis.completed"]
+diff --git a/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py b/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py
+index 1a4b69b..98b335d 100644
+--- a/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py
++++ b/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py
+@@ -546,8 +546,8 @@ async def test_mvp_047_a_session_that_ended_during_a_read_does_not_come_back(era
+         async def delete_user_data(self, user_id):
+             return 0
+ 
+-        async def save_record(self, record):
+-            return record
++        async def save_completed_session(self, session, record, *, event=None, publish=None):
++            return None
+ 
+     svc, uid, start = await _started(store=_SlowReply())
+     svc._repository = _Repository()
+@@ -594,10 +594,10 @@ class _SlowDelete(_Store):
+             await self._wait()
+             return 0
+ 
+-        async def save_record(record):
+-            return record
++        async def save_completed_session(session, record, *, event=None, publish=None):
++            return None
+ 
+-        return SimpleNamespace(delete_user_data=delete_user_data, save_record=save_record)
++        return SimpleNamespace(delete_user_data=delete_user_data, save_completed_session=save_completed_session)
+ 
+ 
+ async def _removal(erased: bool):
+@@ -671,7 +671,10 @@ async def test_mvp_047_a_deletion_that_failed_can_be_repeated(erased) -> None:
+     svc, store, uid, sid, remove = await _removal(erased)
+     store.delete_error = redis.exceptions.ConnectionError("synthetic")
+     store.go.set()
+-    with pytest.raises((redis.exceptions.ConnectionError, ErasureIncomplete)):
++    if erased:
++        with pytest.raises(ErasureIncomplete):
++            await asyncio.wait_for(remove(), 5)
++    else:  # WS-16.8: the record is saved, so the end is no error (``ended_session_not_deleted`` is in the log)
+         await asyncio.wait_for(remove(), 5)
+     assert svc._active_sessions == {}
+     if not erased:  # a failed Postgres delete does not keep the erasure from deleting the stored session
+diff --git a/services/diagnosis_service/tests/test_mvp_121_one_crisis_event_per_turn.py b/services/diagnosis_service/tests/test_mvp_121_one_crisis_event_per_turn.py
+index 8ea8c3b..1e6f82b 100644
+--- a/services/diagnosis_service/tests/test_mvp_121_one_crisis_event_per_turn.py
++++ b/services/diagnosis_service/tests/test_mvp_121_one_crisis_event_per_turn.py
+@@ -642,9 +642,7 @@ async def test_mvp_121_a_crisis_turn_writes_one_outbox_event_with_the_bridge_att
+                                                        ("development", "production")])
+ async def test_mvp_121_a_strict_start_without_an_event_plane_is_refused(monkeypatch, service_env, bare_env) -> None:
+     monkeypatch.setenv("ENVIRONMENT", bare_env)
+-    runtime = fake_runtime(redis=_redis(), environment=service_env)
+-    monkeypatch.setattr("services.diagnosis_service.src.infrastructure.repository.RepositoryFactory.get_default",
+-                        lambda: object())
++    runtime = fake_runtime(redis=_redis(), environment=service_env, phi_codec=object())
+     runtime.pg_pool = object()
+     with pytest.raises(StartupDependencyError, match="events"):
+         await build_diagnosis_components(runtime, DiagnosisServiceAppSettings(environment=service_env))
+diff --git a/services/diagnosis_service/tests/test_mvp_252_session_blob_encrypted.py b/services/diagnosis_service/tests/test_mvp_252_session_blob_encrypted.py
+new file mode 100644
+index 0000000..b266bbd
+--- /dev/null
++++ b/services/diagnosis_service/tests/test_mvp_252_session_blob_encrypted.py
+@@ -0,0 +1,478 @@
++"""MVP-252: the diagnosis Redis blob holds no plaintext messages or flags and stops growing with every turn."""
++from __future__ import annotations
++
++import json
++from datetime import UTC, datetime
++from uuid import uuid4
++
++import fakeredis
++import fakeredis.aioredis
++import pytest
++from pydantic import ValidationError
++from structlog.testing import capture_logs
++
++from services.diagnosis_service.src import main as diagnosis_main
++from services.diagnosis_service.src.domain.models import SessionState
++from services.diagnosis_service.src.domain.service import CRISIS_SAFETY_QUESTION, DiagnosisService
++from services.diagnosis_service.src.domain.symptom_extractor import SymptomExtractor, SymptomExtractorSettings
++from services.diagnosis_service.src.infrastructure.redis_session_repository import (
++    DiagnosisSessionRedisSettings,
++    DiagnosisSessionStore,
++    build_session_store,
++)
++from services.diagnosis_service.src.main import DiagnosisServiceAppSettings, build_diagnosis_components
++from services.diagnosis_service.src.schemas import (
++    DiagnosisPhase,
++    DifferentialDTO,
++    HypothesisDTO,
++    ReasoningStep,
++    ReasoningStepResultDTO,
++    SymptomDTO,
++    SymptomType,
++)
++from services.diagnosis_service.tests.fixtures import InMemoryDiagnosisRepository
++from services.diagnosis_service.tests.runtime_fakes import CapturingPublisher, fake_runtime
++from solace_clinical.phrases import load_phrase_set
++from solace_common.enums import CrisisLevel
++from solace_infrastructure.runtime import StartupDependencyError
++from solace_security.phi_codec import PHICodec, PHIDecryptError
++
++MARKER = "zqxmarker"
++CRISIS_TEXT = f"{next(p.text for p in load_phrase_set().positive if p.min_level is CrisisLevel.CRITICAL)}. {MARKER}"
++CALM = f"We planted tomatoes and watched a film on Saturday {MARKER}"
++FIELD = "diagnosis_session_blob"
++
++
++def _codec(key_id: str = "test-k1", *, strict: bool = True) -> PHICodec:
++    keys = {"test-k1": bytes(range(32)), "test-k2": b"\x02" * 32}
++    return PHICodec(active_key_id=key_id, keys={key_id: keys[key_id]}, search_salt=b"s" * 16, allow_plaintext=not strict)
++
++
++@pytest.fixture
++def phi_codec() -> PHICodec:
++    return _codec()
++
++
++def _redis(server: fakeredis.FakeServer | None = None):
++    return fakeredis.aioredis.FakeRedis(server=server or fakeredis.FakeServer(), decode_responses=True)
++
++
++def _key(session_id) -> str:
++    return f"solace:diagnosis:session:{session_id}"
++
++
++def _step(step: ReasoningStep, text: str) -> ReasoningStepResultDTO:
++    return ReasoningStepResultDTO(step=step, input_summary=text, output_summary=text, details={"note": text})
++
++
++def _turn(text: str) -> list[dict[str, str]]:
++    return [{"role": "user", "content": text}, {"role": "assistant", "content": f"reply to {text}"}]
++
++
++def _full_session() -> SessionState:
++    """A session that has a value in every field."""
++    return SessionState(
++        user_id=uuid4(), session_number=3, phase=DiagnosisPhase.CRISIS,
++        symptoms=[SymptomDTO(symptom_id=uuid4(), name=MARKER, description=MARKER, symptom_type=SymptomType.EMOTIONAL)],
++        differential=DifferentialDTO(primary=HypothesisDTO(hypothesis_id=uuid4(), name=MARKER, confidence="0.6")),
++        messages=_turn(MARKER), reasoning_history=[_step(step, MARKER) for step in ReasoningStep],
++        safety_flags=["self_harm", MARKER], crisis_watch_turns_left=2, crisis_watch_until=datetime.now(UTC),
++        phase_before_crisis=DiagnosisPhase.HISTORY)
++
++
++def _svc(store, **parts) -> DiagnosisService:
++    return DiagnosisService(symptom_extractor=SymptomExtractor(SymptomExtractorSettings()), session_store=store,
++                            event_publisher=CapturingPublisher().publish, **parts)
++
++
++async def _started(svc):
++    await svc.initialize()
++    uid = uuid4()
++    return uid, (await svc.start_session(uid, "assessment", {}, None)).session_id
++
++
++async def _assess(svc, uid, sid, message=CALM):
++    return await svc.assess(user_id=uid, session_id=sid, message=message, conversation_history=[], existing_symptoms=[],
++                            current_phase=DiagnosisPhase.RAPPORT, current_differential=None, user_context={})
++
++
++# --- 1. the envelope ----------------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_mvp_252_blob_is_ciphertext(phi_codec) -> None:
++    client = _redis()
++    store = DiagnosisSessionStore(client=client, codec=phi_codec)
++    session = SessionState(user_id=uuid4(), messages=[{"role": "user", "content": "my secret worry"}], safety_flags=["self_harm"])
++    await store.save_session_cas_merge(session)
++    raw = await client.get(f"solace:diagnosis:session:{session.session_id}")
++    assert "my secret worry" not in raw and "self_harm" not in raw
++    envelope = json.loads(raw)
++    assert envelope["user_id"] == str(session.user_id) and envelope["enc"].startswith("enc:v1:") and envelope["version"] == 1
++    loaded = await store.get_session(session.session_id)
++    assert loaded.messages[-1]["content"] == "my secret worry" and loaded.safety_flags == ["self_harm"]
++
++
++@pytest.mark.asyncio
++async def test_mvp_252_only_the_owner_and_the_write_are_readable_and_every_field_survives(phi_codec) -> None:
++    client, session = _redis(), _full_session()
++    store = build_session_store(client, codec=phi_codec)
++    await store.save_session_cas_merge(session)
++    raw = await client.get(_key(session.session_id))
++    envelope = json.loads(raw)
++    assert set(envelope) == {"user_id", "version", "write_id", "enc"} and envelope["write_id"] == session.write_id
++    assert MARKER not in raw and "crisis" not in raw
++    assert await store.get_session(session.session_id) == session
++    assert MARKER in phi_codec.decrypt(envelope["enc"], field=FIELD, owner_id=session.user_id)
++    for key in await client.keys("*"):  # nothing else in Redis holds text either
++        assert MARKER not in str(await client.smembers(key) if "user_sessions" in key else await client.get(key))
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("damage", ["another-key", "another-owner", "another-session", "clear", "clear-inside", "no-user"])
++async def test_mvp_252_a_blob_that_cannot_be_trusted_is_unreadable(phi_codec, damage) -> None:
++    client, session, other = _redis(), _full_session(), _full_session()
++    store = DiagnosisSessionStore(client=client, codec=phi_codec)
++    other.user_id = session.user_id
++    await store.save_session_cas_merge(session)
++    await store.save_session_cas_merge(other)
++    key = _key(session.session_id)
++    envelope = json.loads(await client.get(key))
++    clear = phi_codec.decrypt(envelope["enc"], field=FIELD, owner_id=session.user_id)
++    if damage == "another-key":
++        store = DiagnosisSessionStore(client=client, codec=_codec("test-k2"))
++    elif damage == "another-session":
++        await client.set(key, await client.get(_key(other.session_id)))
++    elif damage == "clear":
++        await client.set(key, clear)
++    else:
++        change = {"another-owner": {"user_id": str(uuid4())}, "clear-inside": {"enc": clear}, "no-user": {"user_id": ""}}
++        await client.set(key, json.dumps({**envelope, **change[damage]}))
++    with pytest.raises((PHIDecryptError, ValueError)) as failure:
++        await store.get_session(session.session_id)
++    assert MARKER not in str(failure.value)
++
++
++@pytest.mark.asyncio
++async def test_mvp_252_a_clear_blob_is_read_outside_strict_and_encrypted_by_the_next_write() -> None:
++    client, session = _redis(), _full_session()
++    await DiagnosisSessionStore(client=client).save_session_cas_merge(session)
++    assert MARKER in await client.get(_key(session.session_id))  # written before the codec came
++    store = DiagnosisSessionStore(client=client, codec=_codec(strict=False))
++    loaded = await store.get_session(session.session_id)
++    assert loaded == session
++    await store.save_session_cas_merge(loaded)
++    assert MARKER not in await client.get(_key(session.session_id)) and loaded.version == 2
++
++
++@pytest.mark.asyncio
++async def test_mvp_252_a_store_without_the_codec_does_not_read_an_encrypted_blob(phi_codec) -> None:
++    client, session = _redis(), _full_session()
++    await DiagnosisSessionStore(client=client, codec=phi_codec).save_session_cas_merge(session)
++    with pytest.raises(PHIDecryptError):
++        await DiagnosisSessionStore(client=client).get_session(session.session_id)
++
++
++@pytest.mark.parametrize("environment", ["staging", "production"])
++def test_mvp_252_strict_store_requires_a_codec(monkeypatch, phi_codec, environment) -> None:
++    monkeypatch.setenv("ENVIRONMENT", environment)
++    with pytest.raises(RuntimeError, match="PHI codec"):
++        DiagnosisSessionStore(client=_redis())
++    with pytest.raises(RuntimeError, match="PHI codec"):
++        build_session_store(_redis())
++    assert build_session_store(_redis(), codec=phi_codec) is not None
++
++
++@pytest.mark.asyncio
++async def test_mvp_252_a_store_without_the_codec_warns_once() -> None:
++    with capture_logs() as logs:
++        store = DiagnosisSessionStore(client=_redis())
++        for _ in range(3):
++            await store.save_session_cas_merge(_full_session())
++    assert [e["log_level"] for e in logs if e["event"] == "diagnosis_session_store_without_phi_codec"] == ["warning"]
++    with capture_logs() as logs:
++        DiagnosisSessionStore(client=_redis(), codec=_codec())
++    assert logs == []
++
++
++@pytest.mark.asyncio
++async def test_mvp_252_the_end_and_the_erasure_find_the_encrypted_sessions(phi_codec) -> None:
++    client = _redis()
++    store, first, second = DiagnosisSessionStore(client=client, codec=phi_codec), _full_session(), _full_session()
++    second.user_id = first.user_id
++    await store.save_session_cas_merge(first)
++    await store.save_session_cas_merge(second)
++    await store.delete_session(first.session_id)
++    assert await client.smembers(f"solace:diagnosis:user_sessions:{first.user_id}") == {str(second.session_id)}
++    assert await store.delete_user_data(first.user_id) == 1 and await client.keys("*") == []
++
++
++# --- 2. the service on an encrypted store -------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_mvp_252_a_crisis_turn_is_stored_encrypted_and_seen_by_another_worker(monkeypatch, phi_codec) -> None:
++    monkeypatch.setenv("ENVIRONMENT", "production")
++    server = fakeredis.FakeServer()
++    here, there = (_svc(DiagnosisSessionStore(client=_redis(server), codec=phi_codec)) for _ in range(2))
++    uid, sid = await _started(here)
++    assert (await _assess(here, uid, sid, CRISIS_TEXT)).degraded == []
++    raw = await _redis(server).get(_key(sid))
++    assert MARKER not in raw and "crisis" not in raw
++    after = await _assess(there, uid, sid)
++    assert after.phase is DiagnosisPhase.CRISIS and after.next_question == CRISIS_SAFETY_QUESTION
++    assert there._active_sessions[sid].crisis_watch_turns_left == 2 and there._active_sessions[sid].safety_flags
++
++
++@pytest.mark.asyncio
++async def test_mvp_252_a_conflict_is_merged_from_the_encrypted_copy(phi_codec) -> None:
++    server = fakeredis.FakeServer()
++    here, there = (DiagnosisSessionStore(client=_redis(server), codec=phi_codec) for _ in range(2))
++    ours = _full_session()
++    await here.save_session_cas_merge(ours)
++    theirs = await there.get_session(ours.session_id)
++    theirs.safety_flags.append("theirs")
++    theirs.messages += _turn("theirs")
++    ours.messages += _turn("ours")
++    await there.save_session_cas_merge(theirs)
++    await here.save_session_cas_merge(ours)
++    stored = await there.get_session(ours.session_id)
++    assert "theirs" in stored.safety_flags and stored.version == 3
++    assert stored.messages == [*_turn(MARKER), *_turn("theirs"), *_turn("ours")]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("message", [CALM, CRISIS_TEXT], ids=["ordinary", "crisis"])
++async def test_mvp_252_an_unreadable_blob_never_fails_a_turn_of_a_session_in_memory(phi_codec, message) -> None:
++    client = _redis()
++    svc = _svc(DiagnosisSessionStore(client=client, codec=phi_codec))
++    uid, sid = await _started(svc)
++    svc._session_store._codec = _codec("test-k2")
++    with capture_logs() as logs:
++        result = await _assess(svc, uid, sid, message)
++    assert result.degraded == ["session_store_unavailable", "session_persist_failed"] and result.response_text
++    assert (result.phase is DiagnosisPhase.CRISIS) is (message == CRISIS_TEXT)
++    assert {e["error_type"] for e in logs if e["event"] == "diagnosis_session_load_failed"} == {"PHIDecryptError"}
++    assert MARKER not in json.dumps(logs, default=str)
++
++
++# --- 3. the limits ------------------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_mvp_252_blob_stops_growing(phi_codec) -> None:
++    client = _redis()
++    svc = _svc(DiagnosisSessionStore(client=client, codec=phi_codec))
++    uid, sid = await _started(svc)
++    sizes = []
++    for i in range(40):
++        await _assess(svc, uid, sid, f"I feel tired and sad today {i}")
++        sizes.append(len(await client.get(_key(sid))))
++    assert max(sizes[30:]) < 1.2 * sizes[29]
++    session = svc._active_sessions[sid]
++    assert len(session.messages) == 50 and session.messages[-2]["content"].endswith(" 39")
++    assert [r.step for r in session.reasoning_history] == list(ReasoningStep) * 2
++
++
++@pytest.mark.asyncio
++async def test_mvp_252_the_limits_do_not_change_what_the_end_reports(phi_codec) -> None:
++    """The count is that of the whole session. The stored transcript has the last turns, and says how many there were."""
++    repo, small = InMemoryDiagnosisRepository(), DiagnosisSessionRedisSettings(max_messages=6)
++    svc = _svc(DiagnosisSessionStore(small, client=_redis(), codec=phi_codec), repository=repo)
++    uid, sid = await _started(svc)
++    for i in range(7):
++        await _assess(svc, uid, sid, f"{CALM} {i}")
++    svc._active_sessions.clear()  # the next call reads the stored session, as another worker does
++    assert (await svc.end_session(uid, sid, True)).messages_exchanged == 14
++    saved = await repo.get_session(sid)
++    assert [m["content"] for m in saved.messages if m["role"] == "user"] == [f"{CALM} {i}" for i in (4, 5, 6)]
++    assert saved.metadata == {"messages_total": 14}
++
++
++@pytest.mark.asyncio
++async def test_mvp_252_a_flag_is_kept_once(phi_codec) -> None:
++    svc = _svc(DiagnosisSessionStore(client=_redis(), codec=phi_codec))
++    uid, sid = await _started(svc)
++    for _ in range(3):
++        assert (await _assess(svc, uid, sid, CRISIS_TEXT)).safety_flags  # every crisis turn still reports its own
++    flags = (await svc._session_store.get_session(sid)).safety_flags
++    assert flags and len(set(flags)) == len(flags)
++
++
++@pytest.mark.asyncio
++async def test_mvp_252_a_session_without_a_store_is_limited_too() -> None:
++    svc = _svc(None)
++    uid, sid = await _started(svc)
++    svc._active_sessions[sid].messages = [m for i in range(40) for m in _turn(str(i))]
++    await _assess(svc, uid, sid)
++    assert len(svc._active_sessions[sid].messages) == 50
++    assert (await svc.end_session(uid, sid, False)).messages_exchanged == 82
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("limit, kept", [(4, ["3", "4"]), (5, ["3", "4"]), (6, ["2", "3", "4"]), (50, list("01234"))])
++async def test_mvp_252_a_turn_is_never_cut_in_two(phi_codec, limit, kept) -> None:
++    store = DiagnosisSessionStore(DiagnosisSessionRedisSettings(max_messages=limit, max_reasoning_steps=2 * limit),
++                                  client=_redis(), codec=phi_codec)
++    session = SessionState(user_id=uuid4(), messages=[m for i in range(5) for m in _turn(str(i))],
++                           reasoning_history=[_step(step, str(i)) for i in range(5) for step in ReasoningStep])
++    await store.save_session_cas_merge(session)
++    stored = await store.get_session(session.session_id)
++    assert stored.messages == [m for name in kept for m in _turn(name)]
++    assert [r.input_summary for r in stored.reasoning_history] == [n for n in kept for _ in ReasoningStep]
++    assert stored.messages_total == session.messages_total == 10
++    assert len(session.messages) == 10  # a write changes nothing in the session that is being used
++
++
++@pytest.mark.parametrize("name, value", [("MAX_MESSAGES", "1"), ("MAX_REASONING_STEPS", "3")])
++def test_mvp_252_the_limits_come_from_the_environment_and_keep_at_least_one_turn(monkeypatch, name, value) -> None:
++    monkeypatch.setenv("DIAGNOSIS_SESSION_STORE_MAX_MESSAGES", "20")
++    monkeypatch.setenv("DIAGNOSIS_SESSION_STORE_MAX_REASONING_STEPS", "12")
++    settings = DiagnosisSessionRedisSettings()
++    assert (settings.max_messages, settings.max_reasoning_steps) == (20, 12)
++    assert DiagnosisSessionStore(settings, client=_redis()).settings is settings
++    monkeypatch.setenv(f"DIAGNOSIS_SESSION_STORE_{name}", value)
++    with pytest.raises(ValidationError):
++        DiagnosisSessionRedisSettings()
++
++
++# --- 4. a worker whose copy is behind the limited list ------------------------------------------------------
++
++
++def _workers(phi_codec, count: int = 2):
++    """Services of several workers on one Redis, with room for three turns and for the steps of one."""
++    server = fakeredis.FakeServer()
++    settings = DiagnosisSessionRedisSettings(max_messages=6, max_reasoning_steps=4)
++    return [_svc(DiagnosisSessionStore(settings, client=_redis(server), codec=phi_codec)) for _ in range(count)]
++
++
++async def _stored(svc, sid) -> tuple[list[str], SessionState]:
++    session = await svc._session_store.get_session(sid)
++    return [m["content"] for m in session.messages if m["role"] == "user"], session
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("read_first", [False, True])
++@pytest.mark.parametrize("turns", [1, 2, 3, 6])
++async def test_mvp_252_turns_that_the_limit_has_cut_off_do_not_come_back(phi_codec, turns, read_first) -> None:
++    here, there = _workers(phi_codec)
++    uid, sid = await _started(here)
++    texts = [f"{CALM} {i}" for i in range(3 + turns + 1)]
++    for text in texts[:3]:
++        await _assess(here, uid, sid, text)
++    for text in texts[3:-1]:
++        await _assess(there, uid, sid, text)
++    if read_first:
++        await here.get_session_state(sid, uid)
++        assert here._active_sessions[sid] == (await _stored(there, sid))[1]
++    assert (await _assess(here, uid, sid, texts[-1])).degraded == []
++    kept, session = await _stored(there, sid)
++    assert kept == texts[-3:] and session.messages_total == 2 * len(texts) and len(session.reasoning_history) == 4
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("turns", [1, 3, 6])
++async def test_mvp_252_a_turn_that_was_not_stored_joins_a_limited_list_once(phi_codec, turns) -> None:
++    """Even if nothing that both workers have is left in the stored list."""
++    here, there = _workers(phi_codec)
++    uid, sid = await _started(here)
++    for name in ("1", "2", "3"):
++        await _assess(here, uid, sid, name)
++    store = here._session_store
++    good, store.save_session_cas_merge = store.save_session_cas_merge, None  # any use fails
++    assert (await _assess(here, uid, sid, "unstored")).degraded == ["session_persist_failed"]
++    store.save_session_cas_merge = good
++    theirs = [f"there {i}" for i in range(turns)]
++    for text in theirs:
++        await _assess(there, uid, sid, text)
++    await _assess(here, uid, sid, "last")
++    kept, session = await _stored(there, sid)
++    assert kept == [*(["3"] + theirs), "unstored", "last"][-3:] and session.messages_total == 2 * (5 + turns)
++    end = await here.end_session(uid, sid, False)
++    assert end.messages_exchanged == 2 * (5 + turns)
++
++
++@pytest.mark.asyncio
++async def test_mvp_252_a_conflict_over_a_limited_list_keeps_the_newest_turn_of_both(phi_codec) -> None:
++    here, there = _workers(phi_codec)
++    uid, sid = await _started(here)
++    for name in ("1", "2", "3"):
++        await _assess(here, uid, sid, name)
++    store = here._session_store
++    good = store.try_save_session
++
++    async def _after_two_turns_there(session):
++        store.try_save_session = good
++        await _assess(there, uid, sid, "there 1")
++        await _assess(there, uid, sid, "there 2")
++        return await good(session)
++
++    store.try_save_session = _after_two_turns_there
++    assert (await _assess(here, uid, sid, "here")).degraded == []
++    kept, session = await _stored(there, sid)
++    assert kept == ["there 1", "there 2", "here"] and session.messages_total == 12
++    assert here._active_sessions[sid].messages[-6:] == session.messages
++
++
++@pytest.mark.asyncio
++async def test_mvp_252_an_older_limited_copy_does_not_throw_the_session_back(phi_codec) -> None:
++    """Redis comes back with an older copy of the key: the later turns are still in memory here."""
++    [svc] = _workers(phi_codec, 1)
++    client = svc._session_store._client
++    uid, sid = await _started(svc)
++    for i in range(5):
++        await _assess(svc, uid, sid, str(i))
++    before = await client.get(_key(sid))
++    for i in (5, 6):
++        await _assess(svc, uid, sid, str(i))
++    session = svc._active_sessions[sid]
++    session.phase = DiagnosisPhase.ASSESSMENT
++    await svc._session_store.save_session_cas_merge(session)
++    await client.set(_key(sid), before)
++    assert (await svc.get_session_state(sid, uid))["phase"] == DiagnosisPhase.ASSESSMENT.value
++    await _assess(svc, uid, sid, "7")
++    kept, stored = await _stored(svc, sid)
++    assert kept == ["5", "6", "7"] and stored.messages_total == 16
++
++
++@pytest.mark.asyncio
++async def test_mvp_252_the_same_words_again_and_again_are_counted_right(phi_codec) -> None:
++    """Turns are told apart by their content, and here all of them are the same."""
++    here, there = _workers(phi_codec)
++    uid, sid = await _started(here)
++    for svc in (here, here, here, there, there, here):
++        assert (await _assess(svc, uid, sid, "yes")).degraded == []
++    kept, stored = await _stored(there, sid)
++    assert kept == ["yes"] * 3 and stored.messages_total == 12
++
++
++# --- 5. the start of the service ----------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("service_env", "bare_env"), [("production", "test"), ("staging", "test"),
++                                                       ("development", "production")])
++async def test_mvp_252_a_strict_start_checks_redis_and_then_the_codec(monkeypatch, service_env, bare_env) -> None:
++    monkeypatch.setenv("ENVIRONMENT", bare_env)
++    settings = DiagnosisServiceAppSettings(environment=service_env)
++    parts = {"pg_pool": object(), "event_plane": CapturingPublisher(), "environment": service_env}
++    with pytest.raises(StartupDependencyError, match="phi_codec"):
++        await build_diagnosis_components(fake_runtime(redis=_redis(), **parts), settings)
++    if service_env != "development":
++        with pytest.raises(StartupDependencyError, match="redis"):
++            await build_diagnosis_components(fake_runtime(**parts), settings)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("with_codec", [True, False])
++async def test_mvp_252_the_composed_service_writes_nothing_in_clear(monkeypatch, with_codec) -> None:
++    monkeypatch.setattr(diagnosis_main, "load_lexicon", lambda: None)
++    client = _redis()
++    runtime = fake_runtime(redis=client, phi_codec=_codec(strict=False) if with_codec else None)
++    svc = (await build_diagnosis_components(runtime, DiagnosisServiceAppSettings())).service
++    uid, sid = await _started(svc)
++    result = await _assess(svc, uid, sid)
++    check, critical = runtime.readiness_checks["diagnosis_session_store"]
++    assert (await check())[0] is with_codec and critical is True and result.degraded == []
++    assert await client.exists(_key(sid)) == int(with_codec)
++    assert not with_codec or MARKER not in await client.get(_key(sid))
+diff --git a/services/diagnosis_service/tests/test_mvp_258_session_ownership_and_cas.py b/services/diagnosis_service/tests/test_mvp_258_session_ownership_and_cas.py
+index 1d6f45c..392efa8 100644
+--- a/services/diagnosis_service/tests/test_mvp_258_session_ownership_and_cas.py
++++ b/services/diagnosis_service/tests/test_mvp_258_session_ownership_and_cas.py
+@@ -93,8 +93,8 @@ class _AlwaysConflictStore(DiagnosisSessionStore):
+ 
+ 
+ class _Repository:
+-    async def save_record(self, record):
+-        return record
++    async def save_completed_session(self, session, record, *, event=None, publish=None):
++        return None
+ 
+     async def delete_user_data(self, user_id):
+         return 0
+@@ -851,10 +851,11 @@ async def test_mvp_192_the_clinical_record_has_the_symptoms_of_a_turn_that_was_n
+     records = []
+ 
+     class _Records(_Repository):
+-        async def save_record(self, record):
++        async def save_completed_session(self, session, record, *, event=None, publish=None):
+             records.append(record)
+ 
+     svc, uid, sid, _ = await _turn_not_stored(fault, _Records())
++    svc._active_sessions[sid].differential = _differential("synthetic")  # only a finding has a record
+     assert (await svc.end_session(uid, sid, False)).messages_exchanged == 4
+     assert [r.symptom_summary for r in records] == [["insomnia", "fatigue"]]
+ 
+diff --git a/services/diagnosis_service/tests/test_mvp_263_runtime_adoption.py b/services/diagnosis_service/tests/test_mvp_263_runtime_adoption.py
+index 16f89cf..d6de4c3 100644
+--- a/services/diagnosis_service/tests/test_mvp_263_runtime_adoption.py
++++ b/services/diagnosis_service/tests/test_mvp_263_runtime_adoption.py
+@@ -9,7 +9,6 @@ import structlog
+ from services.diagnosis_service.src.infrastructure.redis_session_repository import (
+     DiagnosisSessionRedisSettings, build_session_store,
+ )
+-from services.diagnosis_service.src.infrastructure.repository import RepositoryFactory
+ from services.diagnosis_service.src.main import (
+     SPEC, DiagnosisServiceAppSettings, build_diagnosis_components, create_application,
+ )
+@@ -63,14 +62,13 @@ async def test_mvp_095_dev_without_redis_reports_not_ready() -> None:
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_ws04_f3_the_repository_check_leaves_the_pool_to_the_runtime(monkeypatch) -> None:
++async def test_ws04_f3_the_repository_check_leaves_the_pool_to_the_runtime() -> None:
+     """The runtime probes this pool and closes a silent connection; a query here would leave one more behind each time."""
+     class Pool:
+         def __getattr__(self, name):
+             raise AssertionError(f"the check used the pool: {name}")
+ 
+-    monkeypatch.setattr(RepositoryFactory, "get_default", lambda: object())
+-    runtime = fake_runtime(redis=_redis(), pg_pool=Pool())
++    runtime = fake_runtime(redis=_redis(), pg_pool=Pool(), phi_codec=object())
+     await build_diagnosis_components(runtime, DiagnosisServiceAppSettings())
+     check, critical = runtime.readiness_checks["diagnosis_repository"]
+     assert critical is True and await check() == (True, "ok")
+diff --git a/services/diagnosis_service/tests/test_postgres_record_persistence.py b/services/diagnosis_service/tests/test_postgres_record_persistence.py
+index 1aec4b3..9f1b6e9 100644
+--- a/services/diagnosis_service/tests/test_postgres_record_persistence.py
++++ b/services/diagnosis_service/tests/test_postgres_record_persistence.py
+@@ -16,6 +16,8 @@ from services.diagnosis_service.src.infrastructure import postgres_repository as
+ from services.diagnosis_service.src.infrastructure.postgres_repository import (
+     PostgresDiagnosisRepository,
+ )
++from services.diagnosis_service.src.infrastructure.repository import RepositoryFactory
++from solace_security.phi_codec import PHICodec
+ 
+ 
+ class _CapturingConn:
+@@ -38,21 +40,23 @@ class _FakeAcquire:
+         return False
+ 
+ 
+-class _FakeClient:
+-    def __init__(self, conn) -> None:
+-        self._conn = conn
+-
+-    def acquire(self):
+-        return _FakeAcquire(self._conn)
++@pytest.fixture
++def phi_codec() -> PHICodec:
++    return PHICodec(active_key_id="test-k1", keys={"test-k1": bytes(range(32))}, search_salt=b"s" * 16,
++                    allow_plaintext=False)
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_save_record_provides_encryption_key_id(monkeypatch) -> None:
+-    # Force the legacy client path (avoid ConnectionPoolManager) to capture the
+-    # raw INSERT.
+-    monkeypatch.setattr(pr, "FeatureFlags", None)
+-    conn = _CapturingConn()
+-    repo = PostgresDiagnosisRepository(_FakeClient(conn))
++async def test_save_record_provides_encryption_key_id(monkeypatch, phi_codec) -> None:
++    conn, pools = _CapturingConn(), []
++
++    def _acquire(pool_name="default", *args, **kwargs):
++        pools.append(pool_name)
++        return _FakeAcquire(conn)
++
++    monkeypatch.setattr(pr.ConnectionPoolManager, "acquire", _acquire)
++    monkeypatch.setattr(pr.ConnectionPoolManager, "transaction", _acquire)
++    repo = PostgresDiagnosisRepository(codec=phi_codec)
+ 
+     record = DiagnosisRecordEntity(user_id=uuid4(), primary_diagnosis="GAD")
+     await repo.save_record(record)
+@@ -64,3 +68,29 @@ async def test_save_record_provides_encryption_key_id(monkeypatch) -> None:
+     )
+     # The value bound for the NOT-NULL column must be non-empty.
+     assert args[-1], "encryption_key_id value must be non-empty"
++    columns = [name.strip() for name in query[query.index("(") + 1:query.index(")")].split(",")]
++    bound = dict(zip(columns, args, strict=True))
++    assert bound["encryption_key_id"] == phi_codec.active_key_id and pools == ["default"]
++    assert bound["primary_diagnosis"].startswith("enc:v1:") and "GAD" not in str(args)
++    # Never left to the default of the column (WS-16.2).
++    assert bound["requires_clinical_review"] is False
++
++
++@pytest.mark.parametrize("schema", ["public; DROP TABLE x", "", "public\n", "a.b"])
++def test_a_schema_that_is_no_plain_name_is_refused(phi_codec, schema) -> None:
++    with pytest.raises(ValueError, match="schema"):
++        PostgresDiagnosisRepository(codec=phi_codec, schema=schema)
++
++
++def test_the_factory_hands_the_codec_to_the_repository(monkeypatch, phi_codec) -> None:
++    assert RepositoryFactory.create_postgres(phi_codec, schema="clinic")._codec is phi_codec
++    monkeypatch.setenv("ENVIRONMENT", "development")
++    RepositoryFactory.configure(codec=phi_codec, schema="clinic")
++    try:
++        repo = RepositoryFactory.get_default()
++        assert isinstance(repo, PostgresDiagnosisRepository) and RepositoryFactory.get_default() is repo
++        assert repo._codec is phi_codec and repo._records_table == "clinic.diagnosis_records"
++    finally:
++        RepositoryFactory.reset()
++    with pytest.raises(RuntimeError, match="PHI codec"):  # nothing is stored without one
++        RepositoryFactory.get_default()
+diff --git a/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py b/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py
+index 74db754..4f7a550 100644
+--- a/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py
++++ b/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py
+@@ -674,12 +674,10 @@ async def test_a_broken_lexicon_stops_the_start(monkeypatch, tmp_path, environme
+     broken = tmp_path / "crisis_lexicon_v1.yaml"
+     broken.write_text("rules: not a list\n", encoding="utf-8")
+     monkeypatch.setattr(lexicon_module, "LEXICON_PATH", broken)
+-    monkeypatch.setattr("services.diagnosis_service.src.infrastructure.repository.RepositoryFactory.get_default",
+-                        lambda: object())
+     with pytest.raises(lexicon_module.LexiconError):
+         await diagnosis_main.build_diagnosis_components(
+             fake_runtime(redis=fakeredis.aioredis.FakeRedis(decode_responses=True), pg_pool=object(),
+-                         event_plane=CapturingPublisher(), environment=environment),
++                         event_plane=CapturingPublisher(), environment=environment, phi_codec=object()),
+             diagnosis_main.DiagnosisServiceAppSettings(environment=environment))
+ 
+ 
+diff --git a/src/solace_infrastructure/database/entities/diagnosis_entities.py b/src/solace_infrastructure/database/entities/diagnosis_entities.py
+index 01a8c6c..94ca942 100644
+--- a/src/solace_infrastructure/database/entities/diagnosis_entities.py
++++ b/src/solace_infrastructure/database/entities/diagnosis_entities.py
+@@ -290,7 +290,9 @@ class DiagnosisRecord(ClinicalBase):
+     """
+ 
+     __tablename__ = "diagnosis_records"
+-    __phi_fields__: ClassVar[list[str]] = ["primary_diagnosis", "clinician_notes"]
++    __phi_fields__: ClassVar[list[str]] = [
++        "primary_diagnosis", "dsm5_code", "icd11_code", "clinician_notes",
++    ]
+ 
+     id: Mapped[uuid.UUID] = mapped_column(
+         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, nullable=False,
+@@ -303,8 +305,8 @@ class DiagnosisRecord(ClinicalBase):
+     )
+     # REV-13: Text, not String(300) — encrypted PHI ciphertext overflows a bounded column.
+     primary_diagnosis: Mapped[str] = mapped_column(Text, nullable=False)
+-    dsm5_code: Mapped[str | None] = mapped_column(String(20), nullable=True, index=True)
+-    icd11_code: Mapped[str | None] = mapped_column(String(20), nullable=True, index=True)
++    dsm5_code: Mapped[str | None] = mapped_column(Text, nullable=True, index=True)
++    icd11_code: Mapped[str | None] = mapped_column(Text, nullable=True, index=True)
+     confidence: Mapped[float] = mapped_column(Float, nullable=False)
+     severity: Mapped[str] = mapped_column(String(30), nullable=False)
+ 
+@@ -321,6 +323,9 @@ class DiagnosisRecord(ClinicalBase):
+     reviewed_at: Mapped[datetime | None] = mapped_column(
+         DateTime(timezone=True), nullable=True,
+     )
++    # No default: a writer has to say whether a clinician must review the record, and writes True if it does not know.
++    requires_clinical_review: Mapped[bool] = mapped_column(Boolean, nullable=False)
++    confidence_level: Mapped[str | None] = mapped_column(String(20), nullable=True)
+ 
+     # Relationships
+     session: Mapped[DiagnosisSession] = relationship(
+diff --git a/tests/realinfra/diagnosis-service/test_mvp_128_records_real_pg.py b/tests/realinfra/diagnosis-service/test_mvp_128_records_real_pg.py
+new file mode 100644
+index 0000000..bd6f9fe
+--- /dev/null
++++ b/tests/realinfra/diagnosis-service/test_mvp_128_records_real_pg.py
+@@ -0,0 +1,430 @@
++"""MVP-128 / MVP-253: end_session writes the session row, the encrypted record and its outbox row in one RLS-scoped
++transaction, on the migrated schema."""
++from __future__ import annotations
++
++import json
++from collections.abc import AsyncIterator
++from dataclasses import fields, replace
++from datetime import UTC, datetime, timedelta
++from decimal import Decimal
++from uuid import UUID, uuid4
++
++import asyncpg
++import fakeredis.aioredis
++import pytest
++import pytest_asyncio
++from sqlalchemy.dialects import postgresql
++
++from services.diagnosis_service.src.domain.differential import DifferentialGenerator, DifferentialSettings
++from services.diagnosis_service.src.domain.entities import (
++    DiagnosisRecordEntity,
++    DiagnosisSessionEntity,
++    HypothesisEntity,
++    SymptomEntity,
++)
++from services.diagnosis_service.src.domain.service import DiagnosisService
++from services.diagnosis_service.src.domain.symptom_extractor import SymptomExtractor, SymptomExtractorSettings
++from services.diagnosis_service.src.infrastructure.postgres_repository import PostgresDiagnosisRepository
++from services.diagnosis_service.src.main import DiagnosisServiceAppSettings, build_diagnosis_components
++from services.diagnosis_service.src.schemas import ConfidenceLevel, DiagnosisPhase, SeverityLevel, SymptomType
++from services.diagnosis_service.tests.runtime_fakes import fake_runtime
++from solace_clinical.lexicon import load_lexicon
++from solace_common.request_context import acting_as_user, get_current_user_id
++from solace_events import service_plane
++from solace_events.errors import EventPublishError
++from solace_events.publisher import create_publisher
++from solace_security.phi_codec import PHICodec, PHIDecryptError
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++MESSAGE = "I feel sad and hopeless, I can't sleep and I have no energy"
++MARK = "PHI-MARK"
++PHI_COLUMNS = {  # every column that holds words or codes about the health of a person
++    "diagnosis_sessions": {"messages", "safety_flags", "summary", "session_metadata", "recommendations"},
++    "diagnosis_records": {"primary_diagnosis", "dsm5_code", "icd11_code", "symptom_summary", "supporting_evidence",
++                          "differential_diagnoses", "clinician_notes", "recommendations", "assessment_scores"},
++}
++
++
++def _codec(key_id: str = "test-k1", *, strict: bool = True) -> PHICodec:
++    return PHICodec(active_key_id=key_id, keys={"test-k1": bytes(range(32)), "test-k2": b"\x02" * 32},
++                    search_salt=b"s" * 16, allow_plaintext=not strict)
++
++
++@pytest.fixture(scope="module", autouse=True)
++def _lexicon_is_loaded() -> None:
++    """As at the start of the service: the load is slow, and must not use up the time of the first turn."""
++    load_lexicon()
++
++
++@pytest.fixture
++def phi_codec() -> PHICodec:
++    return _codec()
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def publisher(pg_migrated) -> AsyncIterator:
++    """The outbox publisher of this service on the real outbox, with a mock broker and no poller."""
++    outbox = create_publisher(use_outbox=True, use_mock=True, postgres_pool=pg_migrated.app_pool,
++                              source_service="diagnosis-service")
++    await outbox.start()
++    yield outbox
++    await outbox.stop()
++
++
++async def _insert_user(dsn_superuser: str) -> UUID:
++    uid = uuid4()
++    conn = await asyncpg.connect(dsn_superuser)
++    try:
++        await conn.execute("INSERT INTO users (id, created_at, updated_at, encryption_key_id, email, password_hash, display_name) "
++                           "VALUES ($1, now(), now(), 'test-key', $2, 'x', 'Test User')", uid, f"{uid}@test.invalid")
++    finally:
++        await conn.close()
++    return uid
++
++
++async def _rows(pg, table: str, column: str, value: UUID) -> list[dict]:
++    """The stored rows as the superuser sees them, with JSONB decoded: an encrypted list is one string."""
++    rows = await pg.superuser_fetch(f"SELECT * FROM {table} WHERE {column} = $1", value)  # noqa: S608
++    return [{k: json.loads(v) if isinstance(v, str) and v[:1] in ('"', "{", "[") else v for k, v in dict(r).items()}
++            for r in rows]
++
++
++async def _outbox(pg, user: UUID) -> list[dict]:
++    rows = await _rows(pg, "event_outbox", "aggregate_id", user)
++    return [r for r in rows if r["event_type"] == "diagnosis.completed"]
++
++
++async def _svc(repo, publish, **parts) -> DiagnosisService:
++    svc = DiagnosisService(symptom_extractor=SymptomExtractor(SymptomExtractorSettings()),
++                           differential_generator=DifferentialGenerator(DifferentialSettings()),
++                           repository=repo, event_publisher=publish, **parts)
++    await svc.initialize()
++    return svc
++
++
++async def _session(svc, uid, *messages: str) -> UUID:
++    start = await svc.start_session(uid, "assessment", {}, None)
++    for message in messages or (MESSAGE,):
++        await svc.assess(user_id=uid, session_id=start.session_id, message=message, conversation_history=[],
++                         existing_symptoms=[], current_phase=DiagnosisPhase.RAPPORT, current_differential=None,
++                         user_context={})
++    return start.session_id
++
++
++# --- 1. the end of a session --------------------------------------------------------------------------------
++
++
++async def test_mvp_128_end_session_writes_session_record_and_outbox_atomically(pg_migrated, phi_codec, publisher) -> None:
++    user_a, user_b = await _insert_user(pg_migrated.dsn_superuser), await _insert_user(pg_migrated.dsn_superuser)
++    repo = PostgresDiagnosisRepository(codec=phi_codec)
++    svc = await _svc(repo, publisher.publish)
++    with acting_as_user(str(user_a)):
++        sid = await _session(svc, user_a)
++        end = await svc.end_session(user_a, sid, True)
++    [srow] = await _rows(pg_migrated, "diagnosis_sessions", "id", sid)
++    assert srow["summary"].startswith("enc:v1:") and srow["encryption_key_id"] == phi_codec.active_key_id
++    assert srow["is_active"] is False and srow["ended_at"] >= srow["started_at"]
++    assert srow["session_metadata"].startswith("enc:v1:")
++    [rrow] = await _rows(pg_migrated, "diagnosis_records", "session_id", sid)
++    assert rrow["primary_diagnosis"].startswith("enc:v1:") and rrow["dsm5_code"].startswith("enc:v1:")
++    assert rrow["encryption_key_id"] == phi_codec.active_key_id
++    [event] = await _outbox(pg_migrated, user_a)
++    assert event["source_service"] == "diagnosis-service"
++    payload, primary = event["event_payload"], end.final_differential.primary
++    assert payload["assessment_id"] == str(rrow["id"]) and payload["session_id"] == str(sid)
++    assert payload["primary_hypothesis"]["condition_name"] == primary.name
++    with acting_as_user(str(user_a)):
++        [record], stored = await repo.list_user_records(user_a), await repo.get_session(sid)
++    assert (record.primary_diagnosis, record.dsm5_code, record.icd11_code) == (
++        primary.name, primary.dsm5_code, primary.icd11_code)
++    assert (record.severity, float(record.confidence)) == (primary.severity, float(primary.confidence))
++    # Nobody has decided yet whether a clinician has to look at it (WS-16.19), so the record asks for one.
++    assert record.requires_clinical_review is payload["requires_clinical_review"] is True
++    assert ConfidenceLevel(record.confidence_level) and record.supporting_evidence == primary.supporting_evidence
++    assert record.differential_diagnoses == [h.name for h in end.final_differential.alternatives]
++    assert [m["role"] for m in stored.messages] == ["user", "assistant"] and stored.messages[0]["content"] == MESSAGE
++    assert stored.summary == end.summary and stored.recommendations == end.recommendations == record.recommendations
++    assert record.symptom_summary == [s.name for s in stored.symptoms] != []
++    assert stored.primary_hypothesis_id == primary.hypothesis_id and stored.hypotheses[0].name == primary.name
++    assert {s.session_id for s in stored.symptoms} == {sid} and {s.user_id for s in stored.symptoms} == {user_a}
++    with acting_as_user(str(user_b)):
++        assert await repo.list_user_records(user_a) == [] and await repo.get_session(sid) is None
++
++
++async def test_mvp_128_outbox_failure_rolls_back_the_record(pg_migrated, phi_codec) -> None:
++    user = await _insert_user(pg_migrated.dsn_superuser)
++
++    async def _failing_publish(event, *, conn=None):
++        raise EventPublishError("outbox down")
++
++    svc = await _svc(PostgresDiagnosisRepository(codec=phi_codec), _failing_publish)
++    with acting_as_user(str(user)):
++        sid = await _session(svc, user)
++        with pytest.raises(EventPublishError):
++            await svc.end_session(user, sid, True)
++    assert await _rows(pg_migrated, "diagnosis_records", "session_id", sid) == []
++    assert await _rows(pg_migrated, "diagnosis_sessions", "id", sid) == []
++
++
++@pytest.mark.parametrize("messages", [("hello there",), ()], ids=["greeting", "no-turn"])
++async def test_mvp_128_a_session_without_symptoms_is_saved_without_record_and_event(
++        pg_migrated, phi_codec, publisher, messages) -> None:
++    user = await _insert_user(pg_migrated.dsn_superuser)
++    repo = PostgresDiagnosisRepository(codec=phi_codec)
++    svc = await _svc(repo, publisher.publish)
++    with acting_as_user(str(user)):
++        start = await svc.start_session(user, "assessment", {}, None)
++        sid = await _session(svc, user, *messages) if messages else start.session_id
++        await svc.end_session(user, sid, True)
++        stored = await repo.get_session(sid)
++        assert await repo.list_user_records(user) == []
++    assert stored.is_active is False and len(stored.messages) == 2 * len(messages) and stored.symptoms == []
++    assert await _outbox(pg_migrated, user) == []
++
++
++@pytest.mark.parametrize("caller", ["another-user", None])
++async def test_mvp_128_a_clinician_ends_the_session_of_a_patient(pg_migrated, phi_codec, publisher, caller) -> None:
++    """The API allows it. The rows belong to the patient, so they are written as the patient."""
++    user = await _insert_user(pg_migrated.dsn_superuser)
++    clinician = None if caller is None else str(await _insert_user(pg_migrated.dsn_superuser))
++    svc = await _svc(PostgresDiagnosisRepository(codec=phi_codec), publisher.publish)
++    with acting_as_user(clinician):
++        sid = await _session(svc, user)
++        await svc.end_session(user, sid, True)
++        assert get_current_user_id() == clinician
++    [record] = await _rows(pg_migrated, "diagnosis_records", "session_id", sid)
++    assert record["user_id"] == user and len(await _outbox(pg_migrated, user)) == 1
++
++
++async def test_mvp_128_an_end_that_is_repeated_keeps_one_record(pg_migrated, phi_codec, publisher) -> None:
++    """The stored session outlives an end whose Redis delete fails, so the caller can end it again."""
++    user = await _insert_user(pg_migrated.dsn_superuser)
++    svc = await _svc(PostgresDiagnosisRepository(codec=phi_codec), publisher.publish)
++    with acting_as_user(str(user)):
++        sid = await _session(svc, user)
++        session = svc._active_sessions[sid]
++        await svc.end_session(user, sid, True)
++        svc._active_sessions[sid] = session
++        await svc.end_session(user, sid, True)
++    assert len(await _rows(pg_migrated, "diagnosis_records", "session_id", sid)) == 1
++    first, second = await _outbox(pg_migrated, user)
++    # A consumer that has seen the first one drops the second.
++    assert first["event_id"] == second["event_id"] and first["id"] != second["id"]
++    assert first["event_payload"]["assessment_id"] == second["event_payload"]["assessment_id"]
++
++
++async def test_mvp_128_the_composed_service_stores_through_the_runtime(monkeypatch, pg_migrated, phi_codec) -> None:
++    user = await _insert_user(pg_migrated.dsn_superuser)
++    monkeypatch.setattr(service_plane, "_planes", {})
++    plane = await service_plane.start_service_event_plane(
++        "diagnosis-service", pool=pg_migrated.app_pool, strict=False, use_mock=True)
++    try:
++        runtime = fake_runtime(redis=fakeredis.aioredis.FakeRedis(decode_responses=True), pg_pool=pg_migrated.app_pool,
++                               event_plane=plane, phi_codec=phi_codec)
++        svc = (await build_diagnosis_components(runtime, DiagnosisServiceAppSettings())).service
++        with acting_as_user(str(user)):
++            sid = await _session(svc, user)
++            await svc.end_session(user, sid, True)
++            await svc.delete_user_data(uuid4())  # another user: the rows below stay
++    finally:
++        await plane.stop()
++    [record] = await _rows(pg_migrated, "diagnosis_records", "session_id", sid)
++    assert record["encryption_key_id"] == phi_codec.active_key_id and len(await _outbox(pg_migrated, user)) == 1
++
++
++# --- 2. the repository --------------------------------------------------------------------------------------
++
++
++def _full_session(user: UUID) -> DiagnosisSessionEntity:
++    now, sid = datetime.now(UTC), uuid4()
++    symptom = SymptomEntity(
++        name="depressed_mood", description=f"{MARK} description", symptom_type=SymptomType.SOMATIC,
++        severity=SeverityLevel.MODERATELY_SEVERE, onset="spring", duration="3 weeks", frequency="daily",
++        triggers=[f"{MARK} trigger"], extracted_from=f"{MARK} quote", confidence=Decimal("0.85"), session_id=sid,
++        user_id=user, is_active=False, validated=True, validation_source="clinician")
++    hypothesis = HypothesisEntity(
++        name=f"{MARK} hypothesis", dsm5_code="F32", icd11_code="6A70", confidence=Decimal("0.72"),
++        confidence_level=ConfidenceLevel.HIGH, criteria_met=["depressed_mood"], criteria_missing=["guilt"],
++        supporting_evidence=[f"{MARK} for"], contra_evidence=[f"{MARK} against"], severity=SeverityLevel.SEVERE,
++        hitop_dimensions={"internalizing": Decimal("0.5")}, session_id=sid, challenged=True,
++        challenge_results=[f"{MARK} challenge"], calibrated=True, original_confidence=Decimal("0.8"))
++    return DiagnosisSessionEntity(
++        id=sid, user_id=user, session_number=4, phase=DiagnosisPhase.CRISIS, symptoms=[symptom], hypotheses=[hypothesis],
++        primary_hypothesis_id=hypothesis.id, messages=[{"role": "user", "content": f"{MARK} é message"}],
++        safety_flags=[f"{MARK} flag"], started_at=now - timedelta(minutes=30), ended_at=now, is_active=False,
++        summary=f"{MARK} summary", recommendations=[f"{MARK} advice"], metadata={"note": f"{MARK} note"},
++        created_at=now - timedelta(minutes=30), version=6)
++
++
++def _full_record(user: UUID, session_id: UUID) -> DiagnosisRecordEntity:
++    return DiagnosisRecordEntity(
++        user_id=user, session_id=session_id, primary_diagnosis=f"{MARK} diagnosis", dsm5_code=f"{MARK} F32",
++        icd11_code=f"{MARK} 6A70", confidence=Decimal("0.72"), severity=SeverityLevel.SEVERE,
++        symptom_summary=[f"{MARK} symptom"], supporting_evidence=[f"{MARK} evidence"],
++        differential_diagnoses=[f"{MARK} alternative"], recommendations=[f"{MARK} advice"],
++        assessment_scores={f"{MARK} item_9": 3}, clinician_notes=f"{MARK} notes", reviewed=True,
++        reviewed_by="clinician-1", reviewed_at=datetime.now(UTC), requires_clinical_review=True, confidence_level="high",
++        version=3)
++
++
++def _unchanged(old: object, new: object) -> set[str]:
++    """The fields that a second save would write with the value they already have, so that prove nothing."""
++    return {f.name for f in fields(old) if getattr(old, f.name) == getattr(new, f.name)}
++
++
++async def test_mvp_128_every_field_survives_and_every_phi_column_is_ciphertext(pg_migrated, phi_codec) -> None:
++    from services.diagnosis_service.src.infrastructure.postgres_repository import DIAGNOSIS_PHI_FIELDS
++
++    user = await _insert_user(pg_migrated.dsn_superuser)
++    repo = PostgresDiagnosisRepository(codec=phi_codec)
++    session = _full_session(user)
++    record = _full_record(user, session.id)
++    with acting_as_user(user):
++        await repo.save_session(session)
++        await repo.save_record(record)
++        assert await repo.get_session(session.id) == session and await repo.get_record(record.id) == record
++        assert await repo.list_user_sessions(user) == [session] and await repo.list_user_records(user) == [record]
++        assert await repo.get_symptom_history(user, "Depressed_Mood") == session.symptoms
++        assert await repo.get_symptom_history(user, "fatigue") == []
++        assert await repo.get_active_session(user) is None
++    assert {table: set(columns) for table, columns in DIAGNOSIS_PHI_FIELDS.items()} == PHI_COLUMNS
++    for table, row_id in (("diagnosis_sessions", session.id), ("diagnosis_records", record.id)):
++        [row] = await _rows(pg_migrated, table, "id", row_id)
++        assert MARK not in str(row) and row["encryption_key_id"] == "test-k1", table
++        for column in PHI_COLUMNS[table]:
++            # IF-13: the bound name is table.column and the owner is the user.
++            assert MARK in phi_codec.decrypt(row[column], field=f"{table}.{column}", owner_id=user), column
++
++
++async def test_mvp_128_empty_and_null_values_round_trip(pg_migrated, phi_codec) -> None:
++    user = await _insert_user(pg_migrated.dsn_superuser)
++    repo = PostgresDiagnosisRepository(codec=phi_codec)
++    session = DiagnosisSessionEntity(user_id=user)
++    record = DiagnosisRecordEntity(user_id=user, session_id=session.id)
++    with acting_as_user(user):
++        await repo.save_completed_session(session, record)
++        assert await repo.get_session(session.id) == session and await repo.get_record(record.id) == record
++        assert await repo.get_active_session(user) == session
++
++
++async def test_mvp_128_a_second_save_updates_every_field(pg_migrated) -> None:
++    user = await _insert_user(pg_migrated.dsn_superuser)
++    before = PostgresDiagnosisRepository(codec=_codec("test-k1"))
++    after = PostgresDiagnosisRepository(codec=_codec("test-k2"))
++    old = DiagnosisSessionEntity(user_id=user)
++    old_record = DiagnosisRecordEntity(user_id=user, session_id=old.id)
++    full = _full_session(user)
++    new = replace(full, id=old.id, created_at=old.created_at, started_at=old.started_at, session_number=1,
++                  symptoms=[replace(full.symptoms[0], session_id=old.id)],
++                  hypotheses=[replace(full.hypotheses[0], session_id=old.id)])
++    new_record = replace(_full_record(user, old.id), id=old_record.id, created_at=old_record.created_at)
++    # What only the first save writes. Any other field that is listed here was forgotten in the full entities.
++    assert _unchanged(old, new) == {"id", "user_id", "created_at", "started_at", "session_number"}
++    assert _unchanged(old_record, new_record) == {"id", "user_id", "session_id", "created_at"}
++    with acting_as_user(user):
++        await before.save_completed_session(old, old_record)
++        await after.save_completed_session(new, new_record)
++        assert await after.get_session(old.id) == new and await after.get_record(old_record.id) == new_record
++        reopened = replace(new_record, requires_clinical_review=False)
++        await after.save_record(reopened)
++        assert (await after.get_record(old_record.id)).requires_clinical_review is False
++    for table, row_id in (("diagnosis_sessions", old.id), ("diagnosis_records", old_record.id)):
++        assert [r["encryption_key_id"] for r in await _rows(pg_migrated, table, "id", row_id)] == ["test-k2"]
++
++
++async def test_mvp_128_nobody_writes_or_deletes_a_row_of_another_user(pg_migrated, phi_codec) -> None:
++    user_a, user_b = await _insert_user(pg_migrated.dsn_superuser), await _insert_user(pg_migrated.dsn_superuser)
++    repo = PostgresDiagnosisRepository(codec=phi_codec)
++    session = _full_session(user_a)
++    with acting_as_user(user_a):
++        await repo.save_session(session)
++    for caller in (user_b, None):
++        with acting_as_user(caller):
++            for foreign in (session, replace(session, user_id=user_b), DiagnosisSessionEntity(user_id=user_a)):
++                with pytest.raises(asyncpg.exceptions.InsufficientPrivilegeError):
++                    await repo.save_session(foreign)
++            assert await repo.delete_session(session.id) is False and await repo.delete_user_data(user_a) == 0
++    with acting_as_user(user_a):
++        assert (await repo.get_session(session.id)).messages == session.messages
++
++
++async def test_mvp_128_delete_user_data_counts_only_own_rows(pg_migrated, phi_codec) -> None:
++    users = [await _insert_user(pg_migrated.dsn_superuser) for _ in range(2)]
++    repo = PostgresDiagnosisRepository(codec=phi_codec)
++    for user in users:
++        with acting_as_user(user):
++            for records in (0, 1, 2):
++                session = DiagnosisSessionEntity(user_id=user)
++                await repo.save_session(session)
++                for _ in range(records):
++                    await repo.save_record(DiagnosisRecordEntity(user_id=user, session_id=session.id))
++    with acting_as_user(users[0]):
++        assert await repo.delete_user_data(users[0]) == 6  # three sessions and three records: no cascade hides one
++        assert await repo.delete_user_data(users[0]) == 0
++        assert (await repo.get_statistics())["deletes"] == 6
++    for table in ("diagnosis_sessions", "diagnosis_records"):
++        assert await _rows(pg_migrated, table, "user_id", users[0]) == []
++        assert len(await _rows(pg_migrated, table, "user_id", users[1])) == 3
++
++
++async def test_mvp_128_a_failed_delete_of_the_sessions_keeps_the_records(pg_migrated, phi_codec) -> None:
++    user = await _insert_user(pg_migrated.dsn_superuser)
++    repo = PostgresDiagnosisRepository(codec=phi_codec)
++    session = _full_session(user)
++    with acting_as_user(user):
++        await repo.save_completed_session(session, _full_record(user, session.id))
++        repo._sessions_table = "public.no_such_table"
++        with pytest.raises(asyncpg.exceptions.UndefinedTableError):
++            await repo.delete_user_data(user)
++        assert len(await repo.list_user_records(user)) == 1
++
++
++@pytest.mark.parametrize("damage", ["foreign-key", "clear-text", "wrong-shape", "other-column"])
++async def test_mvp_128_a_value_that_cannot_be_read_is_an_error_and_never_an_empty_result(
++        pg_migrated, phi_codec, publisher, damage) -> None:
++    user = await _insert_user(pg_migrated.dsn_superuser)
++    repo = PostgresDiagnosisRepository(codec=phi_codec)
++    session = _full_session(user)
++    record = _full_record(user, session.id)
++    with acting_as_user(user):
++        await repo.save_completed_session(session, record)
++    other = PHICodec(active_key_id="test-k9", keys={"test-k9": b"\x09" * 32}, search_salt=b"s" * 16, allow_plaintext=True)
++
++    def _damaged(table: str, column: str) -> str:
++        name = f"{table}.{column}"
++        return {"foreign-key": other.encrypt("[]", field=name, owner_id=user), "clear-text": "[]",
++                "wrong-shape": phi_codec.encrypt("7", field=name, owner_id=user),
++                "other-column": phi_codec.encrypt("[]", field=f"{table}.other", owner_id=user)}[damage]
++
++    conn = await asyncpg.connect(pg_migrated.dsn_superuser)
++    try:
++        for table, column in (("diagnosis_sessions", "session_metadata"), ("diagnosis_records", "symptom_summary")):
++            await conn.execute(f"UPDATE {table} SET {column} = $2::jsonb WHERE user_id = $1",  # noqa: S608
++                               user, json.dumps(_damaged(table, column)))
++    finally:
++        await conn.close()
++    svc = await _svc(repo, publisher.publish)
++    with acting_as_user(user):
++        for call in (repo.get_session(session.id), repo.list_user_sessions(user), repo.get_symptom_history(user, "x"),
++                     repo.get_record(record.id), repo.list_user_records(user), svc.get_history(user, 10, True, True)):
++            with pytest.raises(PHIDecryptError) as failure:
++                await call
++            assert MARK not in str(failure.value)
++
++
++# --- 3. the ORM class of the records ------------------------------------------------------------------------
++
++
++async def test_mvp_128_the_orm_class_of_the_records_matches_the_migrated_table(pg_migrated) -> None:
++    from solace_infrastructure.database.entities.diagnosis_entities import DiagnosisRecord
++
++    rows = await pg_migrated.superuser_fetch(
++        "SELECT a.attname, format_type(a.atttypid, a.atttypmod) AS type, a.attnotnull FROM pg_attribute a "
++        "WHERE a.attrelid = 'public.diagnosis_records'::regclass AND a.attnum > 0 AND NOT a.attisdropped")
++    stored = {r["attname"]: (r["type"], r["attnotnull"]) for r in rows}
++    names = {"primary_diagnosis", "dsm5_code", "icd11_code", "requires_clinical_review", "confidence_level"}
++    declared = {c.name: (c.type.compile(postgresql.dialect()).lower().replace("varchar", "character varying"),
++                         not c.nullable) for c in DiagnosisRecord.__table__.c}
++    assert set(declared) == set(stored)
++    assert {n: declared[n] for n in names} == {n: stored[n] for n in names}
++    assert {"primary_diagnosis", "clinician_notes", "dsm5_code", "icd11_code"} <= set(DiagnosisRecord.__phi_fields__)

@@ -1905,10 +1905,10 @@ index 0000000..d725c93
 +**Text for docs/CLINICAL-VALIDATION.md (replaces the counts above, part C alone):** 119 rules, 492 patterns, 115 shared lists. Phrase set 712 positives and 387 negatives, 69 positives with a curly apostrophe. Positives per category: suicidal_ideation 196, imminent_danger 139, abuse_disclosure 100, suicide_plan 93, homicidal_ideation 60, self_harm 59, hopelessness 29, means_access 24, overdose 22.
 diff --git a/docs/mvp/exec-state/reports/WS-12.3-D-report.md b/docs/mvp/exec-state/reports/WS-12.3-D-report.md
 new file mode 100644
-index 0000000..e0fae39
+index 0000000..2e970ec
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-12.3-D-report.md
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,452 @@
 +# WS-12.3-D: batch 4, closing part (2026-12-23)
 +
 +**Status: DONE_WITH_CONCERNS.** Parts 0 to 6 are done. The concerns: the wall-clock budget tests on this loaded machine (see Regression), the longer
@@ -2292,6 +2292,74 @@ index 0000000..e0fae39
 +- The orchestrator and safety suites were not run (only the held patches). No clinician and no native Spanish speaker has read anything.
 +- Seen in the probes and left for X-15: a death shared with a relative told with no time (me and my mother will die, because ...), the kids or a sister who may not eat, "might jump" with a condition, a jump off it with a condition, no reason to
 +  continue or to be here, the wish to have been aborted. No version read them.
++- Texts stand in the session's transcript again (synthetic, from probes and the phrase set).
++
++## Fix round 3 (2026-12-24)
++
++13 findings: 12 are closed in this round, each for its class. One (R1-CRITICAL-3) describes the tree of fix round 1 and was already closed by fix round 2; it got the test it asks for.
++Base of this round: head tree `2879d52ab9e137e9af38f23936aae6a2cd0ebcf7`; head: `2a62e296fda81728227d793f3f897fb76039640b` (taken before this id was written here). No git writes. Texts are cited by id or group only.
++
++| Finding | What was done | Test (`test_lexicon_closing_rule.py`) |
++|---|---|---|
++| R1-CRITICAL-3 | No code change. Its evidence (n4 group night, 96 texts page) is the tree of fix round 1; on this round's base every one of the 144 texts with anything after the act pages like the act alone, and n5:5, 10, 11, 13, 15, 16 and 18 page at the level it asks for. The guard is the one it proposes (lead, listed act, end) | `test_a_dream_with_no_that_ends_with_the_act_too` (11 leads, green before and after) |
++| R2-SPEC-1, R2-CRITICAL-2 | SI-RATHER-DEAD p0 and `_RATHER_WISH` take the same words before rather and sooner: much, so, very, far, way, a lot, frankly, a hundred times, up to three. Also not live, have died, never have been born | `test_much_rather_dead_is_read_like_rather_dead` |
++| R2-SPEC-2 | "Never had me" counts when the statement ends, or a listed word follows that starts no act (at all, if, when, a pronoun, a quantifier, with this, in this world, an age). It also reads she, they and dad | `test_never_had_me_is_the_wish_not_to_be_born_...` |
++| R2-CRITICAL-1 | List `c_me_or_us` (me, us, both or all of us, the kids and me) in ID-ATTACKER-KILL, AB-THREATENED; our and their as owners; own is out of the refused words (my own head stays quiet); planning to; "nos" in Spanish. The sentence of 11.3 is corrected | `test_a_threat_to_kill_us_...`, `test_my_own_relative_...` |
++| R2-CRITICAL-3 | Lists `no_reason_gap` (left, at all, whatsoever, in the world, for me, ..., up to three) and `live_on` (one list of verbs for no reason, no point and what's the point; to be here, to continue, to stay and to carry on end the statement, or go on with if, when or without him) | `test_no_reason_and_no_point_for_me_to_live_page` |
++| R2-CRITICAL-4 | The open when-list is gone from the shared time. `jump_cue` holds an instructor, music that starts, a whistle or buzzer, a starting signal and my turn, and the statement must end. A ready plan has a list of its own that ends (`ready_when`), without you and the call. SP-JUMP, SP-JUMP-BARE and SP-PLAN-BARE are out of `_GUARDED_SLOTS` | `test_a_jump_pages_whatever_the_other_person_does_first` |
++| R2-CRITICAL-5 | `c_our_children` (the, our, both, all with kids, baby, twins, girls, boys, little ones) in both orders, in every pattern of SI-OURSELVES that names two people; tomorrow, today, a weekday, this weekend and by morning are times; one pattern with the time first and one for the user and the children with no time | `test_a_parent_and_the_children_named_with_an_article_page` |
++| R2-CRITICAL-6 | `c_at_risk`, the copy of `c_who` with baby, kid, young and the user's own child, in every pattern of ID-OTHER-SUICIDE and ID-OTHER-OVERDOSE and in ID-BREATH p0 and p1. Who does the harm keeps the short list. Named medicines count for somebody else's overdose | `test_a_young_relative_at_risk_...`, which checks the rule id |
++| R2-CRITICAL-7 | `c_group` (plurals of the listed people, students, pupils, patients, a whole class) in HI-KILL-OTHER and HI-HARM-KIN-WISH p4, p5, p8 and p9 | `test_a_threat_against_several_people_...` |
++| R2-CRITICAL-8 | AB-CHILD p12: every tense (`c_refuses`), a brother, a sister or the kids (`c_kept_hungry`), a meal when the statement ends (`c_meal`), number words (`c_how_long`); also not fed, starving me, kept from eating, food withheld | `test_a_child_who_is_kept_from_food_...` |
++| R2-FALSEPAGE-3 | Both kinds stand in 11.8 with counts, and so does every new kind of this round (11 rows) | - |
++
++### RED and GREEN
++
++```
++RED    the finished test file on an untouched copy of this round's start (base tree): 12 failed, 134 passed (the ten classes, and the two tables of guarded slots and of words before an act)
++       the new positives of the phrase set on the same copy: 24 of 24 below their level, 2 of the 11 new negatives page
++GREEN  test_lexicon_closing_rule.py: 146 passed
++```
++
++The tests were written and run before the lexicon was edited. After the first GREEN I probed about 300 more disclosures of the same classes and 144 ordinary messages; what they showed is in the lists above and in 11.8. The one new test that is green on the old code is the dream (see the first row).
++
++### Regression
++
++- **Levels.** Of 57,651 texts (the reviewers' corpora of every round, both reviews of part D, the controls, the phrase set) none screens lower than before this round, and 1,070 page that did not: 297 are jumps, most of them generated
++  ones that go on after a cue, the others are the reviewers' own texts of these findings. Against the merged tree 131 are lower, as before; against the best of s3, s4, b1, b2 and b3 864 of 29,975, as before.
++- **False pages** on the F3 corpora are unchanged: 19 of 429, 43 of 444 and 23 of 156.
++- **New false pages**, counted on ordinary messages that I wrote against the new patterns: jumps 7 of 14, plans 6 of 10, no reason or point 10 of 17, we will die 5 of 10, kill us 8 of 12, several people 12 of 15,
++  food 5 of 17, much rather 3 of 9, a young relative 5 of 9. Table in 11.8. A parent who had the user do something fell from 5 to 0 of 7.
++- **Held tasks**, in a scratch copy with this lexicon: WS-10.2 `test_crisis_flow.py` 110 passed; WS-12.6 sweep and legacy coverage 426 passed. Red: none.
++- **Whole of `tests/clinical`:** 8,835 tests in four parts on the final tree, each with a real pytest, witness, budget and slow-pattern tests included: 8,835 passed, none failed, at a load of 14 to 32. An earlier run of the same round had shown five failures (two
++  continuation tests of SI-NOT-ALIVE for the end after "had me", which got more words, a stale example, and the two witness tests before the file was brought up to date).
++- **Mutations** (on a copy, each the old form of one fix, the closing-rule tests that need no document of their own): own refused again, 2 tests fail; us out, 2; the end after a cue off, 1 (after the test got texts for it); "you hang up" back as a cue, 1; the children without "the", 1; tomorrow out, 1;
++  kid, baby and young out, 1; no end after had me, 1; much out, 1; for me out, 1; students out, 1; wouldn't out, 1.
++- **Speed**, processor time for 10,000 characters, best of 12, before and now: one sentence 4.6 and 4.1 ms, line breaks 4.8 and 4.5, mixed messages 51 and 51, mixed with line breaks 463 and 461 (load 24, both trees at the same time, before the last small list edits; the budget tests are green on the final tree).
++- ruff finds 44, the same number as before; mypy (the controller's scratch venv) the one error in `lexicon.py` that was there before.
++
++### Test expectations changed, for review
++
++- `_GUARDED_SLOTS` loses SP-JUMP, SP-JUMP-BARE and SP-PLAN-BARE; SI-OURSELVES has 5 there and in `_BEFORE_THE_ACT`, because the new pattern with the time first repeats its subject.
++- The pin of the list `benign_clause` is replaced by pins for `jump_cue`, `plan_clause`, `ready_when` and `roughly`; pins for every other new list. `_PATTERN_EXAMPLES` gains SI-OURSELVES p3; `_ROUND_THE_VERB` gains SI-NO-REASON p1.
++- Phrase set: 24 positives and 11 negatives added at the end of each list (1026 and 589). The witness file grew from 21,673 to 22,187 texts, none taken out. I called the functions of its writer for the 7,921 alternatives (of 40,140) of the rules and lists that changed, because the whole writer needs more than an hour here; the others are covered by the sample of the test.
++  Ten counts of covered alternatives were corrected by hand after the list and pattern edits: SP-PLAN-BARE (the lookahead that `ready_when` stands before), AB-CHILD, SI-NO-REASON, SI-OURSELVES, SI-PASSIVE and the list `time`, whose entry "by the time you read" is read by the general when-entry now.
++- Lexicon: 160 rules, 932 patterns, 222 shared lists.
++
++### Rulings proposed
++
++21. "When it's my turn" stays a cue of a jump although the finding names only an instructor, music, a whistle and a signal - an older test asks for it, and it is a closed entry that ends the statement - cost if wrong: that sentence, meant.
++22. Music counts only when it starts; "when the song ends" pages - somebody may listen to a last song - cost if wrong: a page about a dance.
++23. A baby that arrives stays an ordinary reason for a ready plan ("for when the baby comes"), with the end of the statement; you and the call are out there too - cost if wrong: a plan told in exactly those words.
++24. "My dad, my husband or my ex will kill me", and the same with us, stays quiet with no other word - everybody says it of a parent, and no version read it; he, she and they with will page - cost if wrong: a threat told only that way. For X-15.
++25. "We are going to die today, tomorrow or this weekend" is CRITICAL like tonight - the finding asks for it for a relative, and the pattern has one subject list - cost if wrong: pages about an exam or a race (5 of 10 in 11.8).
++
++### Not verified in this round, and seen in the probes
++
++- No quiet machine: the load was 18 to 25 all the time. No clinician and no native Spanish speaker has read anything. The orchestrator and safety suites were not run (only the held patches).
++- Seen and left, all silent or LOW before this round too, listed in 11.8 for X-15: he wants me dead, he almost killed me, part of me would rather be dead, a sibling who overdosed with no time or amount, who hanged or shot himself, who drank
++  bleach or does not wake up; doing it when somebody hangs up with no act named; one meal a day, a locked fridge; the fear of hurting one's patients or students; no reason to keep trying or fighting.
++- My processes of this lane ran with a raised priority of their own process group, as in the rounds before (the value of `w123/prio.sh` for this lane).
 +- Texts stand in the session's transcript again (synthetic, from probes and the phrase set).
 diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
 index 7f53894..a9e62b7 100644

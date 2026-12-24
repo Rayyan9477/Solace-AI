@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-11.8-report.md b/docs/mvp/exec-state/reports/WS-11.8-report.md
 new file mode 100644
-index 0000000..665ed06
+index 0000000..f47ccc1
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-11.8-report.md
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,167 @@
 +# WS-11.8: pooled agent transport, time limits, correlation ids
 +
 +Covers MVP-159, MVP-162, MVP-293, MVP-356. Trees `WS-11.8:base` (`a02379be`) and `WS-11.8:head` in `snapshots.log`. No git writes. **Held patch.**
@@ -121,6 +121,56 @@ index 0000000..665ed06
 +- No start of the real `main.py` process with this change: the three tests that do it did not get that far. The lifespan ran with a fake runtime.
 +- No full stack, no E2E, no TLS, no real provider service, no load on the pool (100 connections for each provider).
 +- The limits were tested on a clock that jumps, except for the probe above.
++
++## Fix round 1
++
++Tree `WS-11.8:fix1-head` in `snapshots.log`. Changed: `test_mvp_159_agent_transport.py` and this report. **No source file changed.**
++
++| Finding | Result |
++| --- | --- |
++| SPEC-2: ruling 3 (a cancelled call is no failure and no success) had no test | Closed |
++| SPEC-1 and CRITICAL-1: the red diagnosis test `..._the_longest_turn_ends_before_the_orchestrators_clients_give_up` | **Open. Needs the controller: one line in a file that this round does not declare** |
++
++**SPEC-2.** The code already did what ruling 3 says, so the new tests pass on it and their RED comes from mutants of `_call` on a copy (removed). Tests:
++
++- `..._a_call_that_its_caller_cancels_is_neither_a_failure_nor_a_success`: 6 cancelled calls, by a disconnect and by the turn's deadline, on a fresh client and on one with 4 failures.
++  The count stays as it was; the next call is sent; after 4 failures the next one opens the breaker.
++- `..._turns_that_are_cancelled_do_not_open_the_breaker`: 6 cancelled turns through each of the four agent nodes and the memory node.
++- `..._a_call_that_the_turn_cancels_gives_its_probe_back` now also asserts that the breaker is still HALF_OPEN.
++
++| Mutant | The 15 `mvp_162` tests of the file |
++| --- | --- |
++| none | 15 passed |
++| a cancellation is a failure (the reviewer's mutant) | 10 failed |
++| `CancelledError` caught with the timeouts | 10 failed |
++| a cancellation is a success | 3 failed |
++| only a cancelled probe is a failure | 1 failed |
++| only a cancelled probe is a success | 1 failed |
++
++**SPEC-1 and CRITICAL-1.** I agree with both. The fix is `TURN_LIMIT_SECONDS = 7.0` in `services/diagnosis_service/src/domain/service.py` (line 48 here, 54 in the W2 trees). That file is not declared
++for this round, and other W2 lanes have it open, so I did not change it; nor did I loosen the assertion. The whole `services/diagnosis_service/tests`:
++
++- this tree (7.5): 1 failed, 2124 passed. The failure is this test, and it is the only one.
++- a copy with 7.0: **2125 passed**.
++
++Do not land the patch before that line or a ruling that 0.5 s is enough.
++
++**Regression** (load 25 to 33 on 4 cores)
++
++| Suite | Result |
++| --- | --- |
++| `services/orchestrator_service/tests`, in 3 parts | 7668 passed, 12 failed (below) |
++| `tests/integration` | 405 passed |
++| `tests/alignment`, `tests/contracts`, `test_service_conformance.py` | 47 passed |
++| `tests/realinfra/orchestrator-edge-contracts`, real infrastructure required | 21 passed, 3 failed: the known ones of `test_mvp_160_ready_and_refused_chat.py`, `TimeoutError` |
++
++The 12 are wall-clock cases: 4 of `test_mvp_072_a_large_refused_frame_is_read_quickly`, 3 in `test_mvp_160_refused_chat_message.py`, 5 in `test_mvp_297_rest_chat_contract.py`. Run again by
++themselves, 10 failed here and 7 on a copy of the base commit; they are not the same ones each time. All but two of the 12 have failed on the base in this round or the first. The two,
++`test_mvp_072[escaped_quotes, objects]`, passed on the base three times. They time `parse_client_frame`, whose file is the same in both trees, so I measured it: 0.61 and 0.48 s of CPU here, 0.72 and 0.50 s on
++the base, with 4 to 8 s of wall clock on both; the limit is 5 s. Both also passed here in a later run of that
++test alone, in which `[strings]` and `[quotes]` failed instead. Run the 12 on a quiet machine.
++
++Not done: the hand-off on `test_mvp_161_guard_different_threads_still_run_concurrently` (it suggests this round or WS-10.F1); its file is not declared here. It passed in this run.
 diff --git a/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py b/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py
 index 96f62d5..15c5681 100644
 --- a/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py
