@@ -2086,10 +2086,10 @@ index 0000000..81620c4
 +- **For good (hand-off to WS-16.20):** the model should choose its risks from a closed field of the answer's schema, so that no free name has to be read.
 diff --git a/docs/mvp/exec-state/reports/WS-16.5-report.md b/docs/mvp/exec-state/reports/WS-16.5-report.md
 new file mode 100644
-index 0000000..91bde34
+index 0000000..6b24ba3
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-16.5-report.md
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,98 @@
 +# WS-16.5 report: one categories-only `safety.crisis.detected` for each diagnosis crisis turn, with the turn id
 +
 +Covers MVP-121, 260, 262, 253. Status: DONE_WITH_CONCERNS. **Held patch** (W2). Base tree `4f20877f4aa2b771d5a17a69f4c017088a74d15c`; the head tree is the `WS-16.5:head` line of
@@ -2102,7 +2102,7 @@ index 0000000..91bde34
 +- `src/domain/service.py`: `event_publisher`; `_publish_crisis`; `extract_symptoms(..., turn_id)`. The flag writes of WS-16.F2 (one task per flag through the dispatcher) are replaced by one page task.
 +- `src/api.py`: `_turn_id` (state of the middleware, then the header, then a new UUID), as in therapy. `src/main.py`: wires `runtime.event_plane.publish`; strict without a plane stops the boot.
 +- `src/domain/symptom_extractor.py` (one condition, not in the brief's list): the LLM is not asked when the screen says crisis. The readiness section requires it, and only this file can do it.
-+- New tests: `test_mvp_121_one_crisis_event_per_turn.py` (75 cases), `test_mvp_357_event_contracts.py` (43 cases; holds `verify_event_producer` and `diagnosis__notification` together).
++- New tests: `test_mvp_121_one_crisis_event_per_turn.py` (75 cases, 79 after fix round 1), `test_mvp_357_event_contracts.py` (43 cases; holds `verify_event_producer` and `diagnosis__notification` together).
 +- Adapted: `runtime_fakes.py`, `test_ws16_f1_crisis_event_codes.py`, `test_mvp_014_event_bridge_plane.py`, `test_batch_5_3.py`, `tests/integration/test_event_flow.py` (as the brief and the
 +  readiness section say); `test_ws16_f2_shared_screen.py`, `test_mvp_046_lexicon_risk_screen.py`, `test_mvp_049_symptom_and_llm_risk.py` (they read the old flag events; they now also check
 +  that every flag has exactly one page).
@@ -2164,6 +2164,30 @@ index 0000000..91bde34
 +- Real Postgres and Kafka (the brief asks for none): the plane ran with a mock broker and an outbox in memory; a silent connection was a publisher that ignores its cancellation.
 +- No live page (WS-13.8, WS-13.13), no image build, no stack boot. All numbers are for the lexicon in this worktree.
 +- `/extract-symptoms` still has no limit of its own for an ordinary message that waits for the LLM.
++
++## Fix round 1
++
++| Finding | Result |
++|---|---|
++| R0-SPEC-1 (no test for the cut of the wait) | Closed, and it was a defect in `/extract-symptoms`: that call gave the page the whole 7.5 s again after the extraction, against point 3 above. It now gives what the turn has left. |
++| R0-CRITICAL-1 (stale comment in `risk.py`) | Not edited: `src/domain/risk.py` is not a declared file. Handed to WS-16.6 (below), the second way that the finding allows. |
++
++New cases in `test_mvp_121_one_crisis_event_per_turn.py` (79 cases now):
++- `..._the_wait_for_the_page_gets_only_what_the_turn_has_left`: `assess`; `/extract-symptoms`; `/extract-symptoms` when the extraction itself finds the crisis at its end. The work takes 1.6 s of a
++  turn of 2 s, and the page is still open.
++- `..._the_reasoning_chain_gets_only_what_the_turn_has_left`: the same rule for the chain, which no test pinned.
++
++**RED.** On the code of round 0: `2 failed, 1 passed`; the two `/extract-symptoms` cases fail. The code of `assess` was right, so its two cases have their RED on mutants in a copy: the full limit
++for the page gives `the reply took 4.0 s of a turn of 2 s`; the full limit for the chain fails the chain case.
++
++**GREEN and regression.** On the final code: `services/diagnosis_service/tests` 2859 passed; vignette, event flow and `tests/contracts` 118 passed, 6 xfailed (the entries of
++WS-05.10); `tests/bootstrap/test_service_conformance.py` 21 passed.
++
++**Proposed ruling 8.** An `/extract-symptoms` call that is already past 7.5 s (a slow LLM) does not wait for a page that starts then, and reports `crisis_event_publish_failed`; the page goes on - the
++orchestrator's client gives up at 8 s, and the caller must not rely on a page that is not confirmed - cost if wrong: a page that did arrive is reported as failed.
++
++**Hand-off to WS-16.6** (it works next in this lane; `src/domain/risk.py` must be added to its files). The comment on `UNCLASSIFIED_CRISIS` says "its event pages with an empty indicator list". That is
++no longer true. New text: "It is no category code: the event carries ``imminent_danger`` in its place." Do not bring back an empty list.
 diff --git a/docs/mvp/exec-state/reports/WS-18.12-report.md b/docs/mvp/exec-state/reports/WS-18.12-report.md
 new file mode 100644
 index 0000000..be7cbea

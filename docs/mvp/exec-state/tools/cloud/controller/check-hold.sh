@@ -4,7 +4,7 @@
 # paths with containers), and holds the task only when all files match and every group passed. KNOWN_RED: an accepted test name.
 set -u; T=$1; WF=$2; N=$3; TREE=$4; U=$5; shift 5
 S=/tmp/claude-0/s/817651089420/scratchpad/w123; W=/tmp/claude-0/s/817651089420/scratchpad/wt; P=docs/mvp/tools/mvp_docs.py
-export L=$W/$N O=/tmp/claude-0/s/817651089420/scratchpad/check-$T ENVIRONMENT=test TELEMETRY_ENABLED=false; mkdir -p $O; rm -f $O/*.log $O/notes $O/red
+export TC_MAX_TRIES=360 L=$W/$N O=/tmp/claude-0/s/817651089420/scratchpad/check-$T ENVIRONMENT=test TELEMETRY_ENABLED=false; mkdir -p $O; rm -f $O/*.log $O/notes $O/red
 cd /home/user/Solace-AI; bad=0; base=$(git -C $L rev-parse HEAD)
 for f in $(git diff --name-only $base $TREE | grep -v '^docs/mvp'); do
   [ "$(git hash-object $L/$f 2>/dev/null || echo gone)" = "$(git rev-parse -q --verify $TREE:$f || echo gone)" ] || { echo "DIFF $f"; bad=1; }; done

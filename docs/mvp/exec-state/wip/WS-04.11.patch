@@ -290,6 +290,64 @@ index 0000000..dfb143d
 +- WS-13.15 is not in this tree. `mypy` was not run.
 +
 +No containers, volumes or images of this task are left.
+diff --git a/docs/mvp/exec-state/reports/WS-04.11-report.md b/docs/mvp/exec-state/reports/WS-04.11-report.md
+new file mode 100644
+index 0000000..fdfc312
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-04.11-report.md
+@@ -0,0 +1,52 @@
++# WS-04.11 report: strict refuses known dev values, low entropy and secrets that did not come from a file (MVP-349)
++
++Base tree `9136d004bee3ffbd36545654c3a3f03885cb8651`. Head tree: the `WS-04.11:head` line in `snapshots/snapshots.log`.
++
++## What changed
++- `src/solace_security/production_guards.py`: `_check_secret_sources(required)`, called by `validate_environment` in strict.
++  - **Known values:** SHA-256 digests (`KNOWN_DEV_VALUE_SHA256`, 21 entries) of the stripped, lower-cased value. Checked for the required names and for every variable with a `<NAME>_FILE` beside it (`FERNET_*`, `WEAVIATE_API_KEY`, `EMAIL_SMTP_PASSWORD`, the `*_DB_PASSWORD` and `*_REDIS_PASSWORD` names). The password inside a URL counts too.
++  - **Entropy:** required names only, 3.0 bits per character and 112 bits in total (ruling 1). `REDIS_URL` is measured by its password.
++  - **Provenance:** every required name needs a non-blank `<NAME>_FILE`. There is no opt-out.
++  - Messages carry names only. The `FORBIDDEN_VALUES` messages are unchanged, so a dev default is now reported twice.
++- New `tests/bootstrap/test_mvp_349_secret_source_guards.py`, 89 cases. It has the brief's tests, every `dev_default` of the env contract under its own name, 200 rounds of generated values, a run through the real `docker/entrypoint.sh`, and a check that compose names the file of every required secret for all nine services.
++- Setup that follows: `tests/bootstrap/conftest.py` (`strict_secrets` also names the files), `test_mvp_031_production_guards.py` (`strict_ok`), `test_mvp_091_audit_wiring.py` (file names; the dev key now gives two violations, and both are asserted where there was one).
++- **Not changed:** the Alertmanager fragment and `render-config.sh` (WS-03.7 did that half). The compose config `strict-require-secrets` stays: it also refuses empty values of secrets that are not in a service's required set.
++
++## RED
++On the old guard, final test file: **74 failed, 15 passed**. Known values, low entropy, plain-environment secrets and all contract defaults were accepted, or not reported by the new messages. The 15 that pass are the start-allowed cases and the compose check.
++With the new guard and the old setup, 16 cases in 031, 055 and 091 failed because their setup named no file. The tests/bootstrap run showed no other failure.
++
++## GREEN
++89 passed. 39 mutations on a copy (removed), one for each digest among them: all killed, two of them only after a test was added (a known value in the plain environment; a blank file is reported once). The control runs were green.
++A strict `gen_e2e_env` directory (staging), loaded through `docker/entrypoint.sh`, passes the real guard with all six required names.
++
++## Regression
++@@REG@@
++
++## Proposed rulings
++1. **`MIN_SECRET_BITS` is 112, not the brief's 128** - Shannon's estimate undercounts short random text. Of 1.5 million `token_urlsafe(24)` values (our Postgres and Redis format, 192 random bits) 0.016 % measured below 128, the lowest 120; a good password would then keep a strict service, safety included, from starting. None measured below 112. A random text of 22 characters or fewer is still refused - cost if wrong: one number and one test.
++2. **Known values are checked for every variable that has a `_FILE` sibling, URL passwords included; entropy and provenance only for the required names** - no service has `FERNET_*` in its required set, and an SMTP user name such as `apikey` is legitimate - cost if wrong: one loop.
++3. **The dev master key is also known as 64 hex characters and as `base64:`** - the guard's own hint names these two formats, and the converted dev key passed every other check - cost if wrong: two digests.
++4. **No opt-out for the file rule** (from the readiness file) - strict without files does not start - cost if wrong: one condition.
++5. **`strict-require-secrets` stays in compose** - the guard does not replace it - cost if wrong: nine command lines.
++
++## Hand-offs
++- **Controller, landing (WS-14.10):** `strict_shell` in `services/user-service/tests/test_mvp_218_user_pii_codec.py` must follow. It needs `<NAME>_FILE` for `POSTGRES_PASSWORD`, `ENCRYPTION_MASTER_KEY` and `ENCRYPTION_SEARCH_HASH_SALT`, and random values (its `"5c" * 32` and its salt have too little entropy). Otherwise `test_mvp_218_the_cli_opens_the_database_from_a_safe_strict_shell` turns red. No other patch in `pending/` calls the real guard in strict.
++- **Everyone who adds a dev default to `env-contract.yaml`:** add its digest to `KNOWN_DEV_VALUE_SHA256`; a test fails until then.
++- **Owner of `docs/runbooks/secrets.md`:** the start-up guards now refuse the public values in every secret file a service reads, and refuse a required secret that is weak or not from a file. A hand-made secret needs about 32 random characters.
++- **Can be ticked:** the two lines from WS-03.7 (empty values, provenance) and the line from WS-04.10 (`AUDIT_HMAC_KEY`).
++- **Boot smoke (controller, not run here):**
++
++```bash
++source /home/user/Solace-AI/docs/mvp/exec-state/tools/cloud/images/activate.sh
++export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false SOLACE_REQUIRE_REALINFRA=1 SOLACE_E2E_LANE=ws0411
++SOLACE_E2E_PROFILE=dev .venv/bin/python -m pytest tests/e2e/test_w0_boot_smoke.py -o addopts= -p no:logging -q
++SOLACE_E2E_PROFILE=strict SOLACE_E2E_ENVIRONMENT=staging .venv/bin/python -m pytest tests/e2e/test_w0_boot_smoke.py tests/e2e/test_w3_secrets_injection.py -o addopts= -p no:logging -q
++SOLACE_E2E_PROFILE=strict SOLACE_E2E_ENVIRONMENT=production .venv/bin/python -m pytest tests/e2e/test_w0_boot_smoke.py -o addopts= -p no:logging -q
++```
++
++## Not verified
++- No stack or service container was started, in dev or strict. The strict proof is the entry script plus the real guard on generated files, and the compose file names.
++- Known values are found only when they stand alone or as a URL password, not inside a JSON list such as `AUDIT_HMAC_RETIRED_KEYS_JSON`.
++- A readable text of 35 or more characters can pass the entropy floors; the check stops mistakes, not a chosen phrase. A person who sets `<NAME>_FILE` by hand beside a value gets past the file rule outside the entry script.
++- `mypy` was not run.
 diff --git a/docs/mvp/exec-state/reports/WS-05.10-report.md b/docs/mvp/exec-state/reports/WS-05.10-report.md
 new file mode 100644
 index 0000000..190b882

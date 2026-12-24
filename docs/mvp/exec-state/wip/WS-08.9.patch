@@ -534,10 +534,10 @@ index 0000000..3527391
 +| `services/notification-service/tests` | 810 passed, 1 skipped (the old one) |
 diff --git a/docs/mvp/exec-state/reports/WS-08.9-report.md b/docs/mvp/exec-state/reports/WS-08.9-report.md
 new file mode 100644
-index 0000000..a53e029
+index 0000000..474689b
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-08.9-report.md
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,95 @@
 +# WS-08.9: Google endpoints from settings, id_token verified on a cached async JWKS (MVP-222)
 +
 +Base tree `0884e00973f54d5c7ba413a1ebb9b1ac2469d7b8`. Held patch until W1 and W2 close.
@@ -602,6 +602,37 @@ index 0000000..a53e029
 +- `Age` in the JWKS answer is ignored, so keys can live longer than the IdP meant, by that age (24 h at most in all).
 +- mypy is not installed.
 +- There is no WS-08.8 report in this tree or in the main checkout, so it was not read; its tests are in the green suite.
++
++## Fix round 1
++
++Only `services/user-service/tests/test_mvp_222_google_jwks_cache.py` changed (80 -> 89 cases). The production code is
++correct for both findings, so the RED is by mutation, on a copy: each mutant ran with the old and with the new file.
++
++- **SPEC-1.** An override with the new `ABSENT` sentinel leaves a claim (or a JWKS field) out. Each of `exp`, `iat`,
++  `sub`, `aud` and `iss` is now left out in turn; the test checks the token's body, then expects
++  `jwt.MissingRequiredClaimError` naming that claim. The null cases stay (not for `iss`: PyJWT does not sign a null one).
++  - The same class elsewhere: a JWKS entry without `kid` and a token without `email_verified` are now really absent.
++    The other refusal cases expect the exact exception, so none can pass for another reason, and build their token
++    inside the test, so none expires while a long suite runs.
++- **SPEC-2.** One case pins every default of `JWKSCache`, `verify_id_token_async` and `GoogleOAuthSettings` (Google's
++  URLs, issuer and scope as literals). Behaviour cases: a token expired by 15 s is accepted and by 31 s refused; without
++  `max-age` a default cache keeps its keys for 3599 s and fetches again at 3600 s. The 5 s time limit is pinned by the
++  signature only.
++
++| Mutant | Old file | New file |
++|---|---|---|
++| no `require` | 80 passed | 7 failed |
++| `require` without `exp` / `iat` / `sub` | 80 passed each | 2 failed each |
++| `require` without `iss` | 80 passed | 1 failed |
++| `require` without `aud` | 80 passed | 89 passed: equivalent, the audience check raises the same error |
++| leeway 0 / 60 | 80 passed / 1 failed | 2 failed / 2 failed |
++| `ttl_seconds` 36000 | 80 passed | 2 failed |
++| `timeout_seconds` 30.0 | 80 passed | 1 failed |
++| refresh interval 0 | 3 failed | 4 failed |
++| other JWKS URL / token URL | 80 passed each | 1 failed each |
++
++Regression: new file 89 passed; `services/user-service/tests` 1356 passed; `tests/bootstrap/test_service_conformance.py`
++21 passed; `tests/solace_security` 4215 passed (28 minutes). Ruff: the test file is clean.
 diff --git a/docs/mvp/exec-state/reports/WS-10.13-report.md b/docs/mvp/exec-state/reports/WS-10.13-report.md
 new file mode 100644
 index 0000000..ae7e89f

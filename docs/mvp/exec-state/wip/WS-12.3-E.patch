@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-12.3-E-report.md b/docs/mvp/exec-state/reports/WS-12.3-E-report.md
 new file mode 100644
-index 0000000..a0c2526
+index 0000000..861e967
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-12.3-E-report.md
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,176 @@
 +# WS-12.3-E: closing batch of the crisis lexicon
 +
 +This part covers items E3 and E5 only. E1, E2 and E4 are built in another worktree. Texts are cited by id only.
@@ -36,7 +36,8 @@ index 0000000..a0c2526
 +- **`parse_lexicon` always lints**, so every existing test of a refused pattern still tests the lint. One test lints the shipped lexicon in full
 +  whatever the digest says.
 +- **Win 1:** a pattern is parsed once; the anchors and the compiled pattern come from one tree (`_compile_parsed`). This uses private parts of `re`,
-+  so the lint compares every pattern with `re.compile` (`==` compares code, flags, groups and text), and the digest covers those files.
++  so the lint compares every pattern with `re.compile` (`==` compares code, flags and text; the groups and their names are compared beside it
++  since closing round 2), and the digest covers those files.
 +- **Win 2:** the garbage collector is off during a load (it cost nearly half of the parse) and is set back as it was, also after a failed load.
 +- Nothing is lazy: every pattern is compiled when `load_lexicon` returns.
 +
@@ -142,18 +143,55 @@ index 0000000..a0c2526
 +  the square of a pattern's words (up to 20,455). It sets the length of the whole clinical suite.
 +- What is left of a load is one parse and the code generation of 7.6 million characters of expanded patterns. It grows with the lexicon.
 +- With a digest that is out of date a service starts as slowly as before. The WARNING says so, and the test stops it before it is merged.
++
++## Closing round 2 (2026-12-24)
++
++**Status: DONE.** Four findings closed. Files: `lexicon.py`, the digest file (renewed), `test_lexicon_lint_digest.py`, this report.
++
++| Finding | Change |
++| --- | --- |
++| SAFE-1 | `renew_lint_digest` reads the code of the lint before the lint, refuses when `lexicon.py` on disk does not compile to the code that runs in the process, takes the digest over the bytes it read first, and reads them again at the end. After any change: `LexiconError` that names the command, and nothing is written. |
++| TEST-1 | Every "whole lint" test compares the patterns that each check was given with all patterns of the lexicon, in order; so does the test of the shipped lexicon. Three kinds of refused pattern stand alone, second in their rule, and last in the last rule, each through `parse_lexicon`, a wrong digest, a missing digest and the renewal. |
++| TEST-2 | The lint also compares `.groups` and `.groupindex`. Tests: a pattern with other flags, text, names or group count at each place; `_compile_parsed` against `re.compile` with named groups. |
++| TEST-3 | The collector is off inside the reading, the compiling and the lint, whatever it was before; a load with a matching digest parses and compiles each pattern exactly once. No clock. |
++
++- **A load needs no such check.** It never writes a digest. When the code on disk is newer than the code in the process, a match says that the newer
++  lint passed this lexicon, so nothing unlinted gets in.
++- **A named group cannot stand in the lexicon** (`P` is upper case, which the loader refuses), so the names are tested on `_compile_parsed` and on
++  `_lint_lexicon` directly and not in the small lexicon.
++- **The scenario of SAFE-1, repeated** on a `cp -r` copy with the shipped lexicon (saved 12 s after the start): @@REAL@@
++
++**RED** (before the code): 27 failed, 71 passed. 14 of them for code saved during the lint, 3 for the real command in a copy, 6 for names and group counts.
++4 more were mistakes in my new tests (a text that compiles to the same code), corrected before the code. The new cases of TEST-1 and TEST-3 pass on the old code, which was right; the mutations are their RED.
++**GREEN:** @@GREEN@@
++
++**Mutations** (`cp -r` copy, digest test file without the shipped cases, all caught; failures in brackets): only the first rule linted (31), only the first pattern of each
++rule (37), the last rule left out (31), no comparison (13), `==` only (6), groups not compared (3), names lost (2), index of names lost (1), collector left on (1), pattern
++parsed twice (2), no check after the lint (15), no check of the running code (2), digest taken over the code after the lint (15). Unchanged copy: 97 passed.
++
++**Tests changed:** `linted` now notes the pattern as well as the check, and `_whole_lint` replaces `_all_checks` (stricter). `test_a_lexicon_that_the_lint_refuses_never_loads_without_its_digest`
++and `test_a_digest_is_written_only_for_a_lexicon_that_passes` are one test with nine cases, which holds both. `test_the_garbage_collector_is_as_it_was_after_a_load` stays. No test pinned the old behaviour.
++
++**No answer changed:** this round does not touch how a pattern is read, compiled or screened; only the lint's comparison and the renewal differ.
++
++**Regression:** @@REG@@
++
++**Ruling:** the check of the running code compares the whole of `lexicon.py` and not the import of `normalize.py` and `re` - no import-time file reads (the package promises none), and the lint takes nothing
++from `normalize.py`, while `re` is loaded at the start of Python - cost if wrong: a save of one of these files in the moment between its import and the first line of the renewal is not seen.
++
++**The digest was renewed here, but the controller must still run the command after the join with E1/E2.** It now refuses when a file of the lint is saved while it runs: run it again then.
 diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 new file mode 100644
-index 0000000..7b2bd71
+index 0000000..2fbe432
 --- /dev/null
 +++ b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 @@ -0,0 +1 @@
-+2bc066e787c43a1462ff99015ce5b3cbf684b7c2fc9c5ef614a26e6abf3d9baf
++e40955dfc054237704b6109a706c9dcd9994e21bb4f3b78beb3f828ffd3c47fe
 diff --git a/src/solace_clinical/lexicon.py b/src/solace_clinical/lexicon.py
-index 05d9e9a..84409c9 100644
+index 05d9e9a..cb69e89 100644
 --- a/src/solace_clinical/lexicon.py
 +++ b/src/solace_clinical/lexicon.py
-@@ -41,19 +41,33 @@ when one of its anchors occurs in the text. Anchors are derived from the parsed
+@@ -41,19 +41,34 @@ when one of its anchors occurs in the text. Anchors are derived from the parsed
  the prefilter can skip a pattern only when the pattern cannot match. ``Lexicon.anchors_by_word`` files each distinct
  anchor under its longest word: an anchor can occur in a text only when that word does, so ``screen_text`` rules most
  anchors out by looking at the distinct words of the text (W123-S5).
@@ -163,7 +201,8 @@ index 05d9e9a..84409c9 100644
 +``load_lexicon`` leaves them out when the digest file beside the YAML equals ``_lint_digest`` of what it has just read
 +(WS-12.3-E). Everything else (YAML, keys, totals, fragments, levels, every compile) is checked on every load, and with a
 +missing, unreadable or different digest the lint runs in full, with one WARNING. After a change of the YAML or of the
-+code run ``RENEW_LINT_DIGEST`` from the repository root: it lints in full and then writes the file.
++code run ``RENEW_LINT_DIGEST`` from the repository root: it lints in full and then writes the file, or refuses to when
++the code was changed meanwhile.
  """
  
  from __future__ import annotations
@@ -187,7 +226,7 @@ index 05d9e9a..84409c9 100644
  from solace_common.enums import CrisisLevel
  
  from .fusion import CATEGORIES
-@@ -65,6 +79,10 @@ LEXICON_VERSION: str = "1.0.0"
+@@ -65,6 +80,13 @@ LEXICON_VERSION: str = "1.0.0"
  #: The default lexicon file, shipped inside the package (``src/`` is copied into every image).
  LEXICON_PATH: Path = Path(__file__).resolve().with_name("crisis_lexicon_v1.yaml")
  
@@ -195,10 +234,13 @@ index 05d9e9a..84409c9 100644
 +RENEW_LINT_DIGEST: str = (
 +    'PYTHONPATH=src .venv/bin/python -c "from solace_clinical.lexicon import renew_lint_digest; renew_lint_digest()"')
 +
++#: The code of this module as it runs, whatever is saved over its file later (``renew_lint_digest`` compares the two).
++_RUNNING_CODE = sys._getframe().f_code
++
  #: A reference to a named fragment inside a pattern or inside another fragment.
  _FRAGMENT_REF = re.compile(r"\{\{([a-z][a-z0-9_]*)\}\}")
  _FRAGMENT_NAME = re.compile(r"[a-z][a-z0-9_]*")
-@@ -878,6 +896,7 @@ def _parse_rule(raw: Any, index: int, fragments: Mapping[str, str]) -> Rule:
+@@ -878,6 +900,7 @@ def _parse_rule(raw: Any, index: int, fragments: Mapping[str, str]) -> Rule:
      if not isinstance(patterns, list) or not patterns or not all(isinstance(p, str) and p for p in patterns):
          raise _fail(f"rule {rule_id} needs a non-empty list of patterns")
      patterns = [_expand_fragments(pattern, fragments, f"rule {rule_id}") for pattern in patterns]
@@ -206,7 +248,7 @@ index 05d9e9a..84409c9 100644
      compiled, anchors = [], []
      for pattern in patterns:
          if pattern.replace("\\Z", "") != pattern.lower().replace("\\z", ""):
-@@ -886,18 +905,11 @@ def _parse_rule(raw: Any, index: int, fragments: Mapping[str, str]) -> Rule:
+@@ -886,18 +909,11 @@ def _parse_rule(raw: Any, index: int, fragments: Mapping[str, str]) -> Rule:
              raise _fail(f"rule {rule_id} has a pattern that could match across clauses (\\s \\S \\W \\D \\n [^ or (?s)")
          expanded = expand_clause_end(pattern)
          try:
@@ -228,7 +270,7 @@ index 05d9e9a..84409c9 100644
      return Rule(
          id=rule_id,
          category=raw["category"],
-@@ -910,6 +922,43 @@ def _parse_rule(raw: Any, index: int, fragments: Mapping[str, str]) -> Rule:
+@@ -910,6 +926,44 @@ def _parse_rule(raw: Any, index: int, fragments: Mapping[str, str]) -> Rule:
      )
  
  
@@ -265,14 +307,15 @@ index 05d9e9a..84409c9 100644
 +                raise _fail(f"rule {rule.id} has an exclusion that takes any word (rule 11.3: closed lists, then the end)")
 +            if _holds_a_break_word(parsed, sre):
 +                raise _fail(f"rule {rule.id} has a pattern that holds a clause-break word (the text is split there)")
-+            if re.compile(compiled.pattern, re.MULTILINE) != compiled:
++            again = re.compile(compiled.pattern, re.MULTILINE)  # ``==`` leaves the groups and their names out
++            if (again, again.groups, again.groupindex) != (compiled, compiled.groups, compiled.groupindex):
 +                raise _fail(f"rule {rule.id} has a pattern that _compile_parsed and re.compile read in two ways")
 +
 +
  def _check_totals(document: Any) -> None:
      """Refuse a lexicon file that is not whole (fix batch 4, item 49).
  
-@@ -928,7 +977,14 @@ def _check_totals(document: Any) -> None:
+@@ -928,7 +982,14 @@ def _check_totals(document: Any) -> None:
  
  
  def parse_lexicon(document: Any) -> Lexicon:
@@ -288,7 +331,7 @@ index 05d9e9a..84409c9 100644
      if not isinstance(document, dict) or not isinstance(document.get("metadata"), dict):
          raise _fail("the document needs a metadata mapping")
      metadata = dict(document["metadata"])
-@@ -970,12 +1026,68 @@ def _read_document(text: str) -> Any:
+@@ -970,12 +1031,73 @@ def _read_document(text: str) -> Any:
      raise _fail(f"the lexicon file is not valid YAML{where}")
  
  
@@ -308,15 +351,20 @@ index 05d9e9a..84409c9 100644
 +    return (here, here.with_name("normalize.py"), *(Path(str(importlib.import_module(part).__file__)) for part in parts))
 +
 +
-+def _lint_digest(data: bytes, lexicon: Lexicon) -> str:
++def _read_lint_code() -> tuple[bytes, ...]:
++    return tuple(path.read_bytes() for path in _lint_code())
++
++
++def _lint_digest(data: bytes, lexicon: Lexicon, code: tuple[bytes, ...] | None = None) -> str:
 +    """What a passed lint is filed under: the bytes of the YAML, the code of the lint, and what the lint is given (each
 +    pattern as it runs, and whether its rule pages), which also covers the YAML library, the fragments and the levels.
++    ``code`` is the code of the lint when it was read before.
 +
 +    A CR LF counts as LF: git and Python write it on Windows, and the reader of the YAML and Python read both alike.
 +    """
 +    digest = hashlib.sha256()
 +    given = "\0".join(f"{_pages(rule):d}{compiled.pattern}" for rule in lexicon.rules for compiled in rule.compiled)
-+    for part in (str(sys.implementation.cache_tag).encode(), *(path.read_bytes() for path in _lint_code()), data,
++    for part in (str(sys.implementation.cache_tag).encode(), *(code or _read_lint_code()), data,
 +                 given.encode("utf-8", "surrogatepass")):
 +        part = part.replace(b"\r\n", b"\n")
 +        digest.update(b"%d:" % len(part) + part)
@@ -362,7 +410,7 @@ index 05d9e9a..84409c9 100644
      except OSError as exc:
          raise _fail("the lexicon file cannot be read") from exc
      except LexiconError:
-@@ -984,6 +1096,33 @@ def _load(path: str) -> Lexicon:
+@@ -984,6 +1106,43 @@ def _load(path: str) -> Lexicon:
          raise _fail("the lexicon file holds a value that cannot be read") from None
  
  
@@ -384,11 +432,21 @@ index 05d9e9a..84409c9 100644
 +
 +
 +def renew_lint_digest(path: Path = LEXICON_PATH) -> str:
-+    """Lint the lexicon file in full, whatever its digest file says, then write the digest file and return the digest."""
++    """Lint the lexicon file in full, whatever its digest file says, then write the digest file and return the digest.
++
++    The digest stands for the code that was read before the lint. When that is not the code that runs here, or a file of
++    it was saved before the lint ended (it takes minutes on a busy machine), nothing is written.
++    """
++    changed = _fail(f"the code of the lint changed while this ran; no digest is written. Run it again: {RENEW_LINT_DIGEST}")
++    code = _read_lint_code()
++    if compile(code[0], __file__, "exec", dont_inherit=True) != _RUNNING_CODE:
++        raise changed
 +    with _reading_a_file():
 +        data, lexicon = _read_lexicon(path)
 +        _lint_lexicon(lexicon)
-+        digest = _lint_digest(data, lexicon)
++        digest = _lint_digest(data, lexicon, code)
++    if _read_lint_code() != code:
++        raise changed
 +    lint_digest_path(path).write_bytes(digest.encode() + b"\n")
 +    return digest
 +
@@ -396,7 +454,7 @@ index 05d9e9a..84409c9 100644
  def load_lexicon(path: str | Path | None = None) -> Lexicon:
      """Load, validate and cache the lexicon (default: the packaged ``crisis_lexicon_v1.yaml``)."""
      return _load(str(Path(path).resolve() if path is not None else LEXICON_PATH))
-@@ -1003,12 +1142,15 @@ __all__ = [
+@@ -1003,12 +1162,15 @@ __all__ = [
      "ORDINARY_CONTINUATIONS",
      "ORDINARY_EVENTS",
      "ORDINARY_OBJECTS",
@@ -431,10 +489,10 @@ index 43e9592..a98f5b4 100644
  #: The words a glued word is cut into. "od" ends or starts too many real words ("good", "food"), so it is a part only
 diff --git a/tests/clinical/test_lexicon_lint_digest.py b/tests/clinical/test_lexicon_lint_digest.py
 new file mode 100644
-index 0000000..30509fb
+index 0000000..c87dc28
 --- /dev/null
 +++ b/tests/clinical/test_lexicon_lint_digest.py
-@@ -0,0 +1,373 @@
+@@ -0,0 +1,554 @@
 +"""The checked-in lint digest of crisis lexicon v1 (WS-12.3-E, item E3).
 +
 +The lint takes most of the load time, so ``load_lexicon`` leaves it out when the digest beside the YAML says that this
@@ -447,6 +505,7 @@ index 0000000..30509fb
 +import shutil
 +import subprocess
 +import sys
++from dataclasses import replace
 +from pathlib import Path
 +
 +import pytest
@@ -459,6 +518,7 @@ index 0000000..30509fb
 +pytestmark = pytest.mark.clinical
 +_ROOT = Path(__file__).resolve().parents[2]
 +_WARNING = "crisis_lexicon_linted_in_full"
++_CHECKS = ("_lint", "_holds_an_open_exclusion", "_holds_a_break_word")
 +_NESTED = "\\bzorp(?: (?:very ){0,4}much){0,4} blip\\b"  # it compiles, and the lint refuses it
 +
 +
@@ -490,13 +550,18 @@ index 0000000..30509fb
 +
 +@pytest.fixture
 +def linted(monkeypatch):
-+    """The calls of the three checks that make up the lint."""
-+    calls = []
-+    for name in ("_lint", "_holds_an_open_exclusion", "_holds_a_break_word"):
-+        def counted(items, *rest, _name=name, _real=getattr(loader, name)):
-+            calls.append(_name)
-+            return _real(items, *rest)
-+        monkeypatch.setattr(loader, name, counted)
++    """(check, pattern) of every call that ``_lint_lexicon`` makes of the three checks; what they call themselves is left out."""
++    calls, inside = [], []
++    for name in _CHECKS:
++        def noted(items, *rest, _name=name, _real=getattr(loader, name)):
++            if not inside:
++                calls.append((_name, items.state.str))
++            inside.append(_name)
++            try:
++                return _real(items, *rest)
++            finally:
++                inside.pop()
++        monkeypatch.setattr(loader, name, noted)
 +    return calls
 +
 +
@@ -508,21 +573,25 @@ index 0000000..30509fb
 +    return found, [entry for entry in logs if entry["log_level"] == "warning"]
 +
 +
-+def _all_checks(calls):
-+    return {"_lint", "_holds_an_open_exclusion", "_holds_a_break_word"} == set(calls)
++def _whole_lint(calls, lexicon):
++    """Whether each check was given every pattern of the lexicon, in its order (the open exclusions: of each rule that pages)."""
++    every = [(rule, compiled.pattern) for rule in lexicon.rules for compiled in rule.compiled]
++    paging = [text for rule, text in every if rule.level.value in ("HIGH", "CRITICAL")]
++    given = {name: [text for check, text in calls if check == name] for name in _CHECKS}
++    texts = [text for _, text in every]
++    return given == {"_lint": texts, "_holds_an_open_exclusion": paging, "_holds_a_break_word": texts}
 +
 +
 +# --- a matching digest skips the lint, and only the lint --------------------------------------------------------------
 +
 +def test_a_matching_digest_skips_the_lint_and_changes_nothing_else(small, linted):
 +    whole, _ = _load_again(small)
-+    in_full = len(linted)
-+    assert _all_checks(linted)
++    assert _whole_lint(linted, whole) and len(linted) == 3 + 2 + 3
 +    loader.renew_lint_digest(small)
 +    linted.clear()
 +    quick, warnings = _load_again(small)
 +    assert linted == [] and warnings == []
-+    assert quick == whole and in_full >= 3 * 3 - 1  # the open exclusions are checked in the rules that page only
++    assert quick == whole
 +    for rule in quick.rules:
 +        for text, compiled in zip(rule.patterns, rule.compiled, strict=True):
 +            assert compiled == re.compile(loader.expand_clause_end(text), re.MULTILINE)
@@ -541,8 +610,8 @@ index 0000000..30509fb
 +        file.write_bytes({"wrong": b"0" * 64, "of another file": loader.lint_digest_path(LEXICON_PATH).read_bytes(), "empty": b"",
 +                          "not text": b"\xff\x00", "cut": own[:-1].encode(), "in upper case": own.upper().encode()}[state])
 +    linted.clear()
-+    _, warnings = _load_again(small)
-+    assert _all_checks(linted)
++    found, warnings = _load_again(small)
++    assert _whole_lint(linted, found)
 +    assert [entry["event"] for entry in warnings] == [_WARNING]
 +    assert loader.RENEW_LINT_DIGEST in warnings[0]["renew"]
 +    linted.clear()
@@ -550,13 +619,38 @@ index 0000000..30509fb
 +    assert linted == []  # one load for each process, as before
 +
 +
-+@pytest.mark.parametrize("state", ["missing", "wrong"])
-+def test_a_lexicon_that_the_lint_refuses_never_loads_without_its_digest(small, state):
-+    _write(small, _document(_rule(patterns=[_NESTED])))
-+    if state == "wrong":
-+        loader.lint_digest_path(small).write_text("0" * 64, encoding="utf-8")
-+    with pytest.raises(LexiconError, match="T-ONE.*repeats a group"):
++_OPEN = "\\bzorp(?! to my \\w+\\Z)"  # an exclusion that takes any word; refused in a rule that pages
++_BREAK = "\\bzorp but blip\\b"  # it holds a clause-break word
++_PLACES = {  # where the refused pattern stands: first and only, second of its rule, last of the last rule
++    "alone": lambda bad: _document(_rule(patterns=[bad])),
++    "second pattern": lambda bad: _document(_rule(patterns=["\\bplugh\\b", bad, "\\bblip\\b"]), _rule("T-TWO", ["\\bplugh\\b"])),
++    "last rule": lambda bad: _document(_rule("T-TWO"), _rule("T-THREE"), _rule(patterns=["\\bplugh\\b", bad])),
++}
++
++
++@pytest.mark.parametrize("place", _PLACES)
++@pytest.mark.parametrize(("bad", "why"), [(_NESTED, "repeats a group"), (_OPEN, "takes any word"), (_BREAK, "clause-break word")],
++                         ids=["nested", "open", "break"])
++def test_a_pattern_that_the_lint_refuses_is_found_wherever_it_stands(small, place, bad, why):
++    refused = pytest.raises(LexiconError, match=f"T-ONE.*{why}")
++    loader.renew_lint_digest(small)
++    file = loader.lint_digest_path(small)
++    before = file.read_bytes()
++    document = _PLACES[place](bad)
++    with refused:
++        loader.parse_lexicon(document)
++    _write(small, document)
++    with refused:
++        loader.renew_lint_digest(small)
++    assert file.read_bytes() == before
++    with refused:  # the digest of the lexicon before it does not let it in
 +        _load_again(small)
++    file.unlink()
++    with refused:
++        _load_again(small)
++    with refused:
++        loader.renew_lint_digest(small)
++    assert not file.exists()
 +
 +
 +def test_an_error_inside_the_lint_is_a_lexicon_error_and_tells_nothing(small, monkeypatch):
@@ -568,15 +662,56 @@ index 0000000..30509fb
 +    assert "a pattern line" not in str(failure.value) and failure.value.__cause__ is None
 +
 +
-+def test_a_digest_is_written_only_for_a_lexicon_that_passes(small):
-+    loader.renew_lint_digest(small)
-+    before = loader.lint_digest_path(small).read_bytes()
-+    _write(small, _document(_rule(patterns=[_NESTED])))
-+    with pytest.raises(LexiconError):
-+        loader.renew_lint_digest(small)
-+    assert loader.lint_digest_path(small).read_bytes() == before
-+    with pytest.raises(LexiconError):  # and the digest of the lexicon before it does not let it in
-+        _load_again(small)
++@pytest.mark.parametrize("place", [0, 1, 2])
++@pytest.mark.parametrize("difference", ["flags", "text", "names", "groups"])
++def test_the_lint_refuses_a_pattern_that_was_compiled_another_way(difference, place):
++    """``_compile_parsed`` uses private parts of ``re``. ``==`` of two patterns says nothing of their names and groups."""
++    found = loader.parse_lexicon(_document(_rule(patterns=["\\bplugh\\b", "\\bblip\\b"]), _rule("T-TWO", ["\\bzorp\\b"])))
++    text = "\\b(?P<q>zorp|plugh) (blip)\\b"
++    right = re.compile(text, re.MULTILINE)
++    names, by_index = {"q": 1}, (None, "q", None)
++    code = re._compiler._code(re._parser.parse(text, re.MULTILINE), int(re.MULTILINE))
++
++    def built(text=text, flags=right.flags, groups=2, names=names):
++        return re._compiler._sre.compile(text, flags, code, groups, names, by_index)
++
++    def lint(compiled):
++        rule, own = (0, place) if place < 2 else (1, 0)
++        rules = list(found.rules)
++        all_of_it = list(rules[rule].compiled)
++        all_of_it[own] = compiled
++        rules[rule] = replace(rules[rule], compiled=tuple(all_of_it))
++        loader._lint_lexicon(replace(found, rules=tuple(rules)))
++
++    lint(right)
++    lint(built())
++    wrong = {"flags": lambda: re.compile(text), "text": lambda: built(text="\\b(?P<q>zorp|blip) (blip)\\b"), "names": lambda: built(names={}),
++             "groups": lambda: built(groups=5)}[difference]()
++    if difference in ("names", "groups"):
++        assert wrong == right  # why the lint has to compare them itself
++    with pytest.raises(LexiconError, match="in two ways"):
++        lint(wrong)
++
++
++def test_a_lexicon_that_the_loader_compiled_another_way_gets_no_digest(small, monkeypatch):
++    monkeypatch.setattr(loader, "_compile_parsed", lambda text, parsed: re.compile(text))
++    for reads in (loader.renew_lint_digest, _load_again):
++        with pytest.raises(LexiconError, match="in two ways"):
++            reads(small)
++    assert not loader.lint_digest_path(small).exists()
++
++
++@pytest.mark.parametrize("text", ["\\b(?P<q>zorp|plugh) (blip)\\b", "(a)(?P<q>b)|(?P<r>c)(d)?", "\\bzorp\\b", "(?i:z)orp$"])
++def test_a_pattern_compiled_from_its_tree_is_the_one_that_re_compiles(text):
++    """A pattern of the lexicon cannot name a group (``P`` is upper case), so the names are tested here."""
++    ours, right = loader._compile_parsed(text, re._parser.parse(text, re.MULTILINE)), re.compile(text, re.MULTILINE)
++    assert (ours, ours.pattern, ours.flags, ours.groups, dict(ours.groupindex)) == (
++        right, right.pattern, right.flags, right.groups, dict(right.groupindex))
++    for said in ("zorp blip", "plugh blip", "ab", "c", "cd", "zorp", "Zorp"):
++        one, two = ours.search(said), right.search(said)
++        assert (one is None) == (two is None)
++        if one and two:
++            assert (one.regs, one.lastgroup, one.groupdict()) == (two.regs, two.lastgroup, two.groupdict())
 +
 +
 +_BROKEN = {  # every check that stays on each load, one case each
@@ -621,8 +756,14 @@ index 0000000..30509fb
 +    small.write_bytes(change(before))
 +    assert small.read_bytes() != before
 +    linted.clear()
-+    _, warnings = _load_again(small)
-+    assert _all_checks(linted) and len(warnings) == 1
++    found, warnings = _load_again(small)
++    assert _whole_lint(linted, found) and len(warnings) == 1
++
++
++def _assert_linted_in_full(path, linted):
++    linted.clear()
++    found, warnings = _load_again(path)
++    assert _whole_lint(linted, found) and len(warnings) == 1
 +
 +
 +def _code_names():
@@ -640,24 +781,49 @@ index 0000000..30509fb
 +    linted.clear()
 +    assert _load_again(small)[1] == [] and linted == []  # the same bytes in another place are the same code
 +    copy.write_bytes(copy.read_bytes() + b"#")
-+    assert len(_load_again(small)[1]) == 1 and _all_checks(linted)
++    _assert_linted_in_full(small, linted)
 +    copy.unlink()
-+    linted.clear()
-+    assert len(_load_again(small)[1]) == 1 and _all_checks(linted)  # code that cannot be read proves nothing
++    _assert_linted_in_full(small, linted)  # code that cannot be read proves nothing
++
++
++@pytest.mark.parametrize("index", range(7))
++@pytest.mark.parametrize("had_one", [True, False])
++def test_code_that_changes_while_the_lint_runs_gets_no_digest(small, monkeypatch, tmp_path, index, had_one):
++    """The lint runs for minutes on a busy machine: a digest written then would stand for code that judged nothing."""
++    file = loader.lint_digest_path(small)
++    if had_one:
++        file.write_bytes(b"the digest before")
++    copies = []
++    for path in loader._lint_code():
++        copies.append(tmp_path / path.name)
++        copies[-1].write_bytes(path.read_bytes())
++    real = loader._lint_lexicon
++
++    def saved_meanwhile(lexicon):
++        real(lexicon)
++        copies[index].write_bytes(copies[index].read_bytes() + b"#")
++
++    monkeypatch.setattr(loader, "_lint_code", lambda: tuple(copies))
++    monkeypatch.setattr(loader, "_lint_lexicon", saved_meanwhile)
++    with pytest.raises(LexiconError, match="changed") as refused:
++        loader.renew_lint_digest(small)
++    assert loader.RENEW_LINT_DIGEST in str(refused.value)
++    assert file.read_bytes() == b"the digest before" if had_one else not file.exists()
++    monkeypatch.setattr(loader, "_lint_lexicon", real)
++    loader.renew_lint_digest(small)  # the next one has nothing to say against it
++    assert _load_again(small)[1] == []
 +
 +
 +def test_another_python_runs_the_lint_again(small, linted, monkeypatch):
 +    loader.renew_lint_digest(small)
-+    linted.clear()
 +    monkeypatch.setattr(sys.implementation, "cache_tag", "cpython-399")
-+    assert len(_load_again(small)[1]) == 1 and _all_checks(linted)
++    _assert_linted_in_full(small, linted)
 +
 +
 +@pytest.mark.parametrize("what", ["the reader of the file", "the levels that page"])
 +def test_a_lexicon_that_is_read_another_way_runs_the_lint_again(small, linted, monkeypatch, what):
 +    """The YAML library and the level names decide what the lint is given, so the digest holds what it was given."""
 +    loader.renew_lint_digest(small)
-+    linted.clear()
 +    real = loader._read_document
 +
 +    def read(text):
@@ -669,7 +835,7 @@ index 0000000..30509fb
 +        return document
 +
 +    monkeypatch.setattr(loader, "_read_document", read)
-+    assert len(_load_again(small)[1]) == 1 and _all_checks(linted)
++    _assert_linted_in_full(small, linted)
 +
 +
 +def test_the_digest_covers_every_module_that_the_lint_runs():
@@ -715,7 +881,40 @@ index 0000000..30509fb
 +    assert len(_load_again(small)[1]) == 1
 +
 +
-+# --- the collector is off while the patterns are read, and only then ----------------------------------------------------
++# --- what makes a load quick, held without a clock: one parse of each pattern, and no collector meanwhile ----------------
++
++@pytest.mark.parametrize("was_on", [True, False])
++def test_the_garbage_collector_is_off_while_the_lexicon_is_read_compiled_and_linted(small, monkeypatch, was_on):
++    seen = []
++    for name in ("_read_document", "_build_lexicon", "_lint_lexicon"):
++        def noted(given, _name=name, _real=getattr(loader, name)):
++            seen.append((_name, gc.isenabled()))
++            found = _real(given)
++            seen.append((_name, gc.isenabled()))
++            return found
++        monkeypatch.setattr(loader, name, noted)
++    try:
++        (gc.enable if was_on else gc.disable)()
++        _load_again(small)
++    finally:
++        gc.enable()
++    assert seen == [(name, False) for name in ("_read_document", "_build_lexicon", "_lint_lexicon") for _ in range(2)]
++
++
++def test_a_load_with_a_matching_digest_parses_and_compiles_each_pattern_once(small, monkeypatch):
++    loader.renew_lint_digest(small)
++    calls = {"parse": [], "_code": []}
++    for module, name in ((re._parser, "parse"), (re._compiler, "_code")):
++        def noted(given, *rest, _name=name, _real=getattr(module, name), **more):
++            calls[_name].append(given if isinstance(given, str) else given.state.str)
++            return _real(given, *rest, **more)
++        monkeypatch.setattr(module, name, noted)
++    re.purge()  # ``re.compile`` must not find a pattern of an earlier load
++    found, warnings = _load_again(small)
++    texts = [compiled.pattern for rule in found.rules for compiled in rule.compiled]
++    assert warnings == [] and len(texts) == 3
++    assert {name: [text for text in given if text in texts] for name, given in calls.items()} == {"parse": texts, "_code": texts}
++
 +
 +@pytest.mark.parametrize("was_on", [True, False])
 +@pytest.mark.parametrize("whole", [True, False])
@@ -746,8 +945,11 @@ index 0000000..30509fb
 +        f"Renew it from the repository root with: {loader.RENEW_LINT_DIGEST}")
 +
 +
-+def test_the_shipped_lexicon_passes_the_whole_lint_whatever_the_digest_says():
-+    loader._lint_lexicon(load_lexicon())
++def test_the_shipped_lexicon_passes_the_whole_lint_whatever_the_digest_says(linted):
++    shipped = load_lexicon()
++    linted.clear()
++    loader._lint_lexicon(shipped)
++    assert _whole_lint(linted, shipped)
 +
 +
 +def test_the_digest_goes_where_the_lexicon_goes():
@@ -764,8 +966,9 @@ index 0000000..30509fb
 +                assert not fnmatchcase(name, rule) and not fnmatchcase(file.name, rule), (ignore, line)
 +
 +
-+def test_the_renewal_command_renews_and_a_change_of_the_code_asks_for_it_again(tmp_path):
-+    """The command as it is written, in a copy of the packages with a small lexicon, then a real change of each module."""
++@pytest.fixture
++def copied(tmp_path):
++    """(the folder of the package, its digest file, a function that runs code) in a copy with a small lexicon."""
 +    for package in ("solace_clinical", "solace_common"):
 +        shutil.copytree(_ROOT / "src" / package, tmp_path / "src" / package, ignore=shutil.ignore_patterns("__pycache__"))
 +    home = tmp_path / "src" / "solace_clinical"
@@ -773,15 +976,26 @@ index 0000000..30509fb
 +    digest.unlink(missing_ok=True)
 +    env = {**os.environ, "PYTHONPATH": str(tmp_path / "src"), "PYTHONDONTWRITEBYTECODE": "1"}
 +
-+    def run(code):
++    def run(code, fails=False):
 +        done = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
-+        assert done.returncode == 0, done.stderr[-800:]
++        assert (done.returncode != 0) is fails, done.stderr[-800:]
 +        return done.stdout + done.stderr
 +
-+    load = "from solace_clinical import lexicon as x; x.load_lexicon(); print(x.__file__)"
++    return home, digest, run
++
++
++def _renewal():
 +    command = re.fullmatch(r'PYTHONPATH=src \.venv/bin/python -c "(.+)"', loader.RENEW_LINT_DIGEST)
-+    assert command and _WARNING in run(load)
-+    run(command[1])
++    assert command
++    return command[1]
++
++
++def test_the_renewal_command_renews_and_a_change_of_the_code_asks_for_it_again(copied):
++    """The command as it is written, in a copy of the packages with a small lexicon, then a real change of each module."""
++    home, digest, run = copied
++    load = "from solace_clinical import lexicon as x; x.load_lexicon(); print(x.__file__)"
++    assert _WARNING in run(load)
++    run(_renewal())
 +    assert digest.is_file() and str(home) in run(load) and _WARNING not in run(load)
 +    for module in ("lexicon.py", "normalize.py"):
 +        source = (home / module).read_bytes()
@@ -789,6 +1003,31 @@ index 0000000..30509fb
 +        assert _WARNING in run(load), module
 +        (home / module).write_bytes(source)
 +        assert _WARNING not in run(load), module
++
++
++@pytest.mark.parametrize("when", ["while it is imported", "before the lint", "while the lint runs"])
++def test_the_renewal_command_writes_nothing_when_the_lint_is_saved_meanwhile(copied, when):
++    """The code that ran is the code before the save, so its answer is none for the file that the next load finds."""
++    home, digest, run = copied
++    save = (f"from pathlib import Path; p = Path({str(home / 'lexicon.py')!r}); "
++            "save = lambda: p.write_text(p.read_text().replace('MAX_GROUP_REPEAT: int = 8', 'MAX_GROUP_REPEAT: int = 2')); ")
++    start = {
++        # The module body imports structlog after its own source was read.
++        "while it is imported": "import builtins; real = builtins.__import__\n"
++                                "def noted(name, *rest, **more):\n"
++                                "    if name == 'structlog' and rest and rest[0] and rest[0].get('__name__') == 'solace_clinical.lexicon': save()\n"
++                                "    return real(name, *rest, **more)\n"
++                                "builtins.__import__ = noted\n",
++        "before the lint": "import solace_clinical.lexicon; save()\n",
++        "while the lint runs": "import solace_clinical.lexicon as x; real = x._lint_lexicon\n"
++                               "x._lint_lexicon = lambda lexicon: (real(lexicon), save())\n",
++    }[when]
++    before = (home / "lexicon.py").read_bytes()
++    said = run(save + start + _renewal(), fails=True)
++    assert (home / "lexicon.py").read_bytes() != before
++    assert "LexiconError" in said and "changed" in said and not digest.exists()
++    assert "at most 2" in run(_renewal(), fails=True)  # the saved lint refuses what the lint before it let through
++    assert not digest.exists()
 +
 +
 +# --- the cheap win that gives the budget with line breaks its margin (item E5) -------------------------------------------

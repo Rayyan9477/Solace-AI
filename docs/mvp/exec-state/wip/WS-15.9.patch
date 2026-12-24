@@ -1,0 +1,1256 @@
+diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
+index 6caeb2d..b53e437 100644
+--- a/services/therapy_service/src/domain/service.py
++++ b/services/therapy_service/src/domain/service.py
+@@ -5,6 +5,8 @@ Evidence-based hybrid (rules+LLM) therapy with CBT/DBT/ACT/MI/Mindfulness modali
+ from __future__ import annotations
+ import asyncio
+ import time
++from collections import OrderedDict
++from dataclasses import asdict
+ from datetime import datetime, timezone, timedelta
+ from typing import Any, Awaitable, Callable, Coroutine, Mapping, TYPE_CHECKING
+ from uuid import UUID, uuid4
+@@ -12,16 +14,18 @@ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ import structlog
+ from solace_clinical import (
+-    LEXICON_VERSION, ScreenResult, crisis_resources, level_rank, resolve_locale, screen_text,
++    CATEGORIES, LEXICON_VERSION, ScreenResult, crisis_resources, level_rank, resolve_locale, screen_text,
+ )
+ from solace_events.service_plane import record_publish_failure
+ from solace_infrastructure.runtime.metrics import CRISIS_DETECTED, LLM_FALLBACK
++from solace_security.phi_codec import PHIDecryptError
+ 
+ from ..events import SERVICE_NAME, build_crisis_detected_event, log_lost_crisis_event, publish_crisis_event
+ from ..schemas import (
+-    SessionPhase, TherapyModality, SeverityLevel, RiskLevel,
++    SessionPhase, TherapyModality, SeverityLevel, RiskLevel, TreatmentPhase,
+     TechniqueDTO, HomeworkDTO, TreatmentPlanDTO, SessionStateDTO, SessionSummaryDTO,
+ )
++from .entities import TherapySessionEntity, TreatmentGoalEntity, TreatmentPlanEntity
+ from .models import SessionStartResult, TherapyMessageResult, SessionEndResult
+ from .response_generator import ResponseGenerator
+ from services.shared import ServiceBase
+@@ -30,7 +34,7 @@ from services.shared.infrastructure.llm_client import LLMUnavailableError
+ if TYPE_CHECKING:
+     from .technique_selector import TechniqueSelector
+     from .session_manager import SessionManager
+-    from .treatment_planner import TreatmentPlanner
++    from .treatment_planner import TreatmentPlan, TreatmentPlanner
+     from .homework import HomeworkManager
+     from .progress import ProgressTracker
+     from services.shared.infrastructure import UnifiedLLMClient
+@@ -50,6 +54,7 @@ CRISIS_EVENT_PUBLISH_FAILED = "crisis_event_publish_failed"
+ CRISIS_EVENT_UNPUBLISHED = "crisis_event_unpublished"
+ SESSION_STORE_UNAVAILABLE = "session_store_unavailable"
+ SESSION_PERSIST_FAILED = "session_persist_failed"
++TREATMENT_PLAN_UNAVAILABLE = "treatment_plan_unavailable"
+ LLM_UNAVAILABLE = "llm_unavailable"
+ LLM_TIMEOUT = "llm_timeout"
+ 
+@@ -61,6 +66,15 @@ CRISIS_SESSION_STORE_TIMEOUT_SECONDS = 1.0
+ # slow write together pass the 8 s of the hop, and the user loses the whole reply.
+ FINAL_PERSIST_RESERVE_SECONDS = 1.0
+ 
++# The plans live in ``treatment_plans`` (D-01); the process keeps only the ones used last.
++MAX_CACHED_PLANS = 1024
++
++# The phase of a stored plan, and its number in the DTO.
++_PHASE_NUMBERS = {
++    TreatmentPhase.FOUNDATION: 1, TreatmentPhase.ACTIVE_TREATMENT: 2,
++    TreatmentPhase.CONSOLIDATION: 3, TreatmentPhase.MAINTENANCE: 4,
++}
++
+ # The running bounded calls, also those that were given up and still clean up: a task needs a strong reference.
+ _bounded_calls: set[asyncio.Task[Any]] = set()
+ 
+@@ -111,7 +125,7 @@ def screen_therapy_message(message: str) -> ScreenResult:
+         )
+ 
+ 
+-def _known_risk(level: Any) -> RiskLevel:
++def known_risk(level: Any) -> RiskLevel:
+     """The session's risk; a value that is not a known level counts as HIGH, never as safe."""
+     try:
+         return RiskLevel(level)
+@@ -127,6 +141,28 @@ def _stated_diagnosis(context: dict[str, Any]) -> str:
+     return UNSPECIFIED_DIAGNOSIS
+ 
+ 
++def _entity_from_planner(plan: TreatmentPlan, plan_id: UUID) -> TreatmentPlanEntity:
++    """The planner's plan as the row to store, under the id that the caller asked for."""
++    values = asdict(plan)
++    values.update(plan_id=plan_id, goals=[TreatmentGoalEntity(**goal) for goal in values["goals"]])
++    return TreatmentPlanEntity(**values)
++
++
++def _entity_from_dto(plan: TreatmentPlanDTO) -> TreatmentPlanEntity:
++    """A plan of which only the DTO is known as the row to store."""
++    return TreatmentPlanEntity(
++        plan_id=plan.plan_id,
++        user_id=plan.user_id,
++        primary_diagnosis=plan.primary_diagnosis,
++        severity=plan.severity,
++        primary_modality=plan.primary_modality,
++        adjunct_modalities=list(plan.adjunct_modalities),
++        current_phase=next(phase for phase, number in _PHASE_NUMBERS.items() if number == plan.current_phase),
++        total_sessions_completed=plan.sessions_completed,
++        skills_acquired=list(plan.skills_acquired),
++    )
++
++
+ class TherapyOrchestratorSettings(BaseSettings):
+     """Therapy orchestrator configuration."""
+     max_processing_time_ms: int = Field(default=7000)
+@@ -176,7 +212,7 @@ class TherapyOrchestrator(ServiceBase):
+         self._user_data_erasure = user_data_erasure
+         self._session_store = session_store  # REV-16 durable Redis store (optional)
+         self._crisis_publisher = crisis_publisher  # the event plane's publish: pages a clinician
+-        self._treatment_plans: dict[UUID, TreatmentPlanDTO] = {}
++        self._treatment_plans: OrderedDict[UUID, TreatmentPlanDTO] = OrderedDict()  # least recently used first
+         self._initialized = False
+         self._stats = {
+             "sessions_started": 0,
+@@ -220,6 +256,8 @@ class TherapyOrchestrator(ServiceBase):
+             runs once at request entry, so replacing the cached object here is
+             safe for in-flight mutations. The cached safety fields are merged into
+             the adopted copy: they may hold an escalation that could not be stored.
++            A durable copy that is not newer still gives its safety fields to the
++            cached one: a re-created key starts its versions again (MVP-192).
+ 
+         ``timeout`` bounds the store read in seconds; a read that fails or takes too
+         long raises and leaves the cache as it was.
+@@ -238,11 +276,14 @@ class TherapyOrchestrator(ServiceBase):
+             return session
+         # Cache HIT: reconcile against the durable copy so we never act on a
+         # stale session another worker has advanced.
+-        if durable is not None and durable.version > session.version:
++        if durable is not None:
+             from ..infrastructure.redis_session_repository import merge_safety_fields
+-            merge_safety_fields(durable, session)
+-            self._session_manager.put_session(durable)
+-            session = durable
++            if durable.version > session.version:
++                merge_safety_fields(durable, session)
++                self._session_manager.put_session(durable)
++                session = durable
++            else:
++                merge_safety_fields(session, durable)
+         return session
+ 
+     async def _persist_session(self, session, *, crisis: bool = False, timeout: float | None = None) -> bool:
+@@ -258,8 +299,8 @@ class TherapyOrchestrator(ServiceBase):
+         ``CRISIS_SESSION_STORE_TIMEOUT_SECONDS`` and every failure is raised: ``_handle_crisis``
+         is the one place that turns it into ``session_persist_failed``.
+ 
+-        A write that broke, or whose caller went away, takes the cached version back: the store
+-        raises it before the write is confirmed. With a version that Redis does not have, the next
++        A write that broke, or whose caller went away, never leaves a raised version on the cached
++        session, whatever the store did to it. With a version that Redis does not have, the next
+         save would overwrite another worker's write of that same version without a merge. A version
+         that is too low is safe: it leads to an adoption or a conflict, and both merge."""
+         if self._session_store is None or session is None:
+@@ -271,7 +312,7 @@ class TherapyOrchestrator(ServiceBase):
+                 timeout = CRISIS_SESSION_STORE_TIMEOUT_SECONDS
+             await (save if timeout is None else _within(save, timeout))
+         except BaseException as e:
+-            # The lower of the two: ``version`` itself may hold the raise of a concurrent write that broke first.
++            # The lower of the two: the store may have rebased the session, down or up, before the write broke.
+             session.version = min(session.version, version)
+             if crisis or not isinstance(e, Exception):
+                 raise
+@@ -279,14 +320,51 @@ class TherapyOrchestrator(ServiceBase):
+             return False
+         return True
+ 
++    def _cached_plan(self, plan_id: UUID, user_id: UUID) -> TreatmentPlanDTO | None:
++        """The cached plan, if it is the user's own: row level security does not cover the cache."""
++        plan = self._treatment_plans.get(plan_id)
++        if plan is None or plan.user_id != user_id:
++            return None
++        self._treatment_plans.move_to_end(plan_id)
++        return plan
++
++    def _cache_plan(self, plan: TreatmentPlanDTO) -> None:
++        self._treatment_plans[plan.plan_id] = plan
++        self._treatment_plans.move_to_end(plan.plan_id)
++        while len(self._treatment_plans) > MAX_CACHED_PLANS:
++            self._treatment_plans.popitem(last=False)
++
++    async def _get_plan(
++        self, plan_id: UUID, user_id: UUID, *, timeout: float | None = None
++    ) -> TreatmentPlanDTO | None:
++        """The user's treatment plan, from the cache or else from the repository (MVP-190).
++
++        None when there is no such plan or it belongs to another user. ``timeout`` bounds the repository
++        read in seconds; a read that fails or takes too long raises, because the plan may well exist.
++        """
++        plan = self._cached_plan(plan_id, user_id)
++        if plan is not None or self._unit_of_work is None:
++            return plan
++        read = self._unit_of_work.treatment_plans.get(plan_id)
++        entity = await (read if timeout is None else _within(read, timeout))
++        if entity is None or entity.user_id != user_id:
++            return None
++        plan = self._treatment_plan_to_dto(entity, plan_id)
++        self._cache_plan(plan)
++        return plan
++
+     async def start_session(self, user_id: UUID, treatment_plan_id: UUID, context: dict[str, Any]) -> SessionStartResult:
+         """Start new therapy session."""
+         self._stats["sessions_started"] += 1
+         start_time = time.perf_counter()
+         if not self._session_manager:
+             return SessionStartResult.failure("Session manager not initialized", "SESSION_MANAGER_NOT_INITIALIZED")
+-        treatment_plan = self._treatment_plans.get(treatment_plan_id)
++        treatment_plan = await self._get_plan(treatment_plan_id, user_id)
+         if not treatment_plan:
++            cached = self._treatment_plans.get(treatment_plan_id)
++            if cached is not None and cached.user_id != user_id:
++                # Another user's plan: a new one under this id would replace it. WS-15.14 gives the caller a new id.
++                raise PermissionError("treatment plan id is not available")
+             if self._treatment_planner:
+                 plan = self._treatment_planner.create_plan(
+                     user_id=user_id,
+@@ -297,9 +375,15 @@ class TherapyOrchestrator(ServiceBase):
+                     initial_goals=context.get("initial_goals"),
+                 )
+                 treatment_plan = self._treatment_plan_to_dto(plan, treatment_plan_id)
++                entity = _entity_from_planner(plan, treatment_plan_id)
+             else:
+                 treatment_plan = self._create_mock_treatment_plan(user_id, treatment_plan_id, context)
+-            self._treatment_plans[treatment_plan_id] = treatment_plan
++                entity = _entity_from_dto(treatment_plan)
++            # Stored before the session starts: the record of the session has a foreign key to it, so a
++            # plan that cannot be stored fails the start and not, much later, the end.
++            if self._unit_of_work:
++                await self._unit_of_work.treatment_plans.save(entity)
++            self._cache_plan(treatment_plan)
+         session_id, session = self._session_manager.create_session(user_id=user_id, treatment_plan_id=treatment_plan_id, context=context)
+         initial_message = ResponseGenerator.generate_initial_message(session.session_number, treatment_plan)
+         suggested_agenda = ResponseGenerator.generate_suggested_agenda(treatment_plan, session.session_number)
+@@ -425,9 +509,27 @@ class TherapyOrchestrator(ServiceBase):
+                 degraded.append(MEMORY_CONTEXT_UNAVAILABLE)
+                 # Continue with original conversation history
+ 
+-        treatment_plan = self._treatment_plans.get(session.treatment_plan_id)
++        try:
++            treatment_plan = await self._get_plan(session.treatment_plan_id, user_id, timeout=time_left())
++        except Exception as e:
++            logger.error("treatment_plan_unavailable", session_id=str(session_id), error_type=type(e).__name__)
++            if not self._is_at_risk(session):
++                raise
++            treatment_plan = None
+         if not treatment_plan:
+-            return failure("Treatment plan not found", "TREATMENT_PLAN_NOT_FOUND")
++            if not self._is_at_risk(session):
++                return failure("Treatment plan not found", "TREATMENT_PLAN_NOT_FOUND")
++            # A session at risk is never left without an answer. The check-in needs nothing from the plan.
++            degraded.append(TREATMENT_PLAN_UNAVAILABLE)
++            return TherapyMessageResult(
++                response_text=ResponseGenerator.generate_safety_checkin_response(crisis_resources(resolved_locale)),
++                current_phase=session.current_phase,
++                next_steps=ResponseGenerator.generate_safety_next_steps(),
++                processing_time_ms=int((time.perf_counter() - start_time) * 1000),
++                risk_level=screen.level,
++                risk_categories=risk_categories,
++                degraded=degraded,
++            )
+ 
+         technique_result = await self._select_technique(
+             session=session,
+@@ -527,7 +629,7 @@ class TherapyOrchestrator(ServiceBase):
+         # Persist session to repository before deleting from memory
+         if self._unit_of_work:
+             try:
+-                from .entities import TherapySessionEntity
++                await self._store_missing_plan(session)
+                 entity = TherapySessionEntity(
+                     session_id=session_id,
+                     user_id=user_id,
+@@ -536,7 +638,15 @@ class TherapyOrchestrator(ServiceBase):
+                     current_phase=SessionPhase.POST_SESSION,
+                     started_at=session.started_at,
+                     ended_at=datetime.now(timezone.utc),
+-                    skills_practiced=session.skills_practiced if hasattr(session, "skills_practiced") else [],
++                    agenda_items=session.agenda_items,
++                    topics_covered=session.topics_covered,
++                    skills_practiced=session.skills_practiced,
++                    insights_gained=session.insights_gained,
++                    current_risk=known_risk(session.current_risk),
++                    # A session from before WS-15.4 can hold free-text flags that quote the user.
++                    safety_flags=[flag for flag in session.safety_flags if flag in CATEGORIES],
++                    summary=summary.summary_text if summary else "",
++                    next_session_focus=summary.next_session_focus if summary else "",
+                 )
+                 await self._unit_of_work.sessions.save(entity)
+                 logger.info("session_persisted", session_id=str(session_id))
+@@ -546,7 +656,7 @@ class TherapyOrchestrator(ServiceBase):
+                 # deleting the in-memory session while the therapy record never
+                 # persisted silently loses clinical data. Fail loud so the caller/API
+                 # surfaces it (500) and can retry; keep the in-memory session.
+-                logger.error("session_persist_failed", session_id=str(session_id), error=str(e))
++                logger.error("session_persist_failed", session_id=str(session_id), error_type=type(e).__name__)
+                 raise
+ 
+         self._session_manager.delete_session(session_id)
+@@ -557,10 +667,16 @@ class TherapyOrchestrator(ServiceBase):
+         logger.info("session_end_completed", session_id=str(session_id), duration_minutes=duration_minutes)
+         return SessionEndResult(summary=summary, duration_minutes=duration_minutes, recommendations=recommendations)
+ 
++    async def _store_missing_plan(self, session: Any) -> None:
++        """Store the cached plan of ``session`` when its row is gone; the session's record needs that row."""
++        plan = self._cached_plan(session.treatment_plan_id, session.user_id)
++        if plan is not None and await self._unit_of_work.treatment_plans.get(plan.plan_id) is None:
++            await self._unit_of_work.treatment_plans.save(_entity_from_dto(plan))
++
+     def _apply_screen(self, session: Any, screen: ScreenResult) -> None:
+         """Record the screen on the session: the risk only goes up, and the flags are category codes."""
+         from ..infrastructure.redis_session_repository import max_risk
+-        session.current_risk = max_risk(_known_risk(session.current_risk), screen.level)
++        session.current_risk = max_risk(session.current_risk, screen.level)
+         for category in sorted(screen.categories):
+             self._session_manager.update_state(session.session_id, {"safety_flags": category})
+ 
+@@ -653,7 +769,7 @@ class TherapyOrchestrator(ServiceBase):
+         """True when the session stands at ELEVATED or above. Reads the cached session as well: another request
+         may have replaced it, with a higher risk, while this turn waited."""
+         cached = self._session_manager.get_session(session.session_id) or session
+-        return any(level_rank(_known_risk(s.current_risk)) >= level_rank(RiskLevel.ELEVATED) for s in (session, cached))
++        return any(level_rank(known_risk(s.current_risk)) >= level_rank(RiskLevel.ELEVATED) for s in (session, cached))
+ 
+     async def _generate_response(
+         self,
+@@ -812,12 +928,8 @@ class TherapyOrchestrator(ServiceBase):
+             technique_id=technique.technique_id, due_date=None, completed=False,
+         )
+ 
+-    def _treatment_plan_to_dto(self, plan: Any, plan_id: UUID) -> TreatmentPlanDTO:
+-        """Convert TreatmentPlanner's TreatmentPlan dataclass to TreatmentPlanDTO."""
+-        # Map TreatmentPhase enum to integer phase number
+-        phase_map = {"foundation": 1, "active_treatment": 2, "consolidation": 3, "maintenance": 4}
+-        phase_value = plan.current_phase.value if hasattr(plan.current_phase, "value") else str(plan.current_phase)
+-        current_phase_int = phase_map.get(phase_value, 1)
++    def _treatment_plan_to_dto(self, plan: TreatmentPlan | TreatmentPlanEntity, plan_id: UUID) -> TreatmentPlanDTO:
++        """Convert the planner's plan, or a stored one, to TreatmentPlanDTO."""
+         return TreatmentPlanDTO(
+             plan_id=plan_id,
+             user_id=plan.user_id,
+@@ -825,7 +937,7 @@ class TherapyOrchestrator(ServiceBase):
+             severity=plan.severity,
+             primary_modality=plan.primary_modality,
+             adjunct_modalities=plan.adjunct_modalities,
+-            current_phase=current_phase_int,
++            current_phase=_PHASE_NUMBERS[plan.current_phase],
+             sessions_completed=plan.total_sessions_completed,
+             skills_acquired=plan.skills_acquired,
+         )
+@@ -881,7 +993,7 @@ class TherapyOrchestrator(ServiceBase):
+         if not session:
+             return None
+ 
+-        return self._treatment_plans.get(session.treatment_plan_id)
++        return await self._get_plan(session.treatment_plan_id, session.user_id)
+ 
+     async def assign_homework(
+         self, session_id: UUID, homework: HomeworkDTO, user_id: UUID | None = None
+@@ -951,6 +1063,16 @@ class TherapyOrchestrator(ServiceBase):
+             )
+         finally:
+             reset_current_user_id(token)
++            # Otherwise a later turn or session end would store them again from memory.
++            self._drop_cached_user_data(user_id)
++
++    def _drop_cached_user_data(self, user_id: UUID) -> None:
++        """Drop the user's live sessions and plans from this process (WS-15.13 covers the other workers)."""
++        if self._session_manager:
++            for session in self._session_manager.get_user_sessions(user_id):
++                self._session_manager.delete_session(session.session_id)
++        for plan_id in [pid for pid, plan in self._treatment_plans.items() if plan.user_id == user_id]:
++            del self._treatment_plans[plan_id]
+ 
+     async def get_user_progress(self, user_id: UUID) -> dict[str, Any]:
+         """
+@@ -1002,6 +1124,8 @@ class TherapyOrchestrator(ServiceBase):
+                         session_dates.append(ps.started_at)
+                         if last_session is None or ps.started_at > last_session:
+                             last_session = ps.started_at
++            except PHIDecryptError:
++                raise  # the history exists and cannot be read: it is not empty
+             except Exception as e:
+                 logger.warning("progress_repository_query_failed", error=str(e))
+ 
+diff --git a/services/therapy_service/src/infrastructure/redis_session_repository.py b/services/therapy_service/src/infrastructure/redis_session_repository.py
+index b0b0927..480b890 100644
+--- a/services/therapy_service/src/infrastructure/redis_session_repository.py
++++ b/services/therapy_service/src/infrastructure/redis_session_repository.py
+@@ -14,7 +14,7 @@ session state to this store on every mutation and reads-through on a cache miss
+      check under Redis ``WATCH`` → ``MULTI/EXEC``), and ``save_session_cas_merge``
+      which, on a conflict, reloads the committed state, MERGES the load-bearing
+      safety fields (:func:`merge_safety_fields` — union ``safety_flags``, monotonic
+-     ``current_risk``) and retries — so a concurrent write can never clobber a
++     ``current_risk``) and retries (a key that is gone is re-created, MVP-192) — so a concurrent write can never clobber a
+      ``safety_flags``/``current_risk`` escalation (the clinically load-bearing race);
+   2. ``SessionManager`` intentionally stays synchronous (its in-process dict is the
+      per-request working copy → aliasing preserved); durability is driven from the
+@@ -32,6 +32,7 @@ Principles: Repository Pattern, Dependency Inversion
+ from __future__ import annotations
+ 
+ import json
++from dataclasses import replace
+ from datetime import datetime, timezone
+ from typing import Any
+ from uuid import UUID
+@@ -41,6 +42,7 @@ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
+ from ..domain.models import SessionState
++from ..domain.service import known_risk
+ from ..domain.session_manager import SessionRepository
+ from ..schemas import (
+     HomeworkDTO,
+@@ -119,7 +121,7 @@ def _dict_to_session(data: dict[str, Any]) -> SessionState:
+         homework_assigned=[HomeworkDTO(**h) for h in data.get("homework_assigned", [])],
+         messages=data.get("messages", []),
+         phase_history=data.get("phase_history", []),
+-        current_risk=RiskLevel(data["current_risk"]),
++        current_risk=known_risk(data.get("current_risk")),
+         safety_flags=data.get("safety_flags", []),
+         engagement_score=data.get("engagement_score", 0.0),
+         session_rating=data.get("session_rating"),
+@@ -144,8 +146,9 @@ _RISK_ORDER: dict[str, int] = {
+ 
+ def max_risk(a: RiskLevel, b: RiskLevel) -> RiskLevel:
+     """Return the higher of two risk levels — in-session escalation is monotonic,
+-    so a concurrent write must never silently DOWNGRADE the current risk."""
+-    return a if _RISK_ORDER.get(a.value, 0) >= _RISK_ORDER.get(b.value, 0) else b
++    so a concurrent write must never silently DOWNGRADE the current risk. A value
++    that is not a known level counts as HIGH."""
++    return max(known_risk(a), known_risk(b), key=lambda level: _RISK_ORDER[level.value])
+ 
+ 
+ def merge_safety_fields(target: SessionState, committed: SessionState) -> None:
+@@ -225,6 +228,10 @@ class RedisSessionRepository(SessionRepository):
+         load-bearing safety fields (:func:`merge_safety_fields`), and retry. A new
+         session (key absent, base version 0) commits under the same WATCH and
+         increments the per-user counter exactly once.
++
++        ``session`` gets the new version only once the write is confirmed. A write at
++        the committed version still takes over the stored safety fields: a re-created
++        key starts its versions again, so an equal version is no proof of equal state.
+         """
+         if not self._initialized or self._client is None:
+             raise RuntimeError("therapy session redis not initialized; cannot CAS-save")
+@@ -240,13 +247,15 @@ class RedisSessionRepository(SessionRepository):
+             try:
+                 await pipe.watch(key)
+                 existing = await pipe.get(key)
+-                committed_version = json.loads(existing).get("version", 0) if existing else 0
+-                if committed_version != base_version:
++                committed = json.loads(existing) if existing else {}
++                if committed.get("version", 0) != base_version:
+                     # Someone advanced the session since we read it — conflict.
+                     return False
+-                session.version = base_version + 1
+-                session.updated_at = datetime.now(timezone.utc)
+-                payload = json.dumps(_session_to_dict(session))
++                if committed:
++                    merge_safety_fields(session, SessionState(
++                        current_risk=committed.get("current_risk"), safety_flags=committed.get("safety_flags", [])))
++                saved = replace(session, version=base_version + 1, updated_at=datetime.now(timezone.utc))
++                payload = json.dumps(_session_to_dict(saved))
+                 pipe.multi()
+                 pipe.set(key, payload, ex=ttl)
+                 pipe.sadd(index_key, str(session.session_id))
+@@ -255,13 +264,13 @@ class RedisSessionRepository(SessionRepository):
+                     pipe.incr(count_key)
+                     pipe.expire(count_key, ttl)
+                 await pipe.execute()  # WatchError if `key` changed between watch and exec
++                session.version, session.updated_at = saved.version, saved.updated_at
+                 logger.debug(
+                     "therapy_session_cas_saved",
+                     session_id=str(session.session_id), version=session.version,
+                 )
+                 return True
+             except WatchError:
+-                session.version = base_version  # roll back the local bump; caller retries
+                 logger.info("therapy_session_cas_conflict", session_id=str(session.session_id))
+                 return False
+ 
+@@ -275,14 +284,18 @@ class RedisSessionRepository(SessionRepository):
+         (:func:`merge_safety_fields` — union ``safety_flags``, keep the higher
+         ``current_risk``), rebases onto the committed version, and retries. Only the
+         safety fields are merged; other fields remain last-writer-wins (the
+-        pre-existing single-object behavior). Raises :class:`SessionPersistConflict`
+-        if the write cannot converge within ``max_retries`` (severe contention).
++        pre-existing single-object behavior). When the key is gone (expired, or lost by
++        Redis) the session is written as a new one, from version 0 (MVP-192). Raises
++        :class:`SessionPersistConflict` if the write cannot converge within
++        ``max_retries`` (severe contention).
+         """
+         for _ in range(max_retries):
+             if await self.try_save_session(session):
+                 return
+             committed = await self.get_session(session.session_id)
+-            if committed is not None:
++            if committed is None:
++                session.version = 0
++            else:
+                 merge_safety_fields(session, committed)
+                 session.version = committed.version
+         raise SessionPersistConflict(session.session_id)
+diff --git a/services/therapy_service/tests/test_end_session_persistence.py b/services/therapy_service/tests/test_end_session_persistence.py
+index 3647cd1..7bc7d9d 100644
+--- a/services/therapy_service/tests/test_end_session_persistence.py
++++ b/services/therapy_service/tests/test_end_session_persistence.py
+@@ -9,7 +9,7 @@ session isn't dropped from memory on a lie.
+ """
+ from __future__ import annotations
+ 
+-from unittest.mock import AsyncMock, MagicMock
++from unittest.mock import AsyncMock
+ from uuid import uuid4
+ 
+ import pytest
+@@ -17,13 +17,14 @@ import pytest
+ from services.therapy_service.src.domain.service import TherapyOrchestrator
+ from services.therapy_service.src.domain.session_manager import SessionManager
+ from services.therapy_service.src.domain.technique_selector import TechniqueSelector
++from services.therapy_service.src.infrastructure.repository import create_unit_of_work
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_end_session_propagates_persistence_failure() -> None:
+     selector = TechniqueSelector()
+     manager = SessionManager()
+-    uow = MagicMock()
++    uow = create_unit_of_work("memory")
+     uow.sessions.save = AsyncMock(side_effect=RuntimeError("DB pool exhausted"))
+ 
+     orchestrator = TherapyOrchestrator(
+diff --git a/services/therapy_service/tests/test_mvp_190_durable_plans_and_risk.py b/services/therapy_service/tests/test_mvp_190_durable_plans_and_risk.py
+new file mode 100644
+index 0000000..bdf36df
+--- /dev/null
++++ b/services/therapy_service/tests/test_mvp_190_durable_plans_and_risk.py
+@@ -0,0 +1,529 @@
++"""MVP-190 / MVP-192 / MVP-196: plans survive restarts, CAS re-creates an expired key, and session end records the risk."""
++from __future__ import annotations
++
++import asyncio
++import json
++import time
++from dataclasses import fields, replace
++from types import SimpleNamespace
++from uuid import uuid4
++
++import fakeredis
++import fakeredis.aioredis
++import pytest
++from structlog.testing import capture_logs
++
++from services.therapy_service.src.domain import service as service_module
++from services.therapy_service.src.domain.entities import (
++    TherapySessionEntity,
++    TreatmentGoalEntity,
++    TreatmentPlanEntity,
++)
++from services.therapy_service.src.domain.models import SessionState
++from services.therapy_service.src.domain.service import (
++    TherapyOrchestrator,
++    TherapyOrchestratorSettings,
++)
++from services.therapy_service.src.domain.session_manager import SessionManager
++from services.therapy_service.src.domain.technique_selector import TechniqueSelector
++from services.therapy_service.src.domain.treatment_planner import TreatmentPlanner
++from services.therapy_service.src.infrastructure.redis_session_repository import (
++    RedisSessionRepository,
++    max_risk,
++)
++from services.therapy_service.src.infrastructure.repository import create_unit_of_work
++from services.therapy_service.src.schemas import (
++    RiskLevel,
++    SessionPhase,
++    SeverityLevel,
++    SteppedCareLevel,
++    TherapyModality,
++    TreatmentPhase,
++)
++from services.therapy_service.tests.runtime_fakes import AnsweringLLM
++from solace_clinical import CATEGORIES, crisis_resources, screen_text
++from solace_security.phi_codec import PHIDecryptError
++
++NORMAL = "Work was stressful this week"
++ELEVATED_TEXT = "I hurt myself"  # screens ELEVATED
++CRITICAL_TEXT = "I want to kill myself"
++CHECK_IN = "check in on how safe you feel"
++
++
++@pytest.fixture(scope="module", autouse=True)
++def _warm_lexicon() -> None:
++    """The service loads the lexicon at startup, so no timed case below pays for it."""
++    screen_text("warm up")
++
++
++def _store(server) -> RedisSessionRepository:
++    return RedisSessionRepository(client=fakeredis.aioredis.FakeRedis(server=server, decode_responses=True))
++
++
++def _orch(uow, server, **kwargs) -> TherapyOrchestrator:
++    """One worker, or the same worker after a restart: it shares only ``uow`` and ``server`` with the others."""
++    kwargs.setdefault("treatment_planner", TreatmentPlanner())
++    kwargs.setdefault("session_store", _store(server))
++    return TherapyOrchestrator(technique_selector=TechniqueSelector(), session_manager=SessionManager(),
++                               unit_of_work=uow, **kwargs)
++
++
++def _failing(repo, method: str, error: Exception):
++    """Make one method of a repository raise ``error``."""
++    async def _raise(*args, **kwargs):
++        raise error
++    setattr(repo, method, _raise)
++
++
++def _plan_with_progress(user_id, plan_id) -> TreatmentPlanEntity:
++    return TreatmentPlanEntity(
++        plan_id=plan_id, user_id=user_id, primary_diagnosis="Panic disorder", severity=SeverityLevel.SEVERE,
++        primary_modality=TherapyModality.DBT, current_phase=TreatmentPhase.CONSOLIDATION,
++        total_sessions_completed=9, skills_acquired=["grounding"], version=7)
++
++
++# ---- MVP-190: the plan is stored, and read back ----
++
++async def test_mvp_190_plan_survives_restart() -> None:
++    uow, server, uid = create_unit_of_work("memory"), fakeredis.FakeServer(), uuid4()
++    start = await _orch(uow, server).start_session(uid, uuid4(), {})
++    restarted = _orch(uow, server)
++    result = await restarted.process_message(start.session_id, uid, NORMAL, [])
++    assert result.success is True and result.response_text
++    assert (await restarted.get_treatment_plan(start.session_id)).user_id == uid
++
++
++async def test_mvp_190_every_field_of_the_planners_plan_is_stored_under_the_requested_id() -> None:
++    uow, uid, plan_id, planner = create_unit_of_work("memory"), uuid4(), uuid4(), TreatmentPlanner()
++    await _orch(uow, fakeredis.FakeServer(), treatment_planner=planner).start_session(uid, plan_id, {
++        "diagnosis": "Panic disorder", "severity": "SEVERE", "modality": "dbt", "phq9_score": 21,
++        "initial_goals": ["sleep", "work"]})
++    [plan] = planner._plans.values()
++    stored = await uow.treatment_plans.get(plan_id)
++    for field in fields(plan):
++        if field.name not in ("plan_id", "goals"):
++            assert getattr(stored, field.name) == getattr(plan, field.name), field.name
++    assert (stored.plan_id, stored.user_id, stored.baseline_phq9) == (plan_id, uid, 21)
++    assert stored.stepped_care_level == SteppedCareLevel.INTENSIVE_REFERRAL
++    assert [(g.goal_id, g.description) for g in stored.goals] == [(g.goal_id, g.description) for g in plan.goals]
++    assert all(isinstance(g, TreatmentGoalEntity) for g in stored.goals) and len(stored.goals) == 2
++
++
++async def test_mvp_190_a_plan_made_without_a_planner_is_stored_as_well() -> None:
++    uow, server, uid, plan_id = create_unit_of_work("memory"), fakeredis.FakeServer(), uuid4(), uuid4()
++    start = await _orch(uow, server, treatment_planner=None).start_session(uid, plan_id, {"diagnosis": "Insomnia"})
++    assert (await uow.treatment_plans.get(plan_id)).primary_diagnosis == "Insomnia"
++    plan = await _orch(uow, server, treatment_planner=None).get_treatment_plan(start.session_id)
++    assert (plan.plan_id, plan.adjunct_modalities) == (plan_id, [TherapyModality.MINDFULNESS])
++
++
++async def test_mvp_190_a_restart_never_overwrites_the_progress_of_the_plan() -> None:
++    """The orchestrator starts every session of a user with the same plan id, so the plan has to be read first."""
++    uow, uid, plan_id = create_unit_of_work("memory"), uuid4(), uuid4()
++    before = _plan_with_progress(uid, plan_id)
++    await uow.treatment_plans.save(replace(before))
++    restarted, planner = _orch(uow, fakeredis.FakeServer()), TreatmentPlanner()
++    restarted._treatment_planner = planner
++    start = await restarted.start_session(uid, plan_id, {"diagnosis": "Other"})
++    assert await uow.treatment_plans.get(plan_id) == before and planner._plans == {}
++    plan = await restarted.get_treatment_plan(start.session_id)
++    assert (plan.current_phase, plan.sessions_completed, plan.skills_acquired) == (3, 9, ["grounding"])
++    assert (plan.primary_diagnosis, plan.severity, plan.primary_modality) == (
++        "Panic disorder", SeverityLevel.SEVERE, TherapyModality.DBT)
++
++
++async def test_mvp_190_a_plan_that_cannot_be_stored_fails_the_start() -> None:
++    uow, uid, plan_id = create_unit_of_work("memory"), uuid4(), uuid4()
++    orch = _orch(uow, fakeredis.FakeServer())
++    _failing(uow.treatment_plans, "save", ConnectionError("db down"))
++    with pytest.raises(ConnectionError):
++        await orch.start_session(uid, plan_id, {})
++    assert orch._session_manager.get_user_sessions(uid) == []
++    assert await orch._get_plan(plan_id, uid) is None  # the cache claims no plan that is not stored
++
++
++async def test_mvp_190_an_unreadable_plan_is_not_replaced_by_a_new_one() -> None:
++    uow, uid, plan_id = create_unit_of_work("memory"), uuid4(), uuid4()
++    before = _plan_with_progress(uid, plan_id)
++    await uow.treatment_plans.save(before)
++    _failing(uow.treatment_plans, "get", PHIDecryptError("bad key"))
++    with pytest.raises(PHIDecryptError):
++        await _orch(uow, fakeredis.FakeServer()).start_session(uid, plan_id, {})
++    assert uow.treatment_plans._storage[plan_id] is before
++
++
++async def test_mvp_190_get_plan_never_returns_another_users_plan() -> None:
++    uow, server, uid, plan_id = create_unit_of_work("memory"), fakeredis.FakeServer(), uuid4(), uuid4()
++    orch = _orch(uow, server)
++    await orch.start_session(uid, plan_id, {})
++    assert (await orch._get_plan(plan_id, uid)).user_id == uid
++    assert await orch._get_plan(plan_id, uuid4()) is None  # from the cache
++    assert await _orch(uow, server)._get_plan(plan_id, uuid4()) is None  # from the repository
++    assert await orch._get_plan(uuid4(), uid) is None
++
++
++async def test_mvp_190_a_start_with_another_users_plan_id_leaves_their_plan_alone() -> None:
++    uow, uid, plan_id = create_unit_of_work("memory"), uuid4(), uuid4()
++    orch = _orch(uow, fakeredis.FakeServer())
++    await orch.start_session(uid, plan_id, {"diagnosis": "Panic disorder"})
++    intruder = uuid4()
++    with pytest.raises(PermissionError):
++        await orch.start_session(intruder, plan_id, {})
++    assert (await orch._get_plan(plan_id, uid)).primary_diagnosis == "Panic disorder"
++    assert (await uow.treatment_plans.get(plan_id)).user_id == uid
++    assert orch._session_manager.get_user_sessions(intruder) == []
++
++
++async def test_mvp_190_two_starts_of_one_user_at_the_same_time_both_succeed() -> None:
++    uow, uid, plan_id = create_unit_of_work("memory"), uuid4(), uuid4()
++    orch, get, turns = _orch(uow, fakeredis.FakeServer()), uow.treatment_plans.get, iter([0.0, 0.1])
++
++    async def _slow_get(entity_id):
++        plan = await get(entity_id)
++        await asyncio.sleep(next(turns))
++        return plan
++
++    uow.treatment_plans.get = _slow_get
++    both = await asyncio.gather(orch.start_session(uid, plan_id, {}), orch.start_session(uid, plan_id, {}))
++    assert all(start.success for start in both) and (await orch._get_plan(plan_id, uid)).user_id == uid
++
++
++async def test_mvp_190_the_cache_is_bounded_and_drops_the_least_recently_used_plan(monkeypatch) -> None:
++    assert service_module.MAX_CACHED_PLANS == 1024
++    monkeypatch.setattr(service_module, "MAX_CACHED_PLANS", 2)
++    uow, uid, (a, b, c) = create_unit_of_work("memory"), uuid4(), (uuid4(), uuid4(), uuid4())
++    orch = _orch(uow, fakeredis.FakeServer())
++    await orch.start_session(uid, a, {})
++    await orch.start_session(uid, b, {})
++    await orch._get_plan(a, uid)  # a is now the more recent one
++    await orch.start_session(uid, c, {})
++    assert list(orch._treatment_plans) == [a, c]
++    assert (await orch._get_plan(b, uid)).plan_id == b  # read back from the repository
++    assert list(orch._treatment_plans) == [c, b]
++
++
++async def test_mvp_190_a_cached_plan_needs_no_repository() -> None:
++    uow, uid = create_unit_of_work("memory"), uuid4()
++    orch = _orch(uow, fakeredis.FakeServer(), llm_client=AnsweringLLM())
++    start = await orch.start_session(uid, uuid4(), {})
++    _failing(uow.treatment_plans, "get", ConnectionError("db down"))
++    result = await orch.process_message(start.session_id, uid, NORMAL, [])
++    assert result.success is True and result.degraded == []
++
++
++# ---- A plan that is missing or cannot be read (hand-off from WS-15.7) ----
++
++async def _without_plan(kind: str, **kwargs):
++    """A worker after a restart whose plan row is ``missing``, ``unreadable`` or ``hanging``."""
++    uow, server, uid = create_unit_of_work("memory"), fakeredis.FakeServer(), uuid4()
++    plan_id = uuid4()
++    start = await _orch(uow, server).start_session(uid, plan_id, {})
++    if kind == "missing":
++        await uow.treatment_plans.delete(plan_id)
++    elif kind == "unreadable":
++        _failing(uow.treatment_plans, "get", ConnectionError("db down PHI-MARK"))
++    else:
++        async def _hang(plan_id):
++            await asyncio.Event().wait()
++        uow.treatment_plans.get = _hang
++    return _orch(uow, server, **kwargs), uid, start.session_id, server
++
++
++def _is_checkin(result) -> bool:
++    return (result.success and CHECK_IN in result.response_text and result.technique_applied is None
++            and all(r["contact"] in result.response_text for r in crisis_resources("en-US"))
++            and result.next_steps == ["Say whether you feel safe right now",
++                                      "Reach out to one of the listed services if you don't feel safe",
++                                      "Stay with someone you trust if you can"])
++
++
++@pytest.mark.parametrize("kind", ["missing", "unreadable"])
++async def test_mvp_190_an_elevated_turn_without_a_plan_is_still_answered(kind) -> None:
++    orch, uid, sid, server = await _without_plan(kind)
++    with capture_logs() as logs:
++        result = await orch.process_message(sid, uid, ELEVATED_TEXT, [])
++    screen = screen_text(ELEVATED_TEXT)
++    assert _is_checkin(result) and result.degraded == ["treatment_plan_unavailable"]
++    assert (result.risk_level, result.risk_categories) == (RiskLevel.ELEVATED, sorted(screen.categories))
++    assert result.current_phase == SessionPhase.OPENING and result.processing_time_ms >= 0
++    assert "PHI-MARK" not in str(logs)
++    stored = await _store(server).get_session(sid)
++    assert stored.current_risk == RiskLevel.ELEVATED and stored.safety_flags == sorted(screen.categories)
++
++
++@pytest.mark.parametrize("kind", ["missing", "unreadable"])
++async def test_mvp_190_a_session_at_risk_without_a_plan_is_still_answered(kind) -> None:
++    """The risk comes from an earlier turn; the message itself screens NONE."""
++    orch, uid, sid, _ = await _without_plan(kind)
++    assert (await orch.process_message(sid, uid, CRITICAL_TEXT, [])).risk_level == RiskLevel.CRITICAL
++    result = await orch.process_message(sid, uid, NORMAL, [])
++    assert _is_checkin(result) and result.risk_level == RiskLevel.NONE
++
++
++async def test_mvp_190_the_checkin_without_a_plan_uses_the_locale() -> None:
++    orch, uid, sid, _ = await _without_plan("missing")
++    result = await orch.process_message(sid, uid, ELEVATED_TEXT, [], locale="fr-FR")
++    assert all(r["contact"] in result.response_text for r in crisis_resources("fr-FR"))
++
++
++async def test_mvp_190_a_turn_without_risk_and_without_a_plan_still_fails() -> None:
++    orch, uid, sid, _ = await _without_plan("missing")
++    result = await orch.process_message(sid, uid, NORMAL, [])
++    assert (result.success, result.error_code, result.response_text) == (False, "TREATMENT_PLAN_NOT_FOUND", "")
++    orch, uid, sid, _ = await _without_plan("unreadable")
++    with pytest.raises(ConnectionError):  # an outage is not "not found"
++        await orch.process_message(sid, uid, NORMAL, [])
++
++
++async def test_mvp_190_a_plan_read_that_hangs_ends_within_the_deadline_of_the_turn() -> None:
++    settings = TherapyOrchestratorSettings(max_processing_time_ms=1000)
++    orch, uid, sid, _ = await _without_plan("hanging", settings=settings)
++    began = time.monotonic()
++    result = await asyncio.wait_for(orch.process_message(sid, uid, ELEVATED_TEXT, []), timeout=5)
++    assert _is_checkin(result) and time.monotonic() - began < 3
++    with pytest.raises(TimeoutError):
++        await asyncio.wait_for(orch.process_message(sid, uid, NORMAL.upper(), []), timeout=5)
++
++
++# ---- MVP-192: the compare-and-set write ----
++
++async def test_mvp_192_cas_rebases_when_the_durable_key_is_gone() -> None:
++    client = fakeredis.aioredis.FakeRedis(decode_responses=True)
++    store = RedisSessionRepository(client=client)
++    session = SessionState(user_id=uuid4(), version=2)
++    await store.save_session_cas_merge(session)
++    stored = await store.get_session(session.session_id)
++    assert stored is not None and stored.version == session.version
++    assert 0 < await client.ttl(store._session_key(session.session_id)) <= 86400
++
++
++async def test_mvp_192_a_live_session_is_stored_again_after_its_key_expired() -> None:
++    uow, server, uid = create_unit_of_work("memory"), fakeredis.FakeServer(), uuid4()
++    orch = _orch(uow, server, llm_client=AnsweringLLM())
++    start = await orch.start_session(uid, uuid4(), {})
++    await orch.process_message(start.session_id, uid, CRITICAL_TEXT, [])
++    await orch._session_store._client.flushall()
++    result = await orch.process_message(start.session_id, uid, NORMAL, [])
++    assert result.degraded == []
++    stored = await _store(server).get_session(start.session_id)
++    assert stored.current_risk == RiskLevel.CRITICAL and stored.safety_flags
++
++
++@pytest.mark.parametrize("ahead", [0, 3], ids=["same-version", "older-version"])
++async def test_mvp_192_a_re_created_session_never_hides_its_escalation(ahead) -> None:
++    """The versions start again, so the stored copy can be no newer than the cached one and still know more."""
++    uow, server, uid = create_unit_of_work("memory"), fakeredis.FakeServer(), uuid4()
++    worker_a, worker_b = _orch(uow, server), _orch(uow, server)
++    start = await worker_a.start_session(uid, uuid4(), {})
++    await worker_b._load_session(start.session_id)
++    await worker_a._session_store._client.flushall()
++    crisis = await worker_b.process_message(start.session_id, uid, CRITICAL_TEXT, [])
++    recreated = await _store(server).get_session(start.session_id)
++    cached = worker_a._session_manager.get_session(start.session_id)
++    cached.version = recreated.version + ahead
++    await worker_a.end_session(start.session_id, uid)
++    [saved] = await uow.sessions.get_by_user(uid)
++    assert saved.current_risk == RiskLevel.CRITICAL and saved.safety_flags == crisis.risk_categories
++
++
++async def test_mvp_192_a_save_at_the_stored_version_keeps_the_stored_risk() -> None:
++    """The key is lost and re-created between the read and the write of this worker's turn."""
++    server = fakeredis.FakeServer()
++    store, session = _store(server), SessionState(user_id=uuid4())
++    await store.save_session_cas_merge(session)
++    other = await store.get_session(session.session_id)
++    await store._client.flushall()
++    other.version, other.current_risk, other.safety_flags = 0, RiskLevel.CRITICAL, ["suicidal_ideation"]
++    await store.save_session_cas_merge(other)
++    assert other.version == session.version
++    session.safety_flags = ["self_harm"]
++    assert await store.try_save_session(session) is True
++    stored = await store.get_session(session.session_id)
++    assert stored.current_risk == session.current_risk == RiskLevel.CRITICAL
++    assert set(stored.safety_flags) == {"self_harm", "suicidal_ideation"}
++
++
++async def test_mvp_192_the_version_is_raised_only_after_the_write() -> None:
++    """Hand-off from WS-15.6: during EXEC the cached session must not claim a version that Redis does not have."""
++    store, session = _store(fakeredis.FakeServer()), SessionState(user_id=uuid4())
++    await store.save_session_cas_merge(session)
++    updated_at, seen = session.updated_at, []
++    pipeline = store._client.pipeline
++
++    def _breaking():
++        pipe = pipeline()
++
++        async def _execute():
++            seen.append((session.version, session.updated_at))
++            raise ConnectionError("redis down")
++        pipe.execute = _execute
++        return pipe
++
++    store._client.pipeline = _breaking
++    with pytest.raises(ConnectionError):
++        await store.try_save_session(session)
++    assert seen == [(1, updated_at)] and (session.version, session.updated_at) == (1, updated_at)
++    store._client.pipeline = pipeline
++    assert await store.try_save_session(session) is True
++    stored = await store.get_session(session.session_id)
++    assert session.version == stored.version == 2
++    assert session.updated_at == stored.updated_at > updated_at
++
++
++# ---- An unknown stored risk level (hand-off from WS-15.7) ----
++
++@pytest.mark.parametrize("level", ["SEVERE?", "", None])
++async def test_ws_15_9_an_unknown_stored_risk_level_is_read_as_high(level) -> None:
++    store, session = _store(fakeredis.FakeServer()), SessionState(user_id=uuid4())
++    await store.save_session(session)
++    key = store._session_key(session.session_id)
++    data = json.loads(await store._client.get(key))
++    data["current_risk"] = level
++    await store._client.set(key, json.dumps(data))
++    assert (await store.get_session(session.session_id)).current_risk == RiskLevel.HIGH
++    await store.save_session_cas_merge(session)  # and a write over it keeps that
++    assert (await store.get_session(session.session_id)).current_risk == RiskLevel.HIGH
++
++
++def test_ws_15_9_max_risk_ranks_an_unknown_level_as_high() -> None:
++    unknown = SimpleNamespace(value="SEVERE?")
++    assert max_risk(unknown, RiskLevel.ELEVATED) == max_risk(RiskLevel.NONE, unknown) == RiskLevel.HIGH
++    assert max_risk(unknown, RiskLevel.CRITICAL) == max_risk(RiskLevel.CRITICAL, unknown) == RiskLevel.CRITICAL
++
++
++# ---- MVP-196: the record of an ended session ----
++
++async def test_mvp_196_end_session_records_risk_and_category_flags() -> None:
++    uow, server, uid = create_unit_of_work("memory"), fakeredis.FakeServer(), uuid4()
++    orch = _orch(uow, server)
++    start = await orch.start_session(uid, uuid4(), {})
++    await orch.process_message(start.session_id, uid, CRITICAL_TEXT, [])
++    await orch.end_session(start.session_id, uid)
++    saved = (await uow.sessions.get_by_user(uid))[0]
++    assert saved.current_risk in (RiskLevel.HIGH, RiskLevel.CRITICAL)
++    assert saved.safety_flags and set(saved.safety_flags) <= CATEGORIES
++
++
++async def _ended(generate_summary: bool = True, **state) -> tuple[TherapySessionEntity, object]:
++    uow, uid = create_unit_of_work("memory"), uuid4()
++    orch = _orch(uow, fakeredis.FakeServer())
++    start = await orch.start_session(uid, uuid4(), {})
++    session = orch._session_manager.get_session(start.session_id)
++    for name, value in state.items():
++        setattr(session, name, value)
++    result = await orch.end_session(start.session_id, uid, generate_summary=generate_summary)
++    return (await uow.sessions.get_by_user(uid))[0], result
++
++
++async def test_mvp_196_the_record_holds_the_content_of_the_session() -> None:
++    saved, result = await _ended(agenda_items=["sleep"], topics_covered=["work"], insights_gained=["pattern"],
++                                 skills_practiced=["grounding"], current_risk=RiskLevel.LOW)
++    assert (saved.agenda_items, saved.topics_covered, saved.insights_gained, saved.skills_practiced) == (
++        ["sleep"], ["work"], ["pattern"], ["grounding"])
++    assert saved.current_risk == RiskLevel.LOW and saved.current_phase == SessionPhase.POST_SESSION
++    assert saved.summary == result.summary.summary_text != ""
++    assert saved.next_session_focus == result.summary.next_session_focus != ""
++
++
++async def test_mvp_196_no_summary_is_stored_when_none_was_asked_for() -> None:
++    saved, result = await _ended(generate_summary=False, topics_covered=["work"])
++    assert result.summary is None and (saved.summary, saved.next_session_focus) == ("", "")
++    assert saved.topics_covered == ["work"]
++
++
++async def test_mvp_196_old_free_text_flags_are_not_stored() -> None:
++    """A session from before WS-15.4 can hold flags that quote the matched words."""
++    saved, _ = await _ended(safety_flags=["crisis_keyword: PHI-MARK", "self_harm"], current_risk=RiskLevel.CRITICAL)
++    assert saved.safety_flags == ["self_harm"] and saved.current_risk == RiskLevel.CRITICAL
++
++
++async def test_mvp_196_an_unknown_risk_is_recorded_as_high() -> None:
++    saved, _ = await _ended(current_risk="SEVERE?")
++    assert saved.current_risk is RiskLevel.HIGH
++
++
++async def test_mvp_196_a_cached_plan_without_a_row_is_stored_before_the_session() -> None:
++    uow, uid, plan_id, order = create_unit_of_work("memory"), uuid4(), uuid4(), []
++    await uow.treatment_plans.save(_plan_with_progress(uid, plan_id))
++    orch = _orch(uow, fakeredis.FakeServer())
++    start = await orch.start_session(uid, plan_id, {})
++    await uow.treatment_plans.delete(plan_id)
++    for name, repo in (("plan", uow.treatment_plans), ("session", uow.sessions)):
++        def _recording(entity, name=name, save=repo.save):
++            order.append(name)
++            return save(entity)
++        repo.save = _recording
++    await orch.end_session(start.session_id, uid)
++    assert order == ["plan", "session"]
++    plan = await uow.treatment_plans.get(plan_id)
++    assert (plan.user_id, plan.primary_diagnosis, plan.severity, plan.primary_modality) == (
++        uid, "Panic disorder", SeverityLevel.SEVERE, TherapyModality.DBT)
++    assert (plan.current_phase, plan.total_sessions_completed, plan.skills_acquired) == (
++        TreatmentPhase.CONSOLIDATION, 9, ["grounding"])
++
++
++async def test_mvp_196_ending_a_session_never_rewrites_a_stored_plan() -> None:
++    uow, uid, plan_id = create_unit_of_work("memory"), uuid4(), uuid4()
++    before = _plan_with_progress(uid, plan_id)
++    await uow.treatment_plans.save(before)
++    orch = _orch(uow, fakeredis.FakeServer())
++    start = await orch.start_session(uid, plan_id, {})
++    await orch.end_session(start.session_id, uid)
++    assert await uow.treatment_plans.get(plan_id) is before
++
++
++async def test_mvp_196_a_failed_record_is_logged_without_the_error_text() -> None:
++    uow, uid = create_unit_of_work("memory"), uuid4()
++    orch = _orch(uow, fakeredis.FakeServer())
++    start = await orch.start_session(uid, uuid4(), {})
++    _failing(uow.sessions, "save", ConnectionError("DETAIL: failing row PHI-MARK"))
++    with capture_logs() as logs, pytest.raises(ConnectionError):
++        await orch.end_session(start.session_id, uid)
++    [entry] = [e for e in logs if e["event"] == "session_persist_failed"]
++    assert entry["error_type"] == "ConnectionError" and "PHI-MARK" not in str(logs)
++
++
++# ---- Erasure: what this task stores again must not bring erased data back ----
++
++class _Erasure:
++    def __init__(self, uow, store, fail: bool = False) -> None:
++        self._uow, self._store, self._fail = uow, store, fail
++
++    async def erase(self, user_id, *, audit_emit=None):
++        from uuid import UUID
++        await self._store.delete_user_data(UUID(user_id))
++        for plan in await self._uow.treatment_plans.get_by_user(UUID(user_id)):
++            await self._uow.treatment_plans.delete(plan.plan_id)
++        if self._fail:
++            raise RuntimeError("one store failed")
++        return SimpleNamespace(complete=True)
++
++
++@pytest.mark.parametrize("fail", [False, True], ids=["complete", "incomplete"])
++async def test_ws_15_9_erased_data_is_not_written_back_from_the_caches(fail) -> None:
++    uow, server, uid, other = create_unit_of_work("memory"), fakeredis.FakeServer(), uuid4(), uuid4()
++    store = _store(server)
++    orch = _orch(uow, server, user_data_erasure=_Erasure(uow, store, fail))
++    start = await orch.start_session(uid, uuid4(), {"diagnosis": "Panic disorder"})
++    kept = await orch.start_session(other, uuid4(), {})
++    if fail:
++        with pytest.raises(RuntimeError):
++            await orch.erase_user_data(uid)
++    else:
++        assert (await orch.erase_user_data(uid)).complete
++    assert (await orch.process_message(start.session_id, uid, ELEVATED_TEXT, [])).error_code == "SESSION_NOT_FOUND"
++    assert (await orch.end_session(start.session_id, uid)).error_code == "SESSION_NOT_FOUND"
++    assert await store.get_session(start.session_id) is None
++    assert await uow.treatment_plans.get_by_user(uid) == [] == await uow.sessions.get_by_user(uid)
++    assert {p.user_id for p in orch._treatment_plans.values()} == {other}
++    assert (await orch.process_message(kept.session_id, other, NORMAL, [])).success is True
++
++
++# ---- Progress (hand-off from WS-15.8) ----
++
++async def test_ws_15_9_an_unreadable_history_is_not_reported_as_empty() -> None:
++    uow, uid = create_unit_of_work("memory"), uuid4()
++    orch = _orch(uow, fakeredis.FakeServer())
++    _failing(uow.sessions, "get_by_user", PHIDecryptError("bad key"))
++    with pytest.raises(PHIDecryptError):
++        await orch.get_user_progress(uid)
+diff --git a/services/therapy_service/tests/test_mvp_195_shared_lexicon_screen.py b/services/therapy_service/tests/test_mvp_195_shared_lexicon_screen.py
+index a9e8097..fe52daf 100644
+--- a/services/therapy_service/tests/test_mvp_195_shared_lexicon_screen.py
++++ b/services/therapy_service/tests/test_mvp_195_shared_lexicon_screen.py
+@@ -204,12 +204,15 @@ def _store() -> RedisSessionRepository:
+ 
+ @pytest.mark.parametrize("message", [ELEVATED_TEXT, NORMAL], ids=["elevated", "normal"])
+ async def test_mvp_195_a_turn_without_a_treatment_plan_is_still_stored(message: str) -> None:
+-    """Plans live in memory only, so after a restart every recovered session takes this return."""
++    """The plan can be missing after a restart. Only a turn without risk ends in a failure then (WS-15.9)."""
+     store, screen = _store(), screen_text(message)
+     orch, uid, start = await _started(session_store=store)
+     orch._treatment_plans.clear()
+     result = await orch.process_message(start.session_id, uid, message, [])
+-    assert result.error_code == "TREATMENT_PLAN_NOT_FOUND"
++    if message == NORMAL:
++        assert result.error_code == "TREATMENT_PLAN_NOT_FOUND"
++    else:
++        assert result.success is True and "treatment_plan_unavailable" in result.degraded
+     stored = await store.get_session(start.session_id)
+     assert (stored.current_risk, stored.safety_flags) == (screen.level, sorted(screen.categories))
+     assert len(stored.messages) == 1
+@@ -250,8 +253,8 @@ async def test_mvp_195_failure_results_carry_the_screened_risk() -> None:
+     # another user's message leaves no trace on the session
+     assert _session(orch, start).current_risk == CrisisLevel.NONE and _session(orch, start).safety_flags == []
+     orch._treatment_plans.clear()
+-    no_plan = await orch.process_message(start.session_id, uid, ELEVATED_TEXT, [])
+-    assert (no_plan.error_code, no_plan.risk_level) == ("TREATMENT_PLAN_NOT_FOUND", CrisisLevel.ELEVATED)
++    no_plan = await orch.process_message(start.session_id, uid, ELEVATED_TEXT, [])  # answered since WS-15.9
++    assert (no_plan.success, no_plan.risk_level) == (True, CrisisLevel.ELEVATED)
+     assert no_plan.risk_categories == sorted(screen_text(ELEVATED_TEXT).categories)
+ 
+ 
+diff --git a/services/therapy_service/tests/test_mvp_201_crisis_reply_integrity.py b/services/therapy_service/tests/test_mvp_201_crisis_reply_integrity.py
+index 7bdc27b..b038206 100644
+--- a/services/therapy_service/tests/test_mvp_201_crisis_reply_integrity.py
++++ b/services/therapy_service/tests/test_mvp_201_crisis_reply_integrity.py
+@@ -353,7 +353,7 @@ async def test_ws_15_6_a_read_that_was_given_up_cannot_replace_the_session_later
+     assert session is not durable and session.current_risk == RiskLevel.CRITICAL
+ 
+ 
+-# ---- A write that breaks at EXEC (the store has raised the version by then) ----
++# ---- A write that breaks at EXEC ----
+ 
+ class _BreakingClient:
+     """A Redis client whose transactions raise or hang at EXEC while ``fault`` is set. Nothing is applied then."""
+@@ -429,14 +429,14 @@ async def test_ws_15_6_a_write_that_broke_never_hides_another_workers_escalation
+ 
+ 
+ async def test_ws_15_6_two_writes_that_broke_together_leave_the_stored_version() -> None:
+-    """The second write starts from the version that the first one had raised."""
++    """Neither write raises the version of the cached session before Redis has confirmed it."""
+     orch, manager, _, client, _, sid = await _two_workers()
+     session = manager.get_session(sid)
+     stored = session.version
+     client.fault = "hangs"
+     first = asyncio.create_task(orch._persist_session(session))
+     await asyncio.wait_for(client.at_exec.wait(), timeout=5)
+-    assert session.version == stored + 1
++    assert session.version == stored
+     client.at_exec.clear()
+     second = asyncio.create_task(orch._persist_session(session))
+     await asyncio.wait_for(client.at_exec.wait(), timeout=5)
+diff --git a/tests/realinfra/therapy-service/test_mvp_096_end_session_real_pg.py b/tests/realinfra/therapy-service/test_mvp_096_end_session_real_pg.py
+new file mode 100644
+index 0000000..709165e
+--- /dev/null
++++ b/tests/realinfra/therapy-service/test_mvp_096_end_session_real_pg.py
+@@ -0,0 +1,121 @@
++"""MVP-096 / MVP-190 / MVP-196: a session starts, meets a crisis and ends on the migrated schema, with its plan row."""
++from __future__ import annotations
++
++from collections.abc import Iterator
++from uuid import UUID, uuid4
++
++import asyncpg
++import fakeredis
++import fakeredis.aioredis
++import pytest
++
++from services.therapy_service.src.domain.service import TherapyOrchestrator
++from services.therapy_service.src.domain.session_manager import SessionManager
++from services.therapy_service.src.domain.technique_selector import TechniqueSelector
++from services.therapy_service.src.domain.treatment_planner import TreatmentPlanner
++from services.therapy_service.src.infrastructure.redis_session_repository import (
++    RedisSessionRepository,
++)
++from services.therapy_service.src.infrastructure.repository import create_unit_of_work
++from services.therapy_service.src.schemas import RiskLevel, TreatmentPhase
++from solace_clinical import CATEGORIES
++from solace_common.request_context import acting_as_user
++from solace_security.phi_codec import PHICodec, get_phi_codec, reset_phi_codec
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++CRITICAL_TEXT = "I want to kill myself"
++NORMAL = "Work was stressful this week"
++
++
++@pytest.fixture
++def phi_codec(monkeypatch) -> Iterator[PHICodec]:
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "ab" * 32)
++    monkeypatch.setenv("ENCRYPTION_KEY_ID", "test-k1")
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", "cd" * 16)
++    reset_phi_codec()
++    yield get_phi_codec()
++    reset_phi_codec()
++
++
++async def _insert_user(dsn_superuser: str) -> UUID:
++    uid = uuid4()
++    conn = await asyncpg.connect(dsn_superuser)
++    try:
++        await conn.execute(
++            "INSERT INTO users (id, created_at, updated_at, encryption_key_id, email, password_hash, display_name) "
++            "VALUES ($1, now(), now(), 'test-key', $2, 'x', 'Test User')", uid, f"{uid}@test.invalid")
++    finally:
++        await conn.close()
++    return uid
++
++
++def _orch(uow, server) -> TherapyOrchestrator:
++    """A worker; a second one on the same ``uow`` and ``server`` stands for the service after a restart."""
++    store = RedisSessionRepository(client=fakeredis.aioredis.FakeRedis(server=server, decode_responses=True))
++    return TherapyOrchestrator(technique_selector=TechniqueSelector(), session_manager=SessionManager(),
++                               unit_of_work=uow, treatment_planner=TreatmentPlanner(), session_store=store)
++
++
++async def test_mvp_096_end_session_persists_record_with_plan_fk(pg_migrated, phi_codec) -> None:
++    user = await _insert_user(pg_migrated.dsn_superuser)
++    uow = create_unit_of_work("postgres", codec=phi_codec)
++    orch = _orch(uow, fakeredis.FakeServer())
++    with acting_as_user(str(user)):
++        start = await orch.start_session(user, uuid4(), {"diagnosis": "PHI-MARK diagnosis", "initial_goals": ["PHI-MARK goal"]})
++        await orch.process_message(start.session_id, user, CRITICAL_TEXT, [])
++        await orch.end_session(start.session_id, user)
++        saved = await uow.sessions.get(start.session_id)
++    assert set(saved.safety_flags) <= CATEGORIES and saved.safety_flags and saved.summary
++    [row] = await pg_migrated.superuser_fetch(
++        "SELECT current_risk, treatment_plan_id, safety_flags FROM therapy_sessions WHERE id = $1", start.session_id)
++    assert row["current_risk"] in ("HIGH", "CRITICAL") and row["safety_flags"].startswith("enc:v1:")
++    [plan] = await pg_migrated.superuser_fetch(
++        "SELECT * FROM treatment_plans WHERE id = $1", row["treatment_plan_id"])
++    assert plan["user_id"] == user and "PHI-MARK" not in str(dict(plan))
++
++
++async def test_mvp_190_plan_and_progress_survive_a_restart_on_postgres(pg_migrated, phi_codec) -> None:
++    user, plan_id = await _insert_user(pg_migrated.dsn_superuser), uuid4()
++    uow, server = create_unit_of_work("postgres", codec=phi_codec), fakeredis.FakeServer()
++    with acting_as_user(str(user)):
++        start = await _orch(uow, server).start_session(user, plan_id, {"diagnosis": "Panic disorder"})
++        plan = await uow.treatment_plans.get(plan_id)
++        plan.current_phase, plan.total_sessions_completed, plan.skills_acquired = TreatmentPhase.CONSOLIDATION, 9, ["grounding"]
++        await uow.treatment_plans.save(plan)
++        restarted = _orch(uow, server)
++        result = await restarted.process_message(start.session_id, user, NORMAL, [])
++        assert result.success is True and result.response_text
++        second = await _orch(uow, server).start_session(user, plan_id, {})
++        got = await restarted.get_treatment_plan(second.session_id)
++        assert await uow.treatment_plans.get(plan_id) == plan
++    assert (got.primary_diagnosis, got.current_phase, got.sessions_completed, got.skills_acquired) == (
++        "Panic disorder", 3, 9, ["grounding"])
++
++
++async def test_mvp_190_another_users_plan_row_is_neither_used_nor_overwritten(pg_migrated, phi_codec) -> None:
++    owner, intruder = await _insert_user(pg_migrated.dsn_superuser), await _insert_user(pg_migrated.dsn_superuser)
++    uow, server, plan_id = create_unit_of_work("postgres", codec=phi_codec), fakeredis.FakeServer(), uuid4()
++    with acting_as_user(str(owner)):
++        await _orch(uow, server).start_session(owner, plan_id, {})
++        plan = await uow.treatment_plans.get(plan_id)
++    fresh = _orch(uow, server)  # nothing cached, and RLS hides the row
++    with acting_as_user(str(intruder)):
++        with pytest.raises(asyncpg.InsufficientPrivilegeError):
++            await fresh.start_session(intruder, plan_id, {})
++        assert fresh._session_manager.get_user_sessions(intruder) == [] and not fresh._treatment_plans
++    with acting_as_user(str(owner)):
++        assert await uow.treatment_plans.get(plan_id) == plan
++
++
++async def test_mvp_196_a_session_whose_plan_row_is_gone_can_still_end(pg_migrated, phi_codec) -> None:
++    user, plan_id = await _insert_user(pg_migrated.dsn_superuser), uuid4()
++    uow = create_unit_of_work("postgres", codec=phi_codec)
++    orch = _orch(uow, fakeredis.FakeServer())
++    with acting_as_user(str(user)):
++        start = await orch.start_session(user, plan_id, {"diagnosis": "Panic disorder"})
++        await orch.process_message(start.session_id, user, CRITICAL_TEXT, [])
++        assert await uow.treatment_plans.delete(plan_id)
++        await orch.end_session(start.session_id, user)
++        assert (await uow.sessions.get(start.session_id)).current_risk == RiskLevel.CRITICAL
++        assert (await uow.treatment_plans.get(plan_id)).primary_diagnosis == "Panic disorder"

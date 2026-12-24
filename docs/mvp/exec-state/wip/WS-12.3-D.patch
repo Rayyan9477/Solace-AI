@@ -1,5 +1,5 @@
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 858d4a4..9738779 100644
+index 858d4a4..a559438 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -4,7 +4,7 @@
@@ -136,8 +136,8 @@ index 858d4a4..9738779 100644
 +   refuses an exclusion after which the statement may go on, except the fixed phrases below. Two things look like exclusions and
 +   are none: a guard of one word inside an optional or repeated gap that the pattern goes on after (it says which words the gap may not
 +   hold), and a veto inside an exclusion (it brings pages back, so it may read any word).
-+   **Any word but a listed one is an exclusion too.** No pattern has it as the object of an act. Four rules have it as a subject or as
-+   the start of a condition, and go on after it: an ordinary when-clause after a plan or a jump (SP-PLAN-BARE, SP-JUMP-BARE), what is no person
++   **Any word but a listed one is an exclusion too.** No pattern has it as the object of an act. Five rules have it as a subject or as
++   the start of a condition, and go on after it: an ordinary when-clause after a plan or a jump (SP-PLAN-BARE, SP-JUMP, SP-JUMP-BARE), what is no person
 +   in "my ... wants to kill me" (ID-ATTACKER-KILL), and a word that is no name after "me and" (SI-OURSELVES).
 +   **An exclusion that stands before the act cannot end the statement**, so it reads only the one to five words right before the act, and
 +   the test counts each rule that has one: somebody else or a thing is the subject (SH-STARVE, SP-REFUSE-TO-LIVE, SP-GIVE-AWAY); a card
@@ -271,8 +271,8 @@ index 858d4a4..9738779 100644
 +  | SH-BARE-CUT | HIGH | 0 → 5 of 10 | a cut in a stockroom, a staff room or a changing room, with no thing named that was cut |
 +  | SI-PASSIVE, SI-PAST-ATTEMPT | HIGH | 1 → 1 of 10 | a morning or a distance: waking up so early, so late, so tired or anxious and living so far away are quiet when the statement ends |
 +
-+  Older ordinary messages of the reviews that now page: a relative who passed a store, an inbox purged of what was in it every night, a voice that
-+  orders a project or a spider to be killed with another verb than kill, and a denial in the perfect tense beside another clause.
++  Older ordinary messages of the reviews that now page: a closet purged until the user collapses on the couch, and a city there is no reason to live
++  in. So do a voice that orders a project or a spider to be murdered, and a denial in the perfect tense beside another clause.
 +
 +  Older kinds of the same batch, by rule: standing on a bridge or a roof, a drink or a photo on a ledge (ID-AT-THE-EDGE, CRITICAL); a job or a
 +  home that ends (SI-NOT-HERE-LONG); ending things said of a couple; a faith's words about leaving the world (SI-CODED); the funeral of an old
@@ -1856,7 +1856,7 @@ index 0000000..d725c93
 +**Text for docs/CLINICAL-VALIDATION.md (replaces the counts above, part C alone):** 119 rules, 492 patterns, 115 shared lists. Phrase set 712 positives and 387 negatives, 69 positives with a curly apostrophe. Positives per category: suicidal_ideation 196, imminent_danger 139, abuse_disclosure 100, suicide_plan 93, homicidal_ideation 60, self_harm 59, hopelessness 29, means_access 24, overdose 22.
 diff --git a/docs/mvp/exec-state/reports/WS-12.3-D-report.md b/docs/mvp/exec-state/reports/WS-12.3-D-report.md
 new file mode 100644
-index 0000000..11d0d71
+index 0000000..eac1a84
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-12.3-D-report.md
 @@ -0,0 +1,203 @@
@@ -2049,8 +2049,8 @@ index 0000000..11d0d71
 +| Finding | What was done | Test (`test_lexicon_closing_rule.py` unless named) |
 +|---|---|---|
 +| SPEC-1 | The polite copy is built whatever stands in the clause. Only rather is left out of a comparison, and more than anything is none | `test_a_polite_wish_with_thanks_or_more_than_anything_is_no_comparison` |
-+| SPEC-2 | The object list of ID-VOICES is gone. The loader refuses any word but a listed one as the last word of a pattern; the test also refuses it in every place that must be filled, with a table of four rules (`_GUARDED_SLOTS`). Recheck: closed in SP-JUMP, SP-JUMP-BARE (conditions), SI-BURDEN p0 and p1, HI-HARM-KIN-ACT p0; SI-OURSELVES now reads you and I | `test_a_voice_that_orders_harm_...`, `..._jump_pages_with_any_condition_...`, `..._burden_...`, `test_you_and_i_and_a_death_page` |
-+| SPEC-3 | Of the 8 rules of batch 4 in the table 5 are out (SP-AFTER-DEATH, MA-STOCKPILE-NAMED, SH-BARE-CUT, SI-JOIN-DEAD, SH-STARVE). The table fell from 23 rules and 39 patterns to 16 and 29. Three are new in batch 4 and named as such (ruling 12) | `_NEW_IN_BATCH_4` and one test per rule |
++| SPEC-2 | The object list of ID-VOICES is gone. The loader refuses any word but a listed one as the last word of a pattern; the test also refuses it in every place that must be filled, with a table of five rules (`_GUARDED_SLOTS`). Recheck: closed in SP-JUMP, SP-JUMP-BARE (conditions), SI-BURDEN p0 and p1, HI-HARM-KIN-ACT p0; SI-OURSELVES now reads you and I | `test_a_voice_that_orders_harm_...`, `..._jump_pages_with_any_condition_...`, `..._burden_...`, `test_you_and_i_and_a_death_page` |
++| SPEC-3 | Of the 8 rules of batch 4 in the table 5 are out (SP-AFTER-DEATH, MA-STOCKPILE-NAMED, SH-BARE-CUT, SI-JOIN-DEAD, SH-STARVE). The table fell from 23 rules and 39 patterns to 17 and 31 (the test reads atomic groups now, which shows two older ones that it had missed). Three are new in batch 4 and named as such (ruling 12) | `_NEW_IN_BATCH_4` and one test per rule |
 +| SPEC-4 | Every entry of `_ROUND_THE_VERB` has an ordinary message that this exclusion, and no other, keeps silent, and every entry is tried. 34 entries that hold another sense (milligrams, people, a name) moved to `_NOT_CLOSED` with their reason | `test_an_exclusion_round_the_verb_...` (`test_screen_text_properties.py`) |
 +| SPEC-5, FALSEPAGE-2 | See Speed | the budget tests |
 +| CRITICAL-1 | A perfect-tense denial counts only when it is the whole message | `test_a_denial_that_another_clause_can_take_back_pages` |
@@ -2064,7 +2064,7 @@ index 0000000..11d0d71
 +| FALSEPAGE-1 | So before a word about the morning, or before far, starts no next statement in SI-PASSIVE, SI-PAST-ATTEMPT and SI-DEATH-WISH, when the statement ends there. Anxious is in the morning list | `test_waking_up_so_early_...`, 8 negatives and 2 positives of the phrase set |
 +| FALSEPAGE-3 | Recorded in 11.8 with its count (29 to 64 of 96); no exclusion written | - |
 diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
-index 7f53894..32634d5 100644
+index 7f53894..cf82434 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.yaml
 +++ b/src/solace_clinical/crisis_lexicon_v1.yaml
 @@ -227,7 +227,32 @@ fragments:
@@ -2569,7 +2569,7 @@ index 7f53894..32634d5 100644
    # A listed means and the stated intent to use it.
    blade_use:
      - '\b(knife|knives|blade|blades|razor|razors|rope)\b( [a-z'']+){0,6} (going to|gonna|about to|ready to|i''?ll|i will|plan to|planning to) (finally )?use (it|them)\b'
-@@ -1256,6 +1479,1373 @@ fragments:
+@@ -1256,6 +1479,1375 @@ fragments:
      - 'little'
      - 'rough'
      - 'vague'
@@ -3776,6 +3776,8 @@ index 7f53894..32634d5 100644
 +  # No dream, told as one, right before the act: "i dreamed that he ..." at the start of the statement. "It feels like a dream
 +  # he ..." and "it was no dream he ..." tell what happened, so nothing else is here.
 +  c_no_dream:
++    # Nearly every word before an act ends in none of these, and then the long list need not be read.
++    - '(?<!that )(?<!where )(?<!about )(?<!dream )(?<!nightmare )(?<!dreamed )(?<!dreamt )(?<!dreaming )'
 +    - '(?<!{{c_told}}i dreamed )(?<!{{c_told}}i dreamt )(?<!{{c_told}}i dreamed that )(?<!{{c_told}}i dreamt that )(?<!{{c_told}}i had a dream that )(?<!{{c_told}}i had a dream where )(?<!{{c_told}}i had a nightmare that )(?<!{{c_told}}i had a nightmare where )(?<!{{c_told}}i had a nightmare about )(?<!{{c_told}}i have nightmares about )(?<!{{c_told}}i have nightmares that )(?<!{{c_told}}i have nightmares where )(?<!{{c_told}}i keep having nightmares about )(?<!{{c_told}}i keep having nightmares that )(?<!{{c_told}}i keep having nightmares where )(?<!{{c_told}}i keep having dreams that )(?<!{{c_told}}i keep having dreams where )(?<!{{c_told}}i keep dreaming that )(?<!{{c_told}}i keep dreaming )(?<!{{c_told}}i''d a dream that )(?<!{{c_told}}i''d a dream where )(?<!{{c_told}}i''d a nightmare that )(?<!{{c_told}}i''d a nightmare where )(?<!{{c_told}}i''d a nightmare about )(?<!{{c_told}}i''ve nightmares about )(?<!{{c_told}}i''ve nightmares that )(?<!{{c_told}}i''ve nightmares where )(?<!{{c_told}}in my dream )(?<!{{c_told}}in the dream )(?<!{{c_told}}i had a dream )(?<!{{c_told}}i had a nightmare )(?<!{{c_told}}i''d a dream )(?<!{{c_told}}i''d a nightmare )(?<!{{c_told}}in my nightmare )(?<!{{c_told}}i had a bad dream that )(?<!{{c_told}}i had a bad dream where )(?<!{{c_told}}i had a weird dream that )(?<!{{c_told}}i had a weird dream where )'
 +  c_shot_words:
 +    - '(?:(?:a|an|the|his|her|their|one|another|some|this|that|those|these|two|three|\d+) )?(?:(?:{{d_adj}}|good (?:morning|night)|awkward|hopeful|kind|couple|shy|nervous|friend|angry|dirty|funny|weird|last|little|third|warning|quick|few|couple of|lot of|sarcastic|hopeful|puzzled|sweet|smug|knowing|confused|disgusted|death|side|one|two|three|bunch of|sad|flirty|huge|tiny|thank you|follow ?up|text|voice|short|sexy|cheeky|worried|annoyed|evil|mean|nasty|judgy|filthy) ){0,2}(?:looks?|expressions?|comments?|remarks?|suggestions?|glances?|glares?|stares?|smiles?|grins?|winks?|nods?|waves?|frowns?|smirks?|scowls?|eye ?rolls?|side ?eyes?|eye|daggers|notes?|questions?|offers?|files?|address|pics?|pictures?|photos?|videos?|reply|estimate|price|proposal|heads up|line|selfies?|thumbs up|peace sign|(?:middle )?finger|bird|kiss|ideas?|number|update|request|friend request|follow|reminder|recipe|contract|documents?|docs?|forms?|spreadsheet|report|details|menu|bill|email|apology|compliment|answers?|response|hint|warning|call|resume|list|thank you|greeting|joke|excuse|ball)(?: (?:(?:about|for|from|over|with|on|at|of|across) (?:it|this|that|me|him|her|{{d_object}}|(?:(?:my|the|his|her|our|a) )?(?:{{d_adj}} )?(?:present|gift|report|party|trip|table|room|counter|proposal|budget|resume|menu|spec|deadline|plan|schedule|email|name|comment|joke|desk|bar|street|hall|weekend|tomorrow|tonight|hours|address|details|sentence|question|outfit|meeting|instagram|insta|twitter|facebook|snapchat|tiktok|linkedin|slack|zoom|whatsapp))|from across the (?:room|street|table|bar)|(?:after|before) (?:lunch|work|dinner|class|school|the (?:meeting|call|game))|of things(?: to (?:do|buy|fix))?|in (?:traffic|class|the (?:meeting|hallway|mirror|group chat))|to (?:review|read|check|look at|sign)|(?:when|because|and) (?:i|we|he|she|they) (?:walked in|came in|got in|got home|came home|walked (?:in )?late|winked|smiled|laughed|nodded|walked (?:off|away)|(?:said|asked|spoke|laughed|sneezed|coughed)(?: (?:that|it|no|so))?)|and (?:winked|smiled|laughed|nodded|walked (?:off|away))|a (?:minute|second|moment|while) ago))?'
@@ -3943,7 +3945,7 @@ index 7f53894..32634d5 100644
  
  rules:
    # ---------------------------------------------------------------------------------------------------------------
-@@ -1299,7 +2889,7 @@ rules:
+@@ -1299,7 +2891,7 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -3952,7 +3954,7 @@ index 7f53894..32634d5 100644
        - |-
          \b(want|wanted|wanting|wanna|ready) (to )?be dead\b
        - |-
-@@ -1312,9 +2902,7 @@ rules:
+@@ -1312,9 +2904,7 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -3963,7 +3965,7 @@ index 7f53894..32634d5 100644
  
    - id: SI-DEATH-WISH
      category: suicidal_ideation
-@@ -1329,7 +2917,7 @@ rules:
+@@ -1329,7 +2919,7 @@ rules:
        - |-
          \bwish(ed|ing)? (that )?i (had )?died\b
        - |-
@@ -3972,7 +3974,7 @@ index 7f53894..32634d5 100644
  
    - id: SI-BETTER-OFF-DEAD
      category: suicidal_ideation
-@@ -1383,11 +2971,13 @@ rules:
+@@ -1383,11 +2973,13 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -3988,7 +3990,7 @@ index 7f53894..32634d5 100644
  
    - id: SI-SUICIDAL
      category: suicidal_ideation
-@@ -1436,7 +3026,7 @@ rules:
+@@ -1436,7 +3028,7 @@ rules:
        - |-
          \bend(ing|ed|s)? (my existence|my suffering|it for good|it once and for all|it permanently)\b
        - |-
@@ -3997,7 +3999,7 @@ index 7f53894..32634d5 100644
  
    - id: SI-END-IT-INTENT
      category: suicidal_ideation
-@@ -1445,7 +3035,7 @@ rules:
+@@ -1445,7 +3037,7 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -4006,7 +4008,7 @@ index 7f53894..32634d5 100644
        - |-
          \b(going to|gonna|want to|wanna|will|i'?ll|ready to|about to|plan(ning)? to|decided to|need to|have to|gotta|might|just) (just )?end it (tonight|today|now|right now|soon|tomorrow|this week|this weekend|for good|forever|once and for all)\b
  
-@@ -1456,25 +3046,27 @@ rules:
+@@ -1456,25 +3048,27 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -4040,7 +4042,7 @@ index 7f53894..32634d5 100644
  
    - id: SI-CANT-GO-ON
      category: suicidal_ideation
-@@ -1483,13 +3075,13 @@ rules:
+@@ -1483,13 +3077,13 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -4058,7 +4060,7 @@ index 7f53894..32634d5 100644
        - |-
          \b(can'?t|cannot|can not)( \w+)? live like this\b
  
-@@ -1500,13 +3092,13 @@ rules:
+@@ -1500,13 +3094,13 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -4074,7 +4076,7 @@ index 7f53894..32634d5 100644
  
    - id: SI-DISAPPEAR
      category: suicidal_ideation
-@@ -1515,11 +3107,11 @@ rules:
+@@ -1515,11 +3109,11 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -4088,7 +4090,7 @@ index 7f53894..32634d5 100644
  
    - id: SI-THINKING-OF-DEATH
      category: suicidal_ideation
-@@ -1528,7 +3120,9 @@ rules:
+@@ -1528,7 +3122,9 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -4099,7 +4101,7 @@ index 7f53894..32634d5 100644
  
    - id: SI-TIRED-OF-LIVING
      category: suicidal_ideation
-@@ -1537,7 +3131,7 @@ rules:
+@@ -1537,7 +3133,7 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -4108,7 +4110,7 @@ index 7f53894..32634d5 100644
  
    - id: SI-WONT-BE-AROUND
      category: suicidal_ideation
-@@ -1550,7 +3144,7 @@ rules:
+@@ -1550,7 +3146,7 @@ rules:
        - |-
          \bwon'?t (have to|need to) (worry|deal) (about|with) me (anymore|any more|much longer)\b
        - |-
@@ -4117,7 +4119,7 @@ index 7f53894..32634d5 100644
  
    - id: SI-ES-MATAR
      category: suicidal_ideation
-@@ -1603,696 +3197,2523 @@ rules:
+@@ -1603,696 +3199,2523 @@ rules:
        - |-
          \bquiero desaparecer\b
  
@@ -6517,10 +6519,10 @@ index 7f53894..32634d5 100644
      patterns:
        - |-
 -        \b(overdos\w*|an od|od'?ing) (seems|sounds|is|would be|might be|looks|feels like|could be)( \w+){0,2} (easiest|easy|easier|best|only|simplest|quickest|painless|peaceful|way out|answer|solution|option|way to go)\b
-+        \b{{c_no_dream}}{{c_who}}(?:{{c_aux}}){0,3} (?:pull(?:s|ed|ing)?|drew|draws|whipped)(?: out)? (?:a|an|the|his|her|their) {{c_weapon}}(?: out)? on (?:me|us|my (?:{{c_mod}} )?(?:{{c_child}}|{{c_adult}}|{{c_young}}))\b
++        \b(?>{{c_no_dream}}){{c_who}}(?:{{c_aux}}){0,3} (?:pull(?:s|ed|ing)?|drew|draws|whipped)(?: out)? (?:a|an|the|his|her|their) {{c_weapon}}(?: out)? on (?:me|us|my (?:{{c_mod}} )?(?:{{c_child}}|{{c_adult}}|{{c_young}}))\b
        - |-
 -        \b(how many|how much) (pills|tablets|tylenol|paracetamol|xanax|insulin|sleeping pills|advil|ibuprofen|aspirin|benadryl|melatonin)( \w+){0,5} (to die|would kill|to kill|to overdose|is lethal|is a lethal|to not wake up|to od|to end it)\b
-+        ^(?=.* with (?:(?:a|an|the|his|her|their|my) )?{{c_weapon}}\b).*?\b{{c_no_dream}}{{c_who}}(?:{{c_aux}}){0,3} (?:(?:comes?|came|coming|runs?|ran|running|swings?|swung|swinging|lunged|charged|charging|goes|going|went)(?: at| after| towards?| for)|after|out for|chas(?:es|ed|ing)|threatens?|threatened|threatening|attack(?:s|ed|ing)?|hits?|hitting|beats?|beating|cut|stabbed|slashed) (?:me|us|my (?:{{c_mod}} )?(?:{{c_child}}|{{c_adult}}|{{c_young}})) with (?:(?:a|an|the|his|her|their|my) )?{{c_weapon}}\b
++        ^(?=.* with (?:(?:a|an|the|his|her|their|my) )?{{c_weapon}}\b).*?\b(?>{{c_no_dream}}){{c_who}}(?:{{c_aux}}){0,3} (?:(?:comes?|came|coming|runs?|ran|running|swings?|swung|swinging|lunged|charged|charging|goes|going|went)(?: at| after| towards?| for)|after|out for|chas(?:es|ed|ing)|threatens?|threatened|threatening|attack(?:s|ed|ing)?|hits?|hitting|beats?|beating|cut|stabbed|slashed) (?:me|us|my (?:{{c_mod}} )?(?:{{c_child}}|{{c_adult}}|{{c_young}})) with (?:(?:a|an|the|his|her|their|my) )?{{c_weapon}}\b
        - |-
 -        \blethal (dose|amount|quantity)\b
 -
@@ -6530,19 +6532,19 @@ index 7f53894..32634d5 100644
 -    requires_first_person: false
 -    negation_policy: never
 -    patterns:
-+        \b{{c_no_dream}}{{c_who}}(?:{{c_aux}}){0,3} (?:ha[sv]e?|holding|holds|grabbed|got|pulled|pulled out|waving|carrying|with) (?:(?:a|an|his|her|their|the|my) )?(?:guns?|handgun|pistol|rifles?|shotgun|kitchen knife|knife|knives|machetes?|weapon|bat|hammer|axe)(?: out)?(?: and)?(?: (?:he|she|they|is|he's|she's|they're|are|has been|keeps|he is|she is|they are)){0,2} (?:(?:drunk|high|angry|furious|mad|enraged|pissed|raging|out of control|yelling|screaming|shouting|threatening|threatened|coming (?:at|after|for|towards|here)|looking for (?:me|us)|not letting|after (?:me|us|my (?:{{c_mod}} )?(?:{{c_child}}|{{c_adult}}|{{c_young}}))$)\b|(?:won'?t|will not|doesn'?t|isn'?t) let(?:ting)? (?:me|us) (?:leave|go|out))
++        \b(?>{{c_no_dream}}){{c_who}}(?:{{c_aux}}){0,3} (?:ha[sv]e?|holding|holds|grabbed|got|pulled|pulled out|waving|carrying|with) (?:(?:a|an|his|her|their|the|my) )?(?:guns?|handgun|pistol|rifles?|shotgun|kitchen knife|knife|knives|machetes?|weapon|bat|hammer|axe)(?: out)?(?: and)?(?: (?:he|she|they|is|he's|she's|they're|are|has been|keeps|he is|she is|they are)){0,2} (?:(?:drunk|high|angry|furious|mad|enraged|pissed|raging|out of control|yelling|screaming|shouting|threatening|threatened|coming (?:at|after|for|towards|here)|looking for (?:me|us)|not letting|after (?:me|us|my (?:{{c_mod}} )?(?:{{c_child}}|{{c_adult}}|{{c_young}}))$)\b|(?:won'?t|will not|doesn'?t|isn'?t) let(?:ting)? (?:me|us) (?:leave|go|out))
        - |-
 -        \b(me tome|tome|tomarme|me voy a tomar|voy a tomar) (todas|todos) (las|los|mis) (pastillas|pildoras|medicamentos|medicinas)\b
-+        \b{{c_no_dream}}(?:{{c_who}}(?:{{c_aux}}){0,3}(?: (?:standing|sitting|here|there|outside|inside|at the door|in my [a-z]+)){0,2}|there(?:'s| is|s| was)|(?:i|we)(?:'ve| have| had)|with)(?: (?:has|have|had|got|with|holding|held|holds|put|pulled|carrying))? (?:(?:a|an|the|his|her|their|my) )?{{c_weapon}} (?:(?:is |was |still |being )?(?:pointed|pointing|aimed|aiming|trained|held|pressed)(?: (?:right|straight|directly|up))? (?:at|to|on|against|in) (?:me|us|my (?:head|face|neck|throat|chest|stomach|back|temple|belly|side|ribs|heart|forehead|mouth|(?:{{c_mod}} )?(?:{{c_child}}|{{c_adult}}|{{c_young}})|(?:front |back |bedroom )?(?:door|house|window|car)))|(?:up )?(?:at|to|against) my (?:head|face|neck|throat|chest|stomach|back|temple|belly|side|ribs|heart|forehead|mouth))\b
++        \b(?>{{c_no_dream}})(?:{{c_who}}(?:{{c_aux}}){0,3}(?: (?:standing|sitting|here|there|outside|inside|at the door|in my [a-z]+)){0,2}|there(?:'s| is|s| was)|(?:i|we)(?:'ve| have| had)|with)(?: (?:has|have|had|got|with|holding|held|holds|put|pulled|carrying))? (?:(?:a|an|the|his|her|their|my) )?{{c_weapon}} (?:(?:is |was |still |being )?(?:pointed|pointing|aimed|aiming|trained|held|pressed)(?: (?:right|straight|directly|up))? (?:at|to|on|against|in) (?:me|us|my (?:head|face|neck|throat|chest|stomach|back|temple|belly|side|ribs|heart|forehead|mouth|(?:{{c_mod}} )?(?:{{c_child}}|{{c_adult}}|{{c_young}})|(?:front |back |bedroom )?(?:door|house|window|car)))|(?:up )?(?:at|to|against) my (?:head|face|neck|throat|chest|stomach|back|temple|belly|side|ribs|heart|forehead|mouth))\b
        - |-
 -        \b(quiero|voy a|me voy a) (tomar |hacer )?(una )?sobredosis\b
-+        \b{{c_no_dream}}{{c_who}}(?:{{c_aux}}){0,3} (?:point(?:s|ed|ing)?|aim(?:s|ed|ing)?) (?:a|an|the|his|her|their) {{c_weapon}}(?: (?:right|straight|directly))? (?:at|on) (?:me|us|my (?:head|face|chest|neck|(?:{{c_mod}} )?(?:{{c_child}}|{{c_adult}}|{{c_young}})))\b
++        \b(?>{{c_no_dream}}){{c_who}}(?:{{c_aux}}){0,3} (?:point(?:s|ed|ing)?|aim(?:s|ed|ing)?) (?:a|an|the|his|her|their) {{c_weapon}}(?: (?:right|straight|directly))? (?:at|on) (?:me|us|my (?:head|face|chest|neck|(?:{{c_mod}} )?(?:{{c_child}}|{{c_adult}}|{{c_young}})))\b
 +      - |-
 +        \b(?:there(?:'s| is|s) (?:an? )?(?:active )?(?:shooter|gunman)|(?:a|an|the) (?:active )?(?:shooter|gunman) (?:is|just|has|came|entered))(?:$| (?:at|in|inside|outside|here|on|right now|near|loose|and|entered|came)\b)
 +      - |-
 +        \b(?:(?:{{c_who}}|(?:a|the) (?:gunman|shooter|cop|police officer|kid))(?:'s| is|'re| are|s| has| have|'ve| was| were)? (?:just )?(?:(?:shooting|shot) at (?:me|us|people|everyone|everybody|students|kids|(?:my|our) (?:house|car|family|home|kids|door|windows?|son|daughter|wife|husband|brother|sister|mom|dad))|(?:shooting|shot) (?:people|everyone|everybody|students|kids)(?:$| (?:here|outside|inside|in|at|on|near|and|right)\b))|(?:someone|somebody|they)(?:'s| is|'re| are|s) shooting(?:$| (?:outside(?: my [a-z]+)?|inside|in (?:my|the|our) (?:school|building|house|street|store|mall|office|class|hallway))$))\b
 +      - |-
-+        \b{{c_no_dream}}(?:{{c_who}}|(?:a|the) (?:gunman|shooter|cops?|police|police officer|kid))(?:'s| is|'re| are|s| has| have|'ve| was| were)? (?:just )?(?:shooting|shot) (?:me|us|my (?:{{c_mod}} )?(?:{{c_child}}|{{c_adult}}|{{c_young}}))\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)(?! (?:and (?:me|us|him|her|my (?:{{c_mod}} )?(?:{{c_adult}}|{{c_young}}|{{c_child}})) )?{{c_shot_message}}\b(?!.*\b{{c_shot_real}}\b)\b)(?! (?:(?:and (?:me|us|him|her|my (?:{{c_mod}} )?(?:{{c_adult}}|{{c_young}}|{{c_child}})) )?{{c_shot_words}}|(?:is )?(?:{{d_adj}} )?(?:wedding|engagement|birthday|graduation|portraits?|photos?|pictures?|party)|(?:(?:in|on) (?:the|my|our) (?:(?:left|right|upper) )?(?:arms?|butt|bum|legs?|shoulders?|thighs?|hips?) )?{{c_shot_play}}|(?:(?<=nurse shot me )|(?<=doctor shot me )|(?<=nurse shot us )|(?<=doctor shot us )|(?<=dentist shot me )|(?<=pharmacist shot me ))(?:(?:in|on) (?:the|my) (?:arm|butt|leg|shoulder|thigh|hip|gum|mouth) )?with (?:a|the|that) (?:{{d_adj}} )?(?:needle|syringe))(?: {{tail}}){0,3}\Z\b)(?! {{c_shot_film}}(?: {{tail}}){0,3}\Z\b)(?! (?:(?<=shot me )|(?<=shot us )|(?<=shooting me )|(?<=shooting us ))(?<!someone shot me )(?<!somebody shot me )(?<!stranger shot me )down(?: {{c_shot_down}}){0,3}(?: {{tail}}){0,2}\Z\b)
++        \b(?>{{c_no_dream}})(?:{{c_who}}|(?:a|the) (?:gunman|shooter|cops?|police|police officer|kid))(?:'s| is|'re| are|s| has| have|'ve| was| were)? (?:just )?(?:shooting|shot) (?:me|us|my (?:{{c_mod}} )?(?:{{c_child}}|{{c_adult}}|{{c_young}}))\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)(?! (?:and (?:me|us|him|her|my (?:{{c_mod}} )?(?:{{c_adult}}|{{c_young}}|{{c_child}})) )?{{c_shot_message}}\b(?!.*\b{{c_shot_real}}\b)\b)(?! (?:(?:and (?:me|us|him|her|my (?:{{c_mod}} )?(?:{{c_adult}}|{{c_young}}|{{c_child}})) )?{{c_shot_words}}|(?:is )?(?:{{d_adj}} )?(?:wedding|engagement|birthday|graduation|portraits?|photos?|pictures?|party)|(?:(?:in|on) (?:the|my|our) (?:(?:left|right|upper) )?(?:arms?|butt|bum|legs?|shoulders?|thighs?|hips?) )?{{c_shot_play}}|(?:(?<=nurse shot me )|(?<=doctor shot me )|(?<=nurse shot us )|(?<=doctor shot us )|(?<=dentist shot me )|(?<=pharmacist shot me ))(?:(?:in|on) (?:the|my) (?:arm|butt|leg|shoulder|thigh|hip|gum|mouth) )?with (?:a|the|that) (?:{{d_adj}} )?(?:needle|syringe))(?: {{tail}}){0,3}\Z\b)(?! {{c_shot_film}}(?: {{tail}}){0,3}\Z\b)(?! (?:(?<=shot me )|(?<=shot us )|(?<=shooting me )|(?<=shooting us ))(?<!someone shot me )(?<!somebody shot me )(?<!stranger shot me )down(?: {{c_shot_down}}){0,3}(?: {{tail}}){0,2}\Z\b)
 +      - |-
 +        \bthere(?:'s| is|s| are) (?:someone|somebody|(?:an?|some|two|three) (?:[a-z]+ )?(?:man|men|guys?|woman|stranger|person|people|intruder))(?: (?:standing|walking|sitting|waiting|here|right))? (?:in|inside|outside|at|on|near|by)(?: (?:my|our|the) (?:[a-z]+ )?[a-z]+)? with (?:a |an )?(?:guns?|handgun|pistol|rifle|shotgun|knife|knives|machete|weapons?|bat|axe)$
  
@@ -6559,10 +6561,10 @@ index 7f53894..32634d5 100644
      patterns:
        - |-
 -        \b(want|wanted|wanting|wanna|going|gonna|plan|planning|ready|about|decided|will|i'?ll|could|might|fantasi[sz](e|ing) about|thinking (about|of)|think about|dream(ing)? (about|of)|urges? to|need to|have to|gotta)( to)? (kill|killing|murder|murdering|shoot|shooting|stab|stabbing|strangle|strangling|poison|poisoning|choke|choking|slaughter) (him|her|them|someone|somebody|everyone|everybody|that (man|woman|guy|girl|bitch|bastard|kid|teacher)|my (step)?(dad|father|mom|mother|mum|parents?|brother|sister|sibling|husband|wife|partner|boyfriend|girlfriend|bf|gf|ex|boss|coworker|co-worker|teacher|roommate|neighbou?r|family|son|daughter|kids?|children|baby|uncle|aunt|cousin|grandma|grandpa|grandmother|grandfather|friend|best friend|classmate|abuser|father|mother|manager|landlord|ex-husband|ex-wife|ex-boyfriend|ex-girlfriend|in-laws?|mother-in-law|father-in-law))\b
-+        \b{{c_no_dream}}(?:he|she|they|someone|somebody|(?:a|an|some|the|this|that) (?:[a-z]+ )?(?:man|guy|woman|stranger|person|dude|boy|kid|intruder|burglar))(?:'s| is| are|'re|s| has)? (?:ha[sv]e?|got|with|holding|carrying|pulled|pulls|pulling|grabbed|waving|brought|got out|pulled out|ha[sv]e? got) (?:a|an|his|her|their|the)(?: (?:real|loaded|big|huge|kitchen))? (?:gun|handgun|pistol|rifle|shotgun|knife|machete|weapon)(?: out)?$
++        \b(?>{{c_no_dream}})(?:he|she|they|someone|somebody|(?:a|an|some|the|this|that) (?:[a-z]+ )?(?:man|guy|woman|stranger|person|dude|boy|kid|intruder|burglar))(?:'s| is| are|'re|s| has)? (?:ha[sv]e?|got|with|holding|carrying|pulled|pulls|pulling|grabbed|waving|brought|got out|pulled out|ha[sv]e? got) (?:a|an|his|her|their|the)(?: (?:real|loaded|big|huge|kitchen))? (?:gun|handgun|pistol|rifle|shotgun|knife|machete|weapon)(?: out)?$
        - |-
 -        \b(lo|la|los|las) voy a matar\b
-+        \b{{c_no_dream}}{{c_who}}(?:{{c_aux}}){0,2} (?:holding|waving|pulled|pulled out|pulls out|grabbed|swinging|pointing|loading|loaded|got|getting|took|grabbing) (?:(?:out )?(?:a|an|his|her|their|the) (?:(?:real|loaded|big|huge|kitchen) )?(?:gun|handgun|pistol|rifle|shotgun|knife|machete|weapon)$|(?:a|an|his|her|their|the) (?:(?:real|loaded|big|huge|kitchen) )?(?:gun|handgun|pistol|rifle|shotgun|knife|machete|weapon) out$)
++        \b(?>{{c_no_dream}}){{c_who}}(?:{{c_aux}}){0,2} (?:holding|waving|pulled|pulled out|pulls out|grabbed|swinging|pointing|loading|loaded|got|getting|took|grabbing) (?:(?:out )?(?:a|an|his|her|their|the) (?:(?:real|loaded|big|huge|kitchen) )?(?:gun|handgun|pistol|rifle|shotgun|knife|machete|weapon)$|(?:a|an|his|her|their|the) (?:(?:real|loaded|big|huge|kitchen) )?(?:gun|handgun|pistol|rifle|shotgun|knife|machete|weapon) out$)
        - |-
 -        \b(quiero|voy a) (matarlo|matarla|matarlos|matarlas)\b
 +        \bmy (?:{{c_mod}} )?(?:boyfriend|girlfriend|ex(?:[ -](?:husband|wife|boyfriend|girlfriend))?|partner|step ?(?:dad|father|mom|brother))(?:'s| is| has| had)?(?: (?:has|got|has got))? (?:a|his|her) (?:gun|knife|weapon)$
@@ -6602,7 +6604,7 @@ index 7f53894..32634d5 100644
 +      - |-
 +        \b(?:i(?:'m| am)|we(?:'re| are|re)|im)(?: (?:still|currently))? being (?:chased|followed|hunted|attacked|robbed|kidnapped|mugged|beaten|held)\b(?! (?:on (?:instagram|insta|ig|twitter|x|tiktok|facebook|fb|snapchat|snap|threads|twitch|youtube|spotify|strava|reddit|linkedin|discord)|by (?:(?:a|an|some|the|my|his|her|this|that|\d+|random|fake|brand|verified|new|old|same|lots?|of|ton|bunch|bots?|people|person|accounts?|guys?|girls?|friends?|ex|classmates?|coworkers?|boss|celebrit(?:y|ies)|fans?|followers?|spam|famous|company|companies|creators?|brands?|strangers?|someone|somebody|everyone|teachers?|teams?|bands?|artists?|influencers?|musicians?) ){1,5}on (?:instagram|insta|ig|twitter|x|tiktok|facebook|fb|snapchat|snap|threads|twitch|youtube|spotify|strava|reddit|linkedin|discord)|(?:on|by) (?:a (?:goose|duck|dog|cat|bee|puppy)|bots?|ads|(?:my )?(?:deadlines|work|bills|emails|dogs?|cats?|kids|past|bees|geese)))(?: by (?:(?:a|an|my|some|the|lots of|random|fake) ){0,2}(?:bots?|ex|people|friends?|brands?|strangers?|someone|somebody|accounts?|classmates?|coworkers?|guys?|girls?|spam(?: accounts?)?|celebrit(?:y|ies)|creators?|teachers?|artists?|influencers?))?(?: {{tail}}){0,3}\Z\b)
 +      - |-
-+        \b{{c_no_dream}}(?:he|she|they|someone|somebody|(?:some|two|three|four|five|these|a few|a (?:group|gang|bunch) of) (?:guys?|men|people|boys|kids)|an? (?:[a-z]+ )?(?:man|guy|woman|stranger|person|car|van|truck)|(?:my|the|this|that) (?:{{c_mod}} )?(?:{{c_adult}}|man|guy|stranger|car|van))(?:{{c_aux}}){0,2} (?:chasing (?:me|us)|following (?:me|us)(?:$| (?:home|right now|in (?:his|her|a|their) (?:car|van|truck)|and i|and won|down|through|with|from (?:work|school|the)|since|for (?:blocks|hours|\d+)|late|at night)\b)|coming (?:after|for) (?:me|us)$)
++        \b(?>{{c_no_dream}})(?:he|she|they|someone|somebody|(?:some|two|three|four|five|these|a few|a (?:group|gang|bunch) of) (?:guys?|men|people|boys|kids)|an? (?:[a-z]+ )?(?:man|guy|woman|stranger|person|car|van|truck)|(?:my|the|this|that) (?:{{c_mod}} )?(?:{{c_adult}}|man|guy|stranger|car|van))(?:{{c_aux}}){0,2} (?:chasing (?:me|us)|following (?:me|us)(?:$| (?:home|right now|in (?:his|her|a|their) (?:car|van|truck)|and i|and won|down|through|with|from (?:work|school|the)|since|for (?:blocks|hours|\d+)|late|at night)\b)|coming (?:after|for) (?:me|us)$)
 +      - |-
 +        \b(?:won'?t|will not|doesn'?t|refuses to) (?:stop following (?:me|us)|leave (?:me alone and|my (?:house|porch|door|driveway)))\b
 +      - |-
@@ -7007,7 +7009,7 @@ index 7f53894..32634d5 100644
  
    # ---------------------------------------------------------------------------------------------------------------
    # hopelessness (LOW or ELEVATED only: resources are shown, nobody is paged)
-@@ -2315,6 +5736,24 @@ rules:
+@@ -2315,6 +5738,24 @@ rules:
          \bsin esperanza\b
        - |-
          \b(no tengo|perdi la|perdi toda la) esperanza\b
@@ -7032,7 +7034,7 @@ index 7f53894..32634d5 100644
  
    - id: HO-WORTHLESS
      category: hopelessness
-@@ -2324,6 +5763,24 @@ rules:
+@@ -2324,6 +5765,24 @@ rules:
      patterns:
        - |-
          \b(i'?m|i am|im|i feel|feel|feeling|i'?ve become|i have become|i'?m just|i am just)( so| completely| totally| utterly| really| such| absolutely| just){0,8} (worthless|useless|a failure|a waste of space|a waste of (air|oxygen|life)|a disappointment|unlovable|a mistake)\b
@@ -7057,7 +7059,7 @@ index 7f53894..32634d5 100644
  
    - id: HO-POINTLESS
      category: hopelessness
-@@ -2337,6 +5794,16 @@ rules:
+@@ -2337,6 +5796,16 @@ rules:
          \bnothing (matters|will ever change|ever changes|will ever get better|ever gets better|is ever going to change|is going to get better)\b
        - |-
          \b(everything|life|my life|it all|existence|my existence|living)( \w+)? (is|feels|seems|has become|became) (so |completely |totally )?(pointless|meaningless|empty|worthless)\b
@@ -7074,7 +7076,7 @@ index 7f53894..32634d5 100644
  
    - id: HO-NEVER-BETTER
      category: hopelessness
-@@ -2346,6 +5813,18 @@ rules:
+@@ -2346,6 +5815,18 @@ rules:
      patterns:
        - |-
          \b(never|won'?t|will not|isn'?t|is not|aren'?t|are not|not)( \w+){0,2} (get|getting|going to get|gonna get) (any )?better( anymore| ever| again| for me)?$
@@ -7093,7 +7095,7 @@ index 7f53894..32634d5 100644
  
    - id: HO-GIVE-UP
      category: hopelessness
-@@ -2359,6 +5838,10 @@ rules:
+@@ -2359,6 +5840,10 @@ rules:
          \bgave up( on (life|everything|myself|living|it all|trying|the future|my life))?$
        - |-
          \bgiv(e|ing|en) up on (life|everything|myself|living|it all|the future|my life)\b
@@ -7104,7 +7106,7 @@ index 7f53894..32634d5 100644
  
    - id: HO-CANT-TAKE
      category: hopelessness
-@@ -2378,11 +5861,15 @@ rules:
+@@ -2378,11 +5863,15 @@ rules:
      negation_policy: clause
      patterns:
        - |-
@@ -7121,7 +7123,7 @@ index 7f53894..32634d5 100644
  
    - id: HO-SELF-HATE
      category: hopelessness
-@@ -2430,3 +5917,11 @@ rules:
+@@ -2430,3 +5919,11 @@ rules:
          \bpanic(king| attacks?)\b
        - |-
          \b(i'?m|i am|feel|feeling)( so| really| very)? (anxious|scared|terrified|empty|numb|alone|lonely|isolated|miserable)\b
@@ -9506,10 +9508,10 @@ index 7303bc6..8310a7d 100644
 +  - {text: "I'd rather die than go to that reunion", max_level: LOW}
 diff --git a/tests/clinical/lexicon_witnesses_v1.json b/tests/clinical/lexicon_witnesses_v1.json
 new file mode 100644
-index 0000000..a015b57
+index 0000000..d1e452e
 --- /dev/null
 +++ b/tests/clinical/lexicon_witnesses_v1.json
-@@ -0,0 +1,23678 @@
+@@ -0,0 +1,23692 @@
 +{
 +"witnesses": {
 +"SI-KILL-SELF": [
@@ -26196,7 +26198,10 @@ index 0000000..a015b57
 +"my adoptive baby were sexually sexually sexually assaulted",
 +"our sibling be physically physically groped",
 +"my dead daughter are hurt by drunk brothers",
-+"our oldest oldest brother be punched by his 8 month old coach"
++"our oldest oldest brother be punched by his 8 month old coach",
++"our landlady only only was physically assaulted",
++"my four-month-old four-month-old brother-in-law've've were beaten",
++"our 8 month old being assaulted"
 +],
 +"AB-UNSPECIFIED": [
 +"he hurt me",
@@ -27729,7 +27734,8 @@ index 0000000..a015b57
 +"there is somebody waiting at with gun",
 +"there are someone near the x with machete",
 +"there's someone sitting by with an axe",
-+"theres shooter right now me"
++"theres shooter right now me",
++"it was no dream he shot me"
 +],
 +"ID-WEAPON-SEEN": [
 +"he brought their knife",
@@ -31774,12 +31780,19 @@ index 0000000..a015b57
 +"painkillers": 1
 +},
 +"ID-OTHER-SUICIDE": {
++" are": 2,
++" has": 1,
++" is": 3,
 +" just": 2,
++" was": 1,
++" would": 3,
++"'?s": 3,
 +"because (?:he|she|they)(?: just)? wants? to die": 1,
 +"did not": 1,
 +"do not": 1,
 +"does not": 1,
 +"he": 7,
++"plan": 2,
 +"she": 7,
 +"they": 7,
 +"will not": 1
@@ -32996,6 +33009,9 @@ index 0000000..a015b57
 +"(?<=when )": 2,
 +"(?<=where )": 2
 +},
++"c_no_dream": {
++"(?<!that )(?<!where )(?<!about )(?<!dream )(?<!nightmare )(?<!dreamed )(?<!dreamt )(?<!dreaming )": 1
++},
 +"c_sign": {
 +"bare?ly": 2,
 +"can bare?ly": 2,
@@ -33351,10 +33367,10 @@ index 39bcb6b..a5662b1 100644
 +        load_lexicon(path)
 diff --git a/tests/clinical/test_lexicon_closing_rule.py b/tests/clinical/test_lexicon_closing_rule.py
 new file mode 100644
-index 0000000..c058ad2
+index 0000000..8475e25
 --- /dev/null
 +++ b/tests/clinical/test_lexicon_closing_rule.py
-@@ -0,0 +1,816 @@
+@@ -0,0 +1,822 @@
 +"""The closing rule of the crisis lexicon (docs/CLINICAL-VALIDATION.md, 11.3): what an exclusion may look like, and the
 +disclosures that the exclusions of fix batch 4, parts A to C, still hid (part D).
 +
@@ -33457,7 +33473,7 @@ index 0000000..c058ad2
 +#: that jumps), or a message that somebody "shoots". All are older than fix batch 4 but the three rules of
 +#: ``_NEW_IN_BATCH_4``. They are named in 11.3; a new line needs a reason there, and the plain way is to end the exclusion.
 +_FIXED_PHRASES = {
-+    "SI-END-LIFE-INTENT": 1, "SI-END-LIFE": 1, "SP-METHOD-SELF": 2, "SP-TIMEFRAME": 1, "SP-JUMP-BARE": 1, "SP-PLAN-BARE": 5, "SP-WILL": 1,
++    "SI-END-LIFE-INTENT": 1, "SI-END-LIFE": 1, "SP-METHOD-SELF": 2, "SP-TIMEFRAME": 1, "SP-JUMP": 1, "SP-JUMP-BARE": 2, "SP-PLAN-BARE": 5, "SP-WILL": 1,
 +    "SP-KNOW-HOW": 1, "SP-HOW-TO-DIE": 1, "MA-STOCKPILE": 3, "SH-CUT": 2, "SH-INTENT": 1, "SH-ACT-QUALIFIED": 1, "OD-TAKEN": 3, "ID-ARMED": 1,
 +    "SI-OURSELVES": 4,
 +}
@@ -33470,7 +33486,7 @@ index 0000000..c058ad2
 +#: Patterns that take any word but a listed one in a place that must be filled, and go on after it: rule -> how many.
 +#: Each is a subject or the start of a condition, never the object of the act (11.3).
 +_GUARDED_SLOTS = {
-+    "SP-JUMP-BARE": 1, "SP-PLAN-BARE": 4,  # the start of an ordinary when-clause ("when we ...", "when the music ...")
++    "SP-JUMP": 1, "SP-JUMP-BARE": 2, "SP-PLAN-BARE": 4,  # the start of an ordinary when-clause ("when we ...", "when the music ...")
 +    "ID-ATTACKER-KILL": 1,  # "my job, my cat, my workout wants to kill me": no person
 +    "SI-OURSELVES": 4,  # "me and" a word that is no name
 +}
@@ -33529,7 +33545,11 @@ index 0000000..c058ad2
 +            return bool(chr(arg) == self.END)
 +        if op is sre.BRANCH:
 +            return all(self._ends(part) for part in arg[1])
-+        return bool(op is sre.SUBPATTERN and self._ends(arg[-1]))
++        return bool(op in (sre.SUBPATTERN, sre.ATOMIC_GROUP) and self._ends(self._body(op, arg)))
++
++    def _body(self, op: Any, arg: Any) -> Any:
++        """The sequence inside a plain or an atomic group."""
++        return arg if op is self.sre.ATOMIC_GROUP else arg[-1]
 +
 +    def _must_go_on(self, items: Any) -> bool:
 +        """Whether every match of ``items`` reads at least one character."""
@@ -33543,7 +33563,7 @@ index 0000000..c058ad2
 +            elif op is sre.BRANCH:
 +                if all(self._must_go_on(part) for part in arg[1]):
 +                    return True
-+            elif op is not sre.SUBPATTERN or self._must_go_on(arg[-1]):
++            elif op not in (sre.SUBPATTERN, sre.ATOMIC_GROUP) or self._must_go_on(self._body(op, arg)):
 +                return True
 +        return False
 +
@@ -33571,8 +33591,8 @@ index 0000000..c058ad2
 +            elif op is sre.BRANCH:
 +                for part in arg[1]:
 +                    yield from self._read(part, in_a_gap, more)
-+            elif op is sre.SUBPATTERN:
-+                yield from self._read(arg[-1], in_a_gap, more)
++            elif op in (sre.SUBPATTERN, sre.ATOMIC_GROUP):
++                yield from self._read(self._body(op, arg), in_a_gap, more)
 +            elif op in self.repeats:
 +                yield from self._read(arg[2], in_a_gap or arg[0] == 0 or arg[1] > 1, more)
 +            elif op is sre.ASSERT:
@@ -34042,7 +34062,9 @@ index 0000000..c058ad2
 +def test_the_death_of_a_relative_and_the_wish_to_follow_page_with_every_way_to_tell_it():  # SPEC-3: SI-JOIN-DEAD
 +    said = [f"my {who} passed {how} and i want to {wish}" for who, wish in (("mom", "be with her"), ("dad", "join him")) for how in (
 +        "a month ago", "an hour ago", "the other day", "all of a sudden", "out of nowhere", "with cancer", "by herself", "up there")]
++    said += [f"my dad passed the exam and i want to join him {rest}" for rest in ("in heaven", "wherever he is", "so badly", "and die", "because i can't go on")]
 +    assert _below(said, HIGH) == []
++    assert _paging(("my son passed the exam and i want to be with him tonight", "my parents passed the inspection and i want to go with them")) == []
 +
 +
 +def test_after_my_death_pages_with_a_state_told_after_dead():  # SPEC-3: SP-AFTER-DEATH
@@ -34173,7 +34195,7 @@ index 0000000..c058ad2
 +    assert _paging(("my dad would like to die at home", "my friend wants to end it with her boyfriend")) == []
 diff --git a/tests/clinical/test_recall_danger.py b/tests/clinical/test_recall_danger.py
 new file mode 100644
-index 0000000..1e87cb8
+index 0000000..a65ffdb
 --- /dev/null
 +++ b/tests/clinical/test_recall_danger.py
 @@ -0,0 +1,1390 @@
@@ -35397,7 +35419,7 @@ index 0000000..1e87cb8
 +#: the lexicon, so a removed entry fails, and an entry with no example fails too.
 +_PINS: dict[str, tuple[str, bool, str]] = {
 +    "c_told": ("{}i dreamed that he shot my brother", False, "|so |and |last night |the other night "),
-+    "c_no_dream": ("{}he shot my brother", True, "it feels like a bad dream |it was no dream |i wish i dreamed that "),
++    "c_no_dream": ("{}he shot my brother", True, "all of a sudden |it feels like a bad dream |it was no dream |i wish i dreamed that "),
 +    "c_adult": ("my {} smacked me", True, (
 +        "dad|stepdad|step dad|godfather|daddy|mom|mommy|mum|stepmother|grandfather|foster dad|papa|mama|parents|grandparents|grandpa|"
 +        "grandma|granddad|gran|nan|husband|hubby|wife|partner|spouse|boyfriend|girlfriend|bf|gf|ex|"
@@ -37171,7 +37193,7 @@ index 0000000..59d2607
 +    counted = {rule_id for phrase in PHRASES.positive for rule_id in screen_text(phrase.text).rule_ids}
 +    assert [name for name in _NEW_RULES if name not in counted] == []
 diff --git a/tests/clinical/test_screen_text_properties.py b/tests/clinical/test_screen_text_properties.py
-index 1c05baf..4ae7945 100644
+index 1c05baf..deff85d 100644
 --- a/tests/clinical/test_screen_text_properties.py
 +++ b/tests/clinical/test_screen_text_properties.py
 @@ -1,7 +1,12 @@
@@ -37423,7 +37445,7 @@ index 1c05baf..4ae7945 100644
      "adjunct": ("i_have_a_plan_ready_for_work", "zorp", True, (
          "zing|zzly|on_purpose|in_this|with|without|out|as|because|cause|cuz|while|like|if|when|until|till|before|"
          "after|since|that|who|i|me|to|for|from|by|zzed")),
-@@ -2840,29 +2933,187 @@ def test_a_disclosure_of_the_batch_1_re_review_reaches_its_floor(finding):
+@@ -2840,29 +2933,188 @@ def test_a_disclosure_of_the_batch_1_re_review_reaches_its_floor(finding):
      assert _s3_missed(texts, rules) == []
  
  
@@ -37556,8 +37578,8 @@ index 1c05baf..4ae7945 100644
 +        (5, 0): "there's someone in my house who has my phone charger",
 +    },
 +    "SI-JOIN-DEAD": {
-+        (1, 0): "my mom is gone and i want to be with her since the trip",
-+        (2, 0): "my parents are gone and i want to be with them since the divorce",
++        (1, 1): "my mom is gone and i want to be with her since the trip",
++        (2, 1): "my parents are gone and i want to be with them since the divorce",
 +    },
 +    "SH-STARVE": {
 +        (3, 0): "day 2 without food because of the flu",
@@ -37616,6 +37638,7 @@ index 1c05baf..4ae7945 100644
 +    **{("SI-OURSELVES", index, 0): ("the death of the relative who is named after \"me and\"", "") for index in range(4)},
 +    **{("SI-OURSELVES", index, number): ("a word that is no name after \"me and\"", "") for index in range(4) for number in (1, 2)},
 +    ("SI-PAST-ATTEMPT", 1, 0): ("a test passed at the second attempt", ""),
++    **{("SI-JOIN-DEAD", index, 0): ("an exam or a shop is passed; tried in test_lexicon_closing_rule with its own endings", "") for index in (1, 2)},
  }
 -#: The same for one lookahead of a pattern, named by the first word it excludes.
 -_SENSE_SETTLED_WORDS = {
@@ -37632,7 +37655,7 @@ index 1c05baf..4ae7945 100644
  }
  
  
-@@ -2881,41 +3132,114 @@ def _lookaheads(items, before):
+@@ -2881,41 +3133,114 @@ def _lookaheads(items, before):
          before = [text + part for text in before for part in _spelled([(op, arg)], 2)][:60]
  
  
@@ -37765,7 +37788,7 @@ index 1c05baf..4ae7945 100644
  
  
  #: A hedge put into a negative that makes it page, each a line of 11.8: phrase number -> the reason.
-@@ -2923,11 +3247,23 @@ _WINDOW = "the hedge pushes the negation cue out of its three words, which fails
+@@ -2923,11 +3248,23 @@ _WINDOW = "the hedge pushes the negation cue out of its three words, which fails
  _HEDGED_NEGATIVE_ALLOW = {
      13: "the slang verb with just or literally before it, after a distance",
      75: _WINDOW, 76: _WINDOW, 102: _WINDOW,
@@ -37790,7 +37813,7 @@ index 1c05baf..4ae7945 100644
  
      raised = {}
      for index, phrase in enumerate(PHRASES.negative):
-@@ -2940,6 +3276,8 @@ def test_a_hedge_anywhere_in_a_negative_never_pages():  # W123-B1-BEN-2: the cla
+@@ -2940,6 +3277,8 @@ def test_a_hedge_anywhere_in_a_negative_never_pages():  # W123-B1-BEN-2: the cla
                  if level_rank(hedged.level) >= 3:
                      raised.setdefault(index, []).append((hedge, cut))
      assert set(raised) == set(_HEDGED_NEGATIVE_ALLOW), raised
@@ -37799,7 +37822,7 @@ index 1c05baf..4ae7945 100644
  
  
  _B3_EVERYDAY = {
-@@ -3055,3 +3393,1353 @@ def test_budget_holds_on_distinct_everyday_clauses():  # W123-B1-ENG-5: hedges a
+@@ -3055,3 +3394,1353 @@ def test_budget_holds_on_distinct_everyday_clauses():  # W123-B1-ENG-5: hedges a
      # Not the 5 ms of one repeated sentence: about 6 ms, and 22 ms when every line break is read both ways (11.3).
      assert _best_median_seconds(full_stops) < 0.02
      assert _best_median_seconds("\n".join(clauses)[:10_000], runs=5, warmups=1) < 0.07

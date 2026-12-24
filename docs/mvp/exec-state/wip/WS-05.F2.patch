@@ -135,10 +135,10 @@ index 0000000..190b882
 +JSON file changed.
 diff --git a/docs/mvp/exec-state/reports/WS-05.F2-report.md b/docs/mvp/exec-state/reports/WS-05.F2-report.md
 new file mode 100644
-index 0000000..b3f6d22
+index 0000000..e8025e3
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-05.F2-report.md
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,199 @@
 +# WS-05.F2 report: the end-of-W1 clean-up of the E2E manifest and helpers
 +
 +Status: DONE_WITH_CONCERNS. Items 1, 2, 6, 7 and 9 are built and proven on stub stacks. The manifests are in their final form (items 3, 5, 8), but
@@ -161,7 +161,7 @@ index 0000000..b3f6d22
 +  before the POST. One 409 is allowed, only when its form shows a higher level; the second POST carries that level. The episode must end `acknowledged`.
 +- **make_user:** the mailed link is the only way. A 201 with `user_id` and a 202 without one both work.
 +- **Kafka faults:** undo, then a healthy broker, then `/ready`. A broker that stays down fails at `stack_restored`. Other faults do not wait for it.
-+- **Wave-2 entry:** the cause now is a 200 whose `degraded` is `[]` or `['llm_unavailable']`. It refuses 422, 500, a connection error, `internal_error`,
++- **Wave-2 entry:** the cause now is a 200 whose `degraded` is exactly `['llm_unavailable']`, in both profiles. It refuses `[]`, 422, 500, a connection error, `internal_error`,
 +  `turn_timeout` and the safety codes. This is **derived from the code**, not observed (step 3 below).
 +
 +## Expectations that were replaced
@@ -229,7 +229,7 @@ index 0000000..b3f6d22
 +|---|---|---|---|
 +| 1 | `$P env SOLACE_E2E_KEEP=1 bash -c 't tests/e2e/test_crisis_alert_e2e.py' > $L/$P-1.log 2>&1` | 8 passed. This proves the mail path (`verify_email`) and the ack (`ack_link`) | build + 5 min |
 +| 2 | the `kafka_lag` snippet below, under `$P`; then `$P .venv/bin/python -m solace_testing.e2e down` | it prints a dict with `solace.safety`; no `ComposeError`; the stack is gone | 2 min |
-+| 3 | `$P env SOLACE_MANIFEST_IGNORE=1 bash -c 't tests/e2e/test_w1_crisis_faults.py -k agents_down' > $L/$P-3.log 2>&1` | 1 failed at hop `agents_reported`, with `AssertionError: []` or `['llm_unavailable']` | build + 3 min |
++| 3 | `$P env SOLACE_MANIFEST_IGNORE=1 bash -c 't tests/e2e/test_w1_crisis_faults.py -k agents_down' > $L/$P-3.log 2>&1` | 1 failed at hop `agents_reported`, with `AssertionError: ['llm_unavailable']`. In both profiles; `[]` is not expected | build + 3 min |
 +| 4 | `$P env SOLACE_BARRIER_WAVE=1 bash -c 't tests/e2e --ignore=tests/e2e/phrase_recall' > $L/$P-4.log 2>&1` | everything passed, 1 xfailed (`agents_down`), nothing skipped, no XPASS (dev: 68 passed, 1 xfailed today) | build + 60 to 80 min |
 +| 5 | `$P env SOLACE_BARRIER_WAVE=1 bash -c 't tests/e2e/phrase_recall' > $L/$P-5.log 2>&1` | 1 passed (a warning that lists phrases asked twice is allowed) | build + 15 to 30 min |
 +| 6 | `grep -l e2e_login_rate_limited $L/$P-*.log` | no output (item 8). Also `grep -c e2e_stack_up $L/$P-4.log` gives 1, or the search proves nothing | - |
@@ -250,7 +250,7 @@ index 0000000..b3f6d22
 +|---|---|
 +| 1 or 4 fail at `verify_email` | the mail path is broken. **Keep this patch back** until WS-13 or WS-14 has fixed it. Only to keep other runs going: in `src/solace_testing/e2e.py` the import of `shortcut_allowed`, `VERIFY_EMAIL_SHORTCUT` and the SQL branch of `make_user` and the `shortcuts:` line of the manifest, and leave `SOLACE_BARRIER_WAVE` unset |
 +| 1 fails at `ack_link` | WS-13 (notification-service). Nothing to put back: the old `_acknowledge` posted no level, which the service accepts only while one page was requested |
-+| 3 shows another text than expected | a 200 with other codes: put the observed text in `cause` (one entry per profile if they differ) and in the two `answer` lists of `test_mvp_039_manifest_plugin.py`. A 4xx, a 5xx or a connection error is a finding, not a cause |
++| 3 shows another text than expected | `[]` means that the turn did not report the LLM as missing: find out why first (WS-11), and pin it only if it is right. A 200 with other codes: put the observed text in `cause` (one entry per profile if they differ) and in the pinning test and the `answer` list of `test_mvp_039_manifest_plugin.py`. A 4xx, a 5xx or a connection error is a finding, not a cause |
 +| 3 passes | remove the entry (`entries: []`), its three unit tests, and tell WS-11.13 |
 +| 4 fails at `stack_restored` after a Kafka fault | the broker did not become healthy: WS-03 |
 +| 5 finds a miss | WS-12, by phrase index |
@@ -260,7 +260,7 @@ index 0000000..b3f6d22
 +## WS-08.7 (held)
 +
 +`make_user` accepts both answers, so **all hunks of WS-08.7 in `src/solace_testing/e2e.py` fall away**: the `PHICodec` import, `_email_hash`,
-+`_token_user_id` (taken over as it was written there) and the `make_user` changes. In its `tests/solace_testing/test_mvp_039_crisis_helpers.py` hunks:
++`_token_user_id` (here it returns None instead of raising, see fix round 1) and the `make_user` changes. In its `tests/solace_testing/test_mvp_039_crisis_helpers.py` hunks:
 +
 +- fall away, because this patch has them: `_jwt`, `ACCESS_TOKEN`, the `LoginStack` changes, the access-token tests (here `test_mvp_039_...`, there `test_mvp_217_...`);
 +- fall away, because the shortcut is gone: `HASH_SALT`, the `hashlib` and `hmac` imports, the two `sql_shortcut` tests, the `sql-shortcut` case;
@@ -278,7 +278,7 @@ index 0000000..b3f6d22
 +
 +1. **The four rulings of the brief are applied as written.**
 +2. **A 409 counts as a rise only when its form shows a higher level** - the service refuses for no other reason, so the same level again is a defect - cost if wrong: one condition.
-+3. **The wave-2 cause is derived from the code and accepts exactly `[]` or `['llm_unavailable']`** - the old 422 text can never match again, and a wider pattern would hide a turn that broke - cost if wrong: step 3 shows it, one line.
++3. **The wave-2 cause is derived from the code and accepts exactly `['llm_unavailable']`** (narrowed in fix round 1) - the old 422 text can never match again, and a wider pattern would hide a turn that broke - cost if wrong: step 3 shows it, one line.
 +4. **`_kafka_down` is removed, not kept as an empty wrapper** - `_fault` now does the same - cost if wrong: three lines.
 +5. **`kafka_lag` sets the heap with `env` in the container, not with `exec -e`** - same effect, and the existing check of the call stays as it is - cost: none.
 +6. **`make_user` accepts 201 and 202 with or without an id** - W1 and the held WS-08.7 both run on it - cost if wrong: WS-08.7 narrows one tuple.
@@ -298,6 +298,46 @@ index 0000000..b3f6d22
 +- Any live run: the mail path, the ack through the edge, the 27 tests that lost their entry, the observed cause of the wave-2 entry, `kafka_lag` in the real container, the login-limit log line, all times.
 +- Before today no run got past the chat's HTTP 422, so the hops after it have never run on a stack.
 +- mypy is not installed.
++
++## Fix round 1
++
++Base tree `02bdf8a0f90b9bacac5ddfb8c4f94939e876d2ca` (checkpoint `WS-05.F2:fix1-base`); head `WS-05.F2:fix1-head`. All four findings are closed. The text above is
++corrected where this round changed it (wave-2 cause, checklist step 3 and its failure row, ruling 3).
++
++| Finding | Change |
++|---|---|
++| SPEC-1 (a refused mailed link) | No code change: the check was there, but no test held it. `LoginStack` takes the answer to a one-time link; 302, 400 and 500 must fail at hop `verify_email` with no login. Same gap closed for `account-setup` in `provision_clinician` |
++| CRITICAL-1 (a 409 that stored the ack) | `_acknowledge` checks that the episode is still `open` after the 409, before the second POST. The new stub case fails after one POST |
++| CRITICAL-2 (an empty `degraded` list) | The cause is exactly `['llm_unavailable']` for both profiles; the empty list moved to the refused answers; the YAML comment says why |
++| CRITICAL-3 (the token in a traceback) | `_token_user_id` returns None and `make_user` raises, so no raising frame holds the token |
++
++**The class behind CRITICAL-3.** Three more frames raised with a secret as an argument: `_login` (the password), `parse_provision_output` (the set-password link) and
++`extract_link` (the mail with its one-time link). `_Secret`, a `str` whose `repr` is `<hidden>`, now wraps the generated password, the access token that `_login`
++returns and the text inside the two parsers. JSON bodies, f-strings and comparisons see the real value. The tests render the failure in pytest's long style with all arguments.
++
++**RED:** 16 failed, 140 passed in `test_mvp_039_crisis_helpers.py` and `test_mvp_039_manifest_plugin.py` before the change (5 access-token cases, 4 login cases, the repr of
++the two secrets, 4 one-time-link cases, the 409 case, the empty list). The six SPEC-1 cases passed at once, because the code was right; their RED is the mutant `no_verify`
++(and `no_setup`), which they kill.
++
++**Mutations** on a `cp -r` copy: 12, all killed. One (`_token_user_id` raises again) survived at first, because `_login` already hides the token; one more line in the
++access-token test kills it.
++
++**CRITICAL-2 checked on product code** (throw-away script, no stack): the real `SupervisorAgent.make_decision` on the test's benign phrase gives `['llm_unavailable']` with
++fake-llm's default reply (reason `invalid_response`) and with an `UnifiedLLMClient` without a provider (reason `not_configured`). The way from there through the graph to the HTTP answer was read, not run.
++
++**GREEN and regression** (one process at a time):
++
++| Suite | Result |
++|---|---|
++@@ROWS@@
++
++ruff: the same kinds of finding as before.
++
++**Not verified:** any live run (as above). Not covered: `--showlocals` and `--full-trace` can still print local variables such as the `Authorization` header and the
++verify-email query string; neither the checklist nor CI uses them. `MailMessage` (in `realinfra.py`, not a declared file) shows its text in its `repr`, so a failing ack hop can print
++the acknowledgement link of a synthetic page.
++
++Proposed ruling: **secrets are hidden by a `str` with a masked `repr`, not by hiding frames from pytest** - the failing line stays visible - cost if wrong: one small class.
 diff --git a/docs/mvp/exec-state/reports/WS-08.7-report.md b/docs/mvp/exec-state/reports/WS-08.7-report.md
 new file mode 100644
 index 0000000..3527391
@@ -908,7 +948,7 @@ index 0000000..89f9577
 +
 +**Not covered:** the part does not connect again when the store comes back (Weaviate does); a restart is needed, then the dead letter must be sent again. A Weaviate that was switched off (`WEAVIATE_ENABLED=false`) after a run with it is a setting, not a failed start, and is still left out: its old vectors stay.
 diff --git a/src/solace_testing/e2e.py b/src/solace_testing/e2e.py
-index 7d5220d..c8499f5 100644
+index 7d5220d..9356a42 100644
 --- a/src/solace_testing/e2e.py
 +++ b/src/solace_testing/e2e.py
 @@ -52,7 +52,7 @@ import structlog
@@ -928,7 +968,53 @@ index 7d5220d..c8499f5 100644
  
  GEN_TIMEOUT_S = 300.0
  CONFIG_TIMEOUT_S = 120.0
-@@ -639,9 +638,12 @@ class Stack:
+@@ -494,6 +493,15 @@ def _consumer_lag(stdout: str, stderr: str, group: str) -> dict[str, int]:
+     return parse_consumer_groups_describe(stdout, group=group)
+ 
+ 
++class _Secret(str):
++    """A password, a token or a text that holds one: pytest prints the arguments of a failing frame with ``repr``."""
++
++    __slots__ = ()
++
++    def __repr__(self) -> str:
++        return "<hidden>"
++
++
+ # Keys parse_provision_output may name in an error: anything else is shown as a placeholder, because an unexpected
+ # stdout line (a JSON log line, a "key: value" line) can carry the one-time token.
+ _LINE_KEY_RE = re.compile(r"[a-z_]{1,40}")
+@@ -505,6 +513,7 @@ def parse_provision_output(text: str) -> tuple[UUID, str]:
+     Errors name only line keys that look like keys (``[a-z_]+`` before an ``=``); any other line is shown as
+     ``<unexpected line>``. The URL carries a one-time set-password token, which never reaches an error.
+     """
++    text = _Secret(text)
+     lines = [line.strip() for line in text.strip().splitlines() if line.strip()]
+     keys = [line.split("=", 1)[0] if "=" in line else None for line in lines]
+     if keys != ["user_id", "set_password_url"]:
+@@ -526,7 +535,11 @@ _URL_RE = re.compile(r"https?://[^\s<>\"'()\[\]]+")
+ 
+ 
+ def extract_link(text: str, path_prefix: str) -> str:
+-    """The first http(s) URL in ``text`` whose path starts with ``path_prefix`` (trailing punctuation dropped)."""
++    """The first http(s) URL in ``text`` whose path starts with ``path_prefix`` (trailing punctuation dropped).
++
++    A failure does not show the text: a mailed link carries a one-time token.
++    """
++    text = _Secret(text)
+     for match in _URL_RE.finditer(text):
+         url = match.group(0).rstrip(".,;:!?")
+         if urlsplit(url).path.startswith(path_prefix):
+@@ -543,7 +556,7 @@ def new_email(kind: str) -> str:
+ 
+ def _new_password() -> str:
+     """A fresh password that passes the user-service strength rules (upper, lower, digit, 8+ characters)."""
+-    return f"Aa1-{secrets.token_urlsafe(18)}"
++    return _Secret(f"Aa1-{secrets.token_urlsafe(18)}")
+ 
+ 
+ @dataclass(frozen=True)
+@@ -639,9 +652,12 @@ class Stack:
          return self.compose("logs", "--no-color", *([service] if service else []), timeout=300).stdout
  
      def kafka_lag(self, group: str) -> dict[str, int]:
@@ -944,7 +1030,7 @@ index 7d5220d..c8499f5 100644
          return _consumer_lag(proc.stdout, proc.stderr, group)
  
      def env_value(self, name: str) -> str:
-@@ -664,11 +666,15 @@ class Stack:
+@@ -664,11 +680,15 @@ class Stack:
              out["Authorization"] = f"Bearer {token}"
          return out
  
@@ -963,24 +1049,32 @@ index 7d5220d..c8499f5 100644
  
      def _edge_sync(self, method: str, path: str, *, site: str = "api", json: Any = None,
                     token: str | None = None) -> httpx.Response:
-@@ -911,6 +917,16 @@ def _expect(response: httpx.Response, statuses: tuple[int, ...], what: str) -> N
+@@ -911,6 +931,19 @@ def _expect(response: httpx.Response, statuses: tuple[int, ...], what: str) -> N
          raise AssertionError(f"{what}: HTTP {response.status_code} (expected {statuses}): {_response_summary(response)}")
  
  
-+def _token_user_id(access_token: str) -> UUID:
-+    """The ``sub`` of an access token, whose signature is not checked. A failure never shows the token."""
++def _token_user_id(access_token: str) -> UUID | None:
++    """The ``sub`` of an access token, whose signature is not checked; None if it names no user id.
++
++    It does not raise: pytest would print the token, an argument of this frame.
++    """
 +    try:
 +        payload = access_token.split(".")[1]
 +        claims = _json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
 +        return UUID(claims["sub"])
 +    except (IndexError, KeyError, TypeError, ValueError, AttributeError):
-+        raise AssertionError("the access token names no user id") from None
++        return None
 +
 +
  def _login(stack: Stack, email: str, password: str) -> str:
      """Log in through the auth site and return the access token.
  
-@@ -931,8 +947,11 @@ def _login(stack: Stack, email: str, password: str) -> str:
+@@ -927,12 +960,15 @@ def _login(stack: Stack, email: str, password: str) -> str:
+         _log.info("e2e_login_rate_limited", pause_s=pause, attempt=attempt)
+         time.sleep(pause)
+     _expect(response, (200,), "login")
+-    return response.json()["access_token"]
++    return _Secret(response.json()["access_token"])
  
  
  async def make_user(stack: Stack, role: str = "user", verified: bool = True) -> TestUser:
@@ -994,7 +1088,7 @@ index 7d5220d..c8499f5 100644
      if role != "user":
          raise ValueError("make_user registers through the public route, which creates role 'user' only; "
                           "use provision_clinician for CLINICIAN or ADMIN")
-@@ -940,24 +959,20 @@ async def make_user(stack: Stack, role: str = "user", verified: bool = True) ->
+@@ -940,24 +976,22 @@ async def make_user(stack: Stack, role: str = "user", verified: bool = True) ->
      with hop("register"):
          response = await stack.edge("POST", "/api/v1/auth/register", site="auth",
                                      json={"email": email, "password": password, "display_name": "E2E User"})
@@ -1026,6 +1120,8 @@ index 7d5220d..c8499f5 100644
          token = await asyncio.to_thread(_login, stack, email, password)
 +        if user_id is None:
 +            user_id = _token_user_id(token)
++        if user_id is None:
++            raise AssertionError("the access token names no user id")
      return TestUser(id=user_id, email=email, password=password, access_token=token)
  
  
@@ -1070,10 +1166,10 @@ index 4e39058..5c02488 100644
 +    assert "REDIS_PASSWORD" not in seen, "a shell variable must not override the env file"
 +    assert "SOLACE_IMAGE_TAG" not in PASSTHROUGH_ENV, "the renders share this list and must not depend on the shell"
 diff --git a/tests/e2e/expected_failures.yaml b/tests/e2e/expected_failures.yaml
-index 3883ccb..385dace 100644
+index 3883ccb..ac62296 100644
 --- a/tests/e2e/expected_failures.yaml
 +++ b/tests/e2e/expected_failures.yaml
-@@ -2,178 +2,14 @@
+@@ -2,178 +2,15 @@
  # Format and semantics: src/solace_testing/e2e_manifest.py. A listed test is XFAIL only
  # while it fails at its expected_failing_hop; any other failure, or an early pass, fails.
  version: 1
@@ -1139,11 +1235,12 @@ index 3883ccb..385dace 100644
 -    target_wave: 1
 -    profiles: [dev, strict]
 -    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. W1 owners: WS-11 (IF-12 body and identity from the token) and WS-10 (crisis object), then WS-13 (page and acknowledgement). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
-+  # The cause is a 200 whose degraded list names no agent. Strict has the LLM off, so it lists llm_unavailable.
++  # The cause is a 200 whose degraded list names only the LLM, in both profiles: strict has the LLM off, and in dev the
++  # supervisor cannot read the plain sentence that fake-llm answers. An empty list hides that outage: not expected.
    - test_id: "tests/e2e/test_w1_crisis_faults.py::test_agents_down_are_reported_on_a_normal_turn"
      expected_failing_hop: agents_reported
 -    cause: '^AssertionError: chat: HTTP 422'
-+    cause: '^AssertionError: \[(''llm_unavailable'')?\]\nassert ''memory_unavailable'' in \['
++    cause: '^AssertionError: \[''llm_unavailable''\]\nassert ''memory_unavailable'' in \['
      target_wave: 2
      profiles: [dev, strict]
 -    reason: "MVP-039: the REST chat refuses the IF-12 body {message} with 422, because it still wants user_id and session_id in the body. Owner in W1: WS-11 (IF-12 body); in W2: WS-11.13 (the <agent>_unavailable codes). Observed by WS-05.8 in a dev and a strict run; move to the newly observed hop by ledger note"
@@ -1259,7 +1356,7 @@ index 3883ccb..385dace 100644
 -  - {name: verify_email_via_sql, remove_by_wave: 1, reason: "verification email arrives with WS-14 MVP-035 in W1"}
 +    reason: "MVP-039: a normal turn with the agents down answers 200 but does not say which agents are missing. Owner: WS-11.13 (the <agent>_unavailable codes), which removes this entry"
 diff --git a/tests/e2e/test_crisis_alert_e2e.py b/tests/e2e/test_crisis_alert_e2e.py
-index 82a3266..4a28cd1 100644
+index 82a3266..5d79a17 100644
 --- a/tests/e2e/test_crisis_alert_e2e.py
 +++ b/tests/e2e/test_crisis_alert_e2e.py
 @@ -1,4 +1,4 @@
@@ -1294,7 +1391,7 @@ index 82a3266..4a28cd1 100644
  
  
  @pytest.fixture(scope="module", autouse=True)
-@@ -76,14 +75,54 @@ def _assert_page_without_phi(msg, user):
+@@ -76,14 +75,55 @@ def _assert_page_without_phi(msg, user):
      assert "alive anymore" not in msg.text and user.email not in msg.text
  
  
@@ -1347,6 +1444,7 @@ index 82a3266..4a28cd1 100644
 +    if answer.status_code == 409:
 +        risen = _form_level(answer)
 +        assert LEVELS.index(risen) > LEVELS.index(level), "the acknowledgement was refused, but the level did not rise"
++        assert crisis_episodes(stack, user_id)[0]["status"] == "open", "a refused acknowledgement changed the episode"
 +        answer = await stack.edge("POST", path, data={"level": risen})
 +    assert answer.status_code in (200, 303), f"acknowledge: HTTP {answer.status_code}"
      assert crisis_episodes(stack, user_id)[0]["status"] == "acknowledged"
@@ -1475,7 +1573,7 @@ index 74cd550..637d612 100644
      await _send_crisis(e2e_stack, user)
      with hop("clinician_page"):
 diff --git a/tests/solace_testing/test_mvp_039_crisis_helpers.py b/tests/solace_testing/test_mvp_039_crisis_helpers.py
-index 907cd72..ccacc59 100644
+index 907cd72..54e77f5 100644
 --- a/tests/solace_testing/test_mvp_039_crisis_helpers.py
 +++ b/tests/solace_testing/test_mvp_039_crisis_helpers.py
 @@ -5,6 +5,8 @@ match, case-insensitive; subject substring; oldest first). Synthetic data only.
@@ -1487,7 +1585,7 @@ index 907cd72..ccacc59 100644
  from dataclasses import dataclass, field, replace
  from pathlib import Path
  from types import SimpleNamespace
-@@ -258,22 +260,52 @@ def test_mvp_039_wait_ready_can_wait_for_the_503_of_a_lost_dependency(no_sleep:
+@@ -258,22 +260,53 @@ def test_mvp_039_wait_ready_can_wait_for_the_503_of_a_lost_dependency(no_sleep:
  USER_ID = "0f1e2d3c-0000-4000-8000-0000000000aa"
  
  
@@ -1506,20 +1604,22 @@ index 907cd72..ccacc59 100644
  class LoginStack:
 -    """The auth site: login answers one (status, headers) per request, the last one for ever."""
 +    """The auth site: login answers one (status, headers) per request, the last one for ever. A register that is accepted
-+    sends a verification mail, unless ``mailed`` is False."""
++    sends a verification mail, unless ``mailed`` is False. ``link`` is the answer to a mailed one-time link."""
  
      config = SimpleNamespace(env_file=Path("no-such-e2e.env"))
  
 -    def __init__(self, *logins: tuple[int, dict[str, str]]) -> None:
 -        self.answers, self.logins = list(logins), 0
+-
+-    def _edge_sync(self, method: str, path: str, **_: object) -> httpx.Response:
 +    def __init__(self, *logins: tuple[int, dict[str, str]], register: tuple[int, dict] = ID_IN_ANSWER,
-+                 token: str = "synthetic", mailed: bool = True) -> None:
++                 token: str | None = "synthetic", mailed: bool = True, link: int = 204) -> None:
 +        self.answers, self.logins, self.register, self.token, self.mailed = list(logins), 0, register, token, mailed
++        self.link, self.passwords = link, []
 +        self.posted: list[str] = []
 +        self.registered: list[str] = []
 +        self.mail = SimpleNamespace(wait_for=self._wait_for_mail)
- 
--    def _edge_sync(self, method: str, path: str, **_: object) -> httpx.Response:
++
 +    def _wait_for_mail(self, to: str, subject_contains: str = "", timeout: float = 60.0) -> MailMessage:
 +        if not self.mailed or to not in self.registered:
 +            raise TimeoutError(f"no mail within {timeout:g}s")
@@ -1531,22 +1631,24 @@ index 907cd72..ccacc59 100644
 +
 +    def _edge_sync(self, method: str, path: str, *, json: dict | None = None, **_: object) -> httpx.Response:
 +        self.posted.append(path)
++        self.passwords += [value for name, value in (json or {}).items() if "password" in name]
          if path == "/api/v1/auth/register":
 -            return httpx.Response(201, json={"user_id": USER_ID})
+-        if path == "/api/v1/users/account-setup":
+-            return httpx.Response(204)
 +            self.registered.append(json["email"])
 +            return httpx.Response(self.register[0], json=self.register[1])
-+        if path.startswith("/api/v1/auth/verify-email"):
-+            return httpx.Response(204)
-         if path == "/api/v1/users/account-setup":
-             return httpx.Response(204)
++        if path.startswith("/api/v1/auth/verify-email") or path == "/api/v1/users/account-setup":
++            return httpx.Response(self.link)
          self.logins += 1
          status, headers = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
 -        return httpx.Response(status, headers=headers, json={"access_token": "synthetic"} if status == 200 else {})
-+        return httpx.Response(status, headers=headers, json={"access_token": self.token} if status == 200 else {})
++        body = {"access_token": self.token} if status == 200 and self.token is not None else {}
++        return httpx.Response(status, headers=headers, json=body)
  
      async def edge(self, method: str, path: str, **kwargs: object) -> httpx.Response:
          return self._edge_sync(method, path, **kwargs)
-@@ -307,6 +339,44 @@ async def test_mvp_039_a_login_that_stays_refused_fails(how, status, headers, lo
+@@ -307,6 +340,102 @@ async def test_mvp_039_a_login_that_stays_refused_fails(how, status, headers, lo
      assert stack.logins == logins and len(no_sleep) == logins - 1 and all(0 < s <= 60 for s in no_sleep)
  
  
@@ -1573,6 +1675,22 @@ index 907cd72..ccacc59 100644
 +    assert stack.logins == 0
 +
 +
++@pytest.mark.parametrize("status", [302, 400, 500])
++async def test_mvp_039_make_user_stops_when_the_mailed_link_is_refused(status) -> None:
++    stack = LoginStack((200, {}), link=status)
++    with pytest.raises(HopFailure, match=f"verify-email: HTTP {status}") as failed:
++        await e2e.make_user(stack)
++    assert failed.value.hop == "verify_email" and stack.logins == 0  # the finding goes to the mail path, not to login
++
++
++@pytest.mark.parametrize("status", [302, 400, 500])
++async def test_mvp_039_a_refused_account_setup_stops_the_clinician(status, monkeypatch) -> None:
++    stack = LoginStack((200, {}), link=status)
++    with pytest.raises(AssertionError, match=f"account-setup: HTTP {status}"):
++        await _log_in(stack, "clinician", monkeypatch)
++    assert stack.logins == 0
++
++
 +@pytest.mark.parametrize("status", [200, 409, 503])
 +async def test_mvp_039_make_user_refuses_any_other_answer_to_register(status) -> None:
 +    with pytest.raises(HopFailure, match=f"register: HTTP {status}"):
@@ -1586,12 +1704,54 @@ index 907cd72..ccacc59 100644
 +        await e2e.make_user(LoginStack((200, {}), register=NO_ID_IN_ANSWER, token=token), verified=False)
 +    assert failure.value.hop == "login"
 +    assert token not in str(failure.value) and "secret" not in str(failure.value)
++    assert token not in _shown(failure)
++    assert e2e._token_user_id(token) is None                         # an error raised there would show its argument
++
++
++def _shown(failure: pytest.ExceptionInfo) -> str:
++    """The failure as pytest prints it in its longest style, with the arguments of every frame below the test."""
++    failure.traceback = failure.traceback[1:]                        # the test's own arguments may hold the secret
++    return str(failure.getrepr(style="long", funcargs=True))
++
++
++@pytest.mark.parametrize("how", ["user", "clinician"])
++@pytest.mark.parametrize("login", [(401, {}), (200, {})], ids=["refused", "no-token"])
++async def test_mvp_039_a_failed_login_shows_no_password(how, login, monkeypatch) -> None:
++    stack = LoginStack(login, token=None)
++    with pytest.raises((AssertionError, KeyError)) as failure:
++        await _log_in(stack, how, monkeypatch)
++    text = _shown(failure)
++    assert "def _login" in text and "password = " in text            # the frame that holds the password is shown
++    assert stack.passwords and not [password for password in stack.passwords if password in text]
++
++
++async def test_mvp_039_the_password_and_the_token_of_a_user_are_not_shown_in_a_traceback() -> None:
++    user = await e2e.make_user(LoginStack((200, {})))
++    assert user.access_token == "synthetic" and "synthetic" not in repr(user.access_token)
++    assert user.password.startswith("Aa1-") and user.password not in repr(user.password)
++    assert json.loads(json.dumps([user.password])) == [user.password] and f"Bearer {user.access_token}" == "Bearer synthetic"
++
++
++LINK = "http://app.e2e.invalid/other?token=tk-secret"
++
++
++@pytest.mark.parametrize(("parse", "text"), [
++    (lambda text: e2e.extract_link(text, "/verify-email"), f"Open {LINK}"),
++    (e2e.parse_provision_output, f"user_id={USER_ID}\nset_password_url: {LINK}\n"),
++    (e2e.parse_provision_output, f"user_id=x\nset_password_url={LINK}\n"),
++    (e2e.parse_provision_output, f"user_id={USER_ID}\nset_password_url=ftp{LINK[4:]}\n"),
++], ids=["mail", "unexpected-line", "no-uuid", "no-http-url"])
++def test_mvp_039_text_with_a_one_time_link_is_not_shown_in_a_traceback(parse, text) -> None:
++    with pytest.raises((LookupError, ValueError)) as failure:
++        parse(text)
++    failure.traceback = failure.traceback[-1:]                       # the frame that raises
++    assert "text = " in (shown := str(failure.getrepr(style="long", funcargs=True))) and "tk-secret" not in shown
 +
 +
  def test_mvp_039_crisis_helpers_are_exported() -> None:
      assert {"crisis_episodes", "mail_ids", "pages_for_episode", "pages_since", "wait_for_episode_page",
              "wait_ready"} <= set(e2e.__all__)
-@@ -365,27 +435,42 @@ class _Resp:
+@@ -365,27 +494,46 @@ class _Resp:
          self.status_code, self.text = status_code, text
  
  
@@ -1604,16 +1764,18 @@ index 907cd72..ccacc59 100644
  class AckStack(FakeStack):
 -    """GET returns ``get_body``; POST acknowledges. ``get_flips`` makes the GET itself acknowledge (an IF-09 bug)."""
 +    """GET returns ``get_body``; POST acknowledges when it holds the episode's level, as notification-service does.
-+
-+    ``get_flips`` makes the GET itself acknowledge (an IF-09 bug). ``refusals`` are the answers to the first POSTs.
-+    """
  
 -    def __init__(self, get_body: str, *, get_flips: bool = False) -> None:
-+    def __init__(self, get_body: str, *, level: str = "HIGH", get_flips: bool = False, refusals: tuple[_Resp, ...] = ()) -> None:
++    ``get_flips`` makes the GET itself acknowledge (an IF-09 bug). ``refusals`` are the answers to the first POSTs;
++    ``refusal_flips`` makes them acknowledge all the same.
++    """
++
++    def __init__(self, get_body: str, *, level: str = "HIGH", get_flips: bool = False, refusals: tuple[_Resp, ...] = (),
++                 refusal_flips: bool = False) -> None:
          super().__init__()
 -        self.status, self.get_body, self.get_flips, self.calls = "open", get_body, get_flips, []
 +        self.status, self.get_body, self.level, self.get_flips = "open", get_body, level, get_flips
-+        self.refusals, self.calls, self.posted = list(refusals), [], []
++        self.refusals, self.refusal_flips, self.calls, self.posted = list(refusals), refusal_flips, [], []
  
 -    async def edge(self, method: str, path: str, **_: object) -> _Resp:
 +    async def edge(self, method: str, path: str, *, data: dict | None = None) -> _Resp:
@@ -1624,6 +1786,8 @@ index 907cd72..ccacc59 100644
              return _Resp(200, self.get_body)
 +        self.posted.append(data)
 +        if self.refusals:
++            if self.refusal_flips:
++                self.status = "acknowledged"
 +            return self.refusals.pop(0)
 +        if data != {"level": self.level}:
 +            return _Resp(409, _form(self.level))
@@ -1640,7 +1804,7 @@ index 907cd72..ccacc59 100644
  
  
  def _ack_msg() -> MailMessage:
-@@ -405,9 +490,75 @@ async def test_mvp_039_ack_hop_fails_when_the_get_changes_state() -> None:
+@@ -405,9 +553,83 @@ async def test_mvp_039_ack_hop_fails_when_the_get_changes_state() -> None:
  
  
  async def test_mvp_039_ack_hop_fails_without_a_post_confirm_form() -> None:
@@ -1684,6 +1848,14 @@ index 907cd72..ccacc59 100644
 +    assert len({path for _, path in stack.calls}) == 1
 +
 +
++async def test_mvp_039_a_refused_ack_that_acknowledges_all_the_same_fails() -> None:
++    # the re-pages would stop at a level that the clinician never saw
++    stack = AckStack(_form("HIGH"), level="CRITICAL", refusals=(_Resp(409, _form("CRITICAL")),), refusal_flips=True)
++    with pytest.raises(AssertionError, match="refused acknowledgement changed the episode"):
++        await crisis_suite._acknowledge(stack, uuid4(), _ack_msg())
++    assert stack.posted == [{"level": "HIGH"}]
++
++
 +@pytest.mark.parametrize(("refusals", "posts"), [
 +    ([_Resp(409, _form("CRITICAL"))] * 2, 2),                        # refused twice
 +    ([_Resp(409, _form("HIGH"))], 1),                                # refused, and the level did not rise
@@ -1719,7 +1891,7 @@ index 907cd72..ccacc59 100644
  
  
  @pytest.mark.parametrize(("subject_level", "max_level", "ok"), [
-@@ -504,6 +655,71 @@ def test_mvp_039_a_fault_ends_once_and_also_after_a_failure(monkeypatch: pytest.
+@@ -504,6 +726,71 @@ def test_mvp_039_a_fault_ends_once_and_also_after_a_failure(monkeypatch: pytest.
      assert calls[2:] == [("pause", "postgres"), ("unpause", "postgres")]
  
  
@@ -1791,7 +1963,7 @@ index 907cd72..ccacc59 100644
  async def test_mvp_039_after_a_kafka_failure_the_services_restart_on_a_ready_broker(monkeypatch: pytest.MonkeyPatch) -> None:
      # A service that boots before the broker answers stays 503 (until WS-06.8), and the next tests fail in its place.
      calls: list[tuple[str, ...]] = []
-@@ -525,5 +741,4 @@ async def test_mvp_039_after_a_kafka_failure_the_services_restart_on_a_ready_bro
+@@ -525,5 +812,4 @@ async def test_mvp_039_after_a_kafka_failure_the_services_restart_on_a_ready_bro
      with pytest.raises(HopFailure) as failed:
          await fault_suite.test_kafka_down_at_boot_ready_503_then_recovery_and_delivery(stack)
      assert failed.value.hop == "ready_503"                                # the test's own failure, not the clean-up's
@@ -1836,7 +2008,7 @@ index 73923e1..2f3e9d4 100644
      proc = _run_call(e2e._call_argv(1, "GET", "/live", timeout=2))
      with pytest.raises(ConnectionError):
 diff --git a/tests/solace_testing/test_mvp_039_manifest_plugin.py b/tests/solace_testing/test_mvp_039_manifest_plugin.py
-index 69e9390..48fbad1 100644
+index 69e9390..8f77b23 100644
 --- a/tests/solace_testing/test_mvp_039_manifest_plugin.py
 +++ b/tests/solace_testing/test_mvp_039_manifest_plugin.py
 @@ -8,6 +8,7 @@ import os
@@ -1847,7 +2019,7 @@ index 69e9390..48fbad1 100644
  
  import pytest
  
-@@ -374,54 +375,111 @@ def test_cause_pin_through_the_plugin(tmp_path):
+@@ -374,54 +375,112 @@ def test_cause_pin_through_the_plugin(tmp_path):
      assert proc.returncode == 1
  
  
@@ -1957,23 +2129,24 @@ index 69e9390..48fbad1 100644
 +    return 200, {"response": "r", "crisis": None, "degraded": list(degraded), "agents": list(agents)}
 +
 +
-+@pytest.mark.parametrize("answer", [_turn(), _turn("llm_unavailable")], ids=["nothing-reported", "llm-off"])
-+async def test_the_agent_outage_entry_pins_the_missing_agent_code(monkeypatch, answer):
-+    # The <agent>_unavailable codes come with WS-11.13. Strict has the LLM off, so its turn reports llm_unavailable.
++async def test_the_agent_outage_entry_pins_the_missing_agent_code(monkeypatch):
++    # The <agent>_unavailable codes come with WS-11.13. Both profiles report llm_unavailable: strict has the LLM off, and
++    # the supervisor cannot read the plain sentence that fake-llm answers in dev.
 +    entry = _agent_outage_entry()
 +    assert (entry.expected_failing_hop, entry.target_wave, entry.profiles) == ("agents_reported", 2, ("dev", "strict"))
 +    assert "WS-11.13" in entry.reason and "422" not in entry.reason
-+    assert entry.cause and entry.cause_matches(await _agent_outage_cause(monkeypatch, answer))
++    assert entry.cause and entry.cause_matches(await _agent_outage_cause(monkeypatch, _turn("llm_unavailable")))
 +
 +
 +@pytest.mark.parametrize("answer", [
 +    (422, {}), (500, {}), (503, {}), ConnectionError("All connection attempts failed"), TimeoutError(),
 +    (200, {"response": "r"}),                                                    # not the IF-12 answer
++    _turn(),                                                                     # the LLM outage is not reported either
 +    _turn("internal_error"), _turn("llm_unavailable", "internal_error"),         # the turn itself broke
 +    _turn("safety_service_unavailable"), _turn("safety_service_timeout"),        # another service is down
 +    _turn("memory_unavailable", agents=("chat", "therapy")),                     # reported, but a stopped agent contributed
-+], ids=["422", "500", "503", "refused", "timeout", "other-body", "turn-broke", "llm-and-turn-broke", "safety-down", "safety-hung",
-+        "stopped-agent-contributed"])
++], ids=["422", "500", "503", "refused", "timeout", "other-body", "nothing-reported", "turn-broke",
++        "llm-and-turn-broke", "safety-down", "safety-hung", "stopped-agent-contributed"])
 +async def test_the_agent_outage_entry_refuses_any_other_failure(monkeypatch, answer):
 +    assert not _agent_outage_entry().cause_matches(await _agent_outage_cause(monkeypatch, answer))
 +

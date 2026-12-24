@@ -11,6 +11,14 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-24 (09:06 UTC): WS-10.10 held; WS-17.12, WS-12.F3, WS-15.7 and WS-16.5 finished; WS-03.8 must run again
+- At 09:06 UTC: 117 of 334 tasks done (W1 50 of 69 without F tasks; W2 1 of 77; W3 0 of 64). 96 held in `exec-state/pending/`; 11 in progress; 110 not started.
+- Held: WS-10.10 (W2). Finished clean, check running or queued: WS-17.12 (W3), WS-12.F3 (W1), WS-15.7 and WS-16.5 (W2).
+- WS-03.8 (W3): its check hit the 2-hour limit while queued, with two red cases whose names were not recorded. It must run again in full.
+- Started: WS-17.13 (W3), WS-15.9 and WS-16.6 (W2). New tasks: WS-15.F1 (D-06 watch window for the therapy safety check-in) and WS-10.F1 (checkpoint node names and the user id). WS-17.14 takes a new rule on the `user` role.
+- HEAD `9a56e4b` is pushed (controller, confirmed against origin).
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-24 (08:11 UTC): WS-05.12, WS-05.22, WS-04.10, WS-08.8 and WS-12.F2 held; WS-14.15, WS-14.16 and WS-10.11 corrected
 - At 08:11 UTC: 117 of 334 tasks done (W1 50 of 69 without F tasks; W2 1 of 77; W3 0 of 64). 95 held in `exec-state/pending/`; 9 in progress; 113 not started.
 - Held since 06:02: WS-05.12 (W3), WS-05.22 (W1), WS-04.10 (W3), WS-08.8 (W3), WS-12.F2 (W1).
