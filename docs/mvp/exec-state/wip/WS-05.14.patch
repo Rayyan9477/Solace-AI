@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-05.14-report.md b/docs/mvp/exec-state/reports/WS-05.14-report.md
 new file mode 100644
-index 0000000..c1af4ca
+index 0000000..10f2608
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-05.14-report.md
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,74 @@
 +# WS-05.14 report: erasure event contracts (user.deleted, user.erasure.completed)
 +
 +Status: DONE_WITH_CONCERNS. Base tree `670a1cbad3d582233150b899194759a6dbcf18b2`. Head: checkpoint `WS-05.14:head`. No product code changed.
@@ -40,7 +40,7 @@ index 0000000..c1af4ca
 +
 +## Hand-offs
 +- WS-11.18, 12.12, 15.13, 16.13: add `verify_event_producer` on `<svc>__user` in your suite and remove your one entry from
-+  `expected_failures.yaml` (XPASS is strict). Use the store names of the contract, plus `event_tables`, or edit the contract with WS-05.
++  `expected_failures.yaml` (XPASS is strict). Compare the store names in that test too (see Fix round 1).
 +- Tick: 05.14 lines from WS-06.11, 14.16, 13.14, 17.11 and 18.12. The `user__*` manifest entries of the 14.16 line were never added.
 +- Any task that reads all of `events/` must filter by event type.
 +
@@ -49,6 +49,35 @@ index 0000000..c1af4ca
 +  nothing proves them.
 +- No consumer-side check (`verify_event_consumer`) of `user.deleted` or of the completion in user-service: not in the brief.
 +- No real Kafka, no Docker. Whole user-service, memory and orchestrator suites were not run (only the files named).
++
++## Fix round 1
++Base: checkpoint `WS-05.14:fix1-base` (`b57b3bc8df0be93b733cce660a3ab4e1a836c061`). Head: `WS-05.14:fix1-head`.
++
++**WS-05.14-R0-CONTRACT-2: closed.** The two readiness sections contradict each other: WS-05.14 lists four safety stores, WS-12.12
++ruling 3 (and handoffs.md:282) six. The first report missed that. The section of the task that builds the producer wins.
++- `safety_events` and `contraindication_checks` are in the safety example and in `ERASURE_STORES`.
++- The other six contracts were compared with their own task's section or brief, and therapy, diagnosis, memory, personality and
++  notification also with their code: no other difference.
++- The class, "a producer test that calls only `verify_event_producer` leaves wrong store names green": the coverage guard now also
++  needs an `==` with `<contract>.example["stores"]` in the file that checks a `user.erasure.completed`. README and the four manifest
++  reasons say so. The three producers already built pass it.
++
++**RED** (helper stubbed to the old behaviour, old example): 5 failed, 122 passed, 10 xfailed: the store-name test and the four
++"must compare" cases. **GREEN:** `tests/contracts` 127 passed, 10 xfailed; ruff clean.
++**Mutations on a copy, 4 of 4 as expected:** comparison removed from the memory test: red. A safety test without the comparison: red,
++although the manifest entry is still there. The same with it: XPASS(strict), so the entry must go. `safety_events` dropped: red.
++**Regression:** `tests/solace_testing` 427 passed; user-service contract file 8; memory 062 39; personality 568; notification 899 passed, 1 skipped. No failure.
++
++- Ruling: the safety contract has WS-12.12's six stores - its section is later in the chain, and names crisis tables whose users FK is
++  RESTRICT - cost if wrong: two names removed from two places.
++- Ruling: the guard reads the source for the comparison, as it does for the call - no service is imported - cost if wrong: a comparison
++  through a variable is not seen and the test must be written with `.example["stores"]` in it.
++
++**Hand-offs**
++- WS-12.12: register six stores (ruling 3); the four-name `store_names` assert in its brief is stale. Its producer test asserts
++  `set(report.stores) == set(contract.example["stores"])`.
++- WS-11.18, 15.13, 16.13: the same assertion next to `verify_event_producer`, in the same file, or the guard stays red.
++- WS-12.15 (W5) adds the store `safety_user_risk_state`: edit the safety example and `ERASURE_STORES` in that change.
 diff --git a/services/memory_service/tests/test_mvp_062_erasure_every_store.py b/services/memory_service/tests/test_mvp_062_erasure_every_store.py
 index d8a12e0..bb50829 100644
 --- a/services/memory_service/tests/test_mvp_062_erasure_every_store.py

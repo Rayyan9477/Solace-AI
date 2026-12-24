@@ -133,6 +133,84 @@ index 0000000..1734aca
 +- No run behind a real Caddy. The hop counts come from `TRUSTED_PROXY_HOPS` (0 in dev, 1 in strict).
 +- The value is not checked to be an IP address: with trusted hops it is what Caddy appended.
 +- Sessions and consent records written before this keep the proxy's address.
+diff --git a/docs/mvp/exec-state/reports/WS-08.12-report.md b/docs/mvp/exec-state/reports/WS-08.12-report.md
+new file mode 100644
+index 0000000..99ef955
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-08.12-report.md
+@@ -0,0 +1,72 @@
++# WS-08.12: Google signs in by its verified subject; a password account is linked only by its password (MVP-102)
++
++Built after WS-08.11 in one run. Base tree of the run `fe6b27217f7481c9eb57f8f0821a3b11ac7fdda9`; before this task `e32d55a827fcd3a88f8141bda66bb42964627f28`.
++The head tree is the `WS-08.12:head` checkpoint. Held patch until W1 and W2 close.
++
++## Files
++- New `services/user-service/src/infrastructure/oauth_account_repository.py`: the protocol, both repositories, `OAuthSubjectAlreadyLinked`.
++- `services/user-service/src/oauth.py`: `resolve_google_user` replaces `_link_or_create_user`; the callback's `account_link_required` (with
++  `link_code`) and `email_not_verified`; `POST /auth/oauth/google/link`; `/exchange` and `/link` share `_take_code` and `_sign_in`.
++- `services/user-service/src/identity_wiring.py`, `src/main.py`: the store is wired also with Google off; strict without a pool does not start.
++- `services/user-service/src/infrastructure/postgres_repository.py`: `oauth_accounts` in `LATE_ROWS_SQL` (hand-off of WS-14.16).
++- `docs/api/auth.md`: the link flow, the new values and codes.
++- New tests: `services/user-service/tests/test_mvp_102_oauth_link_by_subject.py` (57 cases) and
++  `tests/realinfra/identity-auth-mfa/test_mvp_102_oauth_accounts_real_pg.py` (12); `insert_minimal_user` in that directory's `conftest.py`.
++- `services/user-service/tests/identity_testkit.py`: the in-memory store, also given to `UserService`; names for the real-infra tests.
++- Existing tests, set-up only, every assertion kept:
++  - a stand-in `pg_pool` for strict starts: `test_mvp_035_*`, `test_mvp_104_*`, `test_mvp_107_runtime_adoption.py`, `test_mvp_212_*`, `test_mvp_222_*`;
++  - the account is linked to the Google subject first: `test_mvp_104_*`, `test_mvp_212_*`, `test_mvp_214_*`, `test_mvp_215_*`, `test_oauth_endpoints.py`;
++  - `test_ws14_f2_column_updates.py` and its `_pg` twin call `_mark_email_verified`.
++- One changed expectation, named by the brief: `test_callback_links_existing_user_without_duplicate` expects `account_link_required`.
++
++## RED
++- Unit file on the old code: 55 failed, 2 passed (`an_account_left_unverified...` and `with_google_off...` held already). Mostly
++  `KeyError: 'error'` (the callback answered with a login `code` for the squatter's account) and the missing store.
++- Postgres file: first `No module named 'src.infrastructure.oauth_account_repository'`. With only the repository written: 5 failed, 7 passed. A link stored
++  during an erasure stayed (`assert (True and 1 == 0)`), a first sign-in wrote no link row, and a failing link still gave a `code`.
++
++## GREEN and regression
++| Suite | Result |
++|---|---|
++| new unit file / new Postgres file | 57 passed / 12 passed |
++| `services/user-service/tests` | 1582 passed |
++| `tests/realinfra/identity-auth-mfa` | 25 passed |
++| `tests/realinfra/accounts-roster-consent-erasure` | 161 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| `tests/build -k "lint or src_root"` | 19 passed |
++
++41 mutants on a copy, deleted since: 33 on the unit files, 8 on Postgres. 40 failed a test. The one that survived was a control that changes nothing.
++Ruff: no new finding, except N818 for `OAuthSubjectAlreadyLinked` (the brief's name).
++
++## Rulings (proposed; the six of W3-readiness.md are followed)
++1. `link` takes an optional `password_hash`, and Postgres links only while it is still the account's hash - a password change that commits between the check
++   and the insert would otherwise leave a lasting link that the old password proved - cost if wrong: one argument.
++2. An account that only has the same address gives `account_link_required` whatever its state; `/link` then refuses a blocked one with the login's 401 -
++   the brief says so, and the state is not told before the password proves the account - cost if wrong: one condition; the owner of a locked account types a
++   password for nothing.
++3. An unverified Google email is refused before the subject is looked up, also for a linked account - the real verifier does the same - cost if wrong: one line.
++4. The address is looked up and stored in the spelling of registration (`normalize_email`) - else an international domain never finds its account - so such a
++   Google account can now sign up; it needs no email - cost if wrong: one helper.
++5. After any refused `create_user`, not only `EMAIL_EXISTS`, the subject and the address are read again - the result depends on what is stored, not on the
++   error code - cost if wrong: two reads.
++6. A store that fails after the right password is 503, not 401 - the user has to know that a repeat helps, and Google was already proved - cost if wrong: one
++   status code.
++7. A first sign-in that loses its subject to another account at the same moment removes the new account and ends in `oauth_failed`; the next one works -
++   accepted ruling 3, applied to `OAuthSubjectAlreadyLinked` too - cost if wrong: one more try.
++
++## Hand-offs
++- Closes for WS-08.12: (WS-08.3) async password calls, (WS-08.9) `EmailNotVerified`, (WS-08.10) link codes and `no_store`, (WS-14.16) `FOR SHARE` and `LATE_ROWS_SQL`; and R-14-10.
++- WS-08.13, WS-08.21: `/exchange` and `/link` mint in one place, `_sign_in` in `oauth.py`.
++- WS-08.14: new log events `google_oauth_account_linked`, `google_oauth_link_required`, `google_oauth_link_refused`, `google_oauth_email_not_verified`,
++  `google_oauth_new_account_not_linked`, `google_oauth_new_account_not_removed`.
++- WS-05.16: new callback answers `account_link_required` with `link_code`, and `email_not_verified`. A stub user whose address is registered gets the first.
++- WS-14.17 and other lanes: a strict start in a test needs a `pg_pool` in `fake_runtime`.
++- WS-11.15: the diagram in `docs/API-HANDOFF.md` 2.2 does not show `/link`; it refers to `docs/api/auth.md` for the values.
++- Exit note: whoever registers a stranger's address first blocks that person's Google sign-in until password reset (WS-08.18, W4).
++
++## Not verified
++- No request to Google, no full stack, no real browser. The flows ran in process, with in-memory sessions and codes, on real Postgres as `solace_app`.
++- If the process stops between creating the account and linking it, the account stays unlinked: that address then gets `account_link_required` with a password
++  that nobody knows, until WS-08.18 or an operator removes it. The two writes are not one transaction.
++- Accounts that Google created before this change have no link row; they end the same way. I did not check whether any environment has such accounts.
++- mypy is not installed.
 diff --git a/services/user-service/src/api.py b/services/user-service/src/api.py
 index d57c343..a2ffcfa 100644
 --- a/services/user-service/src/api.py
@@ -921,10 +999,10 @@ index 3f6626e..56be480 100644
  @pytest.mark.asyncio
 diff --git a/services/user-service/tests/test_mvp_102_oauth_link_by_subject.py b/services/user-service/tests/test_mvp_102_oauth_link_by_subject.py
 new file mode 100644
-index 0000000..4cbaf2d
+index 0000000..08e9d59
 --- /dev/null
 +++ b/services/user-service/tests/test_mvp_102_oauth_link_by_subject.py
-@@ -0,0 +1,621 @@
+@@ -0,0 +1,746 @@
 +"""MVP-102: Google sign-in links by verified subject only; an email match never promotes or merges an account."""
 +from __future__ import annotations
 +
@@ -940,18 +1018,21 @@ index 0000000..4cbaf2d
 +from fastapi import FastAPI
 +from identity_testkit import (
 +    PASSWORD,
++    bearer,
 +    build_identity_app,
 +    claims,
 +    client_for,
 +    enable_google_oauth,
 +    google_round_trip,
++    google_sign_in,
 +    seed_user,
 +)
 +from runtime_fakes import fake_runtime
 +from structlog.testing import capture_logs
 +
++from solace_infrastructure.gdpr.erasure import ErasureIncomplete
 +from solace_infrastructure.runtime import StartupDependencyError
-+from src import identity_wiring
++from src import identity_wiring, main
 +from src import oauth as oauth_routes
 +from src.config import UserServiceSettings
 +from src.domain.service import CreateUserResult
@@ -1196,6 +1277,71 @@ index 0000000..4cbaf2d
 +    assert (user.status, user.email_verified) == (AccountStatus.ACTIVE, True) and await state.user_repository.count() == 1
 +
 +
++async def test_mvp_102_a_verified_account_that_stayed_pending_is_activated_at_the_next_sign_in():
++    app, state, owner = await _owner(status=AccountStatus.PENDING_VERIFICATION, verified=True)
++    await state.oauth_account_repository.link(owner.user_id, "google", "g-own")
++    async with client_for(app) as c:
++        assert set(_params(await google_round_trip(c))) == {"code"}
++    assert (await state.user_repository.get_by_id(owner.user_id)).status is AccountStatus.ACTIVE
++
++
++def _lose_the_reply(state, patch) -> None:
++    """The new account is committed, but the connection breaks before the service hears of it."""
++    save = state.user_repository.save_with_preferences
++
++    async def lost(*args: Any, **kwargs: Any) -> Any:
++        await save(*args, **kwargs)
++        raise ConnectionError("synthetic-secret")
++
++    patch.setattr(state.user_repository, "save_with_preferences", lost)
++
++
++async def test_mvp_102_a_sign_up_whose_commit_was_not_confirmed_is_finished(monkeypatch):
++    """Else the person is asked for the password of an account that they never made, and nobody knows it."""
++    app, state = build_identity_app()
++    enable_google_oauth(state, identity=_identity())
++    async with client_for(app) as c:
++        with monkeypatch.context() as outage, capture_logs() as logs:
++            _lose_the_reply(state, outage)
++            assert set(_params(await google_round_trip(c))) == {"code"}
++        assert set(_params(await google_round_trip(c))) == {"code"}
++    user = await state.user_repository.get_by_email("owner@example.com")
++    assert (user.status, user.email_verified) == (AccountStatus.ACTIVE, True) and await state.user_repository.count() == 1
++    assert await state.oauth_account_repository.get_user_id("google", "g-own") == user.user_id
++    [line] = [e for e in logs if e["event"] == "google_oauth_new_account_recovered"]
++    assert (line["log_level"], line["user_id"]) == ("warning", str(user.user_id)) and "synthetic-secret" not in repr(logs)
++
++
++async def test_mvp_102_an_unconfirmed_sign_up_that_cannot_be_linked_is_removed(monkeypatch):
++    app, state = build_identity_app()
++    enable_google_oauth(state, identity=_identity())
++    async with client_for(app) as c:
++        with monkeypatch.context() as outage:
++            _lose_the_reply(state, outage)
++            outage.setattr(state.oauth_account_repository, "link", _down)
++            assert _params(await google_round_trip(c)) == {"error": ["oauth_failed"]}
++        assert await state.user_repository.count() == 0
++        assert set(_params(await google_round_trip(c))) == {"code"}
++
++
++async def test_mvp_102_an_unconfirmed_sign_up_that_cannot_be_checked_is_logged(monkeypatch):
++    app, state = build_identity_app()
++    enable_google_oauth(state, identity=_identity())
++    read, reads = state.user_repository.get_by_email, []
++
++    async def down_after_the_first(email: str) -> Any:
++        reads.append(email)
++        return await read(email) if len(reads) == 1 else await _down()
++
++    _lose_the_reply(state, monkeypatch)
++    monkeypatch.setattr(state.user_repository, "get_by_email", down_after_the_first)
++    async with client_for(app) as c:
++        with capture_logs() as logs:
++            assert _params(await google_round_trip(c)) == {"error": ["oauth_failed"]}
++    [line] = [e for e in logs if e["event"] == "google_oauth_new_account_state_unknown"]
++    assert (line["log_level"], line["error_type"]) == ("error", "ConnectionError") and "synthetic-secret" not in repr(logs)
++
++
 +@pytest.mark.parametrize("linked", [True, False])
 +async def test_mvp_102_a_sign_up_that_another_one_overtook_takes_nothing_over(monkeypatch, linked):
 +    """Two callbacks at once, or a registration in between: only the subject decides."""
@@ -1230,6 +1376,13 @@ index 0000000..4cbaf2d
 +        assert (await _link(c, await _link_code(c))).status_code == 200
 +    user = await state.user_repository.get_by_id(owner.user_id)
 +    assert (user.status, user.email_verified) == (AccountStatus.ACTIVE, True)
++
++
++async def test_mvp_102_a_pending_account_whose_address_is_verified_already_becomes_active():
++    app, state, owner = await _owner(status=AccountStatus.PENDING_VERIFICATION, verified=True)
++    async with client_for(app) as c:
++        assert (await _link(c, await _link_code(c))).status_code == 200
++    assert (await state.user_repository.get_by_id(owner.user_id)).status is AccountStatus.ACTIVE
 +
 +
 +@pytest.mark.parametrize("first", ["right", "wrong"])
@@ -1489,13 +1642,63 @@ index 0000000..4cbaf2d
 +    assert await repo.get_user_id("google", "g-1") is None and await repo.get_user_id("google", "g-3") == other
 +
 +
++async def _delete_account(client: httpx.AsyncClient) -> httpx.Response:
++    """Sign in with Google, which is all that such a user can do, and delete the account."""
++    headers = bearer((await google_sign_in(client)).json()["access_token"])
++    reauth = await client.post("/api/v1/auth/reauth", json={"purpose": "account_delete"}, headers=headers)
++    return await client.request("DELETE", "/api/v1/users/me",
++                                headers={**headers, "X-Reauth-Token": reauth.json()["reauth_token"]})
++
++
++@pytest.mark.parametrize("step", ["store", "users_row"])
++async def test_mvp_102_a_deletion_that_failed_leaves_the_google_sign_in_so_it_can_be_repeated(monkeypatch, step):
++    """The account is still live, and its owner has no other way in."""
++    app, state = build_identity_app()
++    enable_google_oauth(state, identity=_identity())
++    async with client_for(app) as c:
++        with monkeypatch.context() as outage:
++            if step == "store":
++                outage.setattr(state.user_service, "_erase_events", _down)
++            else:
++                outage.setattr(state.user_repository, "anonymize", _down)
++            assert _error(await _delete_account(c)) == (503, "ERASURE_INCOMPLETE")
++        state.user_service._user_data_erasure = None  # it holds the failing store
++        owner = await state.oauth_account_repository.get_user_id("google", "g-own")
++        assert owner is not None and await state.user_repository.get_by_id(owner) is not None
++        assert (await _delete_account(c)).status_code == 202
++    assert await state.oauth_account_repository.get_user_id("google", "g-own") is None
++    assert await state.user_repository.get_by_id(owner) is None
++
++
++async def test_mvp_102_a_link_that_outlives_a_local_deletion_is_logged_and_does_not_change_the_answer(monkeypatch):
++    app, state = build_identity_app()
++    enable_google_oauth(state, identity=_identity())
++    monkeypatch.setattr(state.oauth_account_repository, "delete_for_user", _down)
++    async with client_for(app) as c:
++        with capture_logs() as logs:
++            assert (await _delete_account(c)).status_code == 202
++    [line] = [e for e in logs if e["event"] == "erased_account_links_not_removed"]
++    assert (line["log_level"], line["error_type"]) == ("error", "ConnectionError") and "synthetic-secret" not in repr(logs)
++
++
++async def test_mvp_102_the_service_keeps_the_links_while_an_erasure_is_not_finished():
++    """The wiring of ``main``: without a database every other store fails here."""
++    state = await main.build_user_service_state(fake_runtime(redis=None), FastAPI())
++    owner = uuid4()
++    await state.oauth_account_repository.link(owner, "google", "g-own")
++    with pytest.raises(ErasureIncomplete) as failed:
++        await state.user_service._get_user_data_erasure().erase(str(owner))
++    assert "oauth_accounts" in failed.value.report.deleted
++    assert await state.oauth_account_repository.get_user_id("google", "g-own") == owner
++
++
 +async def test_mvp_102_a_deleted_account_leaves_no_link_so_its_owner_can_start_again():
 +    app, state = build_identity_app()
 +    enable_google_oauth(state, identity=_identity())
 +    async with client_for(app) as c:
 +        await google_round_trip(c)
 +        first = await state.oauth_account_repository.get_user_id("google", "g-own")
-+        assert (await state.user_service.delete_user(first)).success
++        assert (await _delete_account(c)).status_code == 202
 +        assert await state.oauth_account_repository.get_user_id("google", "g-own") is None
 +        assert set(_params(await google_round_trip(c))) == {"code"}
 +    assert await state.oauth_account_repository.get_user_id("google", "g-own") not in (None, first)
@@ -2014,10 +2217,10 @@ index ffc95c9..c87ec5d 100644
 +    return insert
 diff --git a/tests/realinfra/identity-auth-mfa/test_mvp_102_oauth_accounts_real_pg.py b/tests/realinfra/identity-auth-mfa/test_mvp_102_oauth_accounts_real_pg.py
 new file mode 100644
-index 0000000..a38ec5d
+index 0000000..8036f60
 --- /dev/null
 +++ b/tests/realinfra/identity-auth-mfa/test_mvp_102_oauth_accounts_real_pg.py
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,276 @@
 +"""tests/realinfra/identity-auth-mfa/test_mvp_102_oauth_accounts_real_pg.py
 +MVP-102 on the migrated schema as solace_app: link rows round-trip, a subject cannot move users, no email is stored."""
 +from __future__ import annotations
@@ -2025,7 +2228,7 @@ index 0000000..a38ec5d
 +import asyncio
 +from collections import Counter
 +from urllib.parse import parse_qs, urlsplit
-+from uuid import uuid4
++from uuid import UUID, uuid4
 +
 +import asyncpg
 +import pytest
@@ -2034,6 +2237,7 @@ index 0000000..a38ec5d
 +    PASSWORD,
 +    EntityNotFoundError,
 +    GoogleIdentity,
++    LinksErasedWithAccount,
 +    OAuthSubjectAlreadyLinked,
 +    PostgresAccountTokenRepository,
 +    PostgresErasureRequestRepository,
@@ -2181,14 +2385,26 @@ index 0000000..a38ec5d
 +# --- The sign-in on Postgres ---
 +
 +
-+def _pg_app():
++class _Plane:
++    """The event plane; ``down`` fails the last step of an erasure."""
++
++    down = False
++
++    async def publish(self, event, *, conn=None) -> None:
++        if self.down:
++            raise ConnectionError("synthetic")
++
++
++def _pg_app(**service):
 +    """The identity app whose accounts live in Postgres; nobody is authenticated when they are written."""
 +    app, state = build_identity_app()
 +    users, prefs, accounts = PostgresUserRepository(), PostgresUserPreferencesRepository(), PostgresOAuthAccountRepository()
 +    state.user_repository, state.oauth_account_repository = users, accounts
 +    state.user_service = type(state.user_service)(
 +        user_repository=users, preferences_repository=prefs, password_service=state.password_service,
-+        account_token_repository=PostgresAccountTokenRepository(), oauth_account_repository=accounts)
++        account_token_repository=PostgresAccountTokenRepository(),
++        oauth_account_repository=LinksErasedWithAccount(),  # as in ``main``
++        erasure_request_repository=PostgresErasureRequestRepository(), event_plane=_Plane(), **service)
 +    identity = GoogleIdentity(f"g-{uuid4()}", f"pat-{uuid4().hex[:12]}@example.com", True)
 +    enable_google_oauth(state, identity=identity)
 +    return app, state, identity
@@ -2205,6 +2421,45 @@ index 0000000..a38ec5d
 +        assert (await state.user_service.delete_user(user.user_id)).success
 +        assert await _links(su, user.user_id) == 0
 +        assert claims((await google_sign_in(c)).json()["access_token"])["sub"] != first["sub"]
++
++
++async def test_mvp_102_a_failed_deletion_keeps_the_only_way_in_until_a_repeated_one_ends_it(pg_migrated, su):
++    async def erase_events(user_id) -> int:
++        if stores_down:
++            raise ConnectionError("synthetic")
++        return 0
++
++    stores_down = True
++    app, state, _identity = _pg_app(erase_events=erase_events)
++    plane = state.user_service._event_plane
++    async with client_for(app) as c:
++        user_id = UUID(claims((await google_sign_in(c)).json()["access_token"])["sub"])
++        for stores_down, plane.down in ((True, False), (False, True)):  # a store, then the last transaction
++            assert not (await state.user_service.delete_user(user_id)).success
++            assert claims((await google_sign_in(c)).json()["access_token"])["sub"] == str(user_id)
++            assert await _links(su, user_id) == 1
++        plane.down = False
++        assert (await state.user_service.delete_user(user_id)).success
++    assert await _links(su, user_id) == 0
++    stores = await su.fetchval("SELECT local_stores ->> 'oauth_accounts' FROM erasure_requests WHERE user_id = $1", user_id)
++    assert stores == "1"
++
++
++async def test_mvp_102_a_sign_up_whose_commit_was_not_confirmed_is_finished(pg_migrated, su, monkeypatch):
++    app, state, identity = _pg_app()
++    save = state.user_repository.save_with_preferences
++
++    async def lost(*args, **kwargs):
++        await save(*args, **kwargs)
++        raise ConnectionError("synthetic")
++
++    async with client_for(app) as c:
++        with monkeypatch.context() as outage:
++            outage.setattr(state.user_repository, "save_with_preferences", lost)
++            first = claims((await google_sign_in(c)).json()["access_token"])
++        assert claims((await google_sign_in(c)).json()["access_token"])["sub"] == first["sub"]
++    user = await state.user_repository.get_by_email(identity.email)
++    assert (str(user.user_id), user.status.value, await _links(su, user.user_id)) == (first["sub"], "active", 1)
 +
 +
 +async def test_mvp_102_a_first_sign_in_that_cannot_link_leaves_no_row(pg_migrated, su, monkeypatch):

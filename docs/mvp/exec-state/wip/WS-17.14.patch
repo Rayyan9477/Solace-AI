@@ -243,10 +243,10 @@ index 5361517..5e86b34 100644
  @pytest.mark.parametrize("path,extra", [
 diff --git a/services/memory_service/tests/test_mvp_091_memory_phi_audit.py b/services/memory_service/tests/test_mvp_091_memory_phi_audit.py
 new file mode 100644
-index 0000000..7ec6c54
+index 0000000..63fde19
 --- /dev/null
 +++ b/services/memory_service/tests/test_mvp_091_memory_phi_audit.py
-@@ -0,0 +1,252 @@
+@@ -0,0 +1,259 @@
 +"""Supports MVP-091: memory PHI reads and writes are audited (WS-17.14)."""
 +from __future__ import annotations
 +
@@ -473,6 +473,13 @@ index 0000000..7ec6c54
 +    assert _who_whose_how(rows) == ("user", user_id, user_id, AuditOutcome.FAILURE)
 +
 +
++def test_supports_mvp_091_a_path_names_the_patient_before_the_handler_runs(memory_api, rows) -> None:
++    caller, patient = str(uuid4()), str(uuid4())
++    response = memory_api(caller).get(f"{BASE}/profile/{patient}", params={"session_limit": 0})
++    assert response.status_code == 422
++    assert _who_whose_how(rows) == ("user", caller, patient, AuditOutcome.FAILURE)
++
++
 +async def test_supports_mvp_091_no_row_takes_the_subject_of_an_earlier_request(token_client, rows) -> None:
 +    """All requests of this client run in one task, so what one leaves behind the next one would see."""
 +    first, second, third = str(uuid4()), str(uuid4()), str(uuid4())
@@ -591,10 +598,10 @@ index 83063e4..6388d15 100644
      assert [record.metadata.get("role") for record in records] == ["user", None]
  
 diff --git a/tests/realinfra/memory-service/test_mvp_120_clinician_scope_pg.py b/tests/realinfra/memory-service/test_mvp_120_clinician_scope_pg.py
-index 8bda525..aee2306 100644
+index 8bda525..2c4890c 100644
 --- a/tests/realinfra/memory-service/test_mvp_120_clinician_scope_pg.py
 +++ b/tests/realinfra/memory-service/test_mvp_120_clinician_scope_pg.py
-@@ -102,6 +102,24 @@ async def test_mvp_120_an_assigned_clinician_stores_and_reads_the_patients_memor
+@@ -102,6 +102,25 @@ async def test_mvp_120_an_assigned_clinician_stores_and_reads_the_patients_memor
      assert (own.status_code, own.json()["records"]) == (200, [])
  
  
@@ -610,9 +617,10 @@ index 8bda525..aee2306 100644
 +    for caller, role in ((clinician, "clinician"), (patient, "user")):
 +        stored = await call(caller, role, "POST", "/store", note)
 +        assert stored.status_code == 201, stored.text
-+    rows = await superuser_conn.fetch(
-+        "SELECT record_metadata FROM memory_records WHERE user_id = $1 ORDER BY created_at", patient)
-+    assert [row["record_metadata"] for row in rows] == [{"seen": 1}, {"seen": 1, "role": "user"}]
++    service._forget_user(patient)  # what follows has to come from Postgres
++    read = await call(patient, "user", "POST", "/retrieve", {"user_id": str(patient), "tiers": ["tier_3_session"]})
++    kept = sorted((record["metadata"] for record in read.json()["records"]), key=len)
++    assert kept == [{"seen": 1}, {"seen": 1, "role": "user"}]
 +    assert (await call(patient, "user", "POST", "/session/message", message)).status_code == 201
 +
 +

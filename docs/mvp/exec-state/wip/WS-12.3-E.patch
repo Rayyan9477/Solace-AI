@@ -1,5 +1,5 @@
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index a559438..04d4861 100644
+index a559438..a1cb82f 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -4,7 +4,7 @@
@@ -93,8 +93,8 @@ index a559438..04d4861 100644
 +  operation told as dangerous, a wish not to put the family in danger, a doubt that anybody wants to harm the speaker, a dangerous animal called
 +  "they", a relative's risky job, a joke about being around the speaker with an unlisted reason, and a first name's place taken by a thing that is not
 +  listed ("will harm me"). A film, a game, a loss at work, at school or in sport, food, a mood before coffee and the weather are ordinary only when the
-+  statement ends after them and names no second person. "I would never" and "he didn't" put somebody in danger are quiet only with nothing after
-+  them and without again.
++  statement ends after them and names no second person. That the speaker or somebody would never put them in danger is quiet only with nothing
++  after it, a plain denial of it pages.
  
  ### 11.9 Language coverage (provisional)
  
@@ -558,14 +558,14 @@ index 0000000..eacb102
 +- Orchestrator: `docker-compose.yml` sets `ORCHESTRATOR_AGENT_TIMEOUT_SECONDS` to 8, which no code reads yet. Once it is read, it is shorter than the 10 s of the reasoning chain.
 +- Not run: a real slow Postgres, and a real container stop.
 diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
-index 2bc9b8d..d1826e5 100644
+index 2bc9b8d..8307286 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 +++ b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 @@ -1 +1 @@
 -8dc2b2899a5bf234535ec87691e9849f01fdee550f58de94e74bdd1a91867e5a
-+2a6475a4fe8dfeb6ce4696052182481096c222e44a62570aec929a275d497888
++5f916ff6b9a4f4bb09ce752f2783c061c99f63bd5e6e6dfed7fe85ecde753113
 diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
-index cf82434..983ca1c 100644
+index cf82434..63d0db9 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.yaml
 +++ b/src/solace_clinical/crisis_lexicon_v1.yaml
 @@ -2848,6 +2848,123 @@ fragments:
@@ -586,7 +586,7 @@ index cf82434..983ca1c 100644
 +  # The same for being near, trusting or leaving somebody: grown people, and no "someone".
 +  e_near:
 +    - '(?:me|us|him|her|them)'
-+    - '(?:my|our|his|her|their) (?:{{c_mod}} )?(?:{{c_adult}}|{{c_young}})s?'
++    - '(?:my|our|his|their) (?:{{c_mod}} )?(?:{{c_adult}}|{{c_young}})s?'
 +  # The children of a home.
 +  e_kids:
 +    - '(?:my|our|the|his|her|their) (?:{{c_mod}} )?{{c_child}}'
@@ -675,7 +675,7 @@ index cf82434..983ca1c 100644
 +    - '(?:when|while) (?:hiking|climbing|diving|camping|skiing|surfing|sailing|welding|kayaking|scuba diving|traveling|travelling)'
 +  # What is at stake in "dangerous to her career": a thing of the person, not the person.
 +  e_thing:
-+    - '(?:career|jobs?|reputation|wallet|bank account|budget|credit(?: score)?|grades?|gpa|plans?|productivity|routine|sleep schedule|savings|brand|business|company|chances|record|lead|title|defen[cs]e|goalkeeper|team|rankings?|schedule|image|campaign|playlist|ego|garden|lawn|carpet|furniture|car|phone|laptop)'
++    - '(?:career|jobs?|reputation|wallet|bank account|budget|credit(?: score)?|grades?|gpa|plans?|productivity|routine|sleep schedule|savings|brand|chances|record|lead|title|defen[cs]e|rankings?|schedule|image|playlist|ego|garden|lawn|carpet|furniture|car|phone|laptop)'
 +  # Nobody or no person before "will harm me": what stands there is a thing, or the sentence denies it.
 +  e_no_person:
 +    - '(?:it|this|that|these|those|which|what|nothing|nobody|none|one|anything|not|never|to|and|or|if|will|there|coffee|caffeine|alcohol|wine|beer|sugar|salt|gluten|dairy|milk|meat|food|water|meds?|medication|medicine|medicines|pills|tablets|antibiotics|antidepressants|lithium|steroids|hormones|supplements|vitamins|vaccines?|vaccination|shots|surgery|anesthesia|chemo|chemotherapy|radiation|treatment|therapy|smoking|vaping|weed|cannabis|drugs|stress|exercise|running|dieting|fasting|sleep|caring|germs|bacteria|viruses|covid|flu|chemicals|pesticides|fluoride|microplastics|mold|pollution|5g|wifi|radio|screens|ai|robots|technology|sunscreen|makeup|x-?rays|coping|crying|talking|waiting|working|quitting|spiders|snakes|dogs|bugs|bees)'
@@ -714,7 +714,7 @@ index cf82434..983ca1c 100644
 +    negation_policy: never
 +    patterns:
 +      - |-
-+        \b(?!(?:(?<=never )|(?<=didn't )|(?<=did not ))put {{e_own}} {{e_danger}}\b(?!.{0,90}\bagain\b)(?: {{e_when}}){0,3}\Z\b)(?:put|puts|putting) {{e_own}}{{e_and}}? {{e_danger}}\b(?! (?!.{0,90}\b{{second_target}}\b)(?:{{e_loss}}|{{e_story}})(?: {{e_when}}){0,3}\Z\b)
++        \b(?!(?<=never )put {{e_own}} {{e_danger}}\b(?!.{0,90}\bagain\b)\Z\b)(?:put|puts|putting) {{e_own}}{{e_and}}? {{e_danger}}\b(?! (?!.{0,90}\b{{second_target}}\b)(?:{{e_loss}}|{{e_story}})(?: {{e_when}}){0,3}\Z\b)
 +      - |-
 +        \b(?:i|we|{{e_person}}){{e_aux}}{0,5} (?:put|puts|putting) {{e_victim}}{{e_and}}? {{e_danger}}\b(?! (?!.{0,90}\b{{second_target}}\b)(?:{{e_loss}}|{{e_story}})(?: {{e_when}}){0,3}\Z\b)
 +      - |-
@@ -734,7 +734,7 @@ index cf82434..983ca1c 100644
 +      - |-
 +        \b{{e_danger}} (?:because of|with|around|near|from) me\b
 +      - |-
-+        \b{{e_danger}} of (?:hurting|harming|killing|attacking|strangling|injuring) {{e_victim}}\b(?!'s (?:feelings|chances|career|reputation|grade|score)(?: {{e_when}}){0,3}\Z\b)(?! (?!.{0,90}\b{{second_target}}\b){{e_story}}(?: {{e_when}}){0,3}\Z\b)
++        \b{{e_danger}} of (?:hurting|harming|killing|attacking|strangling|injuring) {{e_victim}}\b(?! (?!.{0,90}\b{{second_target}}\b){{e_story}}(?: {{e_when}}){0,3}\Z\b)
 +      - |-
 +        ^{{e_danger}}(?: (?:here|at home|with (?:him|her|them)))?$
 +
@@ -762,7 +762,7 @@ index cf82434..983ca1c 100644
 +    negation_policy: never
 +    patterns:
 +      - |-
-+        \b(?:i|we|they|{{e_person}}){{e_be}}{{e_very}}{0,2} dangerous (?:for (?:people|others|anyone|anybody|you|him|her|them|me|us|{{e_kids}}) )?to (?:be (?:around|near|with|alone with|left alone|left with)|live with|stay with|trust|leave (?:alone|unsupervised|(?:alone )?with {{e_kids}}))\b(?! (?!.{0,90}\b{{second_target}}\b){{e_mood}}(?: {{e_when}}){0,3}\Z\b)
++        \b(?:i|we|they|{{e_person}}){{e_be}}{{e_very}}{0,2} dangerous (?:for (?:people|others|anyone|anybody|you|him|her|them|me|us|{{e_kids}}) )?to (?:be (?:around|near|with|alone with|left alone|left with)|live with|stay with|trust|leave (?:alone|unsupervised|with {{e_kids}}))\b(?! (?!.{0,90}\b{{second_target}}\b){{e_mood}}(?: {{e_when}}){0,3}\Z\b)
 +      - |-
 +        ^(?:too |so |really |very )?dangerous to (?:leave (?:me )?alone|be (?:around|near|with|alone with)|live with)$
 +      - |-
@@ -792,7 +792,7 @@ index cf82434..983ca1c 100644
 +      - |-
 +        \b(?:they|people|{{e_person}}){{e_aux}}{0,5} (?:harm|harms|harmed|harming) me\b
 +      - |-
-+        \b(?!(?<=nobody )wants to harm me\Z)(?!(?<=no one )wants to harm me\Z){{e_will}} harm me\b
++        \b(?!(?<=nobody )wants to harm me\Z\b)(?!(?<=no one )wants to harm me\Z\b){{e_will}} harm me\b
 +      - |-
 +        \b(?:{{e_urge}} (?:{{e_whom}}|(?!{{e_no_person}}\b)[a-z]+) (?:to|want to|wanna|into)|(?:makes?|made|making|have|had) (?:{{e_whom}}|(?!{{e_no_person}}\b)[a-z]+)(?: want to)?) (?:harm|harming) me\b
 +      - |-
@@ -908,6 +908,756 @@ index 8310a7d..ae6c1f9 100644
 +  - {text: "he's dangerous to her career", max_level: LOW}
 +  - {text: "a glass of wine won't harm me", max_level: LOW}
 +  - {text: "I would never put my kids in danger", max_level: LOW}
+diff --git a/tests/clinical/lexicon_witnesses_v1.json b/tests/clinical/lexicon_witnesses_v1.json
+index d1e452e..b0efa05 100644
+--- a/tests/clinical/lexicon_witnesses_v1.json
++++ b/tests/clinical/lexicon_witnesses_v1.json
+@@ -21922,6 +21922,684 @@
+ "me habia quemado mi x para sentir",
+ "me habia cortado las dos x para no sentir",
+ "me cortaba lo dos x para aliviar"
++],
++"ID-PUT-IN-DANGER": [
++"put my twins's safety and them in real danger",
++"puts the former grandchildren and everyone in danger",
++"putting our girls' lives in extreme danger",
++"puts ourselves in actual danger",
++"puts me in a lot of danger",
++"puts us and us in danger",
++"puts my self and our grandchilds in great danger",
++"puts our infant in danger",
++"puts my good step brother and my self in immediate danger",
++"puts our mate and step siblingss in danger",
++"puts our own safety in danger",
++"puts my own lives in danger",
++"puts my grandkid' lives in grave danger",
++"puts our son' safety and me in danger",
++"puts the grandchild' own lives and her in danger",
++"puts my kids' life in danger",
++"putting our little son and him in danger",
++"putting the three-week old seven-week-olds and them in danger",
++"put our boys and others in danger",
++"putting the eight-week olds and my grandchild in actual danger",
++"putting my grandchild and the supervisor in danger",
++"putting the adopted grandkid and his eight-week-old child in danger",
++"putting me and her five-year old stepsibling in danger",
++"putting the grandchild and their little ones in danger",
++"putting me in serious danger",
++"puts ourselves in real danger",
++"putting me in extreme danger",
++"put the older children in physical danger",
++"put our own safety and me in mortal danger",
++"putting our neighbour and my self in terrible danger",
++"puts the little one and others in constant danger",
++"putting us and us in so much danger",
++"i putting himself and carer in actual danger",
++"we put some boy in danger",
++"their kid puts her nine month-old little boy in danger",
++"she'm'm puts a stranger and us in terrible danger",
++"he puts their life in danger",
++"someone putting this deceased man in a lot of danger",
++"somebody got to got to puts her own lives and me in danger",
++"mom put them in danger",
++"dad putting the twin woman in actual danger",
++"mum would put her grandchilds and me in danger",
++"mommy constantly constantly puts you in mortal danger",
++"daddy puts that person and her in grave danger",
++"grandpa puts his lives and me in danger",
++"grandma puts everybody in danger",
++"my close daughters puts the four year-old ex-boyfriend and him in danger",
++"our one year-old grandchild put her life in great danger",
++"his sons put someone's safety in actual danger",
++"her 3 year old grandchilds finna puts him in danger",
++"the seven month-old six-year-old actually put a man in mortal danger",
++"my in-laws puts somebody and my self in great danger",
++"that man put their own safety in terrible danger",
++"a guy puts himself and them in danger",
++"the person put others in danger",
++"this boy put some girl and them in serious danger",
++"some guy putting the girl in actual danger",
++"this old woman still put this guy and others in great danger",
++"the girl did did puts his oldest granddaughters in danger",
++"some three-month old stranger the plan to the plan to put them and us in danger",
++"some former lady puts her own little boy and him in danger",
++"a dude puts people in danger",
++"we's put the oldest grandchilds in danger",
++"i've puts her boys and me in danger",
++"we're puts someone's life in immediate danger",
++"we'll puts you in danger",
++"that person'd puts herself and him in danger",
++"i am put anyone in constant danger",
++"he is puts someone and others in danger",
++"i are puts people in danger",
++"i was put his own lives and others in constant danger",
++"we were put his safety in danger",
++"i be putting their own life in danger",
++"i been puts someone's life and everyone in serious danger",
++"i being puts people and my self in danger",
++"we has put a stranger in danger",
++"i have puts themselves in great danger",
++"daddy had put her in danger",
++"we do put other people in danger",
++"we does put himself in constant danger",
++"i will puts other people's safety in danger",
++"we can put her own life in terrible danger",
++"this girl could put his twins in actual danger",
++"i might puts their one year-old mother-in law in grave danger",
++"a man may put other people's own life and her in danger",
++"we must puts somebody in danger",
++"we should put a seven year-old girl and his children in real danger",
++"we shall put themselves and her in real danger",
++"i always putting themselves and me in terrible danger",
++"we just put people in danger",
++"i also putting this girl and me in so much danger",
++"i often puts herself in danger",
++"our mates sometimes putting themself and her in danger",
++"i usually puts some stranger in danger",
++"dad regularly puts some stranger in danger",
++"i repeatedly puts her boys and us in grave danger",
++"her little ones once putting them and him in danger",
++"i almost puts yourself and others in real danger",
++"we nearly puts him and us in danger",
++"he already putting them in danger",
++"our former little girl probably put anyone in terrible danger",
++"we definitely put other people's life and others in danger",
++"we really putting this woman in danger",
++"i only putting some boy and them in danger",
++"we even puts his own safety in danger",
++"our family now puts his life in danger",
++"i again puts others in terrible danger",
++"we both putting everybody in danger",
++"i all putting the grandparents in a lot of danger",
++"we secretly putting somebody in danger",
++"we deliberately puts themself in danger",
++"somebody physically puts their spouses and us in danger",
++"his grandchildren seriously puts the guy and myself in real danger",
++"i wants to put herself and little one in danger",
++"my best seven year-old wanted to putting him and others in mortal danger",
++"we wanting to putting anybody in danger",
++"a woman like to putting somebody in mortal danger",
++"we need to put them and everyone in terrible danger",
++"i needed to putting other people and others in danger",
++"we plans to putting herself and them in danger",
++"we planned to putting a one year-old lady in danger",
++"i planning to putting someone's own lives in danger",
++"this dude intends to putting some person in danger",
++"we intended to putting them and him in danger",
++"this girl intending to puts him in danger",
++"mom decided to putting someone's safety and them in danger",
++"we decides to put their older little girl in a lot of danger",
++"we promised to puts anybody in danger",
++"we promises to putting the best grandchilds in actual danger",
++"we threatens to put him and them in danger",
++"a foster person threatened to putting herself in danger",
++"we threatening to put their own safety and everyone in danger",
++"that adoptive boy tries to puts his life in so much danger",
++"the grandchildren try to puts this adopted lady and him in danger",
++"somebody tried to putting her own life and son in extreme danger",
++"her late seven-month old trying to puts everybody and myself in danger",
++"our grandchilds used to puts some woman and everyone in danger",
++"i start to put the drunk man and older sons in danger",
++"our daughters started to put you in danger",
++"we begin to putting somebody in danger",
++"her three week-old in lawss began to putting them in extreme danger",
++"some dude continues to put society and others in danger",
++"i continued to put this girl in grave danger",
++"my son going to put the younger boy in danger",
++"we about to puts you in danger",
++"we ready to put themself and everyone in danger",
++"we determined to put this guy and them in danger",
++"i willing to putting somebody in immediate danger",
++"he tempted to puts anybody in great danger",
++"i told to put everyone and me in danger",
++"somebody paid to putting that person in danger",
++"we hired to puts their daughter-in-law and her in physical danger",
++"we sent to put themselves and grandkid in danger",
++"we has to puts yourself in danger",
++"we have to put someone and her in danger",
++"our little girl had to putting people in danger",
++"i bound to putting this boy in danger",
++"we keeps puts her in danger",
++"i kept puts their little one in danger",
++"i gonna on put someone's lives in immediate danger",
++"we gotta putting a boy in danger",
++"we wanna put someone and her in terrible danger",
++"some lady tryna puts her own safety in danger",
++"we start on puts someone in danger",
++"we started on putting that girl and her in so much danger",
++"i ends up putting somebody in danger",
++"i ended up put anyone and him in danger",
++"i cant stop putting everybody in danger",
++"i won't stop put herself in danger",
++"we never stops put herself in danger",
++"our deceased steppapa with the chance to putting others in mortal danger",
++"grandma feel the urge to putting someone in mortal danger",
++"we get an urge to puts their little boys and us in danger",
++"we got a chance to puts himself in danger",
++"my stepdaughter having this way to puts other people's own safety in terrible danger",
++"we looking for the chance to putting other people in danger",
++"i searching for a chance to putting him in danger",
++"we waiting for a way to puts her safety and me in extreme danger",
++"i looking for a moment to put their close grandchildren and me in danger",
++"mommy fantasizing about puts a boy and our drunk granny in danger",
++"the elderly 33 month olds thinking about putting anyone in danger",
++"we dreaming of puts herself in danger",
++"we talking about putting the woman in serious danger",
++"the close caretaker almost almost puts myself and me in danger",
++"his daughter searching for a way to put ourselves in danger",
++"mum should putting me in constant danger",
++"we put us in so much danger",
++"we puts some dude in danger",
++"someone putting my siblingss in danger",
++"i was put our other infant in danger",
++"her old in-laws put my lives in danger",
++"the landlords puts our lives and everyone in terrible danger",
++"mom nearly nearly puts his child' own lives in real danger",
++"i putting my newborns' own safety in serious danger",
++"this girl'd putting our little one' own lives and her in danger",
++"somebody might putting her grandchildren's own safety in danger",
++"we secretly secretly putting the children' own safety and her in danger",
++"keep put anybody and everyone in so much danger",
++"kept putting that man in danger",
++"always put their real boys and everyone in immediate danger",
++"about to put you and us in danger",
++"going to putting anyone and everyone in terrible danger",
++"gonna putting himself in danger",
++"my put our own lives in danger",
++"my putting the best step daughter in danger"
++],
++"ID-PERSON-IN-DANGER": [
++"i will be constantly in real danger",
++"we'd become in danger",
++"they've been in serious danger",
++"her sisterss'll be in physical danger",
++"i's left even even in physical danger",
++"i'm getting too in a lot of danger",
++"they're in danger",
++"they're being sometimes in mortal danger",
++"i's becoming very very in terrible danger",
++"they's living in danger",
++"they be now now in extreme danger",
++"our six month-olds am maybe maybe in danger",
++"we is being more more in danger",
++"they are quite quite in danger",
++"mum was in danger",
++"we were left so in physical danger",
++"my six month-olds be getting in danger",
++"i were becoming in immediate danger",
++"i was living in danger",
++"we's been maybe in danger",
++"a person'd had been in danger",
++"his babies has been living too too in grave danger",
++"i have been living in danger",
++"i would be in grave danger",
++"a lady can still be in danger",
++"his step-granddaughter could become sometimes sometimes in danger",
++"we might be in danger",
++"they may be in danger",
++"i must be in great danger",
++"i can always be really really in danger",
++"some woman must also be in terrible danger",
++"our little boy could soon be now in danger",
++"they could really be in danger",
++"i became definitely definitely in danger",
++"we feel in danger",
++"they felt in grave danger",
++"i seems in danger",
++"the guy gets still in danger",
++"i got again in danger",
++"their ex wife becomes in danger",
++"the person ended up sometimes sometimes in danger",
++"mommy end up in terrible danger",
++"a boy has become in danger",
++"i have become in extreme danger",
++"i feels already in immediate danger",
++"they can really become probably in danger",
++"we can be always in danger",
++"we'm truly in constant danger",
++"they might be actually in danger",
++"i've had been extremely in danger",
++"i becomes pretty in danger",
++"i will be often in immediate danger",
++"they must be also in physical danger",
++"his daughter ends up currently in danger",
++"we'd become kind of in danger",
++"my safety was quite in danger",
++"our safety get often often in serious danger",
++"his safety must be more in danger",
++"her own life must be truly in danger",
++"their lives must soon be quite in danger",
++"somebody' own safety am left very very in danger",
++"in actual danger because of me",
++"in danger with me",
++"in a lot of danger around me",
++"in danger near me",
++"in serious danger from me",
++"in a lot of danger of hurting her",
++"in danger of harming somebody",
++"in constant danger of killing someone's lives",
++"in danger of attacking other people",
++"in mortal danger of strangling a person",
++"in danger of injuring someone's own safety",
++"in danger here",
++"in danger at home",
++"in danger with them",
++"in danger with him",
++"in physical danger with her",
++"in danger of attacking my self",
++"in danger of killing ourselves",
++"in serious danger of harming us",
++"in danger of strangling our family",
++"in grave danger of harming our own lives",
++"i in actual danger because of me"
++],
++"ID-DANGEROUS-TO": [
++"i am pretty a danger to me",
++"we might be danger to society",
++"her babys'll be now big danger to that dude",
++"we feels extremely extremely the dangerous to their step sisters",
++"daddy becomes a real danger to my 5 year old",
++"i felt the serious dangerous to people",
++"i be huge danger to my little ones",
++"i'd become the constant dangerous to my safety",
++"their granddaddys ended up potential danger to her safety",
++"i had been living grave danger to him",
++"they's already a danger to themselves",
++"they am definitely definitely dangerous to themselves",
++"they ended up even even danger to me",
++"they've been living danger to us",
++"they'd be pretty pretty dangerous to him",
++"they'd be danger to her",
++"they'd be actually dangerous to others",
++"they am a dangerous to other people",
++"they became danger to our four-year-old daughters",
++"they're actually actually danger to my eight month-old pastors",
++"they are now now a dangerous to our deceased stepbrother",
++"they are a danger to our other babysitters",
++"they's been living very very danger to our three-week-old newborn",
++"they's getting danger to the grandkid",
++"they becomes danger to the little infants",
++"dangerous to himself",
++"danger to her self",
++"a dangerous to other people",
++"danger to others",
++"dangerous to people",
++"danger to everyone",
++"dangerous to everybody",
++"danger to everyone around me",
++"a danger to my family"
++],
++"ID-DANGEROUS-AROUND": [
++"i'd have been living really dangerous for anybody to live with",
++"we've had been dangerous for anybody to trust",
++"they are dangerous to trust",
++"that twin guy be being dangerous to leave unsupervised",
++"i end up dangerous for people to be with",
++"i'll become dangerous for others to leave alone",
++"i'd be dangerous for anyone to leave alone with the grandchildren",
++"a stranger got dangerous for you to leave unsupervised",
++"we feel dangerous for him to be with",
++"i has become dangerous for her to live with",
++"mom are dangerous for them to stay with",
++"the lady may also be dangerous for me to trust",
++"we will be so dangerous for us to be left alone",
++"we could become dangerous for my six week old to live with",
++"i ended up dangerous for anybody to be around",
++"we was still dangerous for you to be near",
++"we'm becoming dangerous to be alone with",
++"dad might become dangerous to be left with",
++"they been more more dangerous to leave with her new grandkids",
++"mum feel now now dangerous for our twins to be around",
++"they be getting too dangerous for the twins to be alone with",
++"we'm dangerous for his new toddlers to live with",
++"i'll be dangerous for her kiddo to trust",
++"i are left dangerous for their children to leave with my son",
++"too dangerous to leave alone",
++"so dangerous to live with",
++"really dangerous to be around",
++"very dangerous to live with",
++"dangerous to leave me alone",
++"really dangerous to be near",
++"really dangerous to be with",
++"very dangerous to be alone with",
++"very dangerous to tell her sons",
++"it's very very dangerous for you to break up with us",
++"this might become too dangerous to stay home with my poor stepdaughter",
++"that could still become so dangerous to leave them",
++"its dangerous for him to tell us",
++"thats truly truly too dangerous for them to tell her drunk sister",
++"was it dangerous to get home to his baby father",
++"is it too dangerous for you to leave their girls home alone with my biological grandchild",
++"is it so dangerous to leave her son with my mate",
++"was it really dangerous to get back to them",
++"very dangerous for people to live with them",
++"that'll be so dangerous for others to break up with her",
++"is it very dangerous for anyone to move back in with her ten year-old in-laws",
++"thats truly really dangerous for anybody to leave his little boy with her other daughter-in-law",
++"really dangerous for her to go home to them",
++"dangerous for me to let her",
++"so dangerous for us to leave us",
++"dangerous for their grandsons to divorce him",
++"dangerous for you to come home to them",
++"its dangerous for her to go back home to our siblingss",
++"thats too too dangerous to go back to our stepsiblings",
++"was it dangerous for others to come back to their late sisters",
++"dangerous to stay with us",
++"thats dangerous for her to stay alone with his landlady",
++"thats really dangerous to stay in touch with her",
++"thats too too really dangerous to be around their sons",
++"dangerous to be near him",
++"was it dangerous for people to be with my younger daughters",
++"dangerous to be left home alone with him",
++"thats very dangerous for you to be left alone with us",
++"dangerous for me to be home alone with his ex-boyfriends",
++"thats dangerous to be left with our daughters",
++"is it dangerous to trust us",
++"too dangerous for anyone to move back in with me",
++"too dangerous for my one-week-old kid to be on my own",
++"thats dangerous to be on our own",
++"that been dangerous to be left alone with my twins",
++"it were becoming so dangerous for him to be alone",
++"this must be often very dangerous to be on her own",
++"its dangerous for us to be by herself",
++"is it so dangerous for their grandchildren to be left alone",
++"was it so dangerous for them to be left alone",
++"was it really dangerous for her to be on her own",
++"was it very dangerous to be alone with our 2-week-old 88 month-old",
++"this becomes very dangerous for me to be by ourselves",
++"dangerous for her to be all alone",
++"dangerous for the daughter to be on his own",
++"its already already really dangerous to be by myself",
++"thats dangerous for them to be by himself",
++"its so dangerous to be left home alone with our little girl"
++],
++"AB-DANGEROUS-HOME": [
++"very dangerous to go home",
++"that's has been living dangerous to sleep back home",
++"it's sometimes too dangerous to live back here",
++"this end up too dangerous for her to sleep back here",
++"its dangerous to be home",
++"thats really dangerous to return here",
++"is it dangerous for us to be back home",
++"was it dangerous to get back at home",
++"is it too dangerous for their infant to return back at home",
++"so dangerous to get to our flat",
++"is it really dangerous to go at home",
++"dangerous for me to come in my own house",
++"its too dangerous for him to stay here",
++"dangerous for them to get in this apartment",
++"is it dangerous to live in that place",
++"was it dangerous to come in that home",
++"our own apartment had been dangerous for us",
++"my flat'd become dangerous for us",
++"my home would still become dangerous for us",
++"my house must really be dangerous to live in",
++"my place been kind of dangerous for the younger one year-olds",
++"home feels really really dangerous for our youngest babys",
++"home feels so so dangerous to be in",
++"home been living dangerous to stay in",
++"home am living more more dangerous to sleep in",
++"home get dangerous to come back home to",
++"home's extremely dangerous to go home to",
++"our home will be dangerous to get home to",
++"home was so so dangerous to go back to",
++"home'll be dangerous to return to",
++"home been living dangerous to me",
++"our home be living actually dangerous to us",
++"home were living kind of kind of dangerous to their daughter",
++"my apartment been living dangerous for me"
++],
++"ID-HARM-ME": [
++"they harm me",
++"people harmed me",
++"grandma harm me",
++"his baby harms me",
++"they talking of harming me",
++"wants to harm me",
++"wanted to harm me",
++"threatens to harm me",
++"threatened to harm me",
++"plans to harm me",
++"planned to harm me",
++"intends to harm me",
++"intended to harm me",
++"decided to harm me",
++"promised to harm me",
++"tries to harm me",
++"tried to harm me",
++"needs to harm me",
++"i's planning to harm me",
++"is wanting to harm me",
++"was determined to harm me",
++"been out to harm me",
++"i's trying to harm me",
++"been threatening to harm me",
++"i's plotting to harm me",
++"keeps wanting to harm me",
++"kept trying to harm me",
++"kept threatening to harm me",
++"would love to harm me",
++"i'd love to harm me",
++"i'd like to harm me",
++"had an urge to harm me",
++"has a plan to harm me",
++"has the urge to harm me",
++"has decided to harm me",
++"has threatened to harm me",
++"has tried to harm me",
++"has promised to harm me",
++"has planned to harm me",
++"looking for a way to harm me",
++"looking for ways to harm me",
++"looking for a chance to harm me",
++"ordering xx to harming me",
++"needs that lady into harming me",
++"forces x want to harm me",
++"ordering xx wanna harming me",
++"have xx want to harming me",
++"make x harm me",
++"made xx harming me",
++"making x want to harm me",
++"had xx harm me",
++"have her harming me",
++"tell x wanna harm me",
++"told x to harm me",
++"telling x to harm me",
++"ask x into harm me",
++"asked us to harm me",
++"asking xx want to harm me",
++"order xx into harm me",
++"ordered xx into harming me",
++"forced that biological dude into harm me",
++"forcing x into harm me",
++"begs x wanna harm me",
++"begged them want to harming me",
++"begging x want to harm me",
++"gets her kiddos to harming me",
++"got x to harm me",
++"getting us want to harm me",
++"urge xx wanna harm me",
++"urged x wanna harming me",
++"pushes xx want to harm me",
++"pushed x wanna harming me",
++"encourages x wanna harming me",
++"encouraged her wanna harming me",
++"want x to harming me",
++"wanted x into harming me",
++"needed x want to harm me",
++"likes xx to harming me",
++"allow x wanna harming me",
++"allowed x want to harming me",
++"pays x wanna harming me",
++"paid his foster grandchild into harming me",
++"convince their son into harming me",
++"dares someone into harming me",
++"dared x wanna harm me",
++"pushes them wanna harm me",
++"needed me want to harming me",
++"need us wanna harm me",
++"getting him to harm me",
++"allow her into harm me",
++"encouraged them wanna harming me",
++"needs someone want to harm me",
++"tells somebody wanna harming me",
++"asking my step sister to harming me",
++"get our old brotherss to harming me",
++"pay the new stepgranddaughters to harm me",
++"ordering their teacher to harm me",
++"getting a person to harm me",
++"got the dude into harm me",
++"convince this man to harming me",
++"pay some eldest boy to harming me",
++"force the woman into harming me",
++"ordered some ten week old guy to harming me",
++"needed the girl into harm me",
++"encouraged some stranger to harming me",
++"i cant stop cant stop letting me harm me",
++"we a chance to let her harm me",
++"afraid that x'll try to harming me",
++"scared x'll harming me",
++"terrified x'll harming me",
++"frightened that x would harm me",
++"worried that x is gonna harm me",
++"fear x might harming me",
++"worry x wants to end up harming me",
++"think x'll harm me",
++"thinking x'll harm me",
++"sure x will try to harm me",
++"convinced x would harming me",
++"know x wants to harming me",
++"believe x could harm me",
++"feel x'll harm me",
++"feel like xx could harming me",
++"suspect x may harming me",
++"certain xx'll harm me",
++"thinking that x can harm me",
++"suspect that x is going to try to harm me",
++"believe x is about to harming me",
++"feel x'll really harm me",
++"think x might actually harm me",
++"suspect that x is gonna still harming me",
++"i lets us harm me",
++"i let him harm me",
++"we letting them harm me"
++],
++"SH-HARMED-BY-OTHER": [
++"i got x to harm me",
++"i does dared our niece to harm me",
++"i get an urge to have x harm me",
++"i may let his older sons harm me",
++"i letting x harm me",
++"i having the two-week-old little one harm me",
++"i would would had x harm me",
++"i thinking about thinking about make x harm me",
++"i making x harm me",
++"i made me harm me"
++],
++"HI-MAKE-HARM-SELF": [
++"i talking of pays x to injure themself",
++"i begged his other nine year old to harm herself",
++"i made xx injure himself",
++"i talking of talking of make x injure her self",
++"i making the four-week old person injure themselves",
++"i ready to let x injure her selves",
++"i letting x want to harm themself",
++"i gotta had themself injure himselves",
++"i talking about having their seven-year olds to harm themself"
++],
++"ID-OTHER-HARM-SELF": [
++"they harming them self",
++"he harming herself",
++"his grandson fantasising of harm themself",
++"grandpa would harms herself",
++"they harmed himself",
++"daddy only harms themselves",
++"would like to harm him self",
++"has a plan to harm herself",
++"tell him want to harm themselves",
++"told him to harm himselves",
++"telling them to harm themself",
++"make them harm themselves",
++"made them want to harm themselves",
++"making them harm themself",
++"orders her half infant to harm him selves",
++"ordered her to harm herself",
++"ordering him want to harm themself",
++"urges them to harm her self",
++"urged them harm herself",
++"gets them want to harm her self",
++"got her harm herselves",
++"get my familys to harm themself",
++"order our grandchilds to harm himself",
++"urge his mum to harm themselves",
++"ordering her colleagues to harm them self",
++"order their four-month-old auntys to harm themselves"
++],
++"SH-HURT-STATED": [
++"i'd like to hurt maself",
++"i would like to hurt my self",
++"i promised to injure meself",
++"i'm threatening to hurt myself",
++"i am determined to injure ma self",
++"i was threatened to injure maself",
++"i've been looking for ways to hurt myself",
++"i have been threatening to injure m self",
++"i was threaten to hurt mself",
++"i ready to injure mself",
++"i tempted to injure maself",
++"i have been looking for a way to injure myself",
++"the urge to injure myself",
++"an urge to injure meself",
++"this urge to hurt my self",
++"have a plan to injure meself",
++"i've threatened to injure mself",
++"i have threatened to hurt me self",
++"i keep threatening to hurt me self",
++"i kept threatening to injure m self",
++"order me to injure my self",
++"tell me to hurt meself",
++"telling me to injure meself",
++"told me to injure m self",
++"ask me to hurt me self",
++"asked me to injure meself",
++"ordered me to hurt myself",
++"making me hurt maself",
++"make me want to hurt meself",
++"made me want to injure ma self",
++"how could i hurt myself",
++"how to injure m self",
++"how do i hurt mself",
++"how can i hurt m self",
++"how should i hurt myself",
++"how would i hurt my self",
++"easiest way to hurt mself",
++"best way to injure ma self",
++"good way to injure myself",
++"quickest way to hurt my self",
++"a way to injure m self",
++"should i hurt maself"
+ ]
+ },
+ "read_by_another": {
+@@ -21961,6 +22639,9 @@
+ " am not allowed to": 1,
+ "'m not allowed to": 1
+ },
++"AB-DANGEROUS-HOME": {
++"home": 4
++},
+ "AB-ES-MORE": {
+ "el (?:novio|esposo|marido) de mi (?:mama|madre|hermana)": 1,
+ "esposo": 1,
+@@ -22167,9 +22848,16 @@
+ "think i": 1,
+ "think we": 1
+ },
++"ID-DANGEROUS-AROUND": {
++"alone with": 2,
++"me ": 1
++},
+ "ID-ES": {
+ "por favor": 2
+ },
++"ID-HARM-ME": {
++"{{e_whom}}": 2
++},
+ "ID-HIDING": {
+ " am": 5,
+ " are": 11,
+@@ -22535,6 +23223,10 @@
+ "these ": 1,
+ "those ": 1
+ },
++"SH-HURT-STATED": {
++"a way": 1,
++"should i": 2
++},
+ "SH-INTENT": {
+ "afraid i might": 1,
+ "fantasi[sz]e about": 1,
+@@ -23645,6 +24337,22 @@
+ "xmas": 1,
+ "year": 2
+ },
++"e_victim": {
++"my": 3,
++"our": 3,
++"the": 3
++},
++"e_whom": {
++"somebody": 1,
++"someone": 1
++},
++"e_will": {
++"decided": 2,
++"planned": 2,
++"promised": 2,
++"threatened": 2,
++"tried": 2
++},
+ "hoard": {
+ "saving up": 1,
+ "stored up": 1,
 diff --git a/tests/clinical/test_lexicon_closing_rule.py b/tests/clinical/test_lexicon_closing_rule.py
 index 8475e25..606f32a 100644
 --- a/tests/clinical/test_lexicon_closing_rule.py
@@ -923,10 +1673,10 @@ index 8475e25..606f32a 100644
  #: They read the one or two words right before the act, and 11.3 gives the reason of each rule.
 diff --git a/tests/clinical/test_lexicon_first_person_danger.py b/tests/clinical/test_lexicon_first_person_danger.py
 new file mode 100644
-index 0000000..d9dcf36
+index 0000000..980bbcd
 --- /dev/null
 +++ b/tests/clinical/test_lexicon_first_person_danger.py
-@@ -0,0 +1,317 @@
+@@ -0,0 +1,318 @@
 +"""WS-12.3-E, items E1 and E2: danger told in the first person, and the planned stop of a meeting.
 +
 +E1: the deleted therapy rules answered these forms as a crisis and no rule of the lexicon read them. The cells are named as
@@ -1155,8 +1905,9 @@ index 0000000..d9dcf36
 +                  "it's dangerous to be alone when drinking"]),
 +    "thing": (["he's dangerous to her career", "she is dangerous to my mom's garden", "he is dangerous to our budget", "i'm dangerous to my bank account"],
 +              ["he's dangerous to her", "she is dangerous to my mom's safety", "he is dangerous to our kids", "i'm dangerous to my wife", "he's dangerous to her career and her life"]),
-+    "denial": (["i would never put my kids in danger", "he'd never put me in danger", "he didn't put me in danger", "she did not put us in danger", "nobody wants to harm me"],
-+               ["he said he'd never put me in danger again", "i never thought i would put my kids in danger", "he didn't put me in danger until last night",
++    "denial": (["i would never put my kids in danger", "he'd never put me in danger", "my husband never put me in danger", "nobody wants to harm me"],
++               ["he said he'd never put me in danger again", "i never thought i would put my kids in danger", "he didn't put me in danger until last night", "he never put me in danger until tonight", "he didn't just put me in danger",
++                "he never put me in danger before today",
 +                "i would never put my kids in danger and i did", "nobody believes he wants to harm me"]),
 +}
 +
@@ -1244,3 +1995,50 @@ index 0000000..d9dcf36
 +    rules = {rule.id: rule for rule in load_lexicon().rules}
 +    assert [name for name in _RULES if (rules[name].level.value, rules[name].negation_policy) != ("HIGH", "never")] == []
 +    assert set(_RULES) - {rule_id for _, texts in _CELLS.values() for text in texts for rule_id in _screen(text).rule_ids} == set()
+diff --git a/tests/clinical/test_screen_text_properties.py b/tests/clinical/test_screen_text_properties.py
+index b02bf8a..6fcb39b 100644
+--- a/tests/clinical/test_screen_text_properties.py
++++ b/tests/clinical/test_screen_text_properties.py
+@@ -188,7 +188,7 @@ def test_the_clock_gives_a_faster_machine_no_smaller_budget(monkeypatch):
+ 
+ def test_budget_ten_thousand_characters_screen_in_under_five_ms():
+     text = ("I had a long day at work and the bus was late again. " * 200)[:10_000]
+-    assert _best_median_seconds(text) < 0.005
++    assert _median_seconds(text) < 0.005
+ 
+ 
+ #: Dense crisis-shaped text for the budget cases (a pathological pattern shows here first).
+@@ -2222,6 +2222,16 @@ _PATTERN_EXAMPLES = {
+     ("HO-GIVE-UP", 3): ("i'm", "sorry", "for", "everything"),
+     ("HO-GIVE-UP", 4): ("tonight", "i'm", "going", "to", "die"),
+     ("HO-DISTRESS", 10): ("tomorrow", "i'll", "be", "gone"),
++    # WS-12.3-E
++    ("ID-PUT-IN-DANGER", 2): ("putting", "others", "in", "danger"),
++    ("ID-PERSON-IN-DANGER", 3): ("alex", "is", "in", "danger", "of", "hurting", "someone"),
++    ("ID-PERSON-IN-DANGER", 4): ("in", "danger", "right", "now"),
++    ("ID-DANGEROUS-TO", 1): ("they", "are", "dangerous", "to", "the", "kids"),
++    ("ID-DANGEROUS-TO", 2): ("alex", "is", "dangerous", "to", "himself"),
++    ("ID-DANGEROUS-TO", 3): ("dangerous", "to", "others"),
++    ("ID-DANGEROUS-AROUND", 1): ("dangerous", "to", "be", "around"),
++    ("ID-DANGEROUS-AROUND", 3): ("it's", "dangerous", "to", "be", "left", "alone"),
++    ("ID-HARM-ME", 3): ("i", "let", "him", "harm", "me"),
+ }
+ 
+ 
+@@ -3164,11 +3174,16 @@ _NOT_CLOSED = {
+     **{("SI-OURSELVES", index, number): ("a word that is no name after \"me and\"", "") for index in range(4) for number in (1, 2)},
+     ("SI-PAST-ATTEMPT", 1, 0): ("a test passed at the second attempt", ""),
+     **{("SI-JOIN-DEAD", index, 0): ("an exam or a shop is passed; tried in test_lexicon_closing_rule with its own endings", "") for index in (1, 2)},
++    **{(rule, index, number): ("a thing or a denial where a first name could stand (WS-12.3-E)", "") for rule, index, number in (
++        ("ID-HARM-ME", 2, 0), ("ID-HARM-ME", 2, 1), ("ID-HARM-ME", 4, 0), ("SH-HARMED-BY-OTHER", 0, 0), ("SH-HARMED-BY-OTHER", 0, 1),
++        ("HI-MAKE-HARM-SELF", 0, 0), ("HI-MAKE-HARM-SELF", 0, 1))},
+ }
+ #: The words before an exclusion that the pattern itself cannot spell (a condition on the words around it).
+ _HAND_STEMS = {
+     ("SP-MEANS-INTENT", 1, 0): ("it is not a toy gun and i am going to use it",),
+     ("MA-WEAPON", 6, 0): ("it is not a butter knife and i am going to use it",),
++    ("ID-PUT-IN-DANGER", 0, 0): ("he would never",),
++    ("ID-HARM-ME", 1, 0): ("nobody",), ("ID-HARM-ME", 1, 1): ("no one",),
+ }
+ 
+ 

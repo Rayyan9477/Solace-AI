@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-16.6-report.md b/docs/mvp/exec-state/reports/WS-16.6-report.md
 new file mode 100644
-index 0000000..d84fe50
+index 0000000..53dc34c
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-16.6-report.md
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,118 @@
 +# WS-16.6 report: CRISIS is server-side and lasts for the crisis watch; a crisis turn asks the safety question
 +
 +Covers MVP-122, MVP-123. Status: DONE_WITH_CONCERNS. **Held patch** (W2). Base tree `bd865354b404530d59f89c23900f11407395b6b9`; the head tree
@@ -72,7 +72,8 @@ index 0000000..d84fe50
 +## Hand-offs
 +
 +- **WS-12.F2 (D-06 items):** the clinician confirms the reading "both the turns and the time", in diagnosis as in the orchestrator.
-+- **WS-16.7:** a crisis in an unknown session starts no watch, as there is no session to hold it. After a CAS conflict the stored history of
++- **WS-16.7:** a crisis in a session that the store does not know starts no watch, as there is no session to hold it (a session
++  that could not be read is covered since fix round 1). After a CAS conflict the stored history of
 +  the calm turn has the reply from before the merge; the caller gets the safety question. The CAS conflict of a crisis turn is still a 500.
 +- **WS-11.10:** its `DiagnosisPhase` has no `crisis` yet, and now up to every turn of a watch returns it (its readiness section knows). The `current_phase` of a request has no effect; the `phase` of the answer is the one to show or to keep.
 +- Tick: (from WS-16.5) WS-16.6, the comment in `risk.py`.
@@ -83,6 +84,44 @@ index 0000000..d84fe50
 +- `/extract-symptoms` starts no watch: it changes no session (as before). A crisis found only there still pages.
 +- The watch belongs to one session: ending it, or starting a new one, leaves the watch behind.
 +- Clocks of two workers that differ by more than the time between two crises could order their watches wrongly.
++
++## Fix round 1
++
++Both findings are closed. Source: `src/domain/service.py` only. Tests: 8 new cases in `tests/test_mvp_123_sticky_crisis_phase.py` (60 now).
++
++- **SPEC-1.** `DiagnosisServiceSettings` refuses 0 turns together with 0 seconds, in every environment, so such a service does not start.
++  Each value alone may be 0. It is a field validator, so the error shows only that one value and not the other settings.
++- **CRITICAL-1.** A crisis turn whose store reads fail, on a worker without the session, now keeps the watch and the flags in
++  `_unread_crises`, by session and user. The next read of the session on that worker merges them with `merge_safety_flags`, before the turn begins:
++  the calm turn is in CRISIS, the watch is stored, and it ends in the phase that the stored session had.
++  - A second crisis in the outage starts the watch again and keeps the flags of both. A later watch of another worker wins.
++  - An entry never enters the session of another user, nor replaces the entry of the owner.
++  - An erasure, the end of the session, or a read that finds no session drops the entry.
++  - At most 1000 are kept. An entry that is dropped for room, or left at the stop, is logged as `diagnosis_unread_crises_lost` (error).
++
++**RED:** 7 of the 8 new cases failed on the code of round 0. Three failed on behaviour (the calm turn was in HISTORY, the watch kept the
++earlier end, the pair 0/0 was accepted), one on the missing log line and three because `_unread_crises` did not exist. The eighth (a later
++crisis of another worker wins) passed before; it guards the new merge.
++
++**Mutants** on a copy, control green: 18 of 18 are caught. One survived at first (keeping an entry although the store had answered)
++and led to one more assertion.
++
++**Regression:**
++
++@@REG@@
++
++**Proposed rulings**
++
++8. The pair 0/0 is refused in every environment, not only in strict - no test or compose file uses it, and one rule is simpler - cost if
++   wrong: a developer cannot switch the watch off.
++9. The kept crisis is per process, as in WS-10.6 - the store is down, so there is no shared place - cost if wrong: see below.
++
++**Limits that stay**
++
++- Until this worker reads the session again, other workers do not see the crisis. If the process stops first, it is lost, with an error in the log.
++- The text of the crisis message is not kept, so the stored history of the session lacks that turn (as before).
++- If an erasure ends while a crisis turn of the same user still waits for the store, an entry (ids and flag codes, no text) can stay in memory
++  until that session id is read again, the limit pushes it out or the process stops. It never brings the session back.
 diff --git a/services/diagnosis_service/src/domain/models.py b/services/diagnosis_service/src/domain/models.py
 index 3d3b040..4831937 100644
 --- a/services/diagnosis_service/src/domain/models.py
@@ -578,10 +617,10 @@ index cd326ab..5fc1110 100644
      assert result.degraded == ["reasoning_timeout"] and "reasoning_timeout" not in result.safety_flags
 diff --git a/services/diagnosis_service/tests/test_mvp_123_sticky_crisis_phase.py b/services/diagnosis_service/tests/test_mvp_123_sticky_crisis_phase.py
 new file mode 100644
-index 0000000..9b6c51b
+index 0000000..6c4d69c
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_123_sticky_crisis_phase.py
-@@ -0,0 +1,691 @@
+@@ -0,0 +1,692 @@
 +"""MVP-122 / MVP-123: a crisis turn asks the safety question, and CRISIS stays server-side for the crisis watch (D-06).
 +
 +The watch is 3 user turns and 30 minutes and ends only when both have passed, as in the orchestrator (WS-10.6). It
@@ -1216,6 +1255,7 @@ index 0000000..9b6c51b
 +    assert "Consider safety planning" in ended.recommendations and not svc._unread_crises
 +    await _crisis_in_the_outage(svc, store, uid, sid)
 +    assert (await _turn(svc, uid, sid, CALM)).phase is RAPPORT and not svc._unread_crises  # there is no such session
++    assert (await _turn(svc, uid, sid, CRISIS_TEXT)).degraded == [] and not svc._unread_crises  # the store has said so
 +
 +
 +@pytest.mark.asyncio

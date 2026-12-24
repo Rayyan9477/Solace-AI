@@ -25,10 +25,10 @@ index 438922c..cda14ad 100644
        GOOGLE_OAUTH_CLIENT_SECRET: ${GOOGLE_OAUTH_CLIENT_SECRET:-}
 diff --git a/docs/mvp/exec-state/reports/WS-14.17-report.md b/docs/mvp/exec-state/reports/WS-14.17-report.md
 new file mode 100644
-index 0000000..3f99053
+index 0000000..1090a60
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-14.17-report.md
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,99 @@
 +# WS-14.17 report: required versioned consents, the `cns` claim inputs, a revocation ends sessions, `user.consent_changed` (MVP-100)
 +
 +Status: DONE. Base tree `2bd9bbd4245e8c70ea6a91c66d09da1f5cfdfc4a` (`WS-14.17:base`). Head tree: the last `WS-14.17:head` line in `snapshots/snapshots.log`.
@@ -103,6 +103,31 @@ index 0000000..3f99053
 +- No full stack, no boot from the built image and no strict boot. The compose value was checked by the contract tests only.
 +- The revocation was tested on the in-memory identity stores; the Redis stores are covered by WS-08.4's own tests, which were not run here.
 +- `mypy` was not run.
++
++## Fix round 1
++
++Finding `WS-14.17-R0-SPEC-1` (minor): **closed in the code, with one hand-off**.
++
++- The 400 `CONSENT_VERSION_MISMATCH` now names the current version: "This is not the current version of the document. The current version is 2.0. Read that version and accept it". It is in the message because the error envelope of an edge service drops every key except `code`, `message` and `crisis`.
++- `ConsentResult.current_version` carries the value from `record_consent` to the route (`domain/service.py`, `api.py`); the fixed text left `_ERROR_MESSAGES`. The value is operator configuration that passed the `X.Y[.Z]` check, never user input. The README says so in one line.
++- Nothing in the request is echoed, and a grant without a version (default `1.0`) or with a malformed one gets the same answer.
++
++**RED** (4 failed, 44 passed): `test_mvp_100_a_stale_grant_is_refused_and_told_the_current_version` for `0.9` to `1.0`, `1.0` to `2.0`, no version to `2.0.1` and a malformed one to `2.0`; the old message named no version. The test goes through the service's real error envelope, checks that nothing was stored, and then grants with the version named in the answer. It replaces `..._refused_with_its_own_message`; its code and full-message assertions are kept with the new text.
++
++**GREEN and regression**
++
++| Suite | Result |
++|---|---|
++| `test_mvp_100_consent_gate.py` | 48 passed |
++| `services/user-service/tests` | 1389 passed |
++| `tests/realinfra/accounts-roster-consent-erasure` (`SOLACE_REQUIRE_REALINFRA=1`) | 164 passed |
++| `tests/deploy/test_env_contract.py` and `tests/bootstrap/test_service_conformance.py` | 36 passed |
++
++**Ruling proposed:** no new public route or field for the version in this task - the refusal is enough for a client to recover, and the brief names no such route - cost if wrong: one read route in the owner's task.
++
++**Hand-off** (replaces the "WS-05.16 and the client" line above): the client takes the current version from the refusal, shows the user the document of that version, and only then grants it; it must not repeat the grant by itself. The task that publishes the document texts should publish the version beside them (for example a read of `get_consent_status`: version and missing types), so that a client knows it before the first request and need not read it from a message. No task owns that today.
++
++**Not verified:** no full stack; no client was tried.
 diff --git a/services/user-service/README.md b/services/user-service/README.md
 index 3fabb57..1185fc3 100644
 --- a/services/user-service/README.md

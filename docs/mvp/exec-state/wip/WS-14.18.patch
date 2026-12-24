@@ -1,0 +1,1065 @@
+diff --git a/docs/mvp/exec-state/reports/WS-04.10-report.md b/docs/mvp/exec-state/reports/WS-04.10-report.md
+new file mode 100644
+index 0000000..dfb143d
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-04.10-report.md
+@@ -0,0 +1,71 @@
++# WS-04.10 report: audit wiring in the bootstrap, AUDIT_HMAC_KEY a required strict secret (IF-01/IF-14, supports MVP-091 and MVP-364)
++
++Base tree `4979ae1ea4efa0fd31b9591b0b1128289c77ed76`. Head tree: the `WS-04.10:head` line in `snapshots/snapshots.log`.
++Built on the held stack WS-09.7, 09.8, 04.8, 03.7+05.13, 09.9 to 09.12, 09.17, 06.11, 14.13.
++
++## What changed
++- `src/solace_infrastructure/runtime/bootstrap.py`: `_start_audit` runs when `spec.audited`, directly after the PHI codec and before the service tokens and the event plane. It calls `configure_service_audit(name, runtime.pg_pool, strict=spec_is_strict(spec))` and registers the critical readiness check `audit`. A failure stops a strict service (`StartupDependencyError("audit")`) and makes `/ready` 503 elsewhere. `required_secrets_for` adds `AUDIT_HMAC_KEY`. The numbered docstring has seven steps now.
++- **Not in the brief's file list, see ruling 1:** `docker-compose.yml`, `deploy/env/env-contract.yaml` (public dev default for `AUDIT_HMAC_KEY`), `.env.example` (rendered, one comment), `src/solace_security/production_guards.py` (that default and the usual placeholder words are refused in strict).
++- New test: `tests/bootstrap/test_mvp_091_audit_wiring.py`, 45 cases, one of them on real PostgreSQL.
++- Setup that follows: `tests/bootstrap/conftest.py` (`fakes` sets `AUDIT_HMAC_*` and resets the audit runtime), `tests/bootstrap/test_service_conformance.py` (probe key), `tests/deploy/test_mvp_349_dev_secrets.py` (the new default joins the two pinned lists), `services/notification-service/tests/test_ws13_f1_crisis_guard_wiring.py` (a key; the `no_pool` case turns `audited` off, because the audit now refuses that start first and the case is about the event plane). No assertion was removed or relaxed.
++
++## RED
++1. New file before any change: **44 failed, 1 passed**. `no attribute 'configure_service_audit'`; `AUDIT_HMAC_KEY` missing from `required_secrets_for`; 6 x `DID NOT RAISE ProductionSecurityError` (staging and production started with a missing, empty and blank key: C-4, SEC-4); `DID NOT RAISE StartupDependencyError` (short key, bad retired keys, no pool); `assert 200 == 503`; on real PostgreSQL `assert (False, 0) == (True, 2)`, no row was written.
++2. With only the bootstrap change: **11 failed, 34 passed**. All eight audited services were not ready on the defaults of `docker-compose.yml`, and strict did not know the dev key.
++
++## GREEN
++45 passed with `SOLACE_REQUIRE_REALINFRA=1`. 18 of 18 mutations killed on a copy (removed), unchanged control green: order, strictness, name, pool guard, silent skip, critical flag, swallowed failure, log text, required name, each dev default.
++
++## Regression
++| Suite | Result |
++|---|---|
++| tests/bootstrap, with Docker | 502 passed, 1 failed (`test_promtool_rule_unit_tests_pass`, see below) |
++| tests/deploy, with Docker | 421 passed |
++| tests/realinfra/phi-codec-audit-llm; the WS-04.F3 file | 75 passed; 1 passed |
++| tests/solace_security, tests/integration, tests/solace_infrastructure | 4347; 297; 990 passed |
++| tests/security, tests/scripts, tests/contracts | 65; 290 (27 skipped); 9 passed |
++| orchestrator, user, diagnosis, memory | 350 (1 xfailed); 627; 365; 504 passed |
++| therapy, personality, analytics | 539 (1 xfailed); 390; 198 passed |
++| safety | 693 passed, 1 failed (known red `test_no_events_emitted_without_publisher`), 1 skipped, 1 xfailed |
++| notification | first 12 failed (the file named above: `'audit' == 'event_plane'`); after its setup change 866 passed, 1 skipped |
++
++- After the last edit tests/bootstrap and the two env-contract files of tests/deploy ran again without Docker: 609 passed, 57 skipped.
++- `test_promtool_rule_unit_tests_pass` ran into its 180 s limit twice (machine load 14 to 28). The same command by hand gave `SUCCESS` after 240 s. This task changes no rule file. It stays red in this VM under this load.
++- `ruff`: clean on the new test; `bootstrap.py` has one finding that was there before (S105, line 116).
++
++## Proposed rulings
++1. Plain compose dev gets a public `AUDIT_HMAC_KEY` default, refused in strict - the readiness file expected the generator of WS-03.7 to supply the key, but WS-03.7 kept plain `docker compose up` without a generator, so eight services would never be ready there, against "dev and test must boot with the compose defaults"; it names this same way out (compose plus `FORBIDDEN_VALUES`, as WS-04.8) - cost if wrong: revert four small edits and the tests of the dev default; a dev trail with this key proves nothing.
++2. The check `audit` is critical in every environment and says "configured", not "a write works" - `configure_service_audit` runs no query, and a failed write must not block a request or a page - cost if wrong: one flag.
++3. No pool (Postgres down in dev, or an audited spec without `uses_postgres`) is a failed `audit` component, never a silent skip - fails closed in strict - cost if wrong: one more red check in dev.
++4. An `AuditConfigError` is logged with its fixed text (`audit_config_refused`), any other error by class only - the first names a variable, the second may quote a key - cost if wrong: a less clear log line.
++
++## Hand-offs addressed to WS-04.10
++All seven can be ticked once this lands:
++- line 48 (C-4) and 66 (SEC-4 audit half): wired, key required in staging and production; the fallback itself was closed in WS-09.9.
++- line 367 (`solace.audit` compacted): nothing publishes to it; the trail is the table `audit_events`. No change to the topic.
++- line 519 (call form, `pool=None`), 587 (import by name; the guard test is green), 621 (notification-service is configured; tested by name).
++- line 683 (`PostgresAuditStore` private pool): WS-09.9 retired the store, and the trail uses the default pool.
++
++## New hand-offs
++- **Controller, landing:** recreate every dev and E2E database volume that was at head before WS-09.10. Slot 011 was amended under the same revision, so such a database passes `/ready` without `audit_events`, and each audit row is then lost (counter and log only).
++- **Controller, landing:** held patches whose tests run the real start of an audited service need `AUDIT_HMAC_KEY` in their setup; WS-11.3 is the likely one (`composed.main.lifespan`), also look at 10.11, 14.16 and 16.F2. The hunks of WS-05.10 and WS-13.14 on the notification wiring file apply on this tree.
++- **WS-03.8, 04.11:** `AUDIT_HMAC_KEY` has a `dev_default` and an entry in `FORBIDDEN_VALUES` now.
++- **WS-14.18:** still the owner of starting `audit_chain_verifier` in user-service.
++- **Boot smoke (controller, at the barrier; not run here):**
++
++```bash
++source docs/mvp/exec-state/tools/cloud/images/activate.sh
++export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false SOLACE_REQUIRE_REALINFRA=1 SOLACE_E2E_LANE=ws0410
++SOLACE_E2E_PROFILE=dev .venv/bin/python -m pytest tests/e2e/test_w0_boot_smoke.py -o addopts= -p no:logging -q
++SOLACE_E2E_PROFILE=strict SOLACE_E2E_ENVIRONMENT=staging .venv/bin/python -m pytest tests/e2e/test_w0_boot_smoke.py -o addopts= -p no:logging -q
++SOLACE_E2E_PROFILE=strict SOLACE_E2E_ENVIRONMENT=production .venv/bin/python -m pytest tests/e2e/test_w0_boot_smoke.py -o addopts= -p no:logging -q
++```
++
++  The smoke fails when `audit` is red, but not when it is missing. To see it on each service, run once with `SOLACE_E2E_KEEP=1` (then remove the stack with `python -m solace_testing.e2e down`) and read `checks.audit` in each `/ready`: eight services have it, analytics-service has not. Also start plain `docker-compose.yml` once with no variable set, for ruling 1.
++
++## Not verified
++- No stack or container of a service was started, in dev or strict.
++- No service route was seen to write a row; the real-PostgreSQL test calls `audit()` itself after a strict start, for two service names on one chain, and verifies the chain.
++- WS-13.15 is not in this tree. `mypy` was not run.
++
++No containers, volumes or images of this task are left.
+diff --git a/scripts/provision_clinician.py b/scripts/provision_clinician.py
+index 8b8984f..c40c595 100644
+--- a/scripts/provision_clinician.py
++++ b/scripts/provision_clinician.py
+@@ -20,7 +20,7 @@ import contextlib
+ import re
+ import sys
+ from collections.abc import Awaitable, Callable, Sequence
+-from typing import NoReturn
++from typing import Any, NoReturn
+ from urllib.parse import urlencode
+ from uuid import UUID
+ 
+@@ -30,6 +30,8 @@ from solace_infrastructure.database import ConnectionPoolManager
+ from solace_infrastructure.postgres import DatabaseConfigError
+ from solace_infrastructure.runtime import ServiceRuntimeSpec, StartupDependencyError
+ from solace_infrastructure.runtime.logging import configure_service_logging
++from solace_security import audit_runtime
++from solace_security.audit import AuditEventType, AuditOutcome
+ from solace_security.phi_codec import PHIConfigError, get_phi_codec
+ from solace_security.production_guards import (
+     ProductionGuards,
+@@ -55,7 +57,7 @@ ServiceFactory = Callable[[], Awaitable[tuple[UserService, Callable[[], Awaitabl
+ EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_EXISTS = 0, 1, 2, 3
+ SERVICE_NAME = "user-service"
+ # Every secret this command reads. The guard compares only the names it is given with the public development values.
+-_REQUIRED_SECRETS = ("POSTGRES_PASSWORD", "ENCRYPTION_MASTER_KEY", "ENCRYPTION_SEARCH_HASH_SALT")
++_REQUIRED_SECRETS = ("POSTGRES_PASSWORD", "ENCRYPTION_MASTER_KEY", "ENCRYPTION_SEARCH_HASH_SALT", "AUDIT_HMAC_KEY")
+ _E164 = re.compile(r"\+[1-9][0-9]{7,14}")
+ 
+ # What each flag accepts. argparse's own messages quote the rejected value, so they are never printed.
+@@ -70,7 +72,8 @@ _HINTS = {
+ }
+ 
+ # Errors whose text names settings only, never their values.
+-_SAFE_ERRORS = (DatabaseConfigError, PHIConfigError, ProductionSecurityError, StartupDependencyError)
++_SAFE_ERRORS = (DatabaseConfigError, PHIConfigError, ProductionSecurityError, StartupDependencyError,
++                audit_runtime.AuditConfigError)
+ 
+ 
+ class ProvisionCliError(Exception):
+@@ -153,6 +156,19 @@ def _left_behind(user_id: UUID | None) -> str:
+     return f"account {user_id} may have been left behind without a link"
+ 
+ 
++async def _audit(event_type: AuditEventType, **fields: Any) -> bool:
++    """Write one audit row, which takes 5 s at most, and wait for it also when interrupted; False when it was."""
++    write = asyncio.ensure_future(audit_runtime.audit(
++        event_type, actor_id="provision_clinician_cli", actor_type="system", action="provision_clinician",
++        outcome=AuditOutcome.SUCCESS, resource_type="clinician", **fields))
++    try:
++        await asyncio.shield(write)
++    except asyncio.CancelledError:
++        await asyncio.wait({write})
++        return False
++    return True
++
++
+ async def provision(args: argparse.Namespace, service: UserService, *, frontend_url: str) -> tuple[UUID, str]:
+     """Create the account; its id and one-time set-password URL.
+ 
+@@ -179,18 +195,23 @@ async def provision(args: argparse.Namespace, service: UserService, *, frontend_
+ 
+     url = f"{frontend_url.rstrip('/')}/set-password?{urlencode({'token': result.setup_token})}"
+     created = (result.user_id, url)
++    uninterrupted = await _audit(
++        AuditEventType.ADMIN_CLINICIAN_PROVISIONED, resource_id=str(result.user_id), subject_user_id=str(result.user_id),
++        details={"role": args.role.value, "on_call": args.on_call, "backup": args.backup})
+     if args.assign is not None:
++        assigned = False
+         try:
+             # The operator has no user id of their own; "system" is the role for work outside a request.
+-            assigned = (await service.assign_patient(
++            assigned = uninterrupted and (await service.assign_patient(
+                 result.user_id, args.assign, requesting_user_id=result.user_id, requesting_role="system")).success
+         except (Exception, asyncio.CancelledError) as exc:  # interrupted or not, the link must still be printed
+             logger.error("provision_assignment_failed", user_id=str(result.user_id), error_type=type(exc).__name__)
+-            assigned = False
+         if not assigned:
+             raise ProvisionCliError(
+                 EXIT_ERROR, "the account was created, but the patient was not assigned; use POST /api/v1/admin/assignments",
+                 created=created)
++        await _audit(AuditEventType.ADMIN_ASSIGNMENT_CHANGED, resource_id=str(result.user_id),
++                     subject_user_id=str(args.assign), details={"role": "clinician"})
+     return created
+ 
+ 
+@@ -201,8 +222,16 @@ async def default_service_factory() -> tuple[UserService, Callable[[], Awaitable
+     ProductionGuards.assert_startup(environment, service_name=SERVICE_NAME, required_vars=_REQUIRED_SECRETS)
+     # The account's PII is encrypted: a bad key stops the run here, before anything is written. The codec reads the
+     # bare ENVIRONMENT itself, so it is strict when either environment is.
+-    get_phi_codec(strict=is_strict_environment(environment))
+-    await ConnectionPoolManager.get_pool("default")
++    strict = is_strict_environment(environment)
++    get_phi_codec(strict=strict)
++    pool = await ConnectionPoolManager.get_pool("default")
++    try:
++        await audit_runtime.configure_service_audit(SERVICE_NAME, pool, strict=strict)
++    except audit_runtime.AuditConfigError as exc:
++        if strict or is_strict_environment():
++            await ConnectionPoolManager.close_all_pools()
++            raise
++        logger.warning("provision_audit_not_configured", reason=str(exc))
+     service = UserService(
+         user_repository=PostgresUserRepository(),
+         preferences_repository=PostgresUserPreferencesRepository(),
+diff --git a/services/user-service/src/api.py b/services/user-service/src/api.py
+index bc5e02f..64f8be4 100644
+--- a/services/user-service/src/api.py
++++ b/services/user-service/src/api.py
+@@ -18,6 +18,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
+ from pydantic import BaseModel, Field
+ import structlog
+ 
++from solace_security import audit_runtime
++from solace_security.audit import AuditEventType, AuditOutcome
+ from solace_security.middleware import AuthenticatedUser, require_roles
+ 
+ from .domain.entities import UserPreferences
+@@ -157,6 +159,24 @@ def _error_detail(error_code: str | None, message: str) -> dict[str, str]:
+     }
+ 
+ 
++async def _audit_change(
++    event_type: AuditEventType,
++    action: str,
++    *,
++    actor_id: str,
++    resource_type: str,
++    resource_id: UUID,
++    subject_user_id: UUID,
++    details: dict[str, str | bool],
++) -> None:
++    """Write the audit row of a stored change that a user made. A slow trail holds the answer back a second at most."""
++    await audit_runtime.bounded(audit_runtime.audit(
++        event_type, actor_id=actor_id, actor_type="user", action=action, outcome=AuditOutcome.SUCCESS,
++        resource_type=resource_type, resource_id=str(resource_id), subject_user_id=str(subject_user_id),
++        details=details,
++    ))
++
++
+ def preferences_to_response(prefs: UserPreferences) -> PreferencesResponse:
+     """Convert UserPreferences entity to PreferencesResponse DTO."""
+     return PreferencesResponse(
+@@ -184,6 +204,7 @@ def preferences_to_response(prefs: UserPreferences) -> PreferencesResponse:
+     "/users/me",
+     response_model=UserResponse,
+     tags=["Users"],
++    dependencies=[Depends(audit_runtime.audit_phi_access("user_profile"))],
+ )
+ async def get_current_user_profile(
+     current_user: TokenPayload = Depends(get_current_user),
+@@ -266,6 +287,7 @@ async def complete_account_setup(
+     "/users/me/preferences",
+     response_model=PreferencesResponse,
+     tags=["Preferences"],
++    dependencies=[Depends(audit_runtime.audit_phi_access("user_preferences"))],
+ )
+ async def get_preferences(
+     current_user: TokenPayload = Depends(get_current_user),
+@@ -320,6 +342,7 @@ async def update_preferences(
+     "/users/me/consent",
+     response_model=list[ConsentResponse],
+     tags=["Consent"],
++    dependencies=[Depends(audit_runtime.audit_phi_access("consent_record"))],
+ )
+ async def get_consent_records(
+     current_user: TokenPayload = Depends(get_current_user),
+@@ -390,6 +413,13 @@ async def record_consent(
+         consent_type=request_data.consent_type,
+         granted=request_data.granted,
+     )
++    # Before the sessions are ended: the change is stored, also when that fails.
++    await _audit_change(
++        AuditEventType.CONSENT_CHANGED, "POST /api/v1/users/me/consent", actor_id=str(current_user.user_id),
++        resource_type="consent_record", resource_id=result.consent.consent_id, subject_user_id=current_user.user_id,
++        details={"consent_type": result.consent.consent_type.value, "granted": result.consent.granted,
++                 "consent_version": result.consent.version},
++    )
+ 
+     if consent_type.is_required() and not result.consent.granted:
+         try:
+@@ -554,6 +584,11 @@ async def set_on_call_status(
+         is_on_call=request.is_on_call,
+         admin_id=admin.user_id,
+     )
++    await _audit_change(
++        AuditEventType.ADMIN_ONCALL_CHANGED, "PUT /api/v1/users/{user_id}/on-call", actor_id=admin.user_id,
++        resource_type="clinician", resource_id=user_id, subject_user_id=user_id,
++        details={"on_call": request.is_on_call, "backup": False},
++    )
+ 
+ 
+ @router.put(
+@@ -576,6 +611,11 @@ async def set_clinician_on_call(
+         backup=request.on_call and request.backup,
+         admin_id=admin.user_id,
+     )
++    await _audit_change(
++        AuditEventType.ADMIN_ONCALL_CHANGED, "PUT /api/v1/admin/clinicians/{user_id}/on-call", actor_id=admin.user_id,
++        resource_type="clinician", resource_id=user_id, subject_user_id=user_id,
++        details={"on_call": request.on_call, "backup": request.on_call and request.backup},
++    )
+ 
+ 
+ @router.post(
+@@ -599,6 +639,11 @@ async def create_assignment(
+             status_code=codes.get(result.error_code or "", status.HTTP_500_INTERNAL_SERVER_ERROR),
+             detail=_error_detail(result.error_code, "Assignment failed"),
+         )
++    await _audit_change(
++        AuditEventType.ADMIN_ASSIGNMENT_CHANGED, "POST /api/v1/admin/assignments", actor_id=admin.user_id,
++        resource_type="clinician", resource_id=request.clinician_id, subject_user_id=request.user_id,
++        details={"role": "clinician"},
++    )
+     return AssignmentResponse(clinician_id=request.clinician_id, user_id=request.user_id)
+ 
+ 
+diff --git a/services/user-service/src/domain/service.py b/services/user-service/src/domain/service.py
+index 0795626..f2eae9c 100644
+--- a/services/user-service/src/domain/service.py
++++ b/services/user-service/src/domain/service.py
+@@ -34,6 +34,8 @@ from solace_events.schemas import (
+     UserErasureCompletedKafkaEvent,
+ )
+ from solace_infrastructure.runtime import is_strict_environment
++from solace_security import audit_runtime
++from solace_security.audit import AuditEventType, AuditOutcome
+ from solace_security.phi_codec import PHIConfigError, PHIDecryptError
+ 
+ from .consent import ConsentPolicySettings, ConsentStatus, evaluate_consent_status
+@@ -789,8 +791,6 @@ class UserService:
+                 reason=reason,
+             )
+ 
+-            return DeleteUserResult(success=True, erasure_request_id=request_id)
+-
+         except Exception as e:
+             logger.error("user_deletion_failed", user_id=str(user_id), error_type=type(e).__name__)
+             return DeleteUserResult(
+@@ -798,6 +798,19 @@ class UserService:
+                 error_code="DELETE_FAILED",
+             )
+ 
++        # The row of the users table is not in "stores": it is anonymised, not erased.
++        details = {"stores": ",".join(sorted(report.deleted)), "count": report.total_deleted}
++        if request_id is not None:
++            details["erasure_request_id"] = str(request_id)
++        by_user = reason == "user_request"
++        # A second at most: the caller still has to end the user's sessions.
++        await audit_runtime.bounded(audit_runtime.audit(
++            AuditEventType.ACCOUNT_DELETED, actor_id=str(user_id) if by_user else "user-service",
++            actor_type="user" if by_user else "system", action="delete_user", outcome=AuditOutcome.SUCCESS,
++            resource_type="user_account", resource_id=str(user_id), subject_user_id=str(user_id), details=details,
++        ))
++        return DeleteUserResult(success=True, erasure_request_id=request_id)
++
+     async def _finalize_erasure(
+         self, user_id: UUID, request_id: UUID, reason: str, local_stores: dict[str, int],
+     ) -> bool:
+diff --git a/services/user-service/src/internal_api.py b/services/user-service/src/internal_api.py
+index ffb2a74..8f78c52 100644
+--- a/services/user-service/src/internal_api.py
++++ b/services/user-service/src/internal_api.py
+@@ -9,11 +9,13 @@ from __future__ import annotations
+ from dataclasses import asdict
+ from uuid import UUID
+ 
+-from fastapi import APIRouter, Depends, status
++from fastapi import APIRouter, BackgroundTasks, Depends, status
+ from fastapi.responses import JSONResponse
+ from pydantic import BaseModel, Field
+ 
+-from solace_security.middleware import require_service_permission
++from solace_security import audit_runtime
++from solace_security.audit import AuditEventType, AuditOutcome
++from solace_security.middleware import AuthenticatedService, get_current_service, require_service_permission
+ from solace_security.service_auth import ServicePermission
+ 
+ from .api_deps import get_user_service
+@@ -63,10 +65,25 @@ async def get_on_call_roster(user_service: UserService = Depends(get_user_servic
+     responses={404: {"description": 'Unknown or deleted user: ``{"code": "USER_NOT_FOUND"}``'}},
+ )
+ async def get_care_team(
+-    user_id: UUID, user_service: UserService = Depends(get_user_service),
++    user_id: UUID,
++    background_tasks: BackgroundTasks,
++    service: AuthenticatedService = Depends(get_current_service),
++    user_service: UserService = Depends(get_user_service),
+ ) -> CareTeamResponse | JSONResponse:
+     """A patient's care team. A failed read of the clinicians is a 5xx, never an empty list."""
+     team = await user_service.get_care_team(user_id)
++    # Written after the answer was sent: the pager gives up after 3 s, and must never wait for the audit trail.
++    background_tasks.add_task(
++        audit_runtime.audit,
++        AuditEventType.PHI_READ,
++        actor_id=service.service_name,
++        actor_type="service",
++        action="GET /api/v1/internal/users/{user_id}/care-team",
++        outcome=AuditOutcome.DENIED if team is None else AuditOutcome.SUCCESS,
++        resource_type="care_team",
++        subject_user_id=str(user_id),
++        details={"status_code": status.HTTP_404_NOT_FOUND if team is None else status.HTTP_200_OK},
++    )
+     if team is None:
+         # Not an HTTPException: that would nest the code under "detail", and the pager's contract has it at the
+         # top level, where a missing route's 404 cannot be mistaken for it.
+diff --git a/services/user-service/src/main.py b/services/user-service/src/main.py
+index 336db13..12c04fd 100644
+--- a/services/user-service/src/main.py
++++ b/services/user-service/src/main.py
+@@ -325,6 +325,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+                 group_id=ERASURE_TRACKER_GROUP)
+         elif _is_strict(SPEC.environment):
+             raise StartupDependencyError("event_plane", "account erasure needs a running event plane")
++
++        # The one service that checks the audit chain, which all services share. Without a configured trail
++        # (outside strict, already a failed readiness check) it would report a broken chain.
++        if audit_runtime._runtime is not None:
++            stop_verifier = asyncio.Event()
++
++            async def _stop_audit_chain_verifier() -> None:
++                stop_verifier.set()
++
++            runtime.register_background_task("audit_chain_verifier", asyncio.create_task(
++                audit_runtime.audit_chain_verifier(stop_event=stop_verifier)))
++            runtime.register_shutdown("audit_chain_verifier_stop", _stop_audit_chain_verifier)
+         yield
+ 
+ 
+diff --git a/services/user-service/tests/test_mvp_105_audit_events.py b/services/user-service/tests/test_mvp_105_audit_events.py
+new file mode 100644
+index 0000000..a893fd5
+--- /dev/null
++++ b/services/user-service/tests/test_mvp_105_audit_events.py
+@@ -0,0 +1,652 @@
++"""MVP-105 / MVP-100 (with IF-14): privileged account actions, consent changes, deletion and PHI reads are audited without PHI."""
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import dataclasses
++import io
++import time
++from contextlib import asynccontextmanager
++from types import SimpleNamespace
++from uuid import UUID, uuid4
++
++import jwt
++import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++from fixtures import (
++    InMemoryAccountTokenRepository,
++    InMemoryConsentRepository,
++    InMemoryErasureRequestRepository,
++    InMemoryUserPreferencesRepository,
++    InMemoryUserRepository,
++)
++from identity_testkit import SECRET, bearer, build_identity_app, client_for, login, seed_user
++from runtime_fakes import fake_runtime
++from structlog.testing import capture_logs
++
++import src.main as main
++from scripts import provision_clinician as cli
++from solace_infrastructure.database import ConnectionPoolManager
++from solace_infrastructure.runtime import create_service_app
++from solace_infrastructure.runtime.bootstrap import ServiceRuntime, stop_service_runtime
++from solace_security import audit_runtime
++from solace_security import middleware as mw
++from solace_security.audit import AuditEventType, AuditOutcome
++from solace_security.audit_runtime import ALLOWED_DETAIL_KEYS, sanitize_details
++from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager, TokenType
++from solace_security.middleware import AuthenticatedUser
++from solace_security.middleware import get_current_user as shared_user
++from solace_security.rate_limit import RateLimitMiddleware
++from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManager
++from src.api import router as api_router
++from src.api_deps import get_current_user, get_session_revoker
++from src.domain.entities import User
++from src.domain.service import UserService
++from src.domain.value_objects import AccountStatus, UserRole
++from src.infrastructure.password_service import PasswordConfig, PasswordService
++from src.internal_api import internal_router
++
++REQUIRED = ("--email", "clin-a@test.invalid", "--display-name", "Dr Audit", "--phone", "+15555550150")
++AUDIT_KEY = "synthetic-audit-key-for-tests-only-0123456789"
++CONSENT = "/api/v1/users/me/consent"
++
++
++@pytest.fixture(autouse=True)
++def _own_event_loop_policy():
++    """``asyncio.run`` (here and in the CLI) leaves the policy without a loop; other suites' tests still need theirs."""
++    policy = asyncio.get_event_loop_policy()
++    asyncio.set_event_loop_policy(asyncio.DefaultEventLoopPolicy())
++    yield
++    asyncio.set_event_loop_policy(policy)
++
++
++@pytest.fixture(autouse=True)
++def _no_audit_configuration(monkeypatch, tmp_path):
++    monkeypatch.delenv("AUDIT_HMAC_KEY", raising=False)
++    monkeypatch.delenv("AUDIT_HMAC_RETIRED_KEYS_JSON", raising=False)
++    audit_runtime.reset_audit_runtime()
++    yield
++    audit_runtime.reset_audit_runtime()
++
++
++@pytest.fixture
++def audits(monkeypatch):
++    calls: list = []
++
++    async def _audit(event_type, **kwargs) -> None:
++        calls.append((event_type, kwargs))
++
++    monkeypatch.setattr("solace_security.audit_runtime.audit", _audit)
++    monkeypatch.setenv("USER_SERVICE_FRONTEND_URL", "https://app.example.test")
++    return calls
++
++
++class _Plane:
++    async def publish(self, event, *, conn=None):
++        return event.metadata.event_id
++
++
++class _Revoker:
++    """Records who was signed out and how many audit rows there were by then."""
++
++    def __init__(self, audits=(), error: Exception | None = None) -> None:
++        self.calls, self.audits, self.error = [], audits, error
++
++    async def revoke_all(self, user_id, *, reason, caller=None) -> int:
++        self.calls.append((user_id, len(self.audits)))
++        if self.error is not None:
++            raise self.error
++        return 1
++
++
++def _svc(**kwargs):
++    kwargs = {"erasure_request_repository": InMemoryErasureRequestRepository(), "event_plane": _Plane(), **kwargs}
++    return UserService(user_repository=InMemoryUserRepository(), preferences_repository=InMemoryUserPreferencesRepository(),
++                       consent_repository=InMemoryConsentRepository(), account_token_repository=InMemoryAccountTokenRepository(),
++                       password_service=PasswordService(PasswordConfig()), **kwargs)
++
++
++def _clean(calls):
++    for _, kw in calls:
++        details = kw.get("details") or {}
++        assert set(details) <= ALLOWED_DETAIL_KEYS
++        assert sanitize_details(details) == details  # nothing is dropped or redacted on the way to the row
++        assert "@" not in repr(kw) and "Dr Audit" not in repr(kw) and "5555550" not in repr(kw)
++
++
++def _run_cli(svc, *argv, audits=None) -> tuple[int, list[str], list[str]]:
++    async def factory():
++        async def _close() -> None:
++            if audits is not None:
++                audits.append(("closed", {}))
++        return svc, _close
++
++    out, err = io.StringIO(), io.StringIO()
++    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
++        rc = cli.main([*REQUIRED, *argv], service_factory=factory)
++    return rc, out.getvalue().splitlines(), err.getvalue().splitlines()
++
++
++def _patient(svc) -> UUID:
++    return asyncio.run(svc.create_user(email="pa@test.invalid", password_hash="h", display_name="Pa")).user.user_id
++
++
++# --- The operator command ---
++
++
++def test_mvp_105_cli_provisioning_and_assignment_are_audited(audits) -> None:
++    svc = _svc()
++    patient = _patient(svc)
++    rc, out, _ = _run_cli(svc, "--on-call", "--assign", str(patient), audits=audits)
++    assert rc == 0 and len(out) == 2
++    clinician = out[0].split("=", 1)[1]
++    assert audits.pop() == ("closed", {})  # both rows are written before the pool closes
++    assert [t for t, _ in audits] == [AuditEventType.ADMIN_CLINICIAN_PROVISIONED, AuditEventType.ADMIN_ASSIGNMENT_CHANGED]
++    provisioned, assigned = audits[0][1], audits[1][1]
++    for row in (provisioned, assigned):
++        assert (row["actor_type"], row["actor_id"], row["outcome"]) == (
++            "system", "provision_clinician_cli", AuditOutcome.SUCCESS)
++    assert provisioned["subject_user_id"] == clinician
++    assert provisioned["details"] == {"role": "clinician", "on_call": True, "backup": False}
++    assert (assigned["subject_user_id"], assigned["resource_id"]) == (str(patient), clinician)
++    assert assigned["details"] == {"role": "clinician"}
++    _clean(audits)
++
++
++@pytest.mark.parametrize(("argv", "details"), [
++    (("--role", "ADMIN"), {"role": "admin", "on_call": False, "backup": False}),
++    (("--on-call", "--backup"), {"role": "clinician", "on_call": True, "backup": True}),
++])
++def test_mvp_105_cli_audits_the_role_and_the_flags_it_gave(audits, argv, details) -> None:
++    assert _run_cli(_svc(), *argv)[0] == 0
++    [(event_type, row)] = audits
++    assert event_type == AuditEventType.ADMIN_CLINICIAN_PROVISIONED and row["details"] == details
++
++
++def test_mvp_105_cli_audits_only_what_was_done(audits, monkeypatch) -> None:
++    svc = _svc()
++    patient = _patient(svc)
++
++    async def broken(*args, **kwargs):
++        raise RuntimeError("store down")
++
++    with monkeypatch.context() as patch:
++        patch.setattr(svc._user_repo, "save_with_preferences", broken)
++        assert _run_cli(svc)[0] == 1
++    assert audits == []
++    monkeypatch.setattr(svc._user_repo, "assign_patient_to_clinician", broken)
++    rc, out, _ = _run_cli(svc, "--assign", str(patient))
++    assert rc == 1 and len(out) == 2
++    assert [t for t, _ in audits] == [AuditEventType.ADMIN_CLINICIAN_PROVISIONED]
++    assert _run_cli(svc)[0] == 3  # the address is taken now
++    assert len(audits) == 1
++
++
++@pytest.mark.parametrize("interrupted", [AuditEventType.ADMIN_CLINICIAN_PROVISIONED,
++                                         AuditEventType.ADMIN_ASSIGNMENT_CHANGED])
++def test_mvp_105_ctrl_c_during_an_audit_write_loses_neither_the_row_nor_the_link(monkeypatch, audits, interrupted) -> None:
++    async def _audit(event_type, **kwargs) -> None:
++        if event_type == interrupted:
++            main_task.cancel()  # what the first Ctrl-C does to the running command
++            await asyncio.sleep(0.05)
++        audits.append((event_type, kwargs))
++
++    svc = _svc()
++    patient, original = _patient(svc), cli.provision
++
++    async def provision(*args, **kwargs):
++        nonlocal main_task
++        main_task = asyncio.current_task()
++        return await original(*args, **kwargs)
++
++    main_task = None
++    monkeypatch.setattr(cli, "provision", provision)
++    monkeypatch.setattr("solace_security.audit_runtime.audit", _audit)
++    rc, out, err = _run_cli(svc, "--assign", str(patient), audits=audits)
++    assert [line.split("=")[0] for line in out] == ["user_id", "set_password_url"]
++    clinician = UUID(out[0].removeprefix("user_id="))
++    assigned = asyncio.run(svc._user_repo.is_patient_assigned_to_clinician(clinician, patient))
++    if interrupted == AuditEventType.ADMIN_CLINICIAN_PROVISIONED:
++        assert (rc, assigned) == (1, False) and "not assigned" in err[-1]
++        assert [t for t, _ in audits] == [interrupted, "closed"]
++    else:
++        assert (rc, assigned) == (0, True)
++        assert [t for t, _ in audits] == [AuditEventType.ADMIN_CLINICIAN_PROVISIONED, interrupted, "closed"]
++
++
++class _PoolReached(Exception):
++    pass
++
++
++def _strict_shell(monkeypatch, audit_key: str | None) -> None:
++    """Everything a strict run needs, except perhaps the audit key."""
++    for name, value in {
++        "ENVIRONMENT": "production", "USER_SERVICE_ENV": "production", "POSTGRES_USER": "solace_app",
++        "POSTGRES_PASSWORD": "Synthetic-Pg-Passw0rd-9f3b7c1d", "POSTGRES_SSL_MODE": "verify-full",
++        "USER_SERVICE_FRONTEND_URL": "https://app.example.test", "AUDIT_HMAC_KEY": audit_key,
++    }.items():
++        monkeypatch.delenv(name, raising=False)
++        if value is not None:
++            monkeypatch.setenv(name, value)
++
++
++def _factory_pool(monkeypatch) -> list[str]:
++    events: list[str] = []
++
++    async def get_pool(name="default", *args, **kwargs):
++        events.append("pool")
++        return SimpleNamespace(name=name)
++
++    async def close_all_pools(*args, **kwargs):
++        events.append("closed")
++
++    monkeypatch.setattr(ConnectionPoolManager, "get_pool", get_pool)
++    monkeypatch.setattr(ConnectionPoolManager, "close_all_pools", close_all_pools)
++    return events
++
++
++def _run_default_factory() -> tuple[int, str, list[str]]:
++    """The real factory, up to the first use of the service it built."""
++    out, err = io.StringIO(), io.StringIO()
++    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
++        rc = cli.main(list(REQUIRED))
++    return rc, out.getvalue(), err.getvalue().splitlines()
++
++
++@pytest.mark.parametrize("key", [None, " ", "dev-only-insecure-audit-chain-hmac-key"], ids=["missing", "blank", "dev"])
++def test_mvp_105_a_strict_cli_without_a_safe_audit_key_stops_before_the_database(monkeypatch, key) -> None:
++    _strict_shell(monkeypatch, key)
++    events = _factory_pool(monkeypatch)
++    rc, out, err = _run_default_factory()
++    assert (rc, out, events) == (1, "", [])
++    assert "AUDIT_HMAC_KEY" in err[-1] and (key is None or key == " " or key not in "".join(err))
++
++
++def test_mvp_105_a_strict_cli_with_an_audit_key_that_is_too_short_writes_nothing(monkeypatch) -> None:
++    _strict_shell(monkeypatch, "short-synthetic-key")
++    events = _factory_pool(monkeypatch)
++    used = []
++    monkeypatch.setattr(cli, "provision", lambda *args, **kwargs: used.append(args))
++    rc, out, err = _run_default_factory()
++    assert (rc, out, used) == (1, "", [])
++    assert events == ["pool", "closed"]
++    assert err[-1] == "provision_clinician: AUDIT_HMAC_KEY must have at least 32 bytes"
++
++
++@pytest.mark.parametrize(("strict", "key"), [(True, AUDIT_KEY), (False, AUDIT_KEY), (False, None)])
++def test_mvp_105_the_cli_writes_its_audit_rows_as_user_service(monkeypatch, strict, key) -> None:
++    if strict:
++        _strict_shell(monkeypatch, key)
++        monkeypatch.setenv("ENVIRONMENT", "test")  # strict through the service's own variable only
++        monkeypatch.setattr(cli.ProductionGuards, "assert_startup", classmethod(lambda cls, *args, **kwargs: None))
++    elif key is not None:
++        monkeypatch.setenv("AUDIT_HMAC_KEY", key)
++    _factory_pool(monkeypatch)
++
++    with capture_logs() as logs:
++        asyncio.run(cli.default_service_factory())
++    warnings = [line for line in logs if line["event"] == "provision_audit_not_configured"]
++    runtime = audit_runtime._runtime
++    if key is None:  # a developer's shell: the account can be created, and the log says that no row is written
++        assert runtime is None and len(warnings) == 1
++        assert warnings[0]["log_level"] == "warning" and "AUDIT_HMAC_KEY" in warnings[0]["reason"]
++    else:
++        assert warnings == []
++        assert (runtime.writer.service_name, runtime.pool.name, runtime.strict) == ("user-service", "default", strict)
++
++
++# --- The admin routes ---
++
++
++@pytest.fixture
++def world(monkeypatch, audits):
++    """The profile, admin and internal routes with real tokens for both token checks, and no override."""
++    manager = JWTManager(AuthSettings(secret_key=SECRET), token_blacklist=InMemoryTokenBlacklist())
++    monkeypatch.setattr(mw, "_get_jwt_manager", lambda: manager)
++    app, state = build_identity_app()
++    app.include_router(api_router, prefix="/api/v1")
++    app.include_router(internal_router, prefix="/api/v1/internal")
++    return SimpleNamespace(app=app, state=state, users=state.user_repository, client=client_for(app), audits=audits)
++
++
++def _token(roles: list[str], sub: str) -> dict[str, str]:
++    now = int(time.time())
++    return bearer(jwt.encode({"sub": sub, "type": "access", "jti": str(uuid4()), "iat": now, "exp": now + 600,
++                              "iss": "solace-ai", "aud": "solace-ai-api", "roles": roles, "mfa": True,
++                              "amr": ["pwd", "otp"]}, SECRET, algorithm="HS256"))
++
++
++def _service_token(service: str) -> dict[str, str]:
++    manager = ServiceTokenManager(AuthSettings(secret_key=SECRET), ServiceAuthSettings(service_name=service))
++    return bearer(manager.create_service_token(service).token)
++
++
++async def _clinician(users) -> User:
++    return await users.save(User(email=f"clin-{uuid4().hex[:6]}@test.invalid", password_hash="x", display_name="Dr Audit",
++                                 role=UserRole.CLINICIAN, status=AccountStatus.ACTIVE, email_verified=True))
++
++
++@pytest.mark.parametrize(("path", "body", "details"), [
++    ("/admin/clinicians/{id}/on-call", {"on_call": True, "backup": True}, {"on_call": True, "backup": True}),
++    ("/admin/clinicians/{id}/on-call", {"on_call": False, "backup": True}, {"on_call": False, "backup": False}),
++    ("/users/{id}/on-call", {"is_on_call": True}, {"on_call": True, "backup": False}),
++])
++async def test_mvp_105_every_on_call_change_is_audited(world, path, body, details) -> None:
++    admin, clinician = str(uuid4()), await _clinician(world.users)
++    url = "/api/v1" + path.format(id=clinician.user_id)
++    assert (await world.client.put(url, json=body, headers=_token(["admin"], admin))).status_code == 204
++    [(event_type, row)] = world.audits
++    assert event_type == AuditEventType.ADMIN_ONCALL_CHANGED and row["details"] == details
++    assert (row["actor_type"], row["actor_id"], row["subject_user_id"], row["outcome"]) == (
++        "user", admin, str(clinician.user_id), AuditOutcome.SUCCESS)
++    assert row["action"] == "PUT /api/v1" + path.format(id="{user_id}")
++    _clean(world.audits)
++
++
++async def test_mvp_105_an_assignment_is_audited_with_both_people(world) -> None:
++    admin, clinician, patient = str(uuid4()), await _clinician(world.users), await seed_user(world.state)
++    pair = {"clinician_id": str(clinician.user_id), "user_id": str(patient.user_id)}
++    created = await world.client.post("/api/v1/admin/assignments", json=pair, headers=_token(["admin"], admin))
++    assert created.status_code == 201
++    [(event_type, row)] = world.audits
++    assert event_type == AuditEventType.ADMIN_ASSIGNMENT_CHANGED and row["details"] == {"role": "clinician"}
++    assert (row["actor_type"], row["actor_id"], row["subject_user_id"], row["resource_id"]) == (
++        "user", admin, str(patient.user_id), str(clinician.user_id))
++    assert row["action"] == "POST /api/v1/admin/assignments"
++    _clean(world.audits)
++
++
++async def test_mvp_105_a_refused_change_is_not_audited_as_one(world) -> None:
++    clinician, patient = await _clinician(world.users), await seed_user(world.state)
++    on_call = {"on_call": True, "backup": False}
++    for roles, target in ((["user"], clinician), (["admin"], patient)):
++        headers = _token(roles, str(uuid4()))
++        assert (await world.client.put(f"/api/v1/admin/clinicians/{target.user_id}/on-call", json=on_call,
++                                       headers=headers)).status_code in (400, 403)
++        assert (await world.client.put(f"/api/v1/users/{target.user_id}/on-call", json={"is_on_call": True},
++                                       headers=headers)).status_code in (400, 403)
++        assert (await world.client.post("/api/v1/admin/assignments", headers=headers, json={
++            "clinician_id": str(target.user_id), "user_id": str(uuid4())})).status_code in (403, 404)
++    assert world.audits == []
++
++
++# --- Consent ---
++
++
++def _consent_client(svc, uid, revoker) -> TestClient:
++    app = FastAPI()
++    app.include_router(api_router, prefix="/api/v1")
++    app.state.service = SimpleNamespace(user_service=svc)
++    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(user_id=uid, role="user", session_id=uuid4())
++    app.dependency_overrides[get_session_revoker] = lambda: revoker
++    app.dependency_overrides[shared_user] = lambda: AuthenticatedUser(user_id=str(uid), token_type=TokenType.ACCESS,
++                                                                       roles=["user"])
++    return TestClient(app)
++
++
++def test_mvp_100_consent_change_and_profile_read_are_audited(audits) -> None:
++    svc = _svc()
++    uid = _patient(svc)
++    client = _consent_client(svc, uid, _Revoker())
++    client.post(CONSENT, json={"consent_type": "privacy_policy", "granted": True, "version": "1.0"})
++    client.get(CONSENT)
++    consent = [kw for t, kw in audits if t == AuditEventType.CONSENT_CHANGED]
++    assert consent and consent[0]["details"] == {"consent_type": "privacy_policy", "granted": True,
++                                                 "consent_version": "1.0"}
++    assert (consent[0]["actor_type"], consent[0]["actor_id"], consent[0]["subject_user_id"]) == (
++        "user", str(uid), str(uid))
++    [record] = asyncio.run(svc.get_consent_records(uid))
++    assert consent[0]["resource_id"] == str(record.consent_id)
++    reads = [kw for t, kw in audits if t == AuditEventType.PHI_READ]
++    assert reads and reads[0]["resource_type"] == "consent_record" and reads[0]["subject_user_id"] == str(uid)
++    _clean(audits)
++
++
++def test_mvp_100_a_revocation_is_audited_before_and_even_when_the_sessions_cannot_be_ended(audits) -> None:
++    svc = _svc()
++    uid = _patient(svc)
++    revoker = _Revoker(audits, ConnectionError("down"))
++    response = _consent_client(svc, uid, revoker).post(CONSENT, json={"consent_type": "privacy_policy", "granted": False})
++    assert response.status_code == 503 and revoker.calls == [(uid, 1)]
++    [(event_type, row)] = audits
++    assert event_type == AuditEventType.CONSENT_CHANGED and row["details"]["granted"] is False
++
++
++def test_mvp_100_a_refused_consent_is_not_audited_as_a_change(audits) -> None:
++    svc = _svc()
++    client = _consent_client(svc, _patient(svc), _Revoker())
++    for body in ({"consent_type": "privacy_policy", "granted": True, "version": "0.9"},
++                 {"consent_type": "nonsense", "granted": True}):
++        assert client.post(CONSENT, json=body).status_code == 400
++    assert audits == []
++
++
++def test_mvp_100_a_stuck_audit_does_not_keep_the_sessions_of_a_revocation_alive(monkeypatch, audits) -> None:
++    async def _stuck(event_type, **kwargs) -> None:
++        await asyncio.sleep(4.5)
++
++    monkeypatch.setattr("solace_security.audit_runtime.audit", _stuck)
++    svc = _svc()
++    uid, ended = _patient(svc), []
++
++    class _Clock(_Revoker):
++        async def revoke_all(self, user_id, *, reason, caller=None) -> int:
++            ended.append(time.monotonic())
++            return 1
++
++    started = time.monotonic()
++    body = {"consent_type": "privacy_policy", "granted": False}
++    assert _consent_client(svc, uid, _Clock()).post(CONSENT, json=body).status_code == 201
++    assert ended[0] - started < 3.5
++
++
++# --- PHI reads, with a real access token through both token checks ---
++
++
++@pytest.mark.parametrize(("path", "resource_type"), [
++    ("/api/v1/users/me", "user_profile"), (CONSENT, "consent_record"),
++    ("/api/v1/users/me/preferences", "user_preferences"),
++])
++async def test_mvp_100_a_real_token_reads_the_profile_and_leaves_one_row(world, path, resource_type) -> None:
++    user = await seed_user(world.state)
++    tokens = await login(world.client)
++    world.audits.clear()
++    response = await world.client.get(path, headers=bearer(tokens["access_token"]))
++    assert response.status_code == 200, response.text
++    [(event_type, row)] = world.audits
++    assert (event_type, row["resource_type"], row["action"]) == (AuditEventType.PHI_READ, resource_type, f"GET {path}")
++    assert (row["actor_type"], row["actor_id"], row["subject_user_id"], row["outcome"]) == (
++        "user", str(user.user_id), str(user.user_id), AuditOutcome.SUCCESS)
++    assert row["details"] == {"method": "GET", "route": path, "status_code": 200}
++    _clean(world.audits)
++
++
++async def test_mvp_100_a_read_without_a_valid_token_is_refused(world) -> None:
++    for headers in ({}, bearer("not-a-token")):
++        for path in ("/api/v1/users/me", CONSENT, "/api/v1/users/me/preferences"):
++            assert (await world.client.get(path, headers=headers)).status_code == 401
++    assert world.audits == []
++
++
++# --- The care team ---
++
++
++async def test_mvp_103_a_care_team_read_is_audited_for_the_calling_service_also_when_the_user_is_unknown(world) -> None:
++    patient, unknown = await seed_user(world.state), uuid4()
++    for user_id, status, outcome in ((patient.user_id, 200, AuditOutcome.SUCCESS), (unknown, 404, AuditOutcome.DENIED)):
++        world.audits.clear()
++        response = await world.client.get(f"/api/v1/internal/users/{user_id}/care-team",
++                                          headers=_service_token("notification-service"))
++        assert response.status_code == status
++        [(event_type, row)] = world.audits
++        assert (event_type, row["resource_type"], row["outcome"]) == (AuditEventType.PHI_READ, "care_team", outcome)
++        assert (row["actor_type"], row["actor_id"], row["subject_user_id"]) == (
++            "service", "notification-service", str(user_id))
++        assert row["action"] == "GET /api/v1/internal/users/{user_id}/care-team"
++        assert row["details"]["status_code"] == status
++        _clean(world.audits)
++
++
++@pytest.mark.parametrize("known", [True, False])
++async def test_mvp_103_a_stuck_audit_never_holds_back_the_care_team(monkeypatch, known) -> None:
++    """The pager gives up after 3 s. Behind the middleware of the running service, the rate limiter included."""
++    release, writing = asyncio.Event(), asyncio.Event()
++
++    async def _stuck(event_type, **kwargs) -> None:
++        writing.set()
++        await release.wait()
++
++    monkeypatch.setattr("solace_security.audit_runtime.audit", _stuck)
++    manager = JWTManager(AuthSettings(secret_key=SECRET), token_blacklist=InMemoryTokenBlacklist())
++    monkeypatch.setattr(mw, "_get_jwt_manager", lambda: manager)
++    monkeypatch.setenv("ENVIRONMENT", "development")
++    monkeypatch.delenv("REDIS_URL", raising=False)
++
++    @asynccontextmanager
++    async def _no_lifespan(_app):
++        yield
++
++    app = create_service_app(dataclasses.replace(main.SPEC, environment="development"), lifespan=_no_lifespan,
++                             routers=main.ROUTERS, title="probe")
++    assert any(m.cls is RateLimitMiddleware for m in app.user_middleware)
++    svc = _svc()
++    app.state.service = SimpleNamespace(user_service=svc)
++    patient = (await svc.create_user(email="pa@test.invalid", password_hash="h", display_name="Pa")).user.user_id
++    path = f"/api/v1/internal/users/{patient if known else uuid4()}/care-team"
++    headers = [(k.lower().encode(), v.encode()) for k, v in _service_token("notification-service").items()]
++    status, answered, sent_request = [], asyncio.Event(), False
++
++    async def receive():
++        nonlocal sent_request
++        if not sent_request:
++            sent_request = True
++            return {"type": "http.request", "body": b"", "more_body": False}
++        await asyncio.Event().wait()
++
++    async def send(message) -> None:
++        if message["type"] == "http.response.start":
++            status.append(message["status"])
++        elif not message.get("more_body", False):
++            answered.set()
++
++    scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}, "http_version": "1.1", "method": "GET",
++             "scheme": "http", "path": path, "raw_path": path.encode(), "query_string": b"", "root_path": "",
++             "headers": headers, "client": ("127.0.0.1", 1), "server": ("test", 80)}
++    request = asyncio.create_task(app(scope, receive, send))
++    try:
++        async with asyncio.timeout(3):
++            await answered.wait()
++            await writing.wait()
++        assert status == [200 if known else 404] and not release.is_set()
++    finally:
++        release.set()
++        await asyncio.wait_for(request, 5)
++
++
++# --- Deletion ---
++
++
++@pytest.mark.asyncio
++async def test_mvp_105_account_deletion_is_audited(audits) -> None:
++    svc = _svc()
++    user = (await svc.create_user(email="del@test.invalid", password_hash="h", display_name="Del")).user
++    result = await svc.delete_user(user.user_id, reason="user_request")
++    [kw] = [kw for t, kw in audits if t == AuditEventType.ACCOUNT_DELETED]
++    assert kw["subject_user_id"] == str(user.user_id)
++    assert kw["details"] == {"erasure_request_id": str(result.erasure_request_id), "count": 1,
++                             "stores": "account_tokens,clinician_assignments,user_preferences"}
++    # WS-08.14 writes a second row from the route, with action "DELETE /api/v1/users/me".
++    assert (kw["action"], kw["actor_type"], kw["actor_id"]) == ("delete_user", "user", str(user.user_id))
++    _clean(audits)
++
++
++async def test_mvp_105_a_deletion_the_user_did_not_ask_for_is_not_put_down_to_them(audits) -> None:
++    svc = _svc()
++    user = (await svc.create_user(email="del@test.invalid", password_hash="h", display_name="Del")).user
++    assert (await svc.delete_user(user.user_id, reason="admin_request")).success
++    [(_, row)] = audits
++    assert (row["actor_type"], row["actor_id"], row["subject_user_id"]) == (
++        "system", "user-service", str(user.user_id))
++
++
++async def test_mvp_105_a_local_erasure_and_every_store_name_reach_the_row_whole(audits) -> None:
++    """Outside strict there may be no fan-out, so no request id. A text over 128 characters would be redacted."""
++    async def _none(user_id) -> int:
++        return 0
++
++    svc = _svc(event_plane=None, erase_events=_none, oauth_account_repository=SimpleNamespace(delete_for_user=_none))
++    user = (await svc.create_user(email="del@test.invalid", password_hash="h", display_name="Del")).user
++    assert (await svc.delete_user(user.user_id)).success
++    [(_, row)] = audits
++    assert row["details"] == {
++        "count": 1, "stores": "account_tokens,clinician_assignments,event_tables,oauth_accounts,user_preferences"}
++    _clean(audits)
++
++
++async def test_mvp_105_a_failed_or_repeated_deletion_is_not_audited_as_one(audits, monkeypatch) -> None:
++    svc = _svc()
++    user = (await svc.create_user(email="del@test.invalid", password_hash="h", display_name="Del")).user
++
++    async def broken(*args, **kwargs):
++        raise RuntimeError("store down")
++
++    with monkeypatch.context() as patch:
++        patch.setattr(svc._erasure_requests, "finalize", broken)
++        assert (await svc.delete_user(user.user_id)).error_code == "DELETE_FAILED"
++    assert audits == []
++    assert (await svc.delete_user(user.user_id)).success
++    assert (await svc.delete_user(user.user_id)).error_code == "USER_NOT_FOUND"
++    assert len(audits) == 1
++
++
++# --- The chain verifier runs in this service ---
++
++
++def _lifespan_on(monkeypatch, runtime) -> None:
++    @asynccontextmanager
++    async def _service_runtime(app, spec):
++        try:
++            yield runtime
++        finally:
++            if isinstance(runtime, ServiceRuntime):
++                await stop_service_runtime(runtime)
++
++    async def _bridge(**_kwargs):
++        return SimpleNamespace(stop=lambda: asyncio.sleep(0))
++
++    monkeypatch.setattr(main, "service_runtime", _service_runtime)
++    monkeypatch.setattr("src.infrastructure.event_bridge.initialize_event_bridge", _bridge)
++
++
++async def test_mvp_105_the_service_checks_the_audit_chain_until_it_stops(monkeypatch) -> None:
++    monkeypatch.setenv("AUDIT_HMAC_KEY", AUDIT_KEY)
++    await audit_runtime.configure_service_audit("user-service", SimpleNamespace())
++    started, events = asyncio.Event(), []
++
++    async def _verifier(*, stop_event) -> None:
++        started.set()
++        await stop_event.wait()
++        events.append("stopped by its event")
++
++    monkeypatch.setattr("solace_security.audit_runtime.audit_chain_verifier", _verifier)
++    runtime = ServiceRuntime(main.SPEC)
++
++    async def _pool_closed() -> None:
++        events.append("pool closed")
++
++    runtime.register_shutdown("postgres", _pool_closed)  # as start_service_runtime does, before the service starts
++    _lifespan_on(monkeypatch, runtime)
++    async with main.lifespan(FastAPI()):
++        await asyncio.wait_for(started.wait(), 2)
++        assert list(runtime._background_tasks) == ["audit_chain_verifier"]
++        assert runtime.dead_background_task() is None
++        task = runtime._background_tasks["audit_chain_verifier"]
++    assert task.done() and events == ["stopped by its event", "pool closed"]
++
++
++async def test_mvp_105_without_an_audit_configuration_no_verifier_reports_a_broken_chain(monkeypatch) -> None:
++    runtime = fake_runtime(redis=None, environment="development")
++    _lifespan_on(monkeypatch, runtime)
++    async with main.lifespan(FastAPI()):
++        assert runtime.background_tasks == {}

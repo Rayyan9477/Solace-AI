@@ -538,10 +538,10 @@ index 424b42b..e24e108 100644
  
 diff --git a/tests/solace_events/test_mvp_054_payload_redaction.py b/tests/solace_events/test_mvp_054_payload_redaction.py
 new file mode 100644
-index 0000000..2887951
+index 0000000..fa9cd63
 --- /dev/null
 +++ b/tests/solace_events/test_mvp_054_payload_redaction.py
-@@ -0,0 +1,455 @@
+@@ -0,0 +1,467 @@
 +"""MVP-054 (WS-06.12): events carry ids and category codes only (D-24), and dead-letter errors carry no input values.
 +
 +The producers send codes already. ``solace_events.payload_policy`` is the net below them: it acts on the payload that the
@@ -841,6 +841,18 @@ index 0000000..2887951
 +    assert TEXT not in json.dumps(clean)
 +    # Still an event that its consumers can read: a crisis page is not lost over it.
 +    assert type(event).model_validate(clean).event_type == event.event_type
++
++
++@pytest.mark.parametrize(("indicators", "stored", "paths"), [
++    (TEXT, ["uncategorized"], ["trigger_indicators[*]"]),  # the page still says that something was reported
++    (None, ["uncategorized"], ["trigger_indicators[*]"]),
++    ("self_harm", ["self_harm"], ["trigger_indicators[*]"]),
++    (("self_harm",), ("self_harm",), []),
++    (("self_harm", TEXT), ["self_harm", "uncategorized"], ["trigger_indicators[*]"]),
++])
++def test_mvp_054_crisis_indicators_that_are_no_list_keep_their_codes(indicators, stored, paths):
++    assert redact_payload("safety.crisis.detected", {"trigger_indicators": indicators}) == (
++        {"trigger_indicators": stored}, paths)
 +
 +
 +def test_mvp_054_a_payload_without_the_field_is_unchanged():

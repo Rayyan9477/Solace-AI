@@ -4211,10 +4211,10 @@ index 592a228..eb773d2 100644
      assert seen["graph"] is not None and seen["llm"].initialized
 diff --git a/services/orchestrator_service/tests/test_mvp_070_thread_ownership.py b/services/orchestrator_service/tests/test_mvp_070_thread_ownership.py
 new file mode 100644
-index 0000000..a966f52
+index 0000000..bfe37f8
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_070_thread_ownership.py
-@@ -0,0 +1,1008 @@
+@@ -0,0 +1,1022 @@
 +"""MVP-070: a user can neither write to nor read another user's thread."""
 +from __future__ import annotations
 +
@@ -4531,6 +4531,7 @@ index 0000000..a966f52
 +    for answer in r.json() if path == "/batch" else [r.json()]:
 +        assert answer["degraded"] == [OUTAGE] and answer["thread_id"] != THREAD and UUID(answer["thread_id"])
 +    assert THREAD not in {call["thread_id"] for call in b.calls}
++    reg.delay = 0  # the stand-ins are still being bound
 +    # What is left of a crisis reply's 3 s when the turn itself takes all of its 2.8 s.
 +    assert api.CRISIS_THREAD_CHECK_SECONDS + api.CRISIS_ANSWER_SECONDS < 3.0 and api.THREAD_CHECK_TIMEOUT_SECONDS <= 2.0
 +
@@ -4587,10 +4588,12 @@ index 0000000..a966f52
 +
 +
 +async def test_mvp_070_a_calm_message_does_not_wait_longer_than_the_limit():
-+    async with _http(VICTIM, SlowRegistry(cleanup=30.0), FakeBuilder()) as client:
++    reg = SlowRegistry(cleanup=30.0)
++    async with _http(VICTIM, reg, FakeBuilder()) as client:
 +        started = time.monotonic()
 +        answer = (await client.post(f"{BASE}/chat", json={"message": CALM_TEXT, "thread_id": THREAD})).json()
 +        elapsed = time.monotonic() - started
++    reg.delay = 0  # the stand-in is still being bound
 +    assert answer["degraded"] == [OUTAGE] and 1.8 < elapsed < 3.5
 +
 +
@@ -4927,7 +4930,7 @@ index 0000000..a966f52
 +
 +    def __init__(self, builder, session="s1", registry=None, crosses=()):
 +        """``crosses``: the messages that are on their way when the server closes the socket."""
-+        self._inbox, self.sent, self.code, self._crosses = asyncio.Queue(), [], None, crosses
++        self._inbox, self.sent, self.code, self._crosses, self._gone = asyncio.Queue(), [], None, crosses, False
 +        self._inbox.put_nowait({"type": "websocket.connect"})
 +        path = f"{BASE}/ws/{session}"
 +        scope = {"type": "websocket", "scheme": "ws", "path": path, "raw_path": path.encode(), "root_path": "", "headers": [],
@@ -4936,21 +4939,25 @@ index 0000000..a966f52
 +        self.handler = asyncio.create_task(app(scope, self._inbox.get, self._send))
 +
 +    async def _send(self, message):
++        if self._gone:
++            raise OSError("client disconnected")
 +        if message["type"] == "websocket.send":
 +            self.sent.append(json.loads(message["text"])["type"])
 +        elif message["type"] == "websocket.close":
 +            self.code = message["code"]
 +            for text in self._crosses:
 +                self.say(text)
-+            self._inbox.put_nowait({"type": "websocket.disconnect", "code": message["code"]})
++            self.leave()
 +            while not self._inbox.empty():  # as in uvicorn, a close ends when what the client sent before is read
 +                await asyncio.sleep(0.01)
 +
 +    def say(self, text, **extra):
 +        frame = {"type": "chat.message", "content": text, **extra}
-+        self._inbox.put_nowait({"type": "websocket.receive", "text": json.dumps(frame)})
++        if not self._gone:
++            self._inbox.put_nowait({"type": "websocket.receive", "text": json.dumps(frame)})
 +
 +    def leave(self):
++        self._gone = True
 +        self._inbox.put_nowait({"type": "websocket.disconnect", "code": 1006})
 +
 +    async def ended(self, seconds=10):
@@ -5037,6 +5044,7 @@ index 0000000..a966f52
 +    b = HeldPages()
 +    b.go.set()
 +    wire = _refused_socket(b, session)
++    await _until(lambda: wire.sent)
 +    wire.say(CRISIS_TEXT)
 +    wire.leave()
 +    await wire.ended()
@@ -5057,7 +5065,7 @@ index 0000000..a966f52
 +
 +async def test_mvp_070_the_time_for_the_alert_begins_when_the_message_is_read(signed_in, monkeypatch):
 +    monkeypatch.setattr(api, "CRISIS_ANSWER_SECONDS", 1.5)
-+    monkeypatch.setattr(api, "UNREAD_BATCH_SECONDS", 1.4, raising=False)
++    monkeypatch.setattr(api, "UNREAD_BATCH_SECONDS", 1.4)
 +    b = HeldPages()
 +    wire = _refused_socket(b, "s1")
 +    started = time.monotonic()
@@ -5079,8 +5087,14 @@ index 0000000..a966f52
 +
 +@pytest.mark.parametrize("text", [CALM_TEXT, CRISIS_TEXT], ids=["calm", "crisis"])
 +async def test_mvp_070_a_client_that_never_stops_writing_is_closed_too(signed_in, monkeypatch, text):
-+    monkeypatch.setattr(api, "UNREAD_LIMIT_SECONDS", 1.0, raising=False)
-+    b = FakeBuilder()
++    monkeypatch.setattr(api, "UNREAD_LIMIT_SECONDS", 1.0)
++
++    class SlowPages(FakeBuilder):
++        async def crisis_for_refused_message(self, **kw):
++            await asyncio.sleep(0.2)  # the client has always written something more by then
++            return await super().crisis_for_refused_message(**kw)
++
++    b = SlowPages()
 +    wire = _refused_socket(b, "s1")
 +
 +    async def writes():

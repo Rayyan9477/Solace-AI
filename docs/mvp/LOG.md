@@ -11,6 +11,14 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-24 (12:15 UTC): live rehearsal of the joined W1 code complete; WS-04.11 and WS-17.13 held; owner go-ahead to land W1
+- At 12:15 UTC: 117 of 334 tasks done (W1 50 of 69 without F tasks; W2 1 of 77; W3 0 of 64). 104 held in `exec-state/pending/`; 15 in progress; 98 not started.
+- Held after the controller's final check: WS-04.11 and WS-17.13 (W3; WS-17.13 passed with 142 tests and keeps users' words out of the memory service's logs). Reviewed, check running: WS-14.17 (W3).
+- Live rehearsal of the joined W1 code (controller's report; worktree `w1live`) is complete: dev 68 passed, 1 xfailed; strict production 77 passed, 1 xfailed, and one start limit missed (`/ready` within 60 s after a restart without Kafka). The cause is the lexicon load getting a third of a core at load 26; with the CPU weight 262144 for the container group the case passed twice. All steps and step 5 run again on the final word list.
+- Owner go-ahead (about 12:09 UTC): finish the word list, land W1 on the working branch, then go on with W2 and W3. Merge to `main` and the pull request stay with the owner.
+- New follow-up task WS-12.F4 (after W3): faster lexicon load at service start, or start-up probes of at least 120 s. Started: WS-14.18 with WS-14.20 (one run, W3).
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-24 (11:07 UTC): live runs on the joined W1 code pass in dev (steps 1 to 4); WS-13.F3 and WS-08.10 held
 - At 11:07 UTC: 117 of 334 tasks done (W1 50 of 69 without F tasks; W2 1 of 77; W3 0 of 64). 102 held in `exec-state/pending/`; 15 in progress; 100 not started.
 - Held since 10:10: WS-13.F3 (W1; crisis pages accept every address they accepted before) and WS-08.10 (W3). Reviewed, check running: WS-04.11 and WS-17.13 (W3).

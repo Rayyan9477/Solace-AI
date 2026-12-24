@@ -615,7 +615,7 @@ index 6caeb2d..1f5d75d 100644
                  logger.warning("progress_repository_query_failed", error=str(e))
  
 diff --git a/services/therapy_service/src/infrastructure/redis_session_repository.py b/services/therapy_service/src/infrastructure/redis_session_repository.py
-index b0b0927..4d30541 100644
+index b0b0927..2c2ad3d 100644
 --- a/services/therapy_service/src/infrastructure/redis_session_repository.py
 +++ b/services/therapy_service/src/infrastructure/redis_session_repository.py
 @@ -14,8 +14,9 @@ session state to this store on every mutation and reads-through on a cache miss
@@ -630,18 +630,16 @@ index b0b0927..4d30541 100644
    2. ``SessionManager`` intentionally stays synchronous (its in-process dict is the
       per-request working copy → aliasing preserved); durability is driven from the
       already-async orchestrator, which no-ops when no store is injected;
-@@ -32,8 +33,9 @@ Principles: Repository Pattern, Dependency Inversion
+@@ -32,6 +33,8 @@ Principles: Repository Pattern, Dependency Inversion
  from __future__ import annotations
  
  import json
++from collections.abc import Callable
 +from dataclasses import replace
  from datetime import datetime, timezone
--from typing import Any
-+from typing import Any, Callable
+ from typing import Any
  from uuid import UUID
- 
- import structlog
-@@ -41,6 +43,7 @@ from pydantic import Field
+@@ -41,6 +44,7 @@ from pydantic import Field
  from pydantic_settings import BaseSettings, SettingsConfigDict
  
  from ..domain.models import SessionState
@@ -649,7 +647,7 @@ index b0b0927..4d30541 100644
  from ..domain.session_manager import SessionRepository
  from ..schemas import (
      HomeworkDTO,
-@@ -119,7 +122,7 @@ def _dict_to_session(data: dict[str, Any]) -> SessionState:
+@@ -119,7 +123,7 @@ def _dict_to_session(data: dict[str, Any]) -> SessionState:
          homework_assigned=[HomeworkDTO(**h) for h in data.get("homework_assigned", [])],
          messages=data.get("messages", []),
          phase_history=data.get("phase_history", []),
@@ -658,7 +656,7 @@ index b0b0927..4d30541 100644
          safety_flags=data.get("safety_flags", []),
          engagement_score=data.get("engagement_score", 0.0),
          session_rating=data.get("session_rating"),
-@@ -144,8 +147,9 @@ _RISK_ORDER: dict[str, int] = {
+@@ -144,8 +148,9 @@ _RISK_ORDER: dict[str, int] = {
  
  def max_risk(a: RiskLevel, b: RiskLevel) -> RiskLevel:
      """Return the higher of two risk levels — in-session escalation is monotonic,
@@ -670,7 +668,7 @@ index b0b0927..4d30541 100644
  
  
  def merge_safety_fields(target: SessionState, committed: SessionState) -> None:
-@@ -179,6 +183,8 @@ class RedisSessionRepository(SessionRepository):
+@@ -179,6 +184,8 @@ class RedisSessionRepository(SessionRepository):
          self._settings = settings or RedisSessionRepositorySettings()
          self._client: Any = client
          self._initialized = client is not None
@@ -679,7 +677,7 @@ index b0b0927..4d30541 100644
  
      # -- Key helpers --
  
-@@ -225,6 +231,11 @@ class RedisSessionRepository(SessionRepository):
+@@ -225,6 +232,11 @@ class RedisSessionRepository(SessionRepository):
          load-bearing safety fields (:func:`merge_safety_fields`), and retry. A new
          session (key absent, base version 0) commits under the same WATCH and
          increments the per-user counter exactly once.
@@ -691,7 +689,7 @@ index b0b0927..4d30541 100644
          """
          if not self._initialized or self._client is None:
              raise RuntimeError("therapy session redis not initialized; cannot CAS-save")
-@@ -240,13 +251,17 @@ class RedisSessionRepository(SessionRepository):
+@@ -240,13 +252,17 @@ class RedisSessionRepository(SessionRepository):
              try:
                  await pipe.watch(key)
                  existing = await pipe.get(key)
@@ -714,7 +712,7 @@ index b0b0927..4d30541 100644
                  pipe.multi()
                  pipe.set(key, payload, ex=ttl)
                  pipe.sadd(index_key, str(session.session_id))
-@@ -255,13 +270,13 @@ class RedisSessionRepository(SessionRepository):
+@@ -255,13 +271,13 @@ class RedisSessionRepository(SessionRepository):
                      pipe.incr(count_key)
                      pipe.expire(count_key, ttl)
                  await pipe.execute()  # WatchError if `key` changed between watch and exec
@@ -729,7 +727,7 @@ index b0b0927..4d30541 100644
                  logger.info("therapy_session_cas_conflict", session_id=str(session.session_id))
                  return False
  
-@@ -275,14 +290,21 @@ class RedisSessionRepository(SessionRepository):
+@@ -275,14 +291,21 @@ class RedisSessionRepository(SessionRepository):
          (:func:`merge_safety_fields` — union ``safety_flags``, keep the higher
          ``current_risk``), rebases onto the committed version, and retries. Only the
          safety fields are merged; other fields remain last-writer-wins (the
@@ -1324,10 +1322,10 @@ index 0000000..25728f7
 +        await orch.get_user_progress(uid)
 diff --git a/services/therapy_service/tests/test_mvp_192_removed_sessions.py b/services/therapy_service/tests/test_mvp_192_removed_sessions.py
 new file mode 100644
-index 0000000..011a83f
+index 0000000..96a360a
 --- /dev/null
 +++ b/services/therapy_service/tests/test_mvp_192_removed_sessions.py
-@@ -0,0 +1,405 @@
+@@ -0,0 +1,436 @@
 +"""MVP-192 / MVP-196: a session that was ended, deleted or erased is never stored again by a call that was still
 +running on the same worker, and the record of an ended session holds the highest risk that it reached."""
 +from __future__ import annotations
@@ -1471,6 +1469,8 @@ index 0000000..011a83f
 +        else:
 +            _at_exec(worker.store, lambda: worker.remove(how))
 +    assert await worker.orch._persist_session(session) is True
++    if how == "erase" and point != "exec":  # not even the index and the counter of the user
++        assert await worker.other_client._client.keys("*") == []
 +    await worker.assert_gone()
 +
 +
@@ -1484,6 +1484,22 @@ index 0000000..011a83f
 +    result = await worker.turn(text)
 +    assert result.success is True and result.degraded == [] and result.next_steps
 +    await worker.assert_gone()
++
++
++async def test_a_removed_session_needs_no_store() -> None:
++    """The store is not even asked, so its outage does not mark the turn as degraded."""
++    llm = AnsweringLLM()
++    worker = _Worker(llm_client=llm)
++    await worker.start()
++
++    async def _broken(session) -> None:
++        raise ConnectionError("redis down")
++
++    async def _end_then_outage() -> None:
++        await worker.remove("end")
++        worker.store.save_session_cas_merge = _broken
++    _once(llm, "generate", before=_end_then_outage)
++    assert (await worker.turn(NORMAL)).degraded == []
 +
 +
 +@TEXTS
@@ -1556,7 +1572,7 @@ index 0000000..011a83f
 +    if point == "record":
 +        worker.orch._event_bus = _Bus()
 +    else:
-+        _once(worker.uow.treatment_plans, "get", after=lambda: worker.remove("erase"))
++        _once(worker.uow.treatment_plans, "get", before=lambda: worker.remove("erase"))
 +    assert (await worker.orch.end_session(worker.sid, worker.uid)).error_code == "SESSION_NOT_FOUND"
 +    assert await worker.uow.sessions.get_by_user(worker.uid) == [] == await worker.uow.treatment_plans.get_by_user(worker.uid)
 +    await worker.assert_gone()
@@ -1595,6 +1611,19 @@ index 0000000..011a83f
 +    assert record.current_risk == RiskLevel.CRITICAL
 +    assert set(record.safety_flags) == screen_text(ELEVATED_TEXT).categories | screen_text(CRITICAL_TEXT).categories
 +    await worker.assert_gone()
++
++
++async def test_a_new_category_at_the_same_risk_is_recorded_as_well() -> None:
++    worker = _Worker()
++    await worker.start()
++    session = worker.orch._session_manager.get_session(worker.sid)
++    session.current_risk, session.safety_flags = RiskLevel.CRITICAL, ["self_harm"]
++
++    async def _new_flag() -> None:
++        session.safety_flags.append("suicidal_ideation")
++    _once(worker.uow.sessions, "save", before=_new_flag)
++    await worker.remove("end")
++    assert (await _record(worker)).safety_flags == ["self_harm", "suicidal_ideation"]
 +
 +
 +async def test_a_record_without_news_is_written_once() -> None:

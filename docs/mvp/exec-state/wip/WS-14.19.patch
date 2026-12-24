@@ -23,8 +23,84 @@ index 438922c..cd8b6c5 100644
        USER_SERVICE_NOTIFICATION_SERVICE_URL: *notification-url
        SECURITY_JWT_SECRET: ${AUTH_SECRET_KEY:-dev-jwt-secret-key-minimum-32-chars}
        # base of the verification and set-password links (WS-14.6, WS-14.9)
+diff --git a/docs/mvp/exec-state/reports/WS-14.19-report.md b/docs/mvp/exec-state/reports/WS-14.19-report.md
+new file mode 100644
+index 0000000..dae2d6f
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-14.19-report.md
+@@ -0,0 +1,35 @@
++# WS-14.19 report: profile URL and bio rules; dead therapy-progress client removed (MVP-329, MVP-331)
++
++Status: done, for review. Base tree `2cc0a6c216965e844097a9004b20886320b2bbcc`. The run's final tree, shared with WS-14.22, is
++`526f3780b73ab22860959bd90cbc94cdbe509984` (`WS-14.19:head` `9a5cf131...` was taken before the adapted test below).
++
++## Files
++- `services/user-service/src/api.py`: `avatar_url` and `bio` validators on `UpdateProfileRequest`, with fixed messages. Not on the `User` entity.
++- `services/user-service/src/domain/service.py`: removed `UserProgress`, `get_progress`, `_fetch_therapy_progress`, `therapy_service_url`,
++  `_get_service_auth_headers`, `self._token_manager`; the guarded `service_auth` import is now a plain import of `service_auth_headers`.
++- `docker-compose.yml`: `USER_SERVICE_THERAPY_SERVICE_URL` removed. `deploy/env/env-contract.yaml`: its row is `retired: true`.
++- `services/user-service/tests/test_mvp_329_profile_fields.py` (new).
++- `services/user-service/tests/test_mvp_106_transactional_signup.py`: **assertions removed** (see below).
++
++## RED
++- New tests: `33 failed, 4 passed` (every hostile URL and bio accepted; `get_progress` present).
++- Contract row retired before the code changed: `3 failed, 12 passed` (`test_no_code_reads_a_retired_name`,
++  `test_every_app_variable_is_registered[dev|strict]`).
++
++## GREEN and regression
++See WS-14.22-report.md (one run for both). Env contract and lint gate: 19 passed.
++
++## Changed existing test
++`test_mvp_327_other_service_paths_never_echo_exception_text` called `_fetch_therapy_progress`, which the brief deletes. Removed that call and
++`therapy_progress_fetch_failed` from the expected events. All other assertions are unchanged. The readiness note said no test used it; this one did.
++
++## Proposed rulings
++- `avatar_url` also refuses `<`, `>`, `"` - they are never valid unencoded in a URL and could leave an HTML attribute - cost if wrong: a client must percent-encode.
++- `bio` length (500) is counted before `\r\n` becomes `\n` - simple and on the strict side - cost if wrong: a near-limit Windows bio gets 422.
++- The readiness rulings (CRLF, `Cc`, backslash, port) are applied as written.
++
++## Not verified / hand-offs
++- No check of stored `avatar_url`/`bio` values: old rows stay as they are (by design), so a future renderer must still escape.
++- Bidi and zero-width format characters (`Cf`) are accepted.
++- Ruff findings left in `api.py` and `service.py` were there at base (none new).
++- Hand-offs: none.
+diff --git a/docs/mvp/exec-state/reports/WS-14.22-report.md b/docs/mvp/exec-state/reports/WS-14.22-report.md
+new file mode 100644
+index 0000000..6ac72da
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-14.22-report.md
+@@ -0,0 +1,29 @@
++# WS-14.22 report: canonical profile locale on the route (D-29)
++
++Status: done, for review (safety-critical). Base tree `c29993fc9b376718255c46fac3618250298f0c6f`, head tree
++`526f3780b73ab22860959bd90cbc94cdbe509984`.
++
++## Files
++- `services/user-service/src/api.py`: `field_validator("locale")` returns `normalize_locale(value)`; `None` stays `None`.
++- `services/user-service/tests/test_mvp_221_profile_locale.py` (new; also one route-level 422 case).
++- `tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py`: one case, `fr_fr` is stored as `fr-FR` in the column.
++- `domain/service.py`: no change needed for this task. WS-08.7 already persists the entity's normalized value (the readiness fix).
++
++## RED
++`14 failed, 3 passed` on the new file (raw values passed through; malformed tags accepted; the route called the service with them).
++The Postgres case is a lock and passed at base. Proof that it bites: on a copy, without the re-read line in `update_user`, it fails
++(`1 failed`; unchanged copy `1 passed`).
++
++## GREEN and regression (both tasks)
++- `services/user-service/tests`: 1412 passed (the first full run had 1 failure, the WS-14.19 test adaptation).
++- `tests/realinfra/accounts-roster-consent-erasure` (`SOLACE_REQUIRE_REALINFRA=1`): 162 passed.
++- `tests/deploy/test_env_contract.py` + `tests/build/test_mvp_038_lint_gate.py`: 19 passed.
++- Mutants on a copy (11: each URL and bio rule, the locale validator, the persist line): all killed. The copy was removed.
++
++## Proposed rulings
++None beyond the readiness rulings (fixed message; no allowed-country list).
++
++## Not verified / hand-offs
++- The full stack was not run; the `loc` claim is WS-08.21.
++- `test_d29_profile_update_persists_the_canonical_locale` uses the in-memory store; the column is covered by the Postgres case.
++- Hand-offs: none new. `docs/api/auth.md` already says `PUT /users/me` takes the register locale forms (now true for the 422 as well).
 diff --git a/services/user-service/src/api.py b/services/user-service/src/api.py
-index d57c343..8263a3b 100644
+index d57c343..34fae6b 100644
 --- a/services/user-service/src/api.py
 +++ b/services/user-service/src/api.py
 @@ -10,17 +10,19 @@ Principles: Clean API Design, Dependency Injection, DTOs
@@ -49,7 +125,7 @@ index d57c343..8263a3b 100644
  from .domain.value_objects import ConsentType, PasswordPolicy
  from .domain.service import CLINICIAN_NOT_ACTIVE, UpdateUserResult, UserService
  from .infrastructure.jwt_service import TokenPayload
-@@ -54,6 +56,43 @@ class UpdateProfileRequest(BaseModel):
+@@ -54,6 +56,44 @@ class UpdateProfileRequest(BaseModel):
      avatar_url: str | None = Field(default=None, max_length=500)
      bio: str | None = Field(default=None, max_length=500)
  
@@ -64,7 +140,8 @@ index d57c343..8263a3b 100644
 +    @field_validator("avatar_url")
 +    @classmethod
 +    def _plain_https_url(cls, value: str | None) -> str | None:
-+        if value is not None and not _is_plain_https_url(value):
++        # "" removes the picture: None means "leave unchanged".
++        if value and not _is_plain_https_url(value):
 +            raise ValueError("avatar_url must be an absolute https URL without credentials, spaces or markup")
 +        return value
 +
@@ -379,36 +456,46 @@ index 0000000..1036326
 +    assert received == [{"locale": "en-GB"}]
 diff --git a/services/user-service/tests/test_mvp_329_profile_fields.py b/services/user-service/tests/test_mvp_329_profile_fields.py
 new file mode 100644
-index 0000000..6d3b702
+index 0000000..cb4bc7d
 --- /dev/null
 +++ b/services/user-service/tests/test_mvp_329_profile_fields.py
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,100 @@
 +"""MVP-329 / MVP-331: profile URLs and bios are safe to render later; the dead therapy-progress client is gone."""
 +from __future__ import annotations
 +
++from types import SimpleNamespace
++
 +import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++from fixtures import InMemoryUserPreferencesRepository, InMemoryUserRepository
 +from pydantic import ValidationError
 +
-+from src.api import UpdateProfileRequest
++from src.api import UpdateProfileRequest, get_current_user, get_user_service, router
 +from src.domain.entities import User
++from src.domain.service import UserService
 +
 +
 +@pytest.mark.parametrize("url", ["javascript:alert(1)", "data:text/html;base64,PHNjcmlwdD4=",
 +                                 "http://tracker.example/p.gif", "https://exa mple.test/a.png",
 +                                 "//evil.example/x.png", "https://user:pw@cdn.example.test/a.png",
-+                                 "", "/a.png", "https:///a.png", "https://:443/a.png", "https://@cdn.example.test/a.png",
++                                 " ", "/a.png", "https:///a.png", "https://:443/a.png", "https://@cdn.example.test/a.png",
 +                                 "https://cdn.example.test:99999/a.png", "https://cdn.example.test:port/a.png",
 +                                 "https://[::1/a.png", "https://cdn.example.test\\@evil.example/a.png",
 +                                 " https://cdn.example.test/a.png", "https://cdn.example.test/a\n.png",
 +                                 "https://cdn.example.test/a\x00.png", 'https://cdn.example.test/a.png"onerror="x',
 +                                 "https://cdn.example.test/<script>",
++                                 # One refused character each, so that no other rule hides a lost one.
++                                 "https://cdn.example.test\\a.png", "https://cdn.example.test/a\\b.png",
++                                 "https://cdn.example.test/a<b", "https://cdn.example.test/a>b",
++                                 'https://cdn.example.test/a"b', "https://cdn.example.test/a\u2028b",
 +                                 "https://cdn.example.test/\ud800", "https://cdn.example.test/" + "a" * 500])
 +def test_mvp_329_avatar_url_must_be_plain_https(url) -> None:
 +    with pytest.raises(ValidationError):
 +        UpdateProfileRequest(avatar_url=url)
 +
 +
-+@pytest.mark.parametrize("bio", ["<script>alert(1)</script>", "a > b", "bad\x00byte", "\x1b[31mred", "lone\rreturn",
++@pytest.mark.parametrize("bio", ["<script>alert(1)</script>", "a > b", "a < b", "bad\x00byte", "\x1b[31mred", "lone\rreturn",
 +                                 "next\x85line", "half\ud800pair", "a" * 501])
 +def test_mvp_329_bio_rejects_markup_and_control_characters(bio) -> None:
 +    with pytest.raises(ValidationError):
@@ -433,7 +520,25 @@ index 0000000..6d3b702
 +    assert request.bio == "Line one\nLine two\tend"
 +    assert UpdateProfileRequest(avatar_url="https://cdn.example.test:8443/a.png?v=1&s=%20#x").avatar_url
 +    assert UpdateProfileRequest(avatar_url=None, bio=None).model_dump(exclude_none=True) == {}
-+    assert UpdateProfileRequest(bio="").bio == ""
++
++
++@pytest.mark.parametrize("stored", ["https://cdn.example.test/me.png", "http://old.example/me.png", ""])
++async def test_mvp_329_an_empty_value_clears_the_field(stored) -> None:
++    users = InMemoryUserRepository()
++    user = User(email="c@example.com", password_hash="x", display_name="C", avatar_url=stored, bio="about me")
++    await users.save(user)
++    service = UserService(user_repository=users, preferences_repository=InMemoryUserPreferencesRepository())
++    app = FastAPI()
++    app.include_router(router)
++    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(user_id=user.user_id)
++    app.dependency_overrides[get_user_service] = lambda: service
++
++    answer = TestClient(app).put("/users/me", json={"display_name": "New", "avatar_url": "", "bio": ""})
++
++    assert answer.status_code == 200
++    assert (answer.json()["display_name"], answer.json()["avatar_url"]) == ("New", "")
++    kept = await users.get_by_id(user.user_id)
++    assert (kept.display_name, kept.avatar_url, kept.bio) == ("New", "", "")
 +
 +
 +def test_mvp_329_windows_line_breaks_are_stored_as_newlines() -> None:
@@ -456,10 +561,10 @@ index 0000000..6d3b702
 +    assert not hasattr(service, "ServiceTokenManager")
 +    assert "therapy_service_url" not in service.ServiceIntegrationSettings.model_fields
 diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
-index 8cec2af..c8fc378 100644
+index 8cec2af..a613368 100644
 --- a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
 +++ b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
-@@ -395,3 +395,10 @@ async def test_ws14_f2_the_token_stores_exception_quotes_neither_the_token_nor_t
+@@ -395,3 +395,18 @@ async def test_ws14_f2_the_token_stores_exception_quotes_neither_the_token_nor_t
      shown = "".join(traceback.format_exception(raised.value)) + repr(raised.value)
      for private in (env.link, OLD, env.email, PHONE, "synthetic bio"):
          assert private not in shown
@@ -470,3 +575,11 @@ index 8cec2af..c8fc378 100644
 +
 +    assert result.success is True
 +    assert (result.user.locale, (await env.row())["locale"]) == ("fr-FR", "fr-FR")
++
++
++async def test_mvp_329_an_empty_avatar_url_clears_the_column(env) -> None:
++    assert (await env.svc.update_user(env.uid, avatar_url="https://cdn.example.test/me.png")).success is True
++    result = await env.svc.update_user(env.uid, avatar_url="")
++
++    assert result.success is True
++    assert (result.user.avatar_url, (await env.row())["avatar_url"]) == ("", "")
