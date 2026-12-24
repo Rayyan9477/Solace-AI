@@ -2,13 +2,13 @@
 
 Written by the scribe agent, documentation only. Updated for 2026-12-24 at about 01:15 UTC. Each fact names its source in brackets. Anything I could not confirm is marked **not confirmed**.
 
-## 1. Where things stand (01:15 UTC, 2026-12-24)
+## 1. Where things stand (02:26 UTC, 2026-12-24)
 
-- **Branch:** `claude/sleepy-bell-1va8qc`. HEAD is `aa2ab2a` (WS-10.11, WS-08.4 and WS-12.8 held, and the running lanes; the 00:23 commit). Earlier: `db25803` (23:00, WS-04.F3). `main` is `1a720d3` and must not be touched without the owner. Whether the branch is pushed is **not confirmed**. [git log]
-- **Landed on the branch since 00:23:** WS-13.13 (contract tests of the crisis pager; a page without codes reads "not classified (open the patient record)"). [ledger 00:42:45]
+- **Branch:** `claude/sleepy-bell-1va8qc`. HEAD is `512f11a` (the latest commit, WS-13.13 and the crisis pager). `main` is `1a720d3` and must not be touched without the owner. Whether the branch is pushed is **not confirmed**. [git log]
+- **Landed on the branch since 01:15:** WS-13.13 (every crisis event the services send reaches the pager as one page). [git log 512f11a]
 - **Commit rule:** at most one commit an hour unless urgent; the controller commits. [owner rule]
 - **Uncommitted in the main tree** (the controller's files; they go into the next commit): the scribe's three files, the controller scripts, `wip/`, and the modified `CLAUDE.md`, `docs/mvp/*`, `services/diagnosis_service/*`, `src/solace_infrastructure/runtime/*`, `tests/bootstrap/*`. [git status]
-- **Agents and worktrees are alive.** They are gone only when this session's machine is gone. The machine was overloaded at the last checks, so run one check at a time. Check `ps` and `docker ps` before you start a lane. Worktrees are not durable copies: the patches in `exec-state/wip/` and `exec-state/pending/` are.
+- **Agents and worktrees are alive.** They are gone only when this session's machine is gone. Check `ps` and `docker ps` before you start a lane, and run one check at a time. Worktrees are not durable copies: the patches in `exec-state/wip/` and `exec-state/pending/` are.
 - **Deadline:** W1 to W3 engineering by 2026-12-25 19:00 UTC, quality first. [owner, 10:55 UTC on 2026-12-23]
 
 Counts per wave, from the task rows in `docs/mvp/TRACKER.md` (334 rows, by section header). W1 without the F tasks is 50 of 69 done.
@@ -17,15 +17,15 @@ Counts per wave, from the task rows in `docs/mvp/TRACKER.md` (334 rows, by secti
 |---|---|---|---|---|---|
 | W0 | 65 | 0 | 0 | 0 | 65 (55 phase tasks plus 10 F tasks) |
 | W1 | 51 (50 without F) | 14 | 2 | 3 | 70 (69 without F) |
-| W2 | 1 | 37 | 9 | 30 | 77 |
-| W3 | 0 | 17 | 4 | 43 | 64 |
+| W2 | 1 | 40 | 8 | 28 | 77 |
+| W3 | 0 | 18 | 4 | 42 | 64 |
 | W4 | 0 | 0 | 0 | 26 | 26 |
 | W5 | 0 | 0 | 0 | 32 | 32 |
-| **Total** | **117** | **68** | **15** | **134** | **334** |
+| **Total** | **117** | **72** | **14** | **131** | **334** |
 
 - Open: W1 19 task rows (14 held, 2 running, 3 not started), plus the barrier tasks WS-05.F2, WS-12.F2 and WS-12.F3, which are not in the tracker. W2 76 open, W3 64 open. W4 and W5 (58) come after, per owner.
-- Pending held patches: 68 files in `exec-state/pending/`. [ls pending]
-- **Finished and reviewed, waiting for the controller's final check before they are held:** WS-15.5, WS-08.5, WS-02.9 (W2), WS-03.7 with WS-05.13, and WS-06.11 (W3). The checks run one at a time because the machine was overloaded. The tracker still shows them in-progress.
+- Pending held patches: 72 files in `exec-state/pending/`. [ls pending]
+- **Waiting for the controller's final check** (the tracker still shows them in-progress): WS-03.7 with WS-05.13 (W3) and WS-08.5 (W2).
 
 ## 2. How to resume in a new session
 
@@ -59,31 +59,35 @@ Counts per wave, from the task rows in `docs/mvp/TRACKER.md` (334 rows, by secti
 
 | Task | What it does | Worktree | Patch, base or start point | Notes |
 |---|---|---|---|---|
-| WS-12.3 | Crisis lexicon v1: `screen_text`, the 200+ phrase set, the clinical record | `lexm` | `wip/WS-12.3-D.patch` (merge `47cd71d` plus part D), base `7a9fb1c` | Part D running, then its review, then the closing batch in `briefs/WS-12.3-E-brief.md` (first-person danger forms, one false CRITICAL SI-END-IT-INTENT, start-up load time by digest; ruled, not built). Then it closes and lands. |
-| WS-12.9 | Escalation: same-turn rule, one page per rise, B-2 `/escalate` status | `ws129` | `wip/WS-12.9.patch`, base `8590c6e` | Running on the reviewed WS-12.8 tree. Deletes two replaced files; they land only with the safety chain, and the owner was told (ruling 00:58). |
-| WS-16.4 | Self-harm symptoms and LLM-reported ideation raise the turn's risk | `ws164` | `wip/WS-16.4.patch`, base `93a0896` | W2. Starts on the reviewed WS-16.3 tree. |
+| WS-12.3 | Crisis lexicon v1: `screen_text`, the 200+ phrase set, the clinical record | `lexm` | `wip/WS-12.3-D.patch` (merge `47cd71d` plus part D), base `7a9fb1c` | Part D: the second full test run is done with 3 failures being fixed; then its review, then the closing batch in `briefs/WS-12.3-E-brief.md` (first-person danger forms, one false CRITICAL SI-END-IT-INTENT, start-up load time by digest; ruled, not built). Then it closes and lands. |
+| WS-12.9 | Escalation: same-turn rule, one page per rise, B-2 `/escalate` status | `ws129` | `wip/WS-12.9.patch`, base `8590c6e` | W1. Running on the reviewed WS-12.8 tree. Deletes two replaced files; they land only with the safety chain (owner told, ruling 00:58). |
 | WS-10.10 | Durable, encrypted Postgres checkpointer with TTL, prune and erasure | `orc8` | `wip/WS-10.10.patch`, base `481d315` | W2. On the full chat stack. |
 | WS-10.13 | Word-bounded chat topics; templates only for short formulaic messages | `orc7` | `wip/WS-10.13.patch`, base `29db609` | W2. Side by side with 10.14. |
-| WS-10.14 | Progress updates reach therapy; active treatment is honoured | `ws1014` | `wip/WS-10.14.patch`, base `29db609` | W2. |
-| WS-15.6 | Crisis replies report the real phase, list the shared resources and never fail on session errors | see `lanes.txt` | see `wip/README.md` | W2. Running. |
-| WS-17.9 | Context assembly reads durable history, previous summary, facts and safety state | `ws177` | `wip/WS-17.9.patch`, base `3c63f2a` | W2. On held WS-17.7. |
+| WS-10.14 | Progress updates reach therapy; active treatment is honoured | `ws1014` | `wip/WS-10.14.patch`, base `29db609` | W2. Reviewed; a closing round runs. The task now also owns `langgraph/aggregator.py` (ruling in the ledger). |
+| WS-10.16 | Orchestrator-to-safety `/check` contract (IF-11) | `ws1016` | see `wip/README.md` | W2. Started. |
+| WS-16.4 | Self-harm symptoms and LLM-reported ideation raise the turn's risk | `ws164` | `wip/WS-16.4.patch`, base `93a0896` | W2. On the reviewed WS-16.3 tree. |
+| WS-15.6 | Crisis replies report the real phase, list the shared resources and never fail on session errors | `ws156` | see `wip/README.md` | W2. Started. |
+| WS-08.6 | Atomic refresh rotation with a 30-second grace; sessions end at the latest 30 days after sign-in | `ws086` | see `wip/README.md` | W2. Started. |
 | WS-14.13 | IF-16 erasure consumer helper for every PHI service | `ws1413` | `wip/WS-14.13.patch`, base `db25803` | W3. On the reviewed WS-06.11 tree and held WS-09.9 to 09.11. |
+| WS-14.16 | Consent gate inputs and the account chain | `ws1416` | see `wip/README.md` | W3. Started on the held account chain plus WS-06.11. |
 
-Finished and waiting for the controller's final check (they stay in-progress in the tracker until then): WS-15.5 (`wip/WS-15.5.patch`), WS-08.5 (`wip/WS-08.5.patch`), WS-02.9 (`wip/WS-02.9.patch`), WS-03.7 with WS-05.13 (`wip/WS-03.7.patch`), WS-06.11 (`wip/WS-06.11.patch`).
+Waiting for the controller's final check (still in-progress in the tracker): WS-03.7 with WS-05.13 (`wip/WS-03.7.patch`) and WS-08.5 (`wip/WS-08.5.patch`).
 
-Not yet on the branch and not held: WS-12.10 and WS-12.11 (todo, after WS-12.9) and WS-05.22 (todo, after the lexicon closes).
+Not yet started: WS-12.10 and WS-12.11 (todo, after WS-12.9) and WS-05.22 (todo, after the lexicon closes).
 
 ## 4. Held patches (built and reviewed, not on the branch)
 
 Sources: tracker notes, `plan/W2-order.md` section 5, `plan/W3-order.md` section 6, readiness files, ledger.
 
-**Held recently:**
+**Held since 01:15 (all verified by the controller):** WS-15.5 (`pending/WS-15.5.patch`, W2), WS-02.9 (`pending/WS-02.9.patch`, W2), WS-17.9 (`pending/WS-17.9.patch`, W2), WS-06.11 (`pending/WS-06.11.patch`, W3).
+
+**Held earlier:**
 - WS-12.7 (`pending/WS-12.7.patch`, W1): protective factors, a closed set, frozen after closing round 3 (ruling 00:58).
 - WS-16.3 (`pending/WS-16.3.patch`, W2): diagnosis screens first; the session store is read outside the session lock and repeated if a session ended meanwhile (ruling 00:47).
 - WS-09.14 (`pending/WS-09.14.patch`, W3): record ids stay readable in logs.
-- WS-10.11 (held 23:26, until the W1 barrier), WS-08.4 (held 23:34, until the W1 barrier; a session ends at the latest 30 days after sign-in, ruling 00:33), WS-12.8 (held 23:55, part of the safety chain).
+- WS-10.11 (held 23:26, until the W1 barrier), WS-08.4 (held 23:34, until the W1 barrier), WS-12.8 (held 23:55, part of the safety chain).
 
-**Landed on the branch (W1):** WS-13.13 (`daf2168`).
+**Landed on the branch (W1):** WS-13.13 (`512f11a`).
 
 **W1 chat stack (11 tasks, all held): they wait for the lexicon, WS-12.6 and WS-16.F2.** Landing order:
 1. The lexicon (WS-12.3: wip part D, then the closing batch).
@@ -108,17 +112,17 @@ Sources: tracker notes, `plan/W2-order.md` section 5, `plan/W3-order.md` section
 ## 5. Next steps in order
 
 **Until W1 closes (19 rows open, plus the barrier tasks):**
-1. The next commit (controller): the final checks and holds of WS-15.5, WS-08.5, WS-02.9, WS-03.7 with WS-05.13 and WS-06.11; the held WS-12.7, WS-16.3 and WS-09.14; `wip/` via `save-state.sh`; and the docs.
-2. WS-12.3: finish part D's run and review, then the closing batch in `briefs/WS-12.3-E-brief.md`; close and land.
+1. The next commit (controller): the final checks and holds of WS-03.7 with WS-05.13 and WS-08.5; the held WS-15.5, WS-02.9, WS-17.9 and WS-06.11; `wip/` via `save-state.sh`; and the docs.
+2. WS-12.3: fix the 3 failures of part D's second run, finish its review, then the closing batch in `briefs/WS-12.3-E-brief.md`; close and land.
 3. WS-12.9 (running on the WS-12.8 tree), then WS-12.10 and WS-12.11. WS-12.9's two file deletions land with the safety chain.
 4. Land WS-12.6 and WS-16.F2; then the chat stack in the order of section 4, WS-11.3 last.
 5. WS-05.22 after the lexicon closes. Then the barrier tasks WS-05.F2, WS-12.F2 and WS-12.F3.
 6. W1 barrier (E1 to E8), run here.
 7. To-do at the W1 close: update the wording of DECISIONS.md D-05, D-06, D-21, D-22, D-28 and D-29. They still say sign-off before go-live; the 10:45 UTC ruling moved it to after the launch.
 
-**Then W2 (76 open):** in progress: WS-02.9 on 02.8 (finished); WS-08.5 on 08.4 (finished); WS-10.10, 10.13, 10.14 on the chat stack; WS-16.4 on the reviewed WS-16.3 tree; WS-17.9 on 17.7; WS-15.5 and WS-15.6. Critical path (`W2-order.md`): 09.7, 09.8, 04.8, 10.10, 11.7, 11.8, 11.9, 11.10, 11.13, 11.15. WS-06.F3 (move `CrisisPublishRetrier` into `solace_events`) before therapy and diagnosis go live; its brief is **not confirmed**. One full stack at a time.
+**Then W2 (76 open):** running: WS-08.6 (30-day session limit), WS-10.16, WS-15.6, WS-10.10, WS-10.13, WS-10.14 (closing round), WS-16.4 on the reviewed WS-16.3 tree. Reviewed and held: WS-15.5, WS-02.9, WS-17.9, WS-08.5 (waiting for the check). Critical path (`W2-order.md`): 09.7, 09.8, 04.8, 10.10, 11.7, 11.8, 11.9, 11.10, 11.13, 11.15. WS-06.F3 (move `CrisisPublishRetrier` into `solace_events`) before therapy and diagnosis go live; its brief is **not confirmed**. One full stack at a time.
 
-**Then W3 (64 open):** 03.7 with 05.13 (finished), then 03.8 and 04.11; 04.10 after 03.7 (needs 09.9, 09.10 and 09.11). 14.13 is running on the WS-06.11 tree. 05.12, 13.14 and 14.19 are ready. The full stack is the bottleneck for 04.10, 04.11, 05.15 and 05.16.
+**Then W3 (64 open):** running: WS-14.13 (on the WS-06.11 tree) and WS-14.16 (on the account chain plus WS-06.11). Waiting for the check: WS-03.7 with WS-05.13, then 03.8 and 04.11; 04.10 after 03.7 (needs 09.9, 09.10 and 09.11). 05.12, 13.14 and 14.19 are ready. The full stack is the bottleneck for 04.10, 04.11, 05.15 and 05.16.
 
 **Then** W4 (26) and W5 (32) and AWS, after W3 engineering, per owner.
 

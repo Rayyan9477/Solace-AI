@@ -1,3 +1,88 @@
+diff --git a/docs/mvp/exec-state/reports/WS-15.6-report.md b/docs/mvp/exec-state/reports/WS-15.6-report.md
+new file mode 100644
+index 0000000..6212341
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-15.6-report.md
+@@ -0,0 +1,79 @@
++# WS-15.6 report: the crisis reply reports the stored phase and survives a session-store failure (MVP-201, MVP-095)
++
++Base tree `87cca97b30940c81a9d29614dc71f63aef7e5bd1`; the head tree is `WS-15.6:head` in `snapshots.log`. Status: DONE_WITH_CONCERNS:
++one WS-15.5 test asserts the old 500 and is red until the controller replaces that assertion (hand-off 1).
++
++## Files
++- `services/therapy_service/src/domain/session_manager.py`: the crisis override is the first check in `validate_transition`.
++- `services/therapy_service/src/domain/service.py`: `process_message(..., locale=None)`; `_load_session(..., timeout=)`; `_within` (own
++  task, 1 s, cancelled and left behind); `_persist_session` returns a bool; `_handle_crisis` answers with or without a session.
++- `services/therapy_service/src/domain/response_generator.py`: `generate_crisis_response(resources)`, no number in the code.
++- New: `services/therapy_service/tests/test_mvp_201_crisis_reply_integrity.py` (36 cases).
++- `services/therapy_service/tests/test_phase_c_security.py`: the superseded test is deleted, as the brief names; its header is updated.
++- `services/therapy_service/tests/test_response_generator.py`: both crisis tests pass `crisis_resources("en-US")`; assertions kept.
++
++## RED
++New file with the two changed files: 32 failed, 38 passed. Causes: phase `working` against a reported `closing`; `ConnectionError` and
++`SessionPersistConflict` out of the turn; route 500; `unexpected keyword argument 'locale'`; a hanging store held the reply over
++3.5 s; `processing_time_ms` 50. The four cases of the new file that passed are guards: an unknown session stays not found, a normal
++turn without a cached session fails, a slow store is not given up early, and the other transition rules hold.
++
++## GREEN
++- New file 36 passed. `test_response_generator.py`, `test_phase_c_security.py`, `test_session_manager.py` and
++  `test_session_durability_wiring.py`: all pass.
++- 28 of 28 mutations on a copy were caught, unmutated control green. They cover: `wait_for`, each bound missing, too short or too long, a late
++  read that replaces the session, fixed phase and time, each reason lost or doubled, HIGH only, CRITICAL only, the override level, the locale,
++  the merge, error text in each log.
++- Check outside the suite: the real `redis.asyncio` client (5 s timeouts) against a server that accepts and never answers. The crisis reply
++  with the resources came after 2.0 s with a cached session, and after 1.0 s without one.
++
++## Regression
++- `services/therapy_service/tests`: 680 passed, 1 xfailed (old), 2 failed:
++  - `test_sprint4_regression.py::TestH13ContextualCrisisKeywords::test_danger_to_others_is_flagged` (known, waits for WS-12.3);
++  - `test_mvp_094_crisis_event.py::test_mvp_094_session_store_that_raises_does_not_lose_the_page` (`DID NOT RAISE`, hand-off 1).
++- `tests/contracts` and `tests/integration/test_therapy_flow.py`: 18 passed.
++
++## Behaviour
++| Store | Crisis turn (HIGH, CRITICAL) | Normal turn |
++|---|---|---|
++| read fails, or takes over 1 s (crisis only), session cached | resources, `session_store_unavailable`; the risk is on the cached session | normal reply, same reason |
++| the same, nothing cached | resources, same reason, phase `closing`; no session is made up | 500, as before |
++| write fails, or takes over 1 s (crisis only) | resources, `session_persist_failed`, CRITICAL log | normal reply, same reason, ERROR log |
++| session really missing | `SESSION_NOT_FOUND`, as before | the same |
++
++`start_session` and `assign_homework` also survive a failed write now. The logs carry the error type and the session id, no error text.
++The log events `session_persist_cas_exhausted` and `session_persist_cas_exhausted_crisis` are gone; `session_persist_failed` replaces them.
++
++## Rulings (proposed)
++1. (Readiness 1) A crisis turn that cannot be stored answers with 200 and `session_persist_failed`; this reverses Phase C P2-9 - the user
++   always gets the resources, and the outbox event is the durable record - cost if wrong: an escalation is missing from Redis until the next turn.
++2. The bound is an own task, not `asyncio.wait_for` as the brief says - a cancelled Redis transaction connects again to unwatch its
++   key, and `wait_for` waits for that - cost if wrong: one helper function.
++3. When a newer durable copy replaces the cached session, the cached risk and flags are merged into it - otherwise another worker's
++   write would erase an escalation that could not be stored, and ruling 1 would not hold - cost if wrong: one line; the risk only goes up.
++4. A crisis turn without any session reports phase `closing` and does not add `session_persist_failed` - nothing was there to store, and
++   `session_store_unavailable` already says it - cost if wrong: one reason code.
++5. A failed early write is reported even when the last write of the turn succeeds - the session may have been replaced in between -
++   cost if wrong: one reason code too many after a short outage.
++6. The names and contacts now come from the registry, so the first and last en-US lines read a little differently; the set is the same (D-29) -
++   cost if wrong: registry wording (WS-12.2).
++
++## Hand-offs
++1. **Controller (needed before the hold):** `tests/test_mvp_094_crisis_event.py` line 190. The test expects the turn to raise `ConnectionError`,
++   which readiness ruling 2 ends. The file is not declared here and an assertion has to change, not the set-up, so I left it. Replace
++   `with pytest.raises(ConnectionError):` and its call with
++   `result = await orch.process_message(start.session_id, uid, MESSAGE, [], turn_id=TURN)` and
++   `assert "988" in result.response_text and result.degraded == ["session_store_unavailable"]`; keep `assert len(publisher.events) == 1`.
++   The new file already covers this case at HIGH and CRITICAL, with and without a cached session.
++2. **WS-15.9:** `try_save_session` raises `session.version` before `EXEC` and takes it back only on `WatchError`. After a connection error or a
++   cancelled call the cached version is one too high. If another worker then writes that same version, the next save here overwrites
++   it without a merge, and that worker's escalation is lost. Take the version back on every error.
++3. **WS-15.7:** a normal turn reads and writes the store three times without a bound (up to 5 s each on a silent Redis), so it can pass the
++   8 s of the hop. Its deadline has to cover these calls. Use the local `resolved_locale` for the check-in.
++4. **WS-15.23:** pass the token's locale as `locale=`; until then every reply is en-US.
++5. **X-15 / D-29:** the sentence that the services are available 24/7 is still in the text for every locale; confirm it for the generic fallback.
++6. **WS-11.9:** two more reasons can appear in `degraded`: `session_store_unavailable`, `session_persist_failed`.
++
++## Not verified
++- No real Redis with two workers, no stack boot, no image build (the brief asks for none).
++- `und` and fr-FR resources are the provisional fallback copy.
 diff --git a/services/therapy_service/src/domain/response_generator.py b/services/therapy_service/src/domain/response_generator.py
 index b5dd839..dd72428 100644
 --- a/services/therapy_service/src/domain/response_generator.py

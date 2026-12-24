@@ -1,0 +1,1937 @@
+diff --git a/services/user-service/src/api.py b/services/user-service/src/api.py
+index f98db91..9f25c50 100644
+--- a/services/user-service/src/api.py
++++ b/services/user-service/src/api.py
+@@ -11,6 +11,7 @@ Principles: Clean API Design, Dependency Injection, DTOs
+ from __future__ import annotations
+ 
+ from datetime import datetime
++from typing import Literal
+ from uuid import UUID
+ 
+ from fastapi import APIRouter, Depends, HTTPException, Request, status
+@@ -113,6 +114,24 @@ class ConsentResponse(BaseModel):
+     ip_address: str | None = Field(default=None, description="IP address")
+ 
+ 
++class ServiceErasureResponse(BaseModel):
++    """What one service reported about an erasure."""
++    service_name: str = Field(..., description="Service name")
++    status: Literal["complete", "pending"] = Field(..., description="Whether the service has reported")
++    completed_at: datetime | None = Field(default=None, description="When the service finished")
++    stores: dict[str, int] = Field(default_factory=dict, description="Erased rows per store")
++
++
++class ErasureStatusResponse(BaseModel):
++    """Status of an erasure request."""
++    request_id: UUID = Field(..., description="Erasure request ID")
++    user_id: UUID = Field(..., description="ID of the erased user")
++    status: Literal["fanout", "complete"] = Field(..., description="complete once every service has reported")
++    requested_at: datetime = Field(..., description="When the account was deleted")
++    completed_at: datetime | None = Field(default=None, description="When the last service reported")
++    services: list[ServiceErasureResponse] = Field(..., description="Every service that must report")
++
++
+ # --- Helper Functions ---
+ 
+ # Messages for the service error codes a client can act on; any other code gets the route's own fixed text.
+@@ -558,3 +577,36 @@ async def create_assignment(
+             detail=_error_detail(result.error_code, "Assignment failed"),
+         )
+     return AssignmentResponse(clinician_id=request.clinician_id, user_id=request.user_id)
++
++
++@router.get(
++    "/admin/erasure-requests/{request_id}",
++    response_model=ErasureStatusResponse,
++    tags=["Admin"],
++)
++async def get_erasure_request(
++    request_id: UUID,
++    _admin: AuthenticatedUser = Depends(require_roles("admin")),
++    user_service: UserService = Depends(get_user_service),
++) -> ErasureStatusResponse:
++    """Which services have erased a deleted user's data, and which have not yet (admin only, MVP-029)."""
++    erasure = await user_service.get_erasure_status(request_id)
++    if erasure is None:
++        raise HTTPException(
++            status_code=status.HTTP_404_NOT_FOUND,
++            detail=_error_detail("ERASURE_REQUEST_NOT_FOUND", "Erasure request not found"),
++        )
++    return ErasureStatusResponse(
++        request_id=erasure.request_id,
++        user_id=erasure.user_id,
++        status=erasure.status,
++        requested_at=erasure.requested_at,
++        completed_at=erasure.completed_at,
++        services=[
++            ServiceErasureResponse(service_name=name, status="pending")
++            if done is None
++            else ServiceErasureResponse(
++                service_name=name, status="complete", completed_at=done.completed_at, stores=done.stores)
++            for name, done in erasure.services.items()
++        ],
++    )
+diff --git a/services/user-service/src/domain/erasure.py b/services/user-service/src/domain/erasure.py
+index d80c1af..dab0809 100644
+--- a/services/user-service/src/domain/erasure.py
++++ b/services/user-service/src/domain/erasure.py
+@@ -27,16 +27,19 @@ Stores:
+   - ``account_tokens``, when its repository is given: HARD delete of every one-time
+     token row (:meth:`AccountTokenRepository.delete_for_user`), explicit for the same
+     reason.
++  - ``event_tables``, when ``erase_events`` is given: this service's outbox and dead-letter
++    rows about the user (``solace_events.erase_user_events``).
++  - ``oauth_accounts``, when its repository is given: HARD delete of the links to external
++    accounts (migration 004), explicit for the same reason.
++
++This service's own erasure is the first half. The seven services in
++``EXPECTED_ERASURE_SERVICES`` erase their data on ``user.deleted`` and each answers with
++``user.erasure.completed``; an erasure is complete when all of them have (MVP-029, D-24).
+ 
+ Designated PHI stores intentionally NOT registered here, with rationale (so the
+ omission is explicit, never silent):
+   - ``consent_records``: immutable audit trail retained under GDPR Art. 17(3)(b)
+     (legal-obligation exemption); has no delete path.
+-  - ``oauth_accounts`` (migration 004; holds the provider's real email): a
+-    designated PHI store whose ``ON DELETE CASCADE`` cleanup is disabled by the
+-    soft-delete design. It has NO live write path today (OAuth account linking is
+-    not yet persisted), so there is nothing to erase; a deleter MUST be registered
+-    here when that write path lands.
+   - ``user_notification_preferences`` (migration 001, a REAL separate table — NOT
+     columns on ``user_preferences``): has NO active write path in either the
+     user-service or notification-service repositories today, so nothing is
+@@ -46,7 +49,9 @@ omission is explicit, never silent):
+ from __future__ import annotations
+ 
+ from collections.abc import Awaitable, Callable
+-from typing import TYPE_CHECKING
++from dataclasses import dataclass
++from datetime import datetime
++from typing import TYPE_CHECKING, Any, Literal
+ from uuid import UUID
+ 
+ import structlog
+@@ -62,6 +67,39 @@ if TYPE_CHECKING:
+ 
+ logger = structlog.get_logger(__name__)
+ 
++# Every service that holds a user's data and must report its erasure. Not analytics-service: it holds no PHI (D-18).
++EXPECTED_ERASURE_SERVICES = (
++    "orchestrator-service",
++    "safety-service",
++    "therapy-service",
++    "diagnosis-service",
++    "memory-service",
++    "personality-service",
++    "notification-service",
++)
++ERASURE_TRACKER_GROUP = "solace-group-erasure-user-service"
++
++
++@dataclass(frozen=True)
++class ServiceCompletion:
++    """One service's report that it erased the user's data. ``stores`` holds store names and row counts only."""
++
++    service_name: str
++    completed_at: datetime
++    stores: dict[str, int]
++
++
++@dataclass(frozen=True)
++class ErasureStatus:
++    """Where an erasure request stands. ``services`` has every expected service; None is one that has not reported."""
++
++    request_id: UUID
++    user_id: UUID
++    status: Literal["fanout", "complete"]
++    requested_at: datetime
++    completed_at: datetime | None
++    services: dict[str, ServiceCompletion | None]
++
+ 
+ class StoreErasureError(Exception):
+     """A store could not be erased. The text is the type of the cause only."""
+@@ -84,6 +122,8 @@ def build_user_data_erasure(
+     preferences_repository: UserPreferencesRepository,
+     *,
+     account_token_repository: AccountTokenRepository | None = None,
++    erase_events: Callable[[UUID], Awaitable[int]] | None = None,
++    oauth_account_repository: Any = None,
+ ) -> UserDataErasure:
+     """Build a :class:`UserDataErasure` with the user-service PHI stores registered.
+ 
+@@ -91,6 +131,8 @@ def build_user_data_erasure(
+         user_repository: Repository owning the ``clinician_patient_assignments`` table.
+         preferences_repository: Repository owning the ``user_preferences`` table.
+         account_token_repository: Repository owning the ``account_tokens`` table.
++        erase_events: Deletes this service's event rows about the user.
++        oauth_account_repository: Repository owning the ``oauth_accounts`` table (WS-08.12).
+ 
+     Returns:
+         A configured orchestrator; drive it via ``erase(user_id)`` inside ``acting_as_user(user_id)``.
+@@ -105,4 +147,8 @@ def build_user_data_erasure(
+     erasure.register("clinician_assignments", _without_error_text(user_repository.delete_assignments_for_user))
+     if account_token_repository is not None:
+         erasure.register("account_tokens", _without_error_text(account_token_repository.delete_for_user))
++    if oauth_account_repository is not None:
++        erasure.register("oauth_accounts", _without_error_text(oauth_account_repository.delete_for_user))
++    if erase_events is not None:
++        erasure.register("event_tables", _without_error_text(erase_events))
+     return erasure
+diff --git a/services/user-service/src/domain/service.py b/services/user-service/src/domain/service.py
+index ca13c90..c13dcf4 100644
+--- a/services/user-service/src/domain/service.py
++++ b/services/user-service/src/domain/service.py
+@@ -12,12 +12,12 @@ from __future__ import annotations
+ import asyncio
+ import ipaddress
+ import secrets
+-from collections.abc import Callable
++from collections.abc import Awaitable, Callable
+ from dataclasses import dataclass, field
+ from datetime import datetime, timedelta
+ from typing import TYPE_CHECKING, Any
+ from urllib.parse import urlencode, urlsplit
+-from uuid import UUID
++from uuid import UUID, uuid4
+ 
+ import httpx
+ import structlog
+@@ -25,10 +25,13 @@ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
+ from solace_common.request_context import acting_as_user
++from solace_events.errors import NonRetryableEventError
++from solace_events.schemas import BaseEvent, EventMetadata, UserDeletedKafkaEvent, UserErasureCompletedKafkaEvent
+ from solace_infrastructure.runtime import is_strict_environment
+ from solace_security.phi_codec import PHIConfigError, PHIDecryptError
+ 
+ from .entities import User, UserPreferences
++from .erasure import EXPECTED_ERASURE_SERVICES, ErasureStatus, build_user_data_erasure
+ from .value_objects import AccountStatus, CareTeam, ClinicianContact, ConsentRecord, ConsentType, UserRole
+ 
+ try:
+@@ -38,11 +41,13 @@ except ImportError:
+     _SERVICE_AUTH_AVAILABLE = False
+ 
+ if TYPE_CHECKING:
++    from solace_events.service_plane import ServiceEventPlane
+     from solace_infrastructure.gdpr.erasure import UserDataErasure
+ 
+     from ..infrastructure.repository import (
+         AccountTokenRepository,
+         ConsentRepository,
++        ErasureRequestRepository,
+         UserPreferencesRepository,
+         UserRepository,
+     )
+@@ -74,6 +79,9 @@ ACCOUNT_SETUP_TTL = timedelta(hours=72)
+ # so the clinicians, already read by then, still arrive.
+ CONSENT_READ_TIMEOUT_SECONDS = 1.0
+ 
++# Why an account was erased, as it is stored, published and logged. The user's own words never are.
++ERASURE_REASONS = frozenset({"user_request", "admin_request"})
++
+ 
+ def _is_reachable_host(url: str) -> bool:
+     """Whether ``url`` names a host that a link opened on someone else's device could reach."""
+@@ -194,10 +202,11 @@ class UpdateUserResult:
+ 
+ @dataclass
+ class DeleteUserResult:
+-    """Result of user deletion operation."""
++    """Result of user deletion operation. ``erasure_request_id`` names the erasure in the other services."""
+     success: bool = False
+     error: str | None = None
+     error_code: str | None = None
++    erasure_request_id: UUID | None = None
+ 
+ 
+ @dataclass
+@@ -281,6 +290,11 @@ class UserService:
+         verification_token_expiry_hours: int = 24,
+         account_token_repository: AccountTokenRepository | None = None,
+         http_client_factory: Callable[[], httpx.AsyncClient] | None = None,
++        erasure_request_repository: ErasureRequestRepository | None = None,
++        event_plane: ServiceEventPlane | None = None,
++        erase_events: Callable[[UUID], Awaitable[int]] | None = None,
++        oauth_account_repository: Any = None,
++        strict: bool = False,
+     ) -> None:
+         """
+         Initialize user service.
+@@ -297,6 +311,11 @@ class UserService:
+             verification_token_expiry_hours: Email verification token expiry
+             account_token_repository: One-time tokens; without it no verification link can be issued
+             http_client_factory: Builds the client that sends verification emails
++            erasure_request_repository: Erasure requests and what each service reported (MVP-029)
++            event_plane: Publishes ``user.deleted`` in the transaction of the erasure request
++            erase_events: Deletes this service's event rows about a user
++            oauth_account_repository: The links to external accounts, erased with the user
++            strict: Refuse an erasure that the other services would not hear of
+         """
+         self._user_repo = user_repository
+         self._prefs_repo = preferences_repository
+@@ -309,6 +328,11 @@ class UserService:
+         self._verification_token_expiry_hours = verification_token_expiry_hours
+         self._account_tokens = account_token_repository
+         self._http_client_factory = http_client_factory
++        self._erasure_requests = erasure_request_repository
++        self._event_plane = event_plane
++        self._erase_events = erase_events
++        self._oauth_accounts = oauth_account_repository
++        self._strict = strict
+ 
+         # GDPR right-to-erasure orchestrator (REV-17), built lazily on first use.
+         self._user_data_erasure: UserDataErasure | None = None
+@@ -667,12 +691,12 @@ class UserService:
+         users row is not one of them: :meth:`delete_user` anonymises it last.
+         """
+         if self._user_data_erasure is None:
+-            from .erasure import build_user_data_erasure
+-
+             self._user_data_erasure = build_user_data_erasure(
+                 self._user_repo,
+                 self._prefs_repo,
+                 account_token_repository=self._account_tokens,
++                erase_events=self._erase_events,
++                oauth_account_repository=self._oauth_accounts,
+             )
+         return self._user_data_erasure
+ 
+@@ -703,16 +727,22 @@ class UserService:
+         - The users row is anonymized last, and only after every store succeeded
+           (RETAINED for FK integrity + legal/audit retention). After a failure the
+           account is therefore still live, and the same call again finishes the job.
++        - That last step, the erasure request and ``user.deleted``, which tells the
++          other services to erase, commit together or not at all (MVP-029).
++        - Without a request repository or an event plane no other service would hear
++          of it: refused in strict, before anything is erased; local only elsewhere.
+         - An account whose PII cannot be decrypted is erased like any other.
+         - All sessions should be revoked by caller.
+ 
+         Args:
+             user_id: User identifier
+-            reason: Optional deletion reason for audit
++            reason: ``user_request`` or ``admin_request``; anything else counts as ``user_request``
+ 
+         Returns:
+-            DeleteUserResult indicating success or error
++            DeleteUserResult with the id of the erasure request, or an error
+         """
++        # Callers can pass the user's own words, which must not be stored, published or logged.
++        reason = reason if reason in ERASURE_REASONS else "user_request"
+         try:
+             # Preserve the existing 404/not-found contract before erasing.
+             if not await self._account_exists(user_id):
+@@ -721,13 +751,24 @@ class UserService:
+                     error_code="USER_NOT_FOUND",
+                 )
+ 
++            fanout = self._erasure_requests is not None and self._event_plane is not None
++            if not fanout and self._strict:
++                logger.error("erasure_fanout_unavailable", user_id=str(user_id))
++                return DeleteUserResult(error=ACCOUNT_DELETION_FAILED, error_code="DELETE_FAILED")
++
+             # Drive every registered PHI store, as the user: under RLS a delete without that
+             # context removes nothing and reports success. On partial failure the shared
+             # contract raises ErasureIncomplete (caught below) and the users row stays as it is.
+             with acting_as_user(user_id):
+                 report = await self._get_user_data_erasure().erase(str(user_id))
+ 
+-            if not await self._user_repo.anonymize(user_id):
++            request_id = uuid4() if fanout else None
++            if request_id is not None:
++                erased = await self._finalize_erasure(user_id, request_id, reason, report.deleted)
++            else:
++                logger.warning("erasure_fanout_unavailable", user_id=str(user_id))
++                erased = await self._user_repo.anonymize(user_id)
++            if not erased:
+                 return DeleteUserResult(
+                     error="User not found",
+                     error_code="USER_NOT_FOUND",
+@@ -737,6 +778,7 @@ class UserService:
+             logger.info(
+                 "gdpr_erasure_audit",
+                 user_id=str(user_id),
++                request_id=str(request_id) if request_id else None,
+                 reason=reason,
+                 stores={**report.deleted, "user_profile": 1},
+                 total_deleted=report.total_deleted + 1,
+@@ -745,17 +787,13 @@ class UserService:
+             # Update statistics
+             self._stats["users_deleted"] += 1
+ 
+-            # Publish domain event
+-            if self._event_publisher:
+-                await self._event_publisher.publish_user_deleted(user_id, reason)
+-
+             logger.info(
+                 "user_deleted",
+                 user_id=str(user_id),
+                 reason=reason,
+             )
+ 
+-            return DeleteUserResult(success=True)
++            return DeleteUserResult(success=True, erasure_request_id=request_id)
+ 
+         except Exception as e:
+             logger.error("user_deletion_failed", user_id=str(user_id), error_type=type(e).__name__)
+@@ -764,6 +802,62 @@ class UserService:
+                 error_code="DELETE_FAILED",
+             )
+ 
++    async def _finalize_erasure(
++        self, user_id: UUID, request_id: UUID, reason: str, local_stores: dict[str, int],
++    ) -> bool:
++        """Anonymise the user, store the request and publish ``user.deleted`` together; False if the user is gone."""
++        event = UserDeletedKafkaEvent(
++            user_id=user_id,
++            reason=reason,
++            metadata=EventMetadata(correlation_id=request_id, source_service="user-service"),
++        )
++
++        async def _publish(conn: Any) -> None:
++            await self._event_plane.publish(event, conn=conn)
++
++        return await self._erasure_requests.finalize(
++            user_id,
++            request_id=request_id,
++            reason=reason,
++            local_stores=local_stores,
++            expected_services=EXPECTED_ERASURE_SERVICES,
++            publish=_publish,
++            user_repository=self._user_repo,
++        )
++
++    async def handle_erasure_completed(self, event: BaseEvent) -> None:
++        """
++        Record that a service erased a deleted user's data (``user.erasure.completed``, MVP-029).
++
++        An event of another type, or of a service that the request does not wait for, changes nothing. A database
++        error propagates, so that the consumer tries again.
++
++        Raises:
++            NonRetryableEventError: there is no such request, or it is about another user
++        """
++        if not isinstance(event, UserErasureCompletedKafkaEvent):
++            return
++        requests, request_id, service = self._erasure_requests, event.erasure_request_id, event.service_name
++        request = await requests.get_status(request_id) if requests is not None else None
++        if requests is None or request is None:
++            raise NonRetryableEventError(f"no erasure request {request_id}")
++        if request.user_id != event.user_id:
++            raise NonRetryableEventError(f"erasure request {request_id} is about another user")
++        if service not in request.services:
++            logger.warning("erasure_completion_unexpected_service", request_id=str(request_id), service=service)
++            return
++        status = await requests.record_completion(request_id, service, event.stores, event.completed_at)
++        logger.info(
++            "erasure_completion_recorded",
++            request_id=str(request_id),
++            service=service,
++            status=status.status if status else None,
++        )
++
++    async def get_erasure_status(self, request_id: UUID) -> ErasureStatus | None:
++        """The status of an erasure request, or None if it is unknown. The caller must be an admin."""
++        return await self._erasure_requests.get_status(request_id) if self._erasure_requests is not None else None
++
+     # --- Password Management ---
+ 
+     async def change_password(
+@@ -1156,6 +1250,9 @@ class UserService:
+         Returns:
+             UpdatePreferencesResult with updated preferences or error
+         """
++        # Imported here: infrastructure.repository imports this package.
++        from ..infrastructure.repository import EntityNotFoundError
++
+         try:
+             if not await self._account_exists(user_id):
+                 return UpdatePreferencesResult(error="User not found", error_code="USER_NOT_FOUND")
+@@ -1185,6 +1282,9 @@ class UserService:
+ 
+             return UpdatePreferencesResult(success=True, preferences=updated_prefs)
+ 
++        except EntityNotFoundError:
++            # Erased since the check above; the row was not written.
++            return UpdatePreferencesResult(error="User not found", error_code="USER_NOT_FOUND")
+         except ValueError as e:
+             logger.warning("preferences_update_rejected", user_id=str(user_id), error_type=type(e).__name__)
+             return UpdatePreferencesResult(error=PREFERENCES_UPDATE_FAILED, error_code="VALIDATION_ERROR")
+@@ -1246,9 +1346,10 @@ class UserService:
+                 error_code="SERVICE_UNAVAILABLE",
+             )
+ 
+-        try:
+-            from uuid import uuid4
++        # Imported here: infrastructure.repository imports this package.
++        from ..infrastructure.repository import EntityNotFoundError
+ 
++        try:
+             if not await self._account_exists(user_id):
+                 return ConsentResult(error="User not found", error_code="USER_NOT_FOUND")
+ 
+@@ -1273,6 +1374,9 @@ class UserService:
+ 
+             return ConsentResult(success=True, consent=saved_consent)
+ 
++        except EntityNotFoundError:
++            # Erased since the check above; the record was not written.
++            return ConsentResult(error="User not found", error_code="USER_NOT_FOUND")
+         except Exception as e:
+             logger.error("consent_record_failed", user_id=str(user_id), error_type=type(e).__name__)
+             return ConsentResult(
+@@ -1481,7 +1585,9 @@ class UserService:
+         if not patient:
+             return UpdateUserResult(error="Patient not found", error_code="NOT_FOUND")
+ 
+-        await self._user_repo.assign_patient_to_clinician(clinician_id, patient_id)
++        if not await self._user_repo.assign_patient_to_clinician(clinician_id, patient_id):
++            # One of them was erased since the reads above.
++            return UpdateUserResult(error="Clinician or patient not found", error_code="NOT_FOUND")
+         logger.info("patient_assigned", clinician_id=str(clinician_id), patient_id=str(patient_id))
+         return UpdateUserResult(success=True)
+ 
+diff --git a/services/user-service/src/events.py b/services/user-service/src/events.py
+index 3900d73..59b6539 100644
+--- a/services/user-service/src/events.py
++++ b/services/user-service/src/events.py
+@@ -220,10 +220,8 @@ def to_kafka_event(event: DomainEvent) -> Any:
+     base: dict[str, Any] = {"user_id": event.aggregate_id, "session_id": None, "metadata": meta}
+ 
+     if isinstance(event, UserCreatedEvent):
+-        return UserCreatedKafkaEvent(
+-            **base, email=event.email,
+-            display_name=event.display_name, role=event.role,
+-        )
++        # No contact details: no consumer needs them, and an event outlives the account's erasure (WS-06.12).
++        return UserCreatedKafkaEvent(**base, email="", display_name="", role=event.role)
+ 
+     if isinstance(event, UserDeletedEvent):
+         return UserDeletedKafkaEvent(**base, reason=event.reason)
+diff --git a/services/user-service/src/infrastructure/postgres_repository.py b/services/user-service/src/infrastructure/postgres_repository.py
+index 4aedb75..105b01d 100644
+--- a/services/user-service/src/infrastructure/postgres_repository.py
++++ b/services/user-service/src/infrastructure/postgres_repository.py
+@@ -22,19 +22,21 @@ from __future__ import annotations
+ import hashlib
+ import json
+ import secrets
+-from collections.abc import AsyncIterator, Callable, Collection, Iterable, Mapping
++from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Mapping, Sequence
+ from contextlib import AbstractAsyncContextManager, asynccontextmanager
+-from datetime import timedelta
++from datetime import datetime, timedelta
+ from typing import Any, TypeVar
+ from uuid import UUID, uuid4
+ 
+ import asyncpg
+ import structlog
+ 
++from solace_common.request_context import acting_as_user
+ from solace_infrastructure.database import ConnectionPoolManager
+ from solace_security.phi_codec import PHICodec, PHIDecryptError, get_phi_codec
+ 
+ from ..domain.entities import User, UserPreferences
++from ..domain.erasure import ErasureStatus, ServiceCompletion
+ from ..domain.value_objects import (
+     AccountStatus,
+     ClinicianContact,
+@@ -48,6 +50,7 @@ from .repository import (
+     ConsentRepository,
+     DuplicateEntityError,
+     EntityNotFoundError,
++    ErasureRequestRepository,
+     RepositoryError,
+     UserPreferencesRepository,
+     UserRepository,
+@@ -137,6 +140,10 @@ MARK_EMAIL_VERIFIED_SQL = """
+ # A login or a password change needs one of these; a status that is not listed is refused.
+ USABLE_STATUSES = [AccountStatus.ACTIVE.value, AccountStatus.PENDING_VERIFICATION.value]
+ 
++# Every insert of a user's row below reads the live account in the same statement and share-locks it. The foreign key
++# alone does not wait for an erasure (its KEY SHARE lock goes with the update that anonymises), and the users row
++# stays, so the insert would succeed and leave the erased user a row that nothing deletes. With the lock it is either
++# finished before the erasure, which then finds the row, or it waits, sees the deletion and inserts nothing (MVP-029).
+ PREFERENCES_INSERT_SQL = """
+     INSERT INTO {schema}.user_preferences (
+         id, user_id, notification_email, notification_sms, notification_push,
+@@ -144,9 +151,10 @@ PREFERENCES_INSERT_SQL = """
+         marketing_emails, data_sharing_research, data_sharing_improvement,
+         theme, language, accessibility_high_contrast, accessibility_large_text,
+         accessibility_screen_reader, created_at, updated_at
+-    ) VALUES (
+-        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18
+     )
++    SELECT $1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18
++    FROM {schema}.users WHERE id = $2 AND deleted_at IS NULL
++    FOR SHARE
+     ON CONFLICT (user_id) DO UPDATE SET
+         notification_email = EXCLUDED.notification_email,
+         notification_sms = EXCLUDED.notification_sms,
+@@ -392,7 +400,7 @@ class PostgresUserRepository(UserRepository):
+         """
+         return await self._change(query, user_id, USABLE_STATUSES) is not None
+ 
+-    async def anonymize(self, user_id: UUID) -> bool:
++    async def anonymize(self, user_id: UUID, *, conn: asyncpg.Connection | None = None) -> bool:
+         """Scrub the user's personal data in PostgreSQL. The values are those of ``User.soft_delete``.
+ 
+         The old ``email_hash`` goes too: it would keep the erased address linkable and stop it from registering.
+@@ -420,7 +428,8 @@ class PostgresUserRepository(UserRepository):
+             WHERE id = $1
+             RETURNING id
+         """
+-        return await self._change(
++        change = self._change if conn is None else conn.fetchrow
++        return await change(
+             query, user_id, AccountStatus.INACTIVE.value, scrubbed["email"], scrubbed["email_hash"],
+             scrubbed["display_name"], codec.active_key_id) is not None
+ 
+@@ -508,14 +517,20 @@ class PostgresUserRepository(UserRepository):
+     ) -> bool:
+         """Assign a patient to a clinician in PostgreSQL."""
+         query = f"""
+-            INSERT INTO {self._schema}.clinician_patient_assignments
+-                (id, clinician_id, patient_id, assigned_at)
+-            VALUES ($1, $2, $3, NOW())
+-            ON CONFLICT (clinician_id, patient_id) DO NOTHING
++            WITH live AS (
++                SELECT c.id AS clinician_id, p.id AS patient_id FROM {self._table} c, {self._table} p
++                WHERE c.id = $2 AND c.deleted_at IS NULL AND p.id = $3 AND p.deleted_at IS NULL
++                FOR SHARE
++            ), assigned AS (
++                INSERT INTO {self._schema}.clinician_patient_assignments
++                    (id, clinician_id, patient_id, assigned_at)
++                SELECT $1, clinician_id, patient_id, NOW() FROM live
++                ON CONFLICT (clinician_id, patient_id) DO NOTHING
++            )
++            SELECT EXISTS (SELECT 1 FROM live)
+         """
+         async with self._acquire() as conn:
+-            await conn.execute(query, uuid4(), clinician_id, patient_id)
+-            return True
++            return await conn.fetchval(query, uuid4(), clinician_id, patient_id)
+ 
+     async def unassign_patient_from_clinician(
+         self, clinician_id: UUID, patient_id: UUID,
+@@ -679,10 +694,12 @@ class PostgresUserPreferencesRepository(UserPreferencesRepository):
+     async def save(self, preferences: UserPreferences) -> UserPreferences:
+         """Save user preferences to PostgreSQL."""
+         async with self._acquire() as conn:
+-            await conn.fetchrow(
++            row = await conn.fetchrow(
+                 PREFERENCES_INSERT_SQL.format(schema=self._schema),
+                 *_preferences_insert_args(preferences),
+             )
++            if row is None:
++                raise EntityNotFoundError("User", preferences.user_id)
+             logger.debug("preferences_saved_postgres", user_id=str(preferences.user_id))
+             return preferences
+ 
+@@ -807,13 +824,14 @@ class PostgresConsentRepository(ConsentRepository):
+             INSERT INTO {self._table} (
+                 id, user_id, consent_type, granted, granted_at,
+                 ip_address, user_agent, created_at, updated_at, document_version, expires_at
+-            ) VALUES (
+-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
+             )
++            SELECT $1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11
++            FROM {self._schema}.users WHERE id = $2 AND deleted_at IS NULL
++            FOR SHARE
+             RETURNING *
+         """
+         async with self._acquire() as conn:
+-            await conn.fetchrow(
++            row = await conn.fetchrow(
+                 query,
+                 consent.consent_id,
+                 consent.user_id,
+@@ -827,6 +845,8 @@ class PostgresConsentRepository(ConsentRepository):
+                 consent.version,
+                 consent.expires_at,
+             )
++            if row is None:
++                raise EntityNotFoundError("User", consent.user_id)
+             logger.debug(
+                 "consent_saved_postgres",
+                 user_id=str(consent.user_id),
+@@ -906,10 +926,13 @@ class PostgresAccountTokenRepository(AccountTokenRepository):
+         token = secrets.token_urlsafe(32)
+         query = """
+             INSERT INTO public.account_tokens (token_hash, user_id, purpose, created_at, expires_at)
+-            VALUES ($1, $2, $3, now(), now() + $4::interval)
++            SELECT $1, $2::uuid, $3, now(), now() + $4::interval
++            FROM public.users WHERE id = $2 AND deleted_at IS NULL
++            FOR SHARE
+         """
+         async with self._acquire() as conn:
+-            await conn.execute(query, self._hash(token), user_id, purpose, ttl)
++            if await conn.execute(query, self._hash(token), user_id, purpose, ttl) == "INSERT 0 0":
++                raise EntityNotFoundError("User", user_id)
+         logger.debug("account_token_issued_postgres", user_id=str(user_id), purpose=purpose)
+         return token
+ 
+@@ -1020,3 +1043,120 @@ class PostgresAccountTokenRepository(AccountTokenRepository):
+         async with self._acquire() as conn:
+             result = await conn.execute("DELETE FROM public.account_tokens WHERE user_id = $1", user_id)
+         return int(result.split()[-1])
++
++
++class PostgresErasureRequestRepository(ErasureRequestRepository):
++    """PostgreSQL implementation of the erasure request repository.
++
++    ``erasure_requests`` and ``erasure_service_completions`` have no row level security (slot 012): they are written
++    after the user is gone and read by an admin. ``solace_app`` cannot delete from them.
++    """
++
++    # What a request still running can have stored since the store erase, by store name. A new table of the user's
++    # rows that has an insert like the ones above belongs here too.
++    _LATE_ROWS_SQL = {
++        "user_preferences": "DELETE FROM public.user_preferences WHERE user_id = $1",
++        "clinician_assignments":
++            "DELETE FROM public.clinician_patient_assignments WHERE patient_id = $1 OR clinician_id = $1",
++        "account_tokens": "DELETE FROM public.account_tokens WHERE user_id = $1",
++    }
++
++    def __init__(self, *, pool_name: str = "default") -> None:
++        self._pool_name = pool_name
++
++    @asynccontextmanager
++    async def _transaction(self) -> AsyncIterator[asyncpg.Connection]:
++        """A transaction on the service's default pool; a database error becomes a ``RepositoryError``."""
++        try:
++            async with ConnectionPoolManager.transaction(self._pool_name) as conn:
++                yield conn
++        except (asyncpg.PostgresError, asyncpg.InterfaceError) as e:
++            logger.error("erasure_request_failed_postgres", error_type=type(e).__name__)
++            # ``from None``: asyncpg's text can quote the whole row.
++            raise RepositoryError("The erasure request could not be stored or read") from None
++
++    async def finalize(
++        self,
++        user_id: UUID,
++        *,
++        request_id: UUID,
++        reason: str,
++        local_stores: Mapping[str, int],
++        expected_services: Sequence[str],
++        publish: Callable[[Any], Awaitable[None]],
++        user_repository: UserRepository,
++    ) -> bool:
++        """Anonymise the user, store the request and publish on one connection, in one transaction."""
++        lock_sql = "SELECT id FROM public.users WHERE id = $1 AND deleted_at IS NULL FOR NO KEY UPDATE"
++        request_sql = """
++            INSERT INTO public.erasure_requests
++                (id, user_id, reason, expected_services, local_stores, status, completed_at)
++            SELECT $1, $2, $3, $4, $5, CASE WHEN done THEN 'complete' ELSE 'fanout' END, CASE WHEN done THEN now() END
++            FROM (SELECT cardinality($4::text[]) = 0 AS done) AS request
++        """
++        stores = dict(local_stores)
++        # As the user: user_preferences is under row level security, and a delete as anyone else removes nothing.
++        with acting_as_user(user_id):
++            async with self._transaction() as conn:
++                # First, so that the deletes below see every row whose insert held the account's lock.
++                if await conn.fetchval(lock_sql, user_id) is None:
++                    return False
++                for store, delete_sql in self._LATE_ROWS_SQL.items():
++                    if late := int((await conn.execute(delete_sql, user_id)).split()[-1]):
++                        stores[store] = stores.get(store, 0) + late
++                if not await user_repository.anonymize(user_id, conn=conn):
++                    raise EntityNotFoundError("User", user_id)  # cannot happen under the lock; rolls back
++                await conn.execute(request_sql, request_id, user_id, reason, list(expected_services), stores)
++                await publish(conn)
++        return True
++
++    async def record_completion(
++        self, request_id: UUID, service_name: str, stores: Mapping[str, int], completed_at: datetime,
++    ) -> ErasureStatus | None:
++        """Store a service's report; reports of one request run one after the other, so the last one closes it."""
++        lock_sql = "SELECT expected_services FROM public.erasure_requests WHERE id = $1 FOR UPDATE"
++        completion_sql = """
++            INSERT INTO public.erasure_service_completions (request_id, service_name, stores, completed_at)
++            VALUES ($1, $2, $3, $4)
++            ON CONFLICT (request_id, service_name) DO NOTHING
++        """
++        close_sql = """
++            UPDATE public.erasure_requests SET status = 'complete', completed_at = now()
++            WHERE id = $1 AND status = 'fanout' AND expected_services <@ ARRAY(
++                SELECT service_name FROM public.erasure_service_completions WHERE request_id = $1)
++        """
++        async with self._transaction() as conn:
++            expected = await conn.fetchval(lock_sql, request_id)
++            if expected is None:
++                return None
++            if service_name in expected:
++                await conn.execute(completion_sql, request_id, service_name, dict(stores), completed_at)
++                await conn.execute(close_sql, request_id)
++            return await self._read(conn, request_id)
++
++    async def get_status(self, request_id: UUID) -> ErasureStatus | None:
++        """The status of a request, read in one statement."""
++        async with self._transaction() as conn:
++            return await self._read(conn, request_id)
++
++    @staticmethod
++    async def _read(conn: asyncpg.Connection, request_id: UUID) -> ErasureStatus | None:
++        rows = await conn.fetch("""
++            SELECT r.user_id, r.status, r.requested_at, r.completed_at, r.expected_services,
++                   c.service_name, c.stores, c.completed_at AS service_completed_at
++            FROM public.erasure_requests r
++            LEFT JOIN public.erasure_service_completions c ON c.request_id = r.id
++            WHERE r.id = $1
++        """, request_id)
++        if not rows:
++            return None
++        request = rows[0]
++        reported = {
++            row["service_name"]: ServiceCompletion(row["service_name"], row["service_completed_at"], row["stores"])
++            for row in rows if row["service_name"] is not None
++        }
++        return ErasureStatus(
++            request_id=request_id, user_id=request["user_id"], status=request["status"],
++            requested_at=request["requested_at"], completed_at=request["completed_at"],
++            services={name: reported.get(name) for name in request["expected_services"]},
++        )
+diff --git a/services/user-service/src/infrastructure/repository.py b/services/user-service/src/infrastructure/repository.py
+index 3a67e13..a0e3c6a 100644
+--- a/services/user-service/src/infrastructure/repository.py
++++ b/services/user-service/src/infrastructure/repository.py
+@@ -10,9 +10,9 @@ Principles: Repository Pattern, Dependency Inversion, Interface Segregation
+ from __future__ import annotations
+ 
+ from abc import ABC, abstractmethod
+-from collections.abc import Collection
++from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+ from datetime import datetime, timedelta, timezone
+-from typing import Literal
++from typing import TYPE_CHECKING, Any, Literal
+ from uuid import UUID
+ 
+ from pydantic import Field
+@@ -20,8 +20,12 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
+ import structlog
+ 
+ from ..domain.entities import User, UserPreferences
++from ..domain.erasure import ErasureStatus
+ from ..domain.value_objects import ClinicianContact, ConsentRecord, ConsentType, UserRole
+ 
++if TYPE_CHECKING:
++    import asyncpg
++
+ logger = structlog.get_logger(__name__)
+ 
+ 
+@@ -252,13 +256,17 @@ class UserRepository(ABC):
+         pass
+ 
+     @abstractmethod
+-    async def anonymize(self, user_id: UUID) -> bool:
++    async def anonymize(self, user_id: UUID, *, conn: asyncpg.Connection | None = None) -> bool:
+         """
+         Scrub the user's personal data and mark the row deleted, as ``User.soft_delete`` defines it (GDPR erasure).
+ 
+         Whatever is stored is scrubbed, also on a row that is deleted already; that row keeps its deletion and
+         update times.
+ 
++        Args:
++            user_id: User identifier
++            conn: Joins the open transaction of the caller, who then handles a database error
++
+         Returns:
+             True if the row exists
+         """
+@@ -338,7 +346,12 @@ class UserRepository(ABC):
+     async def assign_patient_to_clinician(
+         self, clinician_id: UUID, patient_id: UUID,
+     ) -> bool:
+-        """Assign a patient to a clinician."""
++        """
++        Assign a patient to a clinician.
++
++        Returns:
++            True if they are assigned now, False if one of the accounts does not exist or is deleted
++        """
+         pass
+ 
+     @abstractmethod
+@@ -426,6 +439,9 @@ class UserPreferencesRepository(ABC):
+ 
+         Returns:
+             Saved preferences
++
++        Raises:
++            EntityNotFoundError: If the user does not exist or is deleted
+         """
+         pass
+ 
+@@ -487,6 +503,9 @@ class ConsentRepository(ABC):
+ 
+         Returns:
+             Saved consent record
++
++        Raises:
++            EntityNotFoundError: If the user does not exist or is deleted
+         """
+         pass
+ 
+@@ -548,6 +567,9 @@ class AccountTokenRepository(ABC):
+ 
+         Returns:
+             The raw token. It is not stored and cannot be read back.
++
++        Raises:
++            EntityNotFoundError: If the user does not exist or is deleted
+         """
+         pass
+ 
+@@ -645,6 +667,73 @@ class AccountTokenRepository(ABC):
+         pass
+ 
+ 
++class ErasureRequestRepository(ABC):
++    """
++    Abstract repository for erasure requests and what each service reported (MVP-029).
++
++    The rows outlive the user and are kept like audit rows (D-24): ids, a reason code, service and store names,
++    counts and times, never free text.
++    """
++
++    @abstractmethod
++    async def finalize(
++        self,
++        user_id: UUID,
++        *,
++        request_id: UUID,
++        reason: str,
++        local_stores: Mapping[str, int],
++        expected_services: Sequence[str],
++        publish: Callable[[Any], Awaitable[None]],
++        user_repository: UserRepository,
++    ) -> bool:
++        """
++        The last step of an erasure: anonymise the user, store the request and publish ``user.deleted``, all or none.
++
++        A database implementation locks the account first, and erases once more what a request that was still running
++        stored after the store erase; ``local_stores`` then counts those rows too. Without expected services the
++        request is complete at once.
++
++        Args:
++            user_id: The user
++            request_id: Id of the new request
++            reason: A reason code of at most 32 characters
++            local_stores: Rows that this service erased, per store
++            expected_services: The services that must report
++            publish: Captures the event on the connection it gets; its error undoes everything
++            user_repository: Store of the account
++
++        Returns:
++            False if the user does not exist or is deleted; nothing is written or published then
++
++        Raises:
++            RepositoryError: The database refused a statement. The text quotes nothing.
++        """
++        pass
++
++    @abstractmethod
++    async def record_completion(
++        self, request_id: UUID, service_name: str, stores: Mapping[str, int], completed_at: datetime,
++    ) -> ErasureStatus | None:
++        """
++        Store that a service erased the user, and mark the request complete with the last expected one.
++
++        The first report of a service is kept. One of a service that the request does not expect is not stored.
++
++        Returns:
++            The status after this report, or None for an unknown request
++
++        Raises:
++            RepositoryError: The database refused a statement. The text quotes nothing.
++        """
++        pass
++
++    @abstractmethod
++    async def get_status(self, request_id: UUID) -> ErasureStatus | None:
++        """The status of a request, or None if it is unknown. The caller checks who may see it."""
++        pass
++
++
+ class RepositoryFactory:
+     """
+     Factory for creating repository instances.
+diff --git a/services/user-service/src/main.py b/services/user-service/src/main.py
+index 563ced5..66cfaed 100644
+--- a/services/user-service/src/main.py
++++ b/services/user-service/src/main.py
+@@ -27,6 +27,7 @@ from typing import Any
+ from fastapi import APIRouter, FastAPI
+ import structlog
+ 
++from solace_events.service_plane import erase_user_events
+ from solace_infrastructure.runtime import (
+     ServiceRuntimeSpec,
+     StartupDependencyError,
+@@ -42,7 +43,7 @@ from .identity_wiring import _is_strict, start_identity, stop_identity
+ from .infrastructure.jwt_service import JWTService
+ from .infrastructure.password_service import PasswordService
+ from .infrastructure.token_service import TokenService, create_token_service
+-from .infrastructure.postgres_repository import PostgresAccountTokenRepository
++from .infrastructure.postgres_repository import PostgresAccountTokenRepository, PostgresErasureRequestRepository
+ from .infrastructure.repository import (
+     RepositoryFactory,
+     RepositoryConfig,
+@@ -51,6 +52,7 @@ from .infrastructure.repository import (
+     ConsentRepository,
+     reset_repositories,
+ )
++from .domain.erasure import ERASURE_TRACKER_GROUP
+ from .domain.service import ServiceIntegrationSettings, UserService
+ from .auth import SessionManager, AuthenticationService
+ 
+@@ -243,6 +245,11 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
+         lockout_duration_minutes=settings.security.lockout_duration_minutes,
+         verification_token_expiry_hours=settings.service.email_verification_expiry_hours,
+         account_token_repository=PostgresAccountTokenRepository(),
++        erasure_request_repository=PostgresErasureRequestRepository(),
++        event_plane=runtime.event_plane,
++        erase_events=erase_user_events if runtime.event_plane is not None else None,
++        oauth_account_repository=getattr(state, "oauth_account_repository", None),  # set by identity (WS-08.12)
++        strict=_is_strict(SPEC.environment),
+     )
+ 
+     # --- Store in App State ---
+@@ -303,6 +310,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+         if bridge is not None:
+             state.event_bridge = bridge
+             runtime.register_shutdown("user_event_bridge", bridge.stop)
++
++        # Every service that holds a user's data reports its erasure on this subscription (MVP-029).
++        if runtime.event_plane is not None:
++            runtime.event_plane.subscribe(
++                "solace.users", ["user.erasure.completed"], state.user_service.handle_erasure_completed,
++                group_id=ERASURE_TRACKER_GROUP)
++        elif _is_strict(SPEC.environment):
++            raise StartupDependencyError("event_plane", "account erasure needs a running event plane")
+         yield
+ 
+ 
+diff --git a/services/user-service/tests/fixtures.py b/services/user-service/tests/fixtures.py
+index 9810c49..88d527f 100644
+--- a/services/user-service/tests/fixtures.py
++++ b/services/user-service/tests/fixtures.py
+@@ -9,7 +9,8 @@ from __future__ import annotations
+ import asyncio
+ import hashlib
+ import secrets
+-from collections.abc import Callable, Collection
++from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
++from dataclasses import replace
+ from datetime import datetime, timedelta, timezone
+ from typing import Any
+ from uuid import UUID
+@@ -17,6 +18,7 @@ from uuid import UUID
+ import structlog
+ 
+ from src.domain.entities import User, UserPreferences
++from src.domain.erasure import ErasureStatus, ServiceCompletion
+ from src.domain.value_objects import (
+     UserRole,
+     AccountStatus,
+@@ -31,6 +33,7 @@ from src.infrastructure.repository import (
+     ConsentRepository,
+     DuplicateEntityError,
+     EntityNotFoundError,
++    ErasureRequestRepository,
+ )
+ 
+ logger = structlog.get_logger(__name__)
+@@ -179,7 +182,7 @@ class InMemoryUserRepository(UserRepository):
+             user.last_login = user.updated_at = _now()
+             return True
+ 
+-    async def anonymize(self, user_id: UUID) -> bool:
++    async def anonymize(self, user_id: UUID, *, conn: Any = None) -> bool:
+         """Scrub the user's personal data; a row that is deleted already keeps its times."""
+         async with self._lock:
+             user = self._users.get(user_id)
+@@ -624,3 +627,59 @@ class InMemoryAccountTokenRepository(AccountTokenRepository):
+     def rows(self) -> dict[str, dict[str, Any]]:
+         """The stored rows by token hash."""
+         return dict(self._rows)
++
++
++class InMemoryErasureRequestRepository(ErasureRequestRepository):
++    """
++    In-memory erasure request repository for testing.
++
++    NOT suitable for production - data is lost on restart.
++    """
++
++    def __init__(self) -> None:
++        self.last_conn: object | None = None  # what the last ``publish`` got as its connection
++        self.reasons: dict[UUID, str] = {}
++        self.local_stores: dict[UUID, dict[str, int]] = {}
++        self._requests: dict[UUID, ErasureStatus] = {}
++
++    async def finalize(
++        self,
++        user_id: UUID,
++        *,
++        request_id: UUID,
++        reason: str,
++        local_stores: Mapping[str, int],
++        expected_services: Sequence[str],
++        publish: Callable[[Any], Awaitable[None]],
++        user_repository: InMemoryUserRepository,
++    ) -> bool:
++        """Anonymise the user and store the request, but only once ``publish`` has succeeded."""
++        if user_repository._live(user_id) is None:
++            return False
++        self.last_conn = object()
++        await publish(self.last_conn)
++        await user_repository.anonymize(user_id, conn=self.last_conn)
++        now = _now()
++        self.reasons[request_id], self.local_stores[request_id] = reason, dict(local_stores)
++        self._requests[request_id] = ErasureStatus(
++            request_id=request_id, user_id=user_id, status="fanout" if expected_services else "complete",
++            requested_at=now, completed_at=None if expected_services else now,
++            services=dict.fromkeys(expected_services))
++        return True
++
++    async def record_completion(
++        self, request_id: UUID, service_name: str, stores: Mapping[str, int], completed_at: datetime,
++    ) -> ErasureStatus | None:
++        """Keep the first report of an expected service; the last one completes the request."""
++        request = self._requests.get(request_id)
++        if request is None or request.services.get(service_name, request) is not None:
++            return request  # unknown, unexpected, or reported before
++        services = request.services | {service_name: ServiceCompletion(service_name, completed_at, dict(stores))}
++        done = all(services.values())
++        self._requests[request_id] = replace(
++            request, services=services, status="complete" if done else "fanout", completed_at=_now() if done else None)
++        return self._requests[request_id]
++
++    async def get_status(self, request_id: UUID) -> ErasureStatus | None:
++        """The status of a request."""
++        return self._requests.get(request_id)
+diff --git a/services/user-service/tests/test_mvp_029_erasure_fanout.py b/services/user-service/tests/test_mvp_029_erasure_fanout.py
+new file mode 100644
+index 0000000..645b0c2
+--- /dev/null
++++ b/services/user-service/tests/test_mvp_029_erasure_fanout.py
+@@ -0,0 +1,394 @@
++"""MVP-029: deletion publishes user.deleted with the erasure request id, in the same unit of work, and tracks completion."""
++from __future__ import annotations
++
++import time
++from datetime import datetime, timedelta, timezone
++from types import SimpleNamespace
++from uuid import UUID, uuid4
++
++import jwt
++import pytest
++import structlog
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++
++from solace_events.errors import EventPublishError, NonRetryableEventError
++from solace_events.schemas import UserDeletedKafkaEvent, UserErasureCompletedKafkaEvent
++from solace_security import middleware as mw
++from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager
++from src.api import router as api_router
++from src.domain import service as service_module
++from src.domain.entities import User, UserPreferences
++from src.domain.erasure import EXPECTED_ERASURE_SERVICES, build_user_data_erasure
++from src.domain.service import UserService
++from src.domain.value_objects import AccountStatus, ConsentType, UserRole
++from src.events import UserCreatedEvent, to_kafka_event
++from src.infrastructure.repository import EntityNotFoundError, RepositoryError
++from fixtures import (
++    InMemoryAccountTokenRepository,
++    InMemoryConsentRepository,
++    InMemoryErasureRequestRepository,
++    InMemoryUserPreferencesRepository,
++    InMemoryUserRepository,
++)
++
++
++class _Plane:
++    def __init__(self, fail: bool = False) -> None:
++        self.published, self.fail = [], fail
++
++    async def publish(self, event, *, conn=None):
++        if self.fail:
++            raise EventPublishError("broker down")
++        self.published.append((event, conn))
++        return event.metadata.event_id
++
++
++async def _setup(plane):
++    users, requests = InMemoryUserRepository(), InMemoryErasureRequestRepository()
++    user = await users.save(User(email="gone@example.com", password_hash="h", display_name="Gone"))
++    svc = UserService(user_repository=users, preferences_repository=InMemoryUserPreferencesRepository(),
++                      erasure_request_repository=requests, event_plane=plane)
++    return svc, users, requests, user
++
++
++def _completed(uid, req, service):
++    return UserErasureCompletedKafkaEvent(user_id=uid, service_name=service, erasure_request_id=req,
++                                          stores={"rows": 1}, completed_at=datetime.now(timezone.utc))
++
++
++@pytest.mark.asyncio
++async def test_mvp_029_delete_publishes_user_deleted_inside_the_finalize_transaction() -> None:
++    plane = _Plane()
++    svc, users, requests, user = await _setup(plane)
++    result = await svc.delete_user(user.user_id, reason="user_request")
++    assert result.success is True and isinstance(result.erasure_request_id, UUID)
++    [(event, conn)] = plane.published
++    assert (event.event_type, event.user_id, event.reason) == ("user.deleted", user.user_id, "user_request")
++    assert event.metadata.correlation_id == result.erasure_request_id
++    assert event.metadata.source_service == "user-service" and conn is requests.last_conn
++    status = await svc.get_erasure_status(result.erasure_request_id)
++    assert status.status == "fanout" and set(status.services) == set(EXPECTED_ERASURE_SERVICES)
++
++
++@pytest.mark.asyncio
++async def test_mvp_029_publish_failure_rolls_back_the_anonymisation() -> None:
++    svc, users, requests, user = await _setup(_Plane(fail=True))
++    result = await svc.delete_user(user.user_id, reason="user_request")
++    assert (result.success, result.error_code) == (False, "DELETE_FAILED")
++    assert (await users.get_by_id(user.user_id)).email == "gone@example.com"
++
++
++@pytest.mark.asyncio
++async def test_mvp_029_every_expected_service_must_report() -> None:
++    svc, _, _, user = await _setup(_Plane())
++    req = (await svc.delete_user(user.user_id, reason="user_request")).erasure_request_id
++    for service in EXPECTED_ERASURE_SERVICES[:-1]:
++        await svc.handle_erasure_completed(_completed(user.user_id, req, service))
++    await svc.handle_erasure_completed(_completed(user.user_id, req, EXPECTED_ERASURE_SERVICES[0]))
++    await svc.handle_erasure_completed(_completed(user.user_id, req, "analytics-service"))
++    assert (await svc.get_erasure_status(req)).status == "fanout"
++    await svc.handle_erasure_completed(_completed(user.user_id, req, EXPECTED_ERASURE_SERVICES[-1]))
++    done = await svc.get_erasure_status(req)
++    assert done.status == "complete" and done.completed_at is not None
++    with pytest.raises(NonRetryableEventError):
++        await svc.handle_erasure_completed(_completed(user.user_id, uuid4(), "memory-service"))
++
++
++def test_mvp_029_user_created_event_carries_no_contact_details() -> None:
++    event = to_kafka_event(UserCreatedEvent(aggregate_id=uuid4(), email="a@b.test", display_name="Al", role="user",
++                                            status="pending_verification", timezone="UTC", locale="en-US"))
++    assert (event.email, event.display_name) == ("", "")
++
++
++# --- Beyond the brief's block: the W3 readiness section and the WS-14.11 and WS-14.15 hand-offs ---
++
++
++@pytest.fixture
++def logs(monkeypatch: pytest.MonkeyPatch):
++    with structlog.testing.capture_logs() as captured:
++        monkeypatch.setattr(service_module, "logger", structlog.get_logger("test"))
++        yield captured
++
++
++def test_mvp_029_the_expected_services_are_the_seven_that_hold_phi() -> None:
++    assert sorted(EXPECTED_ERASURE_SERVICES) == [
++        "diagnosis-service", "memory-service", "notification-service", "orchestrator-service",
++        "personality-service", "safety-service", "therapy-service"]
++
++
++@pytest.mark.asyncio
++async def test_mvp_029_event_rows_and_oauth_accounts_are_stores_when_given() -> None:
++    seen: list[tuple[str, UUID]] = []
++
++    class _OAuthAccounts:
++        async def delete_for_user(self, user_id: UUID) -> int:
++            seen.append(("oauth", user_id))
++            return 1
++
++    async def _erase_events(user_id: UUID) -> int:
++        seen.append(("events", user_id))
++        return 2
++
++    uid = uuid4()
++    erasure = build_user_data_erasure(InMemoryUserRepository(), InMemoryUserPreferencesRepository(),
++                                      erase_events=_erase_events, oauth_account_repository=_OAuthAccounts())
++    assert set(erasure.store_names) == {
++        "user_preferences", "clinician_assignments", "event_tables", "oauth_accounts"}
++    report = await erasure.erase(str(uid))
++    assert (report.deleted["event_tables"], report.deleted["oauth_accounts"]) == (2, 1)
++    assert sorted(seen, key=lambda call: call[0]) == [("events", uid), ("oauth", uid)]
++
++
++@pytest.mark.asyncio
++async def test_mvp_029_the_service_erases_events_and_oauth_accounts_before_it_publishes() -> None:
++    steps: list[str] = []
++
++    class _OAuthAccounts:
++        async def delete_for_user(self, user_id: UUID) -> int:
++            steps.append("oauth")
++            return 1
++
++    async def _erase_events(user_id: UUID) -> int:
++        steps.append("events")
++        return 3
++
++    class _RecordingPlane(_Plane):
++        async def publish(self, event, *, conn=None):
++            steps.append("publish")
++            return await super().publish(event, conn=conn)
++
++    users, requests = InMemoryUserRepository(), InMemoryErasureRequestRepository()
++    user = await users.save(User(email="gone@example.com", password_hash="h", display_name="Gone"))
++    svc = UserService(user_repository=users, preferences_repository=InMemoryUserPreferencesRepository(),
++                      erasure_request_repository=requests, event_plane=_RecordingPlane(),
++                      erase_events=_erase_events, oauth_account_repository=_OAuthAccounts())
++    result = await svc.delete_user(user.user_id, reason="user_request")
++    assert result.success is True and sorted(steps[:2]) == ["events", "oauth"] and steps[2:] == ["publish"]
++    assert requests.local_stores[result.erasure_request_id] == {
++        "user_preferences": 0, "clinician_assignments": 0, "event_tables": 3, "oauth_accounts": 1}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("missing", ["plane", "repository"])
++async def test_mvp_029_strict_without_the_fanout_refuses_and_erases_nothing(missing, logs) -> None:
++    users, prefs = InMemoryUserRepository(), InMemoryUserPreferencesRepository()
++    user = await users.save(User(email="gone@example.com", password_hash="h", display_name="Gone"))
++    await prefs.save(UserPreferences(user_id=user.user_id))
++    svc = UserService(user_repository=users, preferences_repository=prefs, strict=True,
++                      erasure_request_repository=None if missing == "repository" else InMemoryErasureRequestRepository(),
++                      event_plane=None if missing == "plane" else _Plane())
++    result = await svc.delete_user(user.user_id, reason="user_request")
++    assert (result.success, result.error_code, result.erasure_request_id) == (False, "DELETE_FAILED", None)
++    assert (await users.get_by_id(user.user_id)).email == "gone@example.com"
++    assert await prefs.get_by_user_id(user.user_id) is not None
++    assert [e["log_level"] for e in logs if e["event"] == "erasure_fanout_unavailable"] == ["error"]
++
++
++@pytest.mark.asyncio
++async def test_mvp_029_dev_without_the_fanout_still_erases_locally_and_warns(logs) -> None:
++    users = InMemoryUserRepository()
++    user = await users.save(User(email="gone@example.com", password_hash="h", display_name="Gone"))
++    svc = UserService(user_repository=users, preferences_repository=InMemoryUserPreferencesRepository())
++    result = await svc.delete_user(user.user_id, reason="user_request")
++    assert (result.success, result.erasure_request_id) == (True, None)
++    assert await users.get_by_id(user.user_id) is None
++    assert [e["log_level"] for e in logs if e["event"] == "erasure_fanout_unavailable"] == ["warning"]
++    assert await svc.get_erasure_status(uuid4()) is None
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(("given", "code"), [
++    ("I am leaving because of hunter2", "user_request"), (None, "user_request"),
++    ("user_request", "user_request"), ("admin_request", "admin_request"),
++])
++async def test_mvp_029_only_a_reason_code_is_stored_published_and_logged(given, code, logs) -> None:
++    plane = _Plane()
++    svc, _, requests, user = await _setup(plane)
++    result = await svc.delete_user(user.user_id, reason=given)
++    assert [event.reason for event, _ in plane.published] == [code]
++    assert requests.reasons == {result.erasure_request_id: code}
++    assert {e["reason"] for e in logs if "reason" in e} == {code}
++    assert "hunter2" not in repr(logs)
++
++
++@pytest.mark.asyncio
++async def test_mvp_029_an_account_that_vanished_during_the_erasure_publishes_nothing() -> None:
++    plane = _Plane()
++    svc, users, requests, user = await _setup(plane)
++
++    class _LosesTheRow(InMemoryUserPreferencesRepository):
++        async def delete(self, user_id) -> bool:
++            await users.delete(user_id)
++            return False
++
++    svc._prefs_repo = _LosesTheRow()
++    result = await svc.delete_user(user.user_id, reason="user_request")
++    assert (result.success, result.error_code, result.erasure_request_id) == (False, "USER_NOT_FOUND", None)
++    assert plane.published == [] and requests.reasons == {}
++
++
++@pytest.mark.asyncio
++async def test_mvp_029_a_retry_after_a_failed_publish_makes_one_request() -> None:
++    plane = _Plane(fail=True)
++    svc, users, requests, user = await _setup(plane)
++    assert (await svc.delete_user(user.user_id)).success is False
++    assert requests.reasons == {}
++    plane.fail = False
++    result = await svc.delete_user(user.user_id)
++    assert result.success is True and list(requests.reasons) == [result.erasure_request_id]
++    assert (await svc.delete_user(user.user_id)).error_code == "USER_NOT_FOUND"
++    assert len(plane.published) == 1
++
++
++@pytest.mark.asyncio
++async def test_mvp_029_the_tracker_ignores_every_other_event_type() -> None:
++    svc, _, _, user = await _setup(_Plane())
++    await svc.handle_erasure_completed(UserDeletedKafkaEvent(user_id=user.user_id))
++
++
++@pytest.mark.asyncio
++async def test_mvp_029_a_completion_that_names_another_user_is_refused() -> None:
++    """The service erased somebody else's data; counting it would attest an erasure that did not happen."""
++    svc, _, _, user = await _setup(_Plane())
++    req = (await svc.delete_user(user.user_id)).erasure_request_id
++    with pytest.raises(NonRetryableEventError):
++        await svc.handle_erasure_completed(_completed(uuid4(), req, "memory-service"))
++    assert (await svc.get_erasure_status(req)).services["memory-service"] is None
++
++
++@pytest.mark.asyncio
++async def test_mvp_029_an_unexpected_service_is_logged_and_not_stored(logs) -> None:
++    svc, _, _, user = await _setup(_Plane())
++    req = (await svc.delete_user(user.user_id)).erasure_request_id
++    await svc.handle_erasure_completed(_completed(user.user_id, req, "analytics-service"))
++    assert set((await svc.get_erasure_status(req)).services) == set(EXPECTED_ERASURE_SERVICES)
++    (entry,) = (e for e in logs if e["event"] == "erasure_completion_unexpected_service")
++    assert (entry["service"], entry["log_level"]) == ("analytics-service", "warning")
++
++
++@pytest.mark.asyncio
++async def test_mvp_029_the_first_completion_of_a_service_is_kept() -> None:
++    svc, _, _, user = await _setup(_Plane())
++    req = (await svc.delete_user(user.user_id)).erasure_request_id
++    first = _completed(user.user_id, req, "memory-service")
++    await svc.handle_erasure_completed(first)
++    await svc.handle_erasure_completed(first.model_copy(
++        update={"stores": {"rows": 0}, "completed_at": first.completed_at + timedelta(hours=1)}))
++    kept = (await svc.get_erasure_status(req)).services["memory-service"]
++    assert (kept.stores, kept.completed_at) == ({"rows": 1}, first.completed_at)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("method", ["get_status", "record_completion"])
++async def test_mvp_029_a_database_error_reaches_the_consumer_which_retries(method, monkeypatch) -> None:
++    svc, _, requests, user = await _setup(_Plane())
++    req = (await svc.delete_user(user.user_id)).erasure_request_id
++
++    async def _down(*args, **kwargs):
++        raise RepositoryError("down")
++
++    monkeypatch.setattr(requests, method, _down)
++    with pytest.raises(RepositoryError):
++        await svc.handle_erasure_completed(_completed(user.user_id, req, "memory-service"))
++
++
++# --- A write that read the live account and arrives after the erasure ---
++
++
++@pytest.mark.asyncio
++async def test_mvp_029_a_write_overtaken_by_the_erasure_answers_user_not_found() -> None:
++    users, uid = InMemoryUserRepository(), None
++
++    class _Overtaken(InMemoryUserPreferencesRepository, InMemoryConsentRepository):
++        def __init__(self) -> None:
++            InMemoryUserPreferencesRepository.__init__(self)
++
++        async def save(self, record):
++            raise EntityNotFoundError("User", record.user_id)
++
++    store = _Overtaken()
++    uid = (await users.save(User(email="gone@example.com", password_hash="h", display_name="Gone"))).user_id
++    svc = UserService(user_repository=users, preferences_repository=store, consent_repository=store)
++    assert (await svc.update_preferences(uid, theme="dark")).error_code == "USER_NOT_FOUND"
++    assert (await svc.record_consent(uid, ConsentType.TERMS_OF_SERVICE, True, "1.0")).error_code == "USER_NOT_FOUND"
++
++
++@pytest.mark.asyncio
++async def test_mvp_029_an_assignment_overtaken_by_the_erasure_is_not_found() -> None:
++    class _Overtaken(InMemoryUserRepository):
++        async def assign_patient_to_clinician(self, clinician_id, patient_id) -> bool:
++            return False
++
++    users = _Overtaken()
++    patient = await users.save(User(email="p@example.com", password_hash="h", display_name="P"))
++    clinician = await users.save(User(email="c@example.com", password_hash="h", display_name="C",
++                                      role=UserRole.CLINICIAN, status=AccountStatus.ACTIVE))
++    svc = UserService(user_repository=users, preferences_repository=InMemoryUserPreferencesRepository(),
++                      account_token_repository=InMemoryAccountTokenRepository())
++    result = await svc.assign_patient(clinician.user_id, patient.user_id, requesting_user_id=uuid4(),
++                                      requesting_role="admin")
++    assert (result.success, result.error_code) == (False, "NOT_FOUND")
++
++
++# --- GET /api/v1/admin/erasure-requests/{request_id} ---
++
++SECRET = "test-secret-key-32-bytes-long!!!"
++URL = "/api/v1/admin/erasure-requests"
++
++
++def _auth(*roles: str) -> dict[str, str]:
++    now = int(time.time())
++    token = jwt.encode({"sub": str(uuid4()), "type": "access", "jti": str(uuid4()), "iat": now, "exp": now + 600,
++                        "iss": "solace-ai", "aud": "solace-ai-api", "roles": list(roles), "mfa": True,
++                        "amr": ["pwd", "otp"]}, SECRET, algorithm="HS256")
++    return {"Authorization": f"Bearer {token}"}
++
++
++def _client(svc: UserService, monkeypatch: pytest.MonkeyPatch) -> TestClient:
++    manager = JWTManager(AuthSettings(secret_key=SECRET), token_blacklist=InMemoryTokenBlacklist())
++    monkeypatch.setattr(mw, "_get_jwt_manager", lambda: manager)
++    app = FastAPI()
++    app.include_router(api_router, prefix="/api/v1")
++    app.state.service = SimpleNamespace(user_service=svc)
++    return TestClient(app)
++
++
++@pytest.mark.asyncio
++async def test_mvp_029_an_admin_reads_the_status_per_service(monkeypatch) -> None:
++    svc, _, _, user = await _setup(_Plane())
++    req = (await svc.delete_user(user.user_id)).erasure_request_id
++    done = _completed(user.user_id, req, "memory-service")
++    await svc.handle_erasure_completed(done)
++    response = _client(svc, monkeypatch).get(f"{URL}/{req}", headers=_auth("admin"))
++    body = response.json()
++    assert response.status_code == 200
++    assert set(body) == {"request_id", "user_id", "status", "requested_at", "completed_at", "services"}
++    assert (body["request_id"], body["user_id"], body["status"], body["completed_at"]) == (
++        str(req), str(user.user_id), "fanout", None)
++    services = {s.pop("service_name"): s for s in body["services"]}
++    assert list(services) == list(EXPECTED_ERASURE_SERVICES)
++    memory = services.pop("memory-service")
++    assert (memory["status"], memory["stores"]) == ("complete", {"rows": 1})
++    assert datetime.fromisoformat(memory["completed_at"]) == done.completed_at
++    assert all(s == {"status": "pending", "completed_at": None, "stores": {}} for s in services.values())
++
++
++@pytest.mark.asyncio
++async def test_mvp_029_the_status_is_for_admins_only(monkeypatch) -> None:
++    svc, _, _, user = await _setup(_Plane())
++    req = (await svc.delete_user(user.user_id)).erasure_request_id
++    client = _client(svc, monkeypatch)
++    assert client.get(f"{URL}/{req}").status_code == 401
++    for role in ("user", "clinician"):
++        refused = client.get(f"{URL}/{req}", headers=_auth(role))
++        assert refused.status_code == 403 and str(user.user_id) not in refused.text
++
++
++@pytest.mark.asyncio
++async def test_mvp_029_an_unknown_request_is_404_and_a_malformed_id_422(monkeypatch) -> None:
++    svc, _, _, _ = await _setup(_Plane())
++    client = _client(svc, monkeypatch)
++    unknown = client.get(f"{URL}/{uuid4()}", headers=_auth("admin"))
++    assert (unknown.status_code, unknown.json()["detail"]["code"]) == (404, "ERASURE_REQUEST_NOT_FOUND")
++    assert client.get(f"{URL}/not-a-uuid", headers=_auth("admin")).status_code == 422
+diff --git a/services/user-service/tests/test_mvp_107_runtime_adoption.py b/services/user-service/tests/test_mvp_107_runtime_adoption.py
+index 9026b2b..50b563c 100644
+--- a/services/user-service/tests/test_mvp_107_runtime_adoption.py
++++ b/services/user-service/tests/test_mvp_107_runtime_adoption.py
+@@ -125,6 +125,112 @@ async def test_mvp_107_dev_event_bridge_failure_boots_not_ready(monkeypatch: pyt
+     assert "user_service_state" in runtime.shutdowns
+ 
+ 
++def _strict_composition(monkeypatch: pytest.MonkeyPatch) -> None:
++    """What a strict composition needs before it reaches the bridge (WS-14.6)."""
++    monkeypatch.setattr(service_auth, "_service_token_manager", None)
++    monkeypatch.setenv("USER_SERVICE_FRONTEND_URL", "https://app.example.test")
++    monkeypatch.setenv("AUTH_SECRET_KEY", "synthetic-signing-key-for-tests-0123456789")
++    monkeypatch.setattr(main, "SPEC", dataclasses.replace(main.SPEC, environment="production"))
++
++
++def _bridge_starts(monkeypatch: pytest.MonkeyPatch) -> None:
++    import src.infrastructure.event_bridge as event_bridge
++
++    class _Bridge:
++        async def stop(self) -> None:
++            return None
++
++    async def _initialize(**_kwargs):
++        return _Bridge()
++
++    monkeypatch.setattr(event_bridge, "initialize_event_bridge", _initialize)
++
++
++class _FakePlane:
++    def __init__(self) -> None:
++        self.subscriptions: list[tuple] = []
++
++    def subscribe(self, topic, event_types, handler, *, group_id, max_attempts=5) -> None:
++        self.subscriptions.append((topic, list(event_types), handler, group_id))
++
++
++@pytest.mark.asyncio
++async def test_mvp_029_strict_without_an_event_plane_refuses_to_start(monkeypatch: pytest.MonkeyPatch) -> None:
++    _strict_composition(monkeypatch)
++    runtime = fake_runtime(redis=fakeredis.aioredis.FakeRedis(decode_responses=True), environment="production")
++    _lifespan_on_fake_runtime(monkeypatch, runtime, ConnectionError("not used"))
++    _bridge_starts(monkeypatch)
++    with pytest.raises(StartupDependencyError) as refused:
++        async with main.lifespan(FastAPI()):
++            pytest.fail("a strict boot must not serve when no account can be erased everywhere")
++    assert refused.value.component == "event_plane"
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("environment", ["development", "production"])
++async def test_mvp_029_the_completion_tracker_subscribes_with_its_group(monkeypatch, environment) -> None:
++    from src.domain.erasure import ERASURE_TRACKER_GROUP
++    from src.infrastructure.postgres_repository import PostgresErasureRequestRepository
++
++    if environment == "production":
++        _strict_composition(monkeypatch)
++    plane, app = _FakePlane(), FastAPI()
++    runtime = fake_runtime(redis=fakeredis.aioredis.FakeRedis(decode_responses=True), event_plane=plane,
++                           environment=environment)
++    _lifespan_on_fake_runtime(monkeypatch, runtime, ConnectionError("not used"))
++    _bridge_starts(monkeypatch)
++    async with main.lifespan(app):
++        service = app.state.service.user_service
++        assert plane.subscriptions == [
++            ("solace.users", ["user.erasure.completed"], service.handle_erasure_completed, ERASURE_TRACKER_GROUP)]
++        assert ERASURE_TRACKER_GROUP == "solace-group-erasure-user-service"
++        assert service._event_plane is plane and service._strict is (environment == "production")
++        assert isinstance(service._erasure_requests, PostgresErasureRequestRepository)
++        assert "event_tables" in service._get_user_data_erasure().store_names
++
++
++@pytest.mark.asyncio
++async def test_mvp_029_a_real_event_plane_accepts_the_trackers_subscription(monkeypatch: pytest.MonkeyPatch) -> None:
++    """The plane refuses an event type that does not exist."""
++    from solace_events.service_plane import shutdown_service_event_plane, start_service_event_plane
++
++    plane = await start_service_event_plane("user-service", pool=None, strict=False, use_mock=True)
++    try:
++        runtime = fake_runtime(redis=None, event_plane=plane, environment="development")
++        _lifespan_on_fake_runtime(monkeypatch, runtime, ConnectionError("not used"))
++        _bridge_starts(monkeypatch)
++        async with main.lifespan(FastAPI()):
++            assert plane.consumer_groups() == ("solace-group-erasure-user-service",)
++    finally:
++        await shutdown_service_event_plane("user-service")
++
++
++@pytest.mark.asyncio
++async def test_mvp_029_dev_without_an_event_plane_boots_without_a_tracker(monkeypatch: pytest.MonkeyPatch) -> None:
++    runtime, app = fake_runtime(redis=None, environment="development"), FastAPI()
++    _lifespan_on_fake_runtime(monkeypatch, runtime, ConnectionError("not used"))
++    _bridge_starts(monkeypatch)
++    async with main.lifespan(app):
++        assert "event_tables" not in app.state.service.user_service._get_user_data_erasure().store_names
++
++
++@pytest.mark.asyncio
++async def test_mvp_029_the_oauth_account_store_is_erased_once_identity_provides_it(monkeypatch) -> None:
++    class _OAuthAccounts:
++        async def delete_for_user(self, user_id) -> int:
++            return 0
++
++    start_identity = main.start_identity
++
++    async def _with_oauth_accounts(runtime, app) -> None:
++        await start_identity(runtime, app)
++        app.state.service.oauth_account_repository = _OAuthAccounts()  # WS-08.12
++
++    monkeypatch.setattr(main, "start_identity", _with_oauth_accounts)
++    state = await main.build_user_service_state(fake_runtime(redis=None), FastAPI())
++    assert "oauth_accounts" in state.user_service._get_user_data_erasure().store_names
++
++
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize("authorization", ["Basic abc", "Bearer", "Bearer a b"])
+ async def test_w142_sec_1_revoke_token_malformed_header_is_401(authorization: str) -> None:
+diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_mvp_029_erasure_fanout_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_029_erasure_fanout_pg.py
+new file mode 100644
+index 0000000..ade260b
+--- /dev/null
++++ b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_029_erasure_fanout_pg.py
+@@ -0,0 +1,280 @@
++"""MVP-029: the anonymised users row, the erasure request and the user.deleted outbox row commit together."""
++from __future__ import annotations
++
++import asyncio
++from datetime import datetime, timedelta, timezone
++from uuid import uuid4
++
++import pytest
++import pytest_asyncio
++
++from solace_common.request_context import acting_as_user
++from solace_events.schemas import ConsentChangedKafkaEvent, EventMetadata, UserErasureCompletedKafkaEvent
++from solace_events.service_plane import erase_user_events, shutdown_service_event_plane, start_service_event_plane
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++
++async def _svc(us, plane, **kwargs):
++    repo, svc_mod = us.mod("infrastructure.postgres_repository"), us.mod("domain.service")
++    return svc_mod.UserService(user_repository=repo.PostgresUserRepository(),
++                               preferences_repository=repo.PostgresUserPreferencesRepository(),
++                               erasure_request_repository=repo.PostgresErasureRequestRepository(), event_plane=plane,
++                               integration_settings=svc_mod.ServiceIntegrationSettings(notification_service_url="http://127.0.0.1:9"),
++                               **kwargs)
++
++
++async def test_mvp_029_request_and_outbox_row_commit_with_the_soft_delete(us, cpm_default, superuser_conn) -> None:
++    plane = await start_service_event_plane("user-service", pool=cpm_default, strict=False, use_mock=True)
++    try:
++        svc = await _svc(us, plane)
++        uid = (await svc.create_user(email=f"f-{uuid4().hex[:8]}@test.invalid", password_hash="x",
++                                     display_name="F")).user.user_id
++        result = await svc.delete_user(uid, reason="user_request")
++        assert result.success is True
++        req = await superuser_conn.fetchrow("SELECT user_id, status, expected_services FROM erasure_requests WHERE id = $1",
++                                            result.erasure_request_id)
++        assert (req["user_id"], req["status"], len(req["expected_services"])) == (uid, "fanout", 7)
++        assert await superuser_conn.fetchval("SELECT count(*) FROM event_outbox WHERE event_type = 'user.deleted' "
++                                             "AND aggregate_id = $1 AND source_service = 'user-service'", uid) == 1
++        expected = us.mod("domain.erasure").EXPECTED_ERASURE_SERVICES
++        for service in expected:
++            await svc.handle_erasure_completed(UserErasureCompletedKafkaEvent(
++                user_id=uid, service_name=service, erasure_request_id=result.erasure_request_id,
++                stores={"rows": 0}, completed_at=datetime.now(timezone.utc)))
++        assert await superuser_conn.fetchval("SELECT status FROM erasure_requests WHERE id = $1",
++                                             result.erasure_request_id) == "complete"
++    finally:
++        await shutdown_service_event_plane("user-service")
++
++
++async def test_mvp_029_publish_failure_leaves_no_partial_commit(us, cpm_default, superuser_conn, monkeypatch) -> None:
++    plane = await start_service_event_plane("user-service", pool=cpm_default, strict=False, use_mock=True)
++    try:
++        svc = await _svc(us, plane)
++        uid = (await svc.create_user(email=f"g-{uuid4().hex[:8]}@test.invalid", password_hash="x",
++                                     display_name="G")).user.user_id
++
++        async def _boom(event, *, conn=None):
++            await conn.execute("SELECT 1")
++            raise RuntimeError("crash after the domain write")
++
++        monkeypatch.setattr(plane, "publish", _boom)
++        assert (await svc.delete_user(uid, reason="user_request")).success is False
++        assert await superuser_conn.fetchval("SELECT deleted_at FROM users WHERE id = $1", uid) is None
++        assert await superuser_conn.fetchval("SELECT count(*) FROM erasure_requests WHERE user_id = $1", uid) == 0
++    finally:
++        await shutdown_service_event_plane("user-service")
++
++
++# --- Beyond the brief's block: the W3 readiness section and the WS-14.11 and WS-14.15 hand-offs ---
++
++ROW_COUNTS = {
++    "user_preferences": "SELECT count(*) FROM user_preferences WHERE user_id = $1",
++    "account_tokens": "SELECT count(*) FROM account_tokens WHERE user_id = $1",
++    "clinician_patient_assignments":
++        "SELECT count(*) FROM clinician_patient_assignments WHERE patient_id = $1 OR clinician_id = $1",
++    "consent_records": "SELECT count(*) FROM consent_records WHERE user_id = $1",
++}
++GONE = dict.fromkeys(ROW_COUNTS, 0)
++
++
++async def _rows(conn, uid) -> dict[str, int]:
++    return {table: await conn.fetchval(query, uid) for table, query in ROW_COUNTS.items()}
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def plane(cpm_default):
++    yield await start_service_event_plane("user-service", pool=cpm_default, strict=False, use_mock=True)
++    await shutdown_service_event_plane("user-service")
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def svc(us, plane):
++    repo = us.mod("infrastructure.postgres_repository")
++    return await _svc(us, plane, account_token_repository=repo.PostgresAccountTokenRepository(),
++                      consent_repository=repo.PostgresConsentRepository(), erase_events=erase_user_events)
++
++
++async def _account(svc):
++    created = await svc.create_user(email=f"h-{uuid4().hex[:8]}@test.invalid", password_hash="x", display_name="H")
++    return created.user.user_id
++
++
++def _writers(us, svc, uid, clinician) -> dict:
++    """Every insert of a row of ``uid`` that a request can make after it read the live account."""
++    entities, types = us.mod("domain.entities"), us.mod("domain.value_objects")
++    consent = types.ConsentRecord(consent_id=uuid4(), user_id=uid, consent_type=types.ConsentType.TERMS_OF_SERVICE,
++                                  granted=True, version="1.0")
++    return {
++        "preferences": lambda: svc._prefs_repo.save(entities.UserPreferences(user_id=uid)),
++        "token": lambda: svc._account_tokens.issue(uid, "email_verification", timedelta(hours=1)),
++        "consent": lambda: svc._consent_repo.save(consent),
++        "assignment": lambda: svc._user_repo.assign_patient_to_clinician(clinician, uid),
++        "assignment as the clinician": lambda: svc._user_repo.assign_patient_to_clinician(uid, clinician),
++    }
++
++
++async def test_mvp_029_the_request_keeps_the_local_counts_and_the_reason_code(svc, superuser_conn) -> None:
++    uid = await _account(svc)
++    result = await svc.delete_user(uid, reason="free text that must not be stored")
++    row = await superuser_conn.fetchrow("SELECT * FROM erasure_requests WHERE id = $1", result.erasure_request_id)
++    assert (row["reason"], row["completed_at"], row["repeat_count"]) == ("user_request", None, 0)
++    assert row["local_stores"] == {
++        "user_preferences": 1, "clinician_assignments": 0, "account_tokens": 1, "event_tables": 0}
++
++
++async def test_mvp_029_only_user_deleted_stays_of_this_services_events(svc, plane, superuser_conn) -> None:
++    uid = await _account(svc)
++    await plane.publish(ConsentChangedKafkaEvent(user_id=uid, consent_type="research", action="granted",
++                                                 metadata=EventMetadata(source_service="user-service")))
++    result = await svc.delete_user(uid)
++    rows = await superuser_conn.fetch("SELECT event_type, event_payload FROM event_outbox WHERE aggregate_id = $1", uid)
++    assert [row["event_type"] for row in rows] == ["user.deleted"]
++    assert rows[0]["event_payload"]["metadata"]["correlation_id"] == str(result.erasure_request_id)
++    assert rows[0]["event_payload"]["reason"] == "user_request"
++
++
++async def test_mvp_029_rows_written_between_the_store_erase_and_finalize_are_erased(
++        us, svc, superuser_conn, seed_user, monkeypatch) -> None:
++    uid, clinician = await _account(svc), await seed_user(role="clinician", status="active")
++    finalize = svc._erasure_requests.finalize
++
++    async def _late(*args, **kwargs):
++        with acting_as_user(uid):
++            for name, write in _writers(us, svc, uid, clinician).items():
++                if name != "consent":  # the consent history is kept (D-24)
++                    await write()
++        assert sum((await _rows(superuser_conn, uid)).values()) == 4
++        return await finalize(*args, **kwargs)
++
++    monkeypatch.setattr(svc._erasure_requests, "finalize", _late)
++    result = await svc.delete_user(uid)
++    assert result.success is True and await _rows(superuser_conn, uid) == GONE
++    stored = await superuser_conn.fetchval("SELECT local_stores FROM erasure_requests WHERE id = $1",
++                                           result.erasure_request_id)
++    assert stored == {"user_preferences": 2, "clinician_assignments": 2, "account_tokens": 2, "event_tables": 0}
++
++
++async def test_mvp_029_finalize_waits_for_a_write_in_flight_and_erases_its_row(svc, superuser_conn) -> None:
++    uid = await _account(svc)
++    async with superuser_conn.transaction():
++        await superuser_conn.execute("SELECT 1 FROM users WHERE id = $1 FOR SHARE", uid)
++        await superuser_conn.execute("INSERT INTO account_tokens (token_hash, user_id, purpose, created_at, expires_at) "
++                                     "VALUES ($1, $2, 'email_verification', now(), now() + interval '1 hour')",
++                                     uuid4().hex * 2, uid)
++        deletion = asyncio.create_task(svc.delete_user(uid))
++        done, _ = await asyncio.wait({deletion}, timeout=1.0)
++        assert not done
++    assert (await asyncio.wait_for(deletion, 10)).success is True
++    assert await _rows(superuser_conn, uid) == GONE
++
++
++@pytest.mark.parametrize("name", ["preferences", "token", "consent", "assignment", "assignment as the clinician"])
++async def test_mvp_029_a_write_during_finalize_waits_and_then_writes_nothing(
++        us, svc, plane, superuser_conn, seed_user, monkeypatch, name) -> None:
++    uid, clinician = await _account(svc), await seed_user(role="clinician", status="active")
++    publish, late = plane.publish, []
++
++    async def _publish(event, *, conn=None):  # the users row is anonymised here, and not committed
++        with acting_as_user(uid):
++            late.append(asyncio.create_task(_writers(us, svc, uid, clinician)[name]()))
++        done, _ = await asyncio.wait(late, timeout=1.0)
++        assert not done
++        return await publish(event, conn=conn)
++
++    monkeypatch.setattr(plane, "publish", _publish)
++    assert (await svc.delete_user(uid)).success is True
++    (outcome,) = await asyncio.wait_for(asyncio.gather(*late, return_exceptions=True), 10)
++    not_found = us.mod("infrastructure.repository").EntityNotFoundError
++    assert outcome is False if name.startswith("assignment") else isinstance(outcome, not_found)
++    assert await _rows(superuser_conn, uid) == GONE
++
++
++async def test_mvp_029_assigning_the_same_pair_again_still_succeeds(svc, superuser_conn, seed_user) -> None:
++    uid, clinician = await _account(svc), await seed_user(role="clinician", status="active")
++    assert await svc._user_repo.assign_patient_to_clinician(clinician, uid) is True
++    assert await svc._user_repo.assign_patient_to_clinician(clinician, uid) is True
++    assert (await _rows(superuser_conn, uid))["clinician_patient_assignments"] == 1
++
++
++async def test_mvp_029_of_two_parallel_deletions_one_makes_the_request(svc, superuser_conn) -> None:
++    uid = await _account(svc)
++    results = await asyncio.gather(svc.delete_user(uid), svc.delete_user(uid))
++    assert sorted(str(r.error_code) for r in results) == ["None", "USER_NOT_FOUND"]
++    assert await superuser_conn.fetchval("SELECT count(*) FROM erasure_requests WHERE user_id = $1", uid) == 1
++    assert await superuser_conn.fetchval("SELECT count(*) FROM event_outbox WHERE event_type = 'user.deleted' "
++                                         "AND aggregate_id = $1", uid) == 1
++
++
++async def test_mvp_029_seven_parallel_completions_close_the_request_once(us, svc, superuser_conn) -> None:
++    uid = await _account(svc)
++    request_id = (await svc.delete_user(uid)).erasure_request_id
++    services = us.mod("domain.erasure").EXPECTED_ERASURE_SERVICES
++    at = datetime.now(timezone.utc)
++    statuses = await asyncio.gather(*(
++        svc._erasure_requests.record_completion(request_id, name, {"rows": 1}, at) for name in services))
++    assert sorted(s.status for s in statuses) == ["complete"] + ["fanout"] * 6
++    status = await svc.get_erasure_status(request_id)
++    assert (status.request_id, status.user_id, status.status) == (request_id, uid, "complete")
++    assert status.completed_at >= status.requested_at
++    completion = us.mod("domain.erasure").ServiceCompletion
++    assert status.services == {name: completion(name, at, {"rows": 1}) for name in services}
++    assert await superuser_conn.fetchval("SELECT completed_at FROM erasure_requests WHERE id = $1",
++                                         request_id) == status.completed_at
++
++
++async def test_mvp_029_the_first_completion_stays_and_an_unexpected_service_is_not_stored(svc, superuser_conn) -> None:
++    request_id = (await svc.delete_user(await _account(svc))).erasure_request_id
++    requests, at = svc._erasure_requests, datetime.now(timezone.utc)
++    await requests.record_completion(request_id, "memory-service", {"rows": 3}, at)
++    await requests.record_completion(request_id, "memory-service", {"rows": 0}, at + timedelta(hours=1))
++    await requests.record_completion(request_id, "analytics-service", {"rows": 9}, at)
++    rows = await superuser_conn.fetch("SELECT service_name, stores, completed_at FROM erasure_service_completions "
++                                      "WHERE request_id = $1", request_id)
++    assert [tuple(row) for row in rows] == [("memory-service", {"rows": 3}, at)]
++    assert (await requests.get_status(request_id)).status == "fanout"
++
++
++async def test_mvp_029_an_unknown_request_is_none_and_stores_nothing(svc, superuser_conn) -> None:
++    unknown = uuid4()
++    assert await svc._erasure_requests.record_completion(
++        unknown, "memory-service", {}, datetime.now(timezone.utc)) is None
++    assert await svc.get_erasure_status(unknown) is None
++    assert await superuser_conn.fetchval("SELECT count(*) FROM erasure_service_completions WHERE request_id = $1",
++                                         unknown) == 0
++
++
++async def _finalize(svc, uid, **overrides) -> bool:
++    async def _nothing(conn) -> None:
++        return None
++
++    return await svc._erasure_requests.finalize(uid, **{
++        "request_id": uuid4(), "reason": "user_request", "local_stores": {}, "expected_services": ("memory-service",),
++        "publish": _nothing, "user_repository": svc._user_repo, **overrides})
++
++
++async def test_mvp_029_a_request_that_expects_nobody_is_complete_when_it_is_stored(svc) -> None:
++    uid, request_id = await _account(svc), uuid4()
++    assert await _finalize(svc, uid, request_id=request_id, expected_services=()) is True
++    status = await svc.get_erasure_status(request_id)
++    assert (status.status, status.services) == ("complete", {}) and status.completed_at is not None
++
++
++async def test_mvp_029_finalize_refuses_an_unknown_or_deleted_account(svc, superuser_conn) -> None:
++    uid = await _account(svc)
++    assert await _finalize(svc, uid) is True
++    for user_id in (uid, uuid4()):
++        request_id = uuid4()
++        assert await _finalize(svc, user_id, request_id=request_id) is False
++        assert await svc.get_erasure_status(request_id) is None
++
++
++async def test_mvp_029_a_database_error_rolls_back_and_quotes_nothing(us, svc, superuser_conn) -> None:
++    uid = await _account(svc)
++    before = dict(await superuser_conn.fetchrow("SELECT * FROM users WHERE id = $1", uid))
++    with pytest.raises(us.mod("infrastructure.repository").RepositoryError) as failed:
++        await _finalize(svc, uid, reason="a reason that is longer than its thirty-two characters")
++    assert "reason" not in str(failed.value) and failed.value.__cause__ is None
++    assert dict(await superuser_conn.fetchrow("SELECT * FROM users WHERE id = $1", uid)) == before
++    assert (await _rows(superuser_conn, uid))["user_preferences"] == 1
+diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_mvp_103_roster_queries_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_103_roster_queries_pg.py
+index 0b4ca86..dd22825 100644
+--- a/tests/realinfra/accounts-roster-consent-erasure/test_mvp_103_roster_queries_pg.py
++++ b/tests/realinfra/accounts-roster-consent-erasure/test_mvp_103_roster_queries_pg.py
+@@ -94,9 +94,9 @@ async def test_mvp_103_care_team_lists_only_active_undeleted_clinicians(us, cpm_
+     active = await _account(seed_user, role="clinician")
+     suspended = await _account(seed_user, role="clinician", status="suspended")
+     gone, demoted = await _account(seed_user, role="clinician"), await _account(seed_user)
+-    await superuser_conn.execute("UPDATE users SET deleted_at = now() WHERE id = $1", gone)
+     for clinician in (backup, active, suspended, gone, demoted):
+         await svc._user_repo.assign_patient_to_clinician(clinician, patient)
++    await superuser_conn.execute("UPDATE users SET deleted_at = now() WHERE id = $1", gone)
+     team = await svc.get_care_team(patient)
+     assert [(c.user_id, c.is_backup, c.role) for c in team.clinicians] == [
+         (active, False, "clinician"), (backup, True, "clinician")]

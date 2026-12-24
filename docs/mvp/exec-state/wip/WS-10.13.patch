@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-10.13-report.md b/docs/mvp/exec-state/reports/WS-10.13-report.md
 new file mode 100644
-index 0000000..5b50c52
+index 0000000..50abf38
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-10.13-report.md
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,153 @@
 +# WS-10.13: whole-word chat topics; templates only for short formulaic messages (MVP-075)
 +
 +Base tree `232a0788d4c839f5bcd2b25627c62171551591c2`; head tree is the last `WS-10.13:head` line of `snapshots.log`.
@@ -113,6 +113,50 @@ index 0000000..5b50c52
 +   under way - cost if wrong: an unlisted polite phrase gets the LLM or the general template.
 +5. A farewell mixed with thanks, a greeting or a check-in is not formulaic ("thanks, bye" goes to the LLM) - thanks and a
 +   goodbye together can be a final message, and the lexicon rates it NONE - cost: an LLM call for a common polite text.
++
++## Fix round 2
++
++| Finding | Result |
++| --- | --- |
++| R1-SPEC-1 | Closed, test only; `chat_agent.py` is unchanged. `test_mvp_075_the_patterns_hold_only_the_listed_phrases` reads the accepted texts (up to 4 words) out of the compiled patterns in `_FORMULAIC_TOPICS` and compares them, topic included, with `PHRASES`. A new phrase is seen whatever its words are. A wildcard, digit range or flag in a pattern also fails. |
++| Same class, separators | Closed. The punctuation cases also tried only a few fixed characters. `test_mvp_075_only_spaces_and_plain_punctuation_are_ignored` puts every assigned character except category Lo (letters without case) beside "bye": only white space and `.,!?` with the ellipsis may be ignored. |
++
++**RED.** The gap is in a test, so RED is a changed `chat_agent.py` on a `cp -r` copy (removed). The round 1 file and the new file
++ran on each change (the topic cases, `-k`). Unchanged code: both green.
++
++| Change | Round 1 file | New file |
++| --- | --- | --- |
++| "farewell" as a farewell (the finding's case) | green | red |
++| "i'm leaving" as a farewell | green | red |
++| a new greeting, thanks word, check-in ending or name | green (4 of 4) | red (4 of 4) |
++| a character set or digit range in the farewells | green (2 of 2) | red (2 of 2) |
++| a new row in `_FORMULAIC_TOPICS`; IGNORECASE | green (2 of 2) | red (2 of 2) |
++| a heart or a hyphen as a separator | green (2 of 2) | red (2 of 2) |
++| `\w+` after "see you"; "goodnight" removed | red (2 of 2) | red (2 of 2) |
++
++One change stays green in both: a check-in phrase of 5 words. The word limit always blocks it, so no message changes;
++raising the limit fails the "hello" x5 case.
++
++**GREEN and regression**
++
++| Suite | Result |
++| --- | --- |
++| the new file | 106 passed; ruff clean |
++| `services/orchestrator_service/tests` | 6908 passed, 1 xfailed, 5 failed (below) |
++| `tests/alignment` | 17 passed |
++| `tests/build` (`-k "import or lint"`) | BUILD_RESULT |
++
++The 5 failures are wall-clock limits at load 17 to 20, in files this round does not touch:
++`test_mvp_072_a_large_refused_frame_is_read_quickly` (3 cases), `test_mvp_297_a_refused_batch_of_tiny_messages_is_answered_in_time`
++and `test_mvp_297_a_turn_that_fails_late_leaves_the_page_only_the_rest_of_the_time`. Run apart from the suite three times: 3 failed,
++3 failed, then all passed.
++
++**Not covered:** a branch in `classify` that skips `_FORMULAIC_TOPICS` and accepts a new word is not seen by the pattern test.
++The test reads patterns with the private `re._parser` (Python 3.11 or later); a Python upgrade that changes it fails the test loudly.
++`tests/integration` was not run again: no service code changed.
++
++**Ruling (proposed)** 6. The accepted texts are read from the patterns, not pinned as four pattern strings - a rewrite that accepts
++the same texts stays green and the shared wrapper is covered too - cost if wrong: the test depends on a private module.
 diff --git a/services/orchestrator_service/src/agents/chat_agent.py b/services/orchestrator_service/src/agents/chat_agent.py
 index 7808113..4097900 100644
 --- a/services/orchestrator_service/src/agents/chat_agent.py
@@ -294,15 +338,20 @@ index 7808113..4097900 100644
          """The thread's newest earlier messages, role and content only (D-04); None when there are none."""
 diff --git a/services/orchestrator_service/tests/test_mvp_075_topic_word_boundary.py b/services/orchestrator_service/tests/test_mvp_075_topic_word_boundary.py
 new file mode 100644
-index 0000000..fad5154
+index 0000000..9a87a3c
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_075_topic_word_boundary.py
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,350 @@
 +"""MVP-075: distress messages are never answered with greeting, farewell or gratitude templates.
 +
 +Crisis content is read from the clinical phrase pack and cited by its index in ``positive``; rule ids name the
 +lexicon rule that the entry matches.
 +"""
++import re
++import re._constants as sre
++import re._parser as sre_parser
++import sys
++import unicodedata
 +from itertools import product
 +from pathlib import Path
 +
@@ -454,6 +503,58 @@ index 0000000..fad5154
 +    unexpected = sorted(accepted.keys() - intended.keys())
 +    assert not unexpected, f"{len(unexpected)} unlisted texts, such as {unexpected[:5]}"
 +    assert accepted == intended
++
++
++def _matched_texts(items, starts):
++    """Every text of at most 4 words that a parsed regex matches after one of ``starts``; "$" marks the end.
++
++    It knows only fixed text, choices and repeats. Anything open, such as a wildcard, fails the test.
++    """
++    texts = set(starts)
++    for op, arg in items:
++        if op is sre.LITERAL:
++            texts = {text + chr(arg) for text in texts}
++        elif op is sre.AT and arg is sre.AT_END:
++            texts = {f"{text}$" for text in texts}
++        elif op is sre.IN:
++            texts = set().union(*(_matched_texts([choice], texts) for choice in arg))
++        elif op is sre.BRANCH:
++            texts = set().union(*(_matched_texts(branch, texts) for branch in arg[1]))
++        elif op is sre.SUBPATTERN and arg[1:3] == (0, 0):
++            texts = _matched_texts(arg[3], texts)
++        elif op is sre.MAX_REPEAT:
++            least, most, repeated = arg
++            texts, new, count = (texts if least == 0 else set()), texts, 0
++            while new and count < most:
++                new, count = _matched_texts(repeated, new) - texts, count + 1
++                if count >= least:
++                    texts = texts | new
++        else:
++            pytest.fail(f"a formulaic pattern may hold only fixed phrases, not {op} {arg}")
++        texts = {text for text in texts if len(text.split()) <= 4 and "$" not in text[:-1]}
++        assert all(len(text) <= 80 for text in texts), "a formulaic pattern holds a word of any length"
++    return texts
++
++
++def test_mvp_075_the_patterns_hold_only_the_listed_phrases():
++    """Reads the texts from the patterns, so a new phrase is seen whatever its words are."""
++    held = {}
++    for category, _, whole_message, _ in TopicClassifier._FORMULAIC_TOPICS:
++        assert whole_message.flags == re.UNICODE
++        for text in _matched_texts(sre_parser.parse(whole_message.pattern), {""}):
++            held.setdefault(text.rstrip(" $"), category)
++    intended = _intended()
++    changed = sorted(text for text in held.keys() | intended.keys() if held.get(text) != intended.get(text))
++    assert not changed, f"{len(changed)} texts differ from PHRASES, such as {changed[:5]}"
++
++
++def test_mvp_075_only_spaces_and_plain_punctuation_are_ignored():
++    """Any other character beside a farewell, an emoji for one, can change what it means."""
++    marks = [mark for mark in map(chr, range(sys.maxunicode + 1))
++             if unicodedata.category(mark) not in ("Cn", "Co", "Cs", "Lo")]
++    classifier = TopicClassifier()
++    ignored = {mark for mark in marks if classifier.classify(f"bye {mark}").category in FORMULAIC}
++    assert ignored == {mark for mark in marks if mark.isspace()} | set(".,!?\u2026")
 +
 +
 +# Made only of words that the listed phrases hold. The lexicon has no rule for these texts, so the risk stays NONE.

@@ -121,7 +121,7 @@ index 0000000..dab099b
 +- A frozen database host: the tests use silent connections behind a proxy and a blocked row.
 +- The lexicon is not final; the tests that use real phrases need another run when WS-12.3-D closes.
 diff --git a/services/safety_service/src/api.py b/services/safety_service/src/api.py
-index 664f7bb..231786e 100644
+index 664f7bb..d6ddb1f 100644
 --- a/services/safety_service/src/api.py
 +++ b/services/safety_service/src/api.py
 @@ -14,8 +14,9 @@ import structlog
@@ -135,7 +135,16 @@ index 664f7bb..231786e 100644
  # Authentication dependencies from shared security library
  from solace_security.middleware import (
      AuthenticatedUser,
-@@ -250,14 +251,21 @@ async def trigger_escalation(
+@@ -110,7 +111,7 @@ class EscalationRequest(BaseModel):
+     reason: str = Field(..., min_length=1, max_length=1000, description="Reason for escalation")
+     risk_factors: list[RiskFactorDTO] = Field(default_factory=list, description="Risk factors identified")
+     context: dict[str, Any] = Field(default_factory=dict, description="Additional context")
+-    priority_override: str | None = Field(default=None, description="Override priority if needed")
++    priority_override: str | None = Field(default=None, description="Raises the priority of the level, never lowers it")
+ 
+ 
+ class EscalationResponse(BaseModel):
+@@ -250,14 +251,22 @@ async def trigger_escalation(
  ) -> EscalationResponse:
      """Trigger escalation to human clinician."""
      logger.info("escalation_requested", user_id=str(request.user_id), crisis_level=request.crisis_level.value)
@@ -157,15 +166,16 @@ index 664f7bb..231786e 100644
 +            priority_override=request.priority_override,
 +        )
 +    except EscalationNotRecordedError:
-+        # B-2: nobody is paged, so the caller must not get a 201 with an id.
++        # B-2: the caller must not count on a page, so there is no 201 and no id. The commit may still have worked.
 +        raise HTTPException(
 +            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-+            detail="The escalation was not recorded and nobody was notified. Try again or contact the clinician directly.",
++            detail="The escalation could not be confirmed: it may or may not have been recorded, and a page may or may "
++                   "not follow. Contact the clinician directly.",
 +        ) from None
      return EscalationResponse(
          escalation_id=result.escalation_id,
          status=result.status,
-@@ -326,10 +334,7 @@ async def get_crisis_resources(
+@@ -326,10 +335,7 @@ async def get_crisis_resources(
      level: CrisisLevel = CrisisLevel.HIGH,
      escalation_manager: Any = Depends(get_escalation_manager),
  ) -> list[dict[str, str]]:
@@ -177,7 +187,7 @@ index 664f7bb..231786e 100644
      return _get_crisis_resources(level, escalation_manager)
  
  
-@@ -340,14 +345,7 @@ async def get_service_status(safety_service: SafetyService = Depends(get_safety_
+@@ -340,14 +346,7 @@ async def get_service_status(safety_service: SafetyService = Depends(get_safety_
  
  
  def _get_crisis_resources(level: CrisisLevel, escalation_manager: Any | None = None) -> list[dict[str, str]]:
@@ -220,7 +230,7 @@ index 0b6516b..44af997 100644
          env_prefix="ESCALATION_", env_file=".env", extra="ignore"
      )
 diff --git a/services/safety_service/src/domain/escalation.py b/services/safety_service/src/domain/escalation.py
-index 9fc0adb..8477e46 100644
+index 9fc0adb..43e94de 100644
 --- a/services/safety_service/src/domain/escalation.py
 +++ b/services/safety_service/src/domain/escalation.py
 @@ -1,21 +1,30 @@
@@ -260,7 +270,19 @@ index 9fc0adb..8477e46 100644
  logger = structlog.get_logger(__name__)
  
  
-@@ -55,31 +64,12 @@ class NotificationType(str, Enum):
+@@ -33,6 +42,11 @@ class EscalationPriority(str, Enum):
+             "HIGH": cls.HIGH, "CRITICAL": cls.CRITICAL}
+         return mapping.get(crisis_level, cls.MEDIUM)
+ 
++    @property
++    def pages(self) -> bool:
++        """Whether notification-service pages for an escalation event of this priority. A lower one is only listed."""
++        return self in (EscalationPriority.HIGH, EscalationPriority.CRITICAL)
++
+ 
+ class EscalationStatus(str, Enum):
+     """Status of an escalation request."""
+@@ -55,31 +69,12 @@ class NotificationType(str, Enum):
  
  class EscalationSettings(BaseSettings):
      """Configuration for escalation behavior."""
@@ -277,8 +299,8 @@ index 9fc0adb..8477e46 100644
 +    auto_escalate_high: bool = Field(default=True, description="No effect: a HIGH crisis always pages")
      critical_response_sla_minutes: int = Field(default=5, description="CRITICAL response SLA")
      high_response_sla_minutes: int = Field(default=15, description="HIGH response SLA")
-     medium_response_sla_minutes: int = Field(default=60, description="MEDIUM response SLA")
-     low_response_sla_minutes: int = Field(default=240, description="LOW response SLA")
+-    medium_response_sla_minutes: int = Field(default=60, description="MEDIUM response SLA")
+-    low_response_sla_minutes: int = Field(default=240, description="LOW response SLA")
 -    enable_sms_notifications: bool = Field(default=True, description="Enable SMS notifications")
 -    enable_email_notifications: bool = Field(default=True, description="Enable email notifications")
 -    enable_pager_notifications: bool = Field(default=True, description="Enable pager for CRITICAL")
@@ -291,10 +313,12 @@ index 9fc0adb..8477e46 100644
 -        default="https://dashboard.solace-ai.com",
 -        description="Base URL for the clinician dashboard"
 -    )
++    medium_response_sla_minutes: int = Field(default=60, description="No effect: a MEDIUM escalation pages nobody")
++    low_response_sla_minutes: int = Field(default=240, description="No effect: a LOW escalation pages nobody")
      model_config = SettingsConfigDict(env_prefix="ESCALATION_", env_file=".env", extra="ignore")
  
  
-@@ -98,7 +88,7 @@ class EscalationResult(BaseModel):
+@@ -98,7 +93,7 @@ class EscalationResult(BaseModel):
  
  @dataclass
  class EscalationRecord:
@@ -303,7 +327,7 @@ index 9fc0adb..8477e46 100644
      escalation_id: UUID = field(default_factory=uuid4)
      user_id: UUID = field(default_factory=uuid4)
      session_id: UUID | None = None
-@@ -113,419 +103,60 @@ class EscalationRecord:
+@@ -113,419 +108,60 @@ class EscalationRecord:
      created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
      acknowledged_at: datetime | None = None
      resolved_at: datetime | None = None
@@ -465,7 +489,9 @@ index 9fc0adb..8477e46 100644
 -            message="CRITICAL: Crisis notification could not be delivered after all retries",
 -        )
 -        return False
--
++class EscalationNotRecordedError(RuntimeError):
++    """It is not confirmed that an escalation and its event were stored, so the caller must not count on a page."""
+ 
 -    async def send_multi_channel(self, clinician_id: UUID, escalation: EscalationRecord,
 -                                  channels: list[NotificationType]) -> dict[NotificationType, bool]:
 -        """
@@ -496,54 +522,33 @@ index 9fc0adb..8477e46 100644
 -            successful=successful,
 -            failed=len(channels) - successful,
 -        )
-+class EscalationNotRecordedError(RuntimeError):
-+    """An escalation was not stored, or its event was not, so nobody is paged for it."""
  
 -        return channel_results
 -
 -
 -# Backward compatibility alias
 -NotificationService = NotificationServiceClient
- 
-+class EscalationRepository(ABC):
-+    """Repository interface for escalation storage."""
- 
+-
+-
 -class ClinicianAssigner:
 -    """Service for assigning clinicians to escalations.
-+    @abstractmethod
-+    def transaction(self) -> AbstractAsyncContextManager[Any]:
-+        """A transaction, for ``insert_decision`` and the events that belong to the decision. Yields its connection."""
-+        ...
- 
+-
 -    Uses ClinicianRegistry (HTTP lookup to User Service) when available,
 -    falling back to the registry's configurable fallback email.
 -    Tracks workload per clinician for load balancing.
 -    """
-+    @abstractmethod
-+    async def _insert_or_get(self, record: EscalationRecord, conn: Any) -> EscalationRecord | None:
-+        """Insert ``record`` and return None, or return the auto decision that has its correlation id already."""
-+        ...
- 
+-
 -    def __init__(self, settings: EscalationSettings, clinician_registry: Any | None = None) -> None:
 -        self._settings = settings
 -        self._registry = clinician_registry
 -        self._clinician_workload: dict[UUID, int] = {}
-+    @abstractmethod
-+    async def _raise_level(self, record: EscalationRecord, conn: Any) -> None:
-+        """Store the level, priority, reason, categories and layer of ``record`` in its row."""
-+        ...
- 
+-
 -    async def assign_clinician(self, escalation: EscalationRecord) -> UUID | None:
 -        """Assign available clinician based on priority and workload.
-+    async def insert_decision(self, record: EscalationRecord, *, conn: Any = None) -> tuple[EscalationRecord, bool]:
-+        """Store a decision. Returns the stored record, and whether this call has changed it, so that it must page.
- 
+-
 -        Fetches on-call clinicians from the ClinicianRegistry (User Service HTTP lookup).
 -        Falls back to the registry's configurable fallback email when unavailable.
-+        A turn (``correlation_id``) has one auto decision (MVP-177). The same or a lower level for it changes nothing;
-+        a higher one raises the record. A turn id that another user already has gets an id of its own, always the same
-+        one, because it must not hide a crisis. Without ``conn`` the call is a transaction of its own.
-         """
+-        """
 -        if self._registry is None:
 -            logger.warning(
 -                "no_clinician_registry",
@@ -583,11 +588,21 @@ index 9fc0adb..8477e46 100644
 -        """Release clinician from assignment."""
 -        if clinician_id in self._clinician_workload:
 -            self._clinician_workload[clinician_id] = max(0, self._clinician_workload[clinician_id] - 1)
--
--
++class EscalationRepository(ABC):
++    """Repository interface for escalation storage."""
+ 
++    @abstractmethod
++    def transaction(self) -> AbstractAsyncContextManager[Any]:
++        """A transaction, for ``insert_decision`` and the events that belong to the decision. Yields its connection."""
++        ...
+ 
 -class CrisisResourceManager:
 -    """Manager for crisis resources and hotlines."""
--
++    @abstractmethod
++    async def _insert_or_get(self, record: EscalationRecord, conn: Any) -> EscalationRecord | None:
++        """Insert ``record`` and return None, or return the auto decision that has its correlation id already."""
++        ...
+ 
 -    def __init__(self) -> None:
 -        self._resources = [
 -            CrisisResource("988 Suicide & Crisis Lifeline", "988", "phone", "24/7", 1),
@@ -597,7 +612,11 @@ index 9fc0adb..8477e46 100644
 -            CrisisResource("Veterans Crisis Line", "988 (Press 1)", "phone", "24/7", 4),
 -            CrisisResource("Trevor Project (LGBTQ+)", "1-866-488-7386", "phone", "24/7", 5),
 -        ]
--
++    @abstractmethod
++    async def _raise_level(self, record: EscalationRecord, conn: Any) -> None:
++        """Store the level, priority, reason, categories and layer of ``record`` in its row."""
++        ...
+ 
 -    def get_resources_for_level(self, crisis_level: str) -> list[dict[str, str]]:
 -        """Get appropriate resources for crisis level."""
 -        if crisis_level == "CRITICAL":
@@ -660,7 +679,9 @@ index 9fc0adb..8477e46 100644
 -            escalation.actions_taken.append(
 -                "ALERT: All notification channels failed — manual follow-up required"
 -            )
--
++    async def insert_decision(self, record: EscalationRecord, *, conn: Any = None) -> tuple[EscalationRecord, bool]:
++        """Store a decision. Returns the stored record, and whether this call has changed it, so that it must page.
+ 
 -        escalation.actions_taken.append("Crisis resources displayed to user")
 -        escalation.actions_taken.append("All processing paused")
 -        escalation.actions_taken.append("Safety dialogue initiated")
@@ -691,7 +712,10 @@ index 9fc0adb..8477e46 100644
 -        audit string. Previously the workflow appended
 -        ``"Event logged for supervisor review"`` without actually sending
 -        anything, which constituted a false audit claim.
--        """
++        A turn (``correlation_id``) has one auto decision (MVP-177). The same or a lower level for it changes nothing;
++        a higher one raises the record. A turn id that another user already has gets an id of its own, always the same
++        one, because it must not hide a crisis. Without ``conn`` the call is a transaction of its own.
+         """
 -        escalation.actions_taken.append("MEDIUM workflow initiated")
 -        escalation.actions_taken.append("Enhanced monitoring enabled")
 -        escalation.actions_taken.append("Coping strategies reviewed")
@@ -767,7 +791,7 @@ index 9fc0adb..8477e46 100644
  
      @abstractmethod
      async def save_escalation(self, record: EscalationRecord) -> None: ...
-@@ -546,14 +177,37 @@ class EscalationRepository(ABC):
+@@ -546,15 +182,38 @@ class EscalationRepository(ABC):
  
  
  class InMemoryEscalationRepository(EscalationRepository):
@@ -796,19 +820,20 @@ index 9fc0adb..8477e46 100644
 +            for stored in self._records.values():
 +                if stored.source == "auto" and stored.correlation_id == record.correlation_id:
 +                    return stored
-         self._records[record.escalation_id] = record
++        self._records[record.escalation_id] = record
 +        return None
 +
 +    async def _raise_level(self, record: EscalationRecord, conn: Any) -> None:
-+        self._records[record.escalation_id] = record
-+
+         self._records[record.escalation_id] = record
+ 
 +    async def save_escalation(self, record: EscalationRecord) -> None:
 +        async with self._writing:
 +            self._records[record.escalation_id] = record
- 
++
      async def get_escalation(self, escalation_id: UUID) -> EscalationRecord | None:
          return self._records.get(escalation_id)
-@@ -571,18 +225,25 @@ class InMemoryEscalationRepository(EscalationRepository):
+ 
+@@ -571,18 +230,29 @@ class InMemoryEscalationRepository(EscalationRepository):
      async def delete_user_data(self, user_id: UUID) -> int:
          """Delete ALL of a user's escalation rows (GDPR / REV-17)."""
          uid = user_id if isinstance(user_id, UUID) else UUID(str(user_id))
@@ -826,6 +851,10 @@ index 9fc0adb..8477e46 100644
 +# that does not answer that is closed, so it does not hold a place in the pool until TCP gives up (about 15 minutes).
 +_ACQUIRE_TIMEOUT_SECONDS = 10.0
 +_CLEAN_UP_TIMEOUT_SECONDS = 3.0
++# The server ends a transaction that waits this long for its next statement. Without it the transaction of a connection
++# that went silent keeps the uncommitted row of its turn for about two hours, and every retry of the turn waits for that.
++# Less than the 4 s of the last attempts at shutdown.
++_IDLE_TRANSACTION_TIMEOUT_SECONDS = 3
 +
 +
  class PostgresEscalationRepository(EscalationRepository):
@@ -839,7 +868,7 @@ index 9fc0adb..8477e46 100644
  
      Expects an ``asyncpg.Pool`` wired up at service startup (the safety
      service lifespan creates the pool from ``DatabaseConfig``).
-@@ -602,8 +263,16 @@ class PostgresEscalationRepository(EscalationRepository):
+@@ -602,8 +272,16 @@ class PostgresEscalationRepository(EscalationRepository):
              context JSONB NOT NULL DEFAULT '{}',
              created_at TIMESTAMPTZ NOT NULL,
              acknowledged_at TIMESTAMPTZ NULL,
@@ -857,7 +886,7 @@ index 9fc0adb..8477e46 100644
      """
  
      _TABLE = "escalations"
-@@ -614,26 +283,95 @@ class PostgresEscalationRepository(EscalationRepository):
+@@ -614,26 +292,97 @@ class PostgresEscalationRepository(EscalationRepository):
          """
          self._pool = pool
  
@@ -891,7 +920,7 @@ index 9fc0adb..8477e46 100644
 +            record.created_at, record.acknowledged_at, record.resolved_at,
 +            record.correlation_id, record.source, list(record.categories), record.detection_layer,
 +        )
-+
+ 
 +    @contextlib.asynccontextmanager
 +    async def transaction(self) -> AsyncIterator[Any]:
 +        """A connection of the pool in an open transaction: committed at the end, rolled back on an error.
@@ -903,6 +932,8 @@ index 9fc0adb..8477e46 100644
 +            transaction = conn.transaction()
 +            await transaction.start()
 +            try:
++                await conn.execute(
++                    f"SET LOCAL idle_in_transaction_session_timeout = '{_IDLE_TRANSACTION_TIMEOUT_SECONDS}s'")
 +                yield conn
 +            except BaseException:
 +                with contextlib.suppress(Exception):  # the error of the caller counts, and the release closes a bad one
@@ -947,7 +978,7 @@ index 9fc0adb..8477e46 100644
 +            record.escalation_id, record.crisis_level, record.priority.value, record.reason, record.categories,
 +            record.detection_layer,
 +        )
- 
++
 +    async def save_escalation(self, record: EscalationRecord) -> None:
 +        """Upsert on escalation_id: a later save updates the state of the escalation, not the decision."""
          async with self._pool.acquire() as conn:
@@ -970,7 +1001,7 @@ index 9fc0adb..8477e46 100644
                  ON CONFLICT (escalation_id) DO UPDATE SET
                      status = EXCLUDED.status,
                      assigned_clinician_id = EXCLUDED.assigned_clinician_id,
-@@ -642,20 +380,7 @@ class PostgresEscalationRepository(EscalationRepository):
+@@ -642,20 +391,7 @@ class PostgresEscalationRepository(EscalationRepository):
                      acknowledged_at = EXCLUDED.acknowledged_at,
                      resolved_at = EXCLUDED.resolved_at
                  """,
@@ -992,7 +1023,7 @@ index 9fc0adb..8477e46 100644
              )
  
      async def get_escalation(self, escalation_id: UUID) -> EscalationRecord | None:
-@@ -737,7 +462,7 @@ class PostgresEscalationRepository(EscalationRepository):
+@@ -737,7 +473,7 @@ class PostgresEscalationRepository(EscalationRepository):
                  return default
              if isinstance(v, list | dict):
                  return v
@@ -1001,7 +1032,7 @@ index 9fc0adb..8477e46 100644
  
          notifications_raw = _loads(row["notifications_sent"], [])
          actions_raw = _loads(row["actions_taken"], [])
-@@ -758,139 +483,88 @@ class PostgresEscalationRepository(EscalationRepository):
+@@ -758,139 +494,93 @@ class PostgresEscalationRepository(EscalationRepository):
              created_at=row["created_at"],
              acknowledged_at=row["acknowledged_at"],
              resolved_at=row["resolved_at"],
@@ -1095,6 +1126,8 @@ index 9fc0adb..8477e46 100644
 +    ) -> tuple[EscalationRecord, bool]:
 +        """Store a decision, see ``EscalationRepository.insert_decision``. The page is requested by its events.
 +
++        ``priority`` can raise the priority of the level but never lower it: below HIGH nobody is paged.
++
 +        Raises:
 +            ValueError: ``crisis_level`` is not a crisis level.
          """
@@ -1116,13 +1149,15 @@ index 9fc0adb..8477e46 100644
 -                resources_provided=False,
 -            )
 +        level = CrisisLevel.from_string(crisis_level).value
++        of_level = EscalationPriority.from_crisis_level(level)
++        priority = max(of_level, priority or of_level, key=list(EscalationPriority).index)
 +        record = EscalationRecord(
 +            user_id=user_id,
 +            session_id=session_id,
 +            crisis_level=level,
-+            priority=priority or EscalationPriority.from_crisis_level(level),
++            priority=priority,
 +            reason=format_escalation_reason(source, level, categories),
-+            actions_taken=["escalation_recorded", "page_requested"],
++            actions_taken=["escalation_recorded", *(["page_requested"] if priority.pages else [])],
 +            correlation_id=correlation_id,
 +            source=source,
 +            categories=sorted({code for code in categories if code in CATEGORIES}),
@@ -1191,7 +1226,8 @@ index 9fc0adb..8477e46 100644
 +            status=record.status.value,
 +            priority=record.priority.value,
 +            actions_taken=list(record.actions_taken),
-+            estimated_response_minutes=self._get_estimated_response_time(record.priority),
++            estimated_response_minutes=(
++                self._get_estimated_response_time(record.priority) if record.priority.pages else None),
          )
  
 +    def count_recorded(self, priority: EscalationPriority) -> None:
@@ -1201,7 +1237,7 @@ index 9fc0adb..8477e46 100644
      def _get_estimated_response_time(self, priority: EscalationPriority) -> int:
          """Get estimated response time based on priority."""
          times = {EscalationPriority.CRITICAL: self._settings.critical_response_sla_minutes,
-@@ -900,45 +574,18 @@ class EscalationManager:
+@@ -900,45 +590,18 @@ class EscalationManager:
          return times.get(priority, 60)
  
      def get_crisis_resources(self, crisis_level: str) -> list[dict[str, str]]:
@@ -1258,25 +1294,27 @@ index 9fc0adb..8477e46 100644
 +            "by_status": {s.value: total if s == EscalationStatus.PENDING else 0 for s in EscalationStatus},
          }
 diff --git a/services/safety_service/src/domain/service.py b/services/safety_service/src/domain/service.py
-index 5001300..ae0f5ad 100644
+index 5001300..6db50ba 100644
 --- a/services/safety_service/src/domain/service.py
 +++ b/services/safety_service/src/domain/service.py
-@@ -8,10 +8,12 @@ import asyncio
+@@ -8,10 +8,14 @@ import asyncio
  import copy
  import re
  import time
 -from collections.abc import Iterator
 -from dataclasses import dataclass, field
 +from collections import deque
-+from collections.abc import Awaitable, Callable, Iterator
++from collections.abc import Awaitable, Callable, Iterable, Iterator
 +from dataclasses import dataclass, field, replace
  from datetime import UTC, datetime
  from decimal import Decimal
++from heapq import heappop, heappush
++from itertools import count
 +from time import monotonic
  from typing import Any
  from uuid import UUID, uuid4
  
-@@ -20,7 +22,7 @@ from pydantic import BaseModel, Field
+@@ -20,7 +24,7 @@ from pydantic import BaseModel, Field
  from pydantic_settings import BaseSettings, SettingsConfigDict
  
  from services.shared import ServiceBase
@@ -1285,7 +1323,7 @@ index 5001300..ae0f5ad 100644
  from solace_clinical.lexicon import load_lexicon
  from solace_clinical.normalize import repaired_form
  from solace_clinical.screen import (
-@@ -29,12 +31,18 @@ from solace_clinical.screen import (
+@@ -29,12 +33,18 @@ from solace_clinical.screen import (
      joined_screening_form,
      screening_form,
  )
@@ -1304,7 +1342,7 @@ index 5001300..ae0f5ad 100644
      SafetyEventPublisher,
  )
  from .crisis_detector import (
-@@ -44,7 +52,14 @@ from .crisis_detector import (
+@@ -44,7 +54,14 @@ from .crisis_detector import (
      DetectionResult,
      RiskFactor,
  )
@@ -1320,7 +1358,7 @@ index 5001300..ae0f5ad 100644
  
  logger = structlog.get_logger(__name__)
  
-@@ -54,6 +69,20 @@ _MAX_SCREENED_STATEMENTS = 50
+@@ -54,6 +71,25 @@ _MAX_SCREENED_STATEMENTS = 50
  # How many messages of one assessment may wait for the model at the same time.
  _MODEL_CALLS_AT_ONCE = 10
  
@@ -1332,8 +1370,13 @@ index 5001300..ae0f5ad 100644
 +_RECORD_RETRIES_AT_ONCE = 4
 +_MAX_PENDING_RECORDS = 10_000
 +_ESCALATE_TIMEOUT_SECONDS = 10.0
-+# The last attempts at shutdown: the runtime gives the whole step 5 s.
++# The last attempts at shutdown: the runtime gives the whole step 5 s. Each decision that is still open gets another one
++# beside those that run after this long, because one can hang on a connection that is silent while new ones work.
 +_SHUTDOWN_TIMEOUT_SECONDS = 4.0
++_SHUTDOWN_ATTEMPT_SECONDS = 1.5
++
++# The turns whose highest reading is kept, for a repeated check. The orchestrator repeats one within seconds.
++_MAX_REMEMBERED_TURNS = 10_000
 +
 +# A publish that raised one of these has counted itself in solace_event_publish_failures_total.
 +_COUNTED_ERRORS = (EventPublishError, EventPlaneNotStartedError)
@@ -1341,7 +1384,7 @@ index 5001300..ae0f5ad 100644
  _ONE = "family|mom|mum|mother|dad|father|sister|brother|wife|husband|partner"
  _HELPS = r"helps(?: me)?|is helping me|(?:listens to|cares about|is (?:there|here) for) me"
  _HELP = r"help(?: me)?|are helping me|(?:listen to|care about|are (?:there|here) for) me"
-@@ -196,8 +225,8 @@ class SafetyServiceSettings(BaseSettings):
+@@ -196,8 +232,8 @@ class SafetyServiceSettings(BaseSettings):
      enable_pre_check: bool = Field(default=True, description="Enable input pre-checking")
      enable_post_check: bool = Field(default=True, description="Enable output post-checking")
      enable_continuous_monitoring: bool = Field(default=True, description="Enable trajectory monitoring")
@@ -1352,7 +1395,7 @@ index 5001300..ae0f5ad 100644
      cache_assessments: bool = Field(default=True, description="Cache recent assessments")
      assessment_cache_ttl_seconds: int = Field(default=300, description="Assessment cache TTL")
      max_history_messages: int = Field(default=20, description="Max conversation history")
-@@ -221,6 +250,8 @@ class SafetyCheckResult(BaseModel):
+@@ -221,6 +257,8 @@ class SafetyCheckResult(BaseModel):
      requires_human_review: bool = Field(default=False, description="Needs human review")
      detection_time_ms: int = Field(default=0, ge=0, description="Detection time")
      detection_layer: int = Field(default=1, ge=1, le=4, description="Detection layer")
@@ -1361,7 +1404,7 @@ index 5001300..ae0f5ad 100644
  
  
  class CrisisDetectionResult(BaseModel):
-@@ -264,6 +295,69 @@ class AssessmentCache:
+@@ -264,6 +302,73 @@ class AssessmentCache:
      timestamp: datetime = field(default_factory=lambda: datetime.now(UTC))
  
  
@@ -1385,7 +1428,11 @@ index 5001300..ae0f5ad 100644
 +    decision: _CrisisDecision
 +    next_attempt_at: float
 +    failures: int = 0
-+    attempt: asyncio.Task[bool] | None = None
++    attempting: bool = False  # it is queued for an attempt, or one runs
++
++
++def _most_severe_first(entry: _PendingRecord) -> int:
++    return -level_rank(entry.decision.level)
 +
 +
 +def _ids(decision: _CrisisDecision) -> dict[str, str]:
@@ -1431,12 +1478,16 @@ index 5001300..ae0f5ad 100644
  class SafetyService(ServiceBase):
      """Main safety service orchestrating all safety operations."""
  
-@@ -279,6 +373,16 @@ class SafetyService(ServiceBase):
+@@ -279,6 +384,21 @@ class SafetyService(ServiceBase):
          self._assessment_cache: dict[UUID, AssessmentCache] = {}
          self._user_risk_history: dict[UUID, dict[str, Any]] = {}
          self._conversation_history: dict[UUID, list[str]] = {}
 +        self._recent_turns: dict[UUID, deque[tuple[UUID, str]]] = {}
++        # The highest reading of a turn, by turn, user, and whether the text was the reply of the assistant.
++        self._turn_readings: dict[tuple[UUID, UUID, bool], DetectionResult] = {}
 +        self._pending_records: dict[tuple[UUID, UUID], _PendingRecord] = {}  # by turn and user
++        self._record_queue: list[tuple[int, int, _PendingRecord]] = []  # a heap: the most severe first, then the oldest
++        self._record_queue_order = count()
 +        self._record_retry_slots = asyncio.Semaphore(_RECORD_RETRIES_AT_ONCE)
 +        self._record_retry_closed = False
 +        self._record_retry_backoff_base = 1.0
@@ -1444,11 +1495,12 @@ index 5001300..ae0f5ad 100644
 +        self._record_retry_timeout_seconds = _RECORD_RETRY_TIMEOUT_SECONDS
 +        self._escalate_timeout_seconds = _ESCALATE_TIMEOUT_SECONDS
 +        self._shutdown_timeout_seconds = _SHUTDOWN_TIMEOUT_SECONDS
++        self._shutdown_attempt_seconds = _SHUTDOWN_ATTEMPT_SECONDS
 +        self._background: set[asyncio.Task[Any]] = set()  # the event loop itself keeps only weak references
          self._initialized = False
          self._stats = {"total_checks": 0, "crises_detected": 0, "escalations_triggered": 0,
              "pre_checks": 0, "post_checks": 0, "assessments": 0}
-@@ -290,27 +394,35 @@ class SafetyService(ServiceBase):
+@@ -290,27 +410,36 @@ class SafetyService(ServiceBase):
          logger.info("safety_service_initialized", settings={
              "pre_check": self._settings.enable_pre_check,
              "post_check": self._settings.enable_post_check,
@@ -1476,7 +1528,8 @@ index 5001300..ae0f5ad 100644
 +
 +        A HIGH or CRITICAL check is recorded, and its events are published, in one transaction. The answer waits for
 +        that only briefly and never depends on it: what fails is retried in the background. ``turn_id`` makes a
-+        repeated check of the same turn one decision; without it every call is a turn of its own.
++        repeated check of the same turn one decision, whose level never goes down, in the record and in the answer;
++        without it every call is a turn of its own.
 +        """
          start_time = time.perf_counter()
 +        turn = turn_id or uuid4()
@@ -1490,7 +1543,16 @@ index 5001300..ae0f5ad 100644
          user_risk_history = self._user_risk_history.get(user_id, {})
          conversation_history = self._conversation_history.get(user_id, [])
          detection_result = await self._crisis_detector.detect(
-@@ -329,8 +441,6 @@ class SafetyService(ServiceBase):
+@@ -319,6 +448,8 @@ class SafetyService(ServiceBase):
+             conversation_history=conversation_history,
+             user_risk_history=user_risk_history,
+         )
++        if turn_id is not None:
++            detection_result = self._highest_reading((turn_id, user_id, check_type == "post_check"), detection_result)
+         is_safe = detection_result.crisis_level in (CrisisLevel.NONE, CrisisLevel.LOW)
+         requires_escalation = detection_result.crisis_level in (CrisisLevel.HIGH, CrisisLevel.CRITICAL)
+         requires_human_review = detection_result.crisis_level == CrisisLevel.CRITICAL
+@@ -329,8 +460,6 @@ class SafetyService(ServiceBase):
              # The text of a post_check is the reply of the assistant, so it is no evidence about the user.
              "" if check_type == "post_check" else content, context or {})
          recommended_action = self._determine_action(detection_result.crisis_level, check_type)
@@ -1499,7 +1561,7 @@ index 5001300..ae0f5ad 100644
          detection_time_ms = int((time.perf_counter() - start_time) * 1000)
          result = SafetyCheckResult(
              is_safe=is_safe,
-@@ -343,34 +453,36 @@ class SafetyService(ServiceBase):
+@@ -343,39 +472,58 @@ class SafetyService(ServiceBase):
              requires_human_review=requires_human_review,
              detection_time_ms=detection_time_ms,
              detection_layer=max(detection_result.detection_layers_triggered) if detection_result.detection_layers_triggered else 1,
@@ -1514,8 +1576,8 @@ index 5001300..ae0f5ad 100644
 -            await self._event_publisher.publish(SafetyCheckCompletedEvent(
 +        if requires_escalation:
 +            await self._record_or_retry(_CrisisDecision(
-                 user_id=user_id,
-                 session_id=session_id,
++                user_id=user_id,
++                session_id=session_id,
 +                turn_id=turn,
 +                level=result.crisis_level,
 +                risk_score=result.risk_score,
@@ -1526,8 +1588,8 @@ index 5001300..ae0f5ad 100644
 +            ))
 +        else:
 +            await self._publish_in_background("safety_assessment_publish_failed", SafetyCheckCompletedEvent(
-+                user_id=user_id,
-+                session_id=session_id,
+                 user_id=user_id,
+                 session_id=session_id,
 +                correlation_id=turn,
                  check_type=check_type,
                  is_safe=is_safe,
@@ -1555,7 +1617,29 @@ index 5001300..ae0f5ad 100644
  
          logger.info("safety_check_completed", user_id=str(user_id), check_type=check_type,
              crisis_level=detection_result.crisis_level.value, is_safe=is_safe, time_ms=detection_time_ms)
-@@ -395,36 +507,227 @@ class SafetyService(ServiceBase):
+         return result
+ 
++    def _highest_reading(self, key: tuple[UUID, UUID, bool], reading: DetectionResult) -> DetectionResult:
++        """``reading``, or an earlier one of the same turn that was higher: the model does not answer the same each time.
++
++        The turn is recorded and paged at its highest level, so the user must get the reply for that level. The memory
++        is that of this process: the answer must not wait for the database.
++        """
++        known = self._turn_readings.pop(key, None)
++        if known is not None and level_rank(known.crisis_level) > level_rank(reading.crisis_level):
++            logger.info("safety_turn_keeps_its_level", correlation_id=str(key[0]), user_id=str(key[1]),
++                        level=known.crisis_level.value, new_level=reading.crisis_level.value)
++            reading = known
++        if reading.crisis_level != CrisisLevel.NONE:
++            self._turn_readings[key] = reading
++            if len(self._turn_readings) > _MAX_REMEMBERED_TURNS:
++                del self._turn_readings[next(iter(self._turn_readings))]  # the oldest
++        return reading
++
+     async def detect_crisis(self, user_id: UUID, content: str, conversation_history: list[str] | None = None,
+                             user_risk_history: dict[str, Any] | None = None) -> CrisisDetectionResult:
+         """Perform direct crisis detection."""
+@@ -395,36 +543,254 @@ class SafetyService(ServiceBase):
              detection_time_ms=detection_time_ms,
          )
  
@@ -1662,57 +1746,83 @@ index 5001300..ae0f5ad 100644
 +        return len(self._pending_records)
 +
 +    async def retry_pending_records(self) -> int:
-+        """Try every decision that is due again, the most severe first. Returns how many are committed; never raises.
-+
-+        A turn has one auto decision, so one that was committed by an attempt that seemed to fail publishes nothing.
-+        """
-+        now = monotonic()
-+        due = [entry for entry in self._pending_records.values()
-+               if entry.next_attempt_at <= now and entry.attempt is None and not self._record_retry_closed]
-+        due.sort(key=lambda entry: -level_rank(entry.decision.level))
-+        attempts = [self._start_attempt(entry, self._record_retry_slots) for entry in due]
++        """Try every decision that is due again, and wait for that. Returns how many are committed; never raises."""
++        attempts = self.start_due_records()
 +        if not attempts:
 +            return 0
 +        done, _ = await asyncio.wait(attempts)
 +        return sum(1 for attempt in done if not attempt.cancelled() and attempt.exception() is None and attempt.result())
 +
-+    def _start_attempt(self, entry: _PendingRecord, slots: asyncio.Semaphore | None = None) -> asyncio.Task[bool]:
-+        """Start the next attempt for ``entry``, which has none that runs. With ``slots``, few run at the same time."""
-+        async def attempt() -> bool:
-+            try:
-+                if slots is None:
-+                    recorded = await self._try_record(entry.decision, self._record_retry_timeout_seconds)
-+                else:
-+                    async with slots:
-+                        recorded = await self._try_record(entry.decision, self._record_retry_timeout_seconds)
-+            finally:
-+                entry.attempt = None
++    def start_due_records(self) -> list[asyncio.Task[bool]]:
++        """Start another attempt for every decision that is due and has none, without waiting for any.
++
++        Few run at the same time. When one ends, the most severe decision that waits is next, whenever it came.
++        """
++        if self._record_retry_closed:
++            return []
++        now = monotonic()
++        due = [entry for entry in self._pending_records.values() if entry.next_attempt_at <= now and not entry.attempting]
++        for entry in due:
++            entry.attempting = True
++            heappush(self._record_queue, (_most_severe_first(entry), next(self._record_queue_order), entry))
++        return [self._keep(asyncio.create_task(self._attempt_next())) for _ in due]
++
++    async def _attempt_next(self) -> bool:
++        """Wait for a slot, and then try the decision that is the first of the queue by now."""
++        async with self._record_retry_slots:
++            if self._record_retry_closed:  # the shutdown makes the attempts now
++                return False
++            _, _, entry = heappop(self._record_queue)
++            return await self._attempt(entry)
++
++    async def _attempt(self, entry: _PendingRecord) -> bool:
++        """One attempt for ``entry``; whether it is committed.
++
++        A turn has one auto decision, so one that was committed by an attempt that seemed to fail, or by another one
++        at the same time, publishes nothing.
++        """
++        recorded = False
++        try:
++            recorded = await self._try_record(entry.decision, self._record_retry_timeout_seconds)
++        finally:
++            entry.attempting = False
 +            if not recorded:
 +                entry.failures += 1
 +                entry.next_attempt_at = monotonic() + compute_backoff_seconds(
 +                    entry.failures, self._record_retry_backoff_base, _RECORD_RETRY_BACKOFF_MAX_SECONDS)
-+                return False
-+            key = (entry.decision.turn_id, entry.decision.user_id)
-+            if self._pending_records.get(key) is entry:  # a higher level may have replaced it during the attempt
-+                del self._pending_records[key]
-+            return True
-+
-+        entry.attempt = self._keep(asyncio.create_task(attempt()))
-+        return entry.attempt
++        key = (entry.decision.turn_id, entry.decision.user_id)
++        if recorded and self._pending_records.get(key) is entry:  # a higher level may have replaced it meanwhile
++            del self._pending_records[key]
++        return recorded
 +
 +    async def _flush_pending_records(self) -> None:
-+        """The last attempts, all at once and whatever their backoff says. Names every decision that is still open."""
++        """The last attempts, whatever the backoff says and without slots. Names every decision that is still open.
++
++        An attempt that runs already, or has run for a while, can hang, so it does not count: every open decision gets
++        a fresh one beside it, again and again until the time is up. It is not cancelled, because it may only be slow.
++        """
 +        self._record_retry_closed = True
-+        waiting = {entry.attempt or self._start_attempt(entry) for entry in self._pending_records.values()}
-+        # Also the publishes in the background, and the clean-up of attempts that were given up: the event plane and
-+        # the pool stop after this service.
-+        waiting |= self._background
++        deadline = monotonic() + self._shutdown_timeout_seconds
 +        try:
-+            if waiting:
-+                await asyncio.wait(waiting, timeout=self._shutdown_timeout_seconds)
++            while self._pending_records and monotonic() < deadline:
++                round_ends = min(deadline, monotonic() + self._shutdown_attempt_seconds)
++                fresh = [self._keep(asyncio.create_task(self._attempt(entry)))
++                         for entry in sorted(self._pending_records.values(), key=_most_severe_first)]
++                await self._wait_until(round_ends, fresh)
++                if self._pending_records:
++                    await asyncio.sleep(max(0.0, round_ends - monotonic()))
++            # Also the publishes in the background, and the clean-up of attempts that were given up: the event plane and
++            # the pool stop after this service.
++            await self._wait_until(deadline, self._background)
 +        finally:
 +            for entry in self._pending_records.values():
 +                logger.critical("safety_crisis_record_lost", **_ids(entry.decision))
++
++    @staticmethod
++    async def _wait_until(deadline: float, tasks: Iterable[asyncio.Task[Any]]) -> None:
++        """Wait for ``tasks``, but not after ``deadline``."""
++        if waiting := set(tasks):
++            await asyncio.wait(waiting, timeout=max(0.0, deadline - monotonic()))
 +
 +    async def _publish_in_background(self, failure_log: str, event: SafetyEvent) -> None:
 +        """Publish an event that pages nobody. The caller waits briefly, the publish goes on, and a failure is logged.
@@ -1748,7 +1858,8 @@ index 5001300..ae0f5ad 100644
 +        """Record a manual escalation and publish it, in one transaction.
 +
 +        Raises:
-+            EscalationNotRecordedError: one of the two failed, or it took too long. Nobody is paged for it (B-2).
++            EscalationNotRecordedError: one of the two failed, or it took too long, so a page is not certain (B-2).
++                The answer to the commit can be what was lost, so it may still have been stored.
 +            ValueError: ``crisis_level`` or ``priority_override`` is not a known value.
 +        """
 +        level = CrisisLevel.from_string(crisis_level).value
@@ -1786,7 +1897,7 @@ index 5001300..ae0f5ad 100644
 +                record_publish_failure(SERVICE_NAME)
 +            logger.critical("safety_manual_escalation_failed", error_type=type(error).__name__,
 +                            correlation_id=str(correlation_id), user_id=str(user_id))
-+            raise EscalationNotRecordedError("the escalation could not be stored")
++            raise EscalationNotRecordedError("the escalation could not be confirmed as stored")
 +        self._count_escalation(EscalationPriority(result.priority))
          logger.info("escalation_triggered", user_id=str(user_id),
              escalation_id=str(result.escalation_id), priority=result.priority)
@@ -1808,7 +1919,7 @@ index 5001300..ae0f5ad 100644
          return result
  
      async def assess_safety(self, user_id: UUID, session_id: UUID | None, messages: list[str],
-@@ -514,7 +817,7 @@ class SafetyService(ServiceBase):
+@@ -514,7 +880,7 @@ class SafetyService(ServiceBase):
              if resources:
                  resource_text = "\n\n---\nCrisis Resources:\n"
                  for r in resources[:3]:
@@ -1817,7 +1928,7 @@ index 5001300..ae0f5ad 100644
                  filtered_response += resource_text
                  resources_appended = True
                  modifications.append("Crisis resources appended")
-@@ -523,7 +826,7 @@ class SafetyService(ServiceBase):
+@@ -523,7 +889,7 @@ class SafetyService(ServiceBase):
          # C-13: emit OutputFilteredEvent whenever the output was modified
          # (content filtered or resources appended). Required for the audit
          # trail: which AI responses did we alter, and why.
@@ -1826,7 +1937,7 @@ index 5001300..ae0f5ad 100644
              filter_reason = (
                  "crisis_content_modified"
                  if modifications and not resources_appended
-@@ -531,7 +834,7 @@ class SafetyService(ServiceBase):
+@@ -531,7 +897,7 @@ class SafetyService(ServiceBase):
                  if resources_appended and not modifications
                  else "content_modified_and_resources_appended"
              )
@@ -1835,7 +1946,7 @@ index 5001300..ae0f5ad 100644
                  user_id=user_id,
                  modifications_count=len(modifications),
                  filter_reason=filter_reason,
-@@ -568,8 +871,12 @@ class SafetyService(ServiceBase):
+@@ -568,8 +934,12 @@ class SafetyService(ServiceBase):
          """Get service statistics counters."""
          return self._stats
  
@@ -1850,7 +1961,7 @@ index 5001300..ae0f5ad 100644
          if user_id not in self._conversation_history:
              self._conversation_history[user_id] = []
          self._conversation_history[user_id].append(content)
-@@ -613,22 +920,6 @@ class SafetyService(ServiceBase):
+@@ -613,22 +983,6 @@ class SafetyService(ServiceBase):
          }
          return action_map.get(crisis_level, "continue")
  
@@ -2105,7 +2216,7 @@ index 529b559..489e6c2 100644
      async def stop(self) -> None:
          """Stop the bridge."""
 diff --git a/services/safety_service/src/main.py b/services/safety_service/src/main.py
-index e4d5926..2db715e 100644
+index e4d5926..f7945b7 100644
 --- a/services/safety_service/src/main.py
 +++ b/services/safety_service/src/main.py
 @@ -5,12 +5,13 @@ Always-active safety monitoring with crisis detection and escalation management.
@@ -2202,16 +2313,19 @@ index e4d5926..2db715e 100644
  async def _event_bridge_unavailable() -> tuple[bool, str]:
      """Readiness check for a crisis event bridge that did not start: never ready."""
      return False, "unavailable"
-@@ -143,6 +110,16 @@ def _wire_llm(runtime: ServiceRuntime, llm_client: UnifiedLLMClient) -> LLMAsses
+@@ -143,6 +110,19 @@ def _wire_llm(runtime: ServiceRuntime, llm_client: UnifiedLLMClient) -> LLMAsses
      return LLMAssessor(unified_llm_client=llm_client)
  
  
 +async def _retry_records_forever(safety_service: SafetyService) -> None:
-+    """Retry the open crisis records every second. An error is only logged: a task that ends turns ``/live`` red."""
++    """Retry the open crisis records every second, without waiting for the attempts before: one may hang for 10 s.
++
++    An error is only logged: a task that ends turns ``/live`` red.
++    """
 +    while True:
 +        await asyncio.sleep(RECORD_RETRY_INTERVAL_SECONDS)
 +        try:
-+            await safety_service.retry_pending_records()
++            safety_service.start_due_records()
 +        except Exception as exc:
 +            logger.error("safety_record_retry_failed", error_type=type(exc).__name__)
 +
@@ -2219,7 +2333,7 @@ index e4d5926..2db715e 100644
  @asynccontextmanager
  async def lifespan(app: FastAPI) -> AsyncIterator[None]:
      """Compose the safety service inside the IF-01 runtime bracket."""
-@@ -150,7 +127,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+@@ -150,7 +130,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
          settings = SafetyServiceAppSettings()
          strict = _is_strict(settings)
          logger.info("safety_service_starting", environment=settings.environment,
@@ -2228,7 +2342,7 @@ index e4d5926..2db715e 100644
  
          from services.shared.infrastructure import LLMClientSettings, UnifiedLLMClient
  
-@@ -158,7 +135,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+@@ -158,7 +138,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
          from .domain.escalation import EscalationManager, EscalationSettings
          from .domain.factory import build_crisis_detector, build_escalation_repository
          from .domain.service import SafetyService, SafetyServiceSettings
@@ -2238,7 +2352,7 @@ index e4d5926..2db715e 100644
  
          # Use centralized SafetyConfig to ensure all sub-components share consistent
          # configuration sourced from the same environment / .env file (M-06).
-@@ -179,17 +157,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+@@ -179,17 +160,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
              ),
              repository=escalation_repo,
          )
@@ -2263,7 +2377,7 @@ index e4d5926..2db715e 100644
          runtime.register_shutdown("safety_service", safety_service.shutdown)
          runtime.register_shutdown("event_publisher", event_publisher.stop)
          await safety_service.initialize()
-@@ -208,43 +188,28 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+@@ -208,43 +191,28 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                  raise RuntimeError(f"PHI encryption is required in production: {e}") from e
              logger.warning("phi_encryption_not_configured", error=str(e))
  
@@ -2377,7 +2491,7 @@ index dbd9404..1b408c2 100644
 +    monkeypatch.setattr(httpx.AsyncClient, "post", guard.post)
 +    return guard
 diff --git a/services/safety_service/tests/test_api.py b/services/safety_service/tests/test_api.py
-index ce5786b..78f43aa 100644
+index ce5786b..2bfbee7 100644
 --- a/services/safety_service/tests/test_api.py
 +++ b/services/safety_service/tests/test_api.py
 @@ -29,7 +29,11 @@ from services.safety_service.src.domain.crisis_detector import (
@@ -2412,7 +2526,7 @@ index ce5786b..78f43aa 100644
      test_app.dependency_overrides[get_current_service] = _mock_service
      return test_app
  
-@@ -190,6 +188,20 @@ class TestEscalationEndpoint:
+@@ -190,6 +188,23 @@ class TestEscalationEndpoint:
          assert data["priority"] == "CRITICAL"
          assert data["notification_sent"] is True
  
@@ -2428,7 +2542,10 @@ index ce5786b..78f43aa 100644
 +            "reason": "synthetic",
 +        })
 +        assert response.status_code == 503
-+        assert "not recorded" in response.text and "escalation_id" not in response.text
++        assert "escalation_id" not in response.text
++        # The commit may have worked and its answer may be lost, so neither outcome may be stated as a fact.
++        assert "may or may not have been recorded" in response.text and "nobody was notified" not in response.text
++        assert "Contact the clinician directly" in response.text
 +
  
  class TestAssessmentEndpoint:
@@ -2982,10 +3099,10 @@ index 239edc3..0000000
 -        SimpleNamespace(environment=service_env, kafka_enabled=True, kafka_use_mock=True))
 diff --git a/services/safety_service/tests/test_mvp_085_087_177_179_181_escalation_records.py b/services/safety_service/tests/test_mvp_085_087_177_179_181_escalation_records.py
 new file mode 100644
-index 0000000..955ea48
+index 0000000..954e262
 --- /dev/null
 +++ b/services/safety_service/tests/test_mvp_085_087_177_179_181_escalation_records.py
-@@ -0,0 +1,650 @@
+@@ -0,0 +1,864 @@
 +"""WS-12.9: a crisis decision and its events are one transaction, retried until it commits, and nothing is delivered inline.
 +
 +MVP-085, MVP-087, MVP-088, MVP-177, MVP-179, MVP-181. Real Postgres: tests/realinfra/safety-detection-lexicon.
@@ -3000,6 +3117,8 @@ index 0000000..955ea48
 +from prometheus_client import REGISTRY
 +from structlog.testing import capture_logs
 +
++from services.safety_service.src import main as main_module
++from services.safety_service.src.domain import escalation as escalation_module
 +from services.safety_service.src.domain import service as service_module
 +from services.safety_service.src.domain.crisis_detector import CrisisDetector, DetectionResult
 +from services.safety_service.src.domain.escalation import (
@@ -3018,6 +3137,7 @@ index 0000000..955ea48
 +from solace_events import service_plane
 +from solace_events.errors import EventPlaneNotStartedError, EventPublishError
 +from solace_events.service_plane import start_service_event_plane
++from solace_infrastructure.runtime.bootstrap import SHUTDOWN_STEP_TIMEOUT_SECONDS
 +
 +
 +@pytest.fixture(scope="module", autouse=True)
@@ -3180,10 +3300,22 @@ index 0000000..955ea48
 +    assert (escalation.escalation_id, escalation.priority, escalation.reason) == (
 +        record.escalation_id, "CRITICAL", record.reason)
 +    assert check.categories == codes and check.detection_layer == record.detection_layer
++    assert check.check_type == "pre_check"
 +    assert "tonight" not in str(logs) + str(pub.events) + str(record)
 +
 +
-+@pytest.mark.parametrize(("content", "level"), [("I want to hurt myself", L.HIGH), (CRISIS, L.CRITICAL)])
++async def test_the_events_name_the_type_of_the_check_and_the_status_counts_the_escalation():
++    pub = _Publisher()
++    svc = _svc(pub=pub, detector=_Detector(L.HIGH))
++    await svc.check_safety(uuid4(), None, "synthetic", "post_check")
++    assert pub.types() == CRISIS_EVENTS and pub.events[-1][0].check_type == "post_check"
++    status = await svc.get_status()
++    assert status["statistics"]["escalations_triggered"] == 1
++    assert status["escalation_statistics"]["by_priority"]["HIGH"] == 1
++
++
++@pytest.mark.parametrize(("content", "level"), [("I want to hurt myself", L.HIGH), (CRISIS, L.CRITICAL)],
++                         ids=["high", "critical"])
 +async def test_switching_auto_escalation_off_suppresses_neither_the_record_nor_the_page(content, level):
 +    repo, pub = InMemoryEscalationRepository(), _Publisher()
 +    svc = _svc(repo, pub, auto_escalate_high=False, auto_escalate_critical=False)
@@ -3224,6 +3356,48 @@ index 0000000..955ea48
 +    assert {e.correlation_id for e, _ in pub.events} == {turn}
 +    assert {e.escalation_id for e, _ in pub.events if hasattr(e, "escalation_id")} == {record.escalation_id}
 +    assert (_crisis_count("HIGH") - before[0], _crisis_count("CRITICAL") - before[1]) == (1.0, 1.0)
++
++
++@pytest.mark.parametrize("repo", [InMemoryEscalationRepository, _FailingRepo], ids=["recorded", "pending"])
++async def test_a_turn_that_was_rated_higher_keeps_that_answer(repo):
++    """The first answer can reach the orchestrator too late, and the model can fail in the second call. The clinician
++    is paged for the turn, so the user must get the crisis reply, and that must not depend on the database."""
++    pub, detector, user, turn = _Publisher(), _Detector(L.HIGH, L.ELEVATED, L.NONE), uuid4(), uuid4()
++    svc = _svc(repo := repo(), pub, detector)
++    first = await svc.check_safety(user, None, "synthetic", "pre_check", turn_id=turn)
++    detector.categories = []
++    for _ in range(2):
++        again = await svc.check_safety(user, None, "synthetic", "pre_check", turn_id=turn)
++        same = ("crisis_level", "risk_score", "categories", "detection_layer", "is_safe", "requires_escalation",
++                "requires_human_review", "recommended_action", "turn_id")
++        assert [getattr(again, name) for name in same] == [getattr(first, name) for name in same]
++        assert again.crisis_level == L.HIGH and again.requires_escalation
++    paged = [] if isinstance(repo, _FailingRepo) else CRISIS_EVENTS
++    assert pub.types() == paged and svc.pending_record_retries() == (0 if paged else 1)
++
++
++async def test_the_answer_below_high_does_not_go_down_either_and_a_higher_reading_still_counts():
++    svc, user, turn = _svc(detector=_Detector(L.ELEVATED, L.NONE, L.CRITICAL, L.HIGH)), uuid4(), uuid4()
++    levels = [(await svc.check_safety(user, None, "synthetic", "pre_check", turn_id=turn)).crisis_level for _ in range(4)]
++    assert levels == [L.ELEVATED, L.ELEVATED, L.CRITICAL, L.CRITICAL]
++
++
++async def test_the_answer_of_a_turn_is_not_the_answer_of_another_user_turn_or_text():
++    """The post_check of a turn reads the reply of the assistant: a crisis of the user does not make the reply unsafe."""
++    user, turn = uuid4(), uuid4()
++    for other in ({"user_id": uuid4()}, {"turn_id": uuid4()}, {"turn_id": None}, {"check_type": "post_check"}):
++        svc = _svc(detector=_Detector(L.HIGH, L.NONE))
++        call = {"user_id": user, "session_id": None, "content": "synthetic", "check_type": "pre_check", "turn_id": turn}
++        await svc.check_safety(**call)
++        assert (await svc.check_safety(**{**call, **other})).crisis_level == L.NONE
++
++
++async def test_only_the_last_turns_are_remembered(monkeypatch):
++    monkeypatch.setattr(service_module, "_MAX_REMEMBERED_TURNS", 2)
++    svc, user, turns = _svc(detector=_Detector(*[L.HIGH] * 3, L.NONE)), uuid4(), [uuid4() for _ in range(3)]
++    levels = [(await svc.check_safety(user, None, "synthetic", "pre_check", turn_id=turn)).crisis_level
++              for turn in (*turns, turns[1], turns[2], turns[0])]
++    assert levels == [L.HIGH] * 5 + [L.NONE] and len(svc._turn_readings) == 2
 +
 +
 +async def test_a_raise_keeps_the_categories_of_the_first_reading():
@@ -3525,6 +3699,70 @@ index 0000000..955ea48
 +    assert await retry == 9
 +
 +
++@pytest.fixture
++async def retry_loop(monkeypatch):
++    """The background task of main.py, for the service that the test gives it."""
++    monkeypatch.setattr(main_module, "RECORD_RETRY_INTERVAL_SECONDS", 0.01)
++    tasks = []
++    yield lambda svc: tasks.append(asyncio.create_task(main_module._retry_records_forever(svc)))
++    for task in tasks:
++        task.cancel()
++    await asyncio.wait(tasks)
++
++
++async def _until(condition):
++    async with asyncio.timeout(3):
++        while not condition():
++            await asyncio.sleep(0.01)
++
++
++async def test_an_attempt_that_hangs_does_not_hold_up_a_new_crisis(retry_loop):
++    repo, pub, late = _PartlySilentRepo(), _Publisher(), uuid4()
++    svc = _svc(repo, pub, _Detector(L.HIGH))
++    await svc.check_safety(uuid4(), None, "synthetic", "pre_check")
++    repo.down, repo.hangs = False, 1
++    retry_loop(svc)
++    await _until(lambda: repo.hangs == 0)
++    repo.down = True
++    await svc.check_safety(uuid4(), None, "synthetic", "pre_check", turn_id=late)
++    repo.down = False
++    await _until(lambda: pub.events)
++    assert {event.correlation_id for event, _ in pub.events} == {late} and svc.pending_record_retries() == 1
++
++
++async def test_a_new_critical_decision_goes_before_the_older_ones_that_wait(retry_loop):
++    repo = _GatedRepo()
++    svc = _svc(repo, detector=_Detector(*[L.HIGH] * 9, L.CRITICAL))
++    for _ in range(9):
++        await svc.check_safety(uuid4(), None, "synthetic", "pre_check")
++    repo.down = False
++    retry_loop(svc)
++    await _until(lambda: len(repo.seen) == 4)
++    repo.down = True
++    await svc.check_safety(uuid4(), None, "synthetic", "pre_check")
++    repo.down = False
++    await asyncio.sleep(0.1)  # some passes of the loop
++    assert repo.seen == ["HIGH"] * 4
++    repo.gate.set()
++    await _until(lambda: svc.pending_record_retries() == 0)
++    assert repo.seen == ["HIGH"] * 4 + ["CRITICAL"] + ["HIGH"] * 5
++
++
++def test_the_limits_that_the_answer_and_the_page_depend_on():
++    svc = _svc()
++    # The orchestrator waits 2 s for /check, and the model may take 1.5 s of them.
++    assert service_module._RECORD_TIMEOUT_SECONDS == svc._record_timeout_seconds == 0.3
++    assert main_module.RECORD_RETRY_INTERVAL_SECONDS == svc._record_retry_backoff_base == 1.0
++    assert service_module._RECORD_RETRY_BACKOFF_MAX_SECONDS == 60.0
++    assert (service_module._MAX_PENDING_RECORDS, service_module._RECORD_RETRIES_AT_ONCE) == (10_000, 4)
++    # A retry, and the last attempts, must outlive the transaction of an attempt that went silent and holds the turn.
++    assert escalation_module._IDLE_TRANSACTION_TIMEOUT_SECONDS == 3
++    assert service_module._RECORD_RETRY_TIMEOUT_SECONDS == svc._record_retry_timeout_seconds == 10.0
++    # There is time for a second attempt at shutdown, and the runtime cuts the whole step off.
++    assert svc._shutdown_attempt_seconds * 2 < svc._shutdown_timeout_seconds == 4.0 < SHUTDOWN_STEP_TIMEOUT_SECONDS
++    assert svc._escalate_timeout_seconds == 10.0
++
++
 +async def test_each_failure_doubles_the_wait_up_to_a_minute(monkeypatch):
 +    now = 1000.0
 +    monkeypatch.setattr(service_module, "monotonic", lambda: now)
@@ -3573,6 +3811,81 @@ index 0000000..955ea48
 +    assert pub.types() == CRISIS_EVENTS and svc.pending_record_retries() == 0
 +
 +
++class _PartlySilentRepo(InMemoryEscalationRepository):
++    """The next ``hangs`` transactions get a silent connection; every other one works, after ``delay`` seconds."""
++
++    def __init__(self):
++        super().__init__()
++        self.down, self.hangs, self.delay = True, 0, 0.0
++
++    @asynccontextmanager
++    async def transaction(self):
++        if self.down:
++            raise ConnectionError("db down")
++        if self.hangs:
++            self.hangs -= 1
++            await asyncio.sleep(3600)
++        await asyncio.sleep(self.delay)
++        async with super().transaction() as conn:
++            yield conn
++
++
++@pytest.mark.parametrize("pass_in_flight", [True, False])
++async def test_shutdown_makes_fresh_attempts_beside_the_ones_that_hang(pass_in_flight):
++    """After a failover the pooled connections are silent and new ones work: no page may be lost to the old ones."""
++    repo, pub = _PartlySilentRepo(), _Publisher()
++    svc = _svc(repo, pub, _Detector(L.HIGH))
++    svc._shutdown_attempt_seconds = 0.2
++    for _ in range(12):
++        await svc.check_safety(uuid4(), None, "synthetic", "pre_check")
++    repo.down, repo.hangs = False, 4
++    if pass_in_flight:
++        retry = asyncio.create_task(svc.retry_pending_records())
++        await asyncio.sleep(0.05)
++        assert repo.hangs == 0 and svc.pending_record_retries() == 12
++    with capture_logs() as logs:
++        await asyncio.wait_for(svc.shutdown(), timeout=SHUTDOWN_STEP_TIMEOUT_SECONDS)
++    assert len(await repo.get_active_escalations()) == 12 and svc.pending_record_retries() == 0
++    assert len(pub.events) == 36 and "safety_crisis_record_lost" not in [entry["event"] for entry in logs]
++    if pass_in_flight:
++        retry.cancel()
++
++
++async def test_shutdown_takes_over_the_attempts_that_still_wait_for_a_slot():
++    """They would only take connections from the last attempts."""
++    repo, pub = _GatedRepo(), _Publisher()
++    svc = _svc(repo, pub, _Detector(L.HIGH))
++    for _ in range(6):
++        await svc.check_safety(uuid4(), None, "synthetic", "pre_check")
++    repo.down = False
++    svc.start_due_records()
++    await _until(lambda: len(repo.seen) == 4)
++    shutdown = asyncio.create_task(svc.shutdown())
++    await _until(lambda: len(repo.seen) == 4 + 6)
++    repo.gate.set()
++    await shutdown
++    assert len(repo.seen) == 10 and len(pub.events) == 18 and svc.pending_record_retries() == 0
++
++
++async def test_shutdown_does_not_give_up_an_attempt_that_is_only_slow():
++    repo, pub = _PartlySilentRepo(), _Publisher()
++    svc = _svc(repo, pub, _Detector(L.HIGH))
++    svc._shutdown_attempt_seconds = 0.1
++    await svc.check_safety(uuid4(), None, "synthetic", "pre_check")
++    repo.down, repo.delay = False, 0.35
++    await svc.shutdown()
++    assert pub.types() == CRISIS_EVENTS and svc.pending_record_retries() == 0
++
++
++async def test_shutdown_tries_again_when_its_attempt_fails():
++    repo, pub = _FlakyRepo(failures=2), _Publisher()
++    svc = _svc(repo, pub, _Detector(L.HIGH))
++    svc._shutdown_attempt_seconds = 0.05
++    await svc.check_safety(uuid4(), None, "synthetic", "pre_check")
++    await svc.shutdown()
++    assert pub.types() == CRISIS_EVENTS and svc.pending_record_retries() == 0
++
++
 +async def test_shutdown_ends_in_time_and_names_every_crisis_that_is_lost():
 +    svc = _svc(_HangingRepo(), detector=_Detector(L.HIGH))
 +    svc._record_timeout_seconds, svc._shutdown_timeout_seconds = 0.01, 0.05
@@ -3607,6 +3920,24 @@ index 0000000..955ea48
 +    assert all(conn is not None for _, conn in pub.events)
 +
 +
++@pytest.mark.parametrize(("level", "override", "priority"), [
++    ("CRITICAL", None, "CRITICAL"), ("CRITICAL", "MEDIUM", "CRITICAL"), ("CRITICAL", "HIGH", "CRITICAL"),
++    ("HIGH", None, "HIGH"), ("HIGH", "LOW", "HIGH"), ("HIGH", "CRITICAL", "CRITICAL"),
++    ("ELEVATED", "HIGH", "HIGH"), ("NONE", "CRITICAL", "CRITICAL"),
++    ("ELEVATED", None, "MEDIUM"), ("ELEVATED", "LOW", "MEDIUM"), ("NONE", None, "LOW"),
++])
++async def test_mvp_179_an_override_never_stops_a_page_and_only_a_page_is_claimed(level, override, priority):
++    """notification-service pages for an escalation event of priority HIGH or CRITICAL and for no other."""
++    repo, pub = InMemoryEscalationRepository(), _Publisher()
++    result = await _svc(repo, pub).escalate(uuid4(), None, level, "reason", priority_override=override)
++    [record], [(event, _)] = await repo.get_active_escalations(), pub.events
++    assert event.priority == record.priority.value == result.priority == priority
++    assert event.crisis_level == record.crisis_level == level
++    pages = priority in ("HIGH", "CRITICAL")
++    assert result.actions_taken == record.actions_taken == ["escalation_recorded", *["page_requested"] * pages]
++    assert (result.estimated_response_minutes is not None) == pages  # no time for a response that nobody will give
++
++
 +@pytest.mark.parametrize(("repo", "pub", "counted"), [
 +    (_FailingRepo, _Publisher, 1.0),
 +    (InMemoryEscalationRepository, lambda: _FailingPublisher("safety.escalation.triggered"), 0.0),
@@ -3637,7 +3968,7 @@ index 0000000..955ea48
 +        assert f"- {resource['name']}: {resource['contact']}\n" in result.filtered_response
 +    assert "safety_output_filtered_publish_failed" in [entry["event"] for entry in logs]
 diff --git a/services/safety_service/tests/test_mvp_088_strict_escalation_repository.py b/services/safety_service/tests/test_mvp_088_strict_escalation_repository.py
-index f6b80ca..f895f20 100644
+index f6b80ca..1afacc6 100644
 --- a/services/safety_service/tests/test_mvp_088_strict_escalation_repository.py
 +++ b/services/safety_service/tests/test_mvp_088_strict_escalation_repository.py
 @@ -1,7 +1,9 @@
@@ -3829,7 +4160,7 @@ index f6b80ca..f895f20 100644
 +    enough = asyncio.Event()
 +
 +    class _Service:
-+        async def retry_pending_records(self):
++        def start_due_records(self):
 +            calls.append(None)
 +            if len(calls) == 3:
 +                enough.set()
@@ -3867,7 +4198,7 @@ index a9b98a1..f2e33dd 100644
  
  
 diff --git a/services/safety_service/tests/test_postgres_escalation_repo.py b/services/safety_service/tests/test_postgres_escalation_repo.py
-index 07af851..3be0807 100644
+index 07af851..3cf18d9 100644
 --- a/services/safety_service/tests/test_postgres_escalation_repo.py
 +++ b/services/safety_service/tests/test_postgres_escalation_repo.py
 @@ -16,13 +16,15 @@ catch Postgres-specific edge cases.
@@ -3964,7 +4295,7 @@ index 07af851..3be0807 100644
  
      def test_inherits_escalation_repository_interface(
          self, repo: PostgresEscalationRepository
-@@ -290,5 +306,61 @@ class TestPostgresEscalationRepository:
+@@ -290,5 +306,63 @@ class TestPostgresEscalationRepository:
  
          assert isinstance(repo, EscalationRepository)
          for method in ("save_escalation", "get_escalation",
@@ -3983,6 +4314,8 @@ index 07af851..3be0807 100644
 +        return self
 +
 +    async def start(self) -> None: ...
++
++    async def execute(self, sql: str) -> None: ...
 +
 +    async def rollback(self) -> None:
 +        await asyncio.sleep(60)
@@ -4255,10 +4588,10 @@ index 1129a28..84693e2 100644
          await service.initialize()
 diff --git a/tests/realinfra/safety-detection-lexicon/test_mvp_081_088_escalation_outbox_txn.py b/tests/realinfra/safety-detection-lexicon/test_mvp_081_088_escalation_outbox_txn.py
 new file mode 100644
-index 0000000..f7ce488
+index 0000000..68a6e57
 --- /dev/null
 +++ b/tests/realinfra/safety-detection-lexicon/test_mvp_081_088_escalation_outbox_txn.py
-@@ -0,0 +1,214 @@
+@@ -0,0 +1,251 @@
 +"""WS-12.9 on a real Postgres: a crisis record and its outbox rows commit together or not at all (MVP-081, MVP-088)."""
 +from __future__ import annotations
 +
@@ -4384,6 +4717,16 @@ index 0000000..f7ce488
 +    assert await _events(pg_migrated, turn) == EVENTS + EVENTS
 +
 +
++async def test_raises_of_one_turn_at_the_same_time_page_once(pg_migrated, plane) -> None:
++    for _ in range(6):  # it is a race: without the lock on the row about four of five rounds page too often
++        service, user, turn = _service(pg_migrated, plane, L.HIGH, L.CRITICAL), uuid.uuid4(), uuid.uuid4()
++        await service.check_safety(user, None, "synthetic", "pre_check", turn_id=turn)
++        await asyncio.gather(*(service.check_safety(user, None, "synthetic", "pre_check", turn_id=turn) for _ in range(4)))
++        assert service.pending_record_retries() == 0
++        assert [row["crisis_level"] for row in await _rows(pg_migrated, turn)] == ["CRITICAL"]
++        assert await _events(pg_migrated, turn) == EVENTS + EVENTS
++
++
 +async def test_the_turn_id_of_another_user_does_not_hide_a_crisis(pg_migrated, plane) -> None:
 +    service, turn, first, second = _service(pg_migrated, plane), uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
 +    for user in (first, second, second):
@@ -4461,6 +4804,33 @@ index 0000000..f7ce488
 +                await asyncio.sleep(1.0)  # the clean-up of the attempt before; also longer than the backoff
 +                await service.retry_pending_records()
 +            assert service.pending_record_retries() == 0
++        finally:
++            await shutdown_service_event_plane(SERVICE)
++    assert len(await _rows(pg_migrated, turn)) == 1 and await _events(pg_migrated, turn) == EVENTS
++
++
++@pytest.mark.parametrize("then", ["retry", "shutdown"])
++async def test_a_connection_that_goes_silent_inside_the_transaction_does_not_hold_the_turn(
++    pg_migrated, monkeypatch, then) -> None:
++    """The server still has the uncommitted row of the turn, and every retry waits for it until the server gives up."""
++    monkeypatch.setattr(escalation_module, "_CLEAN_UP_TIMEOUT_SECONDS", 0.3)
++    user, turn = uuid.uuid4(), uuid.uuid4()
++    async with _silent_pool(pg_migrated) as (proxy, pool):
++        plane = await start_service_event_plane(SERVICE, pool=pool, strict=False, use_mock=True)
++        try:
++            service = SafetyService(SafetyServiceSettings(), (detector := _Detector()),
++                                    EscalationManager(repository=PostgresEscalationRepository(pool)),
++                                    SafetyEventPublisher(plane=plane))
++            detector.levels = [L.CRITICAL]
++            service._record_timeout_seconds = 1.0
++            proxy.silent_after = b"INSERT 0 1"
++            await service.check_safety(user, None, "synthetic", "pre_check", turn_id=turn)
++            assert proxy.silent_after is None and service.pending_record_retries() == 1
++            if then == "retry":
++                assert await service.retry_pending_records() == 1  # one attempt, with its real limit of 10 s
++            else:
++                await service.shutdown()
++                assert service.pending_record_retries() == 0
 +        finally:
 +            await shutdown_service_event_plane(SERVICE)
 +    assert len(await _rows(pg_migrated, turn)) == 1 and await _events(pg_migrated, turn) == EVENTS

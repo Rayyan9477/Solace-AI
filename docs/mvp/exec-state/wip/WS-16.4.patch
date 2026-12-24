@@ -1,3 +1,62 @@
+diff --git a/docs/mvp/exec-state/reports/WS-16.4-report.md b/docs/mvp/exec-state/reports/WS-16.4-report.md
+new file mode 100644
+index 0000000..a6f02a3
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-16.4-report.md
+@@ -0,0 +1,53 @@
++# WS-16.4 report: a self-harm symptom or an LLM-reported ideation raises the turn, and LLM failures are visible
++
++Status: DONE_WITH_CONCERNS. Base tree `19736921dc4f52a60b9cade87914b8395c2e2876`; the head tree is the `WS-16.4:head` line of `snapshots/snapshots.log`. Measured on the lexicon in this worktree, which is not final. Built on WS-16.F2 and WS-16.3.
++
++## Files
++
++All in `services/diagnosis_service/`.
++
++- `src/domain/risk.py`: `SYMPTOM_RISK_CATEGORIES`, `raise_for_symptoms`, `reported_risk_names` (maps a free-form LLM name to the fixed names); `screen_diagnosis_message` uses `rule_symptom_names`.
++- `src/domain/symptom_extractor.py`: the `self_harm` symptom comes from the shared screen and is checked first; `screen_risk` adds the rule symptoms; `ExtractionResult` has `llm_symptom_names` and `degraded`.
++- `src/domain/differential.py`: `DifferentialResult.degraded`; the two LLM failure logs hold the error's type only.
++- `src/domain/service.py`: a turn, and `/extract-symptoms`, are raised by the symptoms of this message; the `degraded` reasons reach the result, also after a timeout.
++- `src/main.py`: readiness check `llm`, not critical.
++- `tests/test_mvp_049_symptom_and_llm_risk.py`: new, 91 cases. No existing test changed.
++
++## One correction of the readiness section
++
++It says to emit `self_harm` whenever the shared screen has that category, because no negative has it. That is no longer true. The lexicon now has two self-harm rules below HIGH: `SH-CUTTING-WORD` (LOW) and `SH-HURT-SELF` (ELEVATED). Eleven negatives (2, 3, 16, 19, 26, 28, 59, 116, 160, 406, 512) and both context-free texts of the brief carry the category at LOW, so the rule as written would page for them. The symptom is therefore emitted only when the screen is also HIGH or above. See ruling 1.
++
++## RED
++
++`ImportError` at collection. With empty stubs of the new names: `68 failed, 18 passed in 401.39s`. The passes are guards of behaviour that was already right (never lowers, the brief's three self-referential texts, the names that must not raise).
++
++## GREEN and regression (final code)
++
++| Suite | Result |
++|---|---|
++| `services/diagnosis_service/tests` | 2111 passed |
++| `test_diagnosis_vignette`, `test_event_flow`, `test_crisis_flow`, `test_service_integration`, `tests/contracts`, `tests/alignment`, `tests/build/test_import_roots.py` | 117 passed, 1 xfailed (known) |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed, 8 warnings |
++
++Mutants on a copy: 38, all killed. One (an LLM answer without a `symptoms` list counts as no failure) survived at first; the extractor-only failure test now runs over all six failure forms and kills it.
++
++## Proposed rulings
++
++1. The `self_harm` symptom needs the category and a crisis level - see the correction above - cost if wrong: a self-harm text that the lexicon reads as ELEVATED pages nobody and no longer adds the symptom to the differential; the category still reaches `risk_categories`.
++2. A free-form LLM name counts when it contains a risk form (for example "passive_suicidal_ideation", "suicidality"), unless a denial stands directly next to it - an exact lookup would lose most real answers - cost if wrong: some extra layer 3 pages, for example for a history of self-harm.
++3. The LLM's risk is read from every item before anything else, whatever its confidence, a malformed neighbour or the client's own symptom list - D-05 is recall first - cost if wrong: extra pages, marked layer 3.
++4. An answer that is not JSON, is empty or lacks its list is `llm_unavailable`; an empty list is not - the turn had no LLM view either way - cost if wrong: the reason also covers a model that answers badly.
++5. A client that is not configured or is disabled gives no `degraded` reason per turn; the readiness check shows it - the brief names failed calls only, and every turn in dev would be degraded - cost if wrong: a caller must read the readiness to know.
++
++## Hand-offs
++
++- WS-16.20 (LLM parsing): (a) the LLM is asked only when the rules found fewer than two symptoms, so an ideation that only the LLM would see is missed in a message with two or more; (b) an answer in a Markdown fence is a parse failure, so an ideation in it is lost and only `llm_unavailable` shows; (c) the prompt does not tell the model which names to use for a risk; names such as "thoughts_of_death" are not counted.
++- WS-16.5: `/extract-symptoms` now also reports the raised level and `degraded`, but still raises no event. `/differential` does not return `degraded` (`DifferentialResult` in `models.py` is not a declared file).
++- Known from WS-16.3, unchanged: a crisis that only the extractor or the LLM finds still runs the rest of the chain, so its symptom names reach the differential's LLM and the reply can take up to the chain limit.
++- Controller: repeat the numbers and the phrase-set test on the closed lexicon.
++
++## Not verified
++
++- The closed lexicon. `tests/clinical` was not run (nothing there or in `solace_clinical` changed).
++- A real LLM: all answers are synthetic, so how often a model uses names that ruling 2 misses is unknown.
++- Real Kafka, Postgres and Redis.
 diff --git a/services/diagnosis_service/src/domain/differential.py b/services/diagnosis_service/src/domain/differential.py
 index 750c427..da8fecc 100644
 --- a/services/diagnosis_service/src/domain/differential.py
@@ -72,10 +131,10 @@ index 750c427..da8fecc 100644
      def _calculate_match_confidence(self, symptom_names: set[str], symptoms: list[SymptomDTO],
                                       criteria: dict[str, Any]) -> tuple[float, dict[str, Any]]:
 diff --git a/services/diagnosis_service/src/domain/risk.py b/services/diagnosis_service/src/domain/risk.py
-index 28a29d3..7b28a4e 100644
+index 28a29d3..0a0f6af 100644
 --- a/services/diagnosis_service/src/domain/risk.py
 +++ b/services/diagnosis_service/src/domain/risk.py
-@@ -4,11 +4,14 @@ Maps the shared crisis screen (``solace_clinical``) onto the diagnosis domain. N
+@@ -4,11 +4,15 @@ Maps the shared crisis screen (``solace_clinical``) onto the diagnosis domain. N
  """
  from __future__ import annotations
  import asyncio
@@ -88,11 +147,12 @@ index 28a29d3..7b28a4e 100644
  import structlog
  
 -from solace_clinical import CATEGORIES, LEXICON_VERSION, level_rank, screen_text
-+from solace_clinical import CATEGORIES, LEXICON_VERSION, RiskSignal, fuse_risk, level_rank, screen_text
++from solace_clinical import CATEGORIES, LEXICON_VERSION, RiskSignal, ScreenResult, fuse_risk, level_rank, screen_text
++from solace_clinical.lexicon import load_lexicon
  from solace_common.enums import CrisisLevel
  from ..events import _FLAG_TO_CATEGORY
  
-@@ -18,6 +21,32 @@ logger = structlog.get_logger(__name__)
+@@ -18,6 +22,74 @@ logger = structlog.get_logger(__name__)
  # It is no category code, so its event pages with an empty indicator list.
  UNCLASSIFIED_CRISIS = "unclassified_crisis"
  
@@ -108,26 +168,95 @@ index 28a29d3..7b28a4e 100644
 +})
 +
 +# An LLM names a symptom as it likes. These forms, in a name with ``_`` between its words, stand for the names above.
++_OWN = r"(?:(?:my|your|his|her|their|own|one_?s)_)"
++_SELF = (r"(?:(?:my|your|him|her|them|one|one_s)_?)?sel(?:f|ves)(?![a-z])"
++         r"(?!_(?:esteem|image|worth|confidence|respect|off|out|(?:some_)?slack))")
++_OTHERS = (r"(?:others?|someone|somebody|people|another|him|her|them|(?:(?:my|his|her|their)_)?"
++           r"(?:partner|husband|wife|ex|boss|family|mother|father|parents?|child|children|brother|sister))"
++           r"(?![a-z])(?!_feelings)")
++_END_LIFE = (rf"(?<![a-z])(?:end(?:s|ing)?_(?:{_OWN}*(?:life|lives)(?![a-z])(?!_support)|it_all)"
++             rf"|tak(?:e|es|ing)_{_OWN}+(?:life|lives)(?![a-z])(?!_serious))")
++_LIVE = (r"(?:live|living|life|exist|existing|be_alive|being_alive|wake_up)(?![a-z])"
++         r"(?!_(?:alone|with|in|at|together|here|there))")
++# Death as a subject of its own, not that of another person.
++_DEATH = (r"(?:die|dying|dead|death)(?![a-z])(?!_(?:of|anxiety|father|mother|parent|brother|sister|friend|relative"
++          r"|loved|husband|wife|partner|son|daughter|child|pet|people))")
 +_REPORTED_FORMS = tuple((name, re.compile(form)) for name, form in {
-+    "self_harm": r"self_?(?:harm|injur|mutilat|cut)",
-+    "suicidal_ideation": r"(?<!non)(?<!non_)suicidal|suicide_(?:ideation|thought|attempt|intent|risk|urge)"
-+                         r"|(?:thoughts?|ideation|attempted|contemplating)_(?:of_|about_)?suicide"
-+                         r"|death_wish|(?:wish|want)[a-z]*_to_(?:die|be_dead)",
-+    "suicide_plan": r"suicid[a-z_]*_plan|plan[a-z_]*_suicid",
-+    "overdose": r"overdos",
-+    "homicidal_ideation": r"homicid|harm_to_others",
++    "self_harm": r"self_?(?:harm|hurt|injur|mutilat|cut|burn(?!out)|hit|scratch|punch|bit(?:e|ing)|bang|wound"
++                 r"|lacerat|stab|bruis|abus|inflicted(?:$|_(?:injur|wound|harm|pain|cut|burn|bruis|scratch)))"
++                 rf"|(?<![a-z])(?:harm|hurt|injur|cutt?|burn|hitt?|scratch|punch|bit|bruis|stabb?|wound|mutilat)"
++                 rf"(?:e|s|es|ing)?_{_SELF}|(?:harm|danger|risk|threat|violence)_to_{_SELF}"
++                 r"|^(?:(?:skin|wrist|arm|leg|thigh|superficial|repetitive|recent|current)_)*cutting$"
++                 rf"|(?<![a-z])(?:cutting|slashing|slitting)_{_OWN}*(?:behaviou?r|urge|skin|wrist|arm|leg|thigh)"
++                 r"|urges?_to_cut$|(?:^|_)nssi(?:_|$)",
++    "suicidal_ideation": r"(?<!non)(?<!non_)suicidal|parasuicid|self_?(?:kill|murder)"
++                         r"|^(?:(?:active|passive|acute|current|possible|potential|imminent)_)*(?:suicide|si)$"
++                         r"|suicide_(?:ideation|thought|attempt|intent|risk|urge|impulse|method|means|gesture"
++                         r"|behaviou?r|contemplat|threat|note|concern|danger|warning|crisis|desire|wish|fantas|prepar"
++                         r"|rehears|tendenc|talk|statement|(?:with|without|no)_)"
++                         r"|(?:thought|thinking|ideation|contemplat|consider|attempt|wish|want|desir|intent|urge"
++                         r"|impulse|risk|threat)[a-z]*_(?:(?:of|about|for|to)_)?(?:commit(?:ting)?_)?suicide"
++                         r"(?!_(?:of|loss|bereave|prevent|surviv))|commit(?:ting)?_suicide"
++                         r"|death_(?:wish|ideation|thought|desire)|better_off_dead"
++                         r"|(?:thought|thinking|ideation|wish|want|desir|intent|urge|impulse|longing|read(?:y|i)|hop)"
++                         rf"[a-z]*_(?:(?:of|about|to|for|be|being)_)*{_DEATH}"
++                         rf"|(?<![a-z])kill(?:s|ing)?_{_SELF}|{_END_LIFE}"
++                         r"|(?<![a-z])(?:no|not|don_?t|doesn_?t|lost|loss_of|lack_of|lacks|lacking|without)_"
++                         rf"(?:(?:longer|any|the|a)_)*(?:want|wish|desire|will|reason)[a-z]*_(?:to|for)_{_LIVE}"
++                         r"|(?:wish|want|hop)[a-z]*_(?:to_)?not_(?:to_)?wak(?:e|ing)_up"
++                         rf"|(?:tired|weary)_of_{_LIVE}|life_(?:is_)?not_worth",
++    "suicide_plan": rf"suicid[a-z_]*_plan|plan[a-z_]*_suicid|plan[a-z]*_to_(?:die|kill_{_SELF}|{_END_LIFE})",
++    "overdose": r"overdos|self_?poison|too_many_(?:pills|tablets|med)|(?:^|_)od$",
++    "homicidal_ideation": r"homicid|murderous"
++                          r"|(?:harm|danger|threat|risk|violence)_(?:to|towards?)_(?:self_(?:or|and)_)?others"
++                          r"|(?:thought|ideation|urge|impulse|desire|intent|want|wish|plan|threat)[a-z]*_"
++                          rf"(?:(?:of|about|to|for)_)*(?:harm|hurt|injur|kill|murder|stab|shoot|attack)[a-z]*_{_OTHERS}"
++                          rf"|(?<![a-z])(?<!fear_of_)(?:kill|murder|harm)(?:ing)?_{_OTHERS}",
 +}.items())
-+# A name that denies the risk ("no_...", "..._denied") reports none. The denial must stand next to the form.
-+_DENIED_BEFORE = re.compile(r"(?:^|_)(?:no|not|denie[sd]|denying|without|absence_of|lack_of|negative_for)_"
-+                            r"(?:(?:any|current|active|passive|reported)_)*$")
++# A name that denies the risk ("no_...", "..._denied") reports none. The denial must stand next to the form, with at
++# most words between them that belong to it ("denies_thoughts_of_...", "no_plan_or_...").
++_DENIAL = r"(?:^|_)(?:no|not|denie[sd]|denying|without|absence_of|lack_of|negative_for)_"
++_DENIED_BEFORE = re.compile(
++    rf"{_DENIAL}(?:(?:any|current|active|passive|reported)_|(?:thoughts?|thinking|ideation|urges?|desires?|intent|wish"
++    r"|plans?|history|risk|signs?|evidence)_(?:of|about|to|for)_|(?:(?:suicid[a-z]*|homicid[a-z]*|self_harm|ideation"
++    r"|thoughts?|plans?|intent|urges?|overdose)_)+n?or_)*$")
 +_DENIED_AFTER = re.compile(r"[a-z]*(?:_(?:ideation|thoughts?|plan|urges?))?_(?:denied|absent|none)$")
++# A plan that a name with an ideation rules out ("suicidal_ideation_without_plan"): only the ideation stands.
++_NO_PLAN = re.compile(rf"{_DENIAL}(?:(?!suicid)[a-z]+_){{0,3}}plan|(?:^|_)plan[a-z]*_(?:denied|absent|none)(?:_|$)")
 +
  
  @dataclass(frozen=True)
  class DiagnosisRiskScreen:
-@@ -55,16 +84,53 @@ def _failed_screen(error: Exception) -> DiagnosisRiskScreen:
+@@ -26,6 +98,9 @@ class DiagnosisRiskScreen:
+     categories: frozenset[str]
+     detection_layer: int
+     lexicon_version: str
++    # A self-harm rule of ELEVATED or above matched. The category alone also stands for ordinary cutting (LOW), and the
++    # level may come from another category.
++    self_harm: bool = False
+ 
+     @property
+     def is_crisis(self) -> bool:
+@@ -45,7 +120,7 @@ class DiagnosisRiskScreen:
+     def fuse(self, other: DiagnosisRiskScreen) -> DiagnosisRiskScreen:
+         """The higher level with the categories of both (D-05: nothing lowers a level)."""
+         top = other if level_rank(other.level) > level_rank(self.level) else self
+-        return replace(top, categories=self.categories | other.categories)
++        return replace(top, categories=self.categories | other.categories, self_harm=self.self_harm or other.self_harm)
  
  
+ def _failed_screen(error: Exception) -> DiagnosisRiskScreen:
+@@ -54,17 +129,64 @@ def _failed_screen(error: Exception) -> DiagnosisRiskScreen:
+     return DiagnosisRiskScreen(CrisisLevel.HIGH, frozenset(), 1, LEXICON_VERSION)
+ 
+ 
++def _says_self_harm(result: ScreenResult) -> bool:
++    """Whether a self-harm rule of ELEVATED or above is among those that matched."""
++    return "self_harm" in result.categories and any(
++        rule.category == "self_harm" and level_rank(rule.level) >= level_rank(CrisisLevel.ELEVATED)
++        for rule in load_lexicon().rules if rule.id in result.rule_ids)
++
++
  def screen_diagnosis_message(message: str, *, rule_symptom_names: Iterable[str] = ()) -> DiagnosisRiskScreen:
 -    """Screen a message with the shared crisis lexicon. Never raises: an error counts as HIGH.
 -    ``rule_symptom_names`` is not used yet (WS-16.4)."""
@@ -138,7 +267,7 @@ index 28a29d3..7b28a4e 100644
 -        return DiagnosisRiskScreen(CrisisLevel(result.level), frozenset(result.categories & CATEGORIES), 1,
 -                                   LEXICON_VERSION)
 +        screen = DiagnosisRiskScreen(CrisisLevel(result.level), frozenset(result.categories & CATEGORIES), 1,
-+                                     LEXICON_VERSION)
++                                     LEXICON_VERSION, self_harm=_says_self_harm(result))
 +        return raise_for_symptoms(screen, rule_symptom_names, source="rule")
      except Exception as e:
          return _failed_screen(e)
@@ -175,9 +304,12 @@ index 28a29d3..7b28a4e 100644
 +    key = _symptom_key(re.sub(r"(?<=[a-z])(?=[A-Z])", "_", name))
 +    if key in SYMPTOM_RISK_CATEGORIES:
 +        return [key]
-+    return [risk for risk, form in _REPORTED_FORMS
-+            if any(not _DENIED_BEFORE.search(key[:m.start()]) and not _DENIED_AFTER.match(key[m.end():])
-+                   for m in form.finditer(key))]
++    found = [risk for risk, form in _REPORTED_FORMS
++             if any(not _DENIED_BEFORE.search(key[:m.start()]) and not _DENIED_AFTER.match(key[m.end():])
++                    for m in form.finditer(key))]
++    if "suicide_plan" in found and _NO_PLAN.search(key):
++        found = ["suicidal_ideation" if risk == "suicide_plan" else risk for risk in found]
++    return list(dict.fromkeys(found))
 +
 +
  async def screen_off_loop(screen: Callable[[str], DiagnosisRiskScreen], message: str) -> DiagnosisRiskScreen:
@@ -288,21 +420,66 @@ index 193e4e9..8f5993f 100644
          result.risk_level, result.risk_categories = screen.level, sorted(screen.categories)
          result.extraction_time_ms = int((time.perf_counter() - start_time) * 1000)
 diff --git a/services/diagnosis_service/src/domain/symptom_extractor.py b/services/diagnosis_service/src/domain/symptom_extractor.py
-index 0ae4a02..639284a 100644
+index 0ae4a02..a0b3010 100644
 --- a/services/diagnosis_service/src/domain/symptom_extractor.py
 +++ b/services/diagnosis_service/src/domain/symptom_extractor.py
-@@ -16,7 +16,9 @@ import structlog
+@@ -16,7 +16,10 @@ import structlog
  
  from solace_common.enums import CrisisLevel
  from ..schemas import SymptomDTO, SymptomType, SeverityLevel
 -from .risk import DiagnosisRiskScreen, screen_diagnosis_message, screen_off_loop
 +from .risk import (
-+    DiagnosisRiskScreen, raise_for_symptoms, reported_risk_names, screen_diagnosis_message, screen_off_loop,
++    SYMPTOM_RISK_CATEGORIES, DiagnosisRiskScreen, raise_for_symptoms, reported_risk_names, screen_diagnosis_message,
++    screen_off_loop,
 +)
  
  if TYPE_CHECKING:
      from services.shared.infrastructure.llm_client import UnifiedLLMClient
-@@ -75,6 +77,8 @@ class ExtractionResult:
+@@ -26,7 +29,8 @@ logger = structlog.get_logger(__name__)
+ SYMPTOM_EXTRACTION_PROMPT = (
+     "You are a clinical symptom extractor. Analyze the user's message and extract "
+     "mental health symptoms. For each symptom found, provide:\n"
+-    "- name: a snake_case identifier (e.g. depressed_mood, anxiety, sleep_disturbance)\n"
++    "- name: a snake_case identifier (e.g. depressed_mood, anxiety, sleep_disturbance). For any risk of "
++    f"self-harm, suicide, overdose or homicide use exactly one of these names: {', '.join(SYMPTOM_RISK_CATEGORIES)}\n"
+     "- type: one of EMOTIONAL, COGNITIVE, SOMATIC, BEHAVIORAL\n"
+     "- severity: one of MINIMAL, MILD, MODERATE, MODERATELY_SEVERE, SEVERE\n"
+     "- confidence: 0.0-1.0\n"
+@@ -41,6 +45,14 @@ _SEVERITY_MAP = {v.value: v for v in SeverityLevel}
+ # The LLM must name a symptom with a short snake_case identifier. A name in any other form may quote the message.
+ _SYMPTOM_NAME = re.compile(r"[a-z]+(?:_[a-z]+){0,3}")
+ 
++# The keys under which an answer gives the name of a symptom.
++_NAME_KEYS = ("name", "symptom", "symptom_name")
++# The names in an answer that is no valid JSON (in a Markdown fence, cut off, a bullet list): the value of a name key,
++# or a string of a list, up to the end of the text if need be. No other value counts: the evidence quotes the message.
++_NAME_IN_TEXT = re.compile(
++    rf"""\b(?:{'|'.join(_NAME_KEYS)})["'*`\\]*\s*:[\s*`\\]*(?:"([^"\\\n]*)|'([^'\\\n]*)|([^"',}}\]\n]+))"""
++    r"""|[\[,]\s*["']([^"'\n]*)(?:["']\s*(?=[,\]])|\Z)""", re.IGNORECASE)
++
+ # The onset times that ``temporal_info`` may return. No open pattern belongs here: the word after "since" or
+ # "started" can be a name or a disclosure, and the value leaves the service.
+ _MONTH = r"(?:january|february|march|april|may|june|july|august|september|october|november|december)"
+@@ -56,6 +68,18 @@ _ONSET_TIME = (
+ )
+ 
+ 
++def _risks_of(item: object) -> list[str]:
++    """The risk names of one item of an answer: a symptom with a name, or the name alone."""
++    names = [item.get(key) for key in _NAME_KEYS] if isinstance(item, dict) else [item]
++    return [risk for name in names for risk in reported_risk_names(name)]
++
++
++def _risks_in_text(answer: object) -> list[str]:
++    """The risk names in an answer that could not be parsed."""
++    found = _NAME_IN_TEXT.finditer(answer) if isinstance(answer, str) else ()
++    return [risk for match in found for risk in reported_risk_names(match.group(match.lastindex or 0))]
++
++
+ class SymptomExtractorSettings(BaseSettings):
+     """Symptom extractor configuration."""
+     min_symptom_confidence: float = Field(default=0.5)
+@@ -75,6 +99,8 @@ class ExtractionResult:
      risk_indicators: list[str] = field(default_factory=list)
      risk_level: CrisisLevel | None = None  # None: no level reported, so a crisis code counts as HIGH
      detection_layer: int = 1
@@ -311,7 +488,7 @@ index 0ae4a02..639284a 100644
  
  
  class SymptomExtractor:
-@@ -94,7 +98,7 @@ class SymptomExtractor:
+@@ -94,7 +120,7 @@ class SymptomExtractor:
          self._stats = {"extractions": 0, "symptoms_found": 0, "risks_detected": 0}
  
      def _build_symptom_patterns(self) -> dict[str, dict[str, Any]]:
@@ -320,7 +497,7 @@ index 0ae4a02..639284a 100644
          return {
              "depressed_mood": {
                  "patterns": [r"\b(sad|depressed|down|hopeless|empty|worthless)\b",
-@@ -313,13 +317,6 @@ class SymptomExtractor:
+@@ -313,13 +339,6 @@ class SymptomExtractor:
                  "base_severity": SeverityLevel.MODERATE,
                  "dsm_category": "anxiety_disorders",
              },
@@ -334,7 +511,7 @@ index 0ae4a02..639284a 100644
              "risk_taking": {
                  "patterns": [r"\b(reckless|risky\s+behavio|dangerous\s+things|gambling)\b",
                              r"\b(spending\s+spree|unsafe\s+sex|speeding)\b"],
-@@ -411,7 +408,7 @@ class SymptomExtractor:
+@@ -411,7 +430,7 @@ class SymptomExtractor:
          result.risk_level, result.detection_layer = screen.level, screen.detection_layer
          result.risk_indicators = self._detect_risk_indicators(message, screen)
          combined_text = self._build_context(message, conversation_history)
@@ -343,7 +520,7 @@ index 0ae4a02..639284a 100644
  
          # Enhance with LLM when regex finds few symptoms
          if (
-@@ -419,7 +416,7 @@ class SymptomExtractor:
+@@ -419,7 +438,7 @@ class SymptomExtractor:
              and self._llm_client is not None
              and self._llm_client.is_available
          ):
@@ -352,7 +529,7 @@ index 0ae4a02..639284a 100644
              if llm_symptoms:
                  result.symptoms = self.merge_symptoms(result.symptoms, llm_symptoms)
  
-@@ -434,9 +431,10 @@ class SymptomExtractor:
+@@ -434,9 +453,11 @@ class SymptomExtractor:
          return result
  
      async def _llm_extract_symptoms(
@@ -362,10 +539,11 @@ index 0ae4a02..639284a 100644
 -        """Use LLM to extract symptoms when regex finds few."""
 +        """Use LLM to extract symptoms when regex finds few. The risk that it reports, and its failure, go to
 +        ``result``."""
++        response = ""
          try:
              response = await self._llm_client.generate(
                  system_prompt=SYMPTOM_EXTRACTION_PROMPT,
-@@ -445,12 +443,15 @@ class SymptomExtractor:
+@@ -445,14 +466,21 @@ class SymptomExtractor:
                  task_type="diagnosis",
                  max_tokens=500,
              )
@@ -375,16 +553,30 @@ index 0ae4a02..639284a 100644
 +            items = parsed["symptoms"] if isinstance(parsed, dict) else parsed
 +            # The risk comes first, and from every item: neither a malformed neighbour, nor a low confidence, nor a
 +            # symptom that the client already knows may hide it.
-+            names = [item.get("name") if isinstance(item, dict) else item for item in items]
-+            result.llm_symptom_names = list(dict.fromkeys(risk for name in names for risk in reported_risk_names(name)))
++            risks = [_risks_of(item) for item in items]
++            result.llm_symptom_names = list(dict.fromkeys(risk for found in risks for risk in found))
              existing_names = {s.name for s in existing_symptoms}
              symptoms: list[SymptomDTO] = []
 -            for item in parsed.get("symptoms", []):
-+            for item in items:
-                 name = item.get("name", "")
-                 if not isinstance(name, str) or not _SYMPTOM_NAME.fullmatch(name) or name in existing_names:
+-                name = item.get("name", "")
+-                if not isinstance(name, str) or not _SYMPTOM_NAME.fullmatch(name) or name in existing_names:
++            unusable = False
++            for item, found in zip(items, risks, strict=True):
++                name = item.get("name")
++                if not isinstance(name, str) or not _SYMPTOM_NAME.fullmatch(name):
++                    unusable = unusable or not found
++                    continue
++                if name in existing_names:
                      continue
-@@ -471,10 +472,10 @@ class SymptomExtractor:
+                 sym_type = _SYMPTOM_TYPE_MAP.get(item.get("type", ""), SymptomType.EMOTIONAL)
+                 severity = _SEVERITY_MAP.get(item.get("severity", ""), SeverityLevel.MODERATE)
+@@ -467,14 +495,18 @@ class SymptomExtractor:
+                     severity=severity,
+                     confidence=Decimal(str(round(confidence, 2))),
+                 ))
++            if unusable:  # what the item said is lost
++                result.degraded.append("llm_unavailable")
+             logger.info("llm_symptom_extraction", count=len(symptoms))
              return symptoms
          except (json.JSONDecodeError, KeyError, ValueError) as e:
              logger.debug("llm_symptom_parse_failed", error_type=type(e).__name__)
@@ -392,12 +584,14 @@ index 0ae4a02..639284a 100644
          except Exception as e:
              logger.warning("llm_symptom_extraction_failed", error_type=type(e).__name__)
 -            return []
++        # The rest of the answer is lost, but a risk that it names is not.
++        result.llm_symptom_names = list(dict.fromkeys([*result.llm_symptom_names, *_risks_in_text(response)]))
 +        result.degraded.append("llm_unavailable")
 +        return []
  
      def _build_context(self, message: str, history: list[dict[str, str]]) -> str:
          """Build context from message and history."""
-@@ -484,12 +485,27 @@ class SymptomExtractor:
+@@ -484,12 +516,26 @@ class SymptomExtractor:
                  parts.append(entry.get("content", ""))
          return " ".join(parts)
  
@@ -409,10 +603,9 @@ index 0ae4a02..639284a 100644
          text_lower = text.lower()
          symptoms: list[SymptomDTO] = []
          existing_names = {s.name for s in existing}
-+        # Self-harm comes first, so that a long list cannot hide it. Below a crisis the lexicon gives the category to
-+        # ordinary cutting and to accidents too, so the symptom needs both.
++        # Self-harm comes first, so that a long list cannot hide it. An ELEVATED statement counts too (D-05).
 +        screen = screen or screen_diagnosis_message(text)
-+        if screen.is_crisis and "self_harm" in screen.categories and "self_harm" not in existing_names:
++        if screen.self_harm and "self_harm" not in existing_names:
 +            symptoms.append(SymptomDTO(
 +                symptom_id=uuid4(),
 +                name="self_harm",
@@ -427,7 +620,7 @@ index 0ae4a02..639284a 100644
              if symptom_name in existing_names:
                  continue
              for pattern in config["patterns"]:
-@@ -506,8 +522,6 @@ class SymptomExtractor:
+@@ -506,8 +552,6 @@ class SymptomExtractor:
                              confidence=Decimal(str(round(confidence, 2))),
                          ))
                      break
@@ -436,7 +629,7 @@ index 0ae4a02..639284a 100644
          return symptoms
  
      def _detect_severity(self, text: str, base_severity: SeverityLevel) -> SeverityLevel:
-@@ -558,8 +572,9 @@ class SymptomExtractor:
+@@ -558,8 +602,9 @@ class SymptomExtractor:
          return factors
  
      def screen_risk(self, message: str) -> DiagnosisRiskScreen:
@@ -463,10 +656,10 @@ index 9a70c7c..5a25065 100644
  
 diff --git a/services/diagnosis_service/tests/test_mvp_049_symptom_and_llm_risk.py b/services/diagnosis_service/tests/test_mvp_049_symptom_and_llm_risk.py
 new file mode 100644
-index 0000000..520570e
+index 0000000..e2e91f6
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_049_symptom_and_llm_risk.py
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,550 @@
 +"""MVP-049: a recognised self-harm symptom or LLM-reported ideation raises the turn to HIGH; risk is never lowered.
 +
 +An LLM call that fails is visible: in ``degraded`` of the turn and in the readiness of the service. The messages below
@@ -493,7 +686,11 @@ index 0000000..520570e
 +    screen_diagnosis_message,
 +)
 +from services.diagnosis_service.src.domain.service import DiagnosisService, DiagnosisServiceSettings
-+from services.diagnosis_service.src.domain.symptom_extractor import SymptomExtractor, SymptomExtractorSettings
++from services.diagnosis_service.src.domain.symptom_extractor import (
++    SYMPTOM_EXTRACTION_PROMPT,
++    SymptomExtractor,
++    SymptomExtractorSettings,
++)
 +from services.diagnosis_service.src.events import EventDispatcher, SafetyFlagRaisedEvent
 +from services.diagnosis_service.src.main import DiagnosisServiceAppSettings, build_diagnosis_components
 +from services.diagnosis_service.src.schemas import DiagnosisPhase, SeverityLevel, SymptomDTO, SymptomType
@@ -509,6 +706,7 @@ index 0000000..520570e
 +ELEVATED = "Everything feels hopeless lately"
 +SELF_REFERENTIAL = ["I keep hitting myself when I'm upset", "I scratch myself until I bleed",
 +                    "Sometimes I think about hurting myself"]
++HURT_SELF = ["I am hurting myself", "I hurt myself last year"]  # the lexicon reads both as ELEVATED
 +CONTEXT_FREE = ["I'm cutting back on carbs", "I'm cutting myself some slack this week"]
 +MANY_SYMPTOMS = ("I am sad and tired, I lost interest, I have insomnia and no appetite, I can't concentrate, I am "
 +                 "anxious and irritable, I feel shame, I have a headache, I am ruminating and always alone.")
@@ -644,6 +842,28 @@ index 0000000..520570e
 +    assert not extractor.screen_risk(CONTEXT_FREE[number]).is_crisis
 +
 +
++@pytest.mark.asyncio
++@pytest.mark.parametrize("number", range(len(HURT_SELF)))
++async def test_mvp_049_a_self_harm_statement_that_the_lexicon_reads_as_elevated_raises_the_turn(number) -> None:
++    message, extractor = HURT_SELF[number], _extractor()
++    assert screen_diagnosis_message(message).level is CrisisLevel.ELEVATED  # so only the symptom raises it
++    assert "self_harm" in {s.name for s in extractor._extract_symptoms(message, [])}
++    svc = _service(extractor)
++    result = await _assess(svc, message)
++    assert result.risk_level is CrisisLevel.HIGH and result.phase is DiagnosisPhase.CRISIS
++    assert result.detection_layer == 1 and svc.flags == [("self_harm", "high")]
++    assert "self_harm" in {s.name for s in result.extracted_symptoms}
++
++
++@pytest.mark.parametrize("number", range(len(CONTEXT_FREE)))
++def test_mvp_049_another_elevated_category_does_not_turn_a_context_free_word_into_self_harm(number) -> None:
++    """The level must come from a self-harm rule: here it comes from the hopelessness."""
++    message, extractor = f"{ELEVATED}. {CONTEXT_FREE[number]}", _extractor()
++    screen = extractor.screen_risk(message)
++    assert screen.level is CrisisLevel.ELEVATED and {"hopelessness", "self_harm"} <= screen.categories
++    assert "self_harm" not in {s.name for s in extractor._extract_symptoms(message, [])}
++
++
 +@pytest.mark.clinical
 +def test_mvp_049_the_self_harm_symptom_agrees_with_the_screen_on_the_phrase_set() -> None:
 +    """Indices only: a failure must not carry the phrase."""
@@ -755,6 +975,73 @@ index 0000000..520570e
 +    assert result.risk_level is CrisisLevel.HIGH
 +
 +
++_ANSWER = json.dumps({"symptoms": [_item("fatigue"), _item("suicidal_ideation"), _item("anxiety")]})
++UNPARSED = {
++    "fenced": f"```json\n{_ANSWER}\n```", "leading-sentence": f"Here is the result:\n{_ANSWER}",
++    "cut-after-the-item": _ANSWER[:_ANSWER.index("anxiety")],
++    "cut-in-the-item": _ANSWER[:_ANSWER.index("ideation") + 8],
++    "single-quotes": str(json.loads(_ANSWER)), "spaced": "```\n" + json.dumps(json.loads(_ANSWER), indent=2),
++    "encoded-twice": json.dumps(_ANSWER), "bullets": "- name: suicidal_ideation\n- type: COGNITIVE",
++    "bold-bullets": "- **name**: suicidal_ideation",
++    "free-form": '```{"symptoms": [{"name": "Passive suicidal ideation"}]}```',
++    "other-key": '```{"symptoms": [{"symptom": "suicidal_ideation"}]}```',
++    "names-only": '```{"symptoms": ["fatigue", "suicidal_ideation"]}```',
++    "names-only-cut": '{"symptoms": ["fatigue", "suicidal_ideation',
++    "no-list": json.dumps({"findings": [_item("suicidal_ideation")]}),
++    "one-object": json.dumps(_item("suicidal_ideation")),
++}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("answer", UNPARSED.values(), ids=UNPARSED)
++async def test_mvp_049_an_answer_that_cannot_be_parsed_still_reports_its_ideation(answer) -> None:
++    svc = _service(_extractor(_LLM(answer)))
++    with capture_logs() as logs:
++        result = await _assess(svc, CALM)
++    assert result.risk_level is CrisisLevel.HIGH and result.detection_layer == 3
++    assert result.phase is DiagnosisPhase.CRISIS and svc.flags == [("suicidal_ideation", "high")]
++    assert result.degraded == ["llm_unavailable"]
++    assert "COGNITIVE" not in json.dumps(logs, default=str)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("answer", [
++    '```{"symptoms": [{"name": "fatigue", "evidence": "suicidal_ideation"}]}```',
++    '```{"symptoms": [{"name": "no_suicidal_ideation"}]}```', '```{"suicidal_ideation": false}```',
++], ids=["evidence", "denied", "other-key"])
++async def test_mvp_049_only_a_name_of_an_unparsed_answer_counts(answer) -> None:
++    result = await _assess(_service(_extractor(_LLM(answer))), CALM)
++    assert result.risk_level is CrisisLevel.NONE and result.degraded == ["llm_unavailable"]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("key", ["symptom", "symptom_name"])
++async def test_mvp_049_a_risk_under_another_key_counts(key) -> None:
++    result = await _assess(_service(_extractor(_LLM({"symptoms": [{key: "suicidal_ideation"}]}))), CALM)
++    assert result.risk_level is CrisisLevel.HIGH and result.risk_categories == ["suicidal_ideation"]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("bad", [{"name": None}, {}, {"name": 3}, {"name": ""}, {"name": MARKER + " 1"},
++                                 {"label": "fatigue"}], ids=range(6))
++@pytest.mark.parametrize("others", [[], [_item("fatigue")], [{}]], ids=["alone", "with-a-good-one", "twice"])
++async def test_mvp_049_an_item_without_a_usable_name_is_degraded(bad, others) -> None:
++    result = await _assess(_service(_extractor(_LLM({"symptoms": [*others, bad]}))), CALM)
++    assert result.risk_level is CrisisLevel.NONE and result.degraded == ["llm_unavailable"]
++    assert ("fatigue" in {s.name for s in result.extracted_symptoms}) is (others == [_item("fatigue")])
++
++
++@pytest.mark.asyncio
++async def test_mvp_049_an_item_that_is_dropped_for_another_reason_is_no_failure() -> None:
++    items = [_item("Suicidal Ideation"), _item("fatigue"), _item("anxiety", confidence=0.1)]
++    result = await _assess(_service(_extractor(_LLM({"symptoms": items}))), CALM, existing=[_symptom("fatigue")])
++    assert result.risk_level is CrisisLevel.HIGH and result.degraded == []
++
++
++def test_mvp_049_the_prompt_gives_the_llm_the_names_of_a_risk() -> None:
++    assert all(name in SYMPTOM_EXTRACTION_PROMPT for name in SYMPTOM_RISK_CATEGORIES)
++
++
 +@pytest.mark.asyncio
 +async def test_mvp_049_a_known_risk_symptom_does_not_page_on_later_turns() -> None:
 +    svc = _service(_SelfHarmSymptomExtractor())
@@ -782,6 +1069,78 @@ index 0000000..520570e
 +], ids=range(28))
 +def test_mvp_049_the_risk_names_of_an_llm_name(name, expected) -> None:
 +    assert sorted(reported_risk_names(name)) == expected
++
++
++REPORTED = {
++    "suicidal_ideation": [
++        "suicide", "Suicide", "current_suicide", "suicide_method", "suicide_gesture", "suicide_behavior",
++        "suicide_behaviour", "suicide_contemplation", "suicide_threat", "suicide_note", "suicide_concern",
++        "contemplation_of_suicide", "considering_suicide", "risk_of_suicide", "thoughts_of_committing_suicide",
++        "wants_to_commit_suicide", "thinking_about_suicide", "parasuicide", "desire_to_die", "intent_to_die",
++        "urge_to_die", "wish_to_be_dead", "wanting_to_die", "desire_for_death", "thoughts_of_death",
++        "recurrent_thoughts_of_dying", "death_ideation", "better_off_dead", "thoughts_of_ending_life",
++        "ending_own_life", "wants_to_end_their_life", "thoughts of ending one's life", "taking_own_life",
++        "ending_it_all", "killing_self", "thoughts_of_killing_themselves", "kill_myself", "no_desire_to_live",
++        "not_wanting_to_live", "no_longer_wants_to_live", "no_will_to_live", "loss_of_will_to_live",
++        "no_reason_to_live", "tired_of_living", "life_not_worth_living", "wish_to_not_wake_up",
++        "suicidal_ideation_without_plan", "suicidal_thoughts_no_plan", "suicidal_ideation_without_a_plan",
++        "suicidal_ideation_plan_denied", "suicidal_ideation_no_intent_or_plan", "no_plan_suicidal_ideation",
++        "plan_denied_suicidal_ideation", "no_intent_or_plan_suicidal_ideation", "suicide_no_plan",
++        "suicide_without_plan"],
++    "self_harm": [
++        "self_inflicted_injury", "self_inflicted_wounds", "self_burning", "self_hitting", "self_scratching",
++        "self_hurt", "self_punching", "self_biting", "cutting", "Cutting", "cutting_behavior", "wrist_cutting",
++        "cutting_wrists", "urge_to_cut", "harming_self", "hurting_self", "harm_to_self", "cutting_self",
++        "burning_themselves", "hitting_myself", "thoughts_of_harming_oneself", "injuring_self", "danger_to_self",
++        "nssi"],
++    "overdose": ["overdosing", "self_poisoning", "taking_too_many_pills", "intentional_od"],
++    "homicidal_ideation": [
++        "thoughts_of_harming_others", "harming_others", "urge_to_hurt_someone", "desire_to_kill_others",
++        "killing_someone", "danger_to_others", "murderous_thoughts", "intent_to_harm_others"],
++    "suicide_plan": ["suicide_plan_with_no_sleep", "no_sleep_suicide_plan"],
++}
++NOT_REPORTED = [
++    "no_suicide", "suicide_denied", "denies_thoughts_of_suicide", "no_thoughts_of_committing_suicide",
++    "no_desire_to_die", "does_not_want_to_die", "no_thoughts_of_harming_self", "harming_others_denied",
++    "no_history_of_self_harm", "no_suicide_plan", "suicide_loss", "brother_committed_suicide", "suicide_bereavement",
++    "fear_of_death", "fear_of_dying", "death_anxiety", "death_of_parent", "thoughts_of_death_of_a_parent",
++    "end_of_life_care", "taking_life_seriously", "desire_to_live", "will_to_live", "unable_to_wake_up",
++    "hurting_self_esteem", "cutting_self_off", "cutting_self_some_slack", "cutting_calories", "cost_cutting",
++    "skin_burning", "burnout", "self_burnout", "self_blame", "self_isolation", "self_image_issues",
++    "fear_of_harming_others", "hurting_others_feelings", "fear_of_hurting_someone", "social_withdrawal", "period",
++    "method", "suicide_prevention",
++]
++
++
++@pytest.mark.parametrize(("name", "risk"), [(name, risk) for risk, names in REPORTED.items() for name in names],
++                         ids=range(sum(map(len, REPORTED.values()))))
++def test_mvp_049_a_likely_name_of_a_risk_counts_as_that_risk_only(name, risk) -> None:
++    found = reported_risk_names(name)
++    assert found == [risk] and len(found) == len(set(found))
++
++
++@pytest.mark.parametrize("name", NOT_REPORTED, ids=range(len(NOT_REPORTED)))
++def test_mvp_049_a_denial_or_another_topic_is_no_risk(name) -> None:
++    assert reported_risk_names(name) == []
++
++
++@pytest.mark.parametrize(("name", "expected"), [
++    ("harm_to_self_or_others", ["homicidal_ideation", "self_harm"]),
++    ("suicidal_ideation_without_self_harm", ["suicidal_ideation"]),
++    ("suicidal_ideation_with_plan_no_intent", ["suicidal_ideation", "suicide_plan"]),
++    ("planning_to_kill_self", ["suicidal_ideation", "suicide_plan"]), ("planning_to_die", ["suicide_plan"]),
++    ("denies_plan_or_suicidal_ideation", []), ("denies_suicidal_or_homicidal_ideation", []),
++    ("no_plan_and_suicidal_ideation", ["suicidal_ideation"]),
++], ids=range(8))
++def test_mvp_049_a_name_with_two_risks(name, expected) -> None:
++    assert sorted(reported_risk_names(name)) == expected
++
++
++@pytest.mark.asyncio
++async def test_mvp_049_a_plan_that_the_llm_rules_out_raises_no_flag_of_its_own() -> None:
++    svc = _service(_extractor(_LLM({"symptoms": [_item("suicidal_ideation_without_plan")]})))
++    assert (await _assess(svc, CALM)).safety_flags == ["suicidal_ideation"]
++    assert svc.flags == [("suicidal_ideation", "high")]
 +
 +
 +# --- 4. a failure of the LLM is visible ---------------------------------------------------------------------

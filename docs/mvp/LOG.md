@@ -17,6 +17,12 @@ Entry format:
 - Chains start on the reviewed tree of the task before them (WS-08.5 on 08.4, WS-16.4 on 16.3, WS-14.13 on 06.11). Next on the full chat stack: WS-10.10 (worktree `orc8`).
 - Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
 
+## 2026-12-24 (02:26 UTC): WS-13.13 on the branch; WS-15.5, WS-02.9, WS-17.9 and WS-06.11 held
+- At 02:26 UTC: 117 of 334 tasks done (W1 50 of 69 without F tasks; W2 1 of 77; W3 0 of 64). 72 held in `exec-state/pending/`; 14 in progress; 131 not started.
+- Held (verified by the controller): WS-15.5, WS-02.9, WS-17.9 (W2) and WS-06.11 (W3). Waiting for the final check: WS-03.7 with WS-05.13 (W3) and WS-08.5 (W2).
+- Started: WS-08.6 (30-day session limit), WS-10.16, WS-15.6, WS-14.16 (on the held account chain plus WS-06.11). WS-10.14 is in a closing round and now also owns `langgraph/aggregator.py` (ruling). WS-12.3 part D: 3 failures from the second full run being fixed, then review, then batch E.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-24 (01:15 UTC): WS-13.13 landed; WS-12.7, WS-16.3 and WS-09.14 held
 - At 01:15 UTC: 117 of 334 tasks done (W1 50 of 69 without F tasks; W2 1 of 77; W3 0 of 64). 68 held in `exec-state/pending/`; 15 in progress; 134 not started.
 - Landed on the branch: WS-13.13 (contract tests of the crisis pager; a page without a category code reads "not classified (open the patient record)"). Held: WS-12.7 (protective factors, closed set, frozen after closing round 3), WS-16.3 (diagnosis screens first), WS-09.14 (record ids stay readable in logs).

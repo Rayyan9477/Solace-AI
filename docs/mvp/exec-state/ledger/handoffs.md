@@ -744,3 +744,30 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-16.3) WS-16.13: the tombstone for erased users must cover other workers, and /session/start and /session/end calls that write after the deletes.
 - [x] (from WS-09.14) Tick the two '(from WS-09.13) WS-09.14' lines in handoffs.md (UUID rule reaches keys; per-name key counters kept).
 - [x] (from WS-09.14) Tick the two '(from WS-09.13) WS-09.14' lines in handoffs.md (same as in the first round). Nothing new.
+- [ ] (from WS-15.5) WS-06.F3: use the shared retrier in therapy's publish_crisis_event (services/therapy_service/src/events.py).
+- [ ] (from WS-15.5) WS-05.10: the therapy producer verification exists (test_mvp_357_event_contracts.py); do not list this pair in tests/contracts/expected_failures.yaml. That file does not exist yet, so nothing was removed.
+- [ ] (from WS-15.5) WS-11.9: TherapyResponse carries risk_level, risk_categories and degraded; conversation_history may only hold the roles user and assistant.
+- [ ] (from WS-15.5) WS-16.3: use the same role rule (user and assistant only), so that both services agree.
+- [ ] (from WS-15.5) WS-15.6: the degraded list already exists when _handle_crisis starts; add session_store_unavailable to it. A session store that raises still ends in a 500, but the page is sent before that.
+- [ ] (from WS-15.5) Closed here: the WS-09.6 hand-off (role: system), therapy half, and the WS-15.4 hand-off (three response fields).
+- [ ] (from WS-06.11) X-06 (legal review): a crisis page kept at the erasure holds the user id and category codes until it is sent and the erasure is repeated, or until the purge.
+- [ ] (from WS-06.11) WS-14.F3 / WS-14.13: repeat erase_user_events. EventPlaneNotStartedError and store errors come out of it, so treat them as 'try again'.
+- [ ] (from WS-06.11) WS-06.12: the same store files changed (postgres_stores.py, publisher.py, dead_letter.py); the payload path is untouched.
+- [ ] (from WS-06.11) WS-18.13: its second commit can now call erase_user_events for user.deleted.
+- [ ] (from WS-06.11) WS-05.14: UserErasureCompletedKafkaEvent is registered in EVENT_REGISTRY (topic solace.users).
+- [ ] (from WS-06.11) Safety and notification owners: decide whether an unsent HIGH or CRITICAL safety.assessment.completed must also outlive an erasure; the type set is CRISIS_PAGE_EVENT_TYPES in src/solace_events/retention.py.
+- [ ] (from WS-06.11) X-06 (legal review), corrected: an unresolved crisis-page dead letter is kept with its whole payload. A parked one has no end date until a person resolves it; it then goes at the next repeated erasure, or 30 days later.
+- [ ] (from WS-06.11) WS-14.F3 / WS-14.13: repeat `erase_user_events` together with the erasure of the service's own stores, because a handler can still run with an event of the user during or after the erasure.
+- [ ] (from WS-06.11) Next task that edits src/solace_events/reaper.py: treat `DeadLetterGoneError` as settled, with an INFO line instead of `dlq_redrive_failed`.
+- [ ] (from WS-06.11) X-06 (legal review): use the table in the report's Hand-offs section; it replaces the earlier text. If the repeated erasure does not run, a payload with the user id is held for 30 days after the redrive. A parked dead letter, and a FAILED row without a dead letter, have no end date until a person acts.
+- [ ] (from WS-02.9) Tick docs/mvp/exec-state/ledger/handoffs.md:78 (get_pool DatabaseError embedding driver text): closed by this task.
+- [ ] (from WS-02.9) Tick handoffs.md:78 (carried over from the first round; no new hand-offs).
+- [ ] (from WS-10.14, blocking) WS-11.8: bound a whole agent node at 10 s, and test that a progress update with a hung therapy service still gets the chat or the emotion reply.
+- [ ] (from WS-10.14) WS-11.9: write active_treatment = None when the therapy session ends or is gone.
+- [ ] (from WS-17.9) Closed: the WS-17.9 hand-offs from WS-17.6, WS-17.7 and WS-17.8. For WS-17.F1 nothing was needed, because /context does not read Redis.
+- [ ] (from WS-17.9) W172-REP-1: the WS-17.9 part is done; WS-17.11 remains, so do not tick the whole line.
+- [ ] (from WS-17.9) WS-17.15: when a summary gets its crisis mark, decide whether a marked summary is left out of the context.
+- [ ] (from WS-17.9) WS-11 (chat path) and WS-16.F2: never run a crisis screen or keyword match over assembled_context. It now holds crisis category codes, so every later turn would look like a crisis. Nothing in the orchestrator does so today, by reading the code.
+- [ ] (from WS-17.9) Owner of the crisis_screen_failed alert: records that could not be screened have to be screened again, because the crisis history leaves them out.
+- [ ] (from WS-17.9) WS-17.12 or the owner of the chat path: decide who may send role 'assistant' or 'system' to /session/message.
+- [ ] (from WS-17.9) A future consumer of previous_session_summary from /session/start must put it on one line before it goes into a prompt.

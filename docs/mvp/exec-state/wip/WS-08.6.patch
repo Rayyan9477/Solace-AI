@@ -1,0 +1,1928 @@
+diff --git a/services/user-service/src/api_auth.py b/services/user-service/src/api_auth.py
+index 5df00ff..7877048 100644
+--- a/services/user-service/src/api_auth.py
++++ b/services/user-service/src/api_auth.py
+@@ -14,8 +14,9 @@ Architecture Layer: Presentation
+ from __future__ import annotations
+ 
+ import time
++from datetime import timedelta
+ from typing import Annotated, Any
+-from uuid import UUID
++from uuid import UUID, uuid4
+ 
+ from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request, status
+ from fastapi.exceptions import RequestValidationError
+@@ -37,13 +38,14 @@ from .infrastructure.jwt_service import (
+ )
+ from .infrastructure.password_service import PasswordService
+ from .infrastructure.repository import UserRepository
+-from .auth import SessionManager, SessionRevoker
++from .auth import REFRESH_GRACE_SECONDS, RefreshRotationStore, SessionManager, SessionRevoker
+ from .api_deps import (
+     TokenResponse,
+     UserResponse,
+     get_current_user,
+     get_jwt_service,
+     get_password_service,
++    get_rotation_store,
+     get_session_manager,
+     get_session_revoker,
+     get_user_repository,
+@@ -112,6 +114,42 @@ def _session_expired() -> HTTPException:
+     )
+ 
+ 
++def _invalid_token() -> HTTPException:
++    """The answer to a refresh token that lacks a claim every token of today has."""
++    return HTTPException(
++        status_code=status.HTTP_401_UNAUTHORIZED,
++        detail={"code": "INVALID_TOKEN", "message": "Invalid token"},
++    )
++
++
++async def _refuse_reused_token(session_revoker: SessionRevoker, session_id: UUID, user_id: UUID) -> HTTPException:
++    """End the one session of a refresh token that was used up, its access tokens too, and return the answer.
++
++    Somebody else may hold the token, or its child. If the session cannot be ended the answer is a 503, whose log line
++    names the user, whose session, the thief's too, is still open. The same token, sent again, finishes it.
++    """
++    with identity_backend_or_503("refresh", user_id=user_id, event="refresh_family_revoke_failed"):
++        await session_revoker.revoke_session(session_id, reason="refresh_reuse")
++    logger.warning("refresh_token_reuse_detected_family_revoked", user_id=str(user_id), session_id=str(session_id))
++    return HTTPException(
++        status_code=status.HTTP_401_UNAUTHORIZED,
++        detail={"code": "REFRESH_REUSED", "message": "This session was ended for your safety. Please log in again."},
++    )
++
++
++async def _finish_ended_session(session_revoker: SessionRevoker, session_id: UUID, user_id: UUID) -> None:
++    """Stop the access tokens of a session that is no longer live, and drop its record if one is left.
++
++    It may have ended half way: a revocation that failed after the record was deleted, or the absolute limit. Best
++    effort: the refresh is refused either way.
++    """
++    try:
++        await session_revoker.revoke_session(session_id, reason="session_ended")
++    except IdentityBackendUnavailable as e:
++        logger.error("ended_session_revoke_failed", user_id=str(user_id), session_id=str(session_id),
++                     error_type=e.error_type)
++
++
+ async def _changed_since_verified(user_repository: UserRepository, user_id: UUID, password_hash: str) -> bool:
+     """Whether the account was locked, stopped or deleted, or got another password than ``password_hash``, since the
+     login checked it; if the store fails, assume so."""
+@@ -458,6 +496,7 @@ async def login(
+         role=user.role.value,
+         session_id=session.session_id,
+         amr=("pwd",),
++        not_after=session_manager.ends_at(session),
+     )
+ 
+     # Increment stats
+@@ -484,6 +523,7 @@ async def refresh_token(
+     jwt_service: JWTService = Depends(get_jwt_service),
+     session_manager: SessionManager = Depends(get_session_manager),
+     session_revoker: SessionRevoker = Depends(get_session_revoker),
++    rotation_store: RefreshRotationStore = Depends(get_rotation_store),
+     user_repository: UserRepository = Depends(get_user_repository),
+ ) -> TokenResponse:
+     """
+@@ -494,7 +534,12 @@ async def refresh_token(
+     (MVP-212). The new pair keeps the session and the sign-in method.
+ 
+     The account is read again, and the new pair carries its address and role of now. An account that is not usable any
+-    more loses the session (MVP-330). A successful refresh gives the session its full time again (MVP-214).
++    more loses the session (MVP-330). A successful refresh gives the session its full time again, but never past the
++    absolute limit counted from the sign-in (MVP-214).
++
++    A refresh token is used up last, once nothing else can refuse it (MVP-224). The same token again within
++    ``REFRESH_GRACE_SECONDS`` is a client that lost the answer: it gets the same child again. Later it is a reuse, which
++    ends this session, and only this one.
+     """
+     try:
+         # Verify refresh token and get payload
+@@ -514,42 +559,29 @@ async def refresh_token(
+             detail={"code": "INVALID_TOKEN_TYPE", "message": "A refresh token is required"},
+         ) from None
+     except TokenRevokedError as e:
+-        # P2-2 refresh-token reuse detection: verify_token raises this error
+-        # only AFTER the signature + type checks pass, so here a
+-        # genuinely-signed refresh token whose JTI was already consumed by a prior rotation
+-        # is being REPLAYED. Treat it as a stolen-token signal and revoke the whole family
+-        # (all of the user's sessions, with their access tokens). A forged/garbage token fails signature first and
+-        # raises a different error, so this cannot be abused to revoke a victim's
+-        # sessions with an unsigned token bearing their id.
+-        # If the revocation fails, the error line names the user, whose sessions, the thief's included, are still open.
+-        # The same token, sent again, comes back here and finishes it.
++        # The token itself was revoked, yet somebody still uses it: a reuse as well. verify_token raises this only after
++        # the signature and the type, so the claims are genuine and nobody can end another user's session with it.
+         claims = jwt_service.decode_token_unsafe(request_data.refresh_token) or {}
+-        uid = claims.get("user_id")
+-        if uid:
+-            try:
+-                await session_revoker.revoke_all(UUID(uid), reason="refresh_token_reuse")
+-                logger.warning("refresh_token_reuse_detected_family_revoked", user_id=uid)
+-            except IdentityBackendUnavailable as revoke_err:
+-                logger.error("refresh_family_revoke_failed", user_id=uid, error_type=revoke_err.error_type)
+-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=token_error_message(e))
++        if not claims.get("sid"):
++            raise _invalid_token() from e
++        raise await _refuse_reused_token(session_revoker, UUID(claims["sid"]), UUID(claims["user_id"])) from e
+     except TokenInvalidError as e:
+         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=token_error_message(e))
+ 
+     session_id = payload.session_id
+-    if session_id is None:
+-        # Minted before MVP-212: no logout could end what it would mint.
+-        logger.warning("token_refresh_denied_no_session_claim", user_id=str(payload.user_id))
+-        raise HTTPException(
+-            status_code=status.HTTP_401_UNAUTHORIZED,
+-            detail={"code": "INVALID_TOKEN", "message": "Invalid token"},
+-        )
++    if session_id is None or not payload.jti or payload.expires_at is None:
++        # Without a session (minted before MVP-212) no logout could end what it would mint; without an id or an expiry
++        # its use could not be remembered.
++        logger.warning("token_refresh_denied_missing_claim", user_id=str(payload.user_id))
++        raise _invalid_token()
+ 
+     try:
+         with identity_backend_or_503("refresh", user_id=payload.user_id):
+             with identity_backend("session_check"):
+-                live = await session_manager.validate_session(session_id)
+-            if not live:
++                session = await session_manager.get_session(session_id)
++            if session is None:
+                 logger.warning("token_refresh_denied_session_ended", user_id=str(payload.user_id))
++                await _finish_ended_session(session_revoker, session_id, payload.user_id)
+                 raise _session_expired()
+ 
+             # The token's own claims are no fallback: they can be as old as the refresh token's lifetime.
+@@ -571,13 +603,21 @@ async def refresh_token(
+                 logger.warning("token_refresh_denied_session_ended", user_id=str(payload.user_id))
+                 raise _session_expired()
+ 
+-            # P2-2 rotation (revoke-old-then-issue): blacklist the CONSUMED refresh token's JTI
+-            # so a replay of THIS token is rejected on the next call (and triggers the family
+-            # revoke above), then mint a fresh access + refresh pair.
+-            await jwt_service.revoke_token(request_data.refresh_token)
+-    except TokenInvalidError as e:
++            # This token can be the first of two copies: a retry mints the second up to one grace later. The use is
++            # remembered until that one is dead too; the second grace covers a slow request. No copy outlives the session.
++            ends_at = session_manager.ends_at(session)
++            with identity_backend("refresh_rotation"):
++                outcome = await rotation_store.consume(
++                    payload.jti,
++                    expires_at=min(payload.expires_at + timedelta(seconds=2 * REFRESH_GRACE_SECONDS), ends_at),
++                    child_jti=str(uuid4()),
++                )
++    except TokenExpiredError as e:
+         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=token_error_message(e))
+ 
++    if outcome.kind == "reuse":
++        raise await _refuse_reused_token(session_revoker, session_id, payload.user_id)
++
+     # Generate new token pair
+     token_pair = jwt_service.generate_token_pair(
+         user_id=user.user_id,
+@@ -586,12 +626,14 @@ async def refresh_token(
+         session_id=session_id,
+         amr=payload.amr,
+         mfa=payload.mfa,
++        refresh_jti=outcome.child_jti,
++        not_after=ends_at,
+     )
+ 
+     # Increment stats
+     request.app.state.service.increment_stat("token_refreshes")
+ 
+-    logger.info("token_refreshed", user_id=str(payload.user_id))
++    logger.info("token_refreshed", user_id=str(payload.user_id), rotation=outcome.kind)
+ 
+     return TokenResponse(
+         access_token=token_pair.access_token,
+diff --git a/services/user-service/src/api_deps.py b/services/user-service/src/api_deps.py
+index c3ec4e7..8e4cf11 100644
+--- a/services/user-service/src/api_deps.py
++++ b/services/user-service/src/api_deps.py
+@@ -36,7 +36,7 @@ from .infrastructure.jwt_service import (
+ )
+ from .infrastructure.password_service import PasswordService
+ from .infrastructure.repository import UserRepository
+-from .auth import SessionManager, SessionRevoker
++from .auth import RefreshRotationStore, SessionManager, SessionRevoker
+ 
+ logger = structlog.get_logger(__name__)
+ 
+@@ -78,12 +78,16 @@ def token_error_message(error: JWTError) -> str:
+ @contextmanager
+ def identity_backend_or_503(
+     operation: str, *, message: str = "Sign-in service is unavailable, try again later", user_id: UUID | None = None,
++    event: str = "identity_backend_unavailable",
+ ) -> Iterator[None]:
+-    """Answer a failed revocation or session store with 503 IDENTITY_BACKEND_UNAVAILABLE (D-26: fail closed)."""
++    """Answer a failed revocation or session store with 503 IDENTITY_BACKEND_UNAVAILABLE (D-26: fail closed).
++
++    ``event`` names the ERROR line, for a failure that needs its own.
++    """
+     try:
+         yield
+     except IdentityBackendUnavailable as e:
+-        logger.error("identity_backend_unavailable", operation=operation, step=e.operation, error_type=e.error_type,
++        logger.error(event, operation=operation, step=e.operation, error_type=e.error_type,
+                      user_id=str(user_id) if user_id else None)
+         raise HTTPException(
+             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+@@ -160,6 +164,17 @@ def get_session_revoker(request: Request) -> SessionRevoker:
+     return state.session_revoker
+ 
+ 
++def get_rotation_store(request: Request) -> RefreshRotationStore:
++    """Get refresh rotation store from app state. Without one no refresh token may be used: it could be a used one."""
++    state = request.app.state.service
++    if not state.rotation_store:
++        raise HTTPException(
++            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
++            detail="Refresh rotation store not available",
++        )
++    return state.rotation_store
++
++
+ async def get_current_user(
+     request: Request,
+     authorization: Annotated[str | None, Header()] = None,
+diff --git a/services/user-service/src/auth.py b/services/user-service/src/auth.py
+index 60795ec..327668d 100644
+--- a/services/user-service/src/auth.py
++++ b/services/user-service/src/auth.py
+@@ -10,9 +10,12 @@ Principles: Single Responsibility, Separation of Concerns
+ from __future__ import annotations
+ 
+ import asyncio
++import math
++import time
++from collections.abc import Callable
+ from dataclasses import dataclass, field
+ from datetime import datetime, timezone, timedelta
+-from typing import Any
++from typing import Any, Literal, Protocol
+ from uuid import UUID, uuid4
+ 
+ import os
+@@ -25,7 +28,7 @@ from solace_security.production_guards import is_strict_environment
+ 
+ from .domain.entities import User
+ from .domain.value_objects import UserRole
+-from .infrastructure.jwt_service import TokenBlacklist, identity_backend
++from .infrastructure.jwt_service import TokenBlacklist, TokenExpiredError, identity_backend
+ 
+ logger = structlog.get_logger(__name__)
+ 
+@@ -59,6 +62,12 @@ class SessionConfig(BaseSettings):
+         le=1440,
+         description="Session inactivity timeout in minutes",
+     )
++    session_max_age_days: int = Field(
++        default=30,
++        ge=1,
++        le=365,
++        description="Days after sign-in when a session ends, however active it is",
++    )
+     max_sessions_per_user: int = Field(
+         default=5,
+         ge=1,
+@@ -121,6 +130,10 @@ class UserSession(BaseModel):
+     )
+     is_active: bool = Field(default=True, description="Session active status")
+ 
++    def ends_at(self, max_age_days: int) -> datetime:
++        """The absolute limit, counted from the sign-in. No activity moves it."""
++        return self.created_at + timedelta(days=max_age_days)
++
+     def update_activity(self) -> None:
+         """Update last activity timestamp."""
+         self.last_activity = datetime.now(timezone.utc)
+@@ -210,6 +223,17 @@ class SessionManager:
+             "sessions_expired": 0,
+         }
+ 
++    def ends_at(self, session: UserSession) -> datetime:
++        """When the session ends at the latest; nothing that keeps it usable may live longer."""
++        return session.ends_at(self._config.session_max_age_days)
++
++    def _is_expired(self, session: UserSession) -> bool:
++        """Whether the session ended, was inactive for too long or reached its absolute limit."""
++        return (
++            session.is_expired(self._config.session_timeout_minutes)
++            or datetime.now(timezone.utc) >= self.ends_at(session)
++        )
++
+     async def create_session(
+         self,
+         user: User,
+@@ -237,7 +261,7 @@ class SessionManager:
+             # that is older but still in use.
+             user_session_ids = [
+                 sid for sid in self._user_sessions.get(user.user_id, [])
+-                if not self._sessions[sid].is_expired(self._config.session_timeout_minutes)
++                if not self._is_expired(self._sessions[sid])
+             ]
+             self._user_sessions[user.user_id] = user_session_ids
+             while len(user_session_ids) >= self._config.max_sessions_per_user:
+@@ -281,7 +305,7 @@ class SessionManager:
+         """
+         session = self._sessions.get(session_id)
+         if session and session.is_active:
+-            if session.is_expired(self._config.session_timeout_minutes):
++            if self._is_expired(session):
+                 await self.revoke_session(session_id)
+                 return None
+             return session
+@@ -341,7 +365,7 @@ class SessionManager:
+             if session:
+                 if not session.is_active:
+                     continue
+-                if session.is_expired(self._config.session_timeout_minutes):
++                if self._is_expired(session):
+                     continue
+                 sessions.append(session)
+         return sessions
+@@ -425,9 +449,7 @@ class SessionManager:
+         async with self._lock:
+             expired = []
+             for session_id, session in self._sessions.items():
+-                if session.is_active and session.is_expired(
+-                    self._config.session_timeout_minutes
+-                ):
++                if session.is_active and self._is_expired(session):
+                     session.deactivate()
+                     expired.append(session_id)
+ 
+@@ -442,7 +464,7 @@ class SessionManager:
+         """Get session manager statistics."""
+         active_count = sum(
+             1 for s in self._sessions.values()
+-            if s.is_active and not s.is_expired(self._config.session_timeout_minutes)
++            if s.is_active and not self._is_expired(s)
+         )
+         return {
+             "active_sessions": active_count,
+@@ -462,6 +484,9 @@ class RedisSessionManager:
+     dead, so that ending every session reaches that token too: in the sorted set ``user_sessions:<uid>`` (score:
+     creation time), or, once it was revoked on its own, pushed out by the session limit, or found timed out at a later
+     login, in ``ended_sessions:<uid>`` (score: that moment). Only live sessions count towards the limit.
++
++    A record never outlives the absolute limit of its session. The two sets may: they belong to the user, not to one
++    session, and they only help to end sessions.
+     """
+ 
+     def __init__(self, redis_client: Any, config: SessionConfig | None = None) -> None:
+@@ -489,6 +514,15 @@ class RedisSessionManager:
+     def _ended_key(self, user_id: UUID) -> str:
+         return f"{self._ended_prefix}{user_id}"
+ 
++    def ends_at(self, session: UserSession) -> datetime:
++        """When the session ends at the latest; nothing that keeps it usable may live longer."""
++        return session.ends_at(self._config.session_max_age_days)
++
++    def _seconds_left(self, session: UserSession) -> int:
++        """The full life of the session's record from now on, cut at the absolute limit; 0 or less once it is over."""
++        left = (self.ends_at(session) - datetime.now(timezone.utc)).total_seconds()
++        return min(self._record_ttl, math.floor(left))
++
+     async def create_session(
+         self,
+         user: Any,
+@@ -504,7 +538,7 @@ class RedisSessionManager:
+         )
+         user_key = self._user_key(user.user_id)
+         async with self._redis.pipeline(transaction=True) as pipe:
+-            pipe.set(self._session_key(session.session_id), session.model_dump_json(), ex=self._record_ttl)
++            pipe.set(self._session_key(session.session_id), session.model_dump_json(), ex=self._seconds_left(session))
+             pipe.zadd(user_key, {str(session.session_id): session.created_at.timestamp()})
+             pipe.expire(user_key, self._index_ttl)
+             await pipe.execute()
+@@ -544,12 +578,13 @@ class RedisSessionManager:
+         pipe.zremrangebyscore(ended_key, "-inf", now - self._token_life)
+         pipe.expire(ended_key, self._token_life)
+ 
+-    async def get_session(self, session_id: UUID) -> UserSession | None:
++    async def _read_record(self, session_id: UUID) -> UserSession | None:
+         data = await self._redis.get(self._session_key(session_id))
+-        if not data:
+-            return None
+-        session = UserSession.model_validate_json(data)
+-        if not session.is_active:
++        return UserSession.model_validate_json(data) if data else None
++
++    async def get_session(self, session_id: UUID) -> UserSession | None:
++        session = await self._read_record(session_id)
++        if session is None or not session.is_active or self._seconds_left(session) <= 0:
+             return None
+         return session
+ 
+@@ -563,10 +598,13 @@ class RedisSessionManager:
+         if session is None:
+             return False
+         session.update_activity()
++        seconds_left = self._seconds_left(session)
++        if seconds_left <= 0:
++            return False
+         user_key = self._user_key(session.user_id)
+         async with self._redis.pipeline(transaction=True) as pipe:
+             # xx: a session that was ended since the read must not come back.
+-            pipe.set(self._session_key(session_id), session.model_dump_json(), ex=self._record_ttl, xx=True)
++            pipe.set(self._session_key(session_id), session.model_dump_json(), ex=seconds_left, xx=True)
+             pipe.expire(user_key, self._index_ttl)
+             updated, _ = await pipe.execute()
+         return bool(updated)
+@@ -589,8 +627,8 @@ class RedisSessionManager:
+         return sessions
+ 
+     async def revoke_session(self, session_id: UUID) -> bool:
+-        session = await self.get_session(session_id)
+-        if not session:
++        session = await self._read_record(session_id)  # also one that is past its limit
++        if session is None:
+             return False
+         async with self._redis.pipeline(transaction=True) as pipe:
+             self._queue_end(pipe, session.user_id, [session_id], now=datetime.now(timezone.utc).timestamp())
+@@ -673,6 +711,104 @@ class SessionRevoker:
+         return datetime.now(timezone.utc) + self._revoked_for
+ 
+ 
++# --- Refresh Rotation ---
++
++
++# A client that lost the answer to a refresh repeats it. For this long the same token gets the same child again.
++REFRESH_GRACE_SECONDS = 30
++
++# KEYS[1]: refresh_rot:<jti>. ARGV: child jti, TTL in seconds, grace in milliseconds. One script, so that of any number
++# of parallel calls exactly one rotates; Redis TIME, so that all instances share one clock.
++ROTATE_LUA = """
++local t = redis.call('TIME')
++local now_ms = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
++local v = redis.call('GET', KEYS[1])
++if not v then
++  redis.call('SET', KEYS[1], ARGV[1] .. '|' .. now_ms, 'EX', tonumber(ARGV[2]))
++  return {'rotate', ARGV[1]}
++end
++local sep = string.find(v, '|', 1, true)
++local child, first_ms = string.sub(v, 1, sep - 1), tonumber(string.sub(v, sep + 1))
++if now_ms - first_ms <= tonumber(ARGV[3]) then return {'grace', child} end
++return {'reuse', child}
++"""
++
++
++@dataclass(frozen=True)
++class RotationOutcome:
++    """What the use of a refresh token is, and the id of the one refresh token that replaces it.
++
++    ``rotate``: its first use. ``grace``: a repeat of that use; the same child is minted again, so the family never
++    forks. ``reuse``: a use after the grace, so somebody else may hold the token.
++    """
++
++    kind: Literal["rotate", "grace", "reuse"]
++    child_jti: str
++
++
++class RefreshRotationStore(Protocol):
++    """Remembers which refresh tokens were used, by token id only (MVP-224)."""
++
++    async def consume(self, jti: str, *, expires_at: datetime, child_jti: str) -> RotationOutcome:
++        """Use the token once, atomically. ``child_jti`` becomes its child if this is the first use.
++
++        The use is remembered until ``expires_at``; a time that is past raises ``TokenExpiredError``.
++        """
++        ...
++
++
++def _whole_seconds_until(expires_at: datetime) -> int:
++    """Rounded up: an entry that ended before its token would let the token be used a second time."""
++    seconds = math.ceil((expires_at - datetime.now(timezone.utc)).total_seconds())
++    if seconds <= 0:
++        raise TokenExpiredError("Token has expired")
++    return seconds
++
++
++class InMemoryRefreshRotationStore:
++    """One process only: development and tests."""
++
++    def __init__(self, *, grace_seconds: int = REFRESH_GRACE_SECONDS, clock: Callable[[], float] = time.monotonic) -> None:
++        self._grace_seconds = grace_seconds
++        self._clock = clock
++        self._lock = asyncio.Lock()
++        self._entries: dict[str, tuple[str, float, float]] = {}  # jti: child jti, first use, end
++
++    async def consume(self, jti: str, *, expires_at: datetime, child_jti: str) -> RotationOutcome:
++        kept_for = _whole_seconds_until(expires_at)
++        async with self._lock:
++            now = self._clock()
++            self._entries = {key: entry for key, entry in self._entries.items() if entry[2] > now}
++            if jti not in self._entries:
++                self._entries[jti] = (child_jti, now, now + kept_for)
++                return RotationOutcome("rotate", child_jti)
++            child, first_use, _ = self._entries[jti]
++            return RotationOutcome("grace" if now - first_use <= self._grace_seconds else "reuse", child)
++
++
++class RedisRefreshRotationStore:
++    """All instances: ``refresh_rot:<jti>`` holds ``<child jti>|<first use in ms>``.
++
++    There is no fallback without Lua: a read followed by a write would let two parallel refreshes fork the family.
++    """
++
++    def __init__(
++        self, redis_client: Any, *, grace_seconds: int = REFRESH_GRACE_SECONDS, key_prefix: str = "refresh_rot:",
++    ) -> None:
++        self._redis = redis_client
++        self._grace_seconds = grace_seconds
++        self._prefix = key_prefix
++
++    async def consume(self, jti: str, *, expires_at: datetime, child_jti: str) -> RotationOutcome:
++        answer = await self._redis.eval(
++            ROTATE_LUA, 1, f"{self._prefix}{jti}", child_jti, _whole_seconds_until(expires_at), self._grace_seconds * 1000,
++        )
++        kind, child = (part.decode() if isinstance(part, bytes) else part for part in answer)
++        if kind not in ("rotate", "grace", "reuse"):
++            raise ValueError("Unknown answer of the rotation script")
++        return RotationOutcome(kind, child)
++
++
+ # --- Authentication Service ---
+ 
+ 
+@@ -762,6 +898,7 @@ class AuthenticationService:
+                 email=user.email,
+                 role=user.role.value,
+                 session_id=session.session_id,
++                not_after=self._session_manager.ends_at(session),
+             )
+             access_token = token_pair.access_token
+             refresh_token = token_pair.refresh_token
+@@ -812,12 +949,15 @@ class AuthenticationService:
+             )
+ 
+             # Validate session if session_id present
++            session = None
+             if payload.session_id:
+                 session_valid = await self._session_manager.validate_session(
+                     payload.session_id
+                 )
+                 # Updating the activity fails if the session ended since the check
+-                if not session_valid or not await self._session_manager.update_activity(payload.session_id):
++                if session_valid and await self._session_manager.update_activity(payload.session_id):
++                    session = await self._session_manager.get_session(payload.session_id)
++                if session is None:
+                     return TokenRefreshResult(
+                         error="Session expired",
+                         error_code="SESSION_EXPIRED",
+@@ -831,6 +971,7 @@ class AuthenticationService:
+                 session_id=payload.session_id,
+                 amr=payload.amr,
+                 mfa=payload.mfa,
++                not_after=self._session_manager.ends_at(session) if session else payload.expires_at,
+             )
+ 
+             logger.info(
+diff --git a/services/user-service/src/config.py b/services/user-service/src/config.py
+index b53aee8..7797dd8 100644
+--- a/services/user-service/src/config.py
++++ b/services/user-service/src/config.py
+@@ -148,6 +148,7 @@ class ServiceConfig(BaseSettings):
+         USER_SERVICE_ENABLE_AUDIT: Enable audit logging (default: true)
+         USER_SERVICE_EMAIL_VERIFICATION_EXPIRY_HOURS: Email verification expiry (default: 24)
+         USER_SERVICE_SESSION_TIMEOUT_MINUTES: Session timeout (default: 60)
++        USER_SERVICE_SESSION_MAX_AGE_DAYS: Days after sign-in when a session ends, however active (default: 30)
+     """
+ 
+     name: str = Field(default="user-service", description="Service name")
+@@ -163,6 +164,7 @@ class ServiceConfig(BaseSettings):
+ 
+     email_verification_expiry_hours: int = Field(default=24, ge=1, le=168, description="Email verification expiry")
+     session_timeout_minutes: int = Field(default=60, ge=5, le=1440, description="Session timeout in minutes")
++    session_max_age_days: int = Field(default=30, ge=1, le=365, description="Absolute session limit from sign-in in days")
+ 
+     # CORS configuration
+     cors: CORSConfig = Field(default_factory=CORSConfig)
+diff --git a/services/user-service/src/identity_wiring.py b/services/user-service/src/identity_wiring.py
+index 06dbf48..0b69870 100644
+--- a/services/user-service/src/identity_wiring.py
++++ b/services/user-service/src/identity_wiring.py
+@@ -2,8 +2,9 @@
+ Solace-AI User Service - identity composition.
+ 
+ Builds the identity half of the user service on the IF-01 runtime: the JWT key manager and
+-token blacklist, the password service, the session manager, the authentication service and the
+-Google OAuth state store. Every Redis-backed store uses the runtime's one Redis client
++token blacklist, the password service, the session manager, the refresh rotation store, the
++authentication service and the Google OAuth state store. Every Redis-backed store uses the
++runtime's one Redis client
+ (``runtime.redis``). Split verbatim out of ``main.build_user_service_state`` (WS-14.3).
+ 
+ ``start_identity`` fills ``app.state.service`` (the ``ServiceState`` that ``main`` created) and
+@@ -25,7 +26,10 @@ from .infrastructure.jwt_service import InMemoryTokenBlacklist, JWTConfig, JWTSe
+ from .infrastructure.password_service import PasswordService, PasswordConfig
+ from .auth import (
+     AuthenticationService,
++    InMemoryRefreshRotationStore,
++    RedisRefreshRotationStore,
+     RedisSessionManager,
++    RefreshRotationStore,
+     SessionConfig,
+     SessionManager,
+     SessionRevoker,
+@@ -46,6 +50,7 @@ class SessionSecurity:
+     blacklist: TokenBlacklist
+     session_manager: SessionManager | RedisSessionManager
+     session_revoker: SessionRevoker
++    rotation_store: RefreshRotationStore
+ 
+ 
+ def build_session_security(
+@@ -55,11 +60,11 @@ def build_session_security(
+     access_token_ttl: timedelta,
+     session_config: SessionConfig,
+ ) -> SessionSecurity:
+-    """Build the revocation store, the session manager and the revoker on one Redis client.
++    """Build the revocation store, the session manager, the revoker and the refresh rotation on one Redis client.
+ 
+-    MVP-107: these never silently fall back to process memory in strict: a revoked token or a session must hold
+-    across every instance. Without a client, dev and test log one ``identity_redis_unavailable`` warning and use
+-    in-memory stores.
++    MVP-107: these never silently fall back to process memory in strict: a revoked token, a session or a used refresh
++    token must hold across every instance. Without a client, dev and test log one ``identity_redis_unavailable``
++    warning and use in-memory stores.
+ 
+     Raises:
+         StartupDependencyError: in strict without a client.
+@@ -67,30 +72,34 @@ def build_session_security(
+     """
+     blacklist: TokenBlacklist
+     session_manager: SessionManager | RedisSessionManager
++    rotation_store: RefreshRotationStore
+     if redis_client is not None:
+         blacklist = build_token_blacklist(redis_client, strict=strict)
+         session_manager = RedisSessionManager(redis_client, session_config)
++        rotation_store = RedisRefreshRotationStore(redis_client)
+     elif strict:
+         raise StartupDependencyError("redis", "user-service identity stores require REDIS_URL")
+     else:
+         logger.warning(
+             "identity_redis_unavailable",
+-            hint="Using in-memory token blacklist, sessions and OAuth state (dev/test only)",
++            hint="Using in-memory token blacklist, sessions, refresh rotation and OAuth state (dev/test only)",
+         )
+         blacklist = InMemoryTokenBlacklist()
+         session_manager = SessionManager(session_config)
++        rotation_store = InMemoryRefreshRotationStore()
+     return SessionSecurity(
+         blacklist=blacklist,
+         session_manager=session_manager,
+         session_revoker=SessionRevoker(session_manager, blacklist, access_token_ttl=access_token_ttl),
++        rotation_store=rotation_store,
+     )
+ 
+ 
+ async def start_identity(runtime: Any, app: FastAPI) -> None:
+     """Compose the identity stores and services onto ``app.state.service``.
+ 
+-    The token blacklist, the session manager and the OAuth state store all share the runtime's
+-    one Redis client. Without it (no ``REDIS_URL``), a strict environment refuses to start; dev
++    The token blacklist, the session manager, the refresh rotation and the OAuth state store all share
++    the runtime's one Redis client. Without it (no ``REDIS_URL``), a strict environment refuses to start; dev
+     and test log one ``identity_redis_unavailable`` warning and use in-memory stores.
+ 
+     Raises:
+@@ -110,6 +119,7 @@ async def start_identity(runtime: Any, app: FastAPI) -> None:
+             access_token_expire_minutes=settings.access_token_expire_minutes,
+             refresh_token_expire_days=settings.refresh_token_expire_days,
+             session_timeout_minutes=settings.service.session_timeout_minutes,
++            session_max_age_days=settings.service.session_max_age_days,
+         ),
+     )
+ 
+@@ -183,6 +193,7 @@ async def start_identity(runtime: Any, app: FastAPI) -> None:
+     state.token_blacklist = security.blacklist
+     state.session_manager = security.session_manager
+     state.session_revoker = security.session_revoker
++    state.rotation_store = security.rotation_store
+     state.auth_service = auth_service
+ 
+     # OAuth (REV-22, config-gated). Feature is OFF unless GOOGLE_OAUTH_CLIENT_ID +
+diff --git a/services/user-service/src/infrastructure/jwt_service.py b/services/user-service/src/infrastructure/jwt_service.py
+index 773b86e..79bc239 100644
+--- a/services/user-service/src/infrastructure/jwt_service.py
++++ b/services/user-service/src/infrastructure/jwt_service.py
+@@ -101,6 +101,7 @@ class TokenPair:
+     token_type: str = "Bearer"
+     expires_in: int = 900  # 15 minutes in seconds
+     session_id: UUID | None = None
++    refresh_jti: str | None = None
+ 
+ 
+ class JWTError(Exception):
+@@ -248,6 +249,8 @@ class JWTService:
+         session_id: UUID | None = None,
+         amr: tuple[str, ...] = ("pwd",),
+         mfa: bool = False,
++        refresh_jti: str | None = None,
++        not_after: datetime | None = None,
+     ) -> TokenPair:
+         """
+         Generate access and refresh token pair.
+@@ -259,10 +262,19 @@ class JWTService:
+             session_id: The session both tokens belong to; ending it ends them
+             amr: How the user signed in
+             mfa: Whether a second factor was completed
++            refresh_jti: The id of the refresh token; a new one if None. A repeated refresh passes the id it already
++                handed out, so that all copies count as one token (MVP-224)
++            not_after: When the session ends at the latest; neither token expires later
+ 
+         Returns:
+             TokenPair with access and refresh tokens
+         """
++        refresh_jti = refresh_jti or str(uuid4())
++        expires_in = self.config.access_token_expire_minutes * 60
++        if not_after is not None:
++            left = (not_after - datetime.now(timezone.utc)).total_seconds()
++            expires_in = max(0, min(expires_in, int(left)))
++
+         access_token = self._generate_token(
+             payload=TokenPayload(
+                 user_id=user_id,
+@@ -274,6 +286,7 @@ class JWTService:
+                 mfa=mfa,
+             ),
+             expires_delta=timedelta(minutes=self.config.access_token_expire_minutes),
++            not_after=not_after,
+         )
+ 
+         refresh_token = self._generate_token(
+@@ -282,11 +295,13 @@ class JWTService:
+                 email=email,
+                 role=role,
+                 token_type=TokenType.REFRESH,
++                jti=refresh_jti,
+                 session_id=session_id,
+                 amr=amr,
+                 mfa=mfa,
+             ),
+             expires_delta=timedelta(days=self.config.refresh_token_expire_days),
++            not_after=not_after,
+         )
+ 
+         self.logger.info(
+@@ -298,8 +313,9 @@ class JWTService:
+         return TokenPair(
+             access_token=access_token,
+             refresh_token=refresh_token,
+-            expires_in=self.config.access_token_expire_minutes * 60,
++            expires_in=expires_in,
+             session_id=session_id,
++            refresh_jti=refresh_jti,
+         )
+ 
+     async def verify_token(self, token: str, expected_type: TokenType = TokenType.ACCESS) -> TokenPayload:
+@@ -437,6 +453,7 @@ class JWTService:
+                 mfa=payload.mfa,
+             ),
+             expires_delta=timedelta(minutes=self.config.access_token_expire_minutes),
++            not_after=payload.expires_at,
+         )
+ 
+         self.logger.info(
+@@ -470,20 +487,25 @@ class JWTService:
+         self,
+         payload: TokenPayload,
+         expires_delta: timedelta,
++        *,
++        not_after: datetime | None = None,
+     ) -> str:
+         """
+         Generate JWT token with payload and expiry.
+ 
+         Args:
+-            payload: Token payload data
++            payload: Token payload data; without a jti the token gets a new one
+             expires_delta: Token expiration time delta
++            not_after: The latest expiry, whatever the delta
+ 
+         Returns:
+             Encoded JWT token string
+         """
+         now = datetime.now(timezone.utc)
+         expires_at = now + expires_delta
+-        jti = str(uuid4())
++        if not_after is not None:
++            expires_at = min(expires_at, not_after)
++        jti = payload.jti or str(uuid4())
+ 
+         jwt_payload = {
+             **payload.to_dict(),
+diff --git a/services/user-service/src/main.py b/services/user-service/src/main.py
+index f04d803..ba98412 100644
+--- a/services/user-service/src/main.py
++++ b/services/user-service/src/main.py
+@@ -52,7 +52,7 @@ from .infrastructure.repository import (
+     reset_repositories,
+ )
+ from .domain.service import ServiceIntegrationSettings, UserService
+-from .auth import AuthenticationService, SessionManager, SessionRevoker
++from .auth import AuthenticationService, RefreshRotationStore, SessionManager, SessionRevoker
+ 
+ logger = structlog.get_logger(__name__)
+ 
+@@ -106,6 +106,7 @@ class ServiceState:
+         # Application Services
+         self.session_manager: SessionManager | None = None
+         self.session_revoker: SessionRevoker | None = None
++        self.rotation_store: RefreshRotationStore | None = None
+         self.auth_service: AuthenticationService | None = None
+ 
+         # OAuth (REV-22) — inert unless Google OAuth is configured. When
+diff --git a/services/user-service/src/oauth.py b/services/user-service/src/oauth.py
+index b1751e4..0ac7621 100644
+--- a/services/user-service/src/oauth.py
++++ b/services/user-service/src/oauth.py
+@@ -297,6 +297,7 @@ async def google_oauth_callback(request: Request, code: str, state: str) -> Toke
+         role=user.role.value,
+         session_id=session.session_id,
+         amr=("google",),
++        not_after=svc.session_manager.ends_at(session),
+     )
+     try:
+         request.app.state.service.increment_stat("logins")
+diff --git a/services/user-service/tests/identity_testkit.py b/services/user-service/tests/identity_testkit.py
+index e5823ed..e81762e 100644
+--- a/services/user-service/tests/identity_testkit.py
++++ b/services/user-service/tests/identity_testkit.py
+@@ -21,7 +21,14 @@ from fixtures import (
+ 
+ from solace_infrastructure.runtime import ServiceRuntimeSpec, create_service_app
+ from src.api_auth import auth_router
+-from src.auth import RedisSessionManager, SessionConfig, SessionManager, SessionRevoker
++from src.auth import (
++    InMemoryRefreshRotationStore,
++    RedisRefreshRotationStore,  # noqa: F401 - for tests/realinfra, which take service names from here
++    RedisSessionManager,
++    SessionConfig,
++    SessionManager,
++    SessionRevoker,
++)
+ from src.domain.entities import User
+ from src.domain.service import UserService
+ from src.domain.value_objects import AccountStatus, UserRole
+@@ -41,6 +48,16 @@ class IdentityTestState(SimpleNamespace):
+         self.stats[name] = self.stats.get(name, 0) + 1
+ 
+ 
++class RotationClock:
++    """The clock of an ``InMemoryRefreshRotationStore``; move ``now`` past the grace to replay a refresh token."""
++
++    def __init__(self) -> None:
++        self.now = 1000.0
++
++    def __call__(self) -> float:
++        return self.now
++
++
+ def redis_sessions(client: Any) -> RedisSessionManager:
+     return RedisSessionManager(client, SessionConfig(secret_key=SECRET))
+ 
+@@ -61,6 +78,7 @@ def build_identity_state(**overrides: Any) -> IdentityTestState:
+                                  account_token_repository=account_tokens),
+         session_manager=sessions,
+         session_revoker=SessionRevoker(sessions, blacklist, access_token_ttl=timedelta(minutes=15)),
++        rotation_store=InMemoryRefreshRotationStore(),
+         oauth_settings=None, oauth_state_store=None, oauth_http_client_factory=None, oauth_id_token_verifier=None,
+     )
+     for name, value in overrides.items():
+diff --git a/services/user-service/tests/test_api.py b/services/user-service/tests/test_api.py
+index fe93162..727a52d 100644
+--- a/services/user-service/tests/test_api.py
++++ b/services/user-service/tests/test_api.py
+@@ -26,7 +26,9 @@ from src.infrastructure.password_service import PasswordService, PasswordConfig
+ from src.infrastructure.token_service import create_token_service
+ from src.infrastructure.encryption_service import create_encryption_service
+ from src.domain.service import UserService
+-from src.auth import SessionManager, SessionConfig, SessionRevoker, AuthenticationService
++from src.auth import (
++    AuthenticationService, InMemoryRefreshRotationStore, SessionConfig, SessionManager, SessionRevoker,
++)
+ 
+ from fixtures import (
+     InMemoryUserRepository,
+@@ -74,6 +76,7 @@ def _build_test_app() -> FastAPI:
+         )
+         state.session_manager = SessionManager(session_config)
+         state.session_revoker = SessionRevoker(state.session_manager, blacklist, access_token_ttl=timedelta(minutes=15))
++        state.rotation_store = InMemoryRefreshRotationStore()
+         state.auth_service = AuthenticationService(
+             session_manager=state.session_manager,
+             jwt_service=state.jwt_service,
+diff --git a/services/user-service/tests/test_mvp_212_session_bound_refresh.py b/services/user-service/tests/test_mvp_212_session_bound_refresh.py
+index 085da63..b7f4adb 100644
+--- a/services/user-service/tests/test_mvp_212_session_bound_refresh.py
++++ b/services/user-service/tests/test_mvp_212_session_bound_refresh.py
+@@ -13,6 +13,7 @@ from fastapi import FastAPI
+ from identity_testkit import (
+     PASSWORD,
+     SECRET,
++    RotationClock,
+     bearer,
+     build_identity_app,
+     build_identity_state,
+@@ -189,11 +190,13 @@ async def test_mvp_212_a_revoked_session_with_a_live_record_cannot_refresh():
+ 
+ 
+ async def test_mvp_212_a_replayed_refresh_token_also_ends_the_access_tokens():
+-    app, state = build_identity_app()
++    clock = RotationClock()
++    app, state = build_identity_app(rotation_store=auth.InMemoryRefreshRotationStore(clock=clock))
+     await seed_user(state)
+     async with client_for(app) as c:
+         first = await login(c)
+         stolen = (await c.post(REFRESH, json={"refresh_token": first["refresh_token"]})).json()
++        clock.now += 31  # past the grace of an exact retry
+         assert (await c.post(REFRESH, json={"refresh_token": first["refresh_token"]})).status_code == 401
+         assert (await c.post(LOGOUT, headers=bearer(stolen["access_token"]))).status_code == 401
+ 
+@@ -313,11 +316,13 @@ async def test_mvp_212_refresh_during_an_outage_is_503_and_mints_nothing():
+     await seed_user(state)
+     async with client_for(app) as c:
+         tokens = await login(c)
+-        for broken in (_DownBlacklist(), _NoWrites()):
+-            state.jwt_service._blacklist = broken
++        rotation_store = state.rotation_store
++        for blacklist, rotation in ((_DownBlacklist(), rotation_store),
++                                    (state.token_blacklist, SimpleNamespace(consume=_down))):
++            state.jwt_service._blacklist, state.rotation_store = blacklist, rotation
+             r = await c.post(REFRESH, json={"refresh_token": tokens["refresh_token"]})
+             assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
+-        state.jwt_service._blacklist = state.token_blacklist
++        state.jwt_service._blacklist, state.rotation_store = state.token_blacklist, rotation_store
+         assert (await c.post(REFRESH, json={"refresh_token": tokens["refresh_token"]})).status_code == 200
+ 
+ 
+@@ -365,7 +370,7 @@ async def test_mvp_212_a_failing_session_store_is_503_on_every_sign_in_route(mon
+     async with client_for(app) as c:
+         tokens = await login(c)
+         monkeypatch.setattr(state.session_manager, "create_session", _down)
+-        monkeypatch.setattr(state.session_manager, "validate_session", _down)
++        monkeypatch.setattr(state.session_manager, "get_session", _down)
+         with capture_logs() as logs:
+             answers = [
+                 await c.post("/api/v1/auth/login", json={"email": "alice@example.com", "password": PASSWORD}),
+@@ -570,15 +575,18 @@ async def test_mvp_212_a_replay_whose_family_revocation_failed_names_the_user_an
+     monkeypatch, make_manager,
+ ):
+     """Until the sessions are ended the thief's rotated token goes on minting, so the log must say whose they are."""
+-    app, state = build_identity_app(session_manager=make_manager(SessionConfig(secret_key=SECRET)))
++    clock = RotationClock()
++    app, state = build_identity_app(session_manager=make_manager(SessionConfig(secret_key=SECRET)),
++                                    rotation_store=auth.InMemoryRefreshRotationStore(clock=clock))
+     user = await seed_user(state)
+     async with client_for(app) as c:
+         first = await login(c)
+         thief = (await c.post(REFRESH, json={"refresh_token": first["refresh_token"]})).json()
++        clock.now += 31  # past the grace of an exact retry
+         with monkeypatch.context() as outage, capture_logs() as logs:
+-            outage.setattr(state.session_manager, "get_user_sessions", _down)
++            outage.setattr(state.session_manager, "revoke_session", _down)
+             r = await c.post(REFRESH, json={"refresh_token": first["refresh_token"]})
+-        assert r.status_code == 401
++        assert r.status_code == 503
+         (line,) = (entry for entry in logs if entry["log_level"] == "error")
+         assert (line["user_id"], line["error_type"]) == (str(user.user_id), "ConnectionError")
+         assert "refresh_token_reuse_detected_family_revoked" not in {entry["event"] for entry in logs}
+diff --git a/services/user-service/tests/test_mvp_213_login_verification_gate.py b/services/user-service/tests/test_mvp_213_login_verification_gate.py
+index 1586a88..e2f0480 100644
+--- a/services/user-service/tests/test_mvp_213_login_verification_gate.py
++++ b/services/user-service/tests/test_mvp_213_login_verification_gate.py
+@@ -13,6 +13,7 @@ import pytest
+ from identity_testkit import (
+     PASSWORD,
+     SECRET,
++    RotationClock,
+     bearer,
+     build_identity_app,
+     build_identity_state,
+@@ -22,6 +23,7 @@ from identity_testkit import (
+ )
+ from structlog.testing import capture_logs
+ 
++from src.auth import InMemoryRefreshRotationStore
+ from src.domain.value_objects import AccountStatus
+ from src.infrastructure.jwt_service import TokenType
+ from src.infrastructure.password_service import PasswordConfig, PasswordService
+@@ -384,7 +386,8 @@ async def test_mvp_213_a_forged_token_cannot_end_another_users_sessions():
+ 
+ 
+ async def test_mvp_213_identity_logs_carry_the_error_type_only(monkeypatch):
+-    app, state = build_identity_app()
++    clock = RotationClock()
++    app, state = build_identity_app(rotation_store=InMemoryRefreshRotationStore(clock=clock))
+     await seed_user(state)
+ 
+     async def broken(*args, **kwargs):
+@@ -397,8 +400,9 @@ async def test_mvp_213_identity_logs_carry_the_error_type_only(monkeypatch):
+         first, second = await login(c), await login(c)
+         await c.post(REFRESH, json={"refresh_token": first["refresh_token"]})
+         with capture_logs() as logs:
+-            monkeypatch.setattr(state.session_manager, "revoke_all_user_sessions", broken)
+-            assert (await c.post(REFRESH, json={"refresh_token": first["refresh_token"]})).status_code == 401
++            clock.now += 31  # past the grace of an exact retry
++            monkeypatch.setattr(state.session_manager, "revoke_session", broken)
++            assert (await c.post(REFRESH, json={"refresh_token": first["refresh_token"]})).status_code == 503
+             monkeypatch.undo()
+             monkeypatch.setattr(state.jwt_service, "revoke_token", broken)
+             assert (await c.post("/api/v1/auth/logout", headers=bearer(second["access_token"]))).status_code == 204
+diff --git a/services/user-service/tests/test_mvp_214_absolute_session_limit.py b/services/user-service/tests/test_mvp_214_absolute_session_limit.py
+new file mode 100644
+index 0000000..c46b716
+--- /dev/null
++++ b/services/user-service/tests/test_mvp_214_absolute_session_limit.py
+@@ -0,0 +1,256 @@
++"""MVP-214, controller ruling of 2026-12-24: a session ends at the latest 30 days after the sign-in, however often it is
++refreshed. No token and no stored entry that keeps a session usable lives longer."""
++from __future__ import annotations
++
++from datetime import UTC, datetime, timedelta
++from types import SimpleNamespace
++from uuid import UUID, uuid4
++
++import fakeredis.aioredis
++import pytest
++from fastapi import FastAPI
++from identity_testkit import (
++    SECRET,
++    bearer,
++    build_identity_app,
++    claims,
++    client_for,
++    enable_google_oauth,
++    google_round_trip,
++    login,
++    seed_user,
++)
++from pydantic import ValidationError
++from runtime_fakes import fake_runtime
++
++from src import identity_wiring
++from src.auth import AuthenticationService, RedisSessionManager, SessionConfig, SessionManager
++from src.config import ServiceConfig, UserServiceSettings
++from src.infrastructure.jwt_service import TokenType
++from src.infrastructure.oauth_google import GoogleIdentity
++from src.main import ServiceState
++
++REFRESH = "/api/v1/auth/refresh"
++LOGOUT = "/api/v1/auth/logout"
++LIMIT = timedelta(days=30)
++MINUTE = timedelta(minutes=1)
++STORES = pytest.mark.parametrize("make_manager", [
++    SessionManager,
++    lambda config: RedisSessionManager(fakeredis.aioredis.FakeRedis(decode_responses=True), config),
++], ids=["memory", "redis"])
++
++
++def _config(**changes) -> SessionConfig:
++    return SessionConfig(secret_key=SECRET, **changes)
++
++
++def _user() -> SimpleNamespace:
++    return SimpleNamespace(user_id=uuid4())
++
++
++def _sid(tokens: dict) -> UUID:
++    return UUID(claims(tokens["refresh_token"])["sid"])
++
++
++async def _signed_in(manager, session_id: UUID, ago: timedelta) -> datetime:
++    """Move the sign-in back; the session was used just now. Returns when the limit ends it."""
++    signed_in = datetime.now(UTC) - ago
++    if isinstance(manager, RedisSessionManager):
++        key = f"session:{session_id}"
++        session = await manager.get_session(session_id)
++        session.created_at = signed_in
++        await manager._redis.set(key, session.model_dump_json(), keepttl=True)
++    else:
++        manager._sessions[session_id].created_at = signed_in
++    return signed_in + LIMIT
++
++
++async def _stored(manager, session_id: UUID) -> bool:
++    if isinstance(manager, RedisSessionManager):
++        return bool(await manager._redis.exists(f"session:{session_id}"))
++    return manager._sessions[session_id].is_active
++
++
++# --- Both session managers ---
++
++
++@STORES
++async def test_a_session_past_the_limit_is_not_live_however_recently_it_was_used(make_manager):
++    manager, user = make_manager(_config()), _user()
++    old, young = await manager.create_session(user=user), await manager.create_session(user=user)
++    await _signed_in(manager, old.session_id, LIMIT + timedelta(seconds=1))
++    await _signed_in(manager, young.session_id, LIMIT - MINUTE)
++    assert {s.session_id for s in await manager.get_user_sessions(user.user_id)} == {young.session_id}
++    assert await manager.update_activity(old.session_id) is False
++    assert await manager.validate_session(old.session_id) is False
++    assert await manager.get_session(old.session_id) is None
++    assert await manager.update_activity(young.session_id) is True
++
++
++@STORES
++async def test_a_session_past_the_limit_can_still_be_ended(make_manager):
++    """Its record is still there, for example after the limit was lowered."""
++    manager, user = make_manager(_config()), _user()
++    session = await manager.create_session(user=user)
++    await _signed_in(manager, session.session_id, LIMIT + MINUTE)
++    assert await manager.revoke_session(session.session_id) is True
++    assert await _stored(manager, session.session_id) is False
++
++
++async def test_a_refresh_near_the_limit_does_not_store_the_session_past_it():
++    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
++    manager = RedisSessionManager(redis, _config())
++    session = await manager.create_session(user=_user())
++    await _signed_in(manager, session.session_id, LIMIT - 10 * MINUTE)
++    assert await manager.update_activity(session.session_id) is True
++    assert 590 <= await redis.ttl(f"session:{session.session_id}") <= 600  # not the 60 minutes of inactivity
++
++
++async def test_a_session_past_the_limit_does_not_push_out_a_live_one():
++    manager, user = SessionManager(_config(max_sessions_per_user=2)), _user()
++    phone, old = await manager.create_session(user=user), await manager.create_session(user=user)
++    await _signed_in(manager, old.session_id, LIMIT + MINUTE)
++    await manager.create_session(user=user)
++    assert await manager.validate_session(phone.session_id) is True
++
++
++async def test_statistics_and_cleanup_heed_the_limit():
++    manager = SessionManager(_config())
++    session = await manager.create_session(user=_user())
++    await _signed_in(manager, session.session_id, LIMIT + MINUTE)
++    assert manager.get_statistics()["active_sessions"] == 0
++    assert await manager.cleanup_expired_sessions() == 1
++
++
++@STORES
++async def test_the_limit_is_one_setting(make_manager):
++    manager = make_manager(_config(session_max_age_days=2))
++    session = await manager.create_session(user=_user())
++    assert manager.ends_at(session) == session.created_at + timedelta(days=2)
++    await _signed_in(manager, session.session_id, timedelta(days=2, seconds=1))
++    assert await manager.get_session(session.session_id) is None
++
++
++# --- The routes ---
++
++
++@STORES
++async def test_a_refresh_after_the_limit_is_401_and_ends_the_session(make_manager):
++    app, state = build_identity_app(session_manager=make_manager(_config()))
++    await seed_user(state)
++    async with client_for(app) as c:
++        tokens, other = await login(c), await login(c)
++        await _signed_in(state.session_manager, _sid(tokens), LIMIT + timedelta(seconds=1))
++        r = await c.post(REFRESH, json={"refresh_token": tokens["refresh_token"]})
++        assert r.status_code == 401, "new tokens were minted"
++        assert r.json()["error"]["code"] == "SESSION_EXPIRED"
++        assert await _stored(state.session_manager, _sid(tokens)) is False
++        assert (await c.post(LOGOUT, headers=bearer(tokens["access_token"]))).status_code == 401
++        assert (await c.post(REFRESH, json={"refresh_token": other["refresh_token"]})).status_code == 200
++
++
++class _Recording:
++    def __init__(self, store):
++        self.store, self.until = store, []
++
++    async def consume(self, jti, *, expires_at, child_jti):
++        self.until.append(expires_at)
++        return await self.store.consume(jti, expires_at=expires_at, child_jti=child_jti)
++
++
++@STORES
++@pytest.mark.parametrize("left", [timedelta(days=3), 5 * MINUTE], ids=["days", "minutes"])
++async def test_a_refresh_before_the_limit_gives_no_expiry_past_it(make_manager, left):
++    app, state = build_identity_app(session_manager=make_manager(_config()))
++    state.rotation_store = store = _Recording(state.rotation_store)
++    await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        end = await _signed_in(state.session_manager, _sid(tokens), LIMIT - left)
++        for _ in range(2):  # the second one presents the capped token
++            r = await c.post(REFRESH, json={"refresh_token": tokens["refresh_token"]})
++            assert r.status_code == 200, r.text
++            tokens = r.json()
++            access, refresh = claims(tokens["access_token"])["exp"], claims(tokens["refresh_token"])["exp"]
++            assert refresh == int(end.timestamp())
++            assert access <= end.timestamp()
++            assert abs(datetime.now(UTC).timestamp() + tokens["expires_in"] - access) <= 2
++    assert len(store.until) == 2 and max(store.until) <= end
++
++
++@pytest.mark.parametrize("how", ["password", "google"])
++async def test_the_tokens_of_a_sign_in_end_with_the_session(how):
++    app, state = build_identity_app(session_manager=SessionManager(_config(session_max_age_days=2)))
++    await seed_user(state)
++    enable_google_oauth(state, identity=GoogleIdentity(provider_user_id="g-1", email="alice@example.com",
++                                                       email_verified=True))
++    async with client_for(app) as c:
++        tokens = await login(c) if how == "password" else (await google_round_trip(c)).json()
++    session = state.session_manager._sessions[_sid(tokens)]
++    assert claims(tokens["refresh_token"])["exp"] == int((session.created_at + timedelta(days=2)).timestamp())
++
++
++async def test_the_default_limit_holds_for_the_first_refresh_token_too():
++    """Its lifetime is 30 days as well, but it is minted a moment after the session starts."""
++    app, state = build_identity_app()
++    state.jwt_service.config.refresh_token_expire_days = 365
++    await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++    session = state.session_manager._sessions[_sid(tokens)]
++    assert claims(tokens["refresh_token"])["exp"] == int((session.created_at + LIMIT).timestamp())
++
++
++# --- The other places that mint ---
++
++
++async def test_the_authentication_service_mints_nothing_past_the_limit():
++    app, state = build_identity_app()
++    state.jwt_service.config.refresh_token_expire_days = 365
++    user = await seed_user(state)
++    service = AuthenticationService(state.session_manager, state.jwt_service, state.password_service)
++    signed_in = await service.authenticate(user, "Correct-Horse-9")
++    end = int((signed_in.session.created_at + LIMIT).timestamp())
++    assert claims(signed_in.refresh_token)["exp"] == end
++    refreshed = await service.refresh_tokens(signed_in.refresh_token)
++    assert claims(refreshed.refresh_token)["exp"] == end
++    await _signed_in(state.session_manager, signed_in.session.session_id, LIMIT + MINUTE)
++    late = await service.refresh_tokens(refreshed.refresh_token)
++    assert (late.success, late.error_code) == (False, "SESSION_EXPIRED")
++
++
++async def test_an_access_token_does_not_outlive_the_refresh_token_it_came_from():
++    app, state = build_identity_app()
++    end = datetime.now(UTC) + 5 * MINUTE
++    pair = state.jwt_service.generate_token_pair(uuid4(), "a@example.com", "user", session_id=uuid4(), not_after=end)
++    access = await state.jwt_service.refresh_access_token(pair.refresh_token)
++    assert claims(access)["exp"] <= int(end.timestamp())
++
++
++async def test_a_pair_without_a_limit_keeps_the_configured_lifetimes():
++    app, state = build_identity_app()
++    pair = state.jwt_service.generate_token_pair(uuid4(), "a@example.com", "user")
++    lives = [claims(token)["exp"] - claims(token)["iat"] for token in (pair.access_token, pair.refresh_token)]
++    assert lives == [15 * 60, 30 * 24 * 3600] and pair.expires_in == 15 * 60
++    assert (await state.jwt_service.verify_token(pair.refresh_token, TokenType.REFRESH)).jti == pair.refresh_jti
++
++
++# --- The setting ---
++
++
++def test_the_limit_is_30_days_by_default(monkeypatch):
++    assert SessionConfig(secret_key=SECRET).session_max_age_days == 30
++    assert ServiceConfig(env="test").session_max_age_days == 30
++    monkeypatch.setenv("USER_SERVICE_SESSION_MAX_AGE_DAYS", "0")
++    with pytest.raises(ValidationError):
++        ServiceConfig(env="test")
++
++
++async def test_the_service_passes_its_setting_to_the_session_manager(monkeypatch):
++    monkeypatch.setenv("USER_SERVICE_SESSION_MAX_AGE_DAYS", "14")
++    app = FastAPI()
++    app.state.service = ServiceState()
++    app.state.service.settings = UserServiceSettings()
++    await identity_wiring.start_identity(fake_runtime(redis=None, environment="test"), app)
++    session = await app.state.service.session_manager.create_session(user=_user())
++    assert app.state.service.session_manager.ends_at(session) == session.created_at + timedelta(days=14)
+diff --git a/services/user-service/tests/test_mvp_224_refresh_rotation_grace.py b/services/user-service/tests/test_mvp_224_refresh_rotation_grace.py
+new file mode 100644
+index 0000000..6d63b96
+--- /dev/null
++++ b/services/user-service/tests/test_mvp_224_refresh_rotation_grace.py
+@@ -0,0 +1,384 @@
++"""MVP-224: rotation is atomic, an exact retry within 30 s is idempotent, and later reuse ends only that session."""
++from __future__ import annotations
++
++import asyncio
++from collections import Counter
++from datetime import UTC, datetime, timedelta
++from uuid import UUID, uuid4
++
++import fakeredis.aioredis
++import jwt
++import pytest
++from fastapi import FastAPI
++from identity_testkit import (
++    SECRET,
++    RotationClock,
++    bearer,
++    build_identity_app,
++    claims,
++    client_for,
++    login,
++    seed_user,
++)
++from runtime_fakes import fake_runtime
++from structlog.testing import capture_logs
++
++from solace_infrastructure.runtime import StartupDependencyError
++from solace_security.auth import InMemoryTokenBlacklist
++from src import auth, identity_wiring
++from src.config import UserServiceSettings
++from src.domain.value_objects import AccountStatus
++from src.infrastructure.jwt_service import TokenExpiredError
++from src.main import ServiceState
++
++REFRESH = "/api/v1/auth/refresh"
++LOGOUT = "/api/v1/auth/logout"
++GRACE = 30
++DAY = timedelta(days=1)
++STORES = pytest.mark.parametrize("make_manager", [
++    auth.SessionManager,
++    lambda config: auth.RedisSessionManager(fakeredis.aioredis.FakeRedis(decode_responses=True), config),
++], ids=["memory", "redis"])
++
++
++def _error(response) -> tuple[int, str]:
++    assert response.status_code != 200, "new tokens were minted"
++    return response.status_code, response.json()["error"]["code"]
++
++
++async def _refresh(client, tokens: dict):
++    return await client.post(REFRESH, json={"refresh_token": tokens["refresh_token"]})
++
++
++async def _down(*args, **kwargs):
++    raise ConnectionError("synthetic-secret")
++
++
++def _app(**overrides):
++    clock = RotationClock()
++    app, state = build_identity_app(rotation_store=auth.InMemoryRefreshRotationStore(clock=clock), **overrides)
++    return app, state, clock
++
++
++# --- The refresh route ---
++
++
++async def test_mvp_224_retry_within_grace_returns_the_same_refresh_family():
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        first = await _refresh(c, tokens)
++        retry = await _refresh(c, tokens)
++        assert (first.status_code, retry.status_code) == (200, 200)
++        assert claims(first.json()["refresh_token"])["jti"] == claims(retry.json()["refresh_token"])["jti"]
++        assert claims(first.json()["refresh_token"])["jti"] != claims(tokens["refresh_token"])["jti"]
++        assert (await _refresh(c, first.json())).status_code == 200
++
++
++async def test_mvp_224_concurrent_refreshes_mint_one_child():
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        r1, r2 = await asyncio.gather(_refresh(c, tokens), _refresh(c, tokens))
++    assert (r1.status_code, r2.status_code) == (200, 200)
++    assert claims(r1.json()["refresh_token"])["jti"] == claims(r2.json()["refresh_token"])["jti"]
++
++
++async def test_mvp_224_reuse_after_grace_revokes_only_that_session():
++    app, state, clock = _app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        a, b = await login(c), await login(c)
++        child = (await _refresh(c, a)).json()
++        clock.now += GRACE + 1
++        replay = await _refresh(c, a)
++        assert _error(replay) == (401, "REFRESH_REUSED")
++        assert (await _refresh(c, child)).status_code == 401
++        # The thief's access token is dead at once, in every service, and the other device goes on.
++        assert await state.session_revoker.is_revoked(UUID(claims(a["access_token"])["sid"]))
++        assert (await c.post(LOGOUT, headers=bearer(child["access_token"]))).status_code == 401
++        assert (await _refresh(c, b)).status_code == 200
++
++
++async def test_mvp_224_a_retry_carries_the_account_of_now_and_the_sign_in_method():
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        await _refresh(c, tokens)
++        user.email = "alice.new@example.com"
++        await state.user_repository.overwrite(user)
++        retry = claims((await _refresh(c, tokens)).json()["refresh_token"])
++    assert (retry["email"], retry["amr"], retry["mfa"]) == ("alice.new@example.com", ["pwd"], False)
++    assert retry["sid"] == claims(tokens["refresh_token"])["sid"]
++
++
++class _Recording:
++    """A rotation store that records what it was asked."""
++
++    def __init__(self):
++        self.store, self.calls = auth.InMemoryRefreshRotationStore(), []
++
++    async def consume(self, jti, *, expires_at, child_jti):
++        self.calls.append((jti, expires_at, child_jti))
++        return await self.store.consume(jti, expires_at=expires_at, child_jti=child_jti)
++
++
++@pytest.mark.parametrize("case, code", [("logged-out", "SESSION_EXPIRED"), ("suspended", "ACCOUNT_UNAVAILABLE"),
++                                        ("ended-meanwhile", "SESSION_EXPIRED")])
++async def test_mvp_224_a_refused_token_consumes_nothing(monkeypatch, case, code):
++    store = _Recording()
++    app, state = build_identity_app(rotation_store=store)
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        if case == "logged-out":
++            await state.session_manager.revoke_session(UUID(claims(tokens["access_token"])["sid"]))
++        elif case == "suspended":
++            await state.user_repository.overwrite(user.model_copy(update={"status": AccountStatus.SUSPENDED}))
++        else:
++            async def ended(session_id):
++                return False
++
++            monkeypatch.setattr(state.session_manager, "update_activity", ended)
++        assert _error(await _refresh(c, tokens)) == (401, code)
++    assert store.calls == []
++
++
++async def test_mvp_224_the_child_id_of_the_store_is_the_one_that_is_minted():
++    store = _Recording()
++    app, state = build_identity_app(rotation_store=store)
++    await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        first, retry = [claims((await _refresh(c, tokens)).json()["refresh_token"])["jti"] for _ in range(2)]
++    parent = claims(tokens["refresh_token"])["jti"]
++    assert [call[0] for call in store.calls] == [parent, parent]
++    assert first == retry == store.calls[0][2] != store.calls[1][2]
++
++
++async def test_mvp_224_an_entry_outlives_every_copy_of_its_token():
++    """A retry mints a second copy of the child up to 30 s later. The entry must not end with the first copy."""
++    store = _Recording()
++    app, state = build_identity_app(rotation_store=store)
++    state.jwt_service.config.refresh_token_expire_days = 7
++    await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        await _refresh(c, tokens)
++    ((_, kept_until, _),) = store.calls
++    assert kept_until.timestamp() == claims(tokens["refresh_token"])["exp"] + 2 * GRACE
++
++
++async def test_mvp_224_a_failing_rotation_store_is_503_and_the_token_stays_good(monkeypatch):
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        with monkeypatch.context() as outage, capture_logs() as logs:
++            outage.setattr(state.rotation_store, "consume", _down)
++            r = await _refresh(c, tokens)
++        assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
++        assert "synthetic-secret" not in r.text + repr(logs)
++        assert (await _refresh(c, tokens)).status_code == 200
++
++
++async def test_mvp_224_without_a_rotation_store_nothing_is_minted():
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        state.rotation_store = None
++        assert (await _refresh(c, tokens)).status_code == 503
++
++
++def _signed(state, tokens, **changes) -> dict:
++    body = claims(tokens["refresh_token"]) | changes
++    return {"refresh_token": jwt.encode({k: v for k, v in body.items() if v is not None}, SECRET, algorithm="HS256")}
++
++
++@pytest.mark.parametrize("missing", ["jti", "exp"])
++async def test_mvp_224_a_token_that_cannot_be_consumed_once_is_refused(missing):
++    store = _Recording()
++    app, state = build_identity_app(rotation_store=store)
++    await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        assert _error(await _refresh(c, _signed(state, tokens, **{missing: None}))) == (401, "INVALID_TOKEN")
++        assert store.calls == []
++        assert (await _refresh(c, tokens)).status_code == 200
++
++
++async def test_mvp_224_a_token_that_expires_during_the_request_is_401(monkeypatch):
++    app, state = build_identity_app()
++    await seed_user(state)
++
++    async def expired(*args, **kwargs):
++        raise TokenExpiredError("Token has expired")
++
++    monkeypatch.setattr(state.rotation_store, "consume", expired)
++    async with client_for(app) as c:
++        r = await _refresh(c, await login(c))
++    assert r.status_code == 401 and r.json()["error"]["message"] == "Token has expired"
++
++
++@STORES
++@pytest.mark.parametrize("half", ["record", "access-tokens"])
++async def test_mvp_224_a_reuse_whose_revocation_failed_is_503_and_the_next_try_finishes_it(
++    monkeypatch, make_manager, half,
++):
++    app, state, clock = _app(session_manager=make_manager(auth.SessionConfig(secret_key=SECRET)))
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        first = await login(c)
++        thief = (await _refresh(c, first)).json()
++        clock.now += GRACE + 1
++        with monkeypatch.context() as outage, capture_logs() as logs:
++            outage.setattr(state.session_manager if half == "record" else state.token_blacklist, "revoke_session", _down)
++            assert _error(await _refresh(c, first)) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
++        (line,) = (entry for entry in logs if entry["log_level"] == "error")
++        assert (line["event"], line["user_id"], line["error_type"]) == (
++            "refresh_family_revoke_failed", str(user.user_id), "ConnectionError")
++        assert "refresh_token_reuse_detected_family_revoked" not in {entry["event"] for entry in logs}
++        assert (await _refresh(c, first)).status_code == 401
++        assert (await c.post(LOGOUT, headers=bearer(thief["access_token"]))).status_code == 401
++        assert (await _refresh(c, thief)).status_code == 401
++
++
++async def test_mvp_224_a_refresh_token_that_was_itself_revoked_ends_only_its_session():
++    app, state = build_identity_app()
++    await seed_user(state)
++    async with client_for(app) as c:
++        a, b = await login(c), await login(c)
++        await state.jwt_service.revoke_token(a["refresh_token"])
++        assert _error(await _refresh(c, a)) == (401, "REFRESH_REUSED")
++        assert (await c.post(LOGOUT, headers=bearer(a["access_token"]))).status_code == 401
++        assert (await _refresh(c, b)).status_code == 200
++
++
++async def test_mvp_224_a_revoked_token_without_a_session_ends_nothing():
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        await login(c)
++        legacy = state.jwt_service.generate_token_pair(user.user_id, user.email, "user").refresh_token
++        await state.jwt_service.revoke_token(legacy)
++        assert _error(await _refresh(c, {"refresh_token": legacy})) == (401, "INVALID_TOKEN")
++    assert len(await state.session_manager.get_user_sessions(user.user_id)) == 1
++
++
++# --- The stores ---
++
++
++async def test_mvp_224_memory_store_rotates_once_then_grace_then_reuse():
++    clock = RotationClock()
++    store = auth.InMemoryRefreshRotationStore(clock=clock)
++    until = datetime.now(UTC) + DAY
++    outcomes = await asyncio.gather(*(store.consume("j-1", expires_at=until, child_jti=str(uuid4()))
++                                      for _ in range(20)))
++    assert Counter(o.kind for o in outcomes) == {"rotate": 1, "grace": 19}
++    (child,) = {o.child_jti for o in outcomes}
++    clock.now += GRACE
++    assert await store.consume("j-1", expires_at=until, child_jti="x") == auth.RotationOutcome("grace", child)
++    clock.now += 1
++    # The grace counts from the first use, not from the last retry.
++    assert await store.consume("j-1", expires_at=until, child_jti="x") == auth.RotationOutcome("reuse", child)
++    assert await store.consume("j-2", expires_at=until, child_jti="y") == auth.RotationOutcome("rotate", "y")
++
++
++async def test_mvp_224_memory_store_forgets_a_token_only_after_its_expiry():
++    clock = RotationClock()
++    store = auth.InMemoryRefreshRotationStore(clock=clock)
++    await store.consume("j-1", expires_at=datetime.now(UTC) + timedelta(seconds=100), child_jti="a")
++    clock.now += 99
++    assert (await store.consume("j-1", expires_at=datetime.now(UTC) + DAY, child_jti="b")).kind == "reuse"
++    clock.now += 2
++    await store.consume("j-2", expires_at=datetime.now(UTC) + DAY, child_jti="c")
++    assert set(store._entries) == {"j-2"}
++
++
++class _ScriptedRedis:
++    """Answers EVAL. fakeredis has no Lua, so the script itself is proven in tests/realinfra/identity-auth-mfa."""
++
++    def __init__(self, answer):
++        self.answer, self.calls = answer, []
++
++    async def eval(self, script, numkeys, *args):
++        self.calls.append((script, numkeys, *args))
++        return self.answer
++
++
++@pytest.mark.parametrize("answer", [["grace", "child"], [b"grace", b"child"]], ids=["text", "bytes"])
++async def test_mvp_224_redis_store_sends_ids_only_and_reads_text_and_bytes(answer):
++    redis = _ScriptedRedis(answer)
++    store = auth.RedisRefreshRotationStore(redis, grace_seconds=2)
++    outcome = await store.consume("j-1", expires_at=datetime.now(UTC) + DAY, child_jti="new")
++    assert outcome == auth.RotationOutcome("grace", "child")
++    assert redis.calls == [(auth.ROTATE_LUA, 1, "refresh_rot:j-1", "new", 86400, 2000)]
++
++
++@pytest.mark.parametrize("answer", [["other", "child"], None, []], ids=["kind", "nothing", "empty"])
++async def test_mvp_224_an_answer_the_store_does_not_know_is_an_error(answer):
++    with pytest.raises((TypeError, ValueError)):  # the route makes it a 503; it must never pass as "rotate"
++        await auth.RedisRefreshRotationStore(_ScriptedRedis(answer)).consume(
++            "j-1", expires_at=datetime.now(UTC) + DAY, child_jti="new")
++
++
++@pytest.mark.parametrize("make_store", [
++    lambda redis: auth.InMemoryRefreshRotationStore(), lambda redis: auth.RedisRefreshRotationStore(redis),
++], ids=["memory", "redis"])
++async def test_mvp_224_an_expired_token_is_refused_and_never_stored(make_store):
++    redis = _ScriptedRedis(["rotate", "new"])
++    with pytest.raises(TokenExpiredError):
++        await make_store(redis).consume("j-1", expires_at=datetime.now(UTC) - timedelta(seconds=1), child_jti="new")
++    assert redis.calls == []
++
++
++# --- Wiring ---
++
++
++async def _start(*, redis, environment="test") -> ServiceState:
++    app = FastAPI()
++    app.state.service = ServiceState()
++    assert app.state.service.rotation_store is None
++    app.state.service.settings = UserServiceSettings()
++    await identity_wiring.start_identity(fake_runtime(redis=redis, environment=environment), app)
++    return app.state.service
++
++
++async def test_mvp_224_the_service_rotates_on_the_runtime_redis():
++    client = fakeredis.aioredis.FakeRedis(decode_responses=True)
++    state = await _start(redis=client)
++    assert isinstance(state.rotation_store, auth.RedisRefreshRotationStore)
++    assert state.rotation_store._redis is client
++    assert state.rotation_store._grace_seconds == auth.REFRESH_GRACE_SECONDS == GRACE
++
++
++async def test_mvp_224_development_without_redis_rotates_in_memory_with_a_warning():
++    with capture_logs() as logs:
++        state = await _start(redis=None, environment="development")
++    assert isinstance(state.rotation_store, auth.InMemoryRefreshRotationStore)
++    (warning,) = (e for e in logs if e["event"] == "identity_redis_unavailable")
++    assert warning["log_level"] == "warning" and "refresh rotation" in warning["hint"]
++
++
++@pytest.mark.parametrize("own, bare", [("production", "test"), ("development", "staging")])
++async def test_mvp_224_strict_by_either_environment_never_rotates_in_memory(monkeypatch, own, bare):
++    monkeypatch.setenv("ENVIRONMENT", bare)
++    with pytest.raises(StartupDependencyError, match="REDIS_URL") as refused:
++        await _start(redis=None, environment=own)
++    assert isinstance(refused.value, RuntimeError)
++
++
++async def test_mvp_224_the_blacklist_is_no_longer_written_by_a_refresh():
++    """Two stores for one decision would disagree: a consumed token in the blacklist could never have its grace."""
++    class _Writes(InMemoryTokenBlacklist):
++        async def add(self, jti, expires_at):
++            raise AssertionError("refresh wrote the blacklist")
++
++    app, state = build_identity_app(token_blacklist=_Writes())
++    await seed_user(state)
++    async with client_for(app) as c:
++        assert (await _refresh(c, await login(c))).status_code == 200
+diff --git a/services/user-service/tests/test_mvp_228_refresh_hardening.py b/services/user-service/tests/test_mvp_228_refresh_hardening.py
+index 5c1b254..7d4229e 100644
+--- a/services/user-service/tests/test_mvp_228_refresh_hardening.py
++++ b/services/user-service/tests/test_mvp_228_refresh_hardening.py
+@@ -108,6 +108,7 @@ async def test_mvp_228_reuse_is_recognised_by_the_error_type_not_by_its_text(mon
+         assert len(await state.session_manager.get_user_sessions(user.user_id)) == 1
+ 
+         assert (await _refresh(c, tokens)).status_code == 200
++        await state.jwt_service.revoke_token(tokens["refresh_token"])
+         with pytest.raises(local_jwt.TokenRevokedError):
+             await state.jwt_service.verify_token(tokens["refresh_token"], expected_type=TokenType.REFRESH)
+         assert (await _refresh(c, tokens)).status_code == 401  # replayed
+diff --git a/services/user-service/tests/test_refresh_rotation.py b/services/user-service/tests/test_refresh_rotation.py
+index a31bf24..d954fa0 100644
+--- a/services/user-service/tests/test_refresh_rotation.py
++++ b/services/user-service/tests/test_refresh_rotation.py
+@@ -1,14 +1,16 @@
+-"""P2-2: refresh-token rotation + reuse detection on /auth/refresh.
++"""P2-2, MVP-224: refresh-token rotation + reuse detection on /auth/refresh.
+ 
+-Each refresh must revoke the CONSUMED refresh token and issue a fresh pair, so a
+-replayed old refresh token is rejected after one rotation. Replaying an already-rotated
+-token additionally revokes the whole family (all the user's sessions).
++Each refresh must use up the CONSUMED refresh token and issue a fresh pair, so a
++replayed old refresh token is rejected once the grace for an exact retry is over. Replaying an already-rotated
++token additionally revokes its family (the session it belongs to), and only that one.
+ """
+ from __future__ import annotations
+ 
+-from identity_testkit import SECRET, build_identity_app, client_for, login, seed_user
++from uuid import UUID
+ 
+-from src.auth import SessionConfig, SessionManager
++from identity_testkit import SECRET, RotationClock, build_identity_app, claims, client_for, login, seed_user
++
++from src.auth import InMemoryRefreshRotationStore, SessionConfig, SessionManager
+ 
+ REFRESH = "/api/v1/auth/refresh"
+ 
+@@ -16,19 +18,19 @@ REFRESH = "/api/v1/auth/refresh"
+ class _RecordingSessionManager(SessionManager):
+     def __init__(self) -> None:
+         super().__init__(SessionConfig(secret_key=SECRET))
+-        self.revoked_users: list = []
++        self.revoked_sessions: list = []
+ 
+-    async def revoke_all_user_sessions(self, user_id):
+-        self.revoked_users.append(user_id)
+-        return await super().revoke_all_user_sessions(user_id)
++    async def revoke_session(self, session_id):
++        self.revoked_sessions.append(session_id)
++        return await super().revoke_session(session_id)
+ 
+ 
+ async def test_replayed_refresh_token_rejected_after_one_rotation():
+-    sessions = _RecordingSessionManager()
+-    app, state = build_identity_app(session_manager=sessions)
++    sessions, clock = _RecordingSessionManager(), RotationClock()
++    app, state = build_identity_app(session_manager=sessions, rotation_store=InMemoryRefreshRotationStore(clock=clock))
+     uid = (await seed_user(state)).user_id
+     async with client_for(app) as c:
+-        pair = await login(c)
++        pair, other = await login(c), await login(c)
+ 
+         # First rotation succeeds and returns a fresh pair.
+         resp = await c.post(REFRESH, json={"refresh_token": pair["refresh_token"]})
+@@ -36,11 +38,15 @@ async def test_replayed_refresh_token_rejected_after_one_rotation():
+         assert resp.json()["refresh_token"] and resp.json()["access_token"]
+         assert resp.json()["refresh_token"] != pair["refresh_token"]
+ 
+-        # Replaying the ORIGINAL (now consumed) refresh token is rejected...
++        # Replaying the ORIGINAL (now consumed) refresh token after the grace is rejected...
++        clock.now += 31
+         replay = await c.post(REFRESH, json={"refresh_token": pair["refresh_token"]})
+-    assert replay.status_code == 401
+-    # ...and the reuse triggers a family revoke of all the user's sessions.
+-    assert uid in sessions.revoked_users
++        assert replay.status_code == 401
++        # ...and the reuse revokes the session of that token, and no other session of the user.
++        assert sessions.revoked_sessions == [UUID(claims(pair["refresh_token"])["sid"])]
++        (left,) = await sessions.get_user_sessions(uid)
++        assert str(left.session_id) == claims(other["refresh_token"])["sid"]
++        assert (await c.post(REFRESH, json={"refresh_token": other["refresh_token"]})).status_code == 200
+ 
+ 
+ async def test_rotated_refresh_token_still_works_once():
+@@ -53,4 +59,4 @@ async def test_rotated_refresh_token_still_works_once():
+         # The freshly-issued refresh token is itself usable for the next rotation.
+         resp2 = (await c.post(REFRESH, json={"refresh_token": resp1["refresh_token"]})).json()
+     assert resp2["refresh_token"] and resp2["refresh_token"] != resp1["refresh_token"]
+-    assert sessions.revoked_users == []  # no reuse, no family revoke
++    assert sessions.revoked_sessions == []  # no reuse, no family revoke
+diff --git a/services/user-service/tests/test_ws14_f2_column_updates.py b/services/user-service/tests/test_ws14_f2_column_updates.py
+index 42eb863..bc07d75 100644
+--- a/services/user-service/tests/test_ws14_f2_column_updates.py
++++ b/services/user-service/tests/test_ws14_f2_column_updates.py
+@@ -61,6 +61,9 @@ class _Sessions:
+         self.created.append(user.user_id)
+         return SimpleNamespace(session_id=uuid4())
+ 
++    def ends_at(self, session) -> None:
++        return None
++
+ 
+ class _Events:
+     def __init__(self) -> None:
+diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
+index 059dcfb..3e63847 100644
+--- a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
++++ b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f2_column_updates_pg.py
+@@ -54,6 +54,9 @@ class _Recorder:
+         self.sessions.append(user.user_id)
+         return SimpleNamespace(session_id=uuid4())
+ 
++    def ends_at(self, session) -> None:
++        return None
++
+     async def publish_email_verified(self, user_id) -> None:
+         self.verified.append(user_id)
+ 
+diff --git a/tests/realinfra/identity-auth-mfa/test_mvp_224_atomic_rotation_redis.py b/tests/realinfra/identity-auth-mfa/test_mvp_224_atomic_rotation_redis.py
+new file mode 100644
+index 0000000..53eb4a3
+--- /dev/null
++++ b/tests/realinfra/identity-auth-mfa/test_mvp_224_atomic_rotation_redis.py
+@@ -0,0 +1,110 @@
++"""tests/realinfra/identity-auth-mfa/test_mvp_224_atomic_rotation_redis.py
++MVP-224 on real Redis: the Lua swap admits exactly one rotation under concurrency, then grace, then reuse."""
++from __future__ import annotations
++
++import asyncio
++from collections import Counter
++from datetime import datetime, timedelta, timezone
++from uuid import uuid4
++
++import pytest
++import redis.asyncio as aioredis
++from identity_testkit import (
++    RedisRefreshRotationStore,
++    bearer,
++    build_identity_app,
++    claims,
++    client_for,
++    login,
++    redis_sessions,
++    seed_user,
++)
++
++from solace_security.middleware import build_token_blacklist
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++CLIENTS = pytest.mark.parametrize("decode_responses", [True, False], ids=["text", "bytes"])
++REFRESH = "/api/v1/auth/refresh"
++
++
++@CLIENTS
++async def test_mvp_224_lua_swap_is_atomic_then_grace_then_reuse(redis_url, decode_responses):
++    client = aioredis.from_url(redis_url, decode_responses=decode_responses)
++    try:
++        store = RedisRefreshRotationStore(client, grace_seconds=2)
++        jti = str(uuid4())
++        expires_at = datetime.now(timezone.utc) + timedelta(days=1)
++        outcomes = await asyncio.gather(*(store.consume(jti, expires_at=expires_at, child_jti=str(uuid4()))
++                                          for _ in range(20)))
++        assert Counter(o.kind for o in outcomes) == {"rotate": 1, "grace": 19}
++        assert len({o.child_jti for o in outcomes}) == 1
++        ttl = await client.ttl(f"refresh_rot:{jti}")
++        assert 0 < ttl <= 86400
++        await asyncio.sleep(2.3)
++        late = await store.consume(jti, expires_at=expires_at + timedelta(days=9), child_jti=str(uuid4()))
++        assert late.kind == "reuse" and late.child_jti == outcomes[0].child_jti
++        assert await client.ttl(f"refresh_rot:{jti}") < ttl, "a later use changed the entry"
++    finally:
++        await client.aclose()
++
++
++async def test_mvp_224_the_grace_counts_from_the_first_use(redis_url):
++    """A thief who repeats the token every few seconds must not keep the grace open."""
++    client = aioredis.from_url(redis_url, decode_responses=True)
++    try:
++        store, jti = RedisRefreshRotationStore(client, grace_seconds=4), str(uuid4())
++        expires_at = datetime.now(timezone.utc) + timedelta(days=1)
++        kinds = []
++        for pause in (2, 2.3, 0):
++            kinds.append((await store.consume(jti, expires_at=expires_at, child_jti=str(uuid4()))).kind)
++            await asyncio.sleep(pause)
++        assert kinds == ["rotate", "grace", "reuse"]
++    finally:
++        await client.aclose()
++
++
++@CLIENTS
++async def test_mvp_224_a_damaged_entry_is_an_error_not_a_rotation(redis_url, decode_responses):
++    client = aioredis.from_url(redis_url, decode_responses=decode_responses)
++    try:
++        store, jti = RedisRefreshRotationStore(client), str(uuid4())
++        await client.set(f"refresh_rot:{jti}", "no-separator", ex=60)
++        with pytest.raises(aioredis.ResponseError):
++            await store.consume(jti, expires_at=datetime.now(timezone.utc) + timedelta(days=1), child_jti="new")
++    finally:
++        await client.aclose()
++
++
++@CLIENTS
++async def test_mvp_224_parallel_refreshes_keep_one_family_and_reuse_ends_one_session(redis_url, decode_responses):
++    """The whole route on two clients, as two instances of the service would run it."""
++    client = aioredis.from_url(redis_url, decode_responses=decode_responses)
++    other = aioredis.from_url(redis_url, decode_responses=decode_responses)
++    try:
++        app, state = build_identity_app(token_blacklist=build_token_blacklist(client),
++                                        session_manager=redis_sessions(client),
++                                        rotation_store=RedisRefreshRotationStore(client, grace_seconds=2))
++        await seed_user(state)
++        twin, twin_state = build_identity_app(token_blacklist=state.token_blacklist,
++                                              session_manager=redis_sessions(other),
++                                              rotation_store=RedisRefreshRotationStore(other, grace_seconds=2))
++        twin_state.user_repository = state.user_repository
++        async with client_for(app) as c1, client_for(twin) as c2:
++            stolen, device = await login(c1), await login(c1)
++
++            def refresh(client, tokens):
++                return client.post(REFRESH, json={"refresh_token": tokens["refresh_token"]})
++
++            answers = await asyncio.gather(*(refresh(c, stolen) for c in (c1, c2) * 5))
++            assert [r.status_code for r in answers] == [200] * 10
++            assert len({claims(r.json()["refresh_token"])["jti"] for r in answers}) == 1
++            await asyncio.sleep(2.3)
++            reuse = await refresh(c2, stolen)
++            assert (reuse.status_code, reuse.json()["error"]["code"]) == (401, "REFRESH_REUSED")
++            child = answers[0].json()
++            assert (await refresh(c1, child)).status_code == 401
++            assert (await c1.post("/api/v1/auth/logout", headers=bearer(child["access_token"]))).status_code == 401
++            assert (await refresh(c1, device)).status_code == 200
++    finally:
++        await client.aclose()
++        await other.aclose()
