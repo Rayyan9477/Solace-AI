@@ -1,0 +1,175 @@
+"""WS-08 identity test kit: the user-service identity stack in process (helper module, holds no tests)."""
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator, Awaitable
+from contextlib import asynccontextmanager
+from datetime import timedelta
+from types import SimpleNamespace
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+import httpx
+import jwt
+from fastapi import FastAPI
+from fixtures import (
+    InMemoryAccountTokenRepository,
+    InMemoryConsentRepository,
+    InMemoryUserPreferencesRepository,
+    InMemoryUserRepository,
+)
+
+from solace_infrastructure.runtime import ServiceRuntimeSpec, create_service_app
+from src.api_auth import auth_router
+from src.auth import (
+    InMemoryRefreshRotationStore,
+    RedisRefreshRotationStore,  # noqa: F401 - for tests/realinfra, which take service names from here
+    RedisSessionManager,
+    SessionConfig,
+    SessionManager,
+    SessionRevoker,
+)
+from src.domain.entities import User
+from src.domain.service import UserService
+from src.domain.value_objects import AccountStatus, UserRole
+from src.infrastructure.jwt_service import InMemoryTokenBlacklist, JWTConfig, JWTService
+from src.infrastructure.oauth_google import GoogleIdentity, GoogleOAuthSettings
+from src.infrastructure.password_service import PasswordConfig, PasswordService
+from src.oauth import InMemoryOAuthStateStore
+
+SECRET = "test_secret_key_for_pytest_only_not_for_production_use_minimum_32_chars"  # noqa: S105 - synthetic
+PASSWORD = "Correct-Horse-9"  # noqa: S105 - synthetic
+FAST_PASSWORDS = PasswordConfig(argon2_time_cost=1, argon2_memory_cost=8192)
+BASE_URL = "https://auth.example"
+
+
+class IdentityTestState(SimpleNamespace):
+    def increment_stat(self, name: str) -> None:
+        self.stats[name] = self.stats.get(name, 0) + 1
+
+
+class RotationClock:
+    """The clock of an ``InMemoryRefreshRotationStore``; move ``now`` past the grace to replay a refresh token."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def redis_sessions(client: Any) -> RedisSessionManager:
+    return RedisSessionManager(client, SessionConfig(secret_key=SECRET))
+
+
+def build_identity_state(**overrides: Any) -> IdentityTestState:
+    blacklist = overrides.pop("token_blacklist", None) or InMemoryTokenBlacklist()
+    passwords = overrides.pop("password_service", None) or PasswordService(FAST_PASSWORDS)
+    users, prefs, consents = InMemoryUserRepository(), InMemoryUserPreferencesRepository(), InMemoryConsentRepository()
+    account_tokens = InMemoryAccountTokenRepository()
+    sessions = overrides.pop("session_manager", None) or SessionManager(SessionConfig(secret_key=SECRET))
+    state = IdentityTestState(
+        stats={}, initialized=True, settings=None, token_blacklist=blacklist, password_service=passwords,
+        jwt_service=JWTService(JWTConfig(secret_key=SECRET), blacklist=blacklist),
+        user_repository=users, preferences_repository=prefs, consent_repository=consents,
+        account_token_repository=account_tokens,
+        user_service=UserService(user_repository=users, preferences_repository=prefs,
+                                 consent_repository=consents, password_service=passwords,
+                                 account_token_repository=account_tokens),
+        session_manager=sessions,
+        session_revoker=SessionRevoker(sessions, blacklist, access_token_ttl=timedelta(minutes=15)),
+        rotation_store=InMemoryRefreshRotationStore(),
+        oauth_settings=None, oauth_state_store=None, oauth_http_client_factory=None, oauth_id_token_verifier=None,
+    )
+    for name, value in overrides.items():
+        setattr(state, name, value)
+    return state
+
+
+def build_identity_app(state: IdentityTestState | None = None, **overrides: Any) -> tuple[FastAPI, IdentityTestState]:
+    """The identity routes behind the edge runtime app. A strict ``ENVIRONMENT`` also needs ``CORS_ALLOWED_ORIGINS``."""
+    state = state or build_identity_state(**overrides)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        yield
+
+    spec = ServiceRuntimeSpec(service_name="user-service", environment="test", edge=True)
+    # auth_router carries /api/v1 and the OAuth routes itself; main.ROUTERS mounts it the same way.
+    app = create_service_app(spec, lifespan=lifespan, routers=[(auth_router, "")], title="identity-test")
+    app.state.service = state
+    return app, state
+
+
+def client_for(app: FastAPI, *, base_url: str = BASE_URL) -> httpx.AsyncClient:
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base_url)
+
+
+async def seed_user(state: IdentityTestState, *, email: str = "alice@example.com", password: str = PASSWORD,
+                    role: UserRole = UserRole.USER, status: AccountStatus = AccountStatus.ACTIVE,
+                    verified: bool = True, **fields: Any) -> User:
+    """Store a user and return a copy: the store changes its own row in place, so that row always equals itself."""
+    user = User(email=email, password_hash=state.password_service.hash_password(password), display_name="Test User",
+                role=role, status=status, email_verified=verified, **fields)
+    return (await state.user_repository.save(user)).model_copy()
+
+
+async def login(client: httpx.AsyncClient, *, email: str = "alice@example.com", password: str = PASSWORD,
+                headers: dict[str, str] | None = None) -> dict[str, Any]:
+    response = await client.post("/api/v1/auth/login", json={"email": email, "password": password}, headers=headers)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def claims(token: str) -> dict[str, Any]:
+    return jwt.decode(token, options={"verify_signature": False})
+
+
+def bearer(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+class _FakeGoogleHttpClient:
+    """Stands in for ``httpx.AsyncClient`` at Google's token endpoint."""
+
+    async def post(self, url: str, **kwargs: Any) -> httpx.Response:
+        return httpx.Response(200, json={"id_token": "synthetic.id.token"})
+
+
+def enable_google_oauth(state: IdentityTestState, *, identity: GoogleIdentity,
+                        settings: GoogleOAuthSettings | None = None) -> None:
+    """Turn Google sign-in on; every id_token verifies as ``identity``."""
+    state.oauth_settings = settings or GoogleOAuthSettings(
+        client_id="test-google-client-id", client_secret="test-google-client-secret",  # noqa: S106 - synthetic
+        redirect_uri=f"{BASE_URL}/api/v1/auth/oauth/google/callback",
+    )
+    state.oauth_state_store = InMemoryOAuthStateStore()
+    state.oauth_http_client_factory = _FakeGoogleHttpClient
+    state.oauth_id_token_verifier = lambda id_token, oauth_settings: identity
+
+
+async def google_round_trip(client: httpx.AsyncClient) -> httpx.Response:
+    start = await client.get("/api/v1/auth/oauth/google/start")
+    assert start.status_code == 302, start.text
+    state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
+    return await client.get("/api/v1/auth/oauth/google/callback", params={"code": "synthetic-code", "state": state})
+
+
+async def ticks_during(awaitable: Awaitable[Any]) -> tuple[Any, int]:
+    """Run `awaitable` while a 20 ms ticker counts how often the event loop was free."""
+    ticks = 0
+    done = asyncio.Event()
+
+    async def ticker() -> None:
+        nonlocal ticks
+        while not done.is_set():
+            await asyncio.sleep(0.02)
+            ticks += 1
+
+    task = asyncio.create_task(ticker())
+    try:
+        result = await awaitable
+    finally:
+        done.set()
+        await task
+    return result, ticks

@@ -4,11 +4,13 @@ Orchestrates personality detection, profile management, and style adaptation.
 """
 from __future__ import annotations
 import asyncio
+import copy
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, TYPE_CHECKING
 from uuid import UUID, uuid4
+from weakref import WeakValueDictionary
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
@@ -29,6 +31,7 @@ from ..schemas import (
     GetStyleRequest, GetStyleResponse,
     AdaptResponseRequest, AdaptResponseResponse,
 )
+from .errors import ProfilePersistenceError
 from .trait_detector import TraitDetector, TraitDetectorSettings
 from .style_adapter import StyleAdapter, StyleAdapterSettings
 
@@ -62,48 +65,46 @@ class PersonalityProfile:
 
 
 class ProfileStore:
-    """In-memory profile storage with caching. Thread-safe via asyncio.Lock."""
+    """In-memory profile cache.
+
+    ``save`` and ``delete`` do not lock: the caller holds ``user_lock`` around the whole
+    read, change, persist and cache sequence. The lock is not reentrant and covers this process only.
+    """
 
     def __init__(self) -> None:
         self._profiles: dict[UUID, PersonalityProfile] = {}
         self._cache_timestamps: dict[UUID, float] = {}
-        self._locks: dict[UUID, asyncio.Lock] = {}
-        self._global_lock = asyncio.Lock()
+        # Weak: a lock lives only while a call holds it or waits for it.
+        self._locks: WeakValueDictionary[UUID, asyncio.Lock] = WeakValueDictionary()
 
-    async def _get_lock(self, user_id: UUID) -> asyncio.Lock:
-        """Get per-user lock, creating if needed."""
-        if user_id not in self._locks:
-            async with self._global_lock:
-                if user_id not in self._locks:
-                    self._locks[user_id] = asyncio.Lock()
-        return self._locks[user_id]
+    def user_lock(self, user_id: UUID) -> asyncio.Lock:
+        """The user's lock: the one in use, or a new one if no call uses it."""
+        lock = self._locks.get(user_id)
+        if lock is None:
+            lock = self._locks[user_id] = asyncio.Lock()
+        return lock
 
     def get(self, user_id: UUID) -> PersonalityProfile | None:
         """Get profile by user ID."""
         return self._profiles.get(user_id)
 
     async def save(self, profile: PersonalityProfile) -> PersonalityProfile:
-        """Save profile (per-user lock prevents concurrent overwrites)."""
-        lock = await self._get_lock(profile.user_id)
-        async with lock:
-            profile.updated_at = datetime.now(timezone.utc)
-            self._profiles[profile.user_id] = profile
-            self._cache_timestamps[profile.user_id] = time.time()
-            return profile
+        """Save profile. The caller holds the user's lock."""
+        self._profiles[profile.user_id] = profile
+        self._cache_timestamps[profile.user_id] = time.time()
+        return profile
 
     def exists(self, user_id: UUID) -> bool:
         """Check if profile exists."""
         return user_id in self._profiles
 
     async def delete(self, user_id: UUID) -> bool:
-        """Delete profile."""
-        lock = await self._get_lock(user_id)
-        async with lock:
-            if user_id in self._profiles:
-                del self._profiles[user_id]
-                self._cache_timestamps.pop(user_id, None)
-                return True
-            return False
+        """Delete profile. The caller holds the user's lock."""
+        if user_id in self._profiles:
+            del self._profiles[user_id]
+            self._cache_timestamps.pop(user_id, None)
+            return True
+        return False
 
     def count(self) -> int:
         """Count total profiles."""
@@ -171,39 +172,52 @@ class PersonalityOrchestrator(ServiceBase):
         )
 
     async def _get_cached_profile(self, user_id: UUID) -> PersonalityProfile | None:
-        """Get profile from cache, falling back to repository if available."""
+        """Get profile from cache, falling back to repository if available. Do not change the result."""
         profile = self._profile_store.get(user_id)
-        if profile is not None:
+        if profile is not None or self._repository is None:
             return profile
-        if self._repository is None:
-            return None
+        async with self._profile_store.user_lock(user_id):
+            # A write may have filled the cache while this call waited for the lock.
+            profile = self._profile_store.get(user_id)
+            if profile is None:
+                profile = await self._read_stored_profile(user_id)
+                if profile is not None:
+                    await self._profile_store.save(profile)
+                    logger.info("profile_loaded_from_repo", user_id=str(user_id))
+            return profile
+
+    async def _read_stored_profile(self, user_id: UUID) -> PersonalityProfile | None:
+        """The profile as the repository holds it now, or None if there is none.
+
+        A failed read raises: taken for "no profile", it would let a fresh one replace the stored history.
+        """
         try:
             entity = await self._repository.get_profile_by_user(user_id)
-            if entity is None:
-                return None
-            profile = self._entity_to_profile(entity)
-            await self._profile_store.save(profile)
-            logger.info("profile_loaded_from_repo", user_id=str(user_id))
-            return profile
+            return None if entity is None else self._entity_to_profile(entity)
         except Exception as e:
-            logger.warning("profile_repo_load_failed", user_id=str(user_id), error=str(e))
-            return None
+            logger.error("profile_repo_load_failed", user_id=str(user_id), error_type=type(e).__name__)
+            raise ProfilePersistenceError("the stored personality profile could not be read") from e
 
     async def _persist_profile(self, profile: PersonalityProfile) -> None:
-        """Persist profile to repository if available."""
+        """Persist profile to repository if available. A failure raises in every environment.
+
+        Scores that the domain objects refuse raise their ValueError: the store did not fail.
+        The caller holds the user's lock.
+        """
         if self._repository is None:
             return
+        entity = self._profile_to_entity(profile)
         try:
-            entity = self._profile_to_entity(profile)
             await self._repository.save_profile(entity)
-        except Exception as e:
-            # B-2 (REV-36/44 class): a swallowed save left crisis/therapy callers
-            # reading a stale profile. Surface it — error-level always, and fail loud
-            # in production so ops sees it; /detect stays available in dev/test.
-            import os
-            logger.error("profile_persist_failed", user_id=str(profile.user_id), error=str(e))
-            if os.environ.get("ENVIRONMENT", "development") == "production":
+        except BaseException as e:
+            # A write that failed or was cancelled may still be stored, so the cached profile can be
+            # behind the database. The next read loads what is really there.
+            await self._profile_store.delete(profile.user_id)
+            if not isinstance(e, Exception):
                 raise
+            logger.error("profile_persist_failed", user_id=str(profile.user_id), error_type=type(e).__name__)
+            raise ProfilePersistenceError("the personality profile could not be stored") from e
+        profile.updated_at = entity.updated_at  # the repository sets it when it saves
 
     def _profile_to_entity(self, profile: PersonalityProfile) -> Any:
         """Convert in-memory profile to domain entity for persistence."""
@@ -278,20 +292,25 @@ class PersonalityOrchestrator(ServiceBase):
         start_time = time.perf_counter()
         self._request_count += 1
         self._detection_count += 1
-        ocean_scores = await self._trait_detector.detect(request.text, request.sources)
+        outcome = await self._trait_detector.assess(request.text, request.sources)
+        ocean_scores = outcome.scores
+        contributors = outcome.contributing_sources
+        if len(contributors) > 1:
+            assessment_source = AssessmentSource.ENSEMBLE
+        elif contributors:
+            assessment_source = contributors[0]
+        else:
+            assessment_source = request.sources[0] if request.sources else AssessmentSource.ENSEMBLE
         evidence = []
         if request.include_evidence:
             evidence = self._extract_evidence(ocean_scores)
-        profile = await self._get_or_create_profile(request.user_id)
-        profile = self._update_profile_with_assessment(profile, ocean_scores)
-        await self._profile_store.save(profile)
-        await self._persist_profile(profile)
+        await self._apply_assessment(request.user_id, ocean_scores)
         processing_time_ms = (time.perf_counter() - start_time) * 1000
         logger.info("personality_detected", user_id=str(request.user_id), confidence=ocean_scores.overall_confidence, processing_time_ms=round(processing_time_ms, 2))
         return DetectPersonalityResponse(
             user_id=request.user_id,
             ocean_scores=ocean_scores,
-            assessment_source=AssessmentSource.ENSEMBLE if len(request.sources) > 1 else request.sources[0],
+            assessment_source=assessment_source,
             confidence=ocean_scores.overall_confidence,
             evidence=evidence,
             processing_time_ms=processing_time_ms,
@@ -308,10 +327,7 @@ class PersonalityOrchestrator(ServiceBase):
         like a real detection result (same EMA path + history append).
         """
         self._request_count += 1
-        profile = await self._get_or_create_profile(user_id)
-        profile = self._update_profile_with_assessment(profile, scores)
-        await self._profile_store.save(profile)
-        await self._persist_profile(profile)
+        await self._apply_assessment(user_id, scores)
         logger.info("profile_updated_from_scores", user_id=str(user_id), source=source.value)
         return await self.get_profile(user_id)
 
@@ -329,8 +345,9 @@ class PersonalityOrchestrator(ServiceBase):
         style = self._style_adapter.get_style_parameters(profile.ocean_scores)
         recommendations = self._style_adapter.get_recommendations(profile.ocean_scores)
         if profile.style_parameters is None:
-            profile.style_parameters = style
-            await self._profile_store.save(profile)
+            async with self._profile_store.user_lock(request.user_id):
+                if self._profile_store.get(request.user_id) is profile:
+                    await self._profile_store.save(replace(profile, style_parameters=style))
         logger.info("style_retrieved", user_id=str(request.user_id), style_type=style.style_type.value)
         return GetStyleResponse(
             user_id=request.user_id,
@@ -402,43 +419,65 @@ class PersonalityOrchestrator(ServiceBase):
         is never reported as complete. Returns the :class:`ErasureReport` when a
         persistent store was erased, or ``None`` for the in-memory-only fallback.
         """
-        # Clear the in-memory cache first, regardless of the persistent-store
-        # outcome — leaving cached PHI behind after an erasure request is unsafe.
-        await self._profile_store.delete(user_id)
+        # A running write or load for this user finishes first; otherwise it would store or cache
+        # the profile again after the erase.
+        async with self._profile_store.user_lock(user_id):
+            # Clear the in-memory cache first, regardless of the persistent-store
+            # outcome — leaving cached PHI behind after an erasure request is unsafe.
+            await self._profile_store.delete(user_id)
 
-        if self._repository is None:
-            logger.info("user_data_erased_memory_only", user_id=str(user_id))
-            return None
+            if self._repository is None:
+                logger.info("user_data_erased_memory_only", user_id=str(user_id))
+                return None
 
-        erasure = build_user_data_erasure(self._repository)
-        # C.2 RLS: run the DELETEs with the GUC scoped to the TARGET user. The erase
-        # endpoint authenticates via get_current_user, so the request GUC is the
-        # CALLER's id — for an admin erasing another user that would RLS-filter the
-        # DELETE to the admin's own rows and silently erase nothing. Set it to the
-        # target for the duration of the erase, then restore the caller's context.
-        from solace_common.request_context import (
-            reset_current_user_id,
-            set_current_user_id,
-        )
-        token = set_current_user_id(str(user_id))
-        try:
-            report = await erasure.erase(str(user_id), audit_emit=audit_emit)
-        finally:
-            reset_current_user_id(token)
-        logger.info(
-            "user_data_erased",
-            user_id=str(user_id),
-            total_deleted=report.total_deleted,
-        )
-        return report
+            erasure = build_user_data_erasure(self._repository)
+            # C.2 RLS: run the DELETEs with the GUC scoped to the TARGET user. The erase
+            # endpoint authenticates via get_current_user, so the request GUC is the
+            # CALLER's id — for an admin erasing another user that would RLS-filter the
+            # DELETE to the admin's own rows and silently erase nothing. Set it to the
+            # target for the duration of the erase, then restore the caller's context.
+            from solace_common.request_context import (
+                reset_current_user_id,
+                set_current_user_id,
+            )
+            token = set_current_user_id(str(user_id))
+            try:
+                report = await erasure.erase(str(user_id), audit_emit=audit_emit)
+            finally:
+                reset_current_user_id(token)
+            logger.info(
+                "user_data_erased",
+                user_id=str(user_id),
+                total_deleted=report.total_deleted,
+            )
+            return report
 
     async def _get_or_create_profile(self, user_id: UUID) -> PersonalityProfile:
-        """Get existing profile or create new one."""
-        profile = await self._get_cached_profile(user_id)
+        """A profile the caller may change: the stored one, or a new one. The caller holds the user's lock.
+
+        With a repository it is always read from there. The cache of this process can be behind what
+        another process stored or erased.
+        """
+        if self._repository is not None:
+            profile = await self._read_stored_profile(user_id)
+        else:
+            profile = copy.deepcopy(self._profile_store.get(user_id))
         if profile is None:
             profile = PersonalityProfile(user_id=user_id)
             logger.info("profile_created", user_id=str(user_id))
         return profile
+
+    async def _apply_assessment(self, user_id: UUID, scores: OceanScoresDTO) -> None:
+        """Add one assessment to the user's profile: persist it first, then cache it (MVP-304).
+
+        The cache never holds an assessment that is not stored. After a failed write it holds no profile
+        for the user (see ``_persist_profile``), and a retry starts from the stored one.
+        """
+        async with self._profile_store.user_lock(user_id):
+            profile = await self._get_or_create_profile(user_id)
+            profile = self._update_profile_with_assessment(profile, scores)
+            await self._persist_profile(profile)
+            await self._profile_store.save(profile)
 
     def _update_profile_with_assessment(self, profile: PersonalityProfile, scores: OceanScoresDTO) -> PersonalityProfile:
         """Update profile with new assessment."""
@@ -457,6 +496,7 @@ class PersonalityOrchestrator(ServiceBase):
         profile.stability_score = self._compute_stability(profile)
         profile.style_parameters = self._style_adapter.get_style_parameters(profile.ocean_scores)
         profile.version += 1
+        profile.updated_at = datetime.now(timezone.utc)
         return profile
 
     def _aggregate_scores(self, current: OceanScoresDTO, new: OceanScoresDTO) -> OceanScoresDTO:

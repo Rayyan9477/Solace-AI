@@ -842,7 +842,7 @@ async def test_mvp_019_the_shutdown_waits_for_the_watch_that_follows_a_failed_wr
 async def test_mvp_019_a_level_that_a_given_up_graph_raises_after_the_reply_leaves_a_stored_watch(monkeypatch):
     _stub_nodes(monkeypatch)
     chat = Chat(turn_timeout_seconds=0.3)
-    async def stubborn(state, config):
+    async def stubborn(state, config, **options):
         try:
             await asyncio.sleep(30)
         except asyncio.CancelledError:

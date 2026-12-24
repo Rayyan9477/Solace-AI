@@ -91,15 +91,27 @@ def build_personality_orchestrator(
     *,
     llm_client: UnifiedLLMClient | None,
 ) -> PersonalityOrchestrator:
-    """Compose the orchestrator on the runtime's Postgres pool (the only composition seam)."""
+    """Compose the orchestrator on the runtime's Postgres pool and PHI codec (the only composition seam).
+
+    Strict environments refuse to start without either one. Elsewhere the profiles then stay in
+    memory only: nothing is ever stored unencrypted.
+    """
     from .domain.style_adapter import StyleAdapter
     from .domain.trait_detector import TraitDetector, TraitDetectorSettings
 
+    missing = [
+        component
+        for component, value in (("postgres", runtime.pg_pool), ("phi_codec", runtime.phi_codec))
+        if value is None
+    ]
+    if missing and (is_strict_environment(settings.environment) or is_strict_environment()):
+        raise StartupDependencyError(missing[0], "personality-service requires Postgres and the PHI codec")
     repository = None
-    if runtime.pg_pool is not None:
-        from solace_infrastructure.database.connection_manager import ConnectionPoolManager
+    if missing:
+        logger.warning("personality_persistence_disabled", missing=missing)
+    else:
         from .infrastructure.postgres_repository import PostgresPersonalityRepository
-        repository = PostgresPersonalityRepository(ConnectionPoolManager)
+        repository = PostgresPersonalityRepository(codec=runtime.phi_codec)
     trait_detector = TraitDetector(
         TraitDetectorSettings(
             enable_llm_detection=settings.enable_llm_detection and llm_client is not None
@@ -145,6 +157,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             return ok, "initialized" if ok else "not_initialized"
 
         runtime.register_readiness_check("personality_orchestrator", _orchestrator_ready)
+        runtime.register_readiness_check("llm", llm_client.readiness, critical=False)
         app.state.settings = settings
         app.state.personality_orchestrator = orchestrator
         app.state.llm_client = llm_client

@@ -425,21 +425,19 @@ class TestRepositoryFactoryPatterns:
             RepositoryFactory.get_default()
         RepositoryFactory.reset()
 
-    def test_personality_repository_factory_rejects_test_env(self):
-        """get_default() refuses the production factory under ENVIRONMENT=test.
+    def test_personality_repository_factory_has_no_default_and_needs_a_codec(self):
+        """No path of the factory reaches Postgres by itself (WS-18.4).
 
-        Personality mirrors the diagnosis guardrail: tests must use
-        InMemoryPersonalityRepository from fixtures rather than the Postgres
-        factory.
+        There is no default instance that a test could pick up by accident, and a
+        repository cannot be made without the PHI codec, so none can store plaintext.
         """
         from services.personality_service.src.infrastructure.repository import (
             RepositoryFactory,
         )
 
-        RepositoryFactory.reset()
-        with pytest.raises(RuntimeError, match="InMemoryPersonalityRepository"):
-            RepositoryFactory.get_default()
-        RepositoryFactory.reset()
+        assert not hasattr(RepositoryFactory, "get_default")
+        with pytest.raises(TypeError):
+            RepositoryFactory.create_postgres()
 
 
 # ---------------------------------------------------------------------------

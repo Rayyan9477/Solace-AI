@@ -30,7 +30,6 @@ PBKDF2_ITERATIONS = 600000
 # MVP-092: accepted ENCRYPTION_MASTER_KEY encodings.
 _MASTER_KEY_BASE64_PREFIX = "base64:"
 _MASTER_KEY_HEX_PATTERN = re.compile(r"[0-9A-Fa-f]{64}")
-_STRICT_ENVIRONMENTS = frozenset({"staging", "production"})
 # Fixed text: it names the working formats and never includes the value, its length or a fragment.
 _MASTER_KEY_FORMAT_ERROR = (
     "ENCRYPTION_MASTER_KEY must be exactly 32 bytes of key material: 64 hex characters "
@@ -41,8 +40,10 @@ _MASTER_KEY_FORMAT_ERROR = (
 
 
 def _strict_environment() -> bool:
-    """True in staging and production (the IF-01 ``is_strict_environment`` rule, read locally)."""
-    return os.environ.get("ENVIRONMENT", "development").strip().lower() in _STRICT_ENVIRONMENTS
+    """True in staging and production (the IF-01 ``is_strict_environment`` rule)."""
+    from solace_security.production_guards import is_strict_environment
+
+    return is_strict_environment()
 
 
 def parse_master_key(value: str, *, strict: bool) -> bytes:
@@ -98,6 +99,11 @@ class EncryptionSettings(BaseSettings):
     ``base64:<base64 of 32 bytes>``; a raw 32-character value is accepted only outside
     staging/production (see ``parse_master_key``). The decoded bytes are exposed as
     ``master_key_bytes``.
+
+    Rotation is by key id and applies to the PHI codec (``phi_codec``) only: set a new master_key
+    with a new key_id and move the old pair into retired_keys_json, or the old rows cannot be read.
+    ``enable_key_rotation`` and ``key_rotation_days`` are advisory: nothing rotates a key on a
+    schedule. ``search_hash_salt`` never rotates: a new salt breaks every stored search hash.
     """
 
     master_key: SecretStr = Field(
@@ -114,8 +120,20 @@ class EncryptionSettings(BaseSettings):
         default=SecretStr(""),
         description="Salt for deterministic search hashes. Set via ENCRYPTION_SEARCH_HASH_SALT env var.",
     )
-    enable_key_rotation: bool = Field(default=True)
-    key_rotation_days: int = Field(default=90)
+    key_id: str = Field(
+        default="k1",
+        pattern=r"^[A-Za-z0-9_-]{1,32}$",
+        description="Id of the active master key, stored in every PHI codec envelope. Set via ENCRYPTION_KEY_ID env var.",
+    )
+    retired_keys_json: SecretStr = Field(
+        default=SecretStr("{}"),
+        description=(
+            "JSON object {key_id: master key} of retired keys, decrypt-only; blank means none. Checked when "
+            "the PHI codec is built. Set via ENCRYPTION_RETIRED_KEYS_JSON env var."
+        ),
+    )
+    enable_key_rotation: bool = Field(default=True, description="Advisory only; see the class docstring.")
+    key_rotation_days: int = Field(default=90, description="Advisory only; see the class docstring.")
     # hide_input_in_errors: defence in depth for str()/repr() of any ValidationError built from
     # this model; __init__ below keeps the ValidationError (whose errors()/json() still carry
     # the input, i.e. the key material) from escaping at all.

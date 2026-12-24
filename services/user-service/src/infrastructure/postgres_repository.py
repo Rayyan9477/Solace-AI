@@ -10,6 +10,10 @@ Every repository acquires its connections from the service's one ``"default"`` p
 (``user_preferences``, ``consent_records``) therefore need that context: a request's token sets it, and
 work without a request uses ``solace_common.request_context.acting_as_user`` (MVP-034).
 
+``USER_PII_FIELDS`` of the users table are ciphertext at rest (MVP-218): the PHI codec (IF-13) binds each value
+to its column and to the row's own ``id``, and ``email_hash`` is the blind index that finds an address. A value
+that cannot be read raises ``PHIDecryptError``; nothing is ever stored in plaintext instead.
+
 Architecture Layer: Infrastructure
 Principles: Repository Pattern, Dependency Inversion
 """
@@ -18,15 +22,17 @@ from __future__ import annotations
 import hashlib
 import json
 import secrets
-from collections.abc import Collection
+from collections.abc import AsyncIterator, Callable, Collection, Iterable, Mapping
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import timedelta
-from typing import Any
+from typing import Any, TypeVar
 from uuid import UUID, uuid4
 
 import asyncpg
 import structlog
 
 from solace_infrastructure.database import ConnectionPoolManager
+from solace_security.phi_codec import PHICodec, PHIDecryptError, get_phi_codec
 
 from ..domain.entities import User, UserPreferences
 from ..domain.value_objects import (
@@ -49,9 +55,58 @@ from .repository import (
 
 logger = structlog.get_logger(__name__)
 
-# ``users.encryption_key_id`` is NOT NULL with no default (EncryptedFieldMixin). User fields are stored in
-# plaintext until the PHI codec lands (WS-14.10), and this id says so.
-PLAINTEXT_KEY_ID = "none"
+_Clinician = TypeVar("_Clinician", User, ClinicianContact)
+
+# The encrypted columns of ``users``. ``encryption_key_id`` names the one key that all of them are under.
+USER_PII_FIELDS = ("email", "display_name", "phone_number", "bio")
+
+
+def email_search_hash(email: str, codec: PHICodec) -> str:
+    """The blind index of an address, ``users.email_hash``: the same for every spelling of its case."""
+    return codec.search_hash(email.strip().lower(), purpose="users.email")
+
+
+def _encrypted(codec: PHICodec, user_id: UUID, values: Mapping[str, str | None]) -> dict[str, str | None]:
+    """The columns to write for these plain ``USER_PII_FIELDS``; an email always brings its new ``email_hash``."""
+    columns = {
+        name: codec.encrypt(value, field=f"users.{name}", owner_id=user_id) for name, value in values.items()
+    }
+    if (email := values.get("email")) is not None:
+        columns["email_hash"] = email_search_hash(email, codec)
+    return columns
+
+
+def _decrypted(row: Mapping[str, Any], names: Iterable[str]) -> dict[str, str | None]:
+    """The plain values of these PII columns of a users row; an unreadable one is logged by name and raises."""
+    codec, plain = get_phi_codec(), {}
+    for name in names:
+        field = f"users.{name}"
+        try:
+            plain[name] = codec.decrypt(row[name], field=field, owner_id=row["id"])
+        except PHIDecryptError:
+            logger.error("user_pii_unreadable", user_id=str(row["id"]), field=field)
+            raise
+    return plain
+
+
+def _readable_clinicians(
+    rows: Collection[Mapping[str, Any]], convert: Callable[[Mapping[str, Any]], _Clinician],
+) -> list[_Clinician]:
+    """The clinicians whose rows can be read: one bad row must not stop the others from being paged.
+
+    Raises:
+        PHIDecryptError: when there are rows and none can be read. An empty list means that there is nobody.
+    """
+    readable = []
+    for row in rows:
+        try:
+            readable.append(convert(row))
+        except PHIDecryptError:
+            continue  # already logged, with the user and the field
+    if rows and not readable:
+        raise PHIDecryptError("none of the clinicians' rows can be read")
+    return readable
+
 
 # Signup writes both rows in one transaction; the single-row saves share the same SQL (MVP-106).
 USER_INSERT_SQL = """
@@ -60,10 +115,10 @@ USER_INSERT_SQL = """
         is_on_call, phone_number, timezone, locale, avatar_url, bio,
         email_verified, email_verification_token, login_attempts,
         locked_until, created_at, updated_at, last_login, deleted_at,
-        encryption_key_id
+        encryption_key_id, email_hash
     ) VALUES (
         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-        $13, $14, $15, $16, $17, $18, $19, $20, $21
+        $13, $14, $15, $16, $17, $18, $19, $20, $21, $22
     )
     RETURNING *
 """
@@ -114,19 +169,21 @@ PREFERENCES_INSERT_SQL = """
 
 def _user_insert_args(user: User) -> tuple[Any, ...]:
     """The bind values of ``USER_INSERT_SQL``, in order."""
+    codec = get_phi_codec()
+    pii = _encrypted(codec, user.user_id, {name: getattr(user, name) for name in USER_PII_FIELDS})
     return (
         user.user_id,
-        user.email,
+        pii["email"],
         user.password_hash,
-        user.display_name,
+        pii["display_name"],
         user.role.value,
         user.status.value,
         user.is_on_call,
-        user.phone_number,
+        pii["phone_number"],
         user.timezone,
         user.locale,
         user.avatar_url,
-        user.bio,
+        pii["bio"],
         user.email_verified,
         user.email_verification_token,
         user.login_attempts,
@@ -135,7 +192,8 @@ def _user_insert_args(user: User) -> tuple[Any, ...]:
         user.updated_at,
         user.last_login,
         user.deleted_at,
-        PLAINTEXT_KEY_ID,
+        codec.active_key_id,
+        pii["email_hash"],
     )
 
 
@@ -177,15 +235,15 @@ class PostgresUserRepository(UserRepository):
 
     async def save(self, user: User) -> User:
         """Save a new user to PostgreSQL."""
+        values = _user_insert_args(user)
         try:
             async with self._acquire() as conn:
-                await conn.fetchrow(USER_INSERT_SQL.format(schema=self._schema), *_user_insert_args(user))
-                logger.debug("user_saved_postgres", user_id=str(user.user_id))
-                return user
-        except Exception as e:
-            if "unique" in str(e).lower() or "duplicate" in str(e).lower():
-                raise DuplicateEntityError("User", user.email)
-            raise
+                await conn.fetchrow(USER_INSERT_SQL.format(schema=self._schema), *values)
+        except asyncpg.UniqueViolationError:
+            # ``from None``: asyncpg's detail quotes the colliding value.
+            raise DuplicateEntityError("User", user.email) from None
+        logger.debug("user_saved_postgres", user_id=str(user.user_id))
+        return user
 
     async def save_with_preferences(
         self,
@@ -195,15 +253,16 @@ class PostgresUserRepository(UserRepository):
         preferences_repository: UserPreferencesRepository,
     ) -> User:
         """Save a new user and their preferences in one transaction; ``preferences_repository`` is not used."""
+        values = _user_insert_args(user)
         try:
             async with ConnectionPoolManager.transaction(self._pool_name) as conn:
-                await conn.fetchrow(USER_INSERT_SQL.format(schema=self._schema), *_user_insert_args(user))
+                await conn.fetchrow(USER_INSERT_SQL.format(schema=self._schema), *values)
                 await conn.fetchrow(
                     PREFERENCES_INSERT_SQL.format(schema=self._schema),
                     *_preferences_insert_args(preferences),
                 )
         except asyncpg.UniqueViolationError:
-            # ``from None``: asyncpg's detail quotes the address.
+            # ``from None``: asyncpg's detail quotes the colliding value.
             raise DuplicateEntityError("User", user.email) from None
         logger.debug("user_saved_postgres", user_id=str(user.user_id))
         logger.debug("preferences_saved_postgres", user_id=str(preferences.user_id))
@@ -222,22 +281,30 @@ class PostgresUserRepository(UserRepository):
             return self._row_to_entity(dict(row))
 
     async def get_by_email(self, email: str) -> User | None:
-        """Get user by email from PostgreSQL."""
+        """Get user by email from PostgreSQL, through the blind index."""
         query = f"""
             SELECT * FROM {self._table}
-            WHERE LOWER(email) = LOWER($1) AND deleted_at IS NULL
+            WHERE email_hash = $1 AND deleted_at IS NULL
         """
+        email_hash = email_search_hash(email, get_phi_codec())
         async with self._acquire() as conn:
-            row = await conn.fetchrow(query, email)
+            row = await conn.fetchrow(query, email_hash)
             if row is None:
                 return None
             return self._row_to_entity(dict(row))
 
     async def _change(self, query: str, *args: Any) -> asyncpg.Record | None:
         """Run one UPDATE of a user; the changed row, or None if the user or the WHERE clause refused it."""
+        async with self._changes(self._acquire()) as conn:
+            return await conn.fetchrow(query, *args)
+
+    @staticmethod
+    @asynccontextmanager
+    async def _changes(connection: AbstractAsyncContextManager[Any]) -> AsyncIterator[Any]:
+        """The connection, for changing a user; a database error becomes a ``RepositoryError`` without its text."""
         try:
-            async with self._acquire() as conn:
-                return await conn.fetchrow(query, *args)
+            async with connection as conn:
+                yield conn
         except (asyncpg.PostgresError, asyncpg.InterfaceError) as e:
             logger.error("user_change_failed_postgres", error_type=type(e).__name__)
             # ``from None``: asyncpg's text can quote the whole row or a bind value.
@@ -253,21 +320,34 @@ class PostgresUserRepository(UserRepository):
         avatar_url: str | None = None,
         bio: str | None = None,
     ) -> User:
-        """Write the given profile columns in PostgreSQL."""
-        columns = {
-            "display_name": display_name, "timezone": timezone, "locale": locale, "avatar_url": avatar_url, "bio": bio,
-        }
-        given = {name: value for name, value in columns.items() if value is not None}
-        assignments = "".join(f", {name} = ${n}" for n, name in enumerate(given, start=2))
-        query = f"""
-            UPDATE {self._table} SET updated_at = now(){assignments}
-            WHERE id = $1 AND deleted_at IS NULL
-            RETURNING *
+        """Write the given profile columns in PostgreSQL.
+
+        A row that is not under the active key gets all its PII columns encrypted again in the same
+        transaction: ``encryption_key_id`` must never name a key that some of them do not use.
         """
-        row = await self._change(query, user_id, *given.values())
-        if row is None:
-            raise EntityNotFoundError("User", user_id)
-        return self._row_to_entity(dict(row))
+        codec = get_phi_codec()
+        plain = {"timezone": timezone, "locale": locale, "avatar_url": avatar_url}
+        pii = {"display_name": display_name, "bio": bio}
+        columns = {name: value for name, value in plain.items() if value is not None}
+        pii = {name: value for name, value in pii.items() if value is not None}
+        read = f"""
+            SELECT id, encryption_key_id, {", ".join(USER_PII_FIELDS)} FROM {self._table}
+            WHERE id = $1 AND deleted_at IS NULL
+            FOR UPDATE
+        """
+        async with self._changes(ConnectionPoolManager.transaction(self._pool_name)) as conn:
+            stored = await conn.fetchrow(read, user_id)
+            if stored is None:
+                raise EntityNotFoundError("User", user_id)
+            if stored["encryption_key_id"] != codec.active_key_id:
+                pii = _decrypted(stored, USER_PII_FIELDS) | pii
+                columns["encryption_key_id"] = codec.active_key_id
+            columns |= _encrypted(codec, user_id, pii)
+            assignments = "".join(f", {name} = ${n}" for n, name in enumerate(columns, start=2))
+            row = await conn.fetchrow(
+                f"UPDATE {self._table} SET updated_at = now(){assignments} WHERE id = $1 RETURNING *",
+                user_id, *columns.values())
+            return self._row_to_entity(dict(row))  # an unreadable row rolls the change back
 
     async def replace_password_hash(self, user_id: UUID, *, old_hash: str, new_hash: str) -> bool:
         """Replace the password hash in PostgreSQL if it is still ``old_hash`` and the account is usable."""
@@ -288,10 +368,13 @@ class PostgresUserRepository(UserRepository):
 
     async def record_login_failure(self, user_id: UUID, *, max_attempts: int, lockout: timedelta) -> int | None:
         """Count a failed login in PostgreSQL; the database adds, so overlapping failures all count."""
+        # The database's clock decides whether a lock is active. An expired lock (set, not active) counts from 0.
+        attempts = "CASE WHEN locked_until IS NULL THEN login_attempts ELSE 0 END + 1"
         query = f"""
             UPDATE {self._table} SET
-                login_attempts = login_attempts + 1,
-                locked_until = CASE WHEN login_attempts + 1 >= $2 THEN now() + $3::interval ELSE locked_until END,
+                login_attempts = CASE WHEN locked_until > now() THEN login_attempts ELSE {attempts} END,
+                locked_until = CASE WHEN locked_until > now() THEN locked_until
+                                    WHEN {attempts} >= $2 THEN now() + $3::interval END,
                 updated_at = now()
             WHERE id = $1 AND deleted_at IS NULL
             RETURNING login_attempts
@@ -310,11 +393,19 @@ class PostgresUserRepository(UserRepository):
         return await self._change(query, user_id, USABLE_STATUSES) is not None
 
     async def anonymize(self, user_id: UUID) -> bool:
-        """Scrub the user's personal data in PostgreSQL. The values are those of ``User.soft_delete``."""
+        """Scrub the user's personal data in PostgreSQL. The values are those of ``User.soft_delete``.
+
+        The old ``email_hash`` goes too: it would keep the erased address linkable and stop it from registering.
+        """
+        codec = get_phi_codec()
+        scrubbed = _encrypted(codec, user_id, {
+            "email": f"deleted_{user_id}@deleted.solace-ai.com", "display_name": "Deleted User"})
         query = f"""
             UPDATE {self._table} SET
-                email = 'deleted_' || id::text || '@deleted.solace-ai.com',
-                display_name = 'Deleted User',
+                email = $3,
+                email_hash = $4,
+                display_name = $5,
+                encryption_key_id = $6,
                 password_hash = 'DELETED',
                 phone_number = NULL,
                 avatar_url = NULL,
@@ -329,7 +420,9 @@ class PostgresUserRepository(UserRepository):
             WHERE id = $1
             RETURNING id
         """
-        return await self._change(query, user_id, AccountStatus.INACTIVE.value) is not None
+        return await self._change(
+            query, user_id, AccountStatus.INACTIVE.value, scrubbed["email"], scrubbed["email_hash"],
+            scrubbed["display_name"], codec.active_key_id) is not None
 
     async def delete(self, user_id: UUID) -> bool:
         """Delete a user by ID (hard delete) from PostgreSQL."""
@@ -390,7 +483,7 @@ class PostgresUserRepository(UserRepository):
                 AccountStatus.ACTIVE.value,
                 UserRole.CLINICIAN.value,
             )
-            return [self._row_to_entity(dict(row)) for row in rows]
+            return _readable_clinicians(rows, self._row_to_entity)
 
     async def find_by_role(self, role: str, active_only: bool = True) -> list[User]:
         """Find users by role from PostgreSQL."""
@@ -498,7 +591,7 @@ class PostgresUserRepository(UserRepository):
         """
         async with self._acquire() as conn:
             rows = await conn.fetch(query, AccountStatus.ACTIVE.value, UserRole.CLINICIAN.value)
-            return [self._row_to_contact(row) for row in rows]
+            return _readable_clinicians(rows, self._row_to_contact)
 
     async def list_care_team(self, patient_id: UUID) -> list[ClinicianContact]:
         """The clinicians assigned to a patient from PostgreSQL, primaries first."""
@@ -514,7 +607,7 @@ class PostgresUserRepository(UserRepository):
         """
         async with self._acquire() as conn:
             rows = await conn.fetch(query, patient_id, AccountStatus.ACTIVE.value, UserRole.CLINICIAN.value)
-            return [self._row_to_contact(row) for row in rows]
+            return _readable_clinicians(rows, self._row_to_contact)
 
     async def set_on_call_flags(self, user_id: UUID, *, on_call: bool, backup: bool) -> bool:
         """Write both on-call flags in one statement; leaving on-call clears the backup flag."""
@@ -527,32 +620,34 @@ class PostgresUserRepository(UserRepository):
             return result == "UPDATE 1"
 
     @staticmethod
-    def _row_to_contact(row: asyncpg.Record) -> ClinicianContact:
+    def _row_to_contact(row: Mapping[str, Any]) -> ClinicianContact:
         """Convert a roster or care-team row to a ClinicianContact."""
+        pii = _decrypted(row, ("email", "display_name", "phone_number"))
         return ClinicianContact(
             user_id=row["id"],
-            display_name=row["display_name"],
-            email=row["email"],
-            phone_e164=row["phone_number"],
+            display_name=pii["display_name"],
+            email=pii["email"],
+            phone_e164=pii["phone_number"],
             role=row["role"],
             is_backup=row["is_backup"],
         )
 
-    def _row_to_entity(self, row: dict[str, Any]) -> User:
+    def _row_to_entity(self, row: Mapping[str, Any]) -> User:
         """Convert a database row to a User entity."""
+        pii = _decrypted(row, USER_PII_FIELDS)
         return User(
             user_id=row["id"],
-            email=row["email"],
+            email=pii["email"],
             password_hash=row["password_hash"],
-            display_name=row["display_name"],
+            display_name=pii["display_name"],
             role=UserRole(row["role"]),
             status=AccountStatus(row["status"]),
             is_on_call=row["is_on_call"],
-            phone_number=row.get("phone_number"),
+            phone_number=pii["phone_number"],
             timezone=row["timezone"],
             locale=row["locale"],
             avatar_url=row.get("avatar_url"),
-            bio=row.get("bio"),
+            bio=pii["bio"],
             email_verified=row["email_verified"],
             email_verification_token=row.get("email_verification_token"),
             login_attempts=row["login_attempts"],
@@ -688,8 +783,9 @@ class PostgresConsentRepository(ConsentRepository):
     """PostgreSQL implementation of consent repository.
 
     ``consent_records`` is under FORCE row level security keyed on ``app.current_user_id``: every call must
-    run as the record's owner. The table's integer ``version`` column is the optimistic-lock counter, not
-    the consented document version, so ``save`` never binds ``ConsentRecord.version`` to it.
+    run as the record's owner. ``ConsentRecord.version``, the version of the consented document, is stored in
+    ``document_version`` (MVP-220). The integer ``version`` column is the optimistic-lock counter and is never
+    bound to it.
     """
 
     def __init__(self, schema: str = "public", *, pool_name: str = "default") -> None:
@@ -710,9 +806,9 @@ class PostgresConsentRepository(ConsentRepository):
         query = f"""
             INSERT INTO {self._table} (
                 id, user_id, consent_type, granted, granted_at,
-                ip_address, user_agent, created_at, updated_at
+                ip_address, user_agent, created_at, updated_at, document_version, expires_at
             ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
             )
             RETURNING *
         """
@@ -728,6 +824,8 @@ class PostgresConsentRepository(ConsentRepository):
                 consent.user_agent,
                 consent.granted_at,
                 consent.granted_at,
+                consent.version,
+                consent.expires_at,
             )
             logger.debug(
                 "consent_saved_postgres",
@@ -757,9 +855,12 @@ class PostgresConsentRepository(ConsentRepository):
             return self._row_to_entity(dict(row))
 
     async def has_active_consent(self, user_id: UUID, consent_type: ConsentType) -> bool:
-        """Whether the user's latest record of this type grants consent (a tie counts as revoked)."""
+        """Whether the user's latest record of this type grants consent (a tie counts as revoked).
+
+        A grant past its ``expires_at``, on the database clock, is not consent; an older one does not come back.
+        """
         query = f"""
-            SELECT granted FROM {self._table}
+            SELECT granted AND (expires_at IS NULL OR expires_at > now()) FROM {self._table}
             WHERE user_id = $1 AND consent_type = $2
             ORDER BY granted_at DESC, granted ASC
             LIMIT 1
@@ -774,10 +875,11 @@ class PostgresConsentRepository(ConsentRepository):
             user_id=row["user_id"],
             consent_type=ConsentType(row["consent_type"]),
             granted=row["granted"],
-            version=row.get("version", "1.0"),
+            version=row["document_version"],
             granted_at=row["granted_at"],
             ip_address=row.get("ip_address"),
             user_agent=row.get("user_agent"),
+            expires_at=row["expires_at"],
         )
 
 

@@ -967,7 +967,7 @@ async def make_user(stack: Stack, role: str = "user", verified: bool = True) -> 
     """Register through the auth site, verify with the link mailed to mailpit and log in; hops ``register``,
     ``verify_email``, ``login``.
 
-    Register answers 201 with a ``user_id``, or 202 without one (WS-08.7); then the id comes from the access token.
+    Register answers alike for every address and names no user id (WS-08.7): it comes from the access token.
     """
     if role != "user":
         raise ValueError("make_user registers through the public route, which creates role 'user' only; "
@@ -976,9 +976,7 @@ async def make_user(stack: Stack, role: str = "user", verified: bool = True) -> 
     with hop("register"):
         response = await stack.edge("POST", "/api/v1/auth/register", site="auth",
                                     json={"email": email, "password": password, "display_name": "E2E User"})
-        _expect(response, (201, 202), "register")
-        answered = response.json().get("user_id")
-        user_id = UUID(str(answered)) if answered is not None else None
+        _expect(response, (202,), "register")
     if verified:
         with hop("verify_email"):
             message = await asyncio.to_thread(stack.mail.wait_for, email, "", 60.0)
@@ -988,8 +986,7 @@ async def make_user(stack: Stack, role: str = "user", verified: bool = True) -> 
             _expect(response, (200, 204), "verify-email")
     with hop("login"):
         token = await asyncio.to_thread(_login, stack, email, password)
-        if user_id is None:
-            user_id = _token_user_id(token)
+        user_id = _token_user_id(token)
         if user_id is None:
             raise AssertionError("the access token names no user id")
     return TestUser(id=user_id, email=email, password=password, access_token=token)

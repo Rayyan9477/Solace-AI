@@ -52,6 +52,7 @@ class DifferentialResult:
     missing_info: list[str] = field(default_factory=list)
     hitop_scores: dict[str, Decimal] = field(default_factory=dict)
     recommended_questions: list[str] = field(default_factory=list)
+    degraded: list[str] = field(default_factory=list)  # what the differential had to do without
 
 
 class DifferentialGenerator:
@@ -419,7 +420,7 @@ class DifferentialGenerator:
 
         # Enhance with LLM differential when available
         if self._llm_client is not None and self._llm_client.is_available:
-            llm_hypotheses = await self._llm_generate_differential(symptoms, result.hypotheses)
+            llm_hypotheses = await self._llm_generate_differential(symptoms, result)
             if llm_hypotheses:
                 existing_codes = {h.dsm5_code for h in result.hypotheses}
                 for h in llm_hypotheses:
@@ -438,16 +439,16 @@ class DifferentialGenerator:
     async def _llm_generate_differential(
         self,
         symptoms: list[SymptomDTO],
-        existing_hypotheses: list[HypothesisDTO],
+        result: DifferentialResult,
     ) -> list[HypothesisDTO]:
-        """Use LLM to generate additional differential hypotheses."""
+        """Use LLM to generate hypotheses in addition to those of ``result``. A failure goes to its ``degraded``."""
         try:
             symptom_summary = ", ".join(
                 f"{s.name} ({s.severity.value}, confidence={s.confidence})" for s in symptoms
             )
             user_msg = f"Symptoms: {symptom_summary}"
-            if existing_hypotheses:
-                existing_names = ", ".join(h.name for h in existing_hypotheses)
+            if result.hypotheses:
+                existing_names = ", ".join(h.name for h in result.hypotheses)
                 user_msg += f"\n\nRule-based hypotheses already identified: {existing_names}"
                 user_msg += "\nPlease suggest additional diagnoses not already listed."
 
@@ -458,12 +459,9 @@ class DifferentialGenerator:
                 task_type="diagnosis",
                 max_tokens=600,
             )
-            if not response:
-                return []
-
             parsed = json.loads(response.strip())
             llm_hypotheses: list[HypothesisDTO] = []
-            for item in parsed.get("hypotheses", []):
+            for item in parsed["hypotheses"]:
                 confidence = float(item.get("confidence", 0.5))
                 if confidence < self._settings.min_confidence_threshold:
                     continue
@@ -486,11 +484,12 @@ class DifferentialGenerator:
             logger.info("llm_differential_generated", count=len(llm_hypotheses))
             return llm_hypotheses
         except (json.JSONDecodeError, KeyError, ValueError) as e:
-            logger.debug("llm_differential_parse_failed", error=str(e))
-            return []
+            # Only the type is logged: the error's text may quote the answer.
+            logger.debug("llm_differential_parse_failed", error_type=type(e).__name__)
         except Exception as e:
-            logger.warning("llm_differential_failed", error=str(e))
-            return []
+            logger.warning("llm_differential_failed", error_type=type(e).__name__)
+        result.degraded.append("llm_unavailable")
+        return []
 
     def _calculate_match_confidence(self, symptom_names: set[str], symptoms: list[SymptomDTO],
                                      criteria: dict[str, Any]) -> tuple[float, dict[str, Any]]:

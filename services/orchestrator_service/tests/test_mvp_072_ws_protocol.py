@@ -16,6 +16,7 @@ from structlog.testing import capture_logs
 
 from services.orchestrator_service.src import api
 from services.orchestrator_service.src.api import router
+from services.orchestrator_service.src.infrastructure.thread_registry import InMemoryThreadRegistry
 from services.orchestrator_service.src.langgraph import crisis_screen as cs
 from services.orchestrator_service.src.langgraph import graph_builder as gb
 from services.orchestrator_service.src.langgraph.graph_builder import (
@@ -85,6 +86,7 @@ def _app(builder, replay=None):
     app = FastAPI()
     app.include_router(router, prefix=BASE)
     app.state.graph_builder, app.state.active_connections, app.state.replay_buffer = builder, {}, replay
+    app.state.thread_registry = InMemoryThreadRegistry()
     return app
 
 
@@ -268,8 +270,8 @@ def test_mvp_072_a_service_that_is_not_ready_says_so_after_connected():
 # --- a turn ---------------------------------------------------------------------------------------------------------
 
 
-def test_mvp_072_a_turn_gets_the_identity_of_the_socket_and_not_the_clients_thread():
-    """Until WS-11.7 nobody checks who owns a thread, so the one in the frame is ignored."""
+def test_mvp_072_a_turn_gets_the_identity_of_the_socket_and_never_a_foreign_thread():
+    """What a frame may name instead is in test_mvp_070_thread_ownership.py."""
     b = FakeBuilder()
     own = f"{USER}:s1"
     foreign = "9b4e1f5a-0000-4000-8000-000000000009:s1"
@@ -278,9 +280,13 @@ def test_mvp_072_a_turn_gets_the_identity_of_the_socket_and_not_the_clients_thre
         connected = ws.receive_json()
         assert set(connected) == {"type", "session_id", "thread_id", "connection_id"}
         assert (connected["session_id"], connected["thread_id"]) == ("s1", own)
-        for thread in (foreign, 5):
+        for thread in (own, None):
             ws.send_json(_chat("hi", thread_id=thread, user_id="someone", turn_id="forged"))
             assert ws.receive_json()["thread_id"] == own
+        ws.send_json(_chat("hi", thread_id=foreign))
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_json()
+        assert closed.value.code == 4403
     assert [(c["user_id"], c["session_id"], c["thread_id"], c["message"]) for c in b.calls] == [(USER, "s1", own, "hi")] * 2
     turns = [c["turn_id"] for c in b.calls]
     assert all(isinstance(turn, UUID) for turn in turns) and turns[0] != turns[1]

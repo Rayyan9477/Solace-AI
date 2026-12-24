@@ -210,7 +210,7 @@ def harness(build, monkeypatch):
         client = TestClient(build())
         registered = client.post("/api/v1/auth/register",
                                  json={"email": EMAIL, "password": PASSWORD, "display_name": "E2E User"})
-        assert registered.status_code == 201
+        assert registered.status_code == 202
         done = 0
         try:
             for _ in range(logins):

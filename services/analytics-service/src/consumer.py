@@ -20,10 +20,13 @@ from uuid import UUID
 from pydantic import BaseModel, Field, ConfigDict
 import structlog
 
+from solace_events.errors import NonRetryableEventError
+from solace_events.schemas import BaseEvent
+
 try:
-    from .aggregations import AnalyticsAggregator
+    from .aggregations import AnalyticsAggregator, as_utc
 except ImportError:
-    from aggregations import AnalyticsAggregator
+    from aggregations import AnalyticsAggregator, as_utc
 
 logger = structlog.get_logger(__name__)
 
@@ -83,7 +86,7 @@ class AnalyticsEvent:
             category=category,
             user_id=cls._safe_uuid(data.get("user_id"), "user_id"),
             session_id=session_id,
-            timestamp=datetime.fromisoformat(metadata.get("timestamp", datetime.now(timezone.utc).isoformat())),
+            timestamp=as_utc(datetime.fromisoformat(metadata.get("timestamp", datetime.now(timezone.utc).isoformat()))),
             correlation_id=cls._safe_uuid(metadata.get("correlation_id"), "correlation_id"),
             source_service=metadata.get("source_service", "unknown"),
             payload=data,
@@ -264,6 +267,7 @@ class AnalyticsEventProcessor:
             user_id=event.user_id,
             session_id=event.session_id,
             metadata=metadata,
+            timestamp=event.timestamp,
         )
 
     async def _handle_safety_event(self, event: AnalyticsEvent) -> None:
@@ -286,15 +290,16 @@ class AnalyticsEventProcessor:
 
         if event.event_type == "safety.crisis.detected":
             crisis_level = str(payload.get("crisis_level") or payload.get("risk_level") or "NONE")
-            await self._aggregator.track_crisis_event(crisis_level, detection_layer)
+            await self._aggregator.track_crisis_event(crisis_level, detection_layer, timestamp=event.timestamp)
         elif event.event_type == "safety.escalation.triggered":
             await self._aggregator.track_escalation(
                 priority=str(payload.get("priority", "unknown")),
                 crisis_level=str(payload.get("crisis_level", "NONE")),
+                timestamp=event.timestamp,
             )
         elif event.event_type == "safety.assessment.completed":
             risk_level = str(payload.get("risk_level") or payload.get("crisis_level") or "NONE")
-            await self._aggregator.track_safety_assessment(risk_level, detection_layer)
+            await self._aggregator.track_safety_assessment(risk_level, detection_layer, timestamp=event.timestamp)
         else:
             # Other safety.* events (crisis.resolved, incident.*, plan.*,
             # risk.level_changed, ...) are not clinical counters here — ignore them so
@@ -311,6 +316,7 @@ class AnalyticsEventProcessor:
             modality=str(modality),
             technique=str(technique),
             engagement_score=engagement_decimal,
+            timestamp=event.timestamp,
         )
 
     async def _handle_diagnosis_event(self, event: AnalyticsEvent) -> None:
@@ -322,6 +328,7 @@ class AnalyticsEventProcessor:
             assessment_type=event.event_type,
             severity=str(severity),
             stepped_care_level=int(stepped_care),
+            timestamp=event.timestamp,
         )
 
     async def _handle_memory_event(self, event: AnalyticsEvent) -> None:
@@ -337,6 +344,7 @@ class AnalyticsEventProcessor:
             user_id=event.user_id,
             session_id=event.session_id,
             metadata=metadata,
+            timestamp=event.timestamp,
         )
 
     async def _handle_personality_event(self, event: AnalyticsEvent) -> None:
@@ -352,6 +360,7 @@ class AnalyticsEventProcessor:
             user_id=event.user_id,
             session_id=event.session_id,
             metadata=metadata,
+            timestamp=event.timestamp,
         )
 
     async def _handle_system_event(self, event: AnalyticsEvent) -> None:
@@ -379,6 +388,7 @@ class AnalyticsConsumer:
         self._batch: list[AnalyticsEvent] = []
         self._last_batch_time = datetime.now(timezone.utc)
         self._consume_task: asyncio.Task[None] | None = None
+        self._ingestion_ready: Callable[[], bool] = lambda: False
         logger.info("analytics_consumer_initialized", group_id=self._config.group_id)
 
     @property
@@ -390,6 +400,10 @@ class AnalyticsConsumer:
     def processor(self) -> AnalyticsEventProcessor:
         """Get event processor for handler registration."""
         return self._processor
+
+    def bind_ingestion(self, is_ready: Callable[[], bool]) -> None:
+        """Set the probe that says whether the event plane delivers events to ``handle_event``."""
+        self._ingestion_ready = is_ready
 
     async def start(self) -> None:
         """Start the consumer."""
@@ -432,8 +446,46 @@ class AnalyticsConsumer:
 
         except Exception as e:
             self._metrics.record_failure()
-            logger.error("event_processing_failed", error=str(e), event_data=event_data)
+            # No message and no event: both carry the caller's payload (PHI).
+            logger.error("event_processing_failed", event_type=str(event_data.get("event_type")),
+                         error_type=type(e).__name__)
             return False
+
+    async def handle_event(self, event: BaseEvent) -> None:
+        """Count one event delivered by the event plane; a failure is raised to it.
+
+        The plane retries and dead-letters. A retry runs the whole event again, so a failure
+        after a first counter counts that one twice (accepted: a staff dashboard, D-18).
+
+        Raises:
+            NonRetryableEventError: the event cannot be normalised, so no retry can help.
+        """
+        start_time = datetime.now(timezone.utc)
+        try:
+            normalised = AnalyticsEvent.from_raw(event.to_dict())
+        except (ValueError, TypeError, KeyError) as e:
+            self._record_plane_failure(event, e)
+            # Fixed text and no cause: the message is stored in the dead-letter row.
+            raise NonRetryableEventError("event could not be normalised for analytics") from None
+
+        if not self._filter.should_process(normalised):
+            self._metrics.record_skip()
+            return
+
+        try:
+            await self._processor.process(normalised)
+        except Exception as e:
+            self._record_plane_failure(event, e)
+            raise
+        processing_time = int((datetime.now(timezone.utc) - start_time).total_seconds() * 1000)
+        self._metrics.record_event(normalised.category, processing_time)
+
+    def _record_plane_failure(self, event: BaseEvent, error: Exception) -> None:
+        """Count a failed plane event, and log nothing of its content (PHI)."""
+        self._metrics.record_failure()
+        metadata = getattr(event, "metadata", None)
+        logger.error("event_processing_failed", event_type=event.event_type,
+                     event_id=str(getattr(metadata, "event_id", None)), error_type=type(error).__name__)
 
     async def consume_loop(self) -> None:
         """Main consumption loop for batch processing."""
@@ -494,7 +546,11 @@ class AnalyticsConsumer:
         )
 
     async def get_statistics(self) -> dict[str, Any]:
-        """Get consumer statistics."""
+        """Get consumer statistics.
+
+        ``running`` is the state of Kafka ingestion (the event plane), as /ready sees it. The queue and
+        batch figures belong to the in-process queue.
+        """
         return {
             "config": {
                 "group_id": self._config.group_id,
@@ -502,7 +558,7 @@ class AnalyticsConsumer:
                 "batch_size": self._config.batch_size,
             },
             "metrics": self._metrics.to_dict(),
-            "running": self._running,
+            "running": self._ingestion_ready(),
             "queue_size": self._event_queue.qsize(),
             "current_batch_size": len(self._batch),
         }

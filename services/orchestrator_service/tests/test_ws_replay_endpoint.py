@@ -17,10 +17,12 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from services.orchestrator_service.src.api import router
+from services.orchestrator_service.src.infrastructure.thread_registry import InMemoryThreadRegistry
 from services.orchestrator_service.src.langgraph.graph_builder import TurnResult
 from services.orchestrator_service.src.replay_buffer import InMemoryReplayBufferStore
 
 BASE = "/api/v1/orchestrator"
+USER = "8a3f0d4e-0000-4000-8000-000000000001"
 
 
 def _make_app(replay_store) -> FastAPI:
@@ -37,13 +39,14 @@ def _make_app(replay_store) -> FastAPI:
     app.state.graph_builder = gb
     app.state.active_connections = {}
     app.state.replay_buffer = replay_store
+    app.state.thread_registry = InMemoryThreadRegistry()
     return app
 
 
 def _jwt_patch():
     manager = MagicMock()
     manager.validate_access_token_async = AsyncMock(
-        return_value=MagicMock(success=True, payload={"sub": "user-1"}, user_id="user-1")
+        return_value=MagicMock(success=True, payload={"sub": USER}, user_id=USER)
     )
     return patch("solace_security.middleware._get_jwt_manager", return_value=manager)
 

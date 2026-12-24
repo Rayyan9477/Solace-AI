@@ -3,6 +3,8 @@ Solace-AI Orchestrator Service - Chat Agent.
 Handles general conversation with empathetic, supportive responses.
 """
 from __future__ import annotations
+import asyncio
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -12,12 +14,16 @@ import structlog
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from services.shared.infrastructure.llm_client import LLMUnavailableError
+from solace_infrastructure.runtime.metrics import LLM_FALLBACK
+
 from ..langgraph.state_schema import (
     OrchestratorState,
     AgentType,
     AgentResult,
     MessageEntry,
 )
+from ..langgraph.supervisor import LLM_UNAVAILABLE
 
 if TYPE_CHECKING:
     from services.shared.infrastructure.llm_client import UnifiedLLMClient
@@ -28,10 +34,19 @@ logger = structlog.get_logger(__name__)
 _llm_client: UnifiedLLMClient | None = None
 _cached_chat_agent: ChatAgent | None = None
 
+# How many of the thread's earlier messages the LLM gets.
+_MAX_HISTORY_MESSAGES = 10
+
+# A greeting, farewell, gratitude or check-in template answers only a message this short, made only of the whole phrases
+# that TopicClassifier lists for one topic (_whole_message).
+_MAX_FORMULAIC_WORDS = 4
+_WORD_SEPARATORS = re.compile(r"[\s.,!?\u2026]+")
+
 
 def configure_chat_agent_llm(client: UnifiedLLMClient | None) -> None:
-    """Set the LLM client for the chat agent. Called during orchestrator startup."""
-    global _llm_client
+    """Build the chat agent with this LLM client. Called during orchestrator startup, which a bad setting stops."""
+    global _llm_client, _cached_chat_agent
+    _cached_chat_agent = ChatAgent(llm_client=client)
     _llm_client = client
 
 
@@ -78,6 +93,8 @@ class ChatAgentSettings(BaseSettings):
     max_response_length: int = Field(default=500, ge=100, le=2000)
     include_follow_up_questions: bool = Field(default=True)
     empathy_phrases_enabled: bool = Field(default=True)
+    # The safety check, the memory and the classifier can use 9 s of the 20 s turn before this call.
+    llm_timeout_seconds: float = Field(default=10.0, gt=0.0, le=10.0)
     model_config = SettingsConfigDict(
         env_prefix="ORCHESTRATOR_CHAT_AGENT_",
         env_file=".env",
@@ -123,47 +140,76 @@ class ChatResponse:
         }
 
 
+_TEMPLATE_TOPICS = (
+    TopicCategory.GREETING,
+    TopicCategory.FAREWELL,
+    TopicCategory.GRATITUDE,
+    TopicCategory.CHECK_IN,
+)
+
+
+def _phrase_regex(phrases: list[str]) -> re.Pattern[str]:
+    """One regex that finds any of the phrases as whole words."""
+    return re.compile(r"\b(?:" + "|".join(map(re.escape, phrases)) + r")\b")
+
+
+def _whole_message(*parts: str) -> re.Pattern[str]:
+    """A regex for a whole message: one or more phrases of the first part, then any number of each later part."""
+    first, *rest = (rf"(?:(?:{part})(?: solace)?(?: |$))" for part in parts)
+    return re.compile(first + "+" + "".join(f"{part}*" for part in rest))
+
+
 class TopicClassifier:
     """Classifies conversation topics from message content."""
 
-    GREETING_PATTERNS = ["hello", "hi ", " hi", "hey", "good morning", "good afternoon", "good evening"]
+    GREETING_PATTERNS = ["hello", "hi", "hey", "good morning", "good afternoon", "good evening"]
     FAREWELL_PATTERNS = ["goodbye", "bye", "see you", "take care", "goodnight"]
     GRATITUDE_PATTERNS = ["thank you", "thanks", "appreciate", "grateful"]
     CHECK_IN_PATTERNS = ["how are you", "how's it going", "what's up", "how have you been"]
     CLARIFICATION_PATTERNS = ["what do you mean", "can you explain", "i don't understand", "clarify"]
 
+    # The whole messages that a fixed line may answer, lower case and with one space between the words. The list is
+    # closed on purpose: words that are harmless one by one can together say that an act is under way. So a word is
+    # allowed only inside its phrase, and a farewell never mixes with another topic, thanks included. Do not add a
+    # phrase that says what the user does, has or plans. The list cannot tell what a plain goodbye means: only the risk
+    # level and the crisis watch hold that line back (ChatAgent._template_allowed).
+    _GREETING = r"(?:hello|hi|hey|good (?:morning|afternoon|evening))(?: there| again)?"
+    _FAREWELL = r"goodbye|bye|goodnight|take care|see you(?: later| soon| tomorrow)?"
+    _GRATITUDE = (
+        r"(?:thank you|thanks)(?: so much| very much| so very much| a lot| again)?"
+        r"|(?:i )?(?:really )?appreciate (?:it|that)"
+        r"|(?:i'm )?(?:so |very |really )?grateful"
+    )
+    _CHECK_IN = r"how are you(?: doing| today)?|how's it going(?: today)?|what's up|how have you been"
+
+    # Category, confidence, the whole messages of the topic, the phrases to report as keywords.
+    _FORMULAIC_TOPICS = (
+        (TopicCategory.GREETING, 0.9, _whole_message(_GREETING, _CHECK_IN), _phrase_regex(GREETING_PATTERNS)),
+        (TopicCategory.FAREWELL, 0.9, _whole_message(_FAREWELL), _phrase_regex(FAREWELL_PATTERNS)),
+        (TopicCategory.GRATITUDE, 0.85, _whole_message(_GRATITUDE), _phrase_regex(GRATITUDE_PATTERNS)),
+        (TopicCategory.CHECK_IN, 0.85, _whole_message(_CHECK_IN), _phrase_regex(CHECK_IN_PATTERNS)),
+    )
+    _CLARIFICATION_REGEX = _phrase_regex(CLARIFICATION_PATTERNS)
+
     def classify(self, message: str) -> TopicClassification:
         """Classify the topic of a message."""
-        message_lower = message.lower().strip()
-        if self._matches_greeting(message_lower):
-            return TopicClassification(
-                category=TopicCategory.GREETING,
-                confidence=0.9,
-                keywords=self._extract_matches(message_lower, self.GREETING_PATTERNS),
-            )
-        if self._matches_patterns(message_lower, self.FAREWELL_PATTERNS):
-            return TopicClassification(
-                category=TopicCategory.FAREWELL,
-                confidence=0.9,
-                keywords=self._extract_matches(message_lower, self.FAREWELL_PATTERNS),
-            )
-        if self._matches_patterns(message_lower, self.GRATITUDE_PATTERNS):
-            return TopicClassification(
-                category=TopicCategory.GRATITUDE,
-                confidence=0.85,
-                keywords=self._extract_matches(message_lower, self.GRATITUDE_PATTERNS),
-            )
-        if self._matches_patterns(message_lower, self.CHECK_IN_PATTERNS):
-            return TopicClassification(
-                category=TopicCategory.CHECK_IN,
-                confidence=0.85,
-                keywords=self._extract_matches(message_lower, self.CHECK_IN_PATTERNS),
-            )
-        if self._matches_patterns(message_lower, self.CLARIFICATION_PATTERNS):
+        message_lower = message.lower().replace("\u2019", "'").strip()
+        words = [word for word in _WORD_SEPARATORS.split(message_lower) if word]
+        if len(words) <= _MAX_FORMULAIC_WORDS:
+            text = " ".join(words)
+            for category, confidence, whole_message, regex in self._FORMULAIC_TOPICS:
+                if whole_message.fullmatch(text):
+                    return TopicClassification(
+                        category=category,
+                        confidence=confidence,
+                        keywords=self._extract_matches(text, regex),
+                    )
+        keywords = self._extract_matches(message_lower, self._CLARIFICATION_REGEX)
+        if keywords:
             return TopicClassification(
                 category=TopicCategory.CLARIFICATION,
                 confidence=0.8,
-                keywords=self._extract_matches(message_lower, self.CLARIFICATION_PATTERNS),
+                keywords=keywords,
             )
         if len(message_lower.split()) <= 5:
             return TopicClassification(
@@ -175,23 +221,10 @@ class TopicClassifier:
             confidence=0.5,
         )
 
-    def _matches_greeting(self, text: str) -> bool:
-        """Check if text is a greeting - handles 'hi' specially to avoid false positives."""
-        text_with_spaces = f" {text} "
-        for pattern in ["hello", "hey", "good morning", "good afternoon", "good evening"]:
-            if pattern in text:
-                return True
-        if " hi " in text_with_spaces or text == "hi" or text.startswith("hi ") or text.startswith("hi,"):
-            return True
-        return False
-
-    def _matches_patterns(self, text: str, patterns: list[str]) -> bool:
-        """Check if text matches any pattern."""
-        return any(pattern in text for pattern in patterns)
-
-    def _extract_matches(self, text: str, patterns: list[str]) -> list[str]:
-        """Extract matched patterns from text."""
-        return [p for p in patterns if p in text]
+    @staticmethod
+    def _extract_matches(text: str, regex: re.Pattern[str]) -> list[str]:
+        """The phrases of the regex that the text holds."""
+        return list(dict.fromkeys(regex.findall(text)))
 
 
 class ResponseGenerator:
@@ -401,6 +434,10 @@ class ChatAgent:
             has_llm=self._llm_client is not None,
         )
         topic = self._topic_classifier.classify(message)
+        if topic.category in _TEMPLATE_TOPICS and not self._template_allowed(state):
+            topic = TopicClassification(category=TopicCategory.GENERAL, confidence=0.5)
+
+        degraded: list[str] = []
 
         # Use LLM for nuanced topics, templates for formulaic ones
         _llm_topics = (
@@ -416,8 +453,11 @@ class ChatAgent:
         ):
             llm_response = await self._generate_llm_response(
                 message, topic, assembled_context, conversation_context, personality_style,
+                self._history_for_llm(state),
             )
-            if llm_response:
+            if llm_response is None:
+                degraded = [LLM_UNAVAILABLE]
+            else:
                 warmth = personality_style.get("warmth", self._settings.default_warmth)
                 return self._build_state_update(
                     ChatResponse(
@@ -439,7 +479,29 @@ class ChatAgent:
             conversation_context=conversation_context,
             memory_context=memory_context,
         )
-        return self._build_state_update(response, topic)
+        return self._build_state_update(response, topic, degraded)
+
+    @staticmethod
+    def _template_allowed(state: OrchestratorState) -> bool:
+        """Whether a fixed line may answer: only at risk NONE or LOW and outside a crisis watch."""
+        flags = state.get("safety_flags") or {}
+        return str(flags.get("risk_level") or "NONE").upper() in ("NONE", "LOW") and not flags.get("watch_active")
+
+    @staticmethod
+    def _history_for_llm(state: OrchestratorState) -> list[dict[str, str]] | None:
+        """The thread's newest earlier messages, role and content only (D-04); None when there are none."""
+        messages = state.get("messages") or []
+        # Only the last entry can be this turn's message: the same text further back was sent before.
+        if messages and messages[-1].get("role") == "user" and messages[-1].get("content") == state.get("current_message"):
+            messages = messages[:-1]
+        history = [
+            {"role": message["role"], "content": message["content"]}
+            for message in messages
+            if message.get("role") in ("user", "assistant")
+            and isinstance(message.get("content"), str)
+            and message["content"].strip()
+        ]
+        return history[-_MAX_HISTORY_MESSAGES:] or None
 
     async def _generate_llm_response(
         self,
@@ -448,8 +510,9 @@ class ChatAgent:
         assembled_context: str,
         conversation_context: str,
         personality_style: dict[str, Any],
-    ) -> str:
-        """Generate response using LLM with context. Returns empty string on failure."""
+        history: list[dict[str, str]] | None,
+    ) -> str | None:
+        """Generate response using LLM with history and context. Returns None when the LLM gave no reply in time."""
         try:
             warmth = personality_style.get("warmth", self._settings.default_warmth)
             style_instruction = ""
@@ -461,29 +524,42 @@ class ChatAgent:
             system_prompt = CHAT_SYSTEM_PROMPT + style_instruction
             context = assembled_context or conversation_context or None
 
-            response = await self._llm_client.generate(
-                system_prompt=system_prompt,
-                user_message=message,
-                context=context,
-                service_name="orchestrator_chat_agent",
-                task_type="therapy",
-                max_tokens=self._settings.max_response_length,
+            response = await asyncio.wait_for(
+                self._llm_client.generate(
+                    system_prompt=system_prompt,
+                    user_message=message,
+                    conversation_history=history,
+                    context=context,
+                    service_name="orchestrator_chat_agent",
+                    task_type="therapy",
+                    max_tokens=self._settings.max_response_length,
+                ),
+                self._settings.llm_timeout_seconds,
             )
-            if response:
-                logger.info(
-                    "chat_agent_llm_response_generated",
-                    topic=topic.category.value,
-                    length=len(response),
-                )
+            logger.info(
+                "chat_agent_llm_response_generated",
+                topic=topic.category.value,
+                length=len(response),
+            )
             return response
+        except LLMUnavailableError as e:
+            return self._llm_failed(topic, e.reason)
+        except TimeoutError:
+            return self._llm_failed(topic, "timeout")
         except Exception as e:
-            logger.warning("chat_agent_llm_failed", error=str(e), topic=topic.category.value)
-            return ""
+            return self._llm_failed(topic, "error", type(e).__name__)
+
+    @staticmethod
+    def _llm_failed(topic: TopicClassification, reason: str, error_type: str | None = None) -> None:
+        """Log and count a failed LLM call. Codes only: the text of an exception can quote the conversation."""
+        logger.warning("chat_agent_llm_failed", reason=reason, error_type=error_type, topic=topic.category.value)
+        LLM_FALLBACK.labels(service="orchestrator-service", reason=reason).inc()
 
     def _build_state_update(
         self,
         response: ChatResponse,
         topic: TopicClassification,
+        degraded: list[str] | None = None,
     ) -> dict[str, Any]:
         """Build state update from chat response."""
         agent_result = AgentResult(
@@ -504,9 +580,10 @@ class ChatAgent:
             tone=response.tone.value,
             response_length=len(response.content),
         )
-        return {
-            "agent_results": [agent_result.to_dict()],
-        }
+        update: dict[str, Any] = {"agent_results": [agent_result.to_dict()]}
+        if degraded:
+            update["degraded"] = degraded
+        return update
 
     def get_statistics(self) -> dict[str, Any]:
         """Get agent statistics."""

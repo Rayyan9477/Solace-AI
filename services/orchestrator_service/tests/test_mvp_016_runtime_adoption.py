@@ -73,6 +73,7 @@ class _FakeRuntime:
         self.pg_pool = object()
         self.redis = None
         self.event_plane = None
+        self.phi_codec = None
         self.closers: list[str] = []
         self.checks: list[str] = []
 
@@ -110,6 +111,7 @@ def test_mvp_016_lifespan_composes_from_the_runtime_and_registers_every_stop(mon
     from fastapi import FastAPI
     from services.orchestrator_service.src import main
     from services.orchestrator_service.src.agents import chat_agent
+    from services.orchestrator_service.src.infrastructure.thread_registry import PostgresThreadRegistry
     from services.orchestrator_service.src.langgraph import supervisor
     # The lifespan sets these module globals; restore them for the rest of the suite.
     monkeypatch.setattr(chat_agent, "_llm_client", chat_agent._llm_client)
@@ -136,6 +138,7 @@ def test_mvp_016_lifespan_composes_from_the_runtime_and_registers_every_stop(mon
             seen["graph"] = app.state.compiled_graph
             seen["llm"] = app.state.llm_client
             assert app.state.graph_builder is not None and app.state.active_connections == {}
+            assert isinstance(app.state.thread_registry, PostgresThreadRegistry)  # MVP-070: the runtime has a pool
 
     asyncio.run(run())
     assert seen["graph"] is not None and seen["llm"].initialized

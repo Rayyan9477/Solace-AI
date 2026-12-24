@@ -28,11 +28,14 @@ from services.safety_service.src.events import (
 from services.diagnosis_service.src.events import (
     SafetyFlagRaisedEvent as DiagnosisSafetyFlagRaisedEvent,
     DiagnosisRecordedEvent,
+    build_crisis_detected_event as build_diagnosis_crisis_event,
     to_kafka_event as diagnosis_to_kafka_event,
 )
 from services.orchestrator_service.src.infrastructure.event_bridge import (
     KafkaEventBridge as OrchestratorKafkaEventBridge,
 )
+from solace_common.enums import CrisisLevel
+from solace_events.schemas import EVENT_REGISTRY
 
 
 class TestSafetyBridgeEventTypes:
@@ -161,46 +164,46 @@ class TestSafetyToKafkaEventConversion:
 
 
 class TestDiagnosisBridgeSafetyFlags:
-    """Verify diagnosis service bridges SafetyFlagRaisedEvent to Kafka."""
+    """The bridge drops SafetyFlagRaisedEvent: the service publishes the one crisis event of a turn itself (WS-16.5)."""
 
-    def test_safety_flag_converts_to_kafka_crisis_detected(self) -> None:
-        """SafetyFlagRaisedEvent should convert to a Kafka CrisisDetectedEvent."""
+    def test_safety_flag_does_not_convert_to_kafka(self) -> None:
+        """A second crisis event for the same turn would page twice."""
         event = DiagnosisSafetyFlagRaisedEvent(
             user_id=uuid4(),
             session_id=uuid4(),
-            flag_type="suicidal_ideation",
-            severity="high",
-            recommended_action="immediate_escalation",
+            level="HIGH",
+            categories=("suicidal_ideation",),
+            correlation_id=uuid4(),
         )
-        kafka_event = diagnosis_to_kafka_event(event)
-        assert kafka_event is not None
-        assert kafka_event.event_type == "safety.crisis.detected"
-        assert kafka_event.trigger_indicators == ["suicidal_ideation"]
-        assert kafka_event.escalation_action == "page_on_call"
+        assert diagnosis_to_kafka_event(event) is None
 
-    def test_safety_flag_severity_maps_to_crisis_level(self) -> None:
-        """Different severity levels should map to appropriate CrisisLevel values."""
-        expected = {
-            "low": ("LOW", "review"),
-            "moderate": ("ELEVATED", "review"),
-            "high": ("HIGH", "page_on_call"),
-            "critical": ("CRITICAL", "page_on_call"),
-        }
-        for severity, (level, action) in expected.items():
+    def test_safety_flag_of_any_level_does_not_convert_to_kafka(self) -> None:
+        for level in CrisisLevel:
             event = DiagnosisSafetyFlagRaisedEvent(
+                user_id=uuid4(), session_id=uuid4(), level=level.value,
+            )
+            assert diagnosis_to_kafka_event(event) is None, level
+
+    def test_crisis_event_of_a_turn_validates_through_the_registry(self) -> None:
+        """What the bridge used to build: codes only, at the level of the screen, paging the on-call clinician."""
+        for level in (CrisisLevel.HIGH, CrisisLevel.CRITICAL):
+            turn_id = uuid4()
+            event = build_diagnosis_crisis_event(
                 user_id=uuid4(),
                 session_id=uuid4(),
-                flag_type="risk_indicator",
-                severity=severity,
-                recommended_action="review",
+                level=level,
+                categories=["suicidal_ideation"],
+                turn_id=turn_id,
+                detection_layer=1,
             )
-            kafka_event = diagnosis_to_kafka_event(event)
-            assert kafka_event is not None, (
-                f"Expected Kafka event for severity '{severity}'"
-            )
-            assert kafka_event.crisis_level == level
-            assert kafka_event.escalation_action == action
-            assert kafka_event.trigger_indicators == []
+            parsed = EVENT_REGISTRY["safety.crisis.detected"].model_validate(event.to_dict())
+            assert parsed.event_type == "safety.crisis.detected"
+            assert parsed.crisis_level == level
+            assert parsed.trigger_indicators == ["suicidal_ideation"]
+            assert parsed.escalation_action == "page_on_call"
+            assert parsed.requires_human_review is True
+            assert parsed.metadata.correlation_id == turn_id
+            assert parsed.metadata.source_service == "diagnosis-service"
 
     def test_diagnosis_recorded_converts_to_kafka(self) -> None:
         """DiagnosisRecordedEvent should convert to a Kafka DiagnosisCompletedEvent."""
@@ -219,26 +222,19 @@ class TestDiagnosisBridgeSafetyFlags:
         event = DiagnosisSafetyFlagRaisedEvent(
             user_id=None,
             session_id=uuid4(),
-            flag_type="risk_indicator",
-            severity="moderate",
-            recommended_action="review",
+            level="HIGH",
         )
-        kafka_event = diagnosis_to_kafka_event(event)
-        assert kafka_event is None
+        assert diagnosis_to_kafka_event(event) is None
 
-    def test_safety_flag_high_severity_requires_human_review(self) -> None:
-        """High severity safety flags should set requires_human_review=True."""
+    def test_critical_safety_flag_does_not_convert_to_kafka(self) -> None:
         event = DiagnosisSafetyFlagRaisedEvent(
             user_id=uuid4(),
             session_id=uuid4(),
-            flag_type="suicidal_ideation",
-            severity="critical",
-            recommended_action="escalate",
+            level="CRITICAL",
+            categories=("suicidal_ideation", "suicide_plan"),
+            detection_layer=3,
         )
-        kafka_event = diagnosis_to_kafka_event(event)
-        assert kafka_event is not None
-        assert kafka_event.requires_human_review is True
-        assert kafka_event.escalation_action == "page_on_call"
+        assert diagnosis_to_kafka_event(event) is None
 
 
 class TestOrchestratorKafkaBridgeAutoSubscribes:

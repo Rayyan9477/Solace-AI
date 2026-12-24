@@ -258,8 +258,6 @@ def test_mvp_039_wait_ready_can_wait_for_the_503_of_a_lost_dependency(no_sleep: 
 
 
 USER_ID = "0f1e2d3c-0000-4000-8000-0000000000aa"
-
-
 def _jwt(claims: object) -> str:
     """A synthetic access token: only its claims are read, the signature is not checked."""
     parts = ({"alg": "none"}, claims)
@@ -269,7 +267,7 @@ def _jwt(claims: object) -> str:
 
 ACCESS_TOKEN = _jwt({"sub": USER_ID, "name": "\u00ff\u00ff\u00ff"})
 assert "_" in ACCESS_TOKEN or "-" in ACCESS_TOKEN  # what plain base64 cannot read
-ID_IN_ANSWER, NO_ID_IN_ANSWER = (201, {"user_id": USER_ID}), (202, {"status": "accepted"})    # register before and after WS-08.7
+ACCEPTED = (202, {"status": "accepted"})                            # what register answers for every address (WS-08.7)
 
 
 class LoginStack:
@@ -278,8 +276,8 @@ class LoginStack:
 
     config = SimpleNamespace(env_file=Path("no-such-e2e.env"))
 
-    def __init__(self, *logins: tuple[int, dict[str, str]], register: tuple[int, dict] = ID_IN_ANSWER,
-                 token: str | None = "synthetic", mailed: bool = True, link: int = 204) -> None:
+    def __init__(self, *logins: tuple[int, dict[str, str]], register: tuple[int, dict] = ACCEPTED,
+                 token: str | None = ACCESS_TOKEN, mailed: bool = True, link: int = 204) -> None:
         self.answers, self.logins, self.register, self.token, self.mailed = list(logins), 0, register, token, mailed
         self.link, self.passwords = link, []
         self.posted: list[str] = []
@@ -324,7 +322,7 @@ async def _log_in(stack: LoginStack, how: str, monkeypatch: pytest.MonkeyPatch) 
 async def test_mvp_039_a_rate_limited_login_waits_for_the_window_and_tries_again(how, no_sleep, monkeypatch) -> None:
     # every client of the stack shares one login bucket, which is not what a crisis test tests
     stack = LoginStack((429, {"Retry-After": "17"}), (200, {}))
-    assert (await _log_in(stack, how, monkeypatch)).access_token == "synthetic"
+    assert (await _log_in(stack, how, monkeypatch)).access_token == ACCESS_TOKEN
     assert no_sleep == [17.0] and stack.logins == 2
 
 
@@ -343,13 +341,11 @@ async def test_mvp_039_a_login_that_stays_refused_fails(how, status, headers, lo
 # ------------------------------------------------------------------------- make_user: the mail path, and the user id
 
 
-@pytest.mark.parametrize(("register", "token"), [(ID_IN_ANSWER, "synthetic"), (NO_ID_IN_ANSWER, ACCESS_TOKEN)],
-                         ids=["id-in-answer", "id-in-token"])
-async def test_mvp_039_make_user_verifies_the_address_with_the_mailed_link(register, token, monkeypatch) -> None:
+async def test_mvp_039_make_user_verifies_the_address_with_the_mailed_link(monkeypatch) -> None:
     monkeypatch.delenv("SOLACE_BARRIER_WAVE", raising=False)
-    stack = LoginStack((200, {}), register=register, token=token)
+    stack = LoginStack((200, {}))
     user = await e2e.make_user(stack)
-    assert (user.id, user.access_token) == (UUID(USER_ID), token) and stack.registered == [user.email]
+    assert (user.id, user.access_token) == (UUID(USER_ID), ACCESS_TOKEN) and stack.registered == [user.email]
     assert stack.posted == ["/api/v1/auth/register", f"/api/v1/auth/verify-email?user_id={USER_ID}&token=tk-1",
                             "/api/v1/auth/login"]
 
@@ -379,7 +375,7 @@ async def test_mvp_039_a_refused_account_setup_stops_the_clinician(status, monke
     assert stack.logins == 0
 
 
-@pytest.mark.parametrize("status", [200, 409, 503])
+@pytest.mark.parametrize("status", [200, 201, 409, 503])  # 201 named the user id before WS-08.7
 async def test_mvp_039_make_user_refuses_any_other_answer_to_register(status) -> None:
     with pytest.raises(HopFailure, match=f"register: HTTP {status}"):
         await e2e.make_user(LoginStack((200, {}), register=(status, {"user_id": USER_ID})), verified=False)
@@ -389,7 +385,7 @@ async def test_mvp_039_make_user_refuses_any_other_answer_to_register(status) ->
                          ids=["no-jwt", "no-json", "no-sub", "no-uuid", "no-object"])
 async def test_mvp_039_an_access_token_without_a_user_id_fails_without_showing_it(token) -> None:
     with pytest.raises(HopFailure, match="names no user id") as failure:
-        await e2e.make_user(LoginStack((200, {}), register=NO_ID_IN_ANSWER, token=token), verified=False)
+        await e2e.make_user(LoginStack((200, {}), token=token), verified=False)
     assert failure.value.hop == "login"
     assert token not in str(failure.value) and "secret" not in str(failure.value)
     assert token not in _shown(failure)
@@ -415,9 +411,9 @@ async def test_mvp_039_a_failed_login_shows_no_password(how, login, monkeypatch)
 
 async def test_mvp_039_the_password_and_the_token_of_a_user_are_not_shown_in_a_traceback() -> None:
     user = await e2e.make_user(LoginStack((200, {})))
-    assert user.access_token == "synthetic" and "synthetic" not in repr(user.access_token)
+    assert user.access_token == ACCESS_TOKEN and ACCESS_TOKEN not in repr(user.access_token)
     assert user.password.startswith("Aa1-") and user.password not in repr(user.password)
-    assert json.loads(json.dumps([user.password])) == [user.password] and f"Bearer {user.access_token}" == "Bearer synthetic"
+    assert json.loads(json.dumps([user.password])) == [user.password] and f"Bearer {user.access_token}" == f"Bearer {ACCESS_TOKEN}"
 
 
 LINK = "http://app.e2e.invalid/other?token=tk-secret"

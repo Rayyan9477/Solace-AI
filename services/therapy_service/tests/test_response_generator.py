@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from uuid import uuid4, UUID
 from datetime import datetime, timezone
 
+from solace_clinical import crisis_resources
 from services.therapy_service.src.schemas import (
     SessionPhase, TherapyModality, SeverityLevel, RiskLevel,
     TechniqueDTO, TreatmentPlanDTO, HomeworkDTO,
@@ -92,8 +93,8 @@ class TestGenerateTherapeuticResponse:
 class TestGenerateInitialMessage:
     """Tests for generate_initial_message."""
 
-    def test_first_session_message(self) -> None:
-        """Test initial message for first session."""
+    def test_first_session_message_names_no_diagnosis(self) -> None:
+        """The first-session greeting names no diagnosis (D-30)."""
         plan = TreatmentPlanDTO(
             plan_id=uuid4(),
             user_id=uuid4(),
@@ -107,7 +108,7 @@ class TestGenerateInitialMessage:
         )
         message = ResponseGenerator.generate_initial_message(1, plan)
         assert "first" in message.lower()
-        assert "Depression" in message
+        assert "Depression" not in message
         assert "feeling" in message.lower()
 
     def test_followup_session_message(self) -> None:
@@ -314,13 +315,13 @@ class TestGenerateCrisisResponse:
 
     def test_crisis_response_includes_resources(self) -> None:
         """Test crisis response includes crisis resources."""
-        response = ResponseGenerator.generate_crisis_response(["Crisis keyword detected"])
+        response = ResponseGenerator.generate_crisis_response(crisis_resources("en-US"))
         assert "988" in response
         assert "741741" in response
         assert "911" in response
 
     def test_crisis_response_empathetic(self) -> None:
         """Test crisis response is empathetic."""
-        response = ResponseGenerator.generate_crisis_response(["Harm language detected"])
+        response = ResponseGenerator.generate_crisis_response(crisis_resources("en-US"))
         assert "safety" in response.lower()
         assert "support" in response.lower()

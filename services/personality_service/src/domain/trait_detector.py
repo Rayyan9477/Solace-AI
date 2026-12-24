@@ -5,6 +5,7 @@ Detects Big Five personality traits using text analysis, LIWC features, and LLM 
 from __future__ import annotations
 import re
 import json
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -70,6 +71,13 @@ class TraitDetectionResult:
     confidence: float = 0.5
     evidence: list[str] = field(default_factory=list)
     timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+@dataclass(frozen=True)
+class DetectionOutcome:
+    """Ensemble scores and the detectors that contributed to them (LIWC, LLM, RoBERTa order)."""
+    scores: OceanScoresDTO
+    contributing_sources: tuple[AssessmentSource, ...]
 
 
 class LIWCFeatureExtractor:
@@ -138,7 +146,7 @@ class TextBasedDetector:
                 evidence=evidence,
             )
         except Exception as e:
-            logger.warning("liwc_detection_failed", error=str(e))
+            logger.warning("liwc_detection_failed", error_type=type(e).__name__)
             return TraitDetectionResult(
                 source=AssessmentSource.LIWC_FEATURES,
                 scores={trait: 0.5 for trait in PersonalityTrait},
@@ -168,8 +176,8 @@ Respond ONLY with valid JSON in this format:
     def __init__(self, llm_client: Any) -> None:
         self._llm_client = llm_client
 
-    async def detect(self, text: str) -> TraitDetectionResult:
-        """Detect traits using LLM zero-shot analysis."""
+    async def detect(self, text: str) -> TraitDetectionResult | None:
+        """Detect traits using LLM zero-shot analysis. None when there is no usable reply."""
         prompt = self._DETECTION_PROMPT.format(text=text[:2000])
         try:
             response = await self._llm_client.generate(
@@ -178,49 +186,43 @@ Respond ONLY with valid JSON in this format:
                 service_name="personality_detection",
                 temperature=0.3,
             )
-            scores, evidence = self._parse_response(response)
+            parsed = self._parse_response(response)
+            if parsed is None:
+                logger.warning("llm_response_parse_failed")
+                return None
+            scores, evidence = parsed
             return TraitDetectionResult(source=AssessmentSource.LLM_ZERO_SHOT, scores=scores, confidence=0.65, evidence=evidence)
         except Exception as e:
-            logger.warning("llm_detection_failed", error=str(e))
-            return self._default_result()
+            logger.warning("llm_detection_failed", error_type=type(e).__name__)
+            return None
 
-    def _parse_response(self, response: str) -> tuple[dict[PersonalityTrait, float], list[str]]:
-        """Parse LLM JSON response into scores."""
+    def _parse_response(self, response: str) -> tuple[dict[PersonalityTrait, float], list[str]] | None:
+        """Parse the LLM JSON reply. None unless it holds all five traits as numbers in [0,1]."""
+        json_match = re.search(r'\{[^{}]+\}', response, re.DOTALL)
+        if not json_match:
+            return None
         try:
-            json_match = re.search(r'\{[^{}]+\}', response, re.DOTALL)
-            if not json_match:
-                return self._default_scores(), []
             data = json.loads(json_match.group())
-            scores = {
-                PersonalityTrait.OPENNESS: self._safe_float(data.get("openness", 0.5)),
-                PersonalityTrait.CONSCIENTIOUSNESS: self._safe_float(data.get("conscientiousness", 0.5)),
-                PersonalityTrait.EXTRAVERSION: self._safe_float(data.get("extraversion", 0.5)),
-                PersonalityTrait.AGREEABLENESS: self._safe_float(data.get("agreeableness", 0.5)),
-                PersonalityTrait.NEUROTICISM: self._safe_float(data.get("neuroticism", 0.5)),
-            }
-            evidence = data.get("evidence", [])
-            if not isinstance(evidence, list):
-                evidence = []
-            return scores, evidence
-        except (json.JSONDecodeError, KeyError) as e:
-            logger.warning("llm_response_parse_failed", error=str(e))
-            return self._default_scores(), []
+        except ValueError:
+            return None
+        scores: dict[PersonalityTrait, float] = {}
+        for trait in PersonalityTrait:
+            score = self._safe_float(data.get(trait.value))
+            if score is None:
+                return None
+            scores[trait] = score
+        evidence = data.get("evidence", [])
+        if not isinstance(evidence, list):
+            evidence = []
+        return scores, [marker for marker in evidence if isinstance(marker, str)]
 
-    def _safe_float(self, value: Any) -> float:
-        """Safely convert value to float in [0,1]."""
-        try:
-            f = float(value)
-            return max(0.0, min(1.0, f))
-        except (ValueError, TypeError):
-            return 0.5
-
-    def _default_scores(self) -> dict[PersonalityTrait, float]:
-        """Return neutral default scores."""
-        return {trait: 0.5 for trait in PersonalityTrait}
-
-    def _default_result(self) -> TraitDetectionResult:
-        """Return default result on failure."""
-        return TraitDetectionResult(source=AssessmentSource.LLM_ZERO_SHOT, scores=self._default_scores(), confidence=0.3, evidence=[])
+    def _safe_float(self, value: Any) -> float | None:
+        """The value as a score, or None. Nothing is guessed or clamped into range."""
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            return None
+        if not math.isfinite(value) or not 0 <= value <= 1:
+            return None
+        return float(value)
 
 
 class TraitDetector:
@@ -229,12 +231,13 @@ class TraitDetector:
     def __init__(self, settings: TraitDetectorSettings | None = None, llm_client: Any = None) -> None:
         self._settings = settings or TraitDetectorSettings()
         self._text_detector = TextBasedDetector()
+        self._llm_client = llm_client
         self._llm_detector = LLMBasedDetector(llm_client) if llm_client else None
         self._roberta: RoBERTaPersonalityDetector | None = None
         try:
             self._roberta = RoBERTaPersonalityDetector()
         except Exception as e:
-            logger.warning("roberta_detector_unavailable", error=str(e))
+            logger.warning("roberta_detector_unavailable", error_type=type(e).__name__)
         self._initialized = False
 
     async def initialize(self) -> None:
@@ -243,7 +246,7 @@ class TraitDetector:
             try:
                 await self._roberta.initialize()
             except Exception as e:
-                logger.warning("roberta_initialization_failed", error=str(e))
+                logger.warning("roberta_initialization_failed", error_type=type(e).__name__)
                 self._roberta = None
         self._initialized = True
         logger.info(
@@ -254,26 +257,45 @@ class TraitDetector:
 
     async def detect(self, text: str, sources: list[AssessmentSource] | None = None) -> OceanScoresDTO:
         """Detect OCEAN traits using ensemble of detection methods."""
+        return (await self.assess(text, sources)).scores
+
+    async def assess(self, text: str, sources: list[AssessmentSource] | None = None) -> DetectionOutcome:
+        """Run the requested detectors and name the ones that contributed.
+
+        LIWC also runs when no requested detector gave a result, so that the scores are never a
+        placeholder. Text below the minimum length gives neutral scores with no contributor.
+        """
         if len(text) < self._settings.min_text_length:
             logger.warning("text_too_short", length=len(text), min_required=self._settings.min_text_length)
-            return self._neutral_scores()
+            return DetectionOutcome(self._neutral_scores(), ())
         text = text[:self._settings.max_text_length]
         sources = sources or [AssessmentSource.ENSEMBLE]
         results: list[TraitDetectionResult] = []
 
         # LIWC-based detection (replaced the old inline TextBasedDetector)
-        liwc_result = await self._text_detector.detect(text)
-        results.append(liwc_result)
+        liwc_requested = any(
+            source in sources
+            for source in (AssessmentSource.ENSEMBLE, AssessmentSource.LIWC_FEATURES, AssessmentSource.TEXT_ANALYSIS)
+        )
+        if liwc_requested:
+            results.append(await self._text_detector.detect(text))
 
         # LLM zero-shot detection
-        if self._settings.enable_llm_detection and self._llm_detector and AssessmentSource.ENSEMBLE in sources:
+        # is_available is the shared client's PHI-egress gate; it is never bypassed.
+        if (
+            self._settings.enable_llm_detection
+            and self._llm_detector
+            and (AssessmentSource.ENSEMBLE in sources or AssessmentSource.LLM_ZERO_SHOT in sources)
+            and getattr(self._llm_client, "is_available", True)
+        ):
             # B-1: guard the LLM path (mirrors the RoBERTa block) so an LLM/format
             # failure degrades to the LIWC/RoBERTa ensemble instead of 500-ing /detect.
             try:
                 llm_result = await self._llm_detector.detect(text)
-                results.append(llm_result)
+                if llm_result is not None:
+                    results.append(llm_result)
             except Exception as e:
-                logger.warning("llm_detection_failed", error=str(e))
+                logger.warning("llm_detection_failed", error_type=type(e).__name__)
 
         # RoBERTa detection
         if self._roberta is not None:
@@ -293,9 +315,17 @@ class TraitDetector:
                 )
                 results.append(roberta_result)
             except Exception as e:
-                logger.warning("roberta_detection_failed", error=str(e))
+                logger.warning("roberta_detection_failed", error_type=type(e).__name__)
 
-        return self._ensemble_scores(results)
+        if not liwc_requested and not self._contributors(results):
+            results.insert(0, await self._text_detector.detect(text))
+
+        return DetectionOutcome(self._ensemble_scores(results), self._contributors(results))
+
+    def _contributors(self, results: list[TraitDetectionResult]) -> tuple[AssessmentSource, ...]:
+        """The sources whose ensemble weight times confidence is positive."""
+        weights = self._source_weights(results)
+        return tuple(r.source for r in results if weights.get(r.source, 0.3) * r.confidence > 0)
 
     def _ensemble_scores(self, results: list[TraitDetectionResult]) -> OceanScoresDTO:
         """Combine multiple detection results into ensemble scores.
@@ -311,9 +341,35 @@ class TraitDetector:
         Wire MultimodalFusion.fuse() when voice/behavioral modalities
         are added.
         """
-        if not results:
+        if not self._contributors(results):
             return self._neutral_scores()
 
+        weights = self._source_weights(results)
+        weighted_scores: dict[PersonalityTrait, float] = {trait: 0.0 for trait in PersonalityTrait}
+        total_weight = 0.0
+        all_evidence: list[str] = []
+        for result in results:
+            weight = weights.get(result.source, 0.3) * result.confidence
+            total_weight += weight
+            for trait, score in result.scores.items():
+                weighted_scores[trait] += score * weight
+            all_evidence.extend(result.evidence)
+        for trait in PersonalityTrait:
+            weighted_scores[trait] /= total_weight
+        overall_confidence = sum(r.confidence for r in results) / len(results)
+        trait_scores = self._build_trait_scores(weighted_scores, overall_confidence, all_evidence)
+        return OceanScoresDTO(
+            openness=weighted_scores[PersonalityTrait.OPENNESS],
+            conscientiousness=weighted_scores[PersonalityTrait.CONSCIENTIOUSNESS],
+            extraversion=weighted_scores[PersonalityTrait.EXTRAVERSION],
+            agreeableness=weighted_scores[PersonalityTrait.AGREEABLENESS],
+            neuroticism=weighted_scores[PersonalityTrait.NEUROTICISM],
+            overall_confidence=overall_confidence,
+            trait_scores=trait_scores,
+        )
+
+    def _source_weights(self, results: list[TraitDetectionResult]) -> dict[AssessmentSource, float]:
+        """Ensemble weights for the set of sources that gave a result."""
         has_roberta = any(r.source == AssessmentSource.TEXT_ANALYSIS for r in results)
         has_llm = any(r.source == AssessmentSource.LLM_ZERO_SHOT for r in results)
         has_liwc = any(r.source == AssessmentSource.LIWC_FEATURES for r in results)
@@ -338,30 +394,7 @@ class TraitDetector:
                 AssessmentSource.LLM_ZERO_SHOT: self._settings.ensemble_weights_llm,
                 AssessmentSource.LIWC_FEATURES: self._settings.ensemble_weights_liwc,
             }
-
-        weighted_scores: dict[PersonalityTrait, float] = {trait: 0.0 for trait in PersonalityTrait}
-        total_weight = 0.0
-        all_evidence: list[str] = []
-        for result in results:
-            weight = weights.get(result.source, 0.3) * result.confidence
-            total_weight += weight
-            for trait, score in result.scores.items():
-                weighted_scores[trait] += score * weight
-            all_evidence.extend(result.evidence)
-        if total_weight > 0:
-            for trait in PersonalityTrait:
-                weighted_scores[trait] /= total_weight
-        overall_confidence = sum(r.confidence for r in results) / len(results)
-        trait_scores = self._build_trait_scores(weighted_scores, overall_confidence, all_evidence)
-        return OceanScoresDTO(
-            openness=weighted_scores[PersonalityTrait.OPENNESS],
-            conscientiousness=weighted_scores[PersonalityTrait.CONSCIENTIOUSNESS],
-            extraversion=weighted_scores[PersonalityTrait.EXTRAVERSION],
-            agreeableness=weighted_scores[PersonalityTrait.AGREEABLENESS],
-            neuroticism=weighted_scores[PersonalityTrait.NEUROTICISM],
-            overall_confidence=overall_confidence,
-            trait_scores=trait_scores,
-        )
+        return weights
 
     def _build_trait_scores(self, scores: dict[PersonalityTrait, float], confidence: float, evidence: list[str]) -> list[TraitScoreDTO]:
         """Build detailed trait score objects."""

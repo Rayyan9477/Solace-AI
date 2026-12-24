@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-16.10-report.md b/docs/mvp/exec-state/reports/WS-16.10-report.md
 new file mode 100644
-index 0000000..1e8c150
+index 0000000..0fee3f3
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-16.10-report.md
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,131 @@
 +# WS-16.10 report: the differential is that of the whole session, no symptom gives no diagnosis, stated timing is kept
 +
 +Covers MVP-124, MVP-125, MVP-131. Status: DONE_WITH_CONCERNS. **Held patch** (W2). Base tree `dc74ab2aa31f334854d0c6ed220cff68cb93c446`; the
@@ -93,6 +93,48 @@ index 0000000..1e8c150
 +- The first value stays. A correction ("no, 3 months") is not taken over.
 +- Symptoms with timing raise the calibrated confidence, because the calibrator always looked at these fields and they were empty. No weight changed (D-05).
 +- No real LLM, Redis or Postgres; no image build and no stack boot. The merge with WS-16.7 is the controller's.
++
++## Fix round 1
++
++All five findings are closed. Where this section differs from the text above, it wins. Files: `service.py`, `differential.py`, `symptom_extractor.py`, `models.py` and
++`tests/test_mvp_124_working_set_differential.py` (61 cases now). WS-16.11 is unchanged.
++
++| Finding | Change |
++|---|---|
++| SPEC-1, CRITICAL-3 (a worse severity is lost) | `restate`: a symptom that is named again takes the higher severity of the two and keeps its id and details. The set then differs, so the differential is generated again. `merge_symptoms` uses the same comparison (`is_worse`). |
++| CRITICAL-1 (invented criteria) | A hypothesis of the LLM keeps only the criteria that name a symptom it was given (case, spaces and hyphens do not matter) and is dropped if none is left. The old test, whose supported item named `anxiety`, now names the symptom that was given. |
++| CRITICAL-2 (the client's list hides the message) | The extractor returns what it skipped as `named_again`. Such a symptom counts as extracted if the session does not know it or it got worse; otherwise it only brings its timing and triggers. |
++| CRITICAL-5 (two turns at once) | The session remembers what its differential was generated from (`differential_symptoms`, replaces `differential_is_new`). If its symptoms are others by then, the next turn generates again, once. This also covers symptoms that a timed-out turn took from the client's list. |
++
++**Not done as proposed (CRITICAL-2):** the extractor still gets the client's list. Without it, a message with two known symptoms would no longer go to the
++LLM, and with it the look for a crisis that only the LLM finds. A test holds this.
++
++**RED** on the reviewed code: `16 failed, 43 passed`. Two of the later cases (triggers of a known symptom) came from a surviving mutant.
++
++**GREEN and regression**, one process at a time (the slow bootstrap run overlapped with the last re-runs): `services/diagnosis_service/tests` 3034 passed; `tests/integration`, clinical alignment and `tests/contracts` 503 passed,
++6 xfailed (as before); bootstrap conformance and import roots 35 passed. After the full run one test input changed (a hyphen); that file was run again: 61 passed.
++Mutants on a copy (control green): 18 of 18 are caught. Two survived at first and led to a new test and a sharper input.
++
++**Proposed rulings**
++
++7. The higher severity of the two always stays - it is what `merge_symptoms` does and the fix that the review asks for; no weight changes (D-05) - cost if wrong: an
++   improvement ("only a little sad now") is not taken over, and a plain "I feel sad" after "a little sad" raises it to the base severity of the rule.
++8. A symptom that got worse is in `extracted_symptoms` and gets its `SymptomExtractedEvent` although the client lists it - otherwise client and subscribers keep the
++   milder one - cost if wrong: one more event.
++9. What the client lists but nobody says in this session stays out of the session, except after a timeout or a failed extraction (as before) - cost if wrong: the user has to
++   name it again.
++
++**Hand-offs**
++
++- **WS-16.7 / controller at the merge (needed for more than one worker):** store `SessionState.differential_symptoms` in `redis_session_repository.py`
++  (`_session_to_dict`, `_dict_to_session`, like `symptoms`; a missing key is `None`). Without it, a session that comes from Redis counts as up to date, and a gap of two
++  turns at once stays until the next new symptom. In `merge_concurrent_turns`, take `differential_symptoms` together with the differential, and use `restate` where
++  `_fill_gaps` keeps the stored entry, or the worse severity of the other worker is lost.
++- **WS-16.20 / W5 (replaces the hand-off above about `criteria_met`):** an LLM hypothesis still has an empty `criteria_missing`, so the calibrator sees a criteria ratio of
++  1.0 for it. A supported one can still sort before a rule hypothesis. That is scoring (D-05).
++
++**Limits:** if a session ends directly after two turns at once, without another turn, its record still has the differential of one of them. `/extract-symptoms` does not
++return `named_again`; its `updated_symptoms` keeps the client's entry as it is.
 diff --git a/docs/mvp/exec-state/reports/WS-16.11-report.md b/docs/mvp/exec-state/reports/WS-16.11-report.md
 new file mode 100644
 index 0000000..363c0e1

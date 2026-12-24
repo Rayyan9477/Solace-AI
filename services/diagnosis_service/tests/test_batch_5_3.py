@@ -587,9 +587,9 @@ class TestEventFactory:
 
     def test_safety_flag_event(self) -> None:
         """Test creating safety flag event."""
-        event = EventFactory.safety_flag_raised(uuid4(), uuid4(), "crisis", "high", "escalate")
-        assert event.flag_type == "crisis"
-        assert event.severity == "high"
+        event = EventFactory.safety_flag_raised(uuid4(), uuid4(), "HIGH", ("self_harm",), 1, uuid4())
+        assert event.categories == ("self_harm",)
+        assert event.level == "HIGH"
 
 
 class TestRepositoryFactory:

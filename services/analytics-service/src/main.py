@@ -9,7 +9,6 @@ Principles: 12-Factor App, Dependency Injection, Configuration Externalization
 """
 from __future__ import annotations
 
-import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Literal
@@ -19,8 +18,7 @@ from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
 
-from solace_events.config import KafkaSettings
-from solace_events.consumer import create_consumer as create_kafka_consumer
+from solace_events.schemas import EVENT_REGISTRY
 from solace_infrastructure.runtime import (
     ServiceRuntime,
     ServiceRuntimeSpec,
@@ -36,6 +34,8 @@ except ImportError:
     from api import router, set_dependencies
 
 if TYPE_CHECKING:
+    from solace_events.service_plane import ServiceEventPlane
+
     try:
         from .aggregations import AnalyticsAggregator
         from .consumer import AnalyticsConsumer
@@ -46,6 +46,21 @@ if TYPE_CHECKING:
         from reports import ReportService
 
 logger = structlog.get_logger(__name__)
+
+ANALYTICS_CONSUMER_GROUP = "solace-group-analytics"
+_TOPIC_PREFIXES: dict[str, tuple[str, ...]] = {
+    "solace.sessions": ("session.",),
+    "solace.safety": ("safety.",),
+    "solace.assessments": ("diagnosis.",),
+    "solace.therapy": ("therapy.", "homework.", "treatment."),
+    "solace.memory": ("memory.",),
+    "solace.personality": ("personality.",),
+}
+# Built from the registry, so that a new event type of these topics cannot be missed.
+ANALYTICS_SUBSCRIPTIONS: dict[str, tuple[str, ...]] = {
+    topic: tuple(name for name in EVENT_REGISTRY if name.startswith(prefixes))
+    for topic, prefixes in _TOPIC_PREFIXES.items()
+}
 
 _analytics_aggregator: "AnalyticsAggregator | None" = None
 _report_service: "ReportService | None" = None
@@ -75,12 +90,13 @@ class MetricsConfig(BaseSettings):
 
 
 class ConsumerConfig(BaseSettings):
-    """Event consumer configuration."""
+    """Event consumer configuration.
+
+    ``group_id`` selects nothing: the Kafka group is ``ANALYTICS_CONSUMER_GROUP``.
+    """
     group_id: str = Field(default="analytics-service")
     batch_size: int = Field(default=100, ge=1, le=1000)
     batch_timeout_ms: int = Field(default=5000, ge=100, le=60000)
-    kafka_enabled: bool = Field(default=False)
-    kafka_bootstrap_servers: str = Field(default="localhost:9092")
 
     model_config = SettingsConfigDict(env_prefix="CONSUMER_", env_file=".env", extra="ignore")
 
@@ -161,7 +177,8 @@ def _create_services(settings: AnalyticsServiceSettings) -> tuple:
     report_service = ReportService(aggregator)
 
     consumer_config = DomainConsumerConfig(
-        group_id=settings.consumer.group_id,
+        group_id=ANALYTICS_CONSUMER_GROUP,
+        topics=list(ANALYTICS_SUBSCRIPTIONS),
         batch_size=settings.consumer.batch_size,
         batch_timeout_ms=settings.consumer.batch_timeout_ms,
     )
@@ -187,95 +204,32 @@ SPEC = ServiceRuntimeSpec(
 )
 
 
-async def start_kafka_ingestion(
-    runtime: ServiceRuntime,
-    consumer: AnalyticsConsumer,
-    settings: AnalyticsServiceSettings,
-) -> None:
-    """Wire the Kafka consumer into analytics and expose its state as the ``kafka_consumer`` check.
+def register_analytics_ingestion(plane: ServiceEventPlane, consumer: AnalyticsConsumer) -> None:
+    """Subscribe the analytics handler on the event plane, which owns retry, dead letters and idempotency."""
+    for topic, event_types in ANALYTICS_SUBSCRIPTIONS.items():
+        plane.subscribe(topic, event_types, consumer.handle_event, group_id=ANALYTICS_CONSUMER_GROUP)
+    consumer.bind_ingestion(lambda: plane.readiness()[0])
+    logger.info("analytics_ingestion_registered", topics=list(ANALYTICS_SUBSCRIPTIONS),
+                consumer_group=ANALYTICS_CONSUMER_GROUP)
 
-    Strict environments refuse to start without a working consumer; development and test
-    report it as a failing readiness check instead. WS-18.9 replaces this with the event plane.
+
+def wire_analytics_ingestion(runtime: ServiceRuntime, consumer: AnalyticsConsumer) -> None:
+    """Register ingestion on the runtime's event plane.
+
+    Strict environments refuse to start without a plane. Elsewhere the service starts without
+    ingestion, and the runtime's critical ``event_plane`` readiness check is already failing.
+
+    Raises:
+        StartupDependencyError: there is no event plane in a strict environment.
     """
-    if not settings.consumer.kafka_enabled:
-        if is_strict_environment(settings.service.env):
+    if runtime.event_plane is None:
+        if is_strict_environment(runtime.spec.environment) or is_strict_environment():
             raise StartupDependencyError(
-                "kafka", "analytics-service requires its Kafka consumer in strict environments"
+                "event_plane", "analytics-service requires the event plane in strict environments"
             )
-
-        async def _disabled() -> tuple[bool, str]:
-            return False, "kafka consumer disabled"
-
-        runtime.register_readiness_check("kafka_consumer", _disabled, critical=True)
+        logger.warning("analytics_ingestion_unavailable", hint="no event plane: no event is counted")
         return
-
-    try:
-        kafka_settings = KafkaSettings(bootstrap_servers=settings.consumer.kafka_bootstrap_servers)
-        kafka_consumer = create_kafka_consumer(
-            group_id=settings.consumer.group_id,
-            kafka_settings=kafka_settings,
-        )
-
-        # Feed deserialized Kafka events into the analytics processor
-        async def _kafka_to_analytics(event):
-            await consumer.process_event(event.model_dump())
-
-        kafka_consumer.register_default_handler(_kafka_to_analytics)
-
-        # Wire DLQ handler for failed event processing
-        try:
-            from solace_events.dead_letter import create_dead_letter_handler
-            from solace_events.schemas import get_topic_for_event
-            dlq_pool = None
-            try:
-                from solace_infrastructure.database.connection_manager import ConnectionPoolManager
-                dlq_pool = await ConnectionPoolManager.get_pool()
-            except Exception:
-                pass
-            dlq_handler = create_dead_letter_handler(
-                consumer_group=settings.consumer.group_id,
-                postgres_pool=dlq_pool,
-            )
-            if hasattr(dlq_handler.store, "ensure_table"):
-                await dlq_handler.store.ensure_table()
-
-            async def _handle_dlq(event, error_msg):
-                topic = get_topic_for_event(event) or event.event_type
-                await dlq_handler.handle_failure(
-                    event=event, original_topic=topic, error=Exception(error_msg),
-                )
-
-            kafka_consumer.set_dead_letter_handler(_handle_dlq)
-            logger.info("analytics_dlq_handler_configured", postgres=dlq_pool is not None)
-        except Exception as dlq_err:
-            logger.warning("analytics_dlq_handler_failed", error_type=type(dlq_err).__name__)
-
-        try:
-            from .consumer import ConsumerConfig as DomainConsumerConfig
-        except ImportError:
-            from consumer import ConsumerConfig as DomainConsumerConfig
-        topics = DomainConsumerConfig().topics
-        await kafka_consumer.start(topics)
-        task = asyncio.create_task(kafka_consumer.consume_loop())
-        runtime.register_background_task("kafka_consumer", task)
-        runtime.register_shutdown("kafka_consumer", kafka_consumer.stop)
-
-        async def _consuming() -> tuple[bool, str]:
-            return (not task.done()), ("consuming" if not task.done() else "kafka consumer stopped")
-
-        runtime.register_readiness_check("kafka_consumer", _consuming, critical=True)
-        logger.info("analytics_kafka_consumer_started", topics=topics)
-    except Exception as exc:
-        if is_strict_environment(settings.service.env):
-            raise StartupDependencyError(
-                "kafka", "analytics-service could not start its Kafka consumer"
-            ) from exc
-        logger.error("analytics_kafka_consumer_failed", error_type=type(exc).__name__)
-
-        async def _not_started() -> tuple[bool, str]:
-            return False, "kafka consumer not started"
-
-        runtime.register_readiness_check("kafka_consumer", _not_started, critical=True)
+    register_analytics_ingestion(runtime.event_plane, consumer)
 
 
 @asynccontextmanager
@@ -287,7 +241,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             "analytics_service_starting",
             service=settings.service.name,
             env=settings.service.env,
-            kafka_enabled=settings.consumer.kafka_enabled,
         )
         # REV-12: PHI-encryption exemption (documented). This service persists no
         # ClinicalBase entities: analytics events live in ClickHouse (not SQLAlchemy).
@@ -300,7 +253,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         runtime.register_shutdown("analytics_globals", _clear_services)
         await consumer.start()
         runtime.register_shutdown("analytics_consumer", consumer.stop)
-        await start_kafka_ingestion(runtime, consumer, settings)
+        wire_analytics_ingestion(runtime, consumer)
         logger.info("analytics_service_ready")
         yield
 

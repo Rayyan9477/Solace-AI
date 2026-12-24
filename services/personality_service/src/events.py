@@ -237,7 +237,7 @@ class EventBus:
             try:
                 await handler(event)
             except Exception as e:
-                logger.error("event_handler_error", event_type=event.event_type.value, error=str(e))
+                logger.error("event_handler_error", event_type=event.event_type.value, error_type=type(e).__name__)
 
     async def publish_batch(self, events: list[DomainEvent]) -> None:
         """Publish multiple events in order."""

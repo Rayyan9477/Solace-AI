@@ -40,6 +40,7 @@ from solace_infrastructure.gdpr.erasure import (
     UserDataErasure,
 )
 from solace_security.middleware import get_current_user
+from solace_security.phi_codec import PHICodec
 
 
 # ---------------------------------------------------------------------------
@@ -74,19 +75,20 @@ class _FakeAcquire:
         return False
 
 
-class _FakeClient:
-    def __init__(self, conn: _FakeConn) -> None:
-        self._conn = conn
+@pytest.fixture
+def default_pool(monkeypatch):
+    """Serve the given fake connection as the service's default pool."""
+    def _serve(conn: _FakeConn) -> None:
+        def _acquire(pool_name: str) -> _FakeAcquire:
+            assert pool_name == "default"
+            return _FakeAcquire(conn)
+        monkeypatch.setattr(pr.ConnectionPoolManager, "acquire", _acquire)
+    return _serve
 
-    def acquire(self) -> _FakeAcquire:
-        return _FakeAcquire(self._conn)
 
-
-@pytest.fixture(autouse=True)
-def _force_legacy_client(monkeypatch):
-    # Force the legacy client path so the fake connection is used (mirrors the
-    # diagnosis-service postgres persistence test).
-    monkeypatch.setattr(pr, "FeatureFlags", None)
+def _codec() -> PHICodec:
+    return PHICodec(active_key_id="test-k1", keys={"test-k1": b"\x01" * 32}, search_salt=b"cd" * 16,
+                    allow_plaintext=False)
 
 
 def _seed(user_a, user_b, n_a: int, n_b: int) -> _FakeConn:
@@ -101,10 +103,11 @@ def _seed(user_a, user_b, n_a: int, n_b: int) -> _FakeConn:
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_treatment_plan_delete_user_data_removes_all_for_user() -> None:
+async def test_treatment_plan_delete_user_data_removes_all_for_user(default_pool) -> None:
     user_a, user_b = uuid4(), uuid4()
     conn = _seed(user_a, user_b, 3, 2)
-    repo = PostgresTreatmentPlanRepository(_FakeClient(conn))
+    default_pool(conn)
+    repo = PostgresTreatmentPlanRepository(_codec())
 
     removed = await repo.delete_user_data(user_a)
 
@@ -117,10 +120,11 @@ async def test_treatment_plan_delete_user_data_removes_all_for_user() -> None:
 
 
 @pytest.mark.asyncio
-async def test_therapy_session_delete_user_data_removes_all_for_user() -> None:
+async def test_therapy_session_delete_user_data_removes_all_for_user(default_pool) -> None:
     user_a, user_b = uuid4(), uuid4()
     conn = _seed(user_a, user_b, 4, 1)
-    repo = PostgresTherapySessionRepository(_FakeClient(conn))
+    default_pool(conn)
+    repo = PostgresTherapySessionRepository(_codec())
 
     removed = await repo.delete_user_data(user_a)
 
@@ -133,10 +137,11 @@ async def test_therapy_session_delete_user_data_removes_all_for_user() -> None:
 
 
 @pytest.mark.asyncio
-async def test_outcome_measure_delete_user_data_removes_all_for_user() -> None:
+async def test_outcome_measure_delete_user_data_removes_all_for_user(default_pool) -> None:
     user_a, user_b = uuid4(), uuid4()
     conn = _seed(user_a, user_b, 5, 3)
-    repo = PostgresOutcomeMeasureRepository(_FakeClient(conn))
+    default_pool(conn)
+    repo = PostgresOutcomeMeasureRepository(_codec())
 
     removed = await repo.delete_user_data(user_a)
 
@@ -149,10 +154,11 @@ async def test_outcome_measure_delete_user_data_removes_all_for_user() -> None:
 
 
 @pytest.mark.asyncio
-async def test_treatment_plan_delete_user_data_returns_zero_when_none() -> None:
+async def test_treatment_plan_delete_user_data_returns_zero_when_none(default_pool) -> None:
     user_a, user_b = uuid4(), uuid4()
     conn = _seed(user_a, user_b, 0, 2)
-    repo = PostgresTreatmentPlanRepository(_FakeClient(conn))
+    default_pool(conn)
+    repo = PostgresTreatmentPlanRepository(_codec())
 
     removed = await repo.delete_user_data(user_a)
 

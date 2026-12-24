@@ -11,7 +11,7 @@ from uuid import uuid4
 import pytest
 from structlog.testing import capture_logs
 
-from services.diagnosis_service.src.events import SafetyFlagRaisedEvent
+from services.diagnosis_service.src.events import DiagnosisRecordedEvent
 from services.diagnosis_service.src.infrastructure import event_bridge
 from solace_events import service_plane
 from solace_events.config import KafkaSettings
@@ -21,7 +21,7 @@ from solace_events.reaper import DLQReaper
 from solace_events.service_plane import get_service_event_plane, start_service_event_plane
 
 SERVICE = "diagnosis-service"
-KAFKA_TYPE = "safety.crisis.detected"
+KAFKA_TYPE = "diagnosis.completed"
 DETAIL = "synthetic detail that must not be logged"
 
 pytestmark = pytest.mark.asyncio
@@ -37,8 +37,7 @@ def _clean_process_state(monkeypatch):
 
 
 def _event():
-    return SafetyFlagRaisedEvent(
-        user_id=uuid4(), session_id=uuid4(), flag_type="suicidal_ideation", severity="high")
+    return DiagnosisRecordedEvent(user_id=uuid4(), session_id=uuid4(), primary_diagnosis="synthetic")
 
 
 async def _initialize():

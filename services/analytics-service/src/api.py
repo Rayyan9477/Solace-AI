@@ -9,13 +9,19 @@ Principles: Clean API Design, Request Validation, Response Caching
 """
 from __future__ import annotations
 
+import re
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
-from typing import Any, Literal
+from decimal import Decimal, InvalidOperation
+from typing import Any, Literal, get_args
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Depends, status
 from pydantic import BaseModel, Field, field_validator
 import structlog
+
+from solace_common.enums import CrisisLevel
+from solace_events.schemas import ClinicalHypothesis, EscalationTriggeredEvent, TherapyModality
 
 try:
     from .aggregations import (
@@ -23,6 +29,7 @@ try:
         AggregatedMetric,
         AnalyticsAggregator,
         MetricsStore,
+        as_utc,
     )
     from .reports import (
         Report,
@@ -38,6 +45,7 @@ except ImportError:
         AggregatedMetric,
         AnalyticsAggregator,
         MetricsStore,
+        as_utc,
     )
     from reports import (
         Report,
@@ -55,12 +63,15 @@ try:
         get_current_user,
         get_current_service,
         require_roles,
+        require_service_permission,
     )
+    from solace_security.service_auth import ServicePermission
 except ImportError:
     import warnings as _warnings
     _warnings.warn("solace_security not installed; using stub auth middleware", stacklevel=2)
 
     from dataclasses import dataclass, field as _field
+    from enum import Enum as _Enum
     from uuid import UUID as _UUID
 
     @dataclass
@@ -80,6 +91,12 @@ except ImportError:
 
     def require_roles(*roles):
         return get_current_user
+
+    class ServicePermission(str, _Enum):
+        WRITE_ANALYTICS = "service:write:analytics"
+
+    def require_service_permission(*permissions):
+        return get_current_service
 
 logger = structlog.get_logger(__name__)
 
@@ -133,6 +150,11 @@ def set_dependencies(
     _analytics_consumer = consumer
 
 
+def _as_utc(dt: datetime | None) -> datetime | None:
+    """A caller's time in UTC; naive means UTC."""
+    return None if dt is None else as_utc(dt)
+
+
 class TimeRangeRequest(BaseModel):
     """Request model for time range specification."""
     start_time: datetime | None = Field(
@@ -147,6 +169,8 @@ class TimeRangeRequest(BaseModel):
         default="daily",
         description="Reporting period.",
     )
+
+    _utc = field_validator("start_time", "end_time")(_as_utc)
 
     def to_report_time_range(self) -> ReportTimeRange:
         """Convert to ReportTimeRange."""
@@ -169,6 +193,8 @@ class MetricQueryRequest(BaseModel):
     start_time: datetime | None = None
     end_time: datetime | None = None
     labels: dict[str, str] = Field(default_factory=dict)
+
+    _utc = field_validator("start_time", "end_time")(_as_utc)
 
 
 class MetricResponse(BaseModel):
@@ -237,6 +263,9 @@ class ServiceStatsResponse(BaseModel):
     consumer: dict[str, Any]
 
 
+_EVENT_TYPE = re.compile(r"[a-z0-9_]+(\.[a-z0-9_]+)+")
+
+
 class IngestEventRequest(BaseModel):
     """Request model for event ingestion."""
     event_type: str = Field(min_length=1, max_length=100)
@@ -252,7 +281,89 @@ class IngestEventRequest(BaseModel):
         valid_prefixes = ("session.", "safety.", "diagnosis.", "therapy.", "memory.", "personality.", "system.")
         if not any(v.startswith(p) for p in valid_prefixes):
             raise ValueError(f"Event type must start with one of: {valid_prefixes}")
+        # The type is a metric name, a label and a log field, so it must not carry free text.
+        if not _EVENT_TYPE.fullmatch(v):
+            raise ValueError("Event type must be a dotted lowercase name")
         return v
+
+
+# Payload keys that would replace the validated request fields or the server-set metadata.
+_RESERVED_EVENT_KEYS = frozenset({"event_type", "user_id", "session_id", "metadata"})
+
+
+_LABEL_TOKEN = re.compile(r"[A-Za-z0-9._:/-]{1,100}")
+_MAX_SCORE_CHARS = 32
+
+
+def _one_of(allowed: Any) -> Callable[[Any], bool]:
+    """Check for a field with a closed vocabulary."""
+    values = frozenset(allowed)
+    return lambda value: isinstance(value, str) and value in values
+
+
+def _is_token(value: Any) -> bool:
+    """A short identifier, never free text."""
+    return isinstance(value, str) and _LABEL_TOKEN.fullmatch(value) is not None
+
+
+def _whole(low: int, high: int) -> Callable[[Any], bool]:
+    """Check for a whole number in range."""
+    return lambda value: isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
+
+
+def _is_duration(value: Any) -> bool:
+    """A number in range; the comparison is false for NaN."""
+    return isinstance(value, int | float) and not isinstance(value, bool) and 0 <= value <= 10**12
+
+
+def _is_score(value: Any) -> bool:
+    """A finite 0..1 score; a Decimal arrives as a string."""
+    if isinstance(value, bool) or not isinstance(value, int | float | str):
+        return False
+    if isinstance(value, str) and len(value) > _MAX_SCORE_CHARS:
+        return False
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation:
+        return False
+    return number.is_finite() and 0 <= number <= 1
+
+
+# Every payload field that the handlers count, with the event schema's own limits. The event plane has
+# checked them; here they come straight from the caller and become metric values, metric labels and log
+# fields. One stored value that is not a finite number or a plain string breaks every later query of its
+# metric, and free text would put patient content in the logs.
+_COUNTED_FIELDS: dict[str, Callable[[Any], bool]] = {
+    "duration_seconds": _is_duration,
+    "generation_time_ms": _is_duration,
+    "user_engagement_score": _is_score,
+    "stepped_care_level": _whole(0, 4),
+    "detection_layer": _whole(1, 4),
+    "crisis_level": _one_of(level.value for level in CrisisLevel),
+    "risk_level": _one_of(level.value for level in CrisisLevel),
+    "priority": _one_of(get_args(EscalationTriggeredEvent.model_fields["priority"].annotation)),
+    "modality": _one_of(modality.value for modality in TherapyModality),
+    "technique": _is_token,
+    "model_used": _is_token,
+}
+_is_severity = _one_of(get_args(ClinicalHypothesis.model_fields["severity"].annotation))
+
+
+def _event_fields(payload: dict[str, Any]) -> dict[str, Any]:
+    """The payload without reserved keys and nulls: a handler's default applies to an absent key only."""
+    fields = {k: v for k, v in payload.items() if k not in _RESERVED_EVENT_KEYS and v is not None}
+    hypothesis = fields.get("primary_hypothesis")
+    if isinstance(hypothesis, dict):
+        fields["primary_hypothesis"] = {k: v for k, v in hypothesis.items() if v is not None}
+    return fields
+
+
+def _is_countable(fields: dict[str, Any]) -> bool:
+    """Whether every counted field that is present has a usable value."""
+    hypothesis = fields.get("primary_hypothesis")
+    if isinstance(hypothesis, dict) and "severity" in hypothesis and not _is_severity(hypothesis["severity"]):
+        return False
+    return all(is_usable(fields[key]) for key, is_usable in _COUNTED_FIELDS.items() if key in fields)
 
 
 class IngestEventResponse(BaseModel):
@@ -381,8 +492,8 @@ async def generate_report(
 
     now = datetime.now(timezone.utc)
     time_range = ReportTimeRange.custom(
-        start=start_time or (now - timedelta(days=1)),
-        end=end_time or now,
+        start=_as_utc(start_time) or (now - timedelta(days=1)),
+        end=_as_utc(end_time) or now,
     )
 
     report = await report_service.generate_report(rt, time_range, use_cache=use_cache)
@@ -448,29 +559,32 @@ async def get_report(
 @router.post("/events/ingest", response_model=IngestEventResponse)
 async def ingest_event(
     request: IngestEventRequest,
-    service: AuthenticatedService = Depends(get_current_service),
+    service: AuthenticatedService = Depends(
+        require_service_permission(ServicePermission.WRITE_ANALYTICS.value)
+    ),
     consumer: AnalyticsConsumer = Depends(get_consumer),
 ) -> IngestEventResponse:
     """Ingest an event for analytics processing."""
     from uuid import uuid4
 
     event_id = uuid4()
+    fields = _event_fields(request.payload)
+    # The handlers read event fields at top level, as on the event plane.
     event_data = {
+        **fields,
         "event_type": request.event_type,
         "user_id": str(request.user_id),
         "session_id": str(request.session_id) if request.session_id else None,
         "metadata": {
+            **request.metadata,
             "event_id": str(event_id),
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "correlation_id": str(uuid4()),
-            "source_service": "api-ingest",
-            **request.metadata,
+            "source_service": service.service_name,
         },
-        # Payload stored under its own key to prevent field override attacks
-        "payload": request.payload,
     }
 
-    success = await consumer.process_event(event_data)
+    success = _is_countable(fields) and await consumer.process_event(event_data)
 
     if success:
         logger.info("event_ingested", event_id=str(event_id), event_type=request.event_type)

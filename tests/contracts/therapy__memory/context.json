@@ -1,0 +1,35 @@
+{
+  "consumer": "therapy",
+  "provider": "memory",
+  "interaction": "context",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/memory/context",
+    "headers_required": ["Authorization"],
+    "body_example": {
+      "user_id": "00000000-0000-4000-a000-000000000001",
+      "session_id": "00000000-0000-4000-b000-000000000001",
+      "current_message": "example message"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "required": ["user_id", "assembled_context", "total_tokens", "sources_used", "assembly_time_ms", "retrieval_count"],
+      "properties": {
+        "user_id": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "assembled_context": {"type": "string"},
+        "total_tokens": {"type": "integer", "minimum": 0},
+        "sources_used": {"type": "array", "items": {"type": "string"}},
+        "assembly_time_ms": {"type": "integer", "minimum": 0},
+        "retrieval_count": {"type": "integer"}
+      }
+    }
+  }
+}

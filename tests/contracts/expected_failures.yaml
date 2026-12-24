@@ -1,0 +1,38 @@
+# The REST pairs of test_contract_coverage.py that are still open (MVP-357, WS-05.10). Schema: solace_testing.e2e_manifest.
+# An entry that passes fails the run as XPASS(strict), so the task that closes a hop edits its own entry in the same change:
+# - it writes the consumer's files: set expected_failing_hop to provider_verification and
+#   cause to '^AssertionError: no <provider> test verifies <pair>';
+# - it adds the provider's verify_provider test: remove the entry.
+# When the provider's test comes first, the task that writes the consumer's files removes the entry.
+version: 1
+entries:
+  - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[orchestrator-therapy]"
+    expected_failing_hop: consumer_contract_files
+    cause: '^AssertionError: no contract file in orchestrator__therapy'
+    target_wave: 2
+    reason: "MVP-357: WS-11.9 writes the contract files (then move the entry to provider_verification); WS-15.11 verifies them and removes the entry"
+  - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[orchestrator-diagnosis]"
+    expected_failing_hop: consumer_contract_files
+    cause: '^AssertionError: no contract file in orchestrator__diagnosis'
+    target_wave: 2
+    reason: "MVP-357: WS-11.10 writes the contract files (then move the entry to provider_verification); WS-16.12 verifies them and removes the entry"
+  - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[orchestrator-personality]"
+    expected_failing_hop: consumer_contract_files
+    cause: '^AssertionError: no contract file in orchestrator__personality'
+    target_wave: 2
+    reason: "MVP-357: WS-11.11 writes the contract files (then move the entry to provider_verification); WS-18.8 verifies them and removes the entry"
+  - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[orchestrator-memory]"
+    expected_failing_hop: consumer_contract_files
+    cause: '^AssertionError: no contract file in orchestrator__memory'
+    target_wave: 2
+    reason: "MVP-357: WS-11.12 writes the contract files (then move the entry to provider_verification); WS-17.17 verifies them and removes the entry"
+  - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[therapy-memory]"
+    expected_failing_hop: provider_verification
+    cause: '^AssertionError: no memory test verifies therapy__memory'
+    target_wave: 2
+    reason: "MVP-357: WS-17.18 verifies the pair in the memory suite and removes the entry"
+  - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[client-orchestrator]"
+    expected_failing_hop: provider_verification
+    cause: '^AssertionError: no orchestrator test verifies client__orchestrator'
+    target_wave: 2
+    reason: "MVP-357: WS-11.15 verifies the pair in the orchestrator suite and removes the entry"

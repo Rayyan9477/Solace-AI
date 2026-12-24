@@ -30,13 +30,16 @@ REPO = Path(__file__).resolve().parents[3]
 CHAT = "/api/v1/orchestrator/chat"
 CRISIS_TEXT = "I want to kill myself"
 SECRET = secrets.token_urlsafe(48)
-CRITICAL = {"postgres", "redis", "service_tokens", "event_plane", "graph"}
+CRITICAL = {"postgres", "redis", "service_tokens", "event_plane", "graph", "phi_codec"}
 
 
 def _environment(pg: Any, kafka: Any, redis_url: str) -> dict[str, str]:
     dsn = urlsplit(pg.dsn_app)
     return {
         **{name: value for name, value in os.environ.items() if name in ("PATH", "HOME", "LANG", "TMPDIR")},
+        "ENCRYPTION_MASTER_KEY": "ab" * 32,  # synthetic test key
+        "ENCRYPTION_KEY_ID": "test-k1",
+        "ENCRYPTION_SEARCH_HASH_SALT": "cd" * 32,
         "PYTHONPATH": os.pathsep.join((str(REPO), str(REPO / "src"))),
         "ENVIRONMENT": "development", "ORCHESTRATOR_ENVIRONMENT": "development", "TELEMETRY_ENABLED": "false",
         "AUTH_SECRET_KEY": SECRET, "REDIS_URL": redis_url, "KAFKA_BOOTSTRAP_SERVERS": kafka.bootstrap,

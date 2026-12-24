@@ -52,7 +52,7 @@ def test_invalid_allowance_accepts_test_invalid(_library_list: list[str]) -> Non
     before = list(_library_list)
     assert user_config.allow_special_use_tlds("invalid") == ("invalid",)
     assert email_validator.SPECIAL_USE_DOMAIN_NAMES == [n for n in before if n != "invalid"]
-    assert _register("User-A@Test.Invalid").email == "User-A@test.invalid"
+    assert _register("User-A@Test.Invalid").email == "user-a@test.invalid"
 
 
 def test_allowance_is_idempotent(_library_list: list[str]) -> None:

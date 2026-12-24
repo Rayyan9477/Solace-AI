@@ -49,6 +49,24 @@ _EMOTION_KEYWORDS: dict[str, set[str]] = {
     },
 }
 
+# Tie order on equal scores: distress first, joy last.
+_EMOTION_PRIORITY = ("sadness", "anxiety", "shame", "anger", "confusion", "joy")
+
+# Joy is stated only by a plain message (MVP-074): every word of it is in this closed set.
+# Real joy in other words gets the neutral reply, which is the kinder mistake. When a sad
+# message passes, take a word out; never add one, and never parse the sentence. Out on purpose:
+# people other than the speaker, am/are/is (a question without its mark), just, life, now, right,
+# work, job, with, it's.
+_PLAIN_JOY_WORDS = _EMOTION_KEYWORDS["joy"] | set("""
+    i i'm im myself my we we're feel feeling feels so very really quite pretty truly super
+    and also a an the of about for that this it today tonight day morning evening week
+    progress good great wonderful lovely hi hello hey thanks thank yes yay
+""".split())
+# Keyboards and phones type all of these for the apostrophe.
+_APOSTROPHES = str.maketrans(
+    dict.fromkeys("\u2018\u2019\u201b\u02bc\u2032\u00b4\u0060\uff07", "'")
+)
+
 # Empathic response templates per detected emotion.
 _EMPATHIC_RESPONSES: dict[str, str] = {
     "sadness": (
@@ -93,11 +111,12 @@ _DEFAULT_RESPONSE = (
 def _detect_emotions(text: str) -> list[tuple[str, float]]:
     """Detect emotions from text using keyword matching.
 
-    Returns a list of (emotion, score) tuples sorted by score descending.
-    The score is the proportion of keywords matched relative to the category
-    size, giving a rough confidence estimate.
+    Returns a list of (emotion, score) tuples sorted by score descending, ties
+    in _EMOTION_PRIORITY order. The score grows with the number of keywords
+    matched. Joy is dropped unless every word is in _PLAIN_JOY_WORDS, which holds
+    no word of another emotion.
     """
-    text_lower = text.lower()
+    text_lower = " ".join(text.lower().translate(_APOSTROPHES).split())
     results: list[tuple[str, float]] = []
     for emotion, keywords in _EMOTION_KEYWORDS.items():
         matched = sum(
@@ -106,9 +125,12 @@ def _detect_emotions(text: str) -> list[tuple[str, float]]:
             if re.search(rf'\b{re.escape(kw)}\b', text_lower)
         )
         if matched > 0:
-            score = min(0.95, 0.4 + (matched / len(keywords)) * 0.55)
+            score = min(0.95, 0.4 + 0.1 * matched)
             results.append((emotion, score))
-    results.sort(key=lambda x: x[1], reverse=True)
+    # Any sign but these four stays on its word, which is then not in the set.
+    if not set(re.sub(r"[,.!\u2026]", " ", text_lower).split()) <= _PLAIN_JOY_WORDS:
+        results = [r for r in results if r[0] != "joy"]
+    results.sort(key=lambda x: (-x[1], _EMOTION_PRIORITY.index(x[0])))
     return results
 
 
@@ -126,7 +148,7 @@ def _build_empathic_response(
     response = _EMPATHIC_RESPONSES.get(primary_emotion, _DEFAULT_RESPONSE)
 
     # If multiple strong emotions detected, acknowledge complexity
-    if len(detected) >= 2 and detected[1][1] >= 0.5:
+    if len(detected) >= 2 and detected[1][1] >= 0.6:  # two or more matches
         secondary = detected[1][0]
         response += (
             f" I also notice some {secondary} in what you're sharing. "

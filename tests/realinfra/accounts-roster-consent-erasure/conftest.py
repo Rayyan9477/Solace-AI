@@ -10,7 +10,10 @@
   builds it, logging in as ``solace_app`` (NOSUPERUSER NOBYPASSRLS), so every repository query runs under RLS.
   ``pg_migrated``'s own ``"default"`` registration is set aside for the test and put back afterwards, so later
   tests in the session still use it.
-* ``seed_user`` -> ``async seed_user(**columns) -> UUID``: a users row inserted as the superuser.
+* ``phi_codec`` (autouse) -> the process-wide PHI codec on synthetic keys (active key ``test-k1``), reset afterwards.
+* ``seed_user`` -> ``async seed_user(**columns) -> UUID``: a users row inserted as the superuser, its PII encrypted
+  and its email hashed as the service writes them. With ``email_hash`` given (None included) every column is stored
+  exactly as given: a row from before MVP-218.
 * ``build_repo(cls, **kw)`` -> ``cls(**kw)``; a repository that still requires the legacy positional client gets
   one whose ``acquire()`` is ``ConnectionPoolManager.acquire("default")``.
 """
@@ -21,7 +24,7 @@ import importlib
 import importlib.util
 import re
 import sys
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
@@ -34,11 +37,13 @@ import pytest
 import pytest_asyncio
 
 from solace_infrastructure.database.connection_manager import ConnectionPoolManager, init_connection
+from solace_security.phi_codec import PHICodec, get_phi_codec, reset_phi_codec
 
 ROOT = Path(__file__).resolve().parents[3]
 USER_SERVICE_SRC = ROOT / "services" / "user-service" / "src"
 ALIAS = "user_service_src"
 _IDENTIFIER = re.compile(r"[a-z_][a-z0-9_]*")
+PII_COLUMNS = {"email", "display_name", "phone_number", "bio"}
 
 
 class UserServicePackage:
@@ -72,6 +77,17 @@ class UserServicePackage:
 @pytest.fixture(scope="session")
 def us() -> UserServicePackage:
     return UserServicePackage()
+
+
+@pytest.fixture(autouse=True)
+def phi_codec(monkeypatch: pytest.MonkeyPatch) -> Iterator[PHICodec]:
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "ab" * 32)
+    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", "synthetic-search-salt-for-tests-only")
+    monkeypatch.setenv("ENCRYPTION_KEY_ID", "test-k1")
+    monkeypatch.delenv("ENCRYPTION_RETIRED_KEYS_JSON", raising=False)
+    reset_phi_codec()
+    yield get_phi_codec()
+    reset_phi_codec()
 
 
 @pytest_asyncio.fixture(loop_scope="session")
@@ -121,6 +137,12 @@ async def seed_user(superuser_conn: asyncpg.Connection) -> Callable[..., Awaitab
             "display_name": "Seed User",
         }
         row.update(columns)
+        if "email_hash" not in columns:
+            codec = get_phi_codec()
+            row["email_hash"] = codec.search_hash(row["email"].strip().lower(), purpose="users.email")
+            row["encryption_key_id"] = codec.active_key_id
+            for name in PII_COLUMNS & row.keys():
+                row[name] = codec.encrypt(row[name], field=f"users.{name}", owner_id=row["id"])
         bad = [name for name in row if not _IDENTIFIER.fullmatch(name)]
         if bad:
             raise ValueError(f"seed_user: not a column name: {bad}")

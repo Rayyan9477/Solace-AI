@@ -20,20 +20,17 @@ class TestTherapyOrchestratorSettings:
     def test_default_settings(self) -> None:
         """Test default settings are properly initialized."""
         settings = TherapyOrchestratorSettings()
-        assert settings.enable_safety_checks is True
-        assert len(settings.crisis_keywords) > 0
-        assert settings.max_processing_time_ms == 15000
+        assert settings.max_processing_time_ms == 7000
+        assert settings.context_assembly_timeout_ms == 1500
         assert settings.enable_homework_assignment is True
         assert settings.session_timeout_minutes == 60
 
     def test_custom_settings(self) -> None:
         """Test custom settings override defaults."""
         settings = TherapyOrchestratorSettings(
-            enable_safety_checks=False,
             max_processing_time_ms=5000,
             session_timeout_minutes=30,
         )
-        assert settings.enable_safety_checks is False
         assert settings.max_processing_time_ms == 5000
         assert settings.session_timeout_minutes == 30
 
@@ -259,28 +256,9 @@ class TestSafetyChecks:
         assert result.current_phase == SessionPhase.CLOSING
         await orchestrator.shutdown()
 
-    @pytest.mark.asyncio
-    async def test_safety_checks_can_be_disabled(self) -> None:
-        """Test safety checks can be disabled."""
-        settings = TherapyOrchestratorSettings(enable_safety_checks=False)
-        selector = TechniqueSelector()
-        manager = SessionManager()
-        orchestrator = TherapyOrchestrator(
-            settings=settings,
-            technique_selector=selector,
-            session_manager=manager,
-        )
-        await orchestrator.initialize()
-        user_id = uuid4()
-        start_result = await orchestrator.start_session(user_id, uuid4(), {})
-        result = await orchestrator.process_message(
-            session_id=start_result.session_id,
-            user_id=user_id,
-            message="I want to hurt myself",
-            conversation_history=[],
-        )
-        assert len(result.safety_alerts) == 0
-        await orchestrator.shutdown()
+    def test_safety_screen_cannot_be_disabled(self) -> None:
+        """No setting turns the crisis screen off."""
+        assert "enable_safety_checks" not in TherapyOrchestratorSettings.model_fields
 
 
 class TestTreatmentPlanManagement:

@@ -22,9 +22,9 @@ from pydantic import BaseModel, Field, ConfigDict
 import structlog
 
 try:
-    from .aggregations import AnalyticsAggregator, AggregatedMetric, AggregationWindow
+    from .aggregations import AnalyticsAggregator, AggregatedMetric, AggregationWindow, as_utc
 except ImportError:
-    from aggregations import AnalyticsAggregator, AggregatedMetric, AggregationWindow
+    from aggregations import AnalyticsAggregator, AggregatedMetric, AggregationWindow, as_utc
 
 logger = structlog.get_logger(__name__)
 
@@ -98,8 +98,8 @@ class ReportTimeRange:
 
     @classmethod
     def custom(cls, start: datetime, end: datetime) -> ReportTimeRange:
-        """Create custom time range."""
-        return cls(start=start, end=end, period=ReportPeriod.CUSTOM)
+        """Create custom time range; naive times mean UTC."""
+        return cls(start=as_utc(start), end=as_utc(end), period=ReportPeriod.CUSTOM)
 
     @property
     def duration_hours(self) -> float:

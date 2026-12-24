@@ -2,10 +2,16 @@
 Solace-AI Memory Service - PostgreSQL Repository.
 Async repository for structured memory storage: SQLAlchemy Core statements run on the
 service's shared ConnectionPoolManager pool (IF-03).
+
+The columns in ``MEMORY_PHI_FIELDS`` are encrypted by the injected PHI codec (IF-13) before a
+value reaches a statement, each bound to its ``table.column`` and to the row's ``user_id``. The
+reads of those two tables return rows by column name with these columns decrypted; a row that cannot
+be read raises and is never left out.
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import time
 from collections.abc import AsyncIterator
@@ -22,6 +28,8 @@ from sqlalchemy import (
     Boolean,
     Column,
     DateTime,
+    Float,
+    Integer,
     MetaData,
     Numeric,
     String,
@@ -35,56 +43,72 @@ from sqlalchemy import (
     select,
     update,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.postgresql.asyncpg import PGDialect_asyncpg
 from sqlalchemy.sql.dml import Insert
 from sqlalchemy.sql.selectable import Select
 
+from solace_clinical import CATEGORIES
 from solace_infrastructure.database.connection_manager import ConnectionPoolManager
+from solace_security.phi_codec import PHICodec, PHIDecryptError
 
 from ..domain.decay_manager import (
     NEVER_DECAY_CATEGORIES,
     category_decay_rates,
 )
+from ..domain.models import MemoryRecord
 
 logger = structlog.get_logger(__name__)
 
 metadata = MetaData()
 
+# Both tables mirror the migrated columns this service uses and set no value by themselves: a
+# column that a write forgets fails in Postgres instead of being filled in here.
 memory_records = Table(
     "memory_records", metadata,
-    Column("id", PG_UUID(as_uuid=True), primary_key=True, default=uuid4),
-    Column("user_id", PG_UUID(as_uuid=True), nullable=False, index=True),
-    Column("session_id", PG_UUID(as_uuid=True), nullable=True, index=True),
-    Column("tier", String(50), nullable=False, index=True),
+    Column("id", PG_UUID(as_uuid=True), primary_key=True),
+    Column("user_id", PG_UUID(as_uuid=True), nullable=False),
+    Column("session_id", PG_UUID(as_uuid=True), nullable=True),
+    Column("tier", String(30), nullable=False),
     Column("content", Text, nullable=False),
-    Column("content_type", String(50), default="message"),
-    Column("retention_category", String(50), default="medium_term"),
-    Column("importance_score", Numeric(5, 4), default=Decimal("0.5")),
-    Column("emotional_valence", Numeric(5, 4), nullable=True),
-    Column("retention_strength", Numeric(5, 4), default=Decimal("1.0")),
-    Column("metadata", JSON, default=dict),
-    Column("created_at", DateTime(timezone=True), default=lambda: datetime.now(UTC)),
-    Column("accessed_at", DateTime(timezone=True), default=lambda: datetime.now(UTC)),
-    Column("is_archived", Boolean, default=False),
+    Column("content_type", String(30), nullable=False),
+    Column("retention_category", String(20), nullable=False),
+    Column("importance_score", Float, nullable=False),
+    Column("emotional_valence", Float, nullable=True),
+    Column("record_metadata", JSONB, nullable=False),
+    Column("retention_strength", Float, nullable=False),
+    Column("accessed_at", DateTime(timezone=True), nullable=False),
+    Column("is_archived", Boolean, nullable=False),
+    Column("is_safety_critical", Boolean, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    Column("encryption_key_id", String(64), nullable=False),
 )
 
 session_summaries = Table(
     "session_summaries", metadata,
-    Column("id", PG_UUID(as_uuid=True), primary_key=True, default=uuid4),
+    Column("id", PG_UUID(as_uuid=True), primary_key=True),
+    Column("user_id", PG_UUID(as_uuid=True), nullable=False),
     Column("session_id", PG_UUID(as_uuid=True), nullable=False, unique=True),
-    Column("user_id", PG_UUID(as_uuid=True), nullable=False, index=True),
-    Column("session_number", Numeric, default=1),
+    Column("session_number", Integer, nullable=False),
     Column("summary_text", Text, nullable=False),
-    Column("key_topics", JSON, default=list),
-    Column("emotional_arc", JSON, default=list),
-    Column("techniques_used", JSON, default=list),
-    Column("key_insights", JSON, default=list),
-    Column("message_count", Numeric, default=0),
-    Column("duration_minutes", Numeric, default=0),
-    Column("session_date", DateTime(timezone=True)),
-    Column("created_at", DateTime(timezone=True), default=lambda: datetime.now(UTC)),
-    Column("retention_strength", Numeric(5, 4), default=Decimal("1.0")),
+    Column("key_topics", JSONB, nullable=False),
+    Column("message_count", Integer, nullable=False),
+    Column("duration_minutes", Integer, nullable=False),
+    Column("session_date", DateTime(timezone=True), nullable=False),
+    Column("retention_strength", Float, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    Column("encryption_key_id", String(64), nullable=False),
+)
+
+# Only erased here: nothing in this service writes it yet.
+memory_user_profiles = Table(
+    "memory_user_profiles", metadata,
+    Column("id", PG_UUID(as_uuid=True), primary_key=True),
+    Column("user_id", PG_UUID(as_uuid=True), nullable=False),
 )
 
 user_facts = Table(
@@ -125,7 +149,27 @@ therapeutic_events = Table(
 )
 
 
+# The encrypted columns of each table. ``record_metadata`` holds the envelope of its JSON text.
+MEMORY_PHI_FIELDS: dict[str, tuple[str, ...]] = {
+    "memory_records": ("content", "record_metadata"),
+    "session_summaries": ("summary_text",),
+}
+
 _DIALECT = PGDialect_asyncpg()
+
+
+def _metadata_from(text: str | None) -> dict[str, Any]:
+    """The metadata object in its stored JSON text.
+
+    The refusal is raised outside the ``except`` block: ``JSONDecodeError`` keeps the whole text.
+    """
+    try:
+        value = json.loads(text or "")
+    except (ValueError, RecursionError):
+        value = None
+    if not isinstance(value, dict):
+        raise PHIDecryptError("field memory_records.record_metadata does not hold a JSON object")
+    return value
 
 
 class _CoreRow:
@@ -226,6 +270,17 @@ class _CoreSession:
         return _CoreResult([], _rowcount(status))
 
 
+class FieldCodec(Protocol):
+    """The part of ``PHICodec`` the repository uses. ``field`` is always ``table.column``."""
+
+    @property
+    def active_key_id(self) -> str: ...
+
+    def encrypt(self, value: str | None, *, field: str, owner_id: str | UUID) -> str | None: ...
+
+    def decrypt(self, value: str | None, *, field: str, owner_id: str | UUID) -> str | None: ...
+
+
 class MemoryRecordProtocol(Protocol):
     """Protocol for memory record data."""
     record_id: UUID
@@ -236,14 +291,19 @@ class MemoryRecordProtocol(Protocol):
     content_type: str
     retention_category: str
     importance_score: Decimal
+    emotional_valence: Decimal | None
     metadata: dict[str, Any]
     created_at: datetime
+    accessed_at: datetime
+    retention_strength: Decimal
+    is_safety_critical: bool
 
 
 class PostgresRepository:
     """Async PostgreSQL repository for memory storage."""
 
-    def __init__(self, *, pool_name: str = "default") -> None:
+    def __init__(self, *, codec: PHICodec | FieldCodec, pool_name: str = "default") -> None:
+        self._codec = codec
         # IF-03: no private engine. Every statement runs on the service's one shared
         # ConnectionPoolManager pool (solace_app, verify-full TLS in strict), which the
         # runtime opens and closes and which sets/resets app.current_user_id per acquire.
@@ -272,20 +332,55 @@ class PostgresRepository:
         """No-op: the runtime owns and closes the shared pool."""
         logger.info("postgres_repository_released", pool=self._pool_name)
 
+    def _sealed(self, table: Table, row: dict[str, Any]) -> dict[str, Any]:
+        """``row`` with the PHI columns of ``table`` encrypted for its owner, and the key id set."""
+        sealed = {
+            column: self._codec.encrypt(row[column], field=f"{table.name}.{column}", owner_id=row["user_id"])
+            for column in MEMORY_PHI_FIELDS[table.name]
+        }
+        return {**row, **sealed, "encryption_key_id": self._codec.active_key_id}
+
+    def _opened(self, table: Table, row: _CoreRow, columns: tuple[str, ...] | None = None) -> dict[str, Any]:
+        """``row`` by column name with the PHI columns of ``table`` decrypted for its owner.
+
+        Raises when one of them cannot be read, also when it holds no text (a server default).
+        ``columns`` names the PHI columns of a query that does not select them all.
+        """
+        opened = dict(row._mapping)
+        try:
+            for column in columns or MEMORY_PHI_FIELDS[table.name]:
+                field = f"{table.name}.{column}"
+                if not isinstance(opened[column], str):
+                    raise PHIDecryptError(f"field {field} does not hold text")
+                opened[column] = self._codec.decrypt(opened[column], field=field, owner_id=opened["user_id"])
+            if "record_metadata" in opened:
+                opened["record_metadata"] = _metadata_from(opened["record_metadata"])
+        except Exception as exc:
+            logger.error("memory_row_unreadable", table=table.name, row_id=str(opened["id"]),
+                         error_type=type(exc).__name__)
+            raise
+        return opened
+
     async def store_memory_record(self, record: MemoryRecordProtocol) -> UUID:
         """Store a memory record."""
         start = time.perf_counter()
         self._stats["inserts"] += 1
+        valence = record.emotional_valence
+        row = self._sealed(memory_records, {
+            "id": record.record_id, "user_id": record.user_id,
+            "session_id": record.session_id, "tier": record.tier,
+            "content": record.content, "content_type": record.content_type,
+            "retention_category": record.retention_category,
+            "importance_score": float(record.importance_score),
+            "emotional_valence": None if valence is None else float(valence),
+            "record_metadata": json.dumps(record.metadata, default=str),
+            "retention_strength": float(record.retention_strength),
+            "is_archived": False, "is_safety_critical": record.is_safety_critical,
+            "created_at": record.created_at, "accessed_at": record.accessed_at,
+            "updated_at": datetime.now(UTC),
+        })
         async with self.session() as session:
-            stmt = insert(memory_records).values(
-                id=record.record_id, user_id=record.user_id,
-                session_id=record.session_id, tier=record.tier,
-                content=record.content, content_type=record.content_type,
-                retention_category=record.retention_category,
-                importance_score=record.importance_score,
-                metadata=record.metadata, created_at=record.created_at,
-            )
-            await session.execute(stmt)
+            await session.execute(insert(memory_records).values(**row))
         logger.debug("memory_record_stored", record_id=str(record.record_id),
                      time_ms=int((time.perf_counter() - start) * 1000))
         return record.record_id
@@ -298,11 +393,12 @@ class PostgresRepository:
             result = await session.execute(stmt)
             row = result.fetchone()
             if row:
+                record = self._opened(memory_records, row)
                 # Tracked background task for access time update
                 task = asyncio.create_task(self._update_access_time(record_id))
                 self._background_tasks.add(task)
                 task.add_done_callback(self._background_tasks.discard)
-                return dict(row._mapping)
+                return record
         return None
 
     async def _update_access_time(self, record_id: UUID) -> None:
@@ -316,28 +412,39 @@ class PostgresRepository:
         except Exception:
             logger.debug("access_time_update_failed", record_id=str(record_id))
 
-    async def get_user_records(self, user_id: UUID, tier: str | None = None,
-                                limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
-        """Get memory records for a user with optional tier filter."""
+    async def _read(self, table: Table, stmt: Select,
+                    columns: tuple[str, ...] | None = None) -> list[dict[str, Any]]:
+        """The rows of ``stmt`` on ``table``, decrypted once the connection is back in the pool."""
         self._stats["queries"] += 1
         async with self.session() as session:
-            stmt = select(memory_records).where(
-                and_(memory_records.c.user_id == user_id, memory_records.c.is_archived == False)
-            )
-            if tier:
-                stmt = stmt.where(memory_records.c.tier == tier)
-            stmt = stmt.order_by(memory_records.c.created_at.desc()).limit(limit).offset(offset)
-            result = await session.execute(stmt)
-            return [dict(row._mapping) for row in result.fetchall()]
+            rows = (await session.execute(stmt)).fetchall()
+        return [self._opened(table, row, columns) for row in rows]
+
+    async def get_user_records(self, user_id: UUID, *, tier: str | None = None,
+                                session_id: UUID | None = None, since: datetime | None = None,
+                                min_importance: Decimal | None = None,
+                                limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+        """The user's records that are not archived and pass every given filter, newest first."""
+        stmt = select(memory_records).where(
+            and_(memory_records.c.user_id == user_id, memory_records.c.is_archived == False)
+        )
+        if tier:
+            stmt = stmt.where(memory_records.c.tier == tier)
+        if session_id is not None:
+            stmt = stmt.where(memory_records.c.session_id == session_id)
+        if since is not None:
+            stmt = stmt.where(memory_records.c.created_at >= since)
+        if min_importance is not None:
+            stmt = stmt.where(memory_records.c.importance_score >= float(min_importance))
+        return await self._read(memory_records, stmt.order_by(
+            memory_records.c.created_at.desc(), memory_records.c.id.desc()).limit(limit).offset(offset))
 
     async def get_session_records(self, session_id: UUID, limit: int = 500) -> list[dict[str, Any]]:
-        """Get all records for a session."""
-        self._stats["queries"] += 1
-        async with self.session() as session:
-            stmt = select(memory_records).where(memory_records.c.session_id == session_id) \
-                .order_by(memory_records.c.created_at.asc()).limit(limit)
-            result = await session.execute(stmt)
-            return [dict(row._mapping) for row in result.fetchall()]
+        """The first ``limit`` records of a session, oldest first, the archived ones included."""
+        return await self._read(memory_records, select(memory_records)
+                                .where(memory_records.c.session_id == session_id)
+                                .order_by(memory_records.c.created_at.asc(), memory_records.c.id.asc())
+                                .limit(limit))
 
     async def update_retention_strength(self, record_id: UUID, new_strength: Decimal) -> bool:
         """Update retention strength for decay model."""
@@ -366,63 +473,116 @@ class PostgresRepository:
             return result.rowcount > 0
 
     async def store_session_summary(self, summary_data: dict[str, Any]) -> UUID:
-        """Store a session summary."""
+        """Store the summary of a session, replacing the one it already has.
+
+        A replaced row keeps its own ``id`` and ``created_at``; the returned id is then not its id.
+        ``key_topics`` is stored empty (minimum necessary: nothing reads it). A session id that
+        belongs to another user is refused by row level security.
+        """
         self._stats["inserts"] += 1
         summary_id = summary_data.get("summary_id", uuid4())
+        now = datetime.now(UTC)
+        stmt = pg_insert(session_summaries).values(**self._sealed(session_summaries, {
+            "id": summary_id, "user_id": summary_data["user_id"],
+            "session_id": summary_data["session_id"],
+            "session_number": summary_data["session_number"],
+            "summary_text": summary_data["summary_text"], "key_topics": [],
+            "message_count": summary_data.get("message_count", 0),
+            "duration_minutes": summary_data.get("duration_minutes", 0),
+            "session_date": summary_data.get("session_date") or now,
+            "retention_strength": 1.0, "created_at": now, "updated_at": now,
+        }))
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[session_summaries.c.session_id],
+            set_={name: stmt.excluded[name] for name in (
+                "session_number", "summary_text", "key_topics", "message_count", "duration_minutes",
+                "session_date", "retention_strength", "updated_at", "encryption_key_id")},
+        )
         async with self.session() as session:
-            stmt = insert(session_summaries).values(id=summary_id, **{
-                k: v for k, v in summary_data.items() if k != "summary_id"
-            })
             await session.execute(stmt)
         logger.debug("session_summary_stored", summary_id=str(summary_id))
         return summary_id
 
-    async def get_user_summaries(self, user_id: UUID, limit: int = 10) -> list[dict[str, Any]]:
-        """Get session summaries for a user."""
-        self._stats["queries"] += 1
-        async with self.session() as session:
-            stmt = select(session_summaries).where(session_summaries.c.user_id == user_id) \
-                .order_by(session_summaries.c.session_date.desc()).limit(limit)
-            result = await session.execute(stmt)
-            return [dict(row._mapping) for row in result.fetchall()]
+    async def get_user_summaries(self, user_id: UUID, *, limit: int = 10,
+                                  exclude_session_id: UUID | None = None,
+                                  session_id: UUID | None = None,
+                                  since: datetime | None = None) -> list[dict[str, Any]]:
+        """The user's session summaries that pass every given filter, latest session first."""
+        stmt = select(session_summaries).where(session_summaries.c.user_id == user_id)
+        if exclude_session_id is not None:
+            stmt = stmt.where(session_summaries.c.session_id != exclude_session_id)
+        if session_id is not None:
+            stmt = stmt.where(session_summaries.c.session_id == session_id)
+        if since is not None:
+            stmt = stmt.where(session_summaries.c.session_date >= since)
+        return await self._read(session_summaries, stmt.order_by(
+            session_summaries.c.session_date.desc(), session_summaries.c.id.desc()).limit(limit))
 
     async def store_user_fact(self, fact_data: dict[str, Any]) -> UUID:
-        """Store a user fact."""
-        self._stats["inserts"] += 1
-        fact_id = fact_data.get("fact_id", uuid4())
-        async with self.session() as session:
-            stmt = insert(user_facts).values(id=fact_id, **{
-                k: v for k, v in fact_data.items() if k != "fact_id"
-            })
-            await session.execute(stmt)
+        """Store a user fact as a semantic ``memory_records`` row (D-01: there is no facts table).
+
+        The category and the source session are part of the encrypted metadata.
+        """
+        source_session_id = fact_data.get("source_session_id")
+        fact_id = await self.store_memory_record(MemoryRecord(
+            record_id=fact_data.get("fact_id", uuid4()), user_id=fact_data["user_id"],
+            tier="tier_5_semantic", content=fact_data["content"], content_type="fact",
+            retention_category=fact_data.get("retention", "long_term"),
+            importance_score=fact_data.get("importance", Decimal("0.7")),
+            metadata={
+                **(fact_data.get("metadata") or {}),
+                "category": fact_data.get("category", "general"),
+                "source_session_id": None if source_session_id is None else str(source_session_id),
+            },
+        ))
         logger.debug("user_fact_stored", fact_id=str(fact_id))
         return fact_id
 
-    async def get_user_facts(self, user_id: UUID, category: str | None = None,
-                              active_only: bool = True) -> list[dict[str, Any]]:
-        """Get facts for a user."""
-        self._stats["queries"] += 1
-        async with self.session() as session:
-            stmt = select(user_facts).where(user_facts.c.user_id == user_id)
-            if category:
-                stmt = stmt.where(user_facts.c.category == category)
-            if active_only:
-                stmt = stmt.where(user_facts.c.status == "active")
-            stmt = stmt.order_by(user_facts.c.importance.desc())
-            result = await session.execute(stmt)
-            return [dict(row._mapping) for row in result.fetchall()]
+    async def get_user_facts(self, user_id: UUID, *, limit: int = 20,
+                             exclude_safety_critical: bool = False) -> list[dict[str, Any]]:
+        """The user's facts, written by ``store_user_fact``: the most important first, then the newest.
+
+        The category and the source session of a fact are in its ``record_metadata``.
+        ``exclude_safety_critical`` leaves out the crisis facts before the limit: they sort first.
+        """
+        conditions = [
+            memory_records.c.user_id == user_id, memory_records.c.tier == "tier_5_semantic",
+            memory_records.c.content_type == "fact", memory_records.c.is_archived == False,
+        ]
+        if exclude_safety_critical:
+            conditions.append(~memory_records.c.is_safety_critical)
+        return await self._read(memory_records, select(memory_records).where(and_(*conditions)).order_by(memory_records.c.importance_score.desc(), memory_records.c.created_at.desc(),
+                    memory_records.c.id.desc()).limit(limit))
+
+    async def get_safety_critical_categories(self, user_id: UUID) -> tuple[list[str], datetime | None]:
+        """The crisis categories on record for the user, sorted, and when the latest was recorded.
+
+        Every safety-critical record counts, the archived ones included, except what the assistant or
+        the system wrote and what was kept only because it could not be screened. Crisis content
+        without a known category gives a date and no code; ``([], None)`` means none on record.
+        """
+        rows = await self._read(memory_records, select(
+            memory_records.c.id, memory_records.c.user_id, memory_records.c.record_metadata,
+            memory_records.c.created_at,
+        ).where(and_(memory_records.c.user_id == user_id, memory_records.c.is_safety_critical)),
+            columns=("record_metadata",))
+        codes: set[str] = set()
+        latest: datetime | None = None
+        for row in rows:
+            details = row["record_metadata"]
+            # A fact has no role: it quotes the user
+            if details.get("role") in ("assistant", "system") or details.get("crisis_source") == "screen_error":
+                continue
+            latest = row["created_at"] if latest is None else max(latest, row["created_at"])
+            found = details.get("crisis_categories")
+            # The codes go into a prompt, so nothing else that is stored under this key may pass
+            if isinstance(found, list):
+                codes.update(code for code in found if isinstance(code, str) and code in CATEGORIES)
+        return sorted(codes), latest
 
     async def store_therapeutic_event(self, event_data: dict[str, Any]) -> UUID:
-        """Store a therapeutic event."""
-        self._stats["inserts"] += 1
-        event_id = event_data.get("event_id", uuid4())
-        async with self.session() as session:
-            stmt = insert(therapeutic_events).values(id=event_id, **{
-                k: v for k, v in event_data.items() if k != "event_id"
-            })
-            await session.execute(stmt)
-        logger.debug("therapeutic_event_stored", event_id=str(event_id))
-        return event_id
+        """Refused: it has no caller and would store the title and description in clear text."""
+        raise NotImplementedError("therapeutic events are not written by the memory service")
 
     async def get_user_events(self, user_id: UUID, event_type: str | None = None,
                                start_date: datetime | None = None,
@@ -509,11 +669,14 @@ class PostgresRepository:
             return int(row) if row is not None else None
 
     async def delete_user_data(self, user_id: UUID) -> tuple[int, int, int, int]:
-        """Delete all data for a user (GDPR compliance)."""
+        """Delete all data for a user (GDPR compliance).
+
+        Returns the rows removed as (records, summaries, profiles, events); facts are records.
+        """
         async with self.session() as session:
             r1 = await session.execute(delete(memory_records).where(memory_records.c.user_id == user_id))
             r2 = await session.execute(delete(session_summaries).where(session_summaries.c.user_id == user_id))
-            r3 = await session.execute(delete(user_facts).where(user_facts.c.user_id == user_id))
+            r3 = await session.execute(delete(memory_user_profiles).where(memory_user_profiles.c.user_id == user_id))
             r4 = await session.execute(delete(therapeutic_events).where(therapeutic_events.c.user_id == user_id))
         logger.info("user_data_deleted", user_id=str(user_id))
         return r1.rowcount, r2.rowcount, r3.rowcount, r4.rowcount

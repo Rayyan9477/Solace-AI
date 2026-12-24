@@ -3,7 +3,7 @@ Solace-AI Orchestrator Service - Aggregator.
 Aggregates and synthesizes responses from multiple agents.
 """
 from __future__ import annotations
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
@@ -14,9 +14,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from .state_schema import (
     OrchestratorState,
     AgentType,
+    IntentType,
     ProcessingPhase,
     AgentResult,
 )
+from .supervisor import _in_crisis
 
 logger = structlog.get_logger(__name__)
 
@@ -53,6 +55,12 @@ class AgentContribution:
     confidence: float
     priority_score: float
     metadata: dict[str, Any] = field(default_factory=dict)
+    always_shown: bool = False  # as the second reply: whatever its confidence, and not cut by a long first one
+
+    @property
+    def is_canned(self) -> bool:
+        """Whether the agent's service was down and it answered with fixed text."""
+        return bool((self.metadata or {}).get("fallback_mode"))
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
@@ -87,6 +95,20 @@ class AggregationResult:
             "contributions": [c.to_dict() for c in self.contributions],
             "metadata": self.metadata,
         }
+
+
+def _without_joy(emotion: AgentContribution) -> AgentContribution:
+    """
+    The emotion reply as the agent words it without the joy it detected.
+
+    It answers a message that things get worse, where a joy word is negated or speaks of the past.
+    """
+    detected = [(e["emotion"], e["score"]) for e in (emotion.metadata or {}).get("detected_emotions") or []]
+    others = [e for e in detected if e[0] != "joy"]
+    if others == detected:
+        return emotion
+    from ..agents.emotion_agent import _build_empathic_response  # not at module top: agents imports langgraph
+    return replace(emotion, content=_build_empathic_response(others)[0])
 
 
 class ResponseRanker:
@@ -198,6 +220,9 @@ class ResponseMerger:
             if self._should_append_secondary(primary, secondary):
                 supplement = self._extract_supplement(secondary.content, primary.content)
                 if supplement:
+                    if secondary.always_shown:
+                        room = self._settings.max_response_length - len(supplement) - 2
+                        result = self._truncate(result, max(room, self._settings.max_response_length // 2))
                     result = f"{result}\n\n{supplement}"
         return self._truncate(result)
 
@@ -220,7 +245,7 @@ class ResponseMerger:
             return False
         if secondary.agent_type == AgentType.PERSONALITY:
             return False
-        if secondary.confidence < self._settings.confidence_threshold:
+        if secondary.confidence < self._settings.confidence_threshold and not secondary.always_shown:
             return False
         return True
 
@@ -240,13 +265,14 @@ class ResponseMerger:
             return supplement
         return ""
 
-    def _truncate(self, content: str) -> str:
-        """Truncate content to max length."""
-        if len(content) <= self._settings.max_response_length:
+    def _truncate(self, content: str, max_length: int | None = None) -> str:
+        """Truncate content to ``max_length``, by default the longest reply."""
+        max_length = max_length or self._settings.max_response_length
+        if len(content) <= max_length:
             return content
-        truncated = content[:self._settings.max_response_length]
+        truncated = content[:max_length]
         last_sentence = truncated.rfind(". ")
-        if last_sentence > self._settings.max_response_length // 2:
+        if last_sentence > max_length // 2:
             truncated = truncated[:last_sentence + 1]
         return truncated
 
@@ -276,7 +302,7 @@ class Aggregator:
             has_personality=bool(personality_style),
         )
         result = self._perform_aggregation(
-            agent_results, safety_flags, personality_style
+            agent_results, safety_flags, personality_style, state.get("intent")
         )
         agent_result = AgentResult(
             agent_type=AgentType.AGGREGATOR,
@@ -310,9 +336,14 @@ class Aggregator:
         results: list[dict[str, Any]],
         safety_flags: dict[str, Any],
         personality_style: dict[str, Any],
+        intent: str | None = None,
     ) -> AggregationResult:
         """Perform the aggregation process."""
         contributions = self._ranker.rank(results)
+        if intent == IntentType.PROGRESS_UPDATE and not (
+            _in_crisis(safety_flags) or safety_flags.get("requires_escalation")
+        ):
+            contributions = self._order_progress_replies(contributions)
         if not contributions:
             # Check if we had results but all failed
             failed_agents = [
@@ -370,6 +401,25 @@ class Aggregator:
             contributions=contributions,
             metadata={"result_count": len(results)},
         )
+
+    @staticmethod
+    def _order_progress_replies(contributions: list[AgentContribution]) -> list[AgentContribution]:
+        """
+        The replies to a progress update: a canned one counts only when there is no real one.
+
+        The supervisor selects EMOTION for a progress update only when things get worse. Its reply then follows the
+        first real one, or leads when therapy fell back, and is always shown, but never speaks of joy. A safety text
+        keeps its place.
+        """
+        if any(c.agent_type == AgentType.SAFETY for c in contributions):
+            return contributions
+        real = [c for c in contributions if not c.is_canned]
+        emotion = [replace(_without_joy(c), always_shown=True) for c in real if c.agent_type == AgentType.EMOTION]
+        if not emotion:
+            return real or contributions
+        others = [c for c in real if c.agent_type != AgentType.EMOTION]
+        therapy_fell_back = any(c.agent_type == AgentType.THERAPY and c.is_canned for c in contributions)
+        return [*emotion, *others] if therapy_fell_back else [*others[:1], *emotion, *others[1:]]
 
     def _select_strategy(
         self,

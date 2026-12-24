@@ -9,6 +9,7 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
 
+from solace_common.enums import CrisisLevel
 from ..schemas import (
     DiagnosisPhase, SymptomDTO, HypothesisDTO, DifferentialDTO, ReasoningStepResultDTO,
 )
@@ -27,6 +28,11 @@ class SessionState:
     started_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     reasoning_history: list[ReasoningStepResultDTO] = field(default_factory=list)
     safety_flags: list[str] = field(default_factory=list)
+    # The crisis watch (D-06). It runs while the phase is CRISIS and ends when no turn is left and the time (UTC) has
+    # passed. ``crisis_watch_until`` stays after the end: it tells an old copy of the session that this watch is over.
+    crisis_watch_turns_left: int = 0
+    crisis_watch_until: datetime | None = None
+    phase_before_crisis: DiagnosisPhase | None = None
     # REV-16 durability: optimistic-concurrency version (bumped on each durable
     # save) + last-write timestamp, used by the Redis write-through CAS to detect
     # and merge concurrent updates to the load-bearing safety_flags.
@@ -47,6 +53,10 @@ class AssessmentResult:
     confidence_score: Decimal = Decimal("0.5")
     safety_flags: list[str] = field(default_factory=list)
     processing_time_ms: int = 0
+    risk_level: CrisisLevel = CrisisLevel.NONE
+    risk_categories: list[str] = field(default_factory=list)
+    degraded: list[str] = field(default_factory=list)  # what the turn had to do without; never a safety flag
+    detection_layer: int = 1
 
 
 @dataclass
@@ -59,6 +69,9 @@ class ExtractionResult:
     contextual_factors: list[str] = field(default_factory=list)
     risk_indicators: list[str] = field(default_factory=list)
     extraction_time_ms: int = 0
+    risk_level: CrisisLevel = CrisisLevel.NONE
+    risk_categories: list[str] = field(default_factory=list)
+    degraded: list[str] = field(default_factory=list)
 
 
 @dataclass

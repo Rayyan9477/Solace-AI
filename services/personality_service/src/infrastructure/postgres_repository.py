@@ -2,7 +2,12 @@
 Solace-AI Personality Service - PostgreSQL Repository Implementation.
 
 PostgreSQL-backed repository for personality profile persistence.
-Uses asyncpg for async database operations with connection pooling.
+Runs on the service's default pool (``ConnectionPoolManager``), so row level security applies to
+every query: the caller's request context names the user whose rows are visible.
+
+The clinical columns (``PERSONALITY_PHI_FIELDS``) hold PHI codec envelopes bound to
+``personality_profiles.<column>`` and the owner. ``trait_assessments`` and ``profile_snapshots`` are
+not written in the MVP (D-01); the assessment history is part of the profile row.
 
 Architecture Layer: Infrastructure
 Principles: Repository Pattern, Dependency Inversion
@@ -12,27 +17,22 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from typing import Any, NoReturn
 from uuid import UUID
 
 import structlog
+
+from solace_infrastructure.database import ConnectionPoolManager
+from solace_security.phi_codec import PHICodec
 
 from ..domain.entities import PersonalityProfile, ProfileSnapshot, TraitAssessment
 from ..domain.value_objects import AssessmentMetadata, CommunicationStyle, OceanScores
 from ..schemas import AssessmentSource
 from .repository import PersonalityRepositoryPort
 
-try:
-    from solace_infrastructure.database import ConnectionPoolManager
-    from solace_infrastructure.feature_flags import FeatureFlags
-except ImportError:
-    ConnectionPoolManager = None
-    FeatureFlags = None
-
-if TYPE_CHECKING:
-    from solace_infrastructure.postgres import PostgresClient
-
 logger = structlog.get_logger(__name__)
+
+PERSONALITY_PHI_FIELDS = ("ocean_scores", "communication_style", "assessment_history")
 
 
 def _decimal_encoder(obj: Any) -> Any:
@@ -49,86 +49,89 @@ def _decimal_encoder(obj: Any) -> Any:
 class PostgresPersonalityRepository(PersonalityRepositoryPort):
     """PostgreSQL implementation of personality repository."""
 
-    POOL_NAME = "personality_db"
+    _profiles_table = "public.personality_profiles"
+    _assessments_table = "public.trait_assessments"
+    _snapshots_table = "public.profile_snapshots"
 
-    def __init__(self, client: PostgresClient, schema: str = "public") -> None:
-        import re as _re
-        assert _re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', schema), f"Invalid schema name: {schema}"
-        self._client = client
-        self._schema = schema
-        # Table names from config, not user input
-        self._profiles_table = f"{schema}.personality_profiles"
-        self._assessments_table = f"{schema}.trait_assessments"
-        self._snapshots_table = f"{schema}.profile_snapshots"
+    def __init__(self, *, codec: PHICodec, pool_name: str = "default") -> None:
+        self._codec = codec
+        self._pool_name = pool_name
         self._stats = {"profiles_saved": 0, "assessments_saved": 0, "snapshots_saved": 0, "queries": 0, "deletes": 0}
 
-    def _acquire(self):
-        """Get connection from ConnectionPoolManager or legacy client."""
-        if ConnectionPoolManager is not None and FeatureFlags is not None and FeatureFlags.is_enabled("use_connection_pool_manager"):
-            return ConnectionPoolManager.acquire(self.POOL_NAME)
-        if self._client is not None:
-            return self._client.acquire()
-        raise Exception("No database connection available.")
+    def _encrypt(self, column: str, value: Any, owner_id: UUID) -> str:
+        """The envelope for one PHI column; the pool's JSONB codec stores it as a JSON string."""
+        plaintext = json.dumps(value, default=_decimal_encoder)
+        return self._codec.encrypt(plaintext, field=f"personality_profiles.{column}", owner_id=owner_id)
+
+    def _decrypt(self, column: str, row: dict[str, Any]) -> Any:
+        """The value of one PHI column. A stored value that is not a string was never encrypted."""
+        value = row[column]
+        if not isinstance(value, str):
+            raise ValueError("unencrypted personality column")
+        return json.loads(
+            self._codec.decrypt(value, field=f"personality_profiles.{column}", owner_id=row["user_id"])
+        )
 
     async def save_profile(self, profile: PersonalityProfile) -> None:
-        """Save a personality profile to PostgreSQL."""
+        """Save the user's one personality profile, with its clinical columns encrypted.
+
+        A second save for the user updates the stored row and keeps its first id and creation time, so
+        the stored id can differ from ``profile.profile_id``: read a profile back by user.
+
+        Saves for one user run one at a time, in every process. Two overlapping first saves share the
+        profile id, and the one that loses would fail on the primary key, which ``ON CONFLICT (user_id)``
+        does not cover.
+        """
         profile.touch()
-
-        # Serialize complex fields to JSON
-        ocean_scores_json = json.dumps(
-            profile.ocean_scores.to_dict(),
-            default=_decimal_encoder,
-        ) if profile.ocean_scores else None
-
-        communication_style_json = json.dumps(
-            profile.communication_style.to_dict(),
-            default=_decimal_encoder,
-        ) if profile.communication_style else None
-
-        assessment_history_json = json.dumps(
-            [a.to_dict() for a in profile.assessment_history],
-            default=_decimal_encoder,
-        )
+        owner_id = profile.user_id
+        # The PHI columns are NOT NULL: a profile without scores or style stores an encrypted {}.
+        scores = profile.ocean_scores.to_dict() if profile.ocean_scores else {}
+        style = profile.communication_style.to_dict() if profile.communication_style else {}
+        history = [a.to_dict() for a in profile.assessment_history]
 
         query = f"""
             INSERT INTO {self._profiles_table} (
                 id, user_id, ocean_scores, communication_style,
                 assessment_count, stability_score, assessment_history,
-                created_at, updated_at, version
+                created_at, updated_at, version, encryption_key_id
             ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
             )
-            ON CONFLICT (id) DO UPDATE SET
+            ON CONFLICT (user_id) DO UPDATE SET
                 ocean_scores = EXCLUDED.ocean_scores,
                 communication_style = EXCLUDED.communication_style,
                 assessment_count = EXCLUDED.assessment_count,
                 stability_score = EXCLUDED.stability_score,
                 assessment_history = EXCLUDED.assessment_history,
                 updated_at = EXCLUDED.updated_at,
-                version = EXCLUDED.version
+                version = EXCLUDED.version,
+                encryption_key_id = EXCLUDED.encryption_key_id
         """
-        async with self._acquire() as conn:
+        async with ConnectionPoolManager.transaction(self._pool_name) as conn:
+            await conn.fetchval(
+                "SELECT pg_advisory_xact_lock(hashtext('personality_profiles:' || $1::text))", str(owner_id))
             await conn.execute(
                 query,
                 profile.profile_id,
-                profile.user_id,
-                ocean_scores_json,
-                communication_style_json,
+                owner_id,
+                self._encrypt("ocean_scores", scores, owner_id),
+                self._encrypt("communication_style", style, owner_id),
                 profile.assessment_count,
                 float(profile.stability_score),
-                assessment_history_json,
+                self._encrypt("assessment_history", history, owner_id),
                 profile.created_at,
                 profile.updated_at,
                 profile.version,
+                self._codec.active_key_id,
             )
-            self._stats["profiles_saved"] += 1
-            logger.debug("profile_saved_postgres", profile_id=str(profile.profile_id))
+        self._stats["profiles_saved"] += 1
+        logger.debug("profile_saved_postgres", profile_id=str(profile.profile_id))
 
     async def get_profile(self, profile_id: UUID) -> PersonalityProfile | None:
         """Get a profile by ID from PostgreSQL."""
         self._stats["queries"] += 1
         query = f"SELECT * FROM {self._profiles_table} WHERE id = $1"
-        async with self._acquire() as conn:
+        async with ConnectionPoolManager.acquire(self._pool_name) as conn:
             row = await conn.fetchrow(query, profile_id)
             if row is None:
                 return None
@@ -138,7 +141,7 @@ class PostgresPersonalityRepository(PersonalityRepositoryPort):
         """Get profile by user ID from PostgreSQL."""
         self._stats["queries"] += 1
         query = f"SELECT * FROM {self._profiles_table} WHERE user_id = $1"
-        async with self._acquire() as conn:
+        async with ConnectionPoolManager.acquire(self._pool_name) as conn:
             row = await conn.fetchrow(query, user_id)
             if row is None:
                 return None
@@ -152,14 +155,14 @@ class PostgresPersonalityRepository(PersonalityRepositoryPort):
             ORDER BY created_at DESC
             LIMIT $1 OFFSET $2
         """
-        async with self._acquire() as conn:
+        async with ConnectionPoolManager.acquire(self._pool_name) as conn:
             rows = await conn.fetch(query, limit, offset)
             return [self._row_to_profile(dict(row)) for row in rows]
 
     async def delete_profile(self, profile_id: UUID) -> bool:
         """Delete a profile from PostgreSQL."""
         query = f"DELETE FROM {self._profiles_table} WHERE id = $1"
-        async with self._acquire() as conn:
+        async with ConnectionPoolManager.transaction(self._pool_name) as conn:
             result = await conn.execute(query, profile_id)
             deleted = result.split()[-1] != "0"
             if deleted:
@@ -167,51 +170,15 @@ class PostgresPersonalityRepository(PersonalityRepositoryPort):
                 logger.debug("profile_deleted_postgres", profile_id=str(profile_id))
             return deleted
 
-    async def save_assessment(self, assessment: TraitAssessment) -> None:
-        """Save a trait assessment to PostgreSQL."""
-        ocean_scores_json = json.dumps(
-            assessment.ocean_scores.to_dict(),
-            default=_decimal_encoder,
-        )
-
-        metadata_json = json.dumps(
-            assessment.metadata.to_dict(),
-            default=_decimal_encoder,
-        ) if assessment.metadata else None
-
-        query = f"""
-            INSERT INTO {self._assessments_table} (
-                id, user_id, ocean_scores, source,
-                metadata, evidence, created_at, version
-            ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8
-            )
-            ON CONFLICT (id) DO UPDATE SET
-                ocean_scores = EXCLUDED.ocean_scores,
-                metadata = EXCLUDED.metadata,
-                evidence = EXCLUDED.evidence,
-                version = EXCLUDED.version
-        """
-        async with self._acquire() as conn:
-            await conn.execute(
-                query,
-                assessment.assessment_id,
-                assessment.user_id,
-                ocean_scores_json,
-                assessment.source.value,
-                metadata_json,
-                assessment.evidence,
-                assessment.created_at,
-                assessment.version,
-            )
-            self._stats["assessments_saved"] += 1
-            logger.debug("assessment_saved_postgres", assessment_id=str(assessment.assessment_id))
+    async def save_assessment(self, assessment: TraitAssessment) -> NoReturn:
+        """Not written in the MVP (D-01): the profile's encrypted assessment_history holds it."""
+        raise NotImplementedError("trait_assessments is not written: save the profile instead")
 
     async def get_assessment(self, assessment_id: UUID) -> TraitAssessment | None:
         """Get assessment by ID from PostgreSQL."""
         self._stats["queries"] += 1
         query = f"SELECT * FROM {self._assessments_table} WHERE id = $1"
-        async with self._acquire() as conn:
+        async with ConnectionPoolManager.acquire(self._pool_name) as conn:
             row = await conn.fetchrow(query, assessment_id)
             if row is None:
                 return None
@@ -226,53 +193,19 @@ class PostgresPersonalityRepository(PersonalityRepositoryPort):
             ORDER BY created_at DESC
             LIMIT $2
         """
-        async with self._acquire() as conn:
+        async with ConnectionPoolManager.acquire(self._pool_name) as conn:
             rows = await conn.fetch(query, user_id, limit)
             return [self._row_to_assessment(dict(row)) for row in rows]
 
-    async def save_snapshot(self, snapshot: ProfileSnapshot) -> None:
-        """Save a profile snapshot to PostgreSQL."""
-        ocean_scores_json = json.dumps(
-            snapshot.ocean_scores.to_dict(),
-            default=_decimal_encoder,
-        ) if snapshot.ocean_scores else None
-
-        communication_style_json = json.dumps(
-            snapshot.communication_style.to_dict(),
-            default=_decimal_encoder,
-        ) if snapshot.communication_style else None
-
-        query = f"""
-            INSERT INTO {self._snapshots_table} (
-                id, profile_id, user_id, ocean_scores,
-                communication_style, stability_score, assessment_count,
-                captured_at, reason
-            ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9
-            )
-            ON CONFLICT (id) DO NOTHING
-        """
-        async with self._acquire() as conn:
-            await conn.execute(
-                query,
-                snapshot.snapshot_id,
-                snapshot.profile_id,
-                snapshot.user_id,
-                ocean_scores_json,
-                communication_style_json,
-                float(snapshot.stability_score),
-                snapshot.assessment_count,
-                snapshot.captured_at,
-                snapshot.reason,
-            )
-            self._stats["snapshots_saved"] += 1
-            logger.debug("snapshot_saved_postgres", snapshot_id=str(snapshot.snapshot_id))
+    async def save_snapshot(self, snapshot: ProfileSnapshot) -> NoReturn:
+        """Not written in the MVP (D-01)."""
+        raise NotImplementedError("profile_snapshots is not written")
 
     async def get_snapshot(self, snapshot_id: UUID) -> ProfileSnapshot | None:
         """Get snapshot by ID from PostgreSQL."""
         self._stats["queries"] += 1
         query = f"SELECT * FROM {self._snapshots_table} WHERE id = $1"
-        async with self._acquire() as conn:
+        async with ConnectionPoolManager.acquire(self._pool_name) as conn:
             row = await conn.fetchrow(query, snapshot_id)
             if row is None:
                 return None
@@ -287,7 +220,7 @@ class PostgresPersonalityRepository(PersonalityRepositoryPort):
             ORDER BY captured_at DESC
             LIMIT $2
         """
-        async with self._acquire() as conn:
+        async with ConnectionPoolManager.acquire(self._pool_name) as conn:
             rows = await conn.fetch(query, profile_id, limit)
             return [self._row_to_snapshot(dict(row)) for row in rows]
 
@@ -295,7 +228,7 @@ class PostgresPersonalityRepository(PersonalityRepositoryPort):
         """Delete all data for a user (GDPR) from PostgreSQL."""
         deleted_count = 0
 
-        async with self._acquire() as conn:
+        async with ConnectionPoolManager.transaction(self._pool_name) as conn:
             # Get profile ID first
             query = f"SELECT id FROM {self._profiles_table} WHERE user_id = $1"
             row = await conn.fetchrow(query, user_id)
@@ -328,7 +261,7 @@ class PostgresPersonalityRepository(PersonalityRepositoryPort):
         snapshots_query = f"SELECT COUNT(*) FROM {self._snapshots_table}"
         users_query = f"SELECT COUNT(DISTINCT user_id) FROM {self._profiles_table}"
 
-        async with self._acquire() as conn:
+        async with ConnectionPoolManager.acquire(self._pool_name) as conn:
             profiles_count = await conn.fetchval(profiles_query)
             assessments_count = await conn.fetchval(assessments_query)
             snapshots_count = await conn.fetchval(snapshots_query)
@@ -344,32 +277,19 @@ class PostgresPersonalityRepository(PersonalityRepositoryPort):
 
     def _row_to_profile(self, row: dict[str, Any]) -> PersonalityProfile:
         """Convert a database row to a PersonalityProfile entity."""
-        ocean_scores_data = row.get("ocean_scores")
-        if isinstance(ocean_scores_data, str):
-            ocean_scores_data = json.loads(ocean_scores_data)
-        ocean_scores = OceanScores.from_dict(ocean_scores_data) if ocean_scores_data else None
-
-        comm_style_data = row.get("communication_style")
-        if isinstance(comm_style_data, str):
-            comm_style_data = json.loads(comm_style_data)
-        communication_style = CommunicationStyle.from_dict(comm_style_data) if comm_style_data else None
-
-        history_data = row.get("assessment_history", [])
-        if isinstance(history_data, str):
-            history_data = json.loads(history_data)
-        assessment_history = [TraitAssessment.from_dict(a) for a in history_data]
+        scores, style, history = (self._decrypt(column, row) for column in PERSONALITY_PHI_FIELDS)
 
         return PersonalityProfile(
             profile_id=row["id"],
             user_id=row["user_id"],
-            ocean_scores=ocean_scores,
-            communication_style=communication_style,
+            ocean_scores=OceanScores.from_dict(scores) if scores else None,
+            communication_style=CommunicationStyle.from_dict(style) if style else None,
             assessment_count=row.get("assessment_count", 0),
             stability_score=Decimal(str(row.get("stability_score", "0.0"))),
             created_at=row.get("created_at", datetime.now(UTC)),
             updated_at=row.get("updated_at", datetime.now(UTC)),
             version=row.get("version", 1),
-            assessment_history=assessment_history,
+            assessment_history=[TraitAssessment.from_dict(a) for a in history],
         )
 
     def _row_to_assessment(self, row: dict[str, Any]) -> TraitAssessment:

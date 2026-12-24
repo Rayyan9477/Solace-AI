@@ -63,6 +63,9 @@ iterate a list) to one rule:
 - WS-05 writes `tests/contracts/events/**`, `client__orchestrator/` and, at WS-15's request, `therapy__memory/`.
 - A provider never edits a consumer's file to get green: it fixes its code, or it raises the mismatch with the
   file's owner as a ledger Ruling.
+- `test_contract_coverage.py` is the coverage guard: it fails a pair with no contract file or no provider check (a real
+  call in the provider's suite with the pair's name in a string), and lists the expected pairs. A pair that is still open
+  has an entry in `expected_failures.yaml`; the task that closes the hop moves or removes that entry.
 
 ## Who verifies what
 

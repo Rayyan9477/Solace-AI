@@ -2,8 +2,9 @@
 Solace-AI User Service - identity composition.
 
 Builds the identity half of the user service on the IF-01 runtime: the JWT key manager and
-token blacklist, the password service, the session manager, the authentication service and the
-Google OAuth state store. Every Redis-backed store uses the runtime's one Redis client
+token blacklist, the password service, the session manager, the refresh rotation store, the
+authentication service and the Google OAuth state store. Every Redis-backed store uses the
+runtime's one Redis client
 (``runtime.redis``). Split verbatim out of ``main.build_user_service_state`` (WS-14.3).
 
 ``start_identity`` fills ``app.state.service`` (the ``ServiceState`` that ``main`` created) and
@@ -11,16 +12,28 @@ Google OAuth state store. Every Redis-backed store uses the runtime's one Redis 
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any
 
 from fastapi import FastAPI
 import structlog
 
 from solace_infrastructure.runtime import StartupDependencyError, is_strict_environment
+from solace_security.middleware import build_token_blacklist
 
-from .infrastructure.jwt_service import JWTService, JWTConfig
+from .infrastructure.jwt_service import InMemoryTokenBlacklist, JWTConfig, JWTService, TokenBlacklist
 from .infrastructure.password_service import PasswordService, PasswordConfig
-from .auth import SessionManager, RedisSessionManager, SessionConfig, AuthenticationService
+from .auth import (
+    AuthenticationService,
+    InMemoryRefreshRotationStore,
+    RedisRefreshRotationStore,
+    RedisSessionManager,
+    RefreshRotationStore,
+    SessionConfig,
+    SessionManager,
+    SessionRevoker,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -30,11 +43,63 @@ def _is_strict(environment: str | None) -> bool:
     return is_strict_environment(environment or "") or is_strict_environment()
 
 
+@dataclass(frozen=True)
+class SessionSecurity:
+    """The stores that decide whether a token is still good, and the revoker that ends sessions in both."""
+
+    blacklist: TokenBlacklist
+    session_manager: SessionManager | RedisSessionManager
+    session_revoker: SessionRevoker
+    rotation_store: RefreshRotationStore
+
+
+def build_session_security(
+    *,
+    redis_client: Any | None,
+    strict: bool,
+    access_token_ttl: timedelta,
+    session_config: SessionConfig,
+) -> SessionSecurity:
+    """Build the revocation store, the session manager, the revoker and the refresh rotation on one Redis client.
+
+    MVP-107: these never silently fall back to process memory in strict: a revoked token, a session or a used refresh
+    token must hold across every instance. Without a client, dev and test log one ``identity_redis_unavailable``
+    warning and use in-memory stores.
+
+    Raises:
+        StartupDependencyError: in strict without a client.
+        RuntimeError: in strict when ``AUTH_BLACKLIST_BACKEND=memory`` asks for a per-process revocation store.
+    """
+    blacklist: TokenBlacklist
+    session_manager: SessionManager | RedisSessionManager
+    rotation_store: RefreshRotationStore
+    if redis_client is not None:
+        blacklist = build_token_blacklist(redis_client, strict=strict)
+        session_manager = RedisSessionManager(redis_client, session_config)
+        rotation_store = RedisRefreshRotationStore(redis_client)
+    elif strict:
+        raise StartupDependencyError("redis", "user-service identity stores require REDIS_URL")
+    else:
+        logger.warning(
+            "identity_redis_unavailable",
+            hint="Using in-memory token blacklist, sessions, refresh rotation and OAuth state (dev/test only)",
+        )
+        blacklist = InMemoryTokenBlacklist()
+        session_manager = SessionManager(session_config)
+        rotation_store = InMemoryRefreshRotationStore()
+    return SessionSecurity(
+        blacklist=blacklist,
+        session_manager=session_manager,
+        session_revoker=SessionRevoker(session_manager, blacklist, access_token_ttl=access_token_ttl),
+        rotation_store=rotation_store,
+    )
+
+
 async def start_identity(runtime: Any, app: FastAPI) -> None:
     """Compose the identity stores and services onto ``app.state.service``.
 
-    The token blacklist, the session manager and the OAuth state store all share the runtime's
-    one Redis client. Without it (no ``REDIS_URL``), a strict environment refuses to start; dev
+    The token blacklist, the session manager, the refresh rotation and the OAuth state store all share
+    the runtime's one Redis client. Without it (no ``REDIS_URL``), a strict environment refuses to start; dev
     and test log one ``identity_redis_unavailable`` warning and use in-memory stores.
 
     Raises:
@@ -43,16 +108,20 @@ async def start_identity(runtime: Any, app: FastAPI) -> None:
     state = app.state.service
     settings = state.settings
 
-    # MVP-107: identity stores (blacklist, sessions, OAuth state) never silently fall back to
-    # process memory in strict: a revoked token or a session must hold across every instance.
+    # --- Sessions and revocation ---
     redis_client = runtime.redis
-    if redis_client is None:
-        if _is_strict(runtime.spec.environment):
-            raise StartupDependencyError("redis", "user-service identity stores require REDIS_URL")
-        logger.warning(
-            "identity_redis_unavailable",
-            hint="Using in-memory token blacklist, sessions and OAuth state (dev/test only)",
-        )
+    security = build_session_security(
+        redis_client=redis_client,
+        strict=_is_strict(runtime.spec.environment),
+        access_token_ttl=timedelta(minutes=settings.access_token_expire_minutes),
+        session_config=SessionConfig(
+            secret_key=settings.jwt_secret_key,
+            access_token_expire_minutes=settings.access_token_expire_minutes,
+            refresh_token_expire_days=settings.refresh_token_expire_days,
+            session_timeout_minutes=settings.service.session_timeout_minutes,
+            session_max_age_days=settings.service.session_max_age_days,
+        ),
+    )
 
     # --- JWT and password services ---
 
@@ -91,7 +160,7 @@ async def start_identity(runtime: Any, app: FastAPI) -> None:
     except Exception as rs_err:
         logger.warning(
             "jwt_issuer_rs256_unavailable",
-            error=str(rs_err),
+            error_type=type(rs_err).__name__,
             hint="Falling back to HS256 issuer signing (set AUTH_ALGORITHM=RS256 + keys to enable).",
         )
 
@@ -104,15 +173,7 @@ async def start_identity(runtime: Any, app: FastAPI) -> None:
         public_keys=rs256_public_keys,
         accept_legacy_hs256=accept_legacy_hs256,
     )
-    # Token blacklist on the runtime's Redis client (in-memory only outside strict).
-    from .infrastructure.jwt_service import RedisTokenBlacklist, InMemoryTokenBlacklist
-    token_blacklist: Any
-    if redis_client is not None:
-        token_blacklist = RedisTokenBlacklist(redis_client)
-    else:
-        token_blacklist = InMemoryTokenBlacklist()
-
-    jwt_service = JWTService(jwt_config, blacklist=token_blacklist, key_manager=key_manager)
+    jwt_service = JWTService(jwt_config, blacklist=security.blacklist, key_manager=key_manager)
 
     # Password Service
     password_config = PasswordConfig(
@@ -121,28 +182,18 @@ async def start_identity(runtime: Any, app: FastAPI) -> None:
     )
     password_service = PasswordService(password_config)
 
-    # --- Sessions and authentication ---
-    session_config = SessionConfig(
-        secret_key=settings.jwt_secret_key,
-        access_token_expire_minutes=settings.access_token_expire_minutes,
-        refresh_token_expire_days=settings.refresh_token_expire_days,
-        session_timeout_minutes=settings.service.session_timeout_minutes,
-    )
-    session_manager: SessionManager | RedisSessionManager
-    if redis_client is not None:
-        session_manager = RedisSessionManager(redis_client, session_config)
-    else:
-        session_manager = SessionManager(session_config)
-
     auth_service = AuthenticationService(
-        session_manager=session_manager,
+        session_manager=security.session_manager,
         jwt_service=jwt_service,
         password_service=password_service,
     )
 
     state.jwt_service = jwt_service
     state.password_service = password_service
-    state.session_manager = session_manager
+    state.token_blacklist = security.blacklist
+    state.session_manager = security.session_manager
+    state.session_revoker = security.session_revoker
+    state.rotation_store = security.rotation_store
     state.auth_service = auth_service
 
     # OAuth (REV-22, config-gated). Feature is OFF unless GOOGLE_OAUTH_CLIENT_ID +

@@ -25,6 +25,13 @@ class MemoryServiceSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="MEMORY_SERVICE_", env_file=".env", extra="ignore")
 
 
+class MemoryPersistenceError(RuntimeError):
+    """The durable memory store failed. The message is fixed; the original is only the ``__cause__``."""
+
+    def __init__(self) -> None:
+        super().__init__("the durable memory store failed")
+
+
 @dataclass
 class MemoryRecord:
     """Internal memory record representation."""
@@ -42,6 +49,7 @@ class MemoryRecord:
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     accessed_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     retention_strength: Decimal = Decimal("1.0")
+    is_safety_critical: bool = False
 
 
 @dataclass

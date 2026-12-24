@@ -28,12 +28,15 @@ import os
 import secrets
 import time
 from typing import Any, Callable
+from uuid import UUID
 
 import structlog
 from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import RedirectResponse
 
 from .api import TokenResponse
+from .api_deps import identity_backend_or_503
+from .infrastructure.jwt_service import identity_backend
 from .infrastructure.oauth_google import (
     GoogleIdentity,
     GoogleOAuthSettings,
@@ -263,28 +266,38 @@ async def google_oauth_callback(request: Request, code: str, state: str) -> Toke
     # bypass caught in Wave-5 adversarial verify). A Google-verified email already
     # satisfies email-verification, so a residual "Email verification required" does
     # not block here; suspension and lockout DO.
-    can_login, login_error = user.can_login()
-    if not can_login and login_error != "Email verification required":
-        logger.warning(
-            "google_oauth_login_blocked",
-            user_id=str(user.user_id),
-            reason=login_error,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Account is not permitted to sign in",
-        )
+    _require_sign_in_allowed(user)
 
     # 5. Issue the normal Solace tokens (mirror the password-login path).
-    await svc.session_manager.create_session(
-        user=user,
-        ip_address=request.client.host if request.client else None,
-        user_agent=request.headers.get("user-agent"),
-    )
+    with identity_backend_or_503("google_login", user_id=user.user_id), identity_backend("session_create"):
+        session = await svc.session_manager.create_session(
+            user=user,
+            ip_address=request.client.host if request.client else None,
+            user_agent=request.headers.get("user-agent"),
+        )
+
+    # As in password login: a deletion or a suspension that was stored before this session existed is seen here, and a
+    # deletion that is stored after this read ends this session too.
+    try:
+        with identity_backend_or_503("google_login", user_id=user.user_id), identity_backend("account_recheck"):
+            current = await svc.user_repository.get_by_id(user.user_id)
+        if current is None:
+            raise _account_deleted(user.user_id)
+        _require_sign_in_allowed(current)
+    except HTTPException:
+        try:
+            await svc.session_manager.revoke_session(session.session_id)  # no token names it yet
+        except Exception as exc:
+            logger.error("login_session_revoke_failed", user_id=str(user.user_id), error_type=type(exc).__name__)
+        raise
+
     token_pair = svc.jwt_service.generate_token_pair(
         user_id=user.user_id,
         email=user.email,
         role=user.role.value,
+        session_id=session.session_id,
+        amr=("google",),
+        not_after=svc.session_manager.ends_at(session),
     )
     try:
         request.app.state.service.increment_stat("logins")
@@ -298,6 +311,30 @@ async def google_oauth_callback(request: Request, code: str, state: str) -> Toke
         token_type=token_pair.token_type,
         expires_in=token_pair.expires_in,
     )
+
+
+def _not_permitted() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Account is not permitted to sign in",
+    )
+
+
+def _account_deleted(user_id: UUID) -> HTTPException:
+    logger.warning("google_oauth_login_blocked", user_id=str(user_id), reason="Account has been deleted")
+    return _not_permitted()
+
+
+def _require_sign_in_allowed(user: Any) -> None:
+    """403 for an account that is suspended, inactive or locked."""
+    can_login, login_error = user.can_login()
+    if not can_login and login_error != "Email verification required":
+        logger.warning(
+            "google_oauth_login_blocked",
+            user_id=str(user.user_id),
+            reason=login_error,
+        )
+        raise _not_permitted()
 
 
 async def _link_or_create_user(svc: Any, identity: GoogleIdentity) -> Any:
@@ -320,7 +357,7 @@ async def _link_or_create_user(svc: Any, identity: GoogleIdentity) -> Any:
         return user
 
     random_secret = secrets.token_urlsafe(32)
-    password_hash = svc.password_service.hash_password(random_secret)
+    password_hash = await svc.password_service.hash_password_async(random_secret)
     display_name = identity.name or email.split("@", 1)[0]
 
     result = await svc.user_service.create_user(
@@ -350,8 +387,4 @@ async def _mark_email_verified(svc: Any, user: Any) -> Any:
         return await svc.user_repository.mark_email_verified(user.user_id)
     except EntityNotFoundError:
         # Not recreated here: this request overlapped the deletion. A new sign-in creates a new account.
-        logger.warning("google_oauth_login_blocked", user_id=str(user.user_id), reason="Account has been deleted")
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Account is not permitted to sign in",
-        ) from None
+        raise _account_deleted(user.user_id) from None

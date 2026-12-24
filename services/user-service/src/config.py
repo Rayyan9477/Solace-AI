@@ -148,6 +148,7 @@ class ServiceConfig(BaseSettings):
         USER_SERVICE_ENABLE_AUDIT: Enable audit logging (default: true)
         USER_SERVICE_EMAIL_VERIFICATION_EXPIRY_HOURS: Email verification expiry (default: 24)
         USER_SERVICE_SESSION_TIMEOUT_MINUTES: Session timeout (default: 60)
+        USER_SERVICE_SESSION_MAX_AGE_DAYS: Days after sign-in when a session ends, however active (default: 30)
     """
 
     name: str = Field(default="user-service", description="Service name")
@@ -163,6 +164,7 @@ class ServiceConfig(BaseSettings):
 
     email_verification_expiry_hours: int = Field(default=24, ge=1, le=168, description="Email verification expiry")
     session_timeout_minutes: int = Field(default=60, ge=5, le=1440, description="Session timeout in minutes")
+    session_max_age_days: int = Field(default=30, ge=1, le=365, description="Absolute session limit from sign-in in days")
 
     # CORS configuration
     cors: CORSConfig = Field(default_factory=CORSConfig)
@@ -279,14 +281,6 @@ class UserServiceSettings(BaseSettings):
     verification_token_length: int = Field(default=32, ge=16, le=64, description="Verification token length")
     verification_token_expiry_hours: int = Field(default=24, ge=1, le=168, description="Verification token expiry")
 
-    # Encryption Settings
-    # REQUIRED: Must be set via USER_SERVICE_FIELD_ENCRYPTION_KEY environment variable
-    field_encryption_key: str = Field(
-        ...,  # Required, no default
-        min_length=32,
-        description="Field encryption key (REQUIRED - set via USER_SERVICE_FIELD_ENCRYPTION_KEY env var)"
-    )
-
     # Nested configurations
     security: SecurityConfig = Field(default_factory=SecurityConfig)
     service: ServiceConfig = Field(default_factory=ServiceConfig)
@@ -299,7 +293,7 @@ class UserServiceSettings(BaseSettings):
         extra="ignore"
     )
 
-    @field_validator("jwt_secret_key", "field_encryption_key")
+    @field_validator("jwt_secret_key")
     @classmethod
     def validate_secrets_not_unsafe(cls, v: str, info) -> str:
         """Validate that secrets don't use known unsafe default patterns."""

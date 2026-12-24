@@ -27,6 +27,7 @@ from services.diagnosis_service.src.infrastructure.redis_session_repository impo
     SessionPersistConflict,
 )
 from services.diagnosis_service.src.schemas import DiagnosisPhase
+from solace_common.enums import CrisisLevel
 
 
 def _store(server: fakeredis.FakeServer) -> DiagnosisSessionStore:
@@ -186,4 +187,5 @@ async def test_non_crisis_turn_persist_stays_best_effort_on_cas_exhaustion() -> 
         user_context={},
     )
     assert result is not None
-    assert not any(f in ("suicidal_ideation", "self_harm", "harm_to_others") for f in result.safety_flags)
+    assert result.risk_level not in (CrisisLevel.HIGH, CrisisLevel.CRITICAL)
+    assert result.safety_flags == []

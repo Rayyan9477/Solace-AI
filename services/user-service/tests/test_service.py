@@ -32,6 +32,9 @@ from fixtures import (
 class MockPasswordService:
     """Mock password service for testing."""
 
+    async def verify_password_async(self, password: str, password_hash: str) -> MockVerifyResult:
+        return self.verify_password(password, password_hash)
+
     def hash_password(self, password: str) -> str:
         return f"hashed_{password}"
 

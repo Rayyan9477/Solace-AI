@@ -27,6 +27,7 @@ class TemplateType(str, Enum):
     PASSWORD_RESET = "password_reset"
     WELCOME = "welcome"
     ACCOUNT_LOCKED = "account_locked"
+    ACCOUNT_EXISTS = "account_exists"
     CLINICIAN_ALERT = "clinician_alert"
     CRISIS_ESCALATION = "crisis_escalation"
     APPOINTMENT_REMINDER = "appointment_reminder"
@@ -239,6 +240,15 @@ class TemplateRegistry:
                 subject_template="Your Solace-AI account has been locked",
                 body_template="Hi {{ display_name }},\n\nYour account was locked after {{ attempt_count }} failed login attempts.\n\nUnlock: {{ unlock_link }}\n\nIf this wasn't you, contact support.\n\nBest,\nSolace-AI Team",
                 required_variables=["display_name", "attempt_count", "unlock_link"],
+            ),
+            NotificationTemplate(
+                template_type=TemplateType.ACCOUNT_EXISTS,
+                name="Account Exists",
+                description="Notice to the owner of an address that somebody tried to register again",
+                subject_template="You already have a Solace-AI account",
+                body_template="Hi {{ display_name }},\n\nSomeone tried to create a Solace-AI account with this email address. You already have one, and nothing has changed.\n\nLog in: {{ login_link }}\n\nIf this wasn't you, ignore this email.\n\nBest,\nSolace-AI Team",
+                html_template="<p>Hi {{ display_name }},</p><p>Someone tried to create a Solace-AI account with this email address. You already have one, and nothing has changed.</p><p><a href=\"{{ login_link }}\">Log in</a>.</p><p>If this wasn't you, ignore this email.</p>",
+                required_variables=["display_name", "login_link"],
             ),
             NotificationTemplate(
                 template_type=TemplateType.CLINICIAN_ALERT,

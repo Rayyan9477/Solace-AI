@@ -29,6 +29,7 @@ from services.diagnosis_service.src.domain.service import (
     DiagnosisServiceSettings,
 )
 from services.diagnosis_service.src.schemas import DiagnosisPhase
+from solace_clinical.lexicon import load_lexicon
 
 
 class _CapturingDispatcher:
@@ -51,6 +52,7 @@ def dispatcher() -> _CapturingDispatcher:
 
 @pytest.fixture
 def service(dispatcher: _CapturingDispatcher) -> DiagnosisService:
+    load_lexicon()  # as the service does at start-up: a turn has a time limit
     return DiagnosisService(
         DiagnosisServiceSettings(),
         event_dispatcher=dispatcher,

@@ -14,34 +14,47 @@ Architecture Layer: Presentation
 from __future__ import annotations
 
 import time
-from typing import Any
-from uuid import UUID
+from datetime import timedelta
+from typing import Annotated, Any, Literal
+from uuid import UUID, uuid4
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request, status
+from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, Field, field_validator
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.responses import Response
 import structlog
 
+from .domain.entities import User, normalize_email, normalize_locale
 from .domain.service import UserService
 from .infrastructure.jwt_service import (
+    IdentityBackendUnavailable,
     JWTService,
+    SessionRevokedError,
     TokenPayload,
     TokenType,
     TokenExpiredError,
     TokenInvalidError,
+    TokenRevokedError,
+    TokenTypeMismatch,
+    identity_backend,
 )
 from .infrastructure.password_service import PasswordService
 from .infrastructure.repository import UserRepository
-from .auth import SessionManager
+from .auth import REFRESH_GRACE_SECONDS, RefreshRotationStore, SessionManager, SessionRevoker
 from .api_deps import (
     TokenResponse,
-    UserResponse,
     get_current_user,
     get_jwt_service,
     get_password_service,
+    get_rotation_store,
     get_session_manager,
+    get_session_revoker,
     get_user_repository,
     get_user_service,
-    user_to_response,
+    identity_backend_or_503,
+    in_strict_environment,
+    token_error_message,
 )
 from .oauth import oauth_router
 
@@ -69,17 +82,134 @@ def _mask_email(email: str) -> str:
 _DUMMY_PASSWORD_HASH: str | None = None
 
 
-def _constant_time_dummy_verify(password_service: PasswordService, password: str) -> None:
+async def _constant_time_dummy_verify(password_service: PasswordService, password: str) -> None:
     """Burn the same work a real password verify would, discarding the result."""
     global _DUMMY_PASSWORD_HASH
     try:
         if _DUMMY_PASSWORD_HASH is None:
-            _DUMMY_PASSWORD_HASH = password_service.hash_password(
+            _DUMMY_PASSWORD_HASH = await password_service.hash_password_async(
                 "timing-equalizer-not-a-real-password"
             )
-        password_service.verify_password(password, _DUMMY_PASSWORD_HASH)
+        await password_service.verify_password_async(password, _DUMMY_PASSWORD_HASH)
     except Exception:  # never let the timing-equalizer surface an error
         pass
+
+
+def _login_address(typed: str) -> str:
+    """The spelling under which registration stored an address, so that its owner can log in as they registered.
+
+    An address that registration would refuse is looked up as typed: a provisioned account can have one.
+    """
+    try:
+        return normalize_email(typed)
+    except ValueError:
+        return typed.lower()
+
+
+# The reason ``User.can_login`` and ``User.can_refresh`` give for an account that only lacks a verified address.
+_VERIFICATION_REQUIRED = "Email verification required"
+
+
+def _invalid_credentials() -> HTTPException:
+    """The one answer to a refused login, whatever the reason: it must not tell the reasons apart."""
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail={"code": "INVALID_CREDENTIALS", "message": "Invalid email or password"},
+    )
+
+
+def _session_expired() -> HTTPException:
+    """The answer to a refresh token whose session has ended: the client has to log in again."""
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail={"code": "SESSION_EXPIRED", "message": "Your session has ended. Please log in again."},
+    )
+
+
+def _invalid_token() -> HTTPException:
+    """The answer to a refresh token that lacks a claim every token of today has."""
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail={"code": "INVALID_TOKEN", "message": "Invalid token"},
+    )
+
+
+async def _refuse_reused_token(session_revoker: SessionRevoker, session_id: UUID, user_id: UUID) -> HTTPException:
+    """End the one session of a refresh token that was used up, its access tokens too, and return the answer.
+
+    Somebody else may hold the token, or its child. If the session cannot be ended the answer is a 503, whose log line
+    names the user, whose session, the thief's too, is still open. The same token, sent again, tries again.
+    """
+    with identity_backend_or_503("refresh", user_id=user_id, event="refresh_family_revoke_failed"):
+        await session_revoker.revoke_session(session_id, reason="refresh_reuse")
+    logger.warning("refresh_token_reuse_detected_family_revoked", user_id=str(user_id), session_id=str(session_id))
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail={"code": "REFRESH_REUSED", "message": "This session was ended for your safety. Please log in again."},
+    )
+
+
+async def _refuse_ended_session(session_revoker: SessionRevoker, session_id: UUID, user_id: UUID) -> HTTPException:
+    """Stop the access tokens of a session that is no longer live, drop any record left, and return the answer.
+
+    It may have ended half way: a revocation that failed after the record was deleted, or the absolute limit. The answer
+    is a 503 until the access tokens are stopped, so that the client does not take an unfinished revocation for done.
+    """
+    logger.warning("token_refresh_denied_session_ended", user_id=str(user_id))
+    with identity_backend_or_503("refresh", user_id=user_id, event="ended_session_revoke_failed"):
+        await session_revoker.revoke_session(session_id, reason="session_ended")
+    return _session_expired()
+
+
+async def _changed_since_verified(user_repository: UserRepository, user_id: UUID, password_hash: str) -> bool:
+    """Whether the account was locked, stopped or deleted, or got another password than ``password_hash``, since the
+    login checked it; if the store fails, assume so."""
+    try:
+        user = await user_repository.get_by_id(user_id)
+    except Exception as e:
+        logger.error("login_recheck_failed", user_id=str(user_id), error_type=type(e).__name__)
+        return True
+    if user is None or user.password_hash != password_hash:
+        return True
+    can_login, error = user.can_login()
+    return not can_login and error != _VERIFICATION_REQUIRED
+
+
+async def _hash_of_password_now(
+    user_repository: UserRepository, password_service: PasswordService, user_id: UUID, password: str, verified_hash: str,
+) -> str | None:
+    """The stored hash, once ``password`` is known to match it; None if the password was changed.
+
+    The verify waits for a thread, so the hash can change under it. A parallel login that migrated the hash is no
+    password change: the password is then verified against the new hash. If the account cannot be read, the hash
+    already verified: the success record decides then, and refuses.
+    """
+    try:
+        user = await user_repository.get_by_id(user_id)
+    except Exception as e:
+        logger.error("login_recheck_failed", user_id=str(user_id), error_type=type(e).__name__)
+        return verified_hash
+    if user is None or user.password_hash == verified_hash:
+        return verified_hash
+    result = await password_service.verify_password_async(password, user.password_hash)
+    return user.password_hash if result.is_valid else None
+
+
+async def _is_password_now(
+    user_repository: UserRepository, password_service: PasswordService, user_id: UUID, password: str,
+) -> bool:
+    """Whether ``password`` is the account's password: an earlier, repeated change already stored it."""
+    user = await user_repository.get_by_id(user_id)
+    return user is not None and (await password_service.verify_password_async(password, user.password_hash)).is_valid
+
+
+async def _is_account_gone(user_repository: UserRepository, user_id: UUID) -> bool:
+    """Whether the account no longer exists. If the store fails, assume so: an owner who still has it logs in again."""
+    try:
+        return await user_repository.get_by_id(user_id) is None
+    except Exception as e:
+        logger.error("deletion_recheck_failed", user_id=str(user_id), error_type=type(e).__name__)
+        return True
 
 
 # P2-4: per-account (per-email) anti-email-bomb throttle for /auth/resend-verification.
@@ -89,9 +219,12 @@ def _constant_time_dummy_verify(password_service: PasswordService, password: str
 # trigger within a rolling window, regardless of source IP. It is deliberately in-process
 # (per-worker) and additive: the endpoint stays enumeration-safe (always 204) — over-limit
 # requests simply skip the send instead of leaking a distinguishing response.
+# The notice that /auth/register sends to the owner of a known address has a budget of its own here
+# (MVP-217): it carries no link, so it must not use up the owner's verification emails.
 _RESEND_THROTTLE_MAX = 3
 _RESEND_THROTTLE_WINDOW_SECONDS = 3600
 _resend_attempts: dict[str, list[float]] = {}
+_ACCOUNT_EXISTS_BUDGET = "account-exists:"  # no address holds a colon
 
 
 def _reset_resend_throttle() -> None:
@@ -115,27 +248,88 @@ def _resend_email_allowed(email: str, *, now: float | None = None) -> bool:
     return True
 
 
+async def _send_first_verification_email(user_service: UserService, user: User) -> None:
+    """Background work of a registration. The answer is out, so nothing here may raise."""
+    try:
+        await user_service.send_verification_email(user)
+    except Exception as e:
+        logger.warning("registration_email_failed", user_id=str(user.user_id), error_type=type(e).__name__)
+
+
+async def _notify_account_exists(user_service: UserService, email: str) -> None:
+    """Background work of a registration with a known address: tell its owner. Best effort; nothing here may raise.
+
+    The throttle keeps register from filling somebody's inbox. The log never names the address.
+    """
+    try:
+        if not _resend_email_allowed(_ACCOUNT_EXISTS_BUDGET + email):
+            logger.info("account_exists_notice_throttled")
+            return
+        user = await user_service.get_user_by_email(email)
+        if user is not None and not await user_service.send_account_exists_email(user):  # None: deleted since
+            logger.warning("account_exists_notice_failed", error_type="NotAccepted")
+    except Exception as e:
+        logger.warning("account_exists_notice_failed", error_type=type(e).__name__)
+
+
+async def _send_new_verification_email(user_service: UserService, user: User) -> None:
+    """Background work of a strict login with the right password of an unverified account: the answer does not say
+    what is missing, so its owner gets a new link (MVP-217). It shares the budget of resend-verification.
+
+    The answer is out, so nothing here may raise.
+    """
+    try:
+        if not _resend_email_allowed(user.email):
+            logger.info("login_verification_email_throttled", user_id=str(user.user_id))
+            return
+        await user_service.resend_verification_email(user.user_id)
+    except Exception as e:
+        logger.warning("login_verification_email_failed", user_id=str(user.user_id), error_type=type(e).__name__)
+
+
 # --- Request/Response Models ---
 
 
 class RegisterRequest(BaseModel):
-    """User registration request."""
+    """User registration request.
+
+    It refuses whatever could not be stored. What failed only at the insert would answer with an error for a new
+    address and with 202 for a known one (MVP-217).
+    """
     email: str = Field(..., min_length=5, max_length=255, description="User email")
     password: str = Field(..., min_length=8, max_length=128, description="Password")
     display_name: str = Field(..., min_length=1, max_length=100, description="Display name")
-    timezone: str = Field(default="UTC", description="User timezone")
+    timezone: str = Field(default="UTC", min_length=1, max_length=50, description="User timezone")
     locale: str = Field(default="en-US", description="User locale")
 
     @field_validator("email")
     @classmethod
     def validate_email(cls, v: str) -> str:
         """Validate and normalize email."""
-        from email_validator import validate_email as _validate_email, EmailNotValidError
-        try:
-            result = _validate_email(v, check_deliverability=False)
-            return result.normalized
-        except EmailNotValidError as e:
-            raise ValueError(f"Invalid email: {e}")
+        return normalize_email(v)
+
+    @field_validator("display_name")
+    @classmethod
+    def validate_display_name(cls, v: str) -> str:
+        """Remove the space around the name; something has to be left."""
+        v = v.strip()
+        if not v:
+            raise ValueError("Display name must not be blank")
+        return v
+
+    @field_validator("timezone")
+    @classmethod
+    def validate_timezone(cls, v: str) -> str:
+        """Refuse characters that the database cannot store."""
+        if not v.isprintable():
+            raise ValueError("Invalid timezone format")
+        return v
+
+    @field_validator("locale")
+    @classmethod
+    def validate_locale(cls, v: str) -> str:
+        """Validate and normalize locale."""
+        return normalize_locale(v)
 
     @field_validator("password")
     @classmethod
@@ -152,10 +346,25 @@ class RegisterRequest(BaseModel):
         return v
 
 
+class RegisterResponse(BaseModel):
+    """The one answer to a valid registration: it must not tell a new address from a known one."""
+    status: Literal["accepted"] = "accepted"
+
+
 class LoginRequest(BaseModel):
-    """User login request."""
-    email: str = Field(..., description="User email")
-    password: str = Field(..., description="Password")
+    """User login request.
+
+    The lengths also refuse a lone surrogate, which the password hasher cannot take. It must fail here, before the
+    account is looked up: later, only an account that exists would answer with an error.
+    """
+    email: str = Field(..., min_length=1, max_length=255, description="User email")
+    password: str = Field(..., min_length=1, max_length=1024, description="Password")
+
+
+class VerifyEmailRequest(BaseModel):
+    """The token of the emailed link; the user ID is optional because the token already names its user."""
+    token: str = Field(..., min_length=1, max_length=512, description="Verification token")
+    user_id: UUID | None = Field(default=None, description="User ID, when the link carries it")
 
 
 class ResendVerificationRequest(BaseModel):
@@ -166,12 +375,7 @@ class ResendVerificationRequest(BaseModel):
     @classmethod
     def validate_email(cls, v: str) -> str:
         """Validate and normalize email."""
-        from email_validator import validate_email as _validate_email, EmailNotValidError
-        try:
-            result = _validate_email(v, check_deliverability=False)
-            return result.normalized
-        except EmailNotValidError as e:
-            raise ValueError(f"Invalid email: {e}")
+        return normalize_email(v)
 
 
 class RefreshRequest(BaseModel):
@@ -204,24 +408,27 @@ class PasswordChangeRequest(BaseModel):
 
 @router.post(
     "/auth/register",
-    response_model=UserResponse,
-    status_code=status.HTTP_201_CREATED,
+    response_model=RegisterResponse,
+    status_code=status.HTTP_202_ACCEPTED,
     tags=["Authentication"],
 )
 async def register(
     request_data: RegisterRequest,
     request: Request,
+    background_tasks: BackgroundTasks,
     user_service: UserService = Depends(get_user_service),
     password_service: PasswordService = Depends(get_password_service),
-) -> UserResponse:
+) -> RegisterResponse:
     """
     Register a new user account.
 
-    Creates a new user with hashed password and returns user profile.
-    Email verification is required before login.
+    The answer is 202 ``{"status": "accepted"}`` for a new address and for a known one (MVP-217): only the mailbox
+    tells which. A new account gets its verification link, the owner of a known address a notice. Both mails are sent
+    after the response, so it does not wait for either. The caller's password is stored for a new address only, so
+    ``login`` must not tell the two cases apart either.
     """
     # Hash password
-    password_hash = password_service.hash_password(request_data.password)
+    password_hash = await password_service.hash_password_async(request_data.password)
 
     # Create user via service
     result = await user_service.create_user(
@@ -230,20 +437,28 @@ async def register(
         display_name=request_data.display_name,
         timezone=request_data.timezone,
         locale=request_data.locale,
+        send_verification_email=False,
     )
 
+    if result.error_code == "EMAIL_EXISTS":
+        background_tasks.add_task(_notify_account_exists, user_service, request_data.email)
+        return RegisterResponse()
+
     if not result.success or not result.user:
+        logger.error("registration_unavailable", error_code=result.error_code or "UNKNOWN_ERROR")
         raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT if result.error_code == "EMAIL_EXISTS" else status.HTTP_400_BAD_REQUEST,
-            detail=result.error or "Failed to create user",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": "REGISTRATION_UNAVAILABLE", "message": "Registration is unavailable, try again later"},
         )
+
+    background_tasks.add_task(_send_first_verification_email, user_service, result.user)
 
     # Increment stats
     request.app.state.service.increment_stat("registrations")
 
     logger.info("user_registered", user_id=str(result.user.user_id), email=_mask_email(result.user.email))
 
-    return user_to_response(result.user)
+    return RegisterResponse()
 
 
 @router.post(
@@ -259,80 +474,113 @@ async def login(
     user_repository: UserRepository = Depends(get_user_repository),
     user_service: UserService = Depends(get_user_service),
     session_manager: SessionManager = Depends(get_session_manager),
-) -> TokenResponse:
+    background_tasks: BackgroundTasks = None,  # type: ignore[assignment]
+) -> TokenResponse | Response:
     """
     Authenticate user and return JWT tokens.
 
     Verifies credentials and returns access/refresh token pair.
+
+    Order (MVP-213, MVP-219): unknown account, then an account blocked for any reason but verification, then the
+    password, then, in staging and production, an unverified address: all 401 INVALID_CREDENTIALS. An answer of its own
+    for the last case would tell whether an address was known (MVP-217): register the address, then log in with the
+    same password. The owner of that account gets a new verification link by email instead.
+
+    The password is verified in a worker thread, so the account can change under it. A login whose password was changed
+    meanwhile is refused, and its session, if it already has one, is revoked.
     """
     # Find user by email
-    user = await user_repository.get_by_email(request_data.email.lower())
+    user = await user_repository.get_by_email(_login_address(request_data.email))
     if not user:
         # P2-11: equalize timing with the wrong-password path (see helper) so a missing
         # account is indistinguishable from a wrong password by response latency.
-        _constant_time_dummy_verify(password_service, request_data.password)
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid email or password",
-        )
+        await _constant_time_dummy_verify(password_service, request_data.password)
+        raise _invalid_credentials()
 
     # Check if user can login
     can_login, error = user.can_login()
-    if not can_login:
-        import os
-        is_production = os.getenv("ENVIRONMENT", "").lower() == "production"
-        if error == "Email verification required" and not is_production:
-            logger.warning("login_without_verification", user_id=str(user.user_id),
-                           hint="Allowed in non-production only")
-        else:
-            # P2-11: a blocked account (suspended / unverified-in-prod / locked) must not
-            # short-circuit before the password hasher — otherwise its response is
-            # measurably faster than a wrong-password attempt on an ACTIVE account, leaking
-            # account state by timing. Burn an equalizing dummy verify before the 401.
-            _constant_time_dummy_verify(password_service, request_data.password)
-            logger.warning("login_blocked", user_id=str(user.user_id), reason=error)
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid email or password",
-            )
+    if not can_login and error != _VERIFICATION_REQUIRED:
+        # P2-11: a blocked account (suspended / locked / inactive) must not short-circuit
+        # before the password hasher — otherwise its response is measurably faster than a
+        # wrong-password attempt on an ACTIVE account, leaking account state by timing.
+        # Burn an equalizing dummy verify before the 401.
+        await _constant_time_dummy_verify(password_service, request_data.password)
+        logger.warning("login_blocked", user_id=str(user.user_id), reason=error)
+        raise _invalid_credentials()
 
     # Verify password
-    result = password_service.verify_password(request_data.password, user.password_hash)
+    result = await password_service.verify_password_async(request_data.password, user.password_hash)
     if not result.is_valid:
         await user_service.record_login_attempt(user.user_id, success=False)
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid email or password",
-        )
+        raise _invalid_credentials()
+
+    # Before anything is written: a refused login leaves no new hash, no reset counter and no session.
+    if not can_login or not user.email_verified:
+        if in_strict_environment():
+            logger.warning("login_blocked", user_id=str(user.user_id), reason=_VERIFICATION_REQUIRED)
+            background_tasks.add_task(_send_new_verification_email, user_service, user)
+            # FastAPI drops the background work of a raised error, so the app's own answer to it is returned instead.
+            answer: Response = await request.app.exception_handlers[StarletteHTTPException](
+                request, _invalid_credentials())
+            return answer
+        logger.warning("login_without_verification", user_id=str(user.user_id),
+                       hint="Allowed outside staging and production only")
 
     # Update password hash if migration needed
+    password_hash = user.password_hash
     if result.needs_rehash and result.new_hash:
         # Not written if the password or the account changed since the read; the next login migrates it.
-        if await user_repository.replace_password_hash(
-            user.user_id, old_hash=user.password_hash, new_hash=result.new_hash,
-        ):
+        try:
+            migrated = await user_repository.replace_password_hash(
+                user.user_id, old_hash=password_hash, new_hash=result.new_hash,
+            )
+        except Exception as e:
+            # Not a reason to refuse the right password. If the hash was stored after all, the re-read below sees it.
+            logger.error("password_migration_failed", user_id=str(user.user_id), error_type=type(e).__name__)
+            migrated = False
+        if migrated:
+            password_hash = result.new_hash
             logger.info("password_migrated", user_id=str(user.user_id), algorithm=result.algorithm_used.value)
+
+    # The password may have changed while the verify waited for its thread; then nothing more is written.
+    password_hash = await _hash_of_password_now(
+        user_repository, password_service, user.user_id, request_data.password, password_hash,
+    )
+    if password_hash is None:
+        logger.warning("login_refused_account_changed", user_id=str(user.user_id))
+        raise _invalid_credentials()
 
     # Record successful login; refused if the account was locked, suspended or deleted since the check above, or if
     # the store failed. The answer is that of a wrong password: a 503 here would confirm the password.
     if not await user_service.record_login_attempt(user.user_id, success=True):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid email or password",
-        )
+        raise _invalid_credentials()
 
     # Create session
-    session = await session_manager.create_session(
-        user=user,
-        ip_address=request.client.host if request.client else None,
-        user_agent=request.headers.get("user-agent"),
-    )
+    with identity_backend_or_503("login", user_id=user.user_id), identity_backend("session_create"):
+        session = await session_manager.create_session(
+            user=user,
+            ip_address=request.client.host if request.client else None,
+            user_agent=request.headers.get("user-agent"),
+        )
+
+    # A password change or a deletion stores itself first and then ends every session. One that did both before this
+    # session existed is seen here; one that is stored after this read ends this session too.
+    if await _changed_since_verified(user_repository, user.user_id, password_hash):
+        logger.warning("login_refused_account_changed", user_id=str(user.user_id))
+        try:
+            await session_manager.revoke_session(session.session_id)
+        except Exception as e:
+            logger.error("login_session_revoke_failed", user_id=str(user.user_id), error_type=type(e).__name__)
+        raise _invalid_credentials()
 
     # Generate tokens
     token_pair = jwt_service.generate_token_pair(
         user_id=user.user_id,
         email=user.email,
         role=user.role.value,
+        session_id=session.session_id,
+        amr=("pwd",),
+        not_after=session_manager.ends_at(session),
     )
 
     # Increment stats
@@ -358,81 +606,122 @@ async def refresh_token(
     request: Request,
     jwt_service: JWTService = Depends(get_jwt_service),
     session_manager: SessionManager = Depends(get_session_manager),
+    session_revoker: SessionRevoker = Depends(get_session_revoker),
+    rotation_store: RefreshRotationStore = Depends(get_rotation_store),
+    user_repository: UserRepository = Depends(get_user_repository),
 ) -> TokenResponse:
     """
     Refresh access token using refresh token.
 
     Returns new access token without requiring re-authentication.
-    Validates that the user still has an active session before issuing new tokens.
+    The token names its session, and only that session, still live and not revoked, lets it mint new tokens
+    (MVP-212). The new pair keeps the session and the sign-in method.
+
+    The account is read again, and the new pair carries its address and role of now. An account that is not usable any
+    more loses the session (MVP-330). A successful refresh gives the session its full time again, but never past the
+    absolute limit counted from the sign-in (MVP-214).
+
+    A refresh token is used up last, once nothing else can refuse it (MVP-224). The same token again within
+    ``REFRESH_GRACE_SECONDS`` is a client that lost the answer: it gets the same child again. Later it is a reuse, which
+    ends this session, and only this one.
     """
     try:
         # Verify refresh token and get payload
-        payload = await jwt_service.verify_token(
-            request_data.refresh_token,
-            expected_type=TokenType.REFRESH,
-        )
-    except TokenExpiredError as e:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(e))
-    except TokenInvalidError as e:
-        # P2-2 refresh-token reuse detection: verify_token raises this "revoked" error
-        # only AFTER the signature + type checks pass, so a "revoked" message here means a
-        # genuinely-signed refresh token whose JTI was already consumed by a prior rotation
-        # is being REPLAYED. Treat it as a stolen-token signal and revoke the whole family
-        # (all of the user's sessions). A forged/garbage token fails signature first and
-        # raises a different message, so this cannot be abused to revoke a victim's
-        # sessions with an unsigned token bearing their id.
-        if "revoke" in str(e).lower():
-            claims = jwt_service.decode_token_unsafe(request_data.refresh_token) or {}
-            uid = claims.get("user_id")
-            if uid:
-                try:
-                    await session_manager.revoke_all_user_sessions(UUID(uid))
-                    logger.warning("refresh_token_reuse_detected_family_revoked", user_id=uid)
-                except Exception as revoke_err:
-                    logger.warning("refresh_family_revoke_failed", error=str(revoke_err))
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(e))
-
-    try:
-        # Verify user still has at least one active session
-        active_sessions = await session_manager.get_user_sessions(payload.user_id, active_only=True)
-        if not active_sessions:
-            logger.warning("token_refresh_denied_no_active_session", user_id=str(payload.user_id))
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="No active session found. Please log in again.",
+        with identity_backend_or_503("refresh"):
+            payload = await jwt_service.verify_token(
+                request_data.refresh_token,
+                expected_type=TokenType.REFRESH,
             )
-
-        # P2-2 rotation (revoke-old-then-issue): blacklist the CONSUMED refresh token's JTI
-        # so a replay of THIS token is rejected on the next call (and triggers the family
-        # revoke above), then mint a fresh access + refresh pair.
-        await jwt_service.revoke_token(request_data.refresh_token)
-
-        # Generate new token pair
-        token_pair = jwt_service.generate_token_pair(
-            user_id=payload.user_id,
-            email=payload.email,
-            role=payload.role,
-        )
-
-        # Increment stats
-        request.app.state.service.increment_stat("token_refreshes")
-
-        logger.info("token_refreshed", user_id=str(payload.user_id))
-
-        return TokenResponse(
-            access_token=token_pair.access_token,
-            refresh_token=token_pair.refresh_token,
-            token_type=token_pair.token_type,
-            expires_in=token_pair.expires_in,
-        )
-
-    except HTTPException:
-        raise
-    except (TokenExpiredError, TokenInvalidError) as e:
+    except TokenExpiredError as e:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=token_error_message(e))
+    except SessionRevokedError:
+        raise _session_expired() from None
+    except TokenTypeMismatch:
+        # Nothing is ended: an access token, revoked or not, is no sign of a stolen refresh token.
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=str(e),
-        )
+            detail={"code": "INVALID_TOKEN_TYPE", "message": "A refresh token is required"},
+        ) from None
+    except TokenRevokedError as e:
+        # The token itself was revoked, yet somebody still uses it: a reuse as well. verify_token raises this only after
+        # the signature and the type, so the claims are genuine and nobody can end another user's session with it.
+        claims = jwt_service.decode_token_unsafe(request_data.refresh_token) or {}
+        if not claims.get("sid"):
+            raise _invalid_token() from e
+        raise await _refuse_reused_token(session_revoker, UUID(claims["sid"]), UUID(claims["user_id"])) from e
+    except TokenInvalidError as e:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=token_error_message(e))
+
+    session_id = payload.session_id
+    if session_id is None or not payload.jti or payload.expires_at is None:
+        # Without a session (minted before MVP-212) no logout could end what it would mint; without an id or an expiry
+        # its use could not be remembered.
+        logger.warning("token_refresh_denied_missing_claim", user_id=str(payload.user_id))
+        raise _invalid_token()
+
+    try:
+        with identity_backend_or_503("refresh", user_id=payload.user_id):
+            with identity_backend("session_check"):
+                session = await session_manager.get_session(session_id)
+            if session is None:
+                raise await _refuse_ended_session(session_revoker, session_id, payload.user_id)
+
+            # The token's own claims are no fallback: they can be as old as the refresh token's lifetime.
+            with identity_backend("account_read"):
+                user = await user_repository.get_by_id(payload.user_id)
+            can_refresh, reason = user.can_refresh() if user else (False, "Account not found")
+            if not can_refresh and (reason != _VERIFICATION_REQUIRED or in_strict_environment()):
+                logger.warning("token_refresh_denied_account_unavailable", user_id=str(payload.user_id), reason=reason)
+                await session_revoker.revoke_session(session_id, reason="account_unavailable")
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail={"code": "ACCOUNT_UNAVAILABLE", "message": "This account cannot be used at the moment"},
+                )
+
+            # A logout or a password change since the check above has ended the session; it must stay ended.
+            with identity_backend("session_extend"):
+                extended = await session_manager.update_activity(session_id)
+            if not extended:
+                raise await _refuse_ended_session(session_revoker, session_id, payload.user_id)
+
+            # This token can be the first of two copies: a retry mints the second up to one grace later. The use is
+            # remembered until that one is dead too; the second grace covers a slow request. No copy outlives the session.
+            ends_at = session_manager.ends_at(session)
+            with identity_backend("refresh_rotation"):
+                outcome = await rotation_store.consume(
+                    payload.jti,
+                    expires_at=min(payload.expires_at + timedelta(seconds=2 * REFRESH_GRACE_SECONDS), ends_at),
+                    child_jti=str(uuid4()),
+                )
+    except TokenExpiredError as e:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=token_error_message(e))
+
+    if outcome.kind == "reuse":
+        raise await _refuse_reused_token(session_revoker, session_id, payload.user_id)
+
+    # Generate new token pair
+    token_pair = jwt_service.generate_token_pair(
+        user_id=user.user_id,
+        email=user.email,
+        role=user.role.value,
+        session_id=session_id,
+        amr=payload.amr,
+        mfa=payload.mfa,
+        refresh_jti=outcome.child_jti,
+        not_after=ends_at,
+    )
+
+    # Increment stats
+    request.app.state.service.increment_stat("token_refreshes")
+
+    logger.info("token_refreshed", user_id=str(payload.user_id), rotation=outcome.kind)
+
+    return TokenResponse(
+        access_token=token_pair.access_token,
+        refresh_token=token_pair.refresh_token,
+        token_type=token_pair.token_type,
+        expires_in=token_pair.expires_in,
+    )
 
 
 @router.post(
@@ -443,24 +732,31 @@ async def refresh_token(
 async def logout(
     request: Request,
     current_user: TokenPayload = Depends(get_current_user),
-    session_manager: SessionManager = Depends(get_session_manager),
+    session_revoker: SessionRevoker = Depends(get_session_revoker),
     authorization: str | None = Header(None),
 ) -> None:
     """
-    Logout user by revoking all their sessions AND blacklisting the presented
-    access token.
+    Logout: end the session of the presented access token AND blacklist that token.
+
+    The user's other sessions go on. A token from before MVP-212 names no session, so it ends all of them.
 
     REV-08: revoking sessions alone left the bearer access token valid until its
     natural expiry (~15 min). Blacklisting its JTI makes it rejected immediately.
     """
-    await session_manager.revoke_all_user_sessions(current_user.user_id)
-    if authorization:
-        try:
-            jwt_service = get_jwt_service(request)
-            token = jwt_service.extract_token_from_header(authorization)
-            await jwt_service.revoke_token(token)
-        except Exception as e:
-            logger.warning("logout_token_blacklist_failed", error=str(e))
+    with identity_backend_or_503("logout", user_id=current_user.user_id):
+        if current_user.session_id is None:
+            await session_revoker.revoke_all(current_user.user_id, reason="logout")
+        else:
+            await session_revoker.revoke_session(current_user.session_id, reason="logout")
+        if authorization:
+            try:
+                jwt_service = get_jwt_service(request)
+                token = jwt_service.extract_token_from_header(authorization)
+                await jwt_service.revoke_token(token)
+            except IdentityBackendUnavailable:
+                raise
+            except Exception as e:
+                logger.warning("logout_token_blacklist_failed", error_type=type(e).__name__)
     logger.info("user_logged_out", user_id=str(current_user.user_id))
     return None
 
@@ -483,18 +779,14 @@ async def revoke_token(
     jwt_service = get_jwt_service(request)
     try:
         token = jwt_service.extract_token_from_header(authorization)
+        with identity_backend_or_503("revoke_token"):
+            await jwt_service.revoke_token(token)
     except (TokenExpiredError, TokenInvalidError) as e:
         # W142-SEC-1: no app-level token-error handler exists (IF-01), so map it here.
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=str(e),
+            detail=token_error_message(e),
             headers={"WWW-Authenticate": "Bearer"},
-        )
-    revoked = await jwt_service.revoke_token(token)
-    if not revoked:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Token revocation service unavailable",
         )
     logger.info("token_revoked_via_api")
 
@@ -510,11 +802,15 @@ async def change_password(
     current_user: TokenPayload = Depends(get_current_user),
     user_service: UserService = Depends(get_user_service),
     password_service: PasswordService = Depends(get_password_service),
-    session_manager: SessionManager = Depends(get_session_manager),
+    user_repository: UserRepository = Depends(get_user_repository),
+    session_revoker: SessionRevoker = Depends(get_session_revoker),
 ) -> None:
-    """Change current user's password."""
+    """Change current user's password and end every session, this one included.
+
+    After a 503 the password is changed and some sessions may be left. The same request, sent again, ends them.
+    """
     # Hash new password
-    new_password_hash = password_service.hash_password(request_data.new_password)
+    new_password_hash = await password_service.hash_password_async(request_data.new_password)
 
     # Change password via service
     result = await user_service.change_password(
@@ -523,14 +819,23 @@ async def change_password(
         new_password_hash=new_password_hash,
     )
 
-    if not result.success:
+    if not result.success and not (
+        result.error_code == "INVALID_PASSWORD"
+        and await _is_password_now(user_repository, password_service, current_user.user_id, request_data.new_password)
+    ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=result.error or "Failed to change password",
         )
 
-    # Revoke all sessions except current
-    await session_manager.revoke_all_user_sessions(current_user.user_id)
+    # Revoke all sessions
+    with identity_backend_or_503(
+        "password_change", user_id=current_user.user_id,
+        message="Your password was changed, but your devices could not be logged out. Please try again later.",
+    ):
+        await session_revoker.revoke_all(
+            current_user.user_id, reason="password_change", caller=current_user.session_id,
+        )
 
     # Increment stats
     request.app.state.service.increment_stat("password_changes")
@@ -546,22 +851,41 @@ async def change_password(
 async def delete_current_user(
     current_user: TokenPayload = Depends(get_current_user),
     user_service: UserService = Depends(get_user_service),
-    session_manager: SessionManager = Depends(get_session_manager),
+    user_repository: UserRepository = Depends(get_user_repository),
+    session_revoker: SessionRevoker = Depends(get_session_revoker),
 ) -> None:
-    """Delete current user's account (soft delete for GDPR compliance)."""
+    """Delete current user's account (soft delete for GDPR compliance) and end every session.
+
+    A deletion that reports a failure can still have removed the account: another store or the event failed, or an
+    earlier request removed it and could not end the sessions. They are ended then too, and the answer stays an error,
+    because this route cannot tell whether the whole erasure was done.
+    """
     result = await user_service.delete_user(
         user_id=current_user.user_id,
         reason="User requested account deletion",
     )
+
+    # Revoke all sessions
+    if result.success or await _is_account_gone(user_repository, current_user.user_id):
+        if result.success:
+            done = "Your account was deleted, but"
+        elif result.error_code == "DELETE_FAILED":
+            done = "The deletion did not finish, and"
+        else:  # an earlier request removed the account, and nothing here says whether it erased the rest
+            done = "Your account can no longer be found, but"
+        with identity_backend_or_503(
+            "account_deletion", user_id=current_user.user_id,
+            message=f"{done} your devices could not be logged out. Please try again later.",
+        ):
+            await session_revoker.revoke_all(
+                current_user.user_id, reason="account_deletion", caller=current_user.session_id,
+            )
 
     if not result.success:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=result.error or "Failed to delete account",
         )
-
-    # Revoke all sessions
-    await session_manager.revoke_all_user_sessions(current_user.user_id)
 
     logger.info("user_deleted_self", user_id=str(current_user.user_id))
 
@@ -575,20 +899,39 @@ async def delete_current_user(
     tags=["Authentication"],
 )
 async def verify_email(
-    user_id: UUID,
-    token: str,
+    request_data: VerifyEmailRequest | None = None,
+    user_id: UUID | None = None,
+    token: Annotated[str | None, Query(min_length=1, max_length=512)] = None,
     user_service: UserService = Depends(get_user_service),
 ) -> None:
-    """Verify user email address."""
+    """Verify user email address.
+
+    Takes the token of the emailed link in a JSON body, or in the legacy ``?user_id=&token=`` query. The body wins.
+    """
+    if request_data is not None:
+        token = request_data.token
+        user_id = request_data.user_id or user_id
+    if token is None:
+        raise RequestValidationError([{"type": "missing", "loc": ("body", "token"), "msg": "Field required"}])
+
     result = await user_service.verify_email(user_id, token)
 
     if not result.success:
+        if result.error_code == "VERIFICATION_FAILED":
+            # The store failed, so the link may still be good: calling it bad would lock the user out.
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"code": "VERIFICATION_UNAVAILABLE", "message": "Email verification is unavailable, try again later"},
+            )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=result.error or "Failed to verify email",
+            detail={
+                "code": "INVALID_VERIFICATION_TOKEN",
+                "message": "This verification link is invalid, expired or already used",
+            },
         )
 
-    logger.info("email_verified", user_id=str(user_id))
+    logger.info("email_verified", user_id=str(user_id) if user_id else None)
 
 
 @router.post(
@@ -655,7 +998,7 @@ async def jwks() -> dict[str, Any]:
     try:
         return KeyManager.from_settings(AuthSettings()).jwks()
     except Exception as e:  # never let key config take down the endpoint
-        logger.warning("jwks_unavailable", error=str(e))
+        logger.warning("jwks_unavailable", error_type=type(e).__name__)
         return {"keys": []}
 
 

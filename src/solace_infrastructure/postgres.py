@@ -288,8 +288,9 @@ class PostgresSettings(BaseSettings):
     database: str = Field(default="solace")
     user: str = Field(default="solace")
     password: SecretStr = Field(description="PostgreSQL password (required via POSTGRES_PASSWORD env var)")
-    min_pool_size: int = Field(default=5, ge=1, le=100)
-    max_pool_size: int = Field(default=20, ge=1, le=200)
+    # Per process, so that nine services fit a stock max_connections=100 (MVP-140; IF-02 POSTGRES_*_POOL_SIZE).
+    min_pool_size: int = Field(default=1, ge=1, le=100)
+    max_pool_size: int = Field(default=8, ge=1, le=200)
     command_timeout: float = Field(default=60.0, gt=0)
     statement_cache_size: int = Field(default=100, ge=0)
     max_cached_statement_lifetime: int = Field(default=300, ge=0)

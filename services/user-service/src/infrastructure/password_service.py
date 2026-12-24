@@ -9,8 +9,13 @@ Implements gradual migration strategy from bcrypt to argon2.
 """
 from __future__ import annotations
 
+import asyncio
+import contextvars
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import Enum
+from typing import TypeVar
 
 import structlog
 from argon2 import PasswordHasher
@@ -19,6 +24,8 @@ from passlib.hash import bcrypt
 from pydantic import BaseModel, Field
 
 logger = structlog.get_logger(__name__)
+
+_T = TypeVar("_T")
 
 
 class HashAlgorithm(str, Enum):
@@ -38,6 +45,9 @@ class PasswordConfig(BaseModel):
 
     # bcrypt settings (for legacy support)
     bcrypt_rounds: int = Field(default=12, description="bcrypt cost factor")
+
+    # Bounds the memory of the async variants: this many Argon2 runs at once, argon2_memory_cost each
+    max_concurrent_hashes: int = Field(default=4, ge=1, description="Threads that hash or verify at the same time")
 
 
 @dataclass
@@ -78,6 +88,25 @@ class PasswordService:
             hash_len=self.config.argon2_hash_len,
             salt_len=self.config.argon2_salt_len,
         )
+
+        # A pool of its own: callers waiting for a turn must not fill the loop's default executor, which also
+        # resolves the host names of Postgres and HTTP.
+        self._executor = ThreadPoolExecutor(
+            max_workers=self.config.max_concurrent_hashes, thread_name_prefix="password-hash",
+        )
+
+    async def hash_password_async(self, password: str) -> str:
+        """``hash_password`` off the event loop. Request handlers use this one."""
+        return await self._off_loop(self.hash_password, password)
+
+    async def verify_password_async(self, password: str, password_hash: str) -> PasswordVerificationResult:
+        """``verify_password`` off the event loop. Request handlers use this one."""
+        return await self._off_loop(self.verify_password, password, password_hash)
+
+    async def _off_loop(self, work: Callable[..., _T], *args: str) -> _T:
+        # In the caller's context, so that log lines from the worker thread keep the request id.
+        context = contextvars.copy_context()
+        return await asyncio.get_running_loop().run_in_executor(self._executor, context.run, work, *args)
 
     def hash_password(self, password: str) -> str:
         """

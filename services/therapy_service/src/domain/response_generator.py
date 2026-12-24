@@ -3,9 +3,27 @@ Solace-AI Therapy Service - Response Generation Helpers.
 Helper functions for generating therapeutic responses, summaries, and recommendations.
 """
 from __future__ import annotations
+import re
 from typing import Any
 
 from ..schemas import SessionPhase, RiskLevel, TechniqueDTO, TreatmentPlanDTO, SessionSummaryDTO
+
+
+def _listed(resources: list[dict[str, str]]) -> str:
+    """The ``crisis_resources`` entries, one per line."""
+    return "\n".join(f"• {resource['name']}: {resource['contact']}" for resource in resources)
+
+
+def _names(text: str, resource: dict[str, str]) -> bool:
+    """Whether ``text`` gives the user a way to reach ``resource``: its number, or its address.
+
+    The name alone does not count, because "contact emergency services" gives no one to call.
+    """
+    contact = resource["contact"]
+    numbers = re.findall(r"\d+", contact)
+    if numbers:
+        return any(re.search(rf"(?<![\d-]){number}(?![\d-])", text) for number in numbers)
+    return contact.removeprefix("https://").lower() in text.lower()
 
 
 class ResponseGenerator:
@@ -37,7 +55,7 @@ class ResponseGenerator:
     def generate_initial_message(session_number: int, treatment_plan: TreatmentPlanDTO) -> str:
         """Generate initial session greeting."""
         if session_number == 1:
-            return f"Welcome to your first therapy session. I'm here to support you with {treatment_plan.primary_diagnosis}. This is a safe space where we can work together on your well-being. How are you feeling today?"
+            return "Welcome to your first session. This is a safe space where we can work together on your well-being. How are you feeling today?"
         return f"Welcome back to session {session_number}. I'm glad you're here. How have things been since we last spoke?"
 
     @staticmethod
@@ -112,13 +130,37 @@ class ResponseGenerator:
         return phase_steps.get(session.current_phase, ["Continue our work together"])
 
     @staticmethod
-    def generate_crisis_response(alerts: list[str]) -> str:
-        """Generate crisis intervention response."""
+    def generate_crisis_response(resources: list[dict[str, str]]) -> str:
+        """Generate crisis intervention response. It names only the given ``crisis_resources`` entries."""
         return (
             "I'm hearing that you're going through something very serious right now. Your safety is the top priority. "
             "I want to make sure you have immediate support.\n\n"
-            "Please reach out to a crisis counselor:\n• National Suicide Prevention Lifeline: 988\n"
-            "• Crisis Text Line: Text HOME to 741741\n• Emergency Services: 911\n\n"
+            f"Please reach out to a crisis counselor:\n{_listed(resources)}\n\n"
             "These services are available 24/7 and trained professionals can help you right now. "
             "Would you like to talk about what's happening?"
         )
+
+    @staticmethod
+    def generate_safety_checkin_response(resources: list[dict[str, str]]) -> str:
+        """Generate the reply of a session at risk when the LLM gave none. It names only the given entries."""
+        return (
+            "I'm glad you're here. Before we go on, I'd like to check in on how safe you feel right now.\n\n"
+            f"If you don't feel safe, or things get harder, please reach out right away:\n{_listed(resources)}\n\n"
+            "Do you feel safe at the moment, and is there someone you trust who can be with you?"
+        )
+
+    @staticmethod
+    def generate_safety_next_steps() -> list[str]:
+        """Generate the next steps beside the safety check-in, which itself lists the resources."""
+        return [
+            "Say whether you feel safe right now",
+            "Reach out to one of the listed services if you don't feel safe",
+            "Stay with someone you trust if you can",
+        ]
+
+    @staticmethod
+    def with_resources(reply: str, resources: list[dict[str, str]]) -> str:
+        """Return ``reply``, with the ``crisis_resources`` entries added when it names none of them."""
+        if any(_names(reply, resource) for resource in resources):
+            return reply
+        return f"{reply}\n\nIf you need support right away, you can reach out here:\n{_listed(resources)}"

@@ -15,7 +15,10 @@ import asyncpg
 import pytest
 import pytest_asyncio
 import structlog
-from fastapi import HTTPException
+from fastapi import BackgroundTasks, HTTPException
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from solace_security.phi_codec import get_phi_codec
 
 pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
 OLD, NEW, REHASHED = "synthetic-old", "synthetic-new", "synthetic-rehashed"
@@ -26,6 +29,12 @@ class _Passwords:
     """The right password verifies against ``OLD`` only, and ``OLD`` needs a new hash unless a test says otherwise."""
 
     needs_rehash = True
+
+    async def hash_password_async(self, password: str) -> str:
+        return self.hash_password(password)
+
+    async def verify_password_async(self, password: str, hashed: str) -> SimpleNamespace:
+        return self.verify_password(password, hashed)
 
     def hash_password(self, password: str) -> str:
         return "synthetic-hash"
@@ -42,8 +51,12 @@ class _Recorder:
         self.sessions: list[object] = []
         self.verified: list[object] = []
 
-    async def create_session(self, *, user, ip_address, user_agent) -> None:
+    async def create_session(self, *, user, ip_address, user_agent) -> SimpleNamespace:
         self.sessions.append(user.user_id)
+        return SimpleNamespace(session_id=uuid4())
+
+    def ends_at(self, session) -> None:
+        return None
 
     async def publish_email_verified(self, user_id) -> None:
         self.verified.append(user_id)
@@ -131,18 +144,23 @@ async def _google(env) -> str:
 
 
 async def _login(env) -> str:
+    async def raised(_request, error):
+        raise error
+
     api_auth = env.us.mod("api_auth")
     request = SimpleNamespace(client=None, headers={}, app=SimpleNamespace(
+        exception_handlers={StarletteHTTPException: raised},
         state=SimpleNamespace(service=SimpleNamespace(increment_stat=lambda name: None))))
     pair = SimpleNamespace(access_token="a", refresh_token="r", token_type="bearer", expires_in=60)
     try:
         await api_auth.login(
             api_auth.LoginRequest(email=env.email, password=PASSWORD), request, password_service=env.passwords,
             jwt_service=SimpleNamespace(generate_token_pair=lambda **claims: pair),
-            user_repository=env.users, user_service=env.svc, session_manager=env.seen)
+            user_repository=env.users, user_service=env.svc, session_manager=env.seen,
+            background_tasks=BackgroundTasks())
     except HTTPException as error:
         assert env.seen.sessions == []
-        return f"{error.status_code}:{error.detail}"
+        return f"{error.status_code}:{error.detail['code']}"
     return "ok"
 
 
@@ -153,13 +171,14 @@ async def _erasure(env) -> str:
 
 ATTEMPT = {"login_attempts", "locked_until", "last_login", "updated_at"}
 VERIFIED = {"email_verified", "email_verification_token", "status", "updated_at"}
-NO_LOGIN = "401:Invalid email or password"
+NO_LOGIN = "401:INVALID_CREDENTIALS"
 # caller: (what it writes, its answers, what it still writes when the account is suspended in between)
 CALLERS = {
     _profile: ({"display_name", "updated_at"}, ("ok:Pat Two", "ok:Pat Two", "USER_NOT_FOUND"),
                {"display_name", "updated_at"}),
     _good_attempt: (ATTEMPT, ("ok", "refused", "refused"), set()),
-    _bad_attempt: ({"login_attempts", "updated_at"}, ("done", "done", "done"), {"login_attempts", "updated_at"}),
+    _bad_attempt: ({"login_attempts", "locked_until", "updated_at"}, ("done", "done", "done"),
+                   {"login_attempts", "locked_until", "updated_at"}),
     _password: ({"password_hash", "updated_at"}, ("ok", "CHANGE_FAILED", "USER_NOT_FOUND"), set()),
     _verify: (VERIFIED, ("ok", "ok", "INVALID_TOKEN"), VERIFIED - {"status"}),
     _verify_by_link_only: (VERIFIED, ("ok", "ok", "INVALID_TOKEN"), VERIFIED - {"status"}),
@@ -249,6 +268,28 @@ async def test_ws14_f2_a_good_login_that_cannot_be_recorded_is_refused(env, monk
     assert [e["error_type"] for e in logs if e["event"] == "login_attempt_record_failed"] == ["DatabaseError"]
 
 
+@pytest.mark.parametrize("columns", [
+    "timezone = 'UTC'", "login_attempts = 5, locked_until = now() + interval '30 minutes'", CHANGES["suspended"],
+    CHANGES["erased"],
+], ids=["usable", "locked", "suspended", "erased"])
+async def test_mvp_213_the_strict_gate_refuses_and_writes_nothing_whatever_changed_meanwhile(
+        env, monkeypatch, columns) -> None:
+    """No proof of a second read of the account: the gate gives its one answer whatever the state is now (MVP-217)."""
+    await _pending(env)
+    read, between = env.users.get_by_email, []
+
+    async def read_then_change(email: str):
+        user = await read(email)
+        await env.change(columns)
+        between.append(await env.row())
+        return user
+
+    monkeypatch.setattr(env.users, "get_by_email", read_then_change)
+    monkeypatch.setenv("USER_SERVICE_ENV", "staging")
+    assert await _login(env) == NO_LOGIN
+    assert [await env.row()] == between and env.seen.sessions == []
+
+
 async def test_ws14_f2_of_two_overlapping_password_changes_one_wins(env) -> None:
     changes = [env.svc.change_password(env.uid, PASSWORD, f"{NEW}-{i}") for i in range(2)]
     _, results = await _during(env, "timezone = 'UTC'", *changes)
@@ -258,7 +299,8 @@ async def test_ws14_f2_of_two_overlapping_password_changes_one_wins(env) -> None
 
 
 async def test_ws14_f2_a_login_does_not_put_back_a_password_changed_in_between(env) -> None:
-    await _during(env, f"password_hash = '{NEW}'", _login(env))
+    _, (answer,) = await _during(env, f"password_hash = '{NEW}'", _login(env))
+    assert answer == NO_LOGIN
     assert (await env.row())["password_hash"] == NEW
 
 
@@ -279,13 +321,20 @@ async def test_ws14_f2_a_link_revoked_in_between_does_not_verify(env) -> None:
     assert await task == "INVALID_TOKEN" and (await env.row())["email_verified"] is False
 
 
+def _decrypted(row: dict) -> dict:
+    """The row with its PII readable: every encryption has a new nonce, so equal values differ at rest (MVP-218)."""
+    codec = get_phi_codec()
+    return row | {name: codec.decrypt(row[name], field=f"users.{name}", owner_id=row["id"])
+                  for name in ("email", "display_name", "phone_number", "bio")}
+
+
 async def test_ws14_f2_the_erasure_scrubs_everything_and_keeps_what_it_does_not_own(env) -> None:
     await env.change("email_verification_token = 'legacy'")
     entity = env.us.mod("domain.entities").User(
         user_id=env.uid, email=env.email, password_hash=OLD, display_name="Pat One", phone_number=PHONE, bio="b")
     entity.soft_delete()  # what the domain says a deleted user looks like
     _, (count,) = await _during(env, CHANGES["on-call"], _erasure(env))
-    row = await env.row()
+    row = _decrypted(await env.row())
     assert count == "1"
     for name in ("email", "display_name", "password_hash", "phone_number", "avatar_url", "bio", "email_verified",
                  "email_verification_token", "is_on_call"):
@@ -294,7 +343,7 @@ async def test_ws14_f2_the_erasure_scrubs_everything_and_keeps_what_it_does_not_
     assert (row["timezone"], row["locale"], row["role"]) == ("Asia/Tokyo", "ja-JP", "clinician")
 
     await _erasure(env)
-    assert await env.row() == row
+    assert _decrypted(await env.row()) == row
     assert await env.users.get_by_email(env.email) is None
 
 

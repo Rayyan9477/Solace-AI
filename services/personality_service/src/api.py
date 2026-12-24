@@ -15,6 +15,7 @@ from .schemas import (
     GetProfileResponse, UpdateProfileRequest, UpdateProfileResponse,
     ErrorResponse, ErrorDetail,
 )
+from .domain.errors import ProfilePersistenceError
 from .domain.service import PersonalityOrchestrator
 
 from solace_infrastructure.gdpr import ErasureIncomplete
@@ -43,6 +44,14 @@ def get_orchestrator(request: Request) -> PersonalityOrchestrator:
 
 
 OrchestratorDep = Annotated[PersonalityOrchestrator, Depends(get_orchestrator)]
+
+
+def _store_unavailable() -> HTTPException:
+    """The answer to a ProfilePersistenceError, which the domain service has already logged."""
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Personality store unavailable",
+    )
 
 
 @router.post(
@@ -75,10 +84,12 @@ async def detect_personality(
         response = await orchestrator.detect_personality(request)
         return response
     except ValueError as e:
-        logger.warning("personality_detection_validation_error", error=str(e))
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+        logger.warning("personality_detection_validation_error", error_type=type(e).__name__)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid request")
+    except ProfilePersistenceError:
+        raise _store_unavailable() from None
     except Exception as e:
-        logger.error("personality_detection_failed", error=str(e))
+        logger.error("personality_detection_failed", error_type=type(e).__name__)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Personality detection failed")
     finally:
         reset_current_user_id(token)
@@ -109,8 +120,10 @@ async def get_style(
     try:
         response = await orchestrator.get_style(request)
         return response
+    except ProfilePersistenceError:
+        raise _store_unavailable() from None
     except Exception as e:
-        logger.error("style_retrieval_failed", error=str(e))
+        logger.error("style_retrieval_failed", error_type=type(e).__name__)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Style retrieval failed")
     finally:
         reset_current_user_id(token)
@@ -141,10 +154,12 @@ async def adapt_response(
         response = await orchestrator.adapt_response(request)
         return response
     except ValueError as e:
-        logger.warning("adapt_validation_error", error=str(e))
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+        logger.warning("adapt_validation_error", error_type=type(e).__name__)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid request")
+    except ProfilePersistenceError:
+        raise _store_unavailable() from None
     except Exception as e:
-        logger.error("adapt_failed", error=str(e))
+        logger.error("adapt_failed", error_type=type(e).__name__)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Response adaptation failed")
     finally:
         reset_current_user_id(token)
@@ -174,7 +189,10 @@ async def get_profile(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Cannot access another user's profile",
         )
-    profile = await orchestrator.get_profile(user_id)
+    try:
+        profile = await orchestrator.get_profile(user_id)
+    except ProfilePersistenceError:
+        raise _store_unavailable() from None
     if profile is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -207,15 +225,21 @@ async def update_profile(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Cannot update another user's profile",
         )
-    current_profile = await orchestrator.get_profile(request.user_id)
-    previous_version = current_profile.version if current_profile else 0
-    # B-3: honor the submitted OCEAN scores directly instead of synthesizing a
-    # placeholder text (which fell below min_text_length and dragged toward 0.5).
-    updated_profile = await orchestrator.update_profile_from_scores(
-        request.user_id, request.ocean_scores, request.source
-    )
-    if updated_profile is None:
-        updated_profile = await orchestrator.get_profile(request.user_id)
+    try:
+        current_profile = await orchestrator.get_profile(request.user_id)
+        previous_version = current_profile.version if current_profile else 0
+        # B-3: honor the submitted OCEAN scores directly instead of synthesizing a
+        # placeholder text (which fell below min_text_length and dragged toward 0.5).
+        updated_profile = await orchestrator.update_profile_from_scores(
+            request.user_id, request.ocean_scores, request.source
+        )
+        if updated_profile is None:
+            updated_profile = await orchestrator.get_profile(request.user_id)
+    except ValueError as e:
+        logger.warning("profile_update_validation_error", error_type=type(e).__name__)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid request") from None
+    except ProfilePersistenceError:
+        raise _store_unavailable() from None
     changed_traits = []
     if current_profile and updated_profile:
         for trait in updated_profile.dominant_traits:
@@ -264,7 +288,12 @@ async def delete_user_data(
         await orchestrator.delete_user_data(user_id)
     except ErasureIncomplete as e:
         # Fail loud: a partial erasure is never reported as success.
-        logger.error("user_data_erasure_incomplete", user_id=str(user_id), failed=e.failed)
+        logger.error(
+            "user_data_erasure_incomplete",
+            user_id=str(user_id),
+            failed_stores=sorted(e.failed),
+            error_type=type(e).__name__,
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="User data erasure incomplete",

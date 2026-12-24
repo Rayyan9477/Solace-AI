@@ -80,9 +80,14 @@ def build_memory_service(runtime: ServiceRuntime, settings: MemoryServiceAppSett
     """Compose the memory service from the runtime's clients (the only composition seam).
 
     Redis comes from ``runtime.redis`` (the runtime closes it). Weaviate is built only when
-    ``WEAVIATE_ENABLED=true`` (D-04). Postgres persistence is built only when the runtime has a
-    Postgres pool.
+    ``WEAVIATE_ENABLED=true`` (D-04). Postgres persistence needs both the runtime's pool and its PHI
+    codec: without them a strict service refuses to start, and any other keeps memory in process.
     """
+    unavailable = [name for name, part in (("postgres", runtime.pg_pool), ("phi_codec", runtime.phi_codec))
+                   if part is None]
+    if unavailable and (is_strict_environment(settings.environment) or is_strict_environment()):
+        raise StartupDependencyError(unavailable[0], "memory-service requires Postgres and the PHI codec")
+
     from .domain.consolidation import ConsolidationPipeline, ConsolidationSettings
     from .domain.context_assembler import ContextAssembler, ContextAssemblerSettings
     from .domain.decay_manager import DecayManager
@@ -99,7 +104,7 @@ def build_memory_service(runtime: ServiceRuntime, settings: MemoryServiceAppSett
     redis_cache = None
     if runtime.redis is not None:
         from .infrastructure.redis_cache import RedisCache, RedisSettings
-        redis_cache = RedisCache(RedisSettings(), client=runtime.redis)
+        redis_cache = RedisCache(RedisSettings(), client=runtime.redis, codec=runtime.phi_codec)
 
     weaviate_repo = None
     from .infrastructure.weaviate_repo import WeaviateRepository, WeaviateSettings
@@ -111,10 +116,12 @@ def build_memory_service(runtime: ServiceRuntime, settings: MemoryServiceAppSett
         logger.info("weaviate_disabled", hint="keyword/BM25 retrieval only (D-04)")
 
     postgres_repo = None
-    if runtime.pg_pool is not None:
+    if not unavailable:
         from .infrastructure.postgres_repo import PostgresRepository
-        postgres_repo = PostgresRepository()
+        postgres_repo = PostgresRepository(codec=runtime.phi_codec)
         logger.info("postgres_repository_created")
+    else:
+        logger.warning("memory_persistence_disabled", missing=unavailable)
 
     return MemoryService(
         settings=MemoryServiceSettings(),

@@ -31,12 +31,12 @@ from services.memory_service.src.infrastructure.rag_pipeline import (
 class TestPostgresRepository:
     """Tests for PostgreSQL repository."""
 
-    def test_repository_initialization(self) -> None:
-        repo = PostgresRepository()
+    def test_repository_initialization(self, fake_codec) -> None:
+        repo = PostgresRepository(codec=fake_codec)
         assert repo._stats["inserts"] == 0
 
-    def test_statistics_tracking(self) -> None:
-        repo = PostgresRepository()
+    def test_statistics_tracking(self, fake_codec) -> None:
+        repo = PostgresRepository(codec=fake_codec)
         stats = repo.get_statistics()
         assert "inserts" in stats
         assert "queries" in stats

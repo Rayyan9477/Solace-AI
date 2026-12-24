@@ -267,6 +267,15 @@ class SessionManager:
         current = session.current_phase
         criteria_met = []
 
+        # A crisis closes the session from any phase: no phase criteria may stop it.
+        if session.current_risk in [RiskLevel.HIGH, RiskLevel.CRITICAL]:
+            if target_phase == SessionPhase.CLOSING:
+                return {
+                    "allowed": True,
+                    "criteria_met": ["crisis_override"],
+                    "reason": "crisis_escalation",
+                }
+
         if current == SessionPhase.PRE_SESSION and target_phase == SessionPhase.OPENING:
             criteria_met.append("session_initialized")
             return {"allowed": True, "criteria_met": criteria_met}
@@ -324,14 +333,6 @@ class SessionManager:
                 "reason": "insufficient_closing_criteria",
                 "criteria_met": criteria_met,
             }
-
-        if session.current_risk in [RiskLevel.HIGH, RiskLevel.CRITICAL]:
-            if target_phase == SessionPhase.CLOSING:
-                return {
-                    "allowed": True,
-                    "criteria_met": ["crisis_override"],
-                    "reason": "crisis_escalation",
-                }
 
         if self._settings.enable_flexible_transitions:
             # Only allow forward transitions even in flexible mode

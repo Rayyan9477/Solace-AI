@@ -88,7 +88,7 @@ class TraitScoreDTO(BaseModel):
     value: float = Field(ge=0.0, le=1.0)
     confidence_lower: float = Field(ge=0.0, le=1.0)
     confidence_upper: float = Field(ge=0.0, le=1.0)
-    sample_count: int = Field(ge=0, default=1)
+    sample_count: int = Field(ge=1, default=1)
     evidence_markers: list[str] = Field(default_factory=list)
 
     @field_validator("confidence_upper")
@@ -170,7 +170,7 @@ class DetectPersonalityRequest(BaseModel):
     text: str = Field(min_length=10, max_length=10000)
     session_id: UUID | None = None
     include_evidence: bool = Field(default=False)
-    sources: list[AssessmentSource] = Field(default_factory=lambda: [AssessmentSource.ENSEMBLE])
+    sources: list[AssessmentSource] = Field(default_factory=lambda: [AssessmentSource.ENSEMBLE], min_length=1)
 
 
 class DetectPersonalityResponse(BaseModel):

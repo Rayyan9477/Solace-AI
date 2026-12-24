@@ -7,6 +7,7 @@ middleware, ``/live`` ``/ready`` ``/health`` ``/metrics`` and the Postgres and R
 from ``solace_infrastructure.runtime``. This module composes the therapy service on top of them.
 """
 from __future__ import annotations
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from fastapi import FastAPI
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from solace_clinical import screen_text
 from solace_infrastructure.runtime import (
     ServiceRuntime,
     ServiceRuntimeSpec,
@@ -102,7 +104,7 @@ async def build_therapy_components(
     """Compose the therapy service from the runtime's clients and register its checks and stops.
 
     The session store is built on ``runtime.redis`` and never owns a connection: the runtime
-    closes Redis. In a strict environment a missing Redis client or erasure wiring is fatal.
+    closes Redis. In a strict environment a missing Redis client, event plane or erasure wiring is fatal.
     """
     from .domain.homework import HomeworkManager, HomeworkManagerSettings
     from .domain.progress import ProgressTracker, ProgressTrackerSettings
@@ -122,9 +124,21 @@ async def build_therapy_components(
             "redis", "therapy session store requires REDIS_URL in strict environments"
         )
 
+    # The runtime refuses this already; a crisis page must not depend on one lock.
+    if runtime.event_plane is None and (strict or is_strict_environment()):
+        raise StartupDependencyError(
+            "events", "therapy crisis events require the event plane in strict environments"
+        )
+
+    # Load the crisis lexicon now: the first message must not wait for it, and a broken lexicon stops
+    # the boot (LexiconError). In a thread, because it takes seconds and the event plane is running.
+    await asyncio.to_thread(screen_text, "warm up")
+
     llm_client = UnifiedLLMClient(LLMClientSettings(service_environment=settings.environment))
     await llm_client.initialize()
     runtime.register_shutdown("therapy_llm_client", llm_client.shutdown)
+    # Not critical: without the LLM every turn still gets a template reply (D-04), and /ready shows it.
+    runtime.register_readiness_check("llm", llm_client.readiness, critical=False)
     event_bus = EventBus()
 
     context_assembler = None
@@ -137,7 +151,7 @@ async def build_therapy_components(
         logger.warning("context_assembler_init_failed", error=str(e))
 
     # MVP-191: strict raises instead of falling back to in-memory repositories.
-    unit_of_work = create_unit_of_work(environment=settings.environment)
+    unit_of_work = create_unit_of_work(environment=settings.environment, codec=runtime.phi_codec)
     memory_not_ready = (
         unit_of_work.backend == "memory" and settings.environment.strip().lower() != "test"
     )
@@ -182,6 +196,7 @@ async def build_therapy_components(
         # REV-16: durable live-session store; None when Redis is unavailable outside strict
         # (the orchestrator then keeps sessions in memory and /ready reports not ready).
         session_store=session_store,
+        crisis_publisher=runtime.event_plane.publish if runtime.event_plane is not None else None,
     )
     await orchestrator.initialize()
     runtime.register_shutdown("therapy_orchestrator", orchestrator.shutdown)

@@ -1,18 +1,58 @@
-"""Shared fixtures for memory-service tests (WS-17.2).
+"""Shared fixtures for memory-service tests (WS-17.2, WS-17.4, WS-17.5).
 
 ``recording_cpm`` replaces the shared ConnectionPoolManager's ``acquire`` /
 ``transaction`` / ``close_pool`` / ``close_all_pools`` with recorders, so the
 repository can be exercised without a real Postgres.
+
+``memory_service_inmem`` is a real ``MemoryService`` with no stores, and ``memory_api`` serves
+it over HTTP to a chosen principal.
+
+``fake_codec`` stands in for the PHI codec: reversible, and bound to field and owner like the real one.
 """
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+import base64
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
+from uuid import UUID
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
+from services.memory_service.src.api import router
+from services.memory_service.src.domain.models import MemoryServiceSettings
+from services.memory_service.src.domain.service import MemoryService
 from solace_infrastructure.database.connection_manager import ConnectionPoolManager
+from solace_security.auth import TokenType
+from solace_security.middleware import AuthenticatedUser, get_current_user
+
+
+class FakeCodec:
+    """A ``FieldCodec`` without cryptography; ``decrypt`` refuses another field or owner."""
+
+    active_key_id = "fake-k1"
+    _prefix = f"enc:v1:{active_key_id}:"
+
+    def encrypt(self, value: str | None, *, field: str, owner_id: str | UUID) -> str | None:
+        if value is None:
+            return None
+        return self._prefix + base64.urlsafe_b64encode(f"{field}|{owner_id}|{value}".encode()).decode()
+
+    def decrypt(self, value: str | None, *, field: str, owner_id: str | UUID) -> str | None:
+        if value is None:
+            return None
+        sealed = base64.urlsafe_b64decode(value.removeprefix(self._prefix)).decode()
+        bound_field, bound_owner, plaintext = sealed.split("|", 2)
+        if (bound_field, bound_owner) != (field, str(owner_id)):
+            raise ValueError("AAD mismatch")
+        return plaintext
+
+
+@pytest.fixture
+def fake_codec() -> FakeCodec:
+    return FakeCodec()
 
 
 class RecordingConnection:
@@ -76,3 +116,25 @@ def recording_cpm(monkeypatch: pytest.MonkeyPatch) -> RecordingPoolManager:
     monkeypatch.setattr(ConnectionPoolManager, "close_pool", _close_pool)
     monkeypatch.setattr(ConnectionPoolManager, "close_all_pools", _close_all_pools)
     return recorder
+
+
+@pytest.fixture
+def memory_service_inmem() -> MemoryService:
+    """A real memory service with no stores, automatic consolidation or decay."""
+    return MemoryService(MemoryServiceSettings(enable_auto_consolidation=False, enable_decay=False))
+
+
+@pytest.fixture
+def memory_api(memory_service_inmem: MemoryService) -> Callable[..., TestClient]:
+    """``memory_api(user_id, roles=None)``: a client whose requests come from that user."""
+
+    def _client(user_id: str, roles: list[str] | None = None) -> TestClient:
+        app = FastAPI()
+        app.include_router(router, prefix="/api/v1/memory")
+        app.state.memory_service = memory_service_inmem
+        app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+            user_id=user_id, token_type=TokenType.ACCESS, roles=roles or ["user"]
+        )
+        return TestClient(app)
+
+    return _client

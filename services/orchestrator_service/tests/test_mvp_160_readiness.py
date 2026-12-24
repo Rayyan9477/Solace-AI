@@ -260,6 +260,21 @@ async def test_mvp_160_the_lifespan_registers_the_checks_and_closes_the_probe_cl
     assert clients and all(client.is_closed for client in clients)
 
 
+async def test_mvp_070_a_strict_service_without_a_pool_does_not_start(composed, monkeypatch):
+    """Without the table nobody can say whose thread it is."""
+    composed.runtime.spec = ServiceRuntimeSpec(service_name="orchestrator-service", environment="production")
+    handle = SimpleNamespace(get_compiled_graph=lambda: None, get_checkpointer=lambda: None)
+
+    async def from_runtime(runtime):
+        return handle  # it refuses this start as well, for its own reasons
+
+    monkeypatch.setattr(composed.main.OrchestratorGraphBuilder, "from_runtime", from_runtime)
+    with pytest.raises(StartupDependencyError) as refused:
+        async with composed.main.lifespan(composed.app):
+            pytest.fail("the service must not start")
+    assert refused.value.component == "thread_registry"
+
+
 async def test_mvp_160_the_graph_is_built_after_the_llm_is_configured(composed, monkeypatch):
     """The builder keeps the supervisor's client at build time: built first, it never asks the LLM about a crisis."""
     from services.orchestrator_service.src.langgraph.supervisor import get_supervisor_llm_client

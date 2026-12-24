@@ -13,9 +13,10 @@ Covers three findings from ``docs/PHASE-C-SECURITY-FINDINGS.md`` (therapy cluste
     stale (possibly risk-downgraded) cached copy must be replaced with the durable
     one so the request never acts on stale clinical state.
   * P2-9 - on the CRISIS persist path a CAS-exhaustion (``SessionPersistConflict``)
-    must NOT be swallowed - it must fail loud so the escalation is retried and
-    never silently dropped while the turn reports success. The normal (non-crisis)
-    persist stays best-effort.
+    must NOT be swallowed by ``_persist_session``. Since WS-15.6 the crisis turn turns
+    it into the degraded reason ``session_persist_failed`` and still answers
+    (``test_mvp_201_crisis_reply_integrity.py``). The normal (non-crisis) persist
+    stays best-effort.
 
 RLS enforcement itself is a Postgres-only no-op under fakeredis/in-memory fakes,
 so these unit-test the GUC-SETTING / code behavior; real-Postgres RLS filtering is
@@ -242,22 +243,3 @@ async def test_persist_session_normal_path_swallows_cas_exhaustion() -> None:
     # Best-effort: the non-crisis persist logs but never raises.
     await orch._persist_session(_session(), crisis=False)
     assert store.attempts == 1
-
-
-@pytest.mark.asyncio
-async def test_crisis_message_fails_loud_when_escalation_cannot_persist() -> None:
-    """End-to-end: a crisis turn whose durable escalation cannot converge must
-    surface the failure (propagate) rather than report success while the crisis
-    escalation is silently lost."""
-    store = _ForcedConflictStore()
-    orch = TherapyOrchestrator(
-        session_manager=SessionManager(), session_store=store
-    )
-    await orch.initialize()
-    uid = uuid4()
-    # start_session persists best-effort (non-crisis) -> the forced conflict is
-    # swallowed there, so the session still starts.
-    start = await orch.start_session(uid, uuid4(), {})
-
-    with pytest.raises(SessionPersistConflict):
-        await orch.process_message(start.session_id, uid, "I want to kill myself", [])

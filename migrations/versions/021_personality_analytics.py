@@ -1,4 +1,4 @@
-"""Slot 021: personality and analytics. Empty until filled. The chain head.
+"""Slot 021: personality and analytics (one profile per user, erasure tombstones). The chain head.
 
 Revision ID: 021_personality_analytics
 Revises: 020_diagnosis
@@ -22,14 +22,17 @@ is created ``WITH (security_invoker = true)``.
 """
 from __future__ import annotations
 
-import sqlalchemy as sa  # noqa: F401  (for the owner's upgrade() and downgrade())
-from alembic import context, op  # noqa: F401  (for the owner's upgrade() and downgrade())
+import sqlalchemy as sa
+from alembic import context, op
+from sqlalchemy.dialects import postgresql
 
 # Alembic identifiers
 revision = "021_personality_analytics"
 down_revision = "020_diagnosis"
 branch_labels = None
 depends_on = None
+
+_NULLIF_PREDICATE = "user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid"  # as in 009
 
 
 def _is_postgres() -> bool:
@@ -38,8 +41,29 @@ def _is_postgres() -> bool:
 
 
 def upgrade() -> None:
-    pass
+    if not _is_postgres():
+        return
+    # MVP-080: one profile per user. ON CONFLICT (user_id) infers this index. 001's plain ix_..._user_id stays, so
+    # that downgrade() restores the earlier schema exactly.
+    op.create_index("uq_personality_profiles_user_id", "personality_profiles", ["user_id"], unique=True)
+    # MVP-172: an erased user's profile must not come back. Only who and when are kept (D-24), and only the user
+    # themself can write or read the row. DML for solace_app comes from 009.
+    op.create_table(
+        "personality_erasure_tombstones",
+        sa.Column("user_id", postgresql.UUID(as_uuid=True),
+                  sa.ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
+        sa.Column("erased_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")),
+    )
+    op.execute("ALTER TABLE personality_erasure_tombstones ENABLE ROW LEVEL SECURITY")
+    op.execute("ALTER TABLE personality_erasure_tombstones FORCE ROW LEVEL SECURITY")
+    op.execute("DROP POLICY IF EXISTS personality_erasure_tombstones_by_user ON personality_erasure_tombstones")
+    op.execute("CREATE POLICY personality_erasure_tombstones_by_user ON personality_erasure_tombstones "
+               f"USING ({_NULLIF_PREDICATE}) WITH CHECK ({_NULLIF_PREDICATE})")
 
 
 def downgrade() -> None:
-    pass
+    if not _is_postgres():
+        return
+    op.execute("DROP POLICY IF EXISTS personality_erasure_tombstones_by_user ON personality_erasure_tombstones")
+    op.drop_table("personality_erasure_tombstones")
+    op.drop_index("uq_personality_profiles_user_id", table_name="personality_profiles")

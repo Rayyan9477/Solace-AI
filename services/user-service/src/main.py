@@ -39,10 +39,9 @@ from .api import router as api_router
 from .api_auth import auth_router
 from .internal_api import internal_router
 from .identity_wiring import _is_strict, start_identity, stop_identity
-from .infrastructure.jwt_service import JWTService
+from .infrastructure.jwt_service import JWTService, TokenBlacklist
 from .infrastructure.password_service import PasswordService
 from .infrastructure.token_service import TokenService, create_token_service
-from .infrastructure.encryption_service import EncryptionService, create_encryption_service
 from .infrastructure.postgres_repository import PostgresAccountTokenRepository
 from .infrastructure.repository import (
     RepositoryFactory,
@@ -53,7 +52,7 @@ from .infrastructure.repository import (
     reset_repositories,
 )
 from .domain.service import ServiceIntegrationSettings, UserService
-from .auth import SessionManager, AuthenticationService
+from .auth import AuthenticationService, RefreshRotationStore, SessionManager, SessionRevoker
 
 logger = structlog.get_logger(__name__)
 
@@ -91,9 +90,9 @@ class ServiceState:
 
         # Infrastructure Layer
         self.jwt_service: JWTService | None = None
+        self.token_blacklist: TokenBlacklist | None = None
         self.password_service: PasswordService | None = None
         self.token_service: TokenService | None = None
-        self.encryption_service: EncryptionService | None = None
 
         # Repository Layer
         self.repository_factory: RepositoryFactory | None = None
@@ -106,6 +105,8 @@ class ServiceState:
 
         # Application Services
         self.session_manager: SessionManager | None = None
+        self.session_revoker: SessionRevoker | None = None
+        self.rotation_store: RefreshRotationStore | None = None
         self.auth_service: AuthenticationService | None = None
 
         # OAuth (REV-22) — inert unless Google OAuth is configured. When
@@ -180,7 +181,7 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
         StartupDependencyError: in a strict environment when ``runtime.redis`` is None or
             ``USER_SERVICE_FRONTEND_URL`` is a local address or not https.
         ValueError: when ``USER_EMAIL_ALLOW_SPECIAL_USE_TLDS`` names a non-special-use TLD.
-        RuntimeError: when ``FERNET_TOKEN_KEY`` or ``FERNET_FIELD_KEY`` is unset.
+        RuntimeError: when ``FERNET_TOKEN_KEY`` is unset.
     """
     global _state
 
@@ -209,31 +210,20 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
     except ValueError as exc:
         raise StartupDependencyError("verification_links", str(exc)) from None
 
-    # REV-12: PHI-encryption exemption (documented). This service persists no
-    # ClinicalBase entities — its User/Preferences/Consent models are its own and
-    # its sensitive fields are protected by the dedicated Fernet EncryptionService
-    # below. The global configure_phi_encryption() only affects ClinicalBase, so
-    # it is intentionally NOT configured here (least privilege: no PHI master key).
-    # Enforced by tests/integration/test_phi_encryption_activation.py.
-
     # --- 2. Infrastructure Layer ---
 
-    # Load Fernet keys from environment (MUST be set — keys are persistent across restarts)
+    # The token service's Fernet key MUST be set: it is persistent across restarts. User PII does not use it:
+    # the repositories encrypt it with the PHI codec, which the runtime has already loaded (handles_phi, MVP-218).
     token_encryption_key = os.environ.get("FERNET_TOKEN_KEY")
-    field_encryption_key = os.environ.get("FERNET_FIELD_KEY")
-    if not token_encryption_key or not field_encryption_key:
+    if not token_encryption_key:
         raise RuntimeError(
-            "FERNET_TOKEN_KEY and FERNET_FIELD_KEY environment variables must be set. "
+            "FERNET_TOKEN_KEY environment variable must be set. "
             "Generate with: python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'"
         )
 
     token_service = create_token_service(
         encryption_key=token_encryption_key.encode(),
         email_verification_expire_hours=settings.verification_token_expiry_hours,
-    )
-
-    encryption_service = create_encryption_service(
-        encryption_key=field_encryption_key.encode(),
     )
 
     # --- 3. Repository Layer ---
@@ -260,7 +250,6 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
 
     # --- Store in App State ---
     state.token_service = token_service
-    state.encryption_service = encryption_service
     state.repository_factory = repository_factory
     state.user_repository = user_repository
     state.preferences_repository = preferences_repository

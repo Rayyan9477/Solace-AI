@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-11.8-report.md b/docs/mvp/exec-state/reports/WS-11.8-report.md
 new file mode 100644
-index 0000000..a84b920
+index 0000000..665ed06
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-11.8-report.md
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,117 @@
 +# WS-11.8: pooled agent transport, time limits, correlation ids
 +
 +Covers MVP-159, MVP-162, MVP-293, MVP-356. Trees `WS-11.8:base` (`a02379be`) and `WS-11.8:head` in `snapshots.log`. No git writes. **Held patch.**
@@ -49,11 +49,28 @@ index 0000000..a84b920
 +- `[True, True, True] == [False, False, True]`: three probes at once;
 +- `KeyError: 'degraded'`, `KeyError: 'turn_id'`, `'req-handshake' not in {'req-handshake'}`; the others miss the new names.
 +
-+MUTANTS_HERE
++**26 mutants** on a `cp -r` copy (removed), run on the three new files: all killed.
 +
 +## GREEN and regression
 +
-+SUITES_HERE
++| Suite | Result |
++| --- | --- |
++| the three new files | 77 passed (part of the next row) |
++| `services/orchestrator_service/tests`, in 3 parts | 7654 passed, 17 failed (below), no xfail any more |
++| `tests/integration` | 405 passed |
++| `tests/alignment`, `tests/contracts`, `test_service_conformance.py`, `test_import_roots.py`, `test_mvp_038_lint_gate.py` | 65 passed |
++| `tests/realinfra/orchestrator-edge-contracts`, real infrastructure required | 21 passed, 3 failed: `test_mvp_160_ready_and_refused_chat.py` (below) |
++| `services/diagnosis_service/tests`: `-k longest_turn` of the changed file only | 1 failed (Concerns); the rest of that suite was not run on this tree |
++
++**The 17 failures** depend on time; the load was 15 to 23 on 4 cores. On a copy of the base commit 16 of the same 17 failed in one run. In later runs 10 of them passed here. These 7
++never did, and all 7 failed on the base too: `test_mvp_161_guard_different_threads_still_run_concurrently`, two in `test_mvp_160_refused_chat_message.py` (`a_flood_of_long_messages...`,
++`refused_callers_cannot_keep...`), four in `test_mvp_297_rest_chat_contract.py` (`never_holds_the_event_loop[one_message, batch]`, `tiny_messages...`,
++`a_high_message_does_not_wait_long...[30.0-CRITICAL]`). Run them again on a quiet machine.
++
++**The 3 real-infra failures** are the known ones (WS-11.7 report): the real process does not start and stop within its limit while the lexicon loads. One of them was run on the base
++and fails there with the same `TimeoutError`; the other two were not.
++
++`test_mvp_073_the_service_does_not_start_with_a_bad_timeout[10]` is green now.
 +
 +A probe against a real uvicorn on this machine: three calls over one connection, no cookie sent back, a timeout after 1.01 s, no failure of a call after 4.9 to 5.05 s of idling.
 +
@@ -95,12 +112,13 @@ index 0000000..a84b920
 +
 +- **`test_ws16_f2_shared_screen.py::test_the_longest_turn_ends_before_the_orchestrators_clients_give_up` is red.** It asks for `TURN_LIMIT_SECONDS <= limit - 1`. It was green
 +  only because the orchestrator's clients still waited 15 s. With the 8 s of IF-11 the diagnosis service's 7.5 s leave 0.5 s. I did not touch the assertion or the diagnosis source. Either
-+  `TURN_LIMIT_SECONDS = 7.0` in `services/diagnosis_service/src/domain/service.py` (DIAG_HERE), or a ruling that 0.5 s is enough, as WS-16.3 ruling 6 has it.
++  `TURN_LIMIT_SECONDS = 7.0` in `services/diagnosis_service/src/domain/service.py` (tried in a copy: that test, its file and `test_mvp_046_lexicon_risk_screen.py` pass, 1760 cases), or a ruling that 0.5 s is enough, as WS-16.3 ruling 6 has it.
 +- A flapping provider is skipped for 30 s for every user, with its risk detection (accepted in W2-readiness). The orchestrator's own screen and `/check` do not depend on it.
 +- The provider answers 422 or 403 to most of these calls until WS-11.9 to 11.12 land (WS-11.2 report), so users still read the canned replies.
 +
 +## Not verified
 +
++- No start of the real `main.py` process with this change: the three tests that do it did not get that far. The lifespan ran with a fake runtime.
 +- No full stack, no E2E, no TLS, no real provider service, no load on the pool (100 connections for each provider).
 +- The limits were tested on a clock that jumps, except for the probe above.
 diff --git a/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py b/services/diagnosis_service/tests/test_ws16_f2_shared_screen.py

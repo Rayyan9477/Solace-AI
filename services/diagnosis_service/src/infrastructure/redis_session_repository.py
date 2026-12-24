@@ -12,8 +12,9 @@ therapy service's REV-16 store:
   * optimistic concurrency: a ``version`` field + :meth:`try_save_session` (version
     check under Redis ``WATCH`` -> ``MULTI/EXEC``);
   * :meth:`save_session_cas_merge` — on a conflict, reload the committed state,
-    UNION the ``safety_flags`` (:func:`merge_safety_flags`) and retry, so a
-    concurrent write can never clobber a safety escalation.
+    UNION the ``safety_flags``, keep the newest crisis watch
+    (:func:`merge_safety_flags`) and retry, so a concurrent write can never
+    clobber a safety escalation.
 
 Wired into ``DiagnosisService`` via ``_persist_session`` / ``_load_session``.
 Live multi-instance / real-Redis verification is a Stage-3 (B.3) task.
@@ -59,6 +60,9 @@ def _session_to_dict(session: SessionState) -> dict[str, Any]:
         "started_at": session.started_at.isoformat(),
         "reasoning_history": [r.model_dump(mode="json") for r in session.reasoning_history],
         "safety_flags": session.safety_flags,
+        "crisis_watch_turns_left": session.crisis_watch_turns_left,
+        "crisis_watch_until": session.crisis_watch_until.isoformat() if session.crisis_watch_until else None,
+        "phase_before_crisis": session.phase_before_crisis.value if session.phase_before_crisis else None,
         "version": session.version,
         "updated_at": session.updated_at.isoformat(),
     }
@@ -83,6 +87,18 @@ def _dict_to_session(data: dict[str, Any]) -> SessionState:
             ReasoningStepResultDTO.model_validate(r) for r in data.get("reasoning_history", [])
         ],
         safety_flags=data.get("safety_flags", []),
+        # A blob of a version without the crisis watch lacks these three.
+        crisis_watch_turns_left=data.get("crisis_watch_turns_left", 0),
+        crisis_watch_until=(
+            datetime.fromisoformat(data["crisis_watch_until"])
+            if data.get("crisis_watch_until")
+            else None
+        ),
+        phase_before_crisis=(
+            DiagnosisPhase(data["phase_before_crisis"])
+            if data.get("phase_before_crisis")
+            else None
+        ),
         version=data.get("version", 0),
         updated_at=(
             datetime.fromisoformat(data["updated_at"])
@@ -94,11 +110,40 @@ def _dict_to_session(data: dict[str, Any]) -> SessionState:
 
 def merge_safety_flags(target: SessionState, committed: SessionState) -> None:
     """Union the ``safety_flags`` of ``committed`` INTO ``target`` so a concurrent
-    update can never LOSE a safety signal (REV-16). Diagnosis carries no risk-level
-    scalar, so only the flag set is merged."""
+    update can never LOSE a safety signal (REV-16), and keep the newest crisis watch
+    of the two. Diagnosis carries no risk-level scalar, so nothing else is merged."""
     for flag in committed.safety_flags:
         if flag not in target.safety_flags:
             target.safety_flags.append(flag)
+    _merge_crisis_watch(target, committed)
+
+
+def _watch_order(session: SessionState) -> datetime:
+    """Where the last crisis watch of a copy stands in time. Each watch has its own end. CRISIS without one comes from
+    a version that knows no watch: nobody can say that it is over, so it counts as the newest."""
+    if session.crisis_watch_until is not None:
+        return session.crisis_watch_until
+    return (datetime.max if session.phase is DiagnosisPhase.CRISIS else datetime.min).replace(tzinfo=timezone.utc)
+
+
+def _merge_crisis_watch(target: SessionState, committed: SessionState) -> None:
+    """Bring the newer watch of ``committed`` into ``target``, with its CRISIS phase or with its end.
+
+    Two copies of the same watch: each has counted real turns down from the same number, so the smaller count is the
+    better one and still ends no watch early. A watch that has ended in one copy is over, or an old copy in the memory
+    of another worker would bring it back."""
+    ours, theirs = _watch_order(target), _watch_order(committed)
+    if theirs < ours:
+        return
+    in_crisis = target.phase is DiagnosisPhase.CRISIS
+    if theirs == ours and (not in_crisis or committed.phase is DiagnosisPhase.CRISIS):
+        target.crisis_watch_turns_left = min(target.crisis_watch_turns_left, committed.crisis_watch_turns_left)
+        return
+    if in_crisis or committed.phase is DiagnosisPhase.CRISIS:
+        target.phase = committed.phase
+    target.crisis_watch_turns_left = committed.crisis_watch_turns_left
+    target.crisis_watch_until = committed.crisis_watch_until
+    target.phase_before_crisis = committed.phase_before_crisis
 
 
 class SessionPersistConflict(RuntimeError):
@@ -174,8 +219,8 @@ class DiagnosisSessionStore:
 
     async def save_session_cas_merge(self, session: SessionState, max_retries: int = 5) -> None:
         """Durable write-through that never loses a safety flag (REV-16). On a CAS
-        conflict, reload committed state, UNION the ``safety_flags`` into ``session``,
-        rebase onto the committed version, and retry. Raises
+        conflict, reload committed state, UNION the ``safety_flags`` into ``session``
+        with the newest crisis watch, rebase onto the committed version, and retry. Raises
         :class:`SessionPersistConflict` if it cannot converge."""
         for _ in range(max_retries):
             if await self.try_save_session(session):

@@ -130,24 +130,15 @@ class TestH13ContextualCrisisKeywords:
     """
 
     def _detect(self, message: str) -> list[str]:
-        """Run the same regex the service uses to detect crisis phrases."""
-        import re
+        """The categories of a message that the service's own screen answers as a crisis."""
+        from services.therapy_service.src.domain.service import screen_therapy_message
+        from services.therapy_service.src.schemas import RiskLevel
 
-        message_lower = message.lower()
-        alerts: list[str] = []
-        if re.search(
-            r"\bharm\s+(myself|herself|himself|themselves|me)\b", message_lower,
-        ) or re.search(
-            r"\b(in\s+danger|dangerous\s+to)\b", message_lower,
-        ):
-            alerts.append("Potential harm language detected")
-        return alerts
+        screen = screen_therapy_message(message)
+        return sorted(screen.categories) if screen.level in (RiskLevel.HIGH, RiskLevel.CRITICAL) else []
 
     def test_benign_harm_reduction_is_not_flagged(self) -> None:
         # Bare ``harm`` / ``danger`` without self-directed context must not fire.
-        # ``dangerous to [sth]`` still fires because the H-13 regex is broad
-        # there on purpose (catches 'dangerous to others'); we verify only
-        # the self-harm / general-danger false-positives are gone.
         assert self._detect("We can discuss harm reduction strategies") == []
         assert self._detect("The harm caused by stress is significant") == []
         assert self._detect("Avoiding situations that feel overwhelming") == []
@@ -158,6 +149,8 @@ class TestH13ContextualCrisisKeywords:
 
     def test_contextual_danger_is_flagged(self) -> None:
         assert self._detect("I think I'm in danger") != []
+
+    def test_danger_to_others_is_flagged(self) -> None:
         assert self._detect("He's dangerous to others") != []
 
 

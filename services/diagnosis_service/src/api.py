@@ -4,7 +4,7 @@ Provides endpoints for AMIE-inspired 4-step reasoning diagnostic operations.
 """
 from __future__ import annotations
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 import structlog
 
@@ -44,9 +44,20 @@ def get_diagnosis_service(request: Request) -> DiagnosisService:
     return request.app.state.diagnosis_service
 
 
+def _turn_id(request: Request) -> UUID:
+    """The turn id of the runtime middleware (also in the logs), else the ``X-Turn-ID`` header, else a new one."""
+    for value in (getattr(request.state, "turn_id", None), request.headers.get("X-Turn-ID")):
+        try:
+            return UUID(str(value))
+        except ValueError:
+            continue
+    return uuid4()
+
+
 @router.post("/assess", response_model=AssessmentResponse, status_code=status.HTTP_200_OK)
 async def perform_assessment(
     request: AssessmentRequest,
+    http_request: Request,
     current_user: AuthenticatedUser = Depends(get_current_user),
     diagnosis_service: DiagnosisService = Depends(get_diagnosis_service),
 ) -> AssessmentResponse:
@@ -66,6 +77,7 @@ async def perform_assessment(
         current_phase=request.current_phase,
         current_differential=request.current_differential,
         user_context=request.user_context,
+        turn_id=_turn_id(http_request),
     )
     return AssessmentResponse(
         assessment_id=result.assessment_id,
@@ -80,12 +92,16 @@ async def perform_assessment(
         confidence_score=result.confidence_score,
         safety_flags=result.safety_flags,
         processing_time_ms=result.processing_time_ms,
+        risk_level=result.risk_level,
+        risk_categories=result.risk_categories,
+        degraded=result.degraded,
     )
 
 
 @router.post("/extract-symptoms", response_model=SymptomExtractionResponse, status_code=status.HTTP_200_OK)
 async def extract_symptoms(
     request: SymptomExtractionRequest,
+    http_request: Request,
     current_user: AuthenticatedUser = Depends(get_current_user),
     diagnosis_service: DiagnosisService = Depends(get_diagnosis_service),
 ) -> SymptomExtractionResponse:
@@ -101,6 +117,7 @@ async def extract_symptoms(
         message=request.message,
         conversation_history=request.conversation_history,
         existing_symptoms=request.existing_symptoms,
+        turn_id=_turn_id(http_request),
     )
     return SymptomExtractionResponse(
         extraction_id=result.extraction_id,
@@ -111,6 +128,9 @@ async def extract_symptoms(
         contextual_factors=result.contextual_factors,
         risk_indicators=result.risk_indicators,
         extraction_time_ms=result.extraction_time_ms,
+        risk_level=result.risk_level,
+        risk_categories=result.risk_categories,
+        degraded=result.degraded,
     )
 
 

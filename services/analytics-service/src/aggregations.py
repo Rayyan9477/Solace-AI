@@ -27,6 +27,21 @@ logger = structlog.get_logger(__name__)
 
 T = TypeVar("T")
 
+# A producer clock this far ahead is ordinary skew; further ahead is counted as clamped.
+_MAX_CLOCK_SKEW = timedelta(minutes=5)
+
+
+def as_utc(dt: datetime) -> datetime:
+    """Read a naive datetime as UTC and convert an aware one to UTC."""
+    if dt.utcoffset() is None:
+        return dt.replace(tzinfo=timezone.utc)
+    try:
+        return dt.astimezone(timezone.utc)
+    except OverflowError:
+        # Only the first and last day of the calendar can leave it by conversion.
+        bound = datetime.min if dt.year == 1 else datetime.max
+        return bound.replace(tzinfo=timezone.utc)
+
 
 class AggregationWindow(str, Enum):
     """Time windows for metric aggregation."""
@@ -256,7 +271,13 @@ class MetricsStore:
         self._buckets: dict[str, dict[str, MetricBucket]] = defaultdict(dict)
         self._max_windows = max_windows_per_metric
         self._lock = asyncio.Lock()
-        self._stats = {"total_records": 0, "metrics_tracked": 0}
+        self._stats = {
+            "total_records": 0,
+            "metrics_tracked": 0,
+            "records_dropped": 0,
+            "records_evicted": 0,
+            "records_clamped": 0,
+        }
         logger.info("metrics_store_initialized", max_windows=max_windows_per_metric)
 
     async def record(
@@ -267,8 +288,19 @@ class MetricsStore:
         labels: dict[str, str] | None = None,
         window_type: AggregationWindow = AggregationWindow.MINUTE,
     ) -> None:
-        """Record a metric value."""
-        ts = timestamp or datetime.now(timezone.utc)
+        """Record a metric value at the time it happened (naive means UTC).
+
+        A time in the future is read as now: its window would be hidden from queries that
+        end now, and would push real windows out of the store. A record older than every
+        kept window of a full metric is dropped and counted.
+        """
+        now = datetime.now(timezone.utc)
+        ts = as_utc(timestamp) if timestamp else now
+        if ts > now:
+            if ts - now > _MAX_CLOCK_SKEW:
+                self._stats["records_clamped"] += 1
+                logger.warning("metric_time_in_future", metric_name=metric_name)
+            ts = now
         labels = labels or {}
 
         window = self._create_window(ts, window_type)
@@ -285,25 +317,40 @@ class MetricsStore:
                 )
                 await self._prune_old_windows(metric_name)
 
-        bucket = self._buckets[metric_name][bucket_key]
+            bucket = self._buckets[metric_name].get(bucket_key)
+
+        if bucket is None:
+            self._stats["records_dropped"] += 1
+            logger.warning("metric_record_dropped", metric_name=metric_name)
+            return
         await bucket.add(value)
         self._stats["total_records"] += 1
 
-    async def record_counter(self, metric_name: str, labels: dict[str, str] | None = None) -> None:
+    async def record_counter(
+        self, metric_name: str, labels: dict[str, str] | None = None, timestamp: datetime | None = None
+    ) -> None:
         """Increment a counter metric."""
-        await self.record(metric_name, Decimal("1"), labels=labels)
+        await self.record(metric_name, Decimal("1"), timestamp=timestamp, labels=labels)
 
     async def record_gauge(
-        self, metric_name: str, value: Decimal, labels: dict[str, str] | None = None
+        self,
+        metric_name: str,
+        value: Decimal,
+        labels: dict[str, str] | None = None,
+        timestamp: datetime | None = None,
     ) -> None:
         """Record a gauge metric value."""
-        await self.record(metric_name, value, labels=labels)
+        await self.record(metric_name, value, timestamp=timestamp, labels=labels)
 
     async def record_timing(
-        self, metric_name: str, duration_ms: int, labels: dict[str, str] | None = None
+        self,
+        metric_name: str,
+        duration_ms: int,
+        labels: dict[str, str] | None = None,
+        timestamp: datetime | None = None,
     ) -> None:
         """Record a timing metric in milliseconds."""
-        await self.record(metric_name, Decimal(duration_ms), labels=labels)
+        await self.record(metric_name, Decimal(duration_ms), timestamp=timestamp, labels=labels)
 
     async def get_aggregated(
         self,
@@ -324,8 +371,8 @@ class MetricsStore:
         if metric_name not in self._buckets:
             return []
 
-        end_time = end_time or datetime.now(timezone.utc)
-        start_time = start_time or (end_time - timedelta(hours=24))
+        end_time = as_utc(end_time) if end_time else datetime.now(timezone.utc)
+        start_time = as_utc(start_time) if start_time else end_time - timedelta(hours=24)
         requested_rank = _GRANULARITY_RANK[window_type]
 
         rollups: dict[tuple[datetime, str], _RollupAccumulator] = {}
@@ -388,14 +435,17 @@ class MetricsStore:
         return all(bucket_labels.get(k) == v for k, v in filter_labels.items())
 
     async def _prune_old_windows(self, metric_name: str) -> None:
-        """Remove oldest windows if over limit."""
+        """Remove oldest windows if over limit, and count the records that leave with them.
+
+        `total_records` minus `records_evicted` is what the store still holds.
+        """
         if len(self._buckets[metric_name]) > self._max_windows:
             sorted_keys = sorted(
                 self._buckets[metric_name].keys(),
                 key=lambda k: self._buckets[metric_name][k].window.start,
             )
             for key in sorted_keys[: len(sorted_keys) - self._max_windows]:
-                del self._buckets[metric_name][key]
+                self._stats["records_evicted"] += self._buckets[metric_name].pop(key).count
 
 
 class AnalyticsAggregator:
@@ -413,11 +463,16 @@ class AnalyticsAggregator:
         return self._store
 
     async def track_session_event(
-        self, event_type: str, user_id: UUID, session_id: UUID | None, metadata: dict[str, Any]
+        self,
+        event_type: str,
+        user_id: UUID,
+        session_id: UUID | None,
+        metadata: dict[str, Any],
+        timestamp: datetime | None = None,
     ) -> None:
         """Track a session-related event."""
         labels = {"event_type": event_type}
-        await self._store.record_counter(f"events.{event_type}", labels=labels)
+        await self._store.record_counter(f"events.{event_type}", labels=labels, timestamp=timestamp)
 
         async with self._lock:
             self._event_counts[event_type] += 1
@@ -427,6 +482,7 @@ class AnalyticsAggregator:
                 "session.duration_ms",
                 int(metadata["duration_seconds"] * 1000),
                 labels={"event_type": event_type},
+                timestamp=timestamp,
             )
 
         if "generation_time_ms" in metadata:
@@ -434,27 +490,34 @@ class AnalyticsAggregator:
                 "response.generation_time_ms",
                 metadata["generation_time_ms"],
                 labels={"model": metadata.get("model_used", "unknown")},
+                timestamp=timestamp,
             )
 
         logger.debug("session_event_tracked", event_type=event_type, user_id=str(user_id))
 
-    async def track_safety_assessment(self, risk_level: str, detection_layer: int) -> None:
+    async def track_safety_assessment(
+        self, risk_level: str, detection_layer: int, timestamp: datetime | None = None
+    ) -> None:
         """Count one completed safety assessment (canonical: safety.assessment.completed).
 
         Each metric is counted from its OWN canonical event so a single incident — which
         emits BOTH an assessment.completed and a crisis.detected — is not double-counted.
         """
         labels = {"risk_level": risk_level, "detection_layer": str(detection_layer)}
-        await self._store.record_counter("safety.assessments", labels=labels)
+        await self._store.record_counter("safety.assessments", labels=labels, timestamp=timestamp)
         logger.info("safety_assessment_tracked", risk_level=risk_level, detection_layer=detection_layer)
 
-    async def track_crisis_event(self, crisis_level: str, detection_layer: int) -> None:
+    async def track_crisis_event(
+        self, crisis_level: str, detection_layer: int, timestamp: datetime | None = None
+    ) -> None:
         """Count one detected crisis (canonical: safety.crisis.detected)."""
         labels = {"risk_level": crisis_level, "detection_layer": str(detection_layer)}
-        await self._store.record_counter("safety.crisis_events", labels=labels)
+        await self._store.record_counter("safety.crisis_events", labels=labels, timestamp=timestamp)
         logger.info("crisis_event_tracked", crisis_level=crisis_level, detection_layer=detection_layer)
 
-    async def track_escalation(self, priority: str = "unknown", crisis_level: str = "NONE") -> None:
+    async def track_escalation(
+        self, priority: str = "unknown", crisis_level: str = "NONE", timestamp: datetime | None = None
+    ) -> None:
         """Count one triggered escalation (canonical: safety.escalation.triggered).
 
         This is the AUTHORITATIVE "an escalation was actually triggered" signal — emitted
@@ -464,29 +527,40 @@ class AnalyticsAggregator:
         both under-count direct escalations and over-count when auto-escalation is off).
         """
         labels = {"priority": priority, "risk_level": crisis_level}
-        await self._store.record_counter("safety.escalations", labels=labels)
+        await self._store.record_counter("safety.escalations", labels=labels, timestamp=timestamp)
         logger.info("escalation_tracked", priority=priority, crisis_level=crisis_level)
 
     async def track_therapy_event(
-        self, modality: str, technique: str, engagement_score: Decimal | None
+        self,
+        modality: str,
+        technique: str,
+        engagement_score: Decimal | None,
+        timestamp: datetime | None = None,
     ) -> None:
         """Track a therapy-related event."""
         labels = {"modality": modality, "technique": technique}
-        await self._store.record_counter("therapy.interventions", labels=labels)
+        await self._store.record_counter("therapy.interventions", labels=labels, timestamp=timestamp)
 
         if engagement_score is not None:
-            await self._store.record_gauge("therapy.engagement_score", engagement_score, labels=labels)
+            await self._store.record_gauge(
+                "therapy.engagement_score", engagement_score, labels=labels, timestamp=timestamp
+            )
 
     async def track_diagnosis_event(
-        self, assessment_type: str, severity: str, stepped_care_level: int
+        self,
+        assessment_type: str,
+        severity: str,
+        stepped_care_level: int,
+        timestamp: datetime | None = None,
     ) -> None:
         """Track a diagnosis-related event."""
         labels = {"assessment_type": assessment_type, "severity": severity}
-        await self._store.record_counter("diagnosis.assessments", labels=labels)
+        await self._store.record_counter("diagnosis.assessments", labels=labels, timestamp=timestamp)
         await self._store.record_gauge(
             "diagnosis.stepped_care_level",
             Decimal(stepped_care_level),
             labels={"assessment_type": assessment_type},
+            timestamp=timestamp,
         )
 
     async def get_event_summary(self) -> dict[str, int]:

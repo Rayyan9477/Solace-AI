@@ -11,6 +11,7 @@ import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 import structlog
@@ -38,6 +39,12 @@ SRC = Path(__file__).resolve().parents[1] / "src"
 class _Passwords:
     """The right password verifies against ``OLD`` only, and ``OLD`` always needs a new hash."""
 
+    async def hash_password_async(self, password: str) -> str:
+        return self.hash_password(password)
+
+    async def verify_password_async(self, password: str, hashed: str) -> SimpleNamespace:
+        return self.verify_password(password, hashed)
+
     def hash_password(self, password: str) -> str:
         return "synthetic-hash"
 
@@ -50,8 +57,12 @@ class _Sessions:
     def __init__(self) -> None:
         self.created: list[object] = []
 
-    async def create_session(self, *, user, ip_address, user_agent) -> None:
+    async def create_session(self, *, user, ip_address, user_agent) -> SimpleNamespace:
         self.created.append(user.user_id)
+        return SimpleNamespace(session_id=uuid4())
+
+    def ends_at(self, session) -> None:
+        return None
 
 
 class _Events:
@@ -160,19 +171,20 @@ async def _login(env) -> str:
                     user_repository=env.users, user_service=env.svc, session_manager=env.sessions)
     except HTTPException as error:
         assert env.sessions.created == []
-        return f"{error.status_code}:{error.detail}"
+        return f"{error.status_code}:{error.detail['code']}"
     return "ok"
 
 
 ATTEMPT = {"login_attempts", "locked_until", "last_login", "updated_at"}
 VERIFIED = {"email_verified", "email_verification_token", "status", "updated_at"}
-NO_LOGIN = "401:Invalid email or password"
+NO_LOGIN = "401:INVALID_CREDENTIALS"
 # caller: (what it writes, its answers, what it still writes when the account is suspended in between)
 CALLERS = {
     _profile: ({"display_name", "updated_at"}, ("ok:Pat Two", "ok:Pat Two", "USER_NOT_FOUND"),
                {"display_name", "updated_at"}),
     _good_attempt: (ATTEMPT, ("ok", "refused", "refused"), set()),
-    _bad_attempt: ({"login_attempts", "updated_at"}, ("done", "done", "done"), {"login_attempts", "updated_at"}),
+    _bad_attempt: ({"login_attempts", "locked_until", "updated_at"}, ("done", "done", "done"),
+                   {"login_attempts", "locked_until", "updated_at"}),
     _password: ({"password_hash", "updated_at"}, ("ok", "CHANGE_FAILED", "USER_NOT_FOUND"), set()),
     _verify: (VERIFIED, ("ok", "ok", "INVALID_TOKEN"), VERIFIED - {"status"}),
     _verify_by_link_only: (VERIFIED, ("ok", "ok", "INVALID_TOKEN"), VERIFIED - {"status"}),
@@ -254,7 +266,8 @@ async def test_ws14_f2_of_two_overlapping_password_changes_one_wins(env) -> None
 
 
 async def test_ws14_f2_a_login_does_not_put_back_a_password_changed_in_between(env) -> None:
-    await _during(env, lambda: _set(env, password_hash=NEW), _login(env))
+    _, (answer,) = await _during(env, lambda: _set(env, password_hash=NEW), _login(env))
+    assert answer == NO_LOGIN
     assert _row(env)["password_hash"] == NEW
 
 

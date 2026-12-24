@@ -218,6 +218,8 @@ class MultimodalFusion:
                              neuroticism=result.fused_scores.get(PersonalityTrait.NEUROTICISM, 0.5), overall_confidence=result.overall_confidence, trait_scores=self._build_trait_scores(result))
 
     def _build_trait_scores(self, result: FusionResult) -> list[TraitScoreDTO]:
+        if not result.modalities_used:  # nothing was measured, so there is no score to report
+            return []
         margin = 0.1 * (1 - result.overall_confidence)
         evidence = [f"fusion_{m.value}" for m in result.modalities_used][:3]
         return [TraitScoreDTO(trait=trait, value=value, confidence_lower=max(0.0, value - margin), confidence_upper=min(1.0, value + margin),

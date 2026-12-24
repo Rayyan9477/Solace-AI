@@ -48,7 +48,7 @@ class StoreMemoryRequest(BaseModel):
     user_id: UUID = Field(..., description="User identifier")
     session_id: UUID | None = Field(default=None, description="Session identifier")
     content: str = Field(..., min_length=1, max_length=50000, description="Content to store")
-    content_type: str = Field(default="message", description="Type of content")
+    content_type: str = Field(default="message", max_length=30, description="Type of content")
     tier: MemoryTier = Field(default=MemoryTier.SESSION_MEMORY, description="Target tier")
     retention_category: RetentionCategory = Field(default=RetentionCategory.MEDIUM_TERM)
     importance_score: Decimal = Field(default=Decimal("0.5"), ge=0, le=1)

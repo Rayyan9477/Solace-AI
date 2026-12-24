@@ -10,16 +10,24 @@ Architecture Layer: Presentation
 """
 from __future__ import annotations
 
+import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import Header, HTTPException, Request, status
 from pydantic import BaseModel, Field
+import structlog
+
+from solace_infrastructure.runtime import is_strict_environment
 
 from .domain.entities import User
 from .domain.service import UserService
 from .infrastructure.jwt_service import (
+    IdentityBackendUnavailable,
+    JWTError,
     JWTService,
     TokenPayload,
     TokenType,
@@ -28,7 +36,9 @@ from .infrastructure.jwt_service import (
 )
 from .infrastructure.password_service import PasswordService
 from .infrastructure.repository import UserRepository
-from .auth import SessionManager
+from .auth import RefreshRotationStore, SessionManager, SessionRevoker
+
+logger = structlog.get_logger(__name__)
 
 
 class TokenResponse(BaseModel):
@@ -53,6 +63,36 @@ class UserResponse(BaseModel):
     email_verified: bool = Field(..., description="Email verified")
     created_at: datetime = Field(..., description="Created timestamp")
     last_login: datetime | None = Field(default=None, description="Last login")
+
+
+def in_strict_environment() -> bool:
+    """Strict when the service's own ``USER_SERVICE_ENV`` OR the bare ``ENVIRONMENT`` is staging or production (D-14)."""
+    return is_strict_environment(os.environ.get("USER_SERVICE_ENV") or "") or is_strict_environment()
+
+
+def token_error_message(error: JWTError) -> str:
+    """What a caller may read about a refused token. The error's own text can quote the token's header."""
+    return "Token has expired" if isinstance(error, TokenExpiredError) else "Invalid token"
+
+
+@contextmanager
+def identity_backend_or_503(
+    operation: str, *, message: str = "Sign-in service is unavailable, try again later", user_id: UUID | None = None,
+    event: str = "identity_backend_unavailable",
+) -> Iterator[None]:
+    """Answer a failed revocation or session store with 503 IDENTITY_BACKEND_UNAVAILABLE (D-26: fail closed).
+
+    ``event`` names the ERROR line, for a failure that needs its own.
+    """
+    try:
+        yield
+    except IdentityBackendUnavailable as e:
+        logger.error(event, operation=operation, step=e.operation, error_type=e.error_type,
+                     user_id=str(user_id) if user_id else None)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": "IDENTITY_BACKEND_UNAVAILABLE", "message": message},
+        ) from None
 
 
 # --- Dependencies ---
@@ -113,6 +153,28 @@ def get_session_manager(request: Request) -> SessionManager:
     return state.session_manager
 
 
+def get_session_revoker(request: Request) -> SessionRevoker:
+    """Get session revoker from app state."""
+    state = request.app.state.service
+    if not state.session_revoker:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Session revoker not available",
+        )
+    return state.session_revoker
+
+
+def get_rotation_store(request: Request) -> RefreshRotationStore:
+    """Get refresh rotation store from app state. Without one no refresh token may be used: it could be a used one."""
+    state = request.app.state.service
+    if not state.rotation_store:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Refresh rotation store not available",
+        )
+    return state.rotation_store
+
+
 async def get_current_user(
     request: Request,
     authorization: Annotated[str | None, Header()] = None,
@@ -128,7 +190,7 @@ async def get_current_user(
         TokenPayload with user information
 
     Raises:
-        HTTPException: If token is missing or invalid
+        HTTPException: 401 if the token is missing, invalid or revoked; 503 if that cannot be checked
     """
     if not authorization:
         raise HTTPException(
@@ -141,11 +203,12 @@ async def get_current_user(
 
     try:
         token = jwt_service.extract_token_from_header(authorization)
-        payload = await jwt_service.verify_token(token, expected_type=TokenType.ACCESS)
+        with identity_backend_or_503("authenticate"):
+            payload = await jwt_service.verify_token(token, expected_type=TokenType.ACCESS)
     except (TokenExpiredError, TokenInvalidError) as e:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=str(e),
+            detail=token_error_message(e),
             headers={"WWW-Authenticate": "Bearer"},
         )
 

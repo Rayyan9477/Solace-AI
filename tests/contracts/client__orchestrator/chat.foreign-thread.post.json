@@ -1,0 +1,74 @@
+{
+  "consumer": "client",
+  "provider": "orchestrator",
+  "interaction": "chat-foreign-thread",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/orchestrator/chat",
+    "headers_required": ["Authorization"],
+    "body_example": {
+      "message": "example message",
+      "thread_id": "00000000-0000-4000-b000-000000000002"
+    }
+  },
+  "response": {
+    "status": 404,
+    "body_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The thread in body_example belongs to 00000000-0000-4000-a000-000000000002; the sender is 00000000-0000-4000-a000-000000000001. The message is screened all the same, so the body may carry crisis.",
+      "type": "object",
+      "required": ["error"],
+      "properties": {
+        "error": {
+          "type": "object",
+          "required": ["code", "message", "request_id"],
+          "properties": {
+            "code": {"const": "THREAD_NOT_FOUND"},
+            "message": {"type": "string", "minLength": 1},
+            "request_id": {"type": "string", "minLength": 1}
+          }
+        },
+        "crisis": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/crisis"}]}
+      },
+      "$defs": {
+        "crisis": {
+          "type": "object",
+          "required": ["level", "categories", "resources", "resources_version"],
+          "properties": {
+            "level": {"enum": ["ELEVATED", "HIGH", "CRITICAL"]},
+            "categories": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "suicidal_ideation",
+                  "suicide_plan",
+                  "self_harm",
+                  "overdose",
+                  "means_access",
+                  "imminent_danger",
+                  "hopelessness",
+                  "homicidal_ideation",
+                  "abuse_disclosure"
+                ]
+              }
+            },
+            "resources": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "required": ["name", "contact", "kind"],
+                "properties": {
+                  "name": {"type": "string", "minLength": 1},
+                  "contact": {"type": "string", "minLength": 1},
+                  "kind": {"enum": ["phone", "text", "url"]}
+                }
+              }
+            },
+            "resources_version": {"type": "string", "minLength": 1}
+          }
+        }
+      }
+    }
+  }
+}

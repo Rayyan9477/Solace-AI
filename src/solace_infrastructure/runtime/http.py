@@ -23,8 +23,9 @@ over ``spec.max_request_body_bytes`` with 413 ``REQUEST_TOO_LARGE``: a ``Content
 limit before anything is read, a chunked or length-less body as soon as it crosses the limit.
 
 ``install_exception_handlers`` gives every error the same body, and never the exception text:
-``{"error": {"code", "message", "request_id"}}`` (422 adds ``details``). ``HTTPException`` keeps
-FastAPI's ``{"detail"}`` body until WS-04.9 (D-11). ``install_cors`` is used for edge services.
+``{"error": {"code", "message", "request_id"}}`` (422 adds ``details``). That includes
+``HTTPException`` on edge services; internal services keep FastAPI's ``{"detail"}`` body for it
+(D-11). ``install_cors`` is used for edge services.
 """
 
 from __future__ import annotations
@@ -36,15 +37,19 @@ import re
 import time
 import uuid
 from collections.abc import Mapping
+from http import HTTPStatus
 from typing import Any
 from urllib.parse import urlsplit
 
 import structlog
 from fastapi import FastAPI, Request, WebSocket
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError, WebSocketRequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from fastapi.utils import is_body_allowed_for_status_code
 from pydantic import ValidationError as PydanticValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.status import WS_1008_POLICY_VIOLATION
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -116,6 +121,15 @@ VALIDATION_ERROR_CODE = "VALIDATION_ERROR"
 VALIDATION_ERROR_MESSAGE = "Request validation failed"
 REQUEST_TOO_LARGE_CODE = "REQUEST_TOO_LARGE"
 REQUEST_TOO_LARGE_MESSAGE = "Request body too large"
+# Edge codes for an HTTPException that names none; any other status is HTTP_<status>.
+_HTTP_STATUS_CODES: Mapping[int, str] = {
+    400: BAD_REQUEST_CODE,
+    401: "UNAUTHORIZED",
+    403: "FORBIDDEN",
+    404: "NOT_FOUND",
+    409: "CONFLICT",
+    429: "RATE_LIMITED",
+}
 # A Content-Length with more digits than this is over any limit (and int() of a very long digit
 # string raises), so it is read as this many bytes.
 _MAX_LENGTH_DIGITS = 18
@@ -555,6 +569,42 @@ async def _value_error_handler(request: Request, exc: Exception) -> JSONResponse
     return JSONResponse(body, status_code=400)
 
 
+def _status_phrase(status: int) -> str:
+    try:
+        return HTTPStatus(status).phrase
+    except ValueError:  # not a registered status
+        return "Error"
+
+
+async def _edge_http_exception_handler(request: Request, exc: Exception) -> Response:
+    """An edge ``HTTPException`` as the error envelope (D-11), with the exception's headers.
+
+    A dict detail with a string ``code`` gives the code and, when it is a string, the message.
+    Its other keys are dropped, except ``crisis``, which goes to the top level beside ``error``:
+    a refusal must never lose the crisis resources. A string detail is the message. Any other
+    detail shape is never shown; the message is then the status phrase.
+
+    Also answers a refused WebSocket handshake, so only ``request.state`` is read.
+    """
+    assert isinstance(exc, StarletteHTTPException)
+    if not is_body_allowed_for_status_code(exc.status_code):
+        return Response(status_code=exc.status_code, headers=exc.headers)
+    # Starlette types detail as str; FastAPI's subclass allows any value.
+    detail: Any = exc.detail
+    code = _HTTP_STATUS_CODES.get(exc.status_code, f"HTTP_{exc.status_code}")
+    message = _status_phrase(exc.status_code)
+    if isinstance(detail, str):
+        message = detail
+    elif isinstance(detail, Mapping) and isinstance(detail.get("code"), str) and detail["code"]:
+        code = detail["code"]
+        if isinstance(detail.get("message"), str):
+            message = detail["message"]
+    body = _error_body(code, message, getattr(request.state, "request_id", None))
+    if isinstance(detail, Mapping) and "crisis" in detail:
+        body["crisis"] = jsonable_encoder(detail["crisis"])
+    return JSONResponse(body, status_code=exc.status_code, headers=exc.headers)
+
+
 async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     # Runs in ServerErrorMiddleware, outside RequestContextMiddleware: the contextvars are
     # already cleared, so the ids come from request.state (they live on scope["state"]).
@@ -575,10 +625,12 @@ def install_exception_handlers(app: FastAPI, spec: ServiceRuntimeSpec) -> None:
     - any other exception -> 500 ``INTERNAL_ERROR`` (logged with its traceback);
     - ``WebSocketRequestValidationError`` -> close 1008 with a fixed reason.
 
-    ``HTTPException`` keeps FastAPI's ``{"detail"}`` body; WS-04.9 (W2) adds the envelope for
-    ``spec.edge`` services.
+    ``HTTPException``: on ``spec.edge`` services the same envelope (see
+    ``_edge_http_exception_handler``; routing 404 and 405 included), elsewhere FastAPI's
+    ``{"detail"}`` body.
     """
-    del spec  # used from W2 (WS-04.9): edge services get the HTTPException envelope
+    if spec.edge:
+        app.add_exception_handler(StarletteHTTPException, _edge_http_exception_handler)
     app.add_exception_handler(RequestValidationError, _validation_error_handler)
     app.add_exception_handler(WebSocketRequestValidationError, _websocket_validation_error_handler)
     app.add_exception_handler(ValueError, _value_error_handler)

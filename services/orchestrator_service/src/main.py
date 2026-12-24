@@ -50,6 +50,7 @@ from .config import ServiceEndpoints
 from .events import get_event_bus
 from .infrastructure.clients import assert_peer_endpoints
 from .infrastructure.event_bridge import initialize_event_bridge
+from .infrastructure.thread_registry import create_thread_registry
 from .langgraph import OrchestratorGraphBuilder
 from .langgraph.supervisor import configure_supervisor_llm
 
@@ -135,6 +136,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         graph_builder = await OrchestratorGraphBuilder.from_runtime(runtime)
         # Closers run in reverse order: this one before the graph sends its last pages.
         runtime.register_shutdown("refused_screens", _finish_refused_screens)
+        app.state.thread_registry = await create_thread_registry(runtime)
         app.state.graph_builder = graph_builder
         app.state.compiled_graph = graph_builder.get_compiled_graph()
         app.state.llm_client = llm_client

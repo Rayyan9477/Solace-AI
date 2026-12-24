@@ -98,6 +98,8 @@ REPO_DEV_AND_PLACEHOLDER_SECRETS = [
     ("AUTH_SECRET_KEY", "dev-only-insecure-key-32-bytes!!"),
     ("ENCRYPTION_MASTER_KEY", "dev-only-insecure-key-32-bytes!!"),
     ("ENCRYPTION_MASTER_KEY", "your-secure-encryption-key-32-chars"),
+    # WS-04.8 compose dev default of the search salt
+    ("ENCRYPTION_SEARCH_HASH_SALT", "dev-only-insecure-search-hash-salt"),
     ("POSTGRES_PASSWORD", "solace_dev_password"),
     ("POSTGRES_PASSWORD", "your-secure-database-password"),
     # WS-03.2 compose dev defaults for the three platform roles

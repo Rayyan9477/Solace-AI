@@ -130,16 +130,18 @@ variables:
     secret: true
     format: hex64
     required_in_strict: true
+    dev_default: dev-only-insecure-key-32-bytes!!
     group: phi-audit
-    notes: 'AES-256 master key, 64 hex characters (python -c "import secrets; print(secrets.token_hex(32))"); a raw 32-character value is development/test only (WS-09.1).'
+    notes: 'AES-256 master key, 64 hex characters (python -c "import secrets; print(secrets.token_hex(32))"); a raw 32-character value, such as the public dev default, is development/test only (WS-09.1).'
   - name: ENCRYPTION_SEARCH_HASH_SALT
     source: ENCRYPTION_SEARCH_HASH_SALT
     services: *app
     secret: true
     format: urlsafe48
     required_in_strict: true
+    dev_default: dev-only-insecure-search-hash-salt
     group: phi-audit
-    notes: salt for deterministic PHI search hashes.
+    notes: salt for deterministic PHI search hashes, at least 16 bytes in strict; it never rotates. The public dev default is refused in strict.
   - name: ENCRYPTION_KEY_ID
     source: ENCRYPTION_KEY_ID
     services: *app

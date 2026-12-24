@@ -122,7 +122,7 @@ class ResponseParser:
             data = json.loads(json_match.group())
             return self._parse_structured_response(data, response, include_reasoning)
         except json.JSONDecodeError as e:
-            logger.warning("json_parse_error", error=str(e))
+            logger.warning("json_parse_error", error_type=type(e).__name__)
             return self._default_result(response)
 
     def _parse_structured_response(
@@ -250,11 +250,11 @@ class LLMPersonalityDetector:
                 logger.warning("llm_analysis_timeout", attempt=attempt, timeout_s=self._settings.timeout_seconds)
             except (ValueError, KeyError, TypeError, json.JSONDecodeError) as e:
                 last_error = e
-                logger.warning("llm_analysis_parse_failed", attempt=attempt, error=str(e))
+                logger.warning("llm_analysis_parse_failed", attempt=attempt, error_type=type(e).__name__)
             except Exception as e:
                 last_error = e
-                logger.warning("llm_analysis_attempt_failed", attempt=attempt, error_type=type(e).__name__, error=str(e))
-        logger.error("llm_analysis_failed_all_attempts", error=str(last_error))
+                logger.warning("llm_analysis_attempt_failed", attempt=attempt, error_type=type(e).__name__)
+        logger.error("llm_analysis_failed_all_attempts", error_type=type(last_error).__name__)
         if self._settings.fallback_on_error:
             return self._heuristic_fallback(text)
         return LLMAnalysisResult(

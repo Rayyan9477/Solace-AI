@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-14.F3-report.md b/docs/mvp/exec-state/reports/WS-14.F3-report.md
 new file mode 100644
-index 0000000..b94972d
+index 0000000..1ed8d53
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-14.F3-report.md
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,106 @@
 +# WS-14.F3 report: the erasure of an account is repeated after 1 hour and after 23 hours
 +
 +Status: done, held patch (early W3). Base tree `c2528791523b4102446a7c51b35732edfa0989a6` (`WS-14.F3:base`); the head tree is `WS-14.F3:head` in `snapshots/snapshots.log`.
@@ -13,7 +13,7 @@ index 0000000..b94972d
 +1. runs the service's own erasure again, as the user (all stores and `erase_user_events`, limit 20 s);
 +2. in one transaction raises `repeat_count` and publishes `user.deleted`: new event id, same `correlation_id`, same reason code.
 +
-+- One pass publishes at most one repeat per request, so two overdue ones go out in two passes.
++- A repeat also waits until the last `user.deleted` was sent at least the first delay (1 h) ago (fix round 1), so two overdue ones go out an hour apart.
 +- The count is raised only from the value that was read, so a second worker waits and then publishes nothing, or takes over if the first failed.
 +- An error or a hang (30 s per request) is logged as `erasure_repeat_failed` with the request id and the error type; the next pass tries again and the other requests go on.
 +- The tracker columns are not touched.
@@ -65,7 +65,7 @@ index 0000000..b94972d
 +- Closes the WS-14.F3 lines from WS-14.11, 06.11, 14.13, 14.16, 13.14 and 17.11.
 +- **WS-14.16/14.13 landing, still open:** `main.py` does not call `watch_late_consumer(runtime, ERASURE_TRACKER_GROUP)`, so `/live` does not see a dead tracker. Not part of this brief, so left alone.
 +- **WS-14.18/14.20, 08.11/08.12:** a class that implements `ErasureRequestRepository` needs `due_repeats` and `record_repeat`.
-+- **WS-05.15 / 05.F3 (E2E):** the shortest first delay is 30 minutes. To test a repeat, set `requested_at` back in the database.
++- **WS-05.15 / 05.F3 (E2E):** the shortest first delay is 30 minutes. To test a repeat, set `requested_at` of the request and `published_at` of its `user.deleted` in `event_outbox` back (fix round 1).
 +- **Alerts (W5 candidate):** a repeat that keeps failing shows only as `erasure_repeat_failed` / `erasure_repeat_pass_failed`. Nothing pages.
 +- **WS-08:** Redis sessions are not one of the erasure's stores, so the repeat does not end them again if the revocation at the deletion failed.
 +
@@ -74,7 +74,42 @@ index 0000000..b94972d
 +- What is stored more than 23 hours after the deletion stays.
 +- The query for due requests reads the whole `erasure_requests` table, one row per deleted account and never purged. An index would need a migration.
 +- With an event plane in memory (development) the publish is not part of the transaction.
-+- Two workers after a long outage can publish the two overdue repeats shortly after each other; each one is still published once.
++
++## Fix round 1
++Base tree `86f73d00d0d4de140089ef37631375d75b78e45a` (`WS-14.F3:fix1-base`), head tree `WS-14.F3:fix1-head` in `snapshots/snapshots.log`. All four findings are closed.
++
++| Finding | Change | RED on the old code or on a mutant |
++|---|---|---|
++| CRITICAL-1 | `_LAST_EVENT_SENT_SQL` in `due_repeats` and again in the UPDATE of `record_repeat` (new argument `gap`, the first delay): no repeat while a `user.deleted` of the user is still to be sent, or was sent less than the first delay ago. No migration. | 8 Postgres cases fail without the condition |
++| CRITICAL-2 | both loops catch `CancelledError` too, and raise it again only when their own task was cancelled | 4 unit cases failed on the old code |
++| SPEC-1 | test only: the lifespan test sets three values that are not the defaults and checks the interval and the delays | mutant `first_minutes` as the interval: 1 failed |
++| SPEC-2 | test only: a read of the due requests that hangs ends with `TimeoutError` | mutant without the limit: 1 failed |
++
++**One difference from the proposed fix of CRITICAL-1.** "A FAILED row must not block" holds only when nobody sends that event again. With the broker down the poller gives up after 10 tries, a few minutes, and marks the row FAILED; the reaper then puts the event back from its dead letter, for as long as the outage lasts. If FAILED never blocked, the repeats would still be used up in a long outage. So an unresolved dead letter in the group `outbox:user-service` blocks as well. FAILED with a resolved dead letter, or with none, does not block.
++
++**Tests changed.** In the Postgres file `_requested` now moves `published_at` back together with `requested_at`, as time does. The two tests that expected `[1, 1, 0]` after 3 days now expect the repeats an hour apart. The in-memory repository keeps `sent_at` per request.
++
++**Mutants** (on a copy, since deleted): 6 on the unit file, 9 on the Postgres file; each fails at least one test.
++
++**GREEN and regression**
++
++| Suite | Result |
++|---|---|
++| unit file | 32 passed |
++| Postgres file | 19 passed |
++| `services/user-service/tests` | 1396 passed |
++| `tests/realinfra/accounts-roster-consent-erasure` (`SOLACE_REQUIRE_REALINFRA=1`) | 180 passed |
++| `tests/contracts` | 127 passed, 10 xfailed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| `tests/build`: lint gate, import roots, lazy exports | 24 passed |
++
++**Proposed ruling 8.** After an outage the least time between two events is the first delay, also before the second repeat - the due times still count from the request, so in normal use the first repeat comes at most one check later than before, and the second stays within the 24 h of D-24 - cost if wrong: after a broker outage of more than 22 h the repeats come 1 h and 2 h after the first event, not 1 h and 23 h.
++
++**Limits**
++- While the broker is down, user-service does not repeat its own erasure either; it comes with the next repeat.
++- `published_at` is the clock of the service, the comparison uses the clock of the database.
++- With an event plane in memory (development without Postgres rows) there is nothing to wait for, as before.
++- The outage test uses an unreachable address, not a real Kafka that stops and returns.
 diff --git a/services/user-service/src/config.py b/services/user-service/src/config.py
 index 7797dd8..bfdbcf3 100644
 --- a/services/user-service/src/config.py

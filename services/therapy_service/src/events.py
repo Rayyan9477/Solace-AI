@@ -3,14 +3,23 @@ Solace-AI Therapy Service - Domain Events.
 Event definitions for therapy service domain events and event handling.
 """
 from __future__ import annotations
+import asyncio
+from collections.abc import Awaitable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from decimal import Decimal
 from enum import Enum
 from typing import Any, Callable, Coroutine
 from uuid import UUID, uuid4
 import structlog
+from solace_clinical import CATEGORIES, level_rank
+from solace_common.enums import CrisisLevel
+from solace_events.schemas import BaseEvent, CrisisDetectedEvent, EventMetadata
+from solace_events.service_plane import record_publish_failure
 
 logger = structlog.get_logger(__name__)
+
+SERVICE_NAME = "therapy-service"
 
 
 class EventType(str, Enum):
@@ -239,6 +248,102 @@ def to_kafka_event(event: DomainEvent) -> Any:
         )
 
     return None
+
+
+def build_crisis_detected_event(
+    *,
+    user_id: UUID,
+    session_id: UUID,
+    level: CrisisLevel,
+    categories: Iterable[str],
+    turn_id: UUID,
+) -> CrisisDetectedEvent:
+    """The ``safety.crisis.detected`` event of one turn (IF-06), which pages a clinician.
+
+    ``trigger_indicators`` holds category codes only, never message text; a crisis without a known category is
+    ``imminent_danger``, so that it does not lose the page.
+
+    Raises:
+        ValueError: ``level`` is below HIGH, which pages no one (D-06).
+    """
+    if level_rank(level) < level_rank(CrisisLevel.HIGH):
+        raise ValueError(f"no crisis event below HIGH, got {level.value}")
+    return CrisisDetectedEvent(
+        user_id=user_id,
+        session_id=session_id,
+        metadata=EventMetadata(correlation_id=turn_id, source_service=SERVICE_NAME),
+        crisis_level=level,
+        trigger_indicators=sorted(CATEGORIES.intersection(categories)) or ["imminent_danger"],
+        detection_layer=1,
+        confidence=Decimal("0.90"),
+        escalation_action="page_on_call",
+        requires_human_review=True,
+    )
+
+
+# A published crisis event waits this long for the outbox; the user waits for the crisis reply meanwhile.
+CRISIS_PUBLISH_TIMEOUT_SECONDS = 2.0
+
+# The running publishes, also those that were given up and still clean up: a task needs a strong reference.
+_publishes: set[asyncio.Task[Any]] = set()
+
+
+def _start(work: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+    task = asyncio.create_task(work)
+    _publishes.add(task)
+    task.add_done_callback(_ended)
+    return task
+
+
+def _ended(task: asyncio.Task[Any]) -> None:
+    _publishes.discard(task)
+    if not task.cancelled():
+        task.exception()  # retrieved, so that asyncio does not log the error of a given-up publish with its text
+
+
+async def publish_crisis_event(
+    publish: Callable[[BaseEvent], Awaitable[UUID]], event: CrisisDetectedEvent
+) -> bool:
+    """Capture ``event`` in the outbox. False when that failed or took too long; it is then logged CRITICAL.
+
+    Never goes through the ``EventBus``, which swallows a failure. A caller that is cancelled does not take the
+    publish with it: nothing else would send the page.
+    """
+    return await asyncio.shield(_start(_capture(publish, event)))
+
+
+async def _capture(publish: Callable[[BaseEvent], Awaitable[UUID]], event: CrisisDetectedEvent) -> bool:
+    """One bounded publish.
+
+    At the timeout the publish is cancelled and left behind. ``asyncio.wait_for`` would wait for its clean-up, which
+    on a silent database connection can take minutes, and the user would get no reply.
+    """
+    async def attempt() -> UUID:
+        return await publish(event)
+
+    error_type: str | None = asyncio.CancelledError.__name__
+    task = _start(attempt())
+    try:
+        await asyncio.wait({task}, timeout=CRISIS_PUBLISH_TIMEOUT_SECONDS)
+        if not task.done():
+            error_type = TimeoutError.__name__
+        elif not task.cancelled():
+            error = task.exception()
+            error_type = None if error is None else type(error).__name__
+    finally:
+        if task.cancelled() or not task.done():
+            task.cancel()
+            record_publish_failure(SERVICE_NAME)  # the plane counts only the errors that it raises
+        if error_type is not None:
+            log_lost_crisis_event(error_type, user_id=event.user_id, session_id=event.session_id,
+                                  turn_id=event.metadata.correlation_id)
+    return error_type is None
+
+
+def log_lost_crisis_event(error_type: str, *, user_id: UUID, session_id: UUID | None, turn_id: UUID) -> None:
+    """The one trace of a page that was not sent: what an operator needs to find the user and the turn."""
+    logger.critical("therapy_crisis_event_publish_failed", error_type=error_type, correlation_id=str(turn_id),
+                    user_id=str(user_id), session_id=str(session_id))
 
 
 EventHandler = Callable[[DomainEvent], Coroutine[Any, Any, None]]

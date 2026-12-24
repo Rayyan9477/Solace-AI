@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
 
+from email_validator import EmailNotValidError, validate_email
 from pydantic import BaseModel, Field, field_validator
 import structlog
 
@@ -21,7 +22,43 @@ from .value_objects import UserRole, AccountStatus, ConsentType
 
 logger = structlog.get_logger(__name__)
 
-EMAIL_REGEX = re.compile(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$")
+# What an account may hold; use it with ``fullmatch``. An unquoted RFC 5322 local part and an ASCII domain: no comma,
+# space or angle bracket, so one address can never name two recipients. ``normalize_email`` accepts nothing beyond it.
+EMAIL_REGEX = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z][A-Za-z0-9-]+")
+# The grammar of ``solace_clinical.resources.canonical_locale``, which chooses the crisis resources by this value.
+# ASCII: otherwise [a-z] also matches four letters outside it.
+_LOCALE_REGEX = re.compile(r"([a-z]{2,3})(?:[-_]([A-Za-z]{2}))?", re.IGNORECASE | re.ASCII)
+
+
+def normalize_email(value: str) -> str:
+    """The one stored spelling of an address that somebody typed: lower case, an international domain in ASCII.
+
+    The rule for requests. It also refuses reserved domains (``.invalid``, ``.test``), which stored accounts may have.
+
+    Raises:
+        ValueError: if it is no address, or one that ``User`` would refuse.
+    """
+    try:
+        result = validate_email(value, check_deliverability=False, allow_smtputf8=False)
+    except EmailNotValidError as e:
+        raise ValueError(f"Invalid email: {e}") from None
+    address = (result.ascii_email or "").lower()
+    if not EMAIL_REGEX.fullmatch(address):
+        raise ValueError("Invalid email format")
+    return address
+
+
+def normalize_locale(value: str) -> str:
+    """``ll`` or ``ll-CC`` for a language tag in any case, with ``-`` or ``_``.
+
+    Raises:
+        ValueError: for any other value.
+    """
+    match = _LOCALE_REGEX.fullmatch(value)
+    if match is None:
+        raise ValueError("Invalid locale format (expected: ll or ll-CC)")
+    language, region = match.groups()
+    return f"{language.lower()}-{region.upper()}" if region else language.lower()
 
 
 class User(BaseModel):
@@ -54,7 +91,7 @@ class User(BaseModel):
     phone_number: str | None = Field(default=None, max_length=20, description="Phone number for SMS notifications")
 
     timezone: str = Field(default="UTC", description="User timezone (IANA format)")
-    locale: str = Field(default="en-US", description="User locale (ISO 639-1)")
+    locale: str = Field(default="en-US", description="User locale (ll or ll-CC)")
     avatar_url: str | None = Field(default=None, max_length=500, description="Avatar image URL")
     bio: str | None = Field(default=None, max_length=500, description="User biography")
 
@@ -80,8 +117,11 @@ class User(BaseModel):
     @field_validator("email")
     @classmethod
     def validate_email(cls, v: str) -> str:
-        """Validate email format and normalize to lowercase."""
-        if not EMAIL_REGEX.match(v):
+        """Validate email format and normalize to lowercase.
+
+        Not ``normalize_email``: it refuses reserved domains, and every stored row passes here too.
+        """
+        if not EMAIL_REGEX.fullmatch(v):
             raise ValueError("Invalid email format")
         return v.lower()
 
@@ -96,10 +136,8 @@ class User(BaseModel):
     @field_validator("locale")
     @classmethod
     def validate_locale(cls, v: str) -> str:
-        """Validate locale format (ISO 639-1)."""
-        if not re.match(r"^[a-z]{2}-[A-Z]{2}$", v):
-            raise ValueError("Invalid locale format (expected: xx-XX)")
-        return v
+        """Validate locale format and normalize it to ll or ll-CC."""
+        return normalize_locale(v)
 
     def activate(self) -> None:
         """
@@ -171,7 +209,8 @@ class User(BaseModel):
         """
         Record login attempt and enforce lockout policy.
 
-        Business Rule: Lock account after max failed attempts.
+        Business Rule: Lock account after max failed attempts. A failure while the lock is active changes
+        nothing; the first failure after the lock has expired starts a new count.
 
         Args:
             success: Whether login was successful
@@ -184,7 +223,12 @@ class User(BaseModel):
             self.last_login = datetime.now(timezone.utc)
             self.updated_at = datetime.now(timezone.utc)
             logger.info("login_successful", user_id=str(self.user_id))
+        elif self.is_locked():
+            logger.warning("login_failed_while_locked", user_id=str(self.user_id))
         else:
+            if self.lock_expired():
+                self.login_attempts = 0
+                self.locked_until = None
             self.login_attempts += 1
             self.updated_at = datetime.now(timezone.utc)
 
@@ -211,6 +255,10 @@ class User(BaseModel):
             return False
         return datetime.now(timezone.utc) < self.locked_until
 
+    def lock_expired(self) -> bool:
+        """Check if a lock was set and its time has passed."""
+        return self.locked_until is not None and not self.is_locked()
+
     def is_active(self) -> bool:
         """Check if account is active and not deleted."""
         return (
@@ -223,6 +271,9 @@ class User(BaseModel):
         """
         Check if user can login.
 
+        The lock is reported before the verification state: some callers let an unverified account pass, and none
+        may let a locked one pass.
+
         Returns:
             Tuple of (can_login, error_message)
         """
@@ -230,10 +281,27 @@ class User(BaseModel):
             return False, "Account has been deleted"
         if self.status == AccountStatus.SUSPENDED:
             return False, "Account is suspended"
-        if self.status == AccountStatus.PENDING_VERIFICATION:
-            return False, "Email verification required"
         if self.is_locked():
             return False, f"Account is locked until {self.locked_until.isoformat()}"
+        if self.status == AccountStatus.PENDING_VERIFICATION:
+            return False, "Email verification required"
+        if self.status != AccountStatus.ACTIVE:
+            return False, f"Account is {self.status.value}"
+        return True, None
+
+    def can_refresh(self) -> tuple[bool, str | None]:
+        """
+        Check if a session that exists may go on.
+
+        A lock does not end it: whoever guesses passwords would otherwise log the owner out.
+
+        Returns:
+            Tuple of (can_refresh, error_message)
+        """
+        if self.deleted_at:
+            return False, "Account has been deleted"
+        if self.status == AccountStatus.PENDING_VERIFICATION:
+            return False, "Email verification required"
         if self.status != AccountStatus.ACTIVE:
             return False, f"Account is {self.status.value}"
         return True, None

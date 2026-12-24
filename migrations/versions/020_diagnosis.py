@@ -1,4 +1,4 @@
-"""Slot 020: diagnosis service. Empty until filled.
+"""Slot 020: diagnosis service (ciphertext-width record codes and the clinical review fields).
 
 Revision ID: 020_diagnosis
 Revises: 019_therapy
@@ -20,8 +20,8 @@ is created ``WITH (security_invoker = true)``.
 """
 from __future__ import annotations
 
-import sqlalchemy as sa  # noqa: F401  (for the owner's upgrade() and downgrade())
-from alembic import context, op  # noqa: F401  (for the owner's upgrade() and downgrade())
+import sqlalchemy as sa
+from alembic import context, op
 
 # Alembic identifiers
 revision = "020_diagnosis"
@@ -36,8 +36,25 @@ def _is_postgres() -> bool:
 
 
 def upgrade() -> None:
-    pass
+    if not _is_postgres():
+        return
+    # MVP-128: the codes name the diagnosis, so they are PHI and stored encrypted. A ciphertext does not fit VARCHAR(20).
+    for column in ("dsm5_code", "icd11_code"):
+        op.alter_column("diagnosis_records", column, type_=sa.Text(), existing_type=sa.String(20), existing_nullable=True)
+    # MVP-130: the default is only for rows that exist already. A writer must never rely on it: it says whether a
+    # clinician has to review the record, and writes true when it does not know.
+    op.add_column("diagnosis_records",
+                  sa.Column("requires_clinical_review", sa.Boolean(), nullable=False, server_default=sa.false()))
+    op.add_column("diagnosis_records", sa.Column("confidence_level", sa.String(20), nullable=True))
 
 
 def downgrade() -> None:
-    pass
+    if not _is_postgres():
+        return
+    # No USING cast on purpose: Postgres then refuses a code longer than 20 characters and the revision rolls back. A
+    # cast would cut the ciphertext without an error, and it could never be decrypted again. Erase or migrate those
+    # rows first.
+    for column in ("dsm5_code", "icd11_code"):
+        op.alter_column("diagnosis_records", column, type_=sa.String(20), existing_type=sa.Text(), existing_nullable=True)
+    op.drop_column("diagnosis_records", "confidence_level")
+    op.drop_column("diagnosis_records", "requires_clinical_review")

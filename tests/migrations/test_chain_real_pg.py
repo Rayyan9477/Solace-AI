@@ -234,14 +234,12 @@ async def test_mvp_041_schema_head_check_passes_as_app_role(pg_server, fresh_dat
 # added here with a reason. This file is WS-02's, so both changes are WS-02 requests.
 RLS_DEFERRED: frozenset[str] = frozenset({
     "escalations",              # non-RLS by design (IF-03); WS-12.4 keeps it so in slot 014, WS-12.12 pseudonymizes on erasure
+    "erasure_requests",         # slot 012 (WS-14.14): written after the user is gone and read by an admin; ids, service names and counts only
     "notifications",            # non-RLS by design (IF-03); WS-13.3 keeps the slot 015 notification tables non-RLS
     "oauth_accounts",           # non-RLS by design (IF-03): written before authentication (WS-08.12)
     "crisis_alerts",            # non-RLS by design (IF-03), slot 015 (WS-13.3): consumers, sweeps and link clicks have no user context; no message text
     "risk_alert_windows",       # non-RLS by design (IF-03), slot 015 (WS-13.3): consumers and the digest sweep have no user context; no message text
     "account_tokens",           # slot 012 (WS-14.4): looked up by token hash before authentication, so no user context
-    "session_summaries",        # WS-17.3 puts it under RLS in slot 018
-    "therapeutic_events",       # WS-17.3 puts it under RLS in slot 018
-    "memory_user_profiles",     # WS-17.3 puts it under RLS in slot 018
     "event_dead_letter",        # non-RLS by design (IF-03): slot 010 (WS-06.1); written by consumers and reapers outside any user context
 })
 # SECURITY DEFINER functions in public, by regprocedure signature, each with why it cannot leak rows. Empty today.

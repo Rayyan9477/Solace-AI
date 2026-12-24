@@ -40,8 +40,10 @@ x-app-environment: &app-env
   AUTH_PUBLIC_KEYS_JSON: ${AUTH_PUBLIC_KEYS_JSON:-}
   AUTH_ACTIVE_KID: ${AUTH_ACTIVE_KID:-}
   AUTH_ACCEPT_LEGACY_HS256: ${AUTH_ACCEPT_LEGACY_HS256:-true}
-  ENCRYPTION_MASTER_KEY: ${ENCRYPTION_MASTER_KEY:-}
-  ENCRYPTION_SEARCH_HASH_SALT: ${ENCRYPTION_SEARCH_HASH_SALT:-}
+  # Public dev-only values, so that a PHI service is ready on the defaults (WS-04.8). ProductionGuards
+  # refuses both in staging and production, and docker-compose.prod.yml has no default for either.
+  ENCRYPTION_MASTER_KEY: ${ENCRYPTION_MASTER_KEY:-dev-only-insecure-key-32-bytes!!}
+  ENCRYPTION_SEARCH_HASH_SALT: ${ENCRYPTION_SEARCH_HASH_SALT:-dev-only-insecure-search-hash-salt}
   ENCRYPTION_KEY_ID: ${ENCRYPTION_KEY_ID:-k1}
   ENCRYPTION_RETIRED_KEYS_JSON: ${ENCRYPTION_RETIRED_KEYS_JSON:-}
   AUDIT_HMAC_KEY: ${AUDIT_HMAC_KEY:-}

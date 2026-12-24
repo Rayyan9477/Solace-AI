@@ -1,0 +1,38 @@
+{
+  "consumer": "client",
+  "provider": "orchestrator",
+  "interaction": "history",
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/orchestrator/sessions/{session_id}/history",
+    "headers_required": ["Authorization"],
+    "body_example": null,
+    "path_example": {"session_id": "00000000-0000-4000-c000-000000000001"},
+    "query_example": {"thread_id": "00000000-0000-4000-b000-000000000001"}
+  },
+  "response": {
+    "status": 200,
+    "body_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The thread in query_example belongs to the sender, 00000000-0000-4000-a000-000000000001.",
+      "type": "object",
+      "required": ["thread_id", "messages", "message_count", "last_activity"],
+      "properties": {
+        "thread_id": {"const": "00000000-0000-4000-b000-000000000001"},
+        "messages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["role", "content"],
+            "properties": {
+              "role": {"enum": ["user", "assistant", "system"]},
+              "content": {"type": "string"}
+            }
+          }
+        },
+        "message_count": {"type": "integer", "minimum": 0},
+        "last_activity": {"type": ["string", "null"]}
+      }
+    }
+  }
+}

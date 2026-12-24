@@ -5,7 +5,7 @@ on the load-bearing safety fields, and reads-through on a cache miss. These test
 drive the real ``TherapyOrchestrator`` with a fakeredis-backed store and prove:
 
   * ``start_session`` persists the session durably;
-  * a crisis message durably records the escalation (``current_risk`` HIGH +
+  * a crisis message durably records the escalation (``current_risk`` CRITICAL +
     ``safety_flags``) — the state a concurrent write must never clobber;
   * a FRESH worker (new SessionManager, same Redis server) recovers the live
     session — including the safety escalation — via read-through.
@@ -19,6 +19,7 @@ from uuid import uuid4
 
 import fakeredis.aioredis
 import pytest
+from solace_clinical import CATEGORIES
 
 from services.therapy_service.src.domain.service import TherapyOrchestrator
 from services.therapy_service.src.domain.session_manager import SessionManager
@@ -69,8 +70,8 @@ async def test_crisis_escalation_is_durably_persisted() -> None:
 
     stored = await store.get_session(start.session_id)
     assert stored is not None
-    assert stored.current_risk == RiskLevel.HIGH  # escalation survived to the store
-    assert any("kill myself" in flag for flag in stored.safety_flags)
+    assert stored.current_risk == RiskLevel.CRITICAL  # escalation survived to the store
+    assert stored.safety_flags and set(stored.safety_flags) <= CATEGORIES  # codes, never the user's words
 
 
 @pytest.mark.asyncio
@@ -92,6 +93,6 @@ async def test_fresh_worker_recovers_live_session_via_read_through() -> None:
     recovered = await orch_b._load_session(start.session_id)
 
     assert recovered is not None
-    assert recovered.current_risk == RiskLevel.HIGH  # durable safety state recovered
+    assert recovered.current_risk == RiskLevel.CRITICAL  # durable safety state recovered
     # Read-through hydrated worker B's cache for subsequent in-request mutations.
     assert mgr_b.get_session(start.session_id) is not None

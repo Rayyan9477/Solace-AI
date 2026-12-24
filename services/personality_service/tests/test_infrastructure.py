@@ -485,19 +485,12 @@ class TestUnitOfWork:
 class TestRepositoryFactory:
     """Tests for RepositoryFactory."""
 
-    def test_get_default_raises_in_test_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Test that get_default raises RuntimeError when ENVIRONMENT=test."""
-        monkeypatch.setenv("ENVIRONMENT", "test")
-        RepositoryFactory.reset()
-        with pytest.raises(RuntimeError, match="tests/fixtures.py"):
-            RepositoryFactory.get_default()
-
-    def test_get_default_creates_repo_in_development(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Test that get_default creates a repository in development mode."""
-        monkeypatch.setenv("ENVIRONMENT", "development")
-        RepositoryFactory.reset()
-        repo = RepositoryFactory.get_default()
-        assert repo is not None
+    def test_create_postgres_binds_the_codec(self, fake_codec) -> None:
+        """The Postgres repository gets the codec it encrypts with; there is no default instance."""
+        repo = RepositoryFactory.create_postgres(fake_codec)
+        assert repo._codec is fake_codec
+        assert repo._pool_name == "default"
+        assert RepositoryFactory.create_postgres(fake_codec, pool_name="other")._pool_name == "other"
 
     def test_create_unit_of_work_with_explicit_repo(self) -> None:
         """Test creating unit of work with an explicit repository."""

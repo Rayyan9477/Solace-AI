@@ -1,8 +1,13 @@
 """
 Solace-AI Therapy Service - PostgreSQL Repository Implementations.
 
-PostgreSQL-backed repositories for therapy domain entity persistence.
-Uses asyncpg via PostgresClient for async database operations.
+PostgreSQL-backed repositories for therapy domain entity persistence, on the service's one default
+pool (``solace_app``, FORCE row level security): outside ``acting_as_user`` reads return nothing and
+writes are refused.
+
+``THERAPY_PHI_FIELDS`` is encrypted at rest with the IF-13 codec, bound to ``table.column`` and the
+row's ``user_id``. A JSONB column in it holds one JSON string: the encrypted ``json.dumps`` of its
+value. A stored value that cannot be read raises ``PHIDecryptError``; it is never read as empty.
 
 Architecture Layer: Infrastructure
 Principles: Repository Pattern, Dependency Inversion
@@ -10,19 +15,16 @@ Principles: Repository Pattern, Dependency Inversion
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from typing import Any, ClassVar, TypeVar
 from uuid import UUID
 
 import structlog
 
-try:
-    from solace_infrastructure.database import ConnectionPoolManager
-    from solace_infrastructure.feature_flags import FeatureFlags
-except ImportError:
-    ConnectionPoolManager = None
-    FeatureFlags = None
+from solace_infrastructure.database import ConnectionPoolManager
+from solace_security.phi_codec import PHICodec, PHIDecryptError
 
 from ..domain.entities import (
     HomeworkEntity,
@@ -33,8 +35,6 @@ from ..domain.entities import (
 )
 from ..domain.value_objects import OutcomeMeasure, Technique
 from ..schemas import (
-    DeliveryMode,
-    DifficultyLevel,
     GoalStatus,
     HomeworkStatus,
     OutcomeInstrument,
@@ -49,38 +49,72 @@ from ..schemas import (
 )
 from .repository import Repository
 
-if TYPE_CHECKING:
-    from solace_infrastructure.postgres import PostgresClient
-
 logger = structlog.get_logger(__name__)
+_J = TypeVar("_J", list, dict)
+
+# Encrypted at rest. Scores, phases, modalities, skills_* (technique names) and current_risk stay readable.
+THERAPY_PHI_FIELDS: dict[str, tuple[str, ...]] = {
+    "treatment_plans": (
+        "primary_diagnosis", "secondary_diagnoses", "treatment_goals", "termination_reason", "contraindications",
+    ),
+    "therapy_sessions": (
+        "agenda_items", "topics_covered", "insights_gained", "safety_flags", "summary", "next_session_focus",
+    ),
+    "outcome_measures": ("notes", "subscale_scores"),
+}
+
+
+class _PostgresRepository:
+    """The default pool, the table name and the PHI encryption that the four repositories share."""
+
+    POOL_NAME = "default"
+    TABLE: ClassVar[str]
+
+    def __init__(self, codec: PHICodec, schema: str = "public") -> None:
+        if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", schema):
+            raise ValueError(f"Invalid schema name: {schema}")
+        self._codec = codec
+        self._table = f"{schema}.{self.TABLE}"  # table name from config, not user input
+
+    def _acquire(self):
+        """Get a connection from the service's default pool; it carries the acting user for RLS."""
+        return ConnectionPoolManager.acquire(self.POOL_NAME)
+
+    def _encrypt(self, column: str, value: str | None, owner_id: UUID) -> str | None:
+        return self._codec.encrypt(value, field=f"{self.TABLE}.{column}", owner_id=owner_id)
+
+    def _encrypt_json(self, column: str, value: list | dict, owner_id: UUID) -> str | None:
+        return self._encrypt(column, json.dumps(value), owner_id)
+
+    def _decrypt(self, row: dict[str, Any], column: str) -> str | None:
+        return self._codec.decrypt(row[column], field=f"{self.TABLE}.{column}", owner_id=row["user_id"])
+
+    def _decrypt_json(self, row: dict[str, Any], column: str, kind: type[_J]) -> _J:
+        """Decrypt a JSONB PHI column. Clear JSON goes through the codec too, which refuses it in strict."""
+        stored = row[column]
+        text = stored if isinstance(stored, str) else json.dumps(stored)
+        text = self._decrypt({**row, column: text}, column)
+        try:
+            value = json.loads(text)
+        except ValueError:  # it holds the whole plaintext, so it is not chained
+            value = None
+        if not isinstance(value, kind):
+            raise PHIDecryptError(f"malformed JSON for field {self.TABLE}.{column}")
+        return value
 
 
 # ---------------------------------------------------------------------------
 # Treatment Plan Repository
 # ---------------------------------------------------------------------------
 
-class PostgresTreatmentPlanRepository(Repository[TreatmentPlanEntity]):
+class PostgresTreatmentPlanRepository(_PostgresRepository, Repository[TreatmentPlanEntity]):
     """PostgreSQL implementation of treatment plan repository."""
 
-    POOL_NAME = "therapy_db"
-
-    def __init__(self, client: PostgresClient, schema: str = "public") -> None:
-        import re as _re
-        assert _re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', schema), f"Invalid schema name: {schema}"
-        self._client = client
-        self._table = f"{schema}.treatment_plans"  # table name from config, not user input
-
-    def _acquire(self):
-        """Get connection from ConnectionPoolManager or legacy client."""
-        if ConnectionPoolManager is not None and FeatureFlags is not None and FeatureFlags.is_enabled("use_connection_pool_manager"):
-            return ConnectionPoolManager.acquire(self.POOL_NAME)
-        if self._client is not None:
-            return self._client.acquire()
-        raise Exception("No database connection available.")
+    TABLE = "treatment_plans"
 
     async def get(self, plan_id: UUID) -> TreatmentPlanEntity | None:
         """Get treatment plan by ID."""
-        query = f"SELECT * FROM {self._table} WHERE plan_id = $1"
+        query = f"SELECT * FROM {self._table} WHERE id = $1"
         async with self._acquire() as conn:
             row = await conn.fetchrow(query, plan_id)
             if row is None:
@@ -91,20 +125,20 @@ class PostgresTreatmentPlanRepository(Repository[TreatmentPlanEntity]):
         """Save or update treatment plan."""
         query = f"""
             INSERT INTO {self._table} (
-                plan_id, user_id, primary_diagnosis, secondary_diagnoses,
+                id, user_id, primary_diagnosis, secondary_diagnoses,
                 severity, stepped_care_level, primary_modality, adjunct_modalities,
                 current_phase, phase_sessions_completed, total_sessions_completed,
-                session_frequency_per_week, response_status, goals,
+                session_frequency_per_week, response_status, treatment_goals,
                 skills_acquired, skills_in_progress, contraindications,
                 baseline_phq9, latest_phq9, baseline_gad7, latest_gad7,
                 created_at, updated_at, target_completion, review_date,
-                is_active, termination_reason, version
+                is_active, termination_reason, version, encryption_key_id
             ) VALUES (
                 $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
                 $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                $24, $25, $26, $27, $28
+                $24, $25, $26, $27, $28, $29
             )
-            ON CONFLICT (plan_id) DO UPDATE SET
+            ON CONFLICT (id) DO UPDATE SET
                 primary_diagnosis = EXCLUDED.primary_diagnosis,
                 secondary_diagnoses = EXCLUDED.secondary_diagnoses,
                 severity = EXCLUDED.severity,
@@ -116,7 +150,7 @@ class PostgresTreatmentPlanRepository(Repository[TreatmentPlanEntity]):
                 total_sessions_completed = EXCLUDED.total_sessions_completed,
                 session_frequency_per_week = EXCLUDED.session_frequency_per_week,
                 response_status = EXCLUDED.response_status,
-                goals = EXCLUDED.goals,
+                treatment_goals = EXCLUDED.treatment_goals,
                 skills_acquired = EXCLUDED.skills_acquired,
                 skills_in_progress = EXCLUDED.skills_in_progress,
                 contraindications = EXCLUDED.contraindications,
@@ -129,7 +163,8 @@ class PostgresTreatmentPlanRepository(Repository[TreatmentPlanEntity]):
                 review_date = EXCLUDED.review_date,
                 is_active = EXCLUDED.is_active,
                 termination_reason = EXCLUDED.termination_reason,
-                version = EXCLUDED.version
+                version = EXCLUDED.version,
+                encryption_key_id = EXCLUDED.encryption_key_id
             RETURNING *
         """
         async with self._acquire() as conn:
@@ -137,21 +172,21 @@ class PostgresTreatmentPlanRepository(Repository[TreatmentPlanEntity]):
                 query,
                 plan.plan_id,
                 plan.user_id,
-                plan.primary_diagnosis,
-                json.dumps(plan.secondary_diagnoses),
+                self._encrypt("primary_diagnosis", plan.primary_diagnosis, plan.user_id),
+                self._encrypt_json("secondary_diagnoses", plan.secondary_diagnoses, plan.user_id),
                 plan.severity.value,
-                plan.stepped_care_level.value,
+                str(plan.stepped_care_level.value),
                 plan.primary_modality.value,
-                json.dumps([m.value for m in plan.adjunct_modalities]),
+                [m.value for m in plan.adjunct_modalities],
                 plan.current_phase.value,
                 plan.phase_sessions_completed,
                 plan.total_sessions_completed,
                 plan.session_frequency_per_week,
                 plan.response_status.value,
-                json.dumps([self._goal_to_dict(g) for g in plan.goals]),
-                json.dumps(plan.skills_acquired),
-                json.dumps(plan.skills_in_progress),
-                json.dumps(plan.contraindications),
+                self._encrypt_json("treatment_goals", [self._goal_to_dict(g) for g in plan.goals], plan.user_id),
+                plan.skills_acquired,
+                plan.skills_in_progress,
+                self._encrypt_json("contraindications", plan.contraindications, plan.user_id),
                 plan.baseline_phq9,
                 plan.latest_phq9,
                 plan.baseline_gad7,
@@ -161,15 +196,16 @@ class PostgresTreatmentPlanRepository(Repository[TreatmentPlanEntity]):
                 plan.target_completion,
                 plan.review_date,
                 plan.is_active,
-                plan.termination_reason,
+                self._encrypt("termination_reason", plan.termination_reason, plan.user_id),
                 plan.version,
+                self._codec.active_key_id,
             )
             logger.debug("treatment_plan_saved_postgres", plan_id=str(plan.plan_id))
             return plan
 
     async def delete(self, plan_id: UUID) -> bool:
         """Delete treatment plan."""
-        query = f"DELETE FROM {self._table} WHERE plan_id = $1"
+        query = f"DELETE FROM {self._table} WHERE id = $1"
         async with self._acquire() as conn:
             result = await conn.execute(query, plan_id)
             deleted = result.split()[-1] != "0"
@@ -294,59 +330,35 @@ class PostgresTreatmentPlanRepository(Repository[TreatmentPlanEntity]):
         )
 
     def _row_to_entity(self, row: dict[str, Any]) -> TreatmentPlanEntity:
-        secondary = row.get("secondary_diagnoses", [])
-        if isinstance(secondary, str):
-            secondary = json.loads(secondary)
-
-        adjunct = row.get("adjunct_modalities", [])
-        if isinstance(adjunct, str):
-            adjunct = json.loads(adjunct)
-
-        goals_raw = row.get("goals", [])
-        if isinstance(goals_raw, str):
-            goals_raw = json.loads(goals_raw)
-
-        skills_acq = row.get("skills_acquired", [])
-        if isinstance(skills_acq, str):
-            skills_acq = json.loads(skills_acq)
-
-        skills_ip = row.get("skills_in_progress", [])
-        if isinstance(skills_ip, str):
-            skills_ip = json.loads(skills_ip)
-
-        contras = row.get("contraindications", [])
-        if isinstance(contras, str):
-            contras = json.loads(contras)
-
         return TreatmentPlanEntity(
-            plan_id=row["plan_id"],
+            plan_id=row["id"],
             user_id=row["user_id"],
-            primary_diagnosis=row.get("primary_diagnosis", ""),
-            secondary_diagnoses=secondary,
-            severity=SeverityLevel.from_string(row["severity"]) if row.get("severity") else SeverityLevel.MODERATE,
-            stepped_care_level=SteppedCareLevel(row["stepped_care_level"]) if row.get("stepped_care_level") is not None else SteppedCareLevel.MEDIUM_INTENSITY,
-            primary_modality=TherapyModality(row["primary_modality"]) if row.get("primary_modality") else TherapyModality.CBT,
-            adjunct_modalities=[TherapyModality(m) for m in adjunct],
-            current_phase=TreatmentPhase(row["current_phase"]) if row.get("current_phase") else TreatmentPhase.FOUNDATION,
-            phase_sessions_completed=row.get("phase_sessions_completed", 0),
-            total_sessions_completed=row.get("total_sessions_completed", 0),
-            session_frequency_per_week=row.get("session_frequency_per_week", 1),
-            response_status=ResponseStatus(row["response_status"]) if row.get("response_status") else ResponseStatus.NOT_STARTED,
-            goals=[self._dict_to_goal(g) for g in goals_raw],
-            skills_acquired=skills_acq,
-            skills_in_progress=skills_ip,
-            contraindications=contras,
-            baseline_phq9=row.get("baseline_phq9"),
-            latest_phq9=row.get("latest_phq9"),
-            baseline_gad7=row.get("baseline_gad7"),
-            latest_gad7=row.get("latest_gad7"),
+            primary_diagnosis=self._decrypt(row, "primary_diagnosis"),
+            secondary_diagnoses=self._decrypt_json(row, "secondary_diagnoses", list),
+            severity=SeverityLevel.from_string(row["severity"]),
+            stepped_care_level=SteppedCareLevel(int(row["stepped_care_level"])),
+            primary_modality=TherapyModality(row["primary_modality"]),
+            adjunct_modalities=[TherapyModality(m) for m in row["adjunct_modalities"]],
+            current_phase=TreatmentPhase(row["current_phase"]),
+            phase_sessions_completed=row["phase_sessions_completed"],
+            total_sessions_completed=row["total_sessions_completed"],
+            session_frequency_per_week=row["session_frequency_per_week"],
+            response_status=ResponseStatus(row["response_status"]),
+            goals=[self._dict_to_goal(g) for g in self._decrypt_json(row, "treatment_goals", list)],
+            skills_acquired=row["skills_acquired"],
+            skills_in_progress=row["skills_in_progress"],
+            contraindications=self._decrypt_json(row, "contraindications", list),
+            baseline_phq9=row["baseline_phq9"],
+            latest_phq9=row["latest_phq9"],
+            baseline_gad7=row["baseline_gad7"],
+            latest_gad7=row["latest_gad7"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
-            target_completion=row.get("target_completion"),
-            review_date=row.get("review_date"),
-            is_active=row.get("is_active", True),
-            termination_reason=row.get("termination_reason"),
-            version=row.get("version", 1),
+            target_completion=row["target_completion"],
+            review_date=row["review_date"],
+            is_active=row["is_active"],
+            termination_reason=self._decrypt(row, "termination_reason"),
+            version=row["version"],
         )
 
 
@@ -354,28 +366,14 @@ class PostgresTreatmentPlanRepository(Repository[TreatmentPlanEntity]):
 # Therapy Session Repository
 # ---------------------------------------------------------------------------
 
-class PostgresTherapySessionRepository(Repository[TherapySessionEntity]):
+class PostgresTherapySessionRepository(_PostgresRepository, Repository[TherapySessionEntity]):
     """PostgreSQL implementation of therapy session repository."""
 
-    POOL_NAME = "therapy_db"
-
-    def __init__(self, client: PostgresClient, schema: str = "public") -> None:
-        import re as _re
-        assert _re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', schema), f"Invalid schema name: {schema}"
-        self._client = client
-        self._table = f"{schema}.therapy_sessions"  # table name from config, not user input
-
-    def _acquire(self):
-        """Get connection from ConnectionPoolManager or legacy client."""
-        if ConnectionPoolManager is not None and FeatureFlags is not None and FeatureFlags.is_enabled("use_connection_pool_manager"):
-            return ConnectionPoolManager.acquire(self.POOL_NAME)
-        if self._client is not None:
-            return self._client.acquire()
-        raise Exception("No database connection available.")
+    TABLE = "therapy_sessions"
 
     async def get(self, session_id: UUID) -> TherapySessionEntity | None:
         """Get therapy session by ID."""
-        query = f"SELECT * FROM {self._table} WHERE session_id = $1"
+        query = f"SELECT * FROM {self._table} WHERE id = $1"
         async with self._acquire() as conn:
             row = await conn.fetchrow(query, session_id)
             if row is None:
@@ -383,29 +381,36 @@ class PostgresTherapySessionRepository(Repository[TherapySessionEntity]):
             return self._row_to_entity(dict(row))
 
     async def save(self, session: TherapySessionEntity) -> TherapySessionEntity:
-        """Save or update therapy session."""
+        """Save or update therapy session.
+
+        Interventions and homework belong in ``therapy_interventions`` and ``homework_assignments``,
+        which nothing writes yet: they are not stored, and read back as ``[]``.
+        """
+        if session.interventions or session.homework_assigned:
+            logger.warning(
+                "therapy_session_children_not_stored", session_id=str(session.session_id),
+                interventions=len(session.interventions), homework=len(session.homework_assigned),
+            )
         query = f"""
             INSERT INTO {self._table} (
-                session_id, user_id, treatment_plan_id, session_number,
+                id, user_id, treatment_plan_id, session_number,
                 current_phase, started_at, ended_at,
                 mood_rating_start, mood_rating_end,
-                agenda_items, topics_covered, interventions,
-                homework_assigned, skills_practiced, insights_gained,
+                agenda_items, topics_covered, skills_practiced, insights_gained,
                 current_risk, safety_flags, session_rating, alliance_score,
-                summary, next_session_focus, version
+                summary, next_session_focus, version,
+                created_at, updated_at, encryption_key_id
             ) VALUES (
                 $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-                $13, $14, $15, $16, $17, $18, $19, $20, $21, $22
+                $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23
             )
-            ON CONFLICT (session_id) DO UPDATE SET
+            ON CONFLICT (id) DO UPDATE SET
                 current_phase = EXCLUDED.current_phase,
                 ended_at = EXCLUDED.ended_at,
                 mood_rating_start = EXCLUDED.mood_rating_start,
                 mood_rating_end = EXCLUDED.mood_rating_end,
                 agenda_items = EXCLUDED.agenda_items,
                 topics_covered = EXCLUDED.topics_covered,
-                interventions = EXCLUDED.interventions,
-                homework_assigned = EXCLUDED.homework_assigned,
                 skills_practiced = EXCLUDED.skills_practiced,
                 insights_gained = EXCLUDED.insights_gained,
                 current_risk = EXCLUDED.current_risk,
@@ -414,7 +419,9 @@ class PostgresTherapySessionRepository(Repository[TherapySessionEntity]):
                 alliance_score = EXCLUDED.alliance_score,
                 summary = EXCLUDED.summary,
                 next_session_focus = EXCLUDED.next_session_focus,
-                version = EXCLUDED.version
+                version = EXCLUDED.version,
+                updated_at = EXCLUDED.updated_at,
+                encryption_key_id = EXCLUDED.encryption_key_id
             RETURNING *
         """
         async with self._acquire() as conn:
@@ -429,26 +436,27 @@ class PostgresTherapySessionRepository(Repository[TherapySessionEntity]):
                 session.ended_at,
                 session.mood_rating_start,
                 session.mood_rating_end,
-                json.dumps(session.agenda_items),
-                json.dumps(session.topics_covered),
-                json.dumps([self._intervention_to_dict(i) for i in session.interventions]),
-                json.dumps([self._homework_to_dict(h) for h in session.homework_assigned]),
-                json.dumps(session.skills_practiced),
-                json.dumps(session.insights_gained),
+                self._encrypt_json("agenda_items", session.agenda_items, session.user_id),
+                self._encrypt_json("topics_covered", session.topics_covered, session.user_id),
+                session.skills_practiced,
+                self._encrypt_json("insights_gained", session.insights_gained, session.user_id),
                 session.current_risk.value,
-                json.dumps(session.safety_flags),
+                self._encrypt_json("safety_flags", session.safety_flags, session.user_id),
                 session.session_rating,
                 session.alliance_score,
-                session.summary,
-                session.next_session_focus,
+                self._encrypt("summary", session.summary, session.user_id),
+                self._encrypt("next_session_focus", session.next_session_focus, session.user_id),
                 session.version,
+                session.started_at,  # the entity has no created_at
+                datetime.now(timezone.utc),
+                self._codec.active_key_id,
             )
             logger.debug("therapy_session_saved_postgres", session_id=str(session.session_id))
             return session
 
     async def delete(self, session_id: UUID) -> bool:
         """Delete therapy session."""
-        query = f"DELETE FROM {self._table} WHERE session_id = $1"
+        query = f"DELETE FROM {self._table} WHERE id = $1"
         async with self._acquire() as conn:
             result = await conn.execute(query, session_id)
             deleted = result.split()[-1] != "0"
@@ -621,57 +629,29 @@ class PostgresTherapySessionRepository(Repository[TherapySessionEntity]):
         )
 
     def _row_to_entity(self, row: dict[str, Any]) -> TherapySessionEntity:
-        agenda = row.get("agenda_items", [])
-        if isinstance(agenda, str):
-            agenda = json.loads(agenda)
-
-        topics = row.get("topics_covered", [])
-        if isinstance(topics, str):
-            topics = json.loads(topics)
-
-        interventions_raw = row.get("interventions", [])
-        if isinstance(interventions_raw, str):
-            interventions_raw = json.loads(interventions_raw)
-
-        homework_raw = row.get("homework_assigned", [])
-        if isinstance(homework_raw, str):
-            homework_raw = json.loads(homework_raw)
-
-        skills = row.get("skills_practiced", [])
-        if isinstance(skills, str):
-            skills = json.loads(skills)
-
-        insights = row.get("insights_gained", [])
-        if isinstance(insights, str):
-            insights = json.loads(insights)
-
-        safety = row.get("safety_flags", [])
-        if isinstance(safety, str):
-            safety = json.loads(safety)
-
         return TherapySessionEntity(
-            session_id=row["session_id"],
+            session_id=row["id"],
             user_id=row["user_id"],
             treatment_plan_id=row["treatment_plan_id"],
-            session_number=row.get("session_number", 1),
-            current_phase=SessionPhase(row["current_phase"]) if row.get("current_phase") else SessionPhase.PRE_SESSION,
+            session_number=row["session_number"],
+            current_phase=SessionPhase(row["current_phase"]),
             started_at=row["started_at"],
-            ended_at=row.get("ended_at"),
-            mood_rating_start=row.get("mood_rating_start"),
-            mood_rating_end=row.get("mood_rating_end"),
-            agenda_items=agenda,
-            topics_covered=topics,
-            interventions=[self._dict_to_intervention(i) for i in interventions_raw],
-            homework_assigned=[self._dict_to_homework(h) for h in homework_raw],
-            skills_practiced=skills,
-            insights_gained=insights,
-            current_risk=RiskLevel(row["current_risk"]) if row.get("current_risk") else RiskLevel.NONE,
-            safety_flags=safety,
-            session_rating=row.get("session_rating"),
-            alliance_score=row.get("alliance_score"),
-            summary=row.get("summary", ""),
-            next_session_focus=row.get("next_session_focus", ""),
-            version=row.get("version", 1),
+            ended_at=row["ended_at"],
+            mood_rating_start=row["mood_rating_start"],
+            mood_rating_end=row["mood_rating_end"],
+            agenda_items=self._decrypt_json(row, "agenda_items", list),
+            topics_covered=self._decrypt_json(row, "topics_covered", list),
+            interventions=[],
+            homework_assigned=[],
+            skills_practiced=row["skills_practiced"],
+            insights_gained=self._decrypt_json(row, "insights_gained", list),
+            current_risk=RiskLevel(row["current_risk"]),
+            safety_flags=self._decrypt_json(row, "safety_flags", list),
+            session_rating=row["session_rating"],
+            alliance_score=row["alliance_score"],
+            summary=self._decrypt(row, "summary") or "",
+            next_session_focus=self._decrypt(row, "next_session_focus") or "",
+            version=row["version"],
         )
 
 
@@ -679,28 +659,19 @@ class PostgresTherapySessionRepository(Repository[TherapySessionEntity]):
 # Technique Repository
 # ---------------------------------------------------------------------------
 
-class PostgresTechniqueRepository:
-    """PostgreSQL implementation of technique repository."""
+class PostgresTechniqueRepository(_PostgresRepository):
+    """PostgreSQL implementation of technique repository: reference data, no PHI, no owner.
 
-    POOL_NAME = "therapy_db"
+    ``therapy_techniques`` has no column for category, instructions, duration, difficulty, delivery
+    mode, homework, prerequisites, target symptoms or effectiveness. They are not stored: a technique
+    read back carries the ``Technique`` defaults and COGNITIVE_RESTRUCTURING as its category.
+    """
 
-    def __init__(self, client: PostgresClient, schema: str = "public") -> None:
-        import re as _re
-        assert _re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', schema), f"Invalid schema name: {schema}"
-        self._client = client
-        self._table = f"{schema}.therapy_techniques"  # table name from config, not user input
-
-    def _acquire(self):
-        """Get connection from ConnectionPoolManager or legacy client."""
-        if ConnectionPoolManager is not None and FeatureFlags is not None and FeatureFlags.is_enabled("use_connection_pool_manager"):
-            return ConnectionPoolManager.acquire(self.POOL_NAME)
-        if self._client is not None:
-            return self._client.acquire()
-        raise Exception("No database connection available.")
+    TABLE = "therapy_techniques"
 
     async def get(self, technique_id: UUID) -> Technique | None:
         """Get technique by ID."""
-        query = f"SELECT * FROM {self._table} WHERE technique_id = $1"
+        query = f"SELECT * FROM {self._table} WHERE id = $1"
         async with self._acquire() as conn:
             row = await conn.fetchrow(query, technique_id)
             if row is None:
@@ -717,30 +688,16 @@ class PostgresTechniqueRepository:
             return self._row_to_value_object(dict(row))
 
     async def save(self, technique: Technique) -> Technique:
-        """Save or update technique."""
+        """Save or update technique. An update keeps ``technique_code``, the row's stable key."""
         query = f"""
             INSERT INTO {self._table} (
-                technique_id, name, modality, category, description,
-                instructions, duration_minutes, difficulty, delivery_mode,
-                requires_homework, contraindications, prerequisites,
-                target_symptoms, effectiveness_rating, evidence_level
-            ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
-            )
-            ON CONFLICT (technique_id) DO UPDATE SET
+                id, technique_code, name, modality, description, contraindications, evidence_level
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+            ON CONFLICT (id) DO UPDATE SET
                 name = EXCLUDED.name,
                 modality = EXCLUDED.modality,
-                category = EXCLUDED.category,
                 description = EXCLUDED.description,
-                instructions = EXCLUDED.instructions,
-                duration_minutes = EXCLUDED.duration_minutes,
-                difficulty = EXCLUDED.difficulty,
-                delivery_mode = EXCLUDED.delivery_mode,
-                requires_homework = EXCLUDED.requires_homework,
                 contraindications = EXCLUDED.contraindications,
-                prerequisites = EXCLUDED.prerequisites,
-                target_symptoms = EXCLUDED.target_symptoms,
-                effectiveness_rating = EXCLUDED.effectiveness_rating,
                 evidence_level = EXCLUDED.evidence_level
             RETURNING *
         """
@@ -748,19 +705,11 @@ class PostgresTechniqueRepository:
             await conn.fetchrow(
                 query,
                 technique.technique_id,
+                self._technique_code(technique.name),
                 technique.name,
                 technique.modality.value,
-                technique.category.value,
                 technique.description,
-                technique.instructions,
-                technique.duration_minutes,
-                technique.difficulty.value,
-                technique.delivery_mode.value,
-                technique.requires_homework,
-                json.dumps(list(technique.contraindications)),
-                json.dumps(list(technique.prerequisites)),
-                json.dumps(list(technique.target_symptoms)),
-                str(technique.effectiveness_rating),
+                list(technique.contraindications),
                 technique.evidence_level,
             )
             logger.debug("technique_saved_postgres", technique_id=str(technique.technique_id))
@@ -768,7 +717,7 @@ class PostgresTechniqueRepository:
 
     async def delete(self, technique_id: UUID) -> bool:
         """Delete technique."""
-        query = f"DELETE FROM {self._table} WHERE technique_id = $1"
+        query = f"DELETE FROM {self._table} WHERE id = $1"
         async with self._acquire() as conn:
             result = await conn.execute(query, technique_id)
             deleted = result.split()[-1] != "0"
@@ -778,7 +727,7 @@ class PostgresTechniqueRepository:
 
     async def get_by_modality(self, modality: str) -> list[Technique]:
         """Get techniques by modality."""
-        query = f"SELECT * FROM {self._table} WHERE modality = $1"
+        query = f"SELECT * FROM {self._table} WHERE LOWER(modality) = LOWER($1)"
         async with self._acquire() as conn:
             rows = await conn.fetch(query, modality)
             return [self._row_to_value_object(dict(row)) for row in rows]
@@ -790,29 +739,18 @@ class PostgresTechniqueRepository:
         difficulty: str | None = None,
         max_duration: int | None = None,
     ) -> list[Technique]:
-        """Search techniques by criteria."""
-        conditions: list[str] = []
-        params: list[Any] = []
-        idx = 1
+        """Search techniques by criteria.
 
-        if modality is not None:
-            conditions.append(f"modality = ${idx}")
-            params.append(modality)
-            idx += 1
-        if category is not None:
-            conditions.append(f"category = ${idx}")
-            params.append(category)
-            idx += 1
-        if difficulty is not None:
-            conditions.append(f"difficulty = ${idx}")
-            params.append(difficulty)
-            idx += 1
-        if max_duration is not None:
-            conditions.append(f"duration_minutes <= ${idx}")
-            params.append(max_duration)
-            idx += 1
-
-        where = " WHERE " + " AND ".join(conditions) if conditions else ""
+        Raises:
+            ValueError: for a category, difficulty or max_duration filter. The table has no such
+                column, and leaving the filter out would return techniques the caller excluded.
+        """
+        filters = {"category": category, "difficulty": difficulty, "max_duration": max_duration}
+        unsupported = [name for name, value in filters.items() if value is not None]
+        if unsupported:
+            raise ValueError(f"therapy_techniques has no column to filter by {', '.join(unsupported)}")
+        params = [] if modality is None else [modality]
+        where = " WHERE LOWER(modality) = LOWER($1)" if params else ""
         query = f"SELECT * FROM {self._table}{where} ORDER BY name ASC"
         async with self._acquire() as conn:
             rows = await conn.fetch(query, *params)
@@ -824,35 +762,20 @@ class PostgresTechniqueRepository:
         async with self._acquire() as conn:
             return await conn.fetchval(query) or 0
 
+    @staticmethod
+    def _technique_code(name: str) -> str:
+        """The name as an upper-case slug, as in the seed data. Unique in the table (VARCHAR(128))."""
+        return re.sub(r"\W+", "_", name).strip("_").upper()[:128]
+
     def _row_to_value_object(self, row: dict[str, Any]) -> Technique:
-        contras = row.get("contraindications", [])
-        if isinstance(contras, str):
-            contras = json.loads(contras)
-
-        prereqs = row.get("prerequisites", [])
-        if isinstance(prereqs, str):
-            prereqs = json.loads(prereqs)
-
-        symptoms = row.get("target_symptoms", [])
-        if isinstance(symptoms, str):
-            symptoms = json.loads(symptoms)
-
         return Technique(
-            technique_id=row["technique_id"],
+            technique_id=row["id"],
             name=row["name"],
-            modality=TherapyModality(row["modality"]) if row.get("modality") else TherapyModality.CBT,
-            category=TechniqueCategory(row["category"]) if row.get("category") else TechniqueCategory.COGNITIVE_RESTRUCTURING,
-            description=row.get("description", ""),
-            instructions=row.get("instructions", ""),
-            duration_minutes=row.get("duration_minutes", 15),
-            difficulty=DifficultyLevel(row["difficulty"]) if row.get("difficulty") else DifficultyLevel.BEGINNER,
-            delivery_mode=DeliveryMode(row["delivery_mode"]) if row.get("delivery_mode") else DeliveryMode.GUIDED,
-            requires_homework=row.get("requires_homework", False),
-            contraindications=tuple(contras),
-            prerequisites=tuple(prereqs),
-            target_symptoms=tuple(symptoms),
-            effectiveness_rating=Decimal(str(row.get("effectiveness_rating", "0.7"))),
-            evidence_level=row.get("evidence_level", "moderate"),
+            modality=TherapyModality(row["modality"].lower()),  # the seed data stores it in upper case
+            category=TechniqueCategory.COGNITIVE_RESTRUCTURING,
+            description=row["description"] or "",
+            contraindications=tuple(row["contraindications"]),
+            evidence_level=row["evidence_level"],
         )
 
 
@@ -860,28 +783,14 @@ class PostgresTechniqueRepository:
 # Outcome Measure Repository
 # ---------------------------------------------------------------------------
 
-class PostgresOutcomeMeasureRepository:
+class PostgresOutcomeMeasureRepository(_PostgresRepository):
     """PostgreSQL implementation of outcome measure repository."""
 
-    POOL_NAME = "therapy_db"
-
-    def __init__(self, client: PostgresClient, schema: str = "public") -> None:
-        import re as _re
-        assert _re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', schema), f"Invalid schema name: {schema}"
-        self._client = client
-        self._table = f"{schema}.outcome_measures"  # table name from config, not user input
-
-    def _acquire(self):
-        """Get connection from ConnectionPoolManager or legacy client."""
-        if ConnectionPoolManager is not None and FeatureFlags is not None and FeatureFlags.is_enabled("use_connection_pool_manager"):
-            return ConnectionPoolManager.acquire(self.POOL_NAME)
-        if self._client is not None:
-            return self._client.acquire()
-        raise Exception("No database connection available.")
+    TABLE = "outcome_measures"
 
     async def get(self, measure_id: UUID) -> OutcomeMeasure | None:
         """Get outcome measure by ID."""
-        query = f"SELECT * FROM {self._table} WHERE measure_id = $1"
+        query = f"SELECT * FROM {self._table} WHERE id = $1"
         async with self._acquire() as conn:
             row = await conn.fetchrow(query, measure_id)
             if row is None:
@@ -892,15 +801,17 @@ class PostgresOutcomeMeasureRepository:
         """Save outcome measure."""
         query = f"""
             INSERT INTO {self._table} (
-                measure_id, user_id, instrument, raw_score,
-                subscale_scores, recorded_at, session_id, notes
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-            ON CONFLICT (measure_id) DO UPDATE SET
+                id, user_id, instrument, raw_score,
+                subscale_scores, recorded_at, session_id, notes, encryption_key_id
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            ON CONFLICT (id) DO UPDATE SET
                 raw_score = EXCLUDED.raw_score,
                 subscale_scores = EXCLUDED.subscale_scores,
                 recorded_at = EXCLUDED.recorded_at,
                 session_id = EXCLUDED.session_id,
-                notes = EXCLUDED.notes
+                notes = EXCLUDED.notes,
+                encryption_key_id = EXCLUDED.encryption_key_id,
+                updated_at = now()
             RETURNING *
         """
         async with self._acquire() as conn:
@@ -910,17 +821,18 @@ class PostgresOutcomeMeasureRepository:
                 user_id,
                 measure.instrument.value,
                 measure.raw_score,
-                json.dumps(dict(measure.subscale_scores)),
+                self._encrypt_json("subscale_scores", dict(measure.subscale_scores), user_id),
                 measure.recorded_at,
                 measure.session_id,
-                measure.notes,
+                self._encrypt("notes", measure.notes, user_id),
+                self._codec.active_key_id,
             )
             logger.debug("outcome_measure_saved_postgres", measure_id=str(measure.measure_id))
             return measure
 
     async def delete(self, measure_id: UUID) -> bool:
         """Delete outcome measure."""
-        query = f"DELETE FROM {self._table} WHERE measure_id = $1"
+        query = f"DELETE FROM {self._table} WHERE id = $1"
         async with self._acquire() as conn:
             result = await conn.execute(query, measure_id)
             deleted = result.split()[-1] != "0"
@@ -995,18 +907,12 @@ class PostgresOutcomeMeasureRepository:
             return await conn.fetchval(query) or 0
 
     def _row_to_value_object(self, row: dict[str, Any]) -> OutcomeMeasure:
-        subscales = row.get("subscale_scores", {})
-        if isinstance(subscales, str):
-            subscales = json.loads(subscales)
-        if isinstance(subscales, dict):
-            subscales = tuple(subscales.items())
-
         return OutcomeMeasure(
-            measure_id=row["measure_id"],
-            instrument=OutcomeInstrument(row["instrument"]) if row.get("instrument") else OutcomeInstrument.PHQ9,
+            measure_id=row["id"],
+            instrument=OutcomeInstrument(row["instrument"]),
             raw_score=row["raw_score"],
-            subscale_scores=subscales,
-            recorded_at=row["recorded_at"] if row.get("recorded_at") else datetime.now(timezone.utc),
-            session_id=row.get("session_id"),
-            notes=row.get("notes", ""),
+            subscale_scores=tuple(self._decrypt_json(row, "subscale_scores", dict).items()),
+            recorded_at=row["recorded_at"],
+            session_id=row["session_id"],
+            notes=self._decrypt(row, "notes") or "",
         )

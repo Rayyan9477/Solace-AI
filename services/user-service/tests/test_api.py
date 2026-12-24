@@ -6,7 +6,7 @@ Tests authentication, user management, preferences, and consent endpoints.
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
@@ -26,7 +26,9 @@ from src.infrastructure.password_service import PasswordService, PasswordConfig
 from src.infrastructure.token_service import create_token_service
 from src.infrastructure.encryption_service import create_encryption_service
 from src.domain.service import UserService
-from src.auth import SessionManager, SessionConfig, AuthenticationService
+from src.auth import (
+    AuthenticationService, InMemoryRefreshRotationStore, SessionConfig, SessionManager, SessionRevoker,
+)
 
 from fixtures import (
     InMemoryUserRepository,
@@ -73,6 +75,8 @@ def _build_test_app() -> FastAPI:
             secret_key="test_secret_key_for_pytest_only_not_for_production_use_minimum_32_chars",
         )
         state.session_manager = SessionManager(session_config)
+        state.session_revoker = SessionRevoker(state.session_manager, blacklist, access_token_ttl=timedelta(minutes=15))
+        state.rotation_store = InMemoryRefreshRotationStore()
         state.auth_service = AuthenticationService(
             session_manager=state.session_manager,
             jwt_service=state.jwt_service,
@@ -161,15 +165,14 @@ class TestRegistration:
                 "display_name": "Test User",
             },
         )
-        assert response.status_code == 201
-        data = response.json()
-        assert data["email"] == "test@example.com"
-        assert data["display_name"] == "Test User"
-        assert data["status"] == "pending_verification"
-        assert "user_id" in data
+        assert response.status_code == 202
+        assert response.json() == {"status": "accepted"}
+        user = client.portal.call(client.app.state.service.user_repository.get_by_email, "test@example.com")
+        assert user.display_name == "Test User"
+        assert user.status.value == "pending_verification"
 
     def test_register_duplicate_email(self, client: TestClient) -> None:
-        """Test registration fails with duplicate email."""
+        """Test registration answers alike for a duplicate email (MVP-217)."""
         # First registration
         client.post(
             "/api/v1/auth/register",
@@ -189,8 +192,8 @@ class TestRegistration:
                 "display_name": "Another User",
             },
         )
-        assert response.status_code == 409
-        assert "already registered" in response.json()["detail"]
+        assert response.status_code == 202
+        assert response.json() == {"status": "accepted"}
 
     def test_register_invalid_email(self, client: TestClient) -> None:
         """Test registration fails with invalid email."""

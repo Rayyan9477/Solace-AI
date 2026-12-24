@@ -8,7 +8,7 @@ from decimal import Decimal
 from enum import Enum
 from typing import Any
 from uuid import UUID
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class SessionPhase(str, Enum):
@@ -205,6 +205,14 @@ class MessageRequest(BaseModel):
     message: str
     conversation_history: list[dict[str, str]] = Field(default_factory=list)
 
+    @field_validator("conversation_history")
+    @classmethod
+    def _only_the_two_speakers(cls, history: list[dict[str, str]]) -> list[dict[str, str]]:
+        """Refuse every other role: the model obeys a system message, and only our own code may write one."""
+        if any(entry.get("role", "user") not in ("user", "assistant") for entry in history):
+            raise ValueError("a history entry must have the role user or assistant")
+        return history
+
 
 class TherapyResponse(BaseModel):
     """Response from therapy message processing."""
@@ -214,9 +222,20 @@ class TherapyResponse(BaseModel):
     current_phase: SessionPhase
     technique_applied: TechniqueDTO | None = None
     homework_assigned: list[HomeworkDTO] = Field(default_factory=list)
-    safety_alerts: list[str] = Field(default_factory=list)
+    safety_alerts: list[str] = Field(
+        default_factory=list,
+        description="Category codes (solace_clinical.CATEGORIES) of a HIGH or CRITICAL message, never its text",
+    )
     next_steps: list[str] = Field(default_factory=list)
     processing_time_ms: int = 0
+    risk_level: RiskLevel = Field(default=RiskLevel.NONE, description="Level at which this message was screened")
+    risk_categories: list[str] = Field(
+        default_factory=list, description="Category codes of this message, at every level"
+    )
+    degraded: list[str] = Field(
+        default_factory=list,
+        description="Reason codes of what this reply did without, such as crisis_event_publish_failed",
+    )
 
 
 class SessionEndRequest(BaseModel):

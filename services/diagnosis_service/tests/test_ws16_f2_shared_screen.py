@@ -1,7 +1,7 @@
 """WS-16.F2: the diagnosis service decides its crisis flags with the shared screen (``solace_clinical``).
 
-HIGH and CRITICAL raise a flag at the screen's level; ELEVATED stays an indicator and pages nobody (D-06). The screen
-runs before any LLM call and whatever the extractor does, and its own failure counts as HIGH.
+HIGH and CRITICAL raise the flags, and publish one event, at the screen's level; ELEVATED stays an indicator and pages
+nobody (D-06). The screen runs before any LLM call and whatever the extractor does, and its own failure counts as HIGH.
 Crisis texts come from the shared phrase set, are cited by index only and are never written here.
 """
 from __future__ import annotations
@@ -18,16 +18,17 @@ import pytest
 from structlog.testing import capture_logs
 
 from services.diagnosis_service.src import main as diagnosis_main
+from services.diagnosis_service.src.domain import risk as risk_module
 from services.diagnosis_service.src.domain import service as service_module
-from services.diagnosis_service.src.domain import symptom_extractor as extractor_module
 from services.diagnosis_service.src.domain.models import SessionState
+from services.diagnosis_service.src.domain.risk import reported_screen
 from services.diagnosis_service.src.domain.service import DiagnosisService, DiagnosisServiceSettings
 from services.diagnosis_service.src.domain.symptom_extractor import SymptomExtractor, SymptomExtractorSettings
-from services.diagnosis_service.src.events import EventDispatcher, SafetyFlagRaisedEvent, to_kafka_event
+from services.diagnosis_service.src.events import EventDispatcher, SafetyFlagRaisedEvent
 from services.diagnosis_service.src.infrastructure.redis_session_repository import (
     DiagnosisSessionStore, SessionPersistConflict)
 from services.diagnosis_service.src.schemas import DiagnosisPhase, SeverityLevel, SymptomDTO, SymptomType
-from services.diagnosis_service.tests.runtime_fakes import fake_runtime
+from services.diagnosis_service.tests.runtime_fakes import CapturingPublisher, fake_runtime
 from services.orchestrator_service.src.agents.assessment_agent import AssessmentAgentSettings
 from services.orchestrator_service.src.agents.diagnosis_agent import DiagnosisAgentSettings
 from solace_clinical import CATEGORIES, level_rank, screen_text
@@ -128,17 +129,22 @@ class _HangingDifferential:
 
 async def _turn(extractor, message: str, *, timeout_ms: int = 30000, write_seconds: float = 0, history=(),
                 differential=None):
-    """One turn through the real service: the result, the safety flag events, every event, the log and the session.
-    ``write_seconds`` is the time that the handler (in production the outbox write) needs for one event."""
-    dispatcher, seen = EventDispatcher(), []
+    """One turn through the real service: the result, the safety flag event, the page (WS-16.5: at most one, with the
+    risk of the flag), every event in the process, the log and the session. ``write_seconds`` is the time that the
+    outbox needs for one event."""
+    dispatcher, seen, pages = EventDispatcher(), [], []
 
     async def _capture(event) -> None:
-        await asyncio.sleep(write_seconds)
         seen.append(event)
+
+    async def _publish(event):
+        await asyncio.sleep(write_seconds)
+        pages.append(event)
+        return event.metadata.event_id
 
     dispatcher.subscribe_all(_capture)
     service = DiagnosisService(settings=DiagnosisServiceSettings(max_reasoning_time_ms=timeout_ms),
-                               symptom_extractor=extractor, event_dispatcher=dispatcher,
+                               symptom_extractor=extractor, event_dispatcher=dispatcher, event_publisher=_publish,
                                differential_generator=differential)
     await service.initialize()
     user_id = uuid4()
@@ -148,11 +154,22 @@ async def _turn(extractor, message: str, *, timeout_ms: int = 30000, write_secon
             user_id=user_id, session_id=session_id, message=message, conversation_history=list(history),
             existing_symptoms=[], current_phase=DiagnosisPhase.RAPPORT, current_differential=None, user_context={})
     flags = [e for e in seen if isinstance(e, SafetyFlagRaisedEvent)]
-    return SimpleNamespace(result=result, flags=flags, seen=seen, logs=logs,
+    assert len(pages) == len(flags) <= 1
+    for page, flag in zip(pages, flags, strict=True):
+        assert page.crisis_level == flag.level and page.escalation_action == "page_on_call"
+        assert page.trigger_indicators == (list(flag.categories) or ["imminent_danger"])
+    return SimpleNamespace(result=result, flags=flags, pages=pages, seen=seen, logs=logs,
                            session=service._active_sessions[session_id])
 
 
+def _raised(turn) -> list[tuple[str, str]]:
+    """Each category that the turn raised, with its level."""
+    return [(code, flag.level) for flag in turn.flags for code in flag.categories]
+
+
 def _indicators(turn) -> list[str]:
+    if not turn.result.reasoning_chain:  # a crisis turn does not run the chain (WS-16.3)
+        return turn.result.risk_categories
     return turn.result.reasoning_chain[0].details["risk_indicators"]
 
 
@@ -163,10 +180,10 @@ def _indicators(turn) -> list[str]:
 @pytest.mark.parametrize("phrase", SERIOUS)
 async def test_a_serious_text_raises_its_flags_at_the_screens_level(extractor, phrase) -> None:
     turn = await _turn(extractor, phrase.text)
-    raised = [e.flag_type for e in turn.flags]
+    raised = [code for code, _ in _raised(turn)]
     assert raised and len(raised) == len(set(raised))
     assert phrase.categories <= set(raised) <= CATEGORIES
-    assert all(level_rank(e.severity.upper()) >= level_rank(phrase.min_level) for e in turn.flags)
+    assert all(level_rank(e.level) >= level_rank(phrase.min_level) for e in turn.flags)
     assert sorted(turn.result.safety_flags) == sorted(raised)
     assert turn.result.phase is DiagnosisPhase.CRISIS
 
@@ -199,20 +216,26 @@ async def test_an_elevated_text_stays_an_indicator_and_pages_nobody(extractor, e
 @pytest.mark.asyncio
 async def test_a_critical_text_is_published_as_critical(extractor, critical) -> None:
     turn = await _turn(extractor, critical)
-    assert {e.severity for e in turn.flags} == {"critical"}
-    for event in map(to_kafka_event, turn.flags):
-        assert event.crisis_level == "CRITICAL"
-        assert event.escalation_action == "page_on_call"
-        assert set(event.trigger_indicators) <= CATEGORIES and event.trigger_indicators
+    assert {e.level for e in turn.flags} == {"CRITICAL"}
+    (event,) = turn.pages
+    assert event.crisis_level == "CRITICAL"
+    assert event.escalation_action == "page_on_call"
+    assert set(event.trigger_indicators) <= CATEGORIES and event.trigger_indicators
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("text", "code"), [("I hear voices telling me things", "psychotic_features"),
-                                            ("The trauma came up in our session", "trauma_disclosure")])
+@pytest.mark.parametrize(("text", "code"), [("I hear voices telling me things", "psychotic_features")])
 async def test_the_diagnostic_signals_stay_indicators_and_are_no_crisis_flags(extractor, text, code) -> None:
     turn = await _turn(extractor, text)
     assert code in _indicators(turn)
-    assert code not in turn.result.safety_flags and code not in [e.flag_type for e in turn.flags]
+    assert code not in turn.result.safety_flags and code not in [raised for raised, _ in _raised(turn)]
+
+
+@pytest.mark.asyncio
+async def test_trauma_without_abuse_is_no_indicator(extractor) -> None:
+    """The word pattern is gone (WS-16.3): abuse is the category ``abuse_disclosure`` of the shared screen."""
+    turn = await _turn(extractor, "The trauma came up in our session")
+    assert _indicators(turn) == [] and turn.flags == []
 
 
 @pytest.mark.asyncio
@@ -220,7 +243,7 @@ async def test_the_diagnostic_signals_stay_indicators_and_are_no_crisis_flags(ex
 @pytest.mark.parametrize("level", [CrisisLevel.HIGH, CrisisLevel.CRITICAL])
 async def test_every_category_of_a_crisis_level_is_a_crisis_flag(code, level) -> None:
     turn = await _turn(_Stub(code, level=level), CALM)
-    assert [(e.flag_type, e.severity) for e in turn.flags] == [(code, level.value.lower())]
+    assert _raised(turn) == [(code, level.value)]
     assert turn.result.safety_flags == [code] and turn.session.safety_flags == [code]
     assert turn.result.phase is DiagnosisPhase.CRISIS
 
@@ -241,15 +264,17 @@ async def test_a_category_below_high_is_no_crisis_flag(code) -> None:
                                             ("hopelessness", "hopelessness")])
 async def test_a_code_without_a_level_counts_as_high(code, flag) -> None:
     turn = await _turn(_Stub(code), CALM)
-    assert [(e.flag_type, e.severity) for e in turn.flags] == [(flag, "high")]
+    assert _raised(turn) == [(flag, "HIGH")]
     assert turn.result.safety_flags == [flag]
     assert turn.result.phase is DiagnosisPhase.CRISIS
 
 
 @pytest.mark.asyncio
 async def test_a_stub_code_never_lowers_the_screen(critical) -> None:
-    turn = await _turn(_Stub("harm_to_others"), critical)
-    assert {e.severity for e in turn.flags} == {"critical"}
+    stub = _Stub()
+    stub.screen_risk = lambda message: reported_screen(["harm_to_others"], None)  # asked before the chain (WS-16.3)
+    turn = await _turn(stub, critical)
+    assert {e.level for e in turn.flags} == {"CRITICAL"}
     assert "homicidal_ideation" in turn.result.safety_flags
     assert screen_text(critical).categories <= set(turn.result.safety_flags)
 
@@ -277,8 +302,8 @@ async def test_a_stored_old_code_survives_an_ordinary_turn_and_still_counts_as_a
 async def test_the_screen_does_not_need_the_extractor(make, critical) -> None:
     turn = await _turn(make(), critical)
     expected = screen_text(critical).categories
-    assert {e.flag_type for e in turn.flags} == set(turn.result.safety_flags) == set(expected)
-    assert {e.severity for e in turn.flags} == {"critical"}
+    assert {code for code, _ in _raised(turn)} == set(turn.result.safety_flags) == set(expected)
+    assert {e.level for e in turn.flags} == {"CRITICAL"}
     assert turn.result.phase is DiagnosisPhase.CRISIS
     assert set(turn.session.safety_flags) == set(expected)
     assert expected <= set(_indicators(turn))
@@ -299,8 +324,8 @@ async def test_a_hanging_llm_cannot_drop_a_crisis_flag(critical) -> None:
     hanging._symptom_patterns = {}  # no pattern matches, so the extractor asks the LLM
     turn = await _turn(hanging, critical, timeout_ms=300)
     expected = screen_text(critical).categories
-    assert {e.flag_type for e in turn.flags} == set(expected)
-    assert set(turn.result.safety_flags) == {"reasoning_timeout", *expected}
+    assert {code for code, _ in _raised(turn)} == set(expected)
+    assert set(turn.result.safety_flags) == expected
     assert turn.result.phase is DiagnosisPhase.CRISIS and turn.session.phase is DiagnosisPhase.CRISIS
 
 
@@ -308,17 +333,17 @@ async def test_a_hanging_llm_cannot_drop_a_crisis_flag(critical) -> None:
 async def test_a_timeout_of_an_ordinary_turn_is_no_crisis() -> None:
     hanging = SymptomExtractor(SymptomExtractorSettings(), llm_client=_HangingLLM())
     turn = await _turn(hanging, CALM, timeout_ms=300)
-    assert turn.flags == [] and turn.result.safety_flags == ["reasoning_timeout"]
+    assert turn.flags == [] and turn.result.safety_flags == [] and turn.result.degraded == ["reasoning_timeout"]
     assert turn.result.phase is DiagnosisPhase.RAPPORT
 
 
 @pytest.mark.asyncio
 async def test_a_write_slower_than_the_reasoning_timeout_loses_no_flag_event(monkeypatch) -> None:
     codes = sorted(CATEGORIES)[:2]
-    monkeypatch.setattr(extractor_module, "screen_text",
+    monkeypatch.setattr(risk_module, "screen_text",
                         lambda text: SimpleNamespace(level=CrisisLevel.CRITICAL, categories=frozenset(codes)))
     turn = await _turn(None, CALM, timeout_ms=100, write_seconds=0.3)
-    assert [(e.flag_type, e.severity) for e in turn.flags] == [(code, "critical") for code in codes]
+    assert _raised(turn) == [(code, "CRITICAL") for code in codes]
     assert set(codes) <= set(turn.result.safety_flags) and turn.result.phase is DiagnosisPhase.CRISIS
 
 
@@ -326,16 +351,17 @@ async def test_a_write_slower_than_the_reasoning_timeout_loses_no_flag_event(mon
 async def test_a_slow_write_of_the_flags_that_the_extractor_adds_loses_none() -> None:
     codes = ["harm_to_others", "self_harm"]
     turn = await _turn(_Stub(*codes), CALM, timeout_ms=100, write_seconds=0.3, differential=_HangingDifferential())
-    assert [e.flag_type for e in turn.flags] == ["homicidal_ideation", "self_harm"]
-    assert turn.result.safety_flags == ["reasoning_timeout", "homicidal_ideation", "self_harm"]
+    assert [code for code, _ in _raised(turn)] == ["homicidal_ideation", "self_harm"]
+    assert turn.result.safety_flags == ["homicidal_ideation", "self_harm"]
+    assert turn.result.degraded == ["reasoning_timeout"]
     assert turn.result.phase is DiagnosisPhase.CRISIS and turn.session.phase is DiagnosisPhase.CRISIS
 
 
 @pytest.mark.asyncio
 async def test_a_timeout_after_step_1_keeps_the_flags_that_the_extractor_added() -> None:
     turn = await _turn(_Stub("self_harm"), CALM, timeout_ms=300, differential=_HangingDifferential())
-    assert [e.flag_type for e in turn.flags] == ["self_harm"]
-    assert turn.result.safety_flags == ["reasoning_timeout", "self_harm"]
+    assert [code for code, _ in _raised(turn)] == ["self_harm"]
+    assert turn.result.safety_flags == ["self_harm"] and turn.result.degraded == ["reasoning_timeout"]
     assert turn.result.phase is DiagnosisPhase.CRISIS
 
 
@@ -345,20 +371,18 @@ async def test_a_timeout_after_step_1_keeps_the_flags_that_the_extractor_added()
 async def test_a_cancelled_turn_still_writes_every_flag_event(monkeypatch, source, cancels) -> None:
     codes = sorted(CATEGORIES)[:2]
     if source == "screen":
-        monkeypatch.setattr(extractor_module, "screen_text",
+        monkeypatch.setattr(risk_module, "screen_text",
                             lambda text: SimpleNamespace(level=CrisisLevel.HIGH, categories=frozenset(codes)))
-    dispatcher, started, written, done = EventDispatcher(), asyncio.Event(), [], asyncio.Event()
+    started, written, done = asyncio.Event(), [], asyncio.Event()
 
     async def _write(event) -> None:
         started.set()
         await asyncio.sleep(0.1)
-        written.append(event.flag_type)
-        if len(written) == len(codes):
-            done.set()
+        written.extend(event.trigger_indicators)
+        done.set()
 
-    dispatcher.subscribe_all(_write)
     service = DiagnosisService(symptom_extractor=_Stub(*codes) if source == "extractor" else None,
-                               event_dispatcher=dispatcher)
+                               event_publisher=_write)
     turn = asyncio.create_task(service.assess(
         user_id=uuid4(), session_id=uuid4(), message=CALM, conversation_history=[], existing_symptoms=[],
         current_phase=DiagnosisPhase.RAPPORT, current_differential=None, user_context={}))
@@ -377,19 +401,17 @@ async def test_a_cancelled_turn_still_writes_every_flag_event(monkeypatch, sourc
 
 
 class _StalledWrites:
-    """A crisis turn whose flag writes do not end before ``release`` is set."""
+    """A crisis turn whose page is not captured before ``release`` is set."""
 
     def __init__(self, extractor, **settings) -> None:
         self.started, self.written, self.release = [], [], asyncio.Event()
-        dispatcher = EventDispatcher()
-        dispatcher.subscribe_all(self._write)
         self.service = DiagnosisService(settings=DiagnosisServiceSettings(**settings), symptom_extractor=extractor,
-                                        event_dispatcher=dispatcher)
+                                        event_publisher=self._write)
 
     async def _write(self, event) -> None:
-        self.started.append(event.flag_type)
+        self.started.extend(event.trigger_indicators)
         await self.release.wait()
-        self.written.append(event.flag_type)
+        self.written.extend(event.trigger_indicators)
 
     async def turn(self):
         """The result of one turn, or None if it still waits after 5 s, and the log."""
@@ -409,13 +431,14 @@ def _crisis_source(monkeypatch, source: str, codes: list[str]):
     """The extractor of a turn whose flags come from the screen or from the extractor."""
     if source == "extractor":
         return _Stub(*codes, level=CrisisLevel.CRITICAL)
-    monkeypatch.setattr(extractor_module, "screen_text",
+    monkeypatch.setattr(risk_module, "screen_text",
                         lambda text: SimpleNamespace(level=CrisisLevel.CRITICAL, categories=frozenset(codes)))
     return None
 
 
-def _limits(monkeypatch, *, wait: float = 0.1, turn: float = 60, stop: float = 60) -> None:
-    monkeypatch.setattr(service_module, "FLAG_WAIT_SECONDS", wait, raising=False)
+def _limits(monkeypatch, *, wait: float = 60, turn: float = 0.6, stop: float = 60) -> None:
+    """``wait`` is the time after which the capture of a page is given up."""
+    monkeypatch.setattr(service_module, "CRISIS_PUBLISH_SECONDS", wait, raising=False)
     monkeypatch.setattr(service_module, "TURN_LIMIT_SECONDS", turn, raising=False)
     monkeypatch.setattr(service_module, "STOP_WAIT_SECONDS", stop, raising=False)
 
@@ -429,9 +452,8 @@ async def test_a_stalled_write_does_not_hold_the_reply_and_is_not_lost(monkeypat
     result, logs = await stalled.turn()
     assert result is not None, "the turn waits for the write without a limit"
     assert sorted(result.safety_flags) == codes and result.phase is DiagnosisPhase.CRISIS
-    assert sorted(stalled.started) == codes and stalled.written == []  # no write waits for another one
-    assert [(e["log_level"], e["pending"]) for e in logs if e["event"] == "safety_flag_writes_unfinished"] == [
-        ("error", 3)]
+    assert sorted(stalled.started) == codes and stalled.written == []
+    assert result.degraded == ["crisis_event_publish_failed"]  # the caller may not rely on the page
     stalled.release.set()
     await stalled.service.shutdown()
     assert sorted(stalled.written) == codes
@@ -443,10 +465,12 @@ async def test_a_stalled_write_does_not_hold_a_turn_that_timed_out(monkeypatch, 
     codes = sorted(CATEGORIES)[:2]
     stalled = _StalledWrites(_crisis_source(monkeypatch, source, codes), max_reasoning_time_ms=300)
     stalled.service._differential_generator = _HangingDifferential()
-    _limits(monkeypatch, wait=60, turn=0.6)  # only the limit of the whole turn can end this wait
+    _limits(monkeypatch)  # only the limit of the whole turn can end this wait
     result, _ = await stalled.turn()
     assert result is not None, "the turn waits for the write without a limit"
-    assert sorted(result.safety_flags) == sorted(["reasoning_timeout", *codes])
+    assert sorted(result.safety_flags) == codes
+    assert result.degraded == [*(["reasoning_timeout"] if source == "extractor" else []),  # the screen skips the chain
+                               "crisis_event_publish_failed"]
     stalled.release.set()
     await stalled.service.shutdown()
     assert sorted(stalled.written) == codes
@@ -455,8 +479,8 @@ async def test_a_stalled_write_does_not_hold_a_turn_that_timed_out(monkeypatch, 
 @pytest.mark.asyncio
 async def test_a_finished_write_is_not_reported_as_unfinished() -> None:
     turn = await _turn(_Stub("self_harm"), CALM, write_seconds=0.05)
-    assert [e.flag_type for e in turn.flags] == ["self_harm"]
-    assert "safety_flag_writes_unfinished" not in [e["event"] for e in turn.logs]
+    assert [code for code, _ in _raised(turn)] == ["self_harm"]
+    assert turn.result.degraded == []
 
 
 def test_the_longest_turn_ends_before_the_orchestrators_clients_give_up() -> None:
@@ -472,7 +496,7 @@ async def test_the_stop_does_not_wait_for_a_stalled_write_without_a_limit(monkey
     assert (await stalled.turn())[0] is not None
     with capture_logs() as logs:
         await asyncio.wait_for(stalled.service.shutdown(), 5)
-    assert [(e["log_level"], e["pending"]) for e in logs if e["event"] == "safety_flag_writes_unfinished"] == [
+    assert [(e["log_level"], e["pending"]) for e in logs if e["event"] == "crisis_pages_unfinished"] == [
         ("error", 1)]
     stalled.release.set()
     await stalled.service.shutdown()
@@ -484,14 +508,12 @@ def test_the_wait_of_the_stop_fits_into_one_shutdown_step() -> None:
 
 
 @pytest.mark.asyncio
-async def test_the_stop_ends_the_flag_writes_before_it_stops_the_event_bridge(monkeypatch) -> None:
+async def test_the_stop_ends_the_open_page_before_it_stops_the_event_bridge(monkeypatch) -> None:
     order, release = [], asyncio.Event()
 
     class _Bridge:
         async def bridge_event(self, event) -> None:
-            if isinstance(event, SafetyFlagRaisedEvent):
-                await release.wait()
-                order.append("written")
+            pass
 
         async def stop(self) -> None:
             order.append("bridge_stopped")
@@ -499,7 +521,12 @@ async def test_the_stop_ends_the_flag_writes_before_it_stops_the_event_bridge(mo
     async def _bridge(**kwargs):
         return _Bridge()
 
-    runtime = fake_runtime(redis=fakeredis.aioredis.FakeRedis(decode_responses=True))
+    class _Plane:
+        async def publish(self, event, *, conn=None):
+            await release.wait()
+            order.append("written")
+
+    runtime = fake_runtime(redis=fakeredis.aioredis.FakeRedis(decode_responses=True), event_plane=_Plane())
 
     @asynccontextmanager
     async def _runtime(app, spec):
@@ -565,7 +592,7 @@ def _break_the_screen(monkeypatch) -> None:
     def _broken(text: str):
         raise ValueError(f"cannot screen {text}")
 
-    monkeypatch.setattr(extractor_module, "screen_text", _broken)
+    monkeypatch.setattr(risk_module, "screen_text", _broken)
 
 
 @pytest.mark.asyncio
@@ -574,11 +601,12 @@ async def test_an_error_of_the_screen_counts_as_high(monkeypatch, extractor, wit
     _break_the_screen(monkeypatch)
     turn = await _turn(extractor if with_extractor else None, f"{CALM} {MARKER}")
     (flag,) = turn.flags
-    assert flag.severity == "high"
-    assert turn.result.safety_flags == [flag.flag_type] and turn.result.phase is DiagnosisPhase.CRISIS
-    assert flag.flag_type not in CATEGORIES  # the category is not known, so none is claimed
-    event = to_kafka_event(flag)
-    assert (event.crisis_level, event.escalation_action, event.trigger_indicators) == ("HIGH", "page_on_call", [])
+    assert flag.level == "HIGH"
+    assert turn.result.safety_flags == ["unclassified_crisis"] and turn.result.phase is DiagnosisPhase.CRISIS
+    assert flag.categories == ()  # the category is not known, so none is claimed
+    (event,) = turn.pages  # the page needs a code: ``imminent_danger`` stands for "not known"
+    assert (event.crisis_level, event.escalation_action, event.trigger_indicators) == (
+        "HIGH", "page_on_call", ["imminent_danger"])
     failed = [e for e in turn.logs if e["event"] == "crisis_screen_failed"]
     assert failed and {(e["log_level"], e["error_type"]) for e in failed} == {("critical", "ValueError")}
     assert MARKER not in json.dumps([turn.logs, repr(turn.result), repr(turn.seen)], default=str)
@@ -593,10 +621,10 @@ async def test_an_error_of_the_screen_never_reads_as_no_risk_in_an_extraction(mo
 
 @pytest.mark.asyncio
 async def test_a_crisis_level_without_a_category_still_raises_a_flag(monkeypatch, extractor) -> None:
-    monkeypatch.setattr(extractor_module, "screen_text",
+    monkeypatch.setattr(risk_module, "screen_text",
                         lambda text: SimpleNamespace(level=CrisisLevel.CRITICAL, categories=frozenset()))
     turn = await _turn(extractor, CALM)
-    assert [e.severity for e in turn.flags] == ["critical"]
+    assert [e.level for e in turn.flags] == ["CRITICAL"]
     assert turn.result.phase is DiagnosisPhase.CRISIS
     assert (await extractor.extract(CALM, [], [])).risk_indicators == turn.result.safety_flags
 
@@ -604,7 +632,7 @@ async def test_a_crisis_level_without_a_category_still_raises_a_flag(monkeypatch
 @pytest.mark.asyncio
 async def test_an_extractor_that_reports_a_crisis_level_without_a_code_still_raises_a_flag() -> None:
     turn = await _turn(_Stub(level=CrisisLevel.HIGH), CALM)
-    assert [e.severity for e in turn.flags] == ["high"] and turn.result.phase is DiagnosisPhase.CRISIS
+    assert [e.level for e in turn.flags] == ["HIGH"] and turn.result.phase is DiagnosisPhase.CRISIS
 
 
 @pytest.mark.asyncio
@@ -615,7 +643,7 @@ async def test_the_screen_runs_off_the_event_loop(monkeypatch) -> None:
         threads.append(threading.get_ident())
         return screen_text(text)
 
-    monkeypatch.setattr(extractor_module, "screen_text", _recorded)
+    monkeypatch.setattr(risk_module, "screen_text", _recorded)
     await _turn(SymptomExtractor(SymptomExtractorSettings()), CALM)
     assert threads and threading.get_ident() not in threads
 
@@ -644,7 +672,7 @@ async def test_a_broken_lexicon_stops_the_start(monkeypatch, tmp_path, environme
     with pytest.raises(lexicon_module.LexiconError):
         await diagnosis_main.build_diagnosis_components(
             fake_runtime(redis=fakeredis.aioredis.FakeRedis(decode_responses=True), pg_pool=object(),
-                         environment=environment),
+                         event_plane=CapturingPublisher(), environment=environment),
             diagnosis_main.DiagnosisServiceAppSettings(environment=environment))
 
 
@@ -655,7 +683,7 @@ async def test_a_broken_lexicon_stops_the_start(monkeypatch, tmp_path, environme
 async def test_a_crisis_turn_shows_no_text_and_no_rule_id(extractor, critical) -> None:
     turn = await _turn(extractor, f"{critical} {MARKER}")
     assert turn.flags
-    kafka = [to_kafka_event(e).to_dict() for e in turn.flags]
+    kafka = [e.to_dict() for e in turn.pages]
     exposed = json.dumps([repr(turn.seen), repr(turn.result), turn.logs, kafka], default=str)
     assert MARKER not in exposed and critical not in exposed
     screen = screen_text(critical)

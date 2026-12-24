@@ -106,6 +106,11 @@ async def build_diagnosis_components(
     strict = is_strict_environment(settings.environment)
     if strict and not settings.events_enabled:
         raise StartupDependencyError("events", "diagnosis requires EVENTS_ENABLED in strict environments")
+    # The runtime refuses this already; a crisis page must not depend on one lock.
+    if runtime.event_plane is None and (strict or is_strict_environment()):
+        raise StartupDependencyError(
+            "events", "diagnosis crisis events require the event plane in strict environments"
+        )
 
     session_store = build_session_store(runtime.redis)
     if session_store is None and strict:
@@ -141,6 +146,8 @@ async def build_diagnosis_components(
         # REV-16: durable live-session store; None when Redis is unavailable outside strict
         # (the service then keeps sessions in memory and /ready reports not ready).
         session_store=session_store,
+        # Crisis events go straight to the outbox: the dispatcher and the bridge would swallow a failure.
+        event_publisher=runtime.event_plane.publish if runtime.event_plane is not None else None,
     )
     await service.initialize()
 
@@ -162,6 +169,8 @@ async def build_diagnosis_components(
     runtime.register_readiness_check("diagnosis_service", _service_ready, critical=True)
     runtime.register_readiness_check("diagnosis_session_store", _session_store_ready, critical=True)
     runtime.register_readiness_check("diagnosis_repository", _repository_ready, critical=True)
+    # Not critical: without the LLM the crisis screen and the rules still work, so the service stays in rotation.
+    runtime.register_readiness_check("llm", llm_client.readiness, critical=False)
     runtime.register_shutdown("diagnosis_service", service.shutdown)
     runtime.register_shutdown("diagnosis_llm_client", llm_client.shutdown)
 
@@ -200,9 +209,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             components.event_dispatcher.subscribe_all(bridge.bridge_event)
             app.state.event_bridge = bridge
             runtime.register_shutdown("diagnosis_event_bridge", bridge.stop)
-            # The runtime stops in reverse order, so the bridge stops before the service. The flag events that
-            # outlasted their turns are therefore written in a step of their own, before that.
-            runtime.register_shutdown("diagnosis_flag_writes", components.service.finish_flag_writes)
+            # The runtime stops in reverse order, so the bridge stops before the service. The crisis pages that
+            # outlasted their turns are therefore finished in a step of their own, before that.
+            runtime.register_shutdown("diagnosis_crisis_pages", components.service.finish_crisis_pages)
             logger.info("diagnosis_kafka_bridge_started")
         logger.info("diagnosis_service_started", environment=settings.environment)
         yield

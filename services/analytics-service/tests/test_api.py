@@ -43,7 +43,7 @@ def app(analytics_aggregator, report_service, analytics_consumer):
     )
     app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(
         service_name="test-service",
-        permissions=["analytics:read", "analytics:write", "events:ingest"],
+        permissions=["analytics:read", "analytics:write", "events:ingest", "service:write:analytics"],
     )
     return app
 

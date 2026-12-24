@@ -52,6 +52,26 @@ def test_ws08_password_reset_template_keeps_its_contract() -> None:
         "display_name", "reset_link", "expiry_minutes"]
 
 
+def test_mvp_217_account_exists_template_tells_the_owner_and_nothing_else() -> None:
+    # WS-08.7: UserService.send_account_exists_email posts exactly these variables, by this name
+    registry = TemplateRegistry()
+    kind = TemplateType("account_exists")
+    link = "https://app.test/login?a=1&b=2"
+    r = registry.render_template(kind, {"display_name": "O'Brien", "login_link": link})
+    assert registry.get_template(kind).required_variables == ["display_name", "login_link"]
+    assert r.subject == "You already have a Solace-AI account"
+    assert link in r.body and "Hi O'Brien," in r.body and "&#39;" not in r.body
+    assert "O&#39;Brien" in r.html_body and 'href="https://app.test/login?a=1&amp;b=2"' in r.html_body
+    for text in (r.body, r.html_body):
+        assert "nothing has changed" in text and "ignore this email" in text
+
+
+def test_mvp_217_a_name_cannot_put_markup_in_the_account_exists_mail() -> None:
+    r = TemplateRegistry().render_template(
+        TemplateType("account_exists"), {"display_name": '<a href="https://evil.test">x</a>', "login_link": "https://app.test/login"})
+    assert "<a href=\"https://evil.test\">" not in r.html_body and r.html_body.count("<a ") == 1
+
+
 class _SMTP:
     sent: list = []
     kwargs: dict = {}

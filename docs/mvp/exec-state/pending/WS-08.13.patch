@@ -339,7 +339,7 @@ index 0000000..025b8a4
 +  the rollback and the link row are real.
 diff --git a/docs/mvp/exec-state/reports/WS-08.13-report.md b/docs/mvp/exec-state/reports/WS-08.13-report.md
 new file mode 100644
-index 0000000..eda3b44
+index 0000000..9108db0
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-08.13-report.md
 @@ -0,0 +1,68 @@
@@ -379,8 +379,8 @@ index 0000000..eda3b44
 +| `services/user-service/tests` | 1844 passed |
 +| `tests/realinfra/identity-auth-mfa` | 28 passed |
 +| `tests/realinfra/accounts-roster-consent-erasure` | 170 passed |
-+| `tests/bootstrap/test_service_conformance.py` | @CONF@ |
-+| `tests/build -k "lint or src_root or realinfra_tier"` | @BUILD@ |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| `tests/build -k "lint or src_root or realinfra_tier"` | 20 passed |
 +
 +The first full run had 1 failure, the "no-record" case above; the table is the run after its set-up was changed.
 +33 mutants of both tasks on a copy, deleted since: all failed a test, and the unchanged control passed. Ruff: no new finding.
@@ -413,7 +413,7 @@ index 0000000..eda3b44
 +- mypy is not installed.
 diff --git a/docs/mvp/exec-state/reports/WS-08.21-report.md b/docs/mvp/exec-state/reports/WS-08.21-report.md
 new file mode 100644
-index 0000000..6c255e5
+index 0000000..d4be7e6
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-08.21-report.md
 @@ -0,0 +1,39 @@
@@ -437,7 +437,7 @@ index 0000000..6c255e5
 +
 +## GREEN and regression
 +New file 37 passed. The regression ran once for both tasks: the table in `WS-08.13-report.md` (user-service 1844 passed). `tests/clinical/test_solace_clinical_core.py`
-+and the two `test_mvp_317_*` files of `tests/solace_security` (the reader of the claim): @CLIN@. Mutants: see there.
++and the two `test_mvp_317_*` files of `tests/solace_security` (the reader of the claim): 132 passed. Mutants: see there.
 +
 +## Proposed rulings (the two of W3-readiness.md are followed)
 +1. Any failure in `locale_claim_for` gives `und`, not only `ValueError` - a login must never stop on it - cost if wrong: one word.

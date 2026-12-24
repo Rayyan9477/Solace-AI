@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-16.7-report.md b/docs/mvp/exec-state/reports/WS-16.7-report.md
 new file mode 100644
-index 0000000..b167171
+index 0000000..e3a87df
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-16.7-report.md
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,139 @@
 +# WS-16.7 report: ownership errors are 403/404, state and challenge read through Redis, persistence never fails a turn
 +
 +Covers MVP-258 and the diagnosis half of MVP-192. Status: DONE_WITH_CONCERNS. **Held patch** (W2). Base tree
@@ -88,7 +88,8 @@ index 0000000..b167171
 +- **WS-16.13, more urgent than before:** a session that ended or was erased on **another** worker is stored again by the next turn on a worker that still
 +  has it in memory. Before, that write ended in a conflict. The tombstone must be read before a missing key is created (`try_save_session`, next to `removed`).
 +- **WS-16.9:**
-+  - `_unstored` relies on lists that only grow. If the 50-message limit cuts them at the front, a conflict would store the whole list twice: adapt it with the cap.
++  - `_unstored` relies on lists that only grow. If the 50-message limit cuts them at the front, a conflict or a read of a newer copy would store the whole
++    list twice: adapt it with the cap.
 +  - The merge needs the decrypted session.
 +  - "Never a 500" for an unreadable blob holds for a crisis turn and for a session in memory; without a copy an ordinary call still fails (ruling 1).
 +- **WS-11.10:** the codes are as agreed; `detail.degraded` is optional. After a 404 to a crisis, start a session and send the turn again with the same turn id:
@@ -100,8 +101,48 @@ index 0000000..b167171
 +
 +- Real Redis and two real processes: fakeredis with several services in one process. No image build, no stack boot. HTTP through ASGI only.
 +- An ordinary turn that uses the copy in memory during an outage can miss a crisis that another worker has stored meanwhile. The next turn that reads the store follows it.
-+- After an outage in which another worker stored turns, the turns that this worker kept in memory reach the store with their flags and watch only (as before; WS-16.3 pins it).
-+- If a third write lands between the merge and the correction of the reply, one turn can be in the history twice, once with each reply.
++- If a third write lands between the merge and the correction of the reply, or the correction fails and another worker stores a turn before the next one
++  here, one turn can be in the history twice, once with each reply.
++
++## Fix round 1
++
++All four findings are closed; none is disputed. Start tree `9f484a416db1f4a31380539f9945f6ecf4d66d47`, head: line `WS-16.7:fix1-head`.
++
++| Finding | Fix |
++|---|---|
++| SPEC-1, CRITICAL-1 (an ended or erased session comes back) | A session has one object in this process: `_load_session` brings a newer stored copy **into** the cached object (`adopt_stored_copy`) and no longer replaces it. So `removed` reaches every turn that holds the session |
++| CRITICAL-2 (the versions start again) | `SessionState.incarnation`, a random id that is set each time the key is created and is stored with it. A copy with another incarnation counts as newer on a read (`is_newer`) and as a conflict on a write. No clock is used, so clocks that differ do no harm |
++| CRITICAL-3 (turns that were not stored are dropped) | On a read of a newer copy, the turns that this worker could not store follow the stored ones, as after a conflict. The clinical record of `/session/end` has them too |
++
++Found on the way, same class: the store raised the version of the session **before** Redis had the write. A second request of this worker in that moment took
++the crisis of another worker for its own version and showed the old phase. The version is now set after the commit.
++
++- **RED:** 20 failures on the start tree: goes-and-comes-back 4, same version after a new key 1, both create the key 1, write under way 1, turns not stored 10,
++  newer copy 1, and the two cases of `test_mvp_047_a_session_that_was_never_read_...`, which now expect 6 messages as the finding says (they pinned the loss).
++  Added after the code: the plain read after a new key and the new-key and flag parts of the newer-copy case (two mutants had survived), and the read between
++  merge and correction. Their RED is their mutants.
++- **Mutants** on a copy: 15 of 15 are caught.
++- The set-up of the stalled-store cases waits 0.5 s instead of 0.1 s: on the loaded machine a healthy call could take longer.
++
++| Suite after the fix | Result |
++|---|---|
++| `services/diagnosis_service/tests` (the new file has 97 cases) | 3070 passed |
++| vignette, event flow, `tests/contracts` | 118 passed, 6 xfailed (the entries of WS-05.10) |
++| `tests/bootstrap/test_service_conformance.py`; `tests/build`: import roots and lint | 41 passed |
++
++One comment line in `service.py` changed after the diagnosis run.
++
++**Rulings:**
++10. An incarnation id instead of the clock base of the finding - the version stays a plain counter, and it also covers a key that is created twice from version 0 -
++    cost if wrong: one string per session blob. Blobs without the field stay readable.
++11. When a newer stored copy is taken over, its dialogue phase stays, unless there is a crisis in one of the two - otherwise one turn that was not stored would
++    throw the dialogue back - cost if wrong: one step of the dialogue is repeated.
++
++**Hand-offs:**
++- **WS-15.9 (therapy, same rebase contract):** a missing key that is created again needs the incarnation there too, or its versions meet the old ones of other workers.
++  The version must be set after the commit, and a newer copy must go into the cached object.
++- **WS-16.9:** the codec must keep `incarnation` readable next to `version`: `try_save_session` compares both before it decodes the session.
++- **WS-16.13:** unchanged; the end or erasure on **another** worker is still open.
 diff --git a/services/diagnosis_service/src/api.py b/services/diagnosis_service/src/api.py
 index dbdc558..6011e34 100644
 --- a/services/diagnosis_service/src/api.py
@@ -282,7 +323,7 @@ index 4831937..8efd3e6 100644
      bias_flags: list[str] = field(default_factory=list)
 +    degraded: list[str] = field(default_factory=list)
 diff --git a/services/diagnosis_service/src/domain/service.py b/services/diagnosis_service/src/domain/service.py
-index c1f5979..6755485 100644
+index c1f5979..cdd537f 100644
 --- a/services/diagnosis_service/src/domain/service.py
 +++ b/services/diagnosis_service/src/domain/service.py
 @@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
@@ -457,7 +498,7 @@ index c1f5979..6755485 100644
 +            await self._store_turn(session, turn_id, result, crisis=raised.screen.is_crisis)
 +        else:
 +            # Another worker may have stored newer turns than the copy in memory has. A write would replace them;
-+            # the next turn that can read the store merges the flags of this one.
++            # the next turn that can read the store merges this one.
 +            logger.error("diagnosis_session_persist_skipped", session_id=str(session_id), turn_id=str(turn_id))
 +            result.degraded += ["session_store_unavailable", "session_persist_failed"]
          result.degraded += await self._page_outcome(

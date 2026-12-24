@@ -22,12 +22,19 @@ TAG="${SOLACE_IMAGE_TAG:-dev}"
 UV_DIGEST=sha256:a7999d42cba0e5af47ef3c06ac310229c7f29c5314e35902f8353e8e170eeed1
 UV_REF="ghcr.io/astral-sh/uv:0.8.2"
 MIN_FREE_GB="${MIN_FREE_GB:-25}"
+# The Dockerfiles' "# syntax=" image, resolved on Docker Hub at every build. Hub's sign-in host sometimes answers this VM
+# with a browser check (403); then the same digest comes from Google's official Docker Hub mirror and is tagged locally.
+FRONTEND_DIGEST=sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 
 prepare() {
   # Pulling BY DIGEST makes Docker verify the content against the pin.
   if ! docker image inspect "$UV_REF@$UV_DIGEST" >/dev/null 2>&1; then
     docker pull -q "astral/uv:0.8.2@$UV_DIGEST"
     docker tag "astral/uv@$UV_DIGEST" "$UV_REF"
+  fi
+  if ! docker image inspect docker/dockerfile:1.7 >/dev/null 2>&1; then
+    docker pull -q "mirror.gcr.io/docker/dockerfile@$FRONTEND_DIGEST" >/dev/null
+    docker tag "mirror.gcr.io/docker/dockerfile@$FRONTEND_DIGEST" docker/dockerfile:1.7
   fi
   cp /root/.ccr/ca-bundle.crt "$HERE/base/ca-bundle.crt"
   docker build -q -t solace-local/python-base:3.12-slim "$HERE/base"

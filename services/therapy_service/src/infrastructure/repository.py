@@ -10,6 +10,7 @@ from typing import Any, Generic, Literal, TypeVar
 from uuid import UUID
 import structlog
 from solace_infrastructure.runtime import is_strict_environment
+from solace_security.phi_codec import PHICodec, PHIConfigError, get_phi_codec
 
 from ..domain.entities import TreatmentPlanEntity, TherapySessionEntity
 from ..domain.value_objects import Technique, OutcomeMeasure
@@ -319,7 +320,7 @@ class UnitOfWork:
 
 
 def create_unit_of_work(backend: str | None = None, *, environment: str | None = None,
-                        **kwargs: Any) -> UnitOfWork:
+                        codec: PHICodec | None = None) -> UnitOfWork:
     """Factory to create UnitOfWork with the configured backend.
 
     Args:
@@ -327,11 +328,14 @@ def create_unit_of_work(backend: str | None = None, *, environment: str | None =
             test environment, postgres otherwise.
         environment: The service's own environment. The service is strict if it OR the
             bare ``ENVIRONMENT`` is staging/production (MVP-191).
-        **kwargs: Backend-specific configuration (e.g., postgres_client for postgres).
+        codec: Encrypts the PHI columns of the Postgres backend (``runtime.phi_codec``). If None:
+            the process-wide codec, built with this service's strictness.
 
     Raises:
         RuntimeError: in a strict environment when the memory backend is requested or the
             Postgres backend cannot be built; there is no silent in-memory fallback.
+        PHIConfigError: in a strict environment when there is no usable encryption key. Elsewhere
+            the memory backend is used, so clinical text is never stored in clear.
     """
     strict = is_strict_environment(environment) or is_strict_environment()
     if backend is None:
@@ -352,15 +356,14 @@ def create_unit_of_work(backend: str | None = None, *, environment: str | None =
                 PostgresTechniqueRepository,
                 PostgresOutcomeMeasureRepository,
             )
-            client = kwargs.get("postgres_client")
-            if client is None:
-                from solace_infrastructure.database import ConnectionPoolManager
-                client = ConnectionPoolManager
+            # Fails here when the pool cannot be imported, even if the module above already was (MVP-191).
+            from solace_infrastructure.database import ConnectionPoolManager  # noqa: F401
+            codec = codec or get_phi_codec(strict=strict)
             return UnitOfWork(
-                treatment_plans=PostgresTreatmentPlanRepository(client),
-                sessions=PostgresTherapySessionRepository(client),
-                techniques=PostgresTechniqueRepository(client),
-                outcomes=PostgresOutcomeMeasureRepository(client),
+                treatment_plans=PostgresTreatmentPlanRepository(codec),
+                sessions=PostgresTherapySessionRepository(codec),
+                techniques=PostgresTechniqueRepository(codec),
+                outcomes=PostgresOutcomeMeasureRepository(codec),
                 backend="postgres",
             )
         except (ImportError, KeyError) as e:
@@ -368,6 +371,10 @@ def create_unit_of_work(backend: str | None = None, *, environment: str | None =
                 raise RuntimeError(
                     "therapy postgres repositories unavailable in strict environment"
                 ) from e
+            logger.warning("therapy_repository_memory_fallback", error_type=type(e).__name__)
+        except PHIConfigError as e:
+            if strict:
+                raise
             logger.warning("therapy_repository_memory_fallback", error_type=type(e).__name__)
 
     logger.info("therapy_repository_backend", backend="memory")

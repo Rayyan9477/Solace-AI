@@ -6,9 +6,9 @@ from __future__ import annotations
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
-from typing import Any
+from typing import Annotated, Any
 from uuid import UUID
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
 
 
 class DiagnosisPhase(str, Enum):
@@ -21,7 +21,7 @@ class DiagnosisPhase(str, Enum):
     CRISIS = "crisis"
 
 
-from solace_common.enums import SeverityLevel  # noqa: E402
+from solace_common.enums import CrisisLevel, SeverityLevel  # noqa: E402
 
 
 class ConfidenceLevel(str, Enum):
@@ -99,12 +99,22 @@ class ReasoningStepResultDTO(BaseModel):
     details: dict[str, Any] = Field(default_factory=dict)
 
 
+def _dialogue_turns_only(history: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Refuse every role but the two of a dialogue: a system entry would reach the model as an instruction."""
+    if any(entry.get("role", "user") not in ("user", "assistant") for entry in history):
+        raise ValueError("a history entry must have the role user or assistant")
+    return history
+
+
+ConversationHistory = Annotated[list[dict[str, str]], AfterValidator(_dialogue_turns_only)]
+
+
 class AssessmentRequest(BaseModel):
     """Request for diagnostic assessment."""
     user_id: UUID
     session_id: UUID
     message: str = Field(..., max_length=50000)
-    conversation_history: list[dict[str, str]] = Field(default_factory=list)
+    conversation_history: ConversationHistory = Field(default_factory=list)
     existing_symptoms: list[SymptomDTO] = Field(default_factory=list)
     current_phase: DiagnosisPhase = DiagnosisPhase.RAPPORT
     current_differential: DifferentialDTO | None = None
@@ -125,6 +135,9 @@ class AssessmentResponse(BaseModel):
     confidence_score: Decimal = Field(ge=0, le=1)
     safety_flags: list[str] = Field(default_factory=list)
     processing_time_ms: int = 0
+    risk_level: CrisisLevel = CrisisLevel.NONE
+    risk_categories: list[str] = Field(default_factory=list)
+    degraded: list[str] = Field(default_factory=list)
 
 
 class SymptomExtractionRequest(BaseModel):
@@ -132,7 +145,7 @@ class SymptomExtractionRequest(BaseModel):
     user_id: UUID
     session_id: UUID
     message: str = Field(..., max_length=50000)
-    conversation_history: list[dict[str, str]] = Field(default_factory=list)
+    conversation_history: ConversationHistory = Field(default_factory=list)
     existing_symptoms: list[SymptomDTO] = Field(default_factory=list)
 
 
@@ -146,6 +159,9 @@ class SymptomExtractionResponse(BaseModel):
     contextual_factors: list[str] = Field(default_factory=list)
     risk_indicators: list[str] = Field(default_factory=list)
     extraction_time_ms: int = 0
+    risk_level: CrisisLevel = CrisisLevel.NONE
+    risk_categories: list[str] = Field(default_factory=list)
+    degraded: list[str] = Field(default_factory=list)
 
 
 class DifferentialRequest(BaseModel):

@@ -26,8 +26,8 @@ class TestPostgresSettings:
         assert settings.host == "localhost"
         assert settings.port == 5432
         assert settings.database == "solace"
-        assert settings.min_pool_size == 5
-        assert settings.max_pool_size == 20
+        assert settings.min_pool_size == 1
+        assert settings.max_pool_size == 8
 
     def test_get_dsn(self):
         settings = PostgresSettings(host="db.example.com", port=5433, database="testdb", user="admin", password="test_password")

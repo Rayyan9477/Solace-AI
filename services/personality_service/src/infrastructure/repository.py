@@ -3,15 +3,15 @@ Solace-AI Personality Service - Repository Infrastructure.
 Persistence layer implementing repository pattern for personality domain entities.
 """
 from __future__ import annotations
-import os
 from abc import ABC, abstractmethod
-from typing import Any, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, TypeVar
 from uuid import UUID
-import structlog
 
 from ..domain.entities import PersonalityProfile, TraitAssessment, ProfileSnapshot
 
-logger = structlog.get_logger(__name__)
+if TYPE_CHECKING:
+    from solace_security.phi_codec import PHICodec
+
 T = TypeVar("T")
 
 
@@ -101,73 +101,14 @@ class UnitOfWork:
 
 
 class RepositoryFactory:
-    """Factory for creating repository instances."""
-    _instance: PersonalityRepositoryPort | None = None
-    _postgres_client: Any | None = None
-    _use_postgres: bool = False
-    _schema: str = "public"
+    """Factory for creating repository instances. It holds no state: every input is passed in."""
 
     @classmethod
-    def configure(
-        cls,
-        use_postgres: bool = False,
-        postgres_client: Any | None = None,
-        schema: str = "public",
-    ) -> None:
-        """Configure the factory for creating repositories."""
-        cls._use_postgres = use_postgres
-        cls._postgres_client = postgres_client
-        cls._schema = schema
-        cls._instance = None  # Reset to pick up new config
-
-    @classmethod
-    def create_postgres(cls, client: Any, schema: str = "public") -> PersonalityRepositoryPort:
-        """Create PostgreSQL repository."""
+    def create_postgres(cls, codec: PHICodec, *, pool_name: str = "default") -> PersonalityRepositoryPort:
+        """Create the PostgreSQL repository, which encrypts with ``codec``."""
         from .postgres_repository import PostgresPersonalityRepository
-        return PostgresPersonalityRepository(client, schema=schema)
+        return PostgresPersonalityRepository(codec=codec, pool_name=pool_name)
 
     @classmethod
-    def get_default(cls) -> PersonalityRepositoryPort:
-        """Get default repository instance (singleton).
-
-        Requires PostgreSQL configuration. For tests, use
-        InMemoryPersonalityRepository from tests/fixtures.py.
-        """
-        if cls._instance is None:
-            env = os.getenv("ENVIRONMENT", "development")
-            if env == "test":
-                raise RuntimeError(
-                    "For tests, use InMemoryPersonalityRepository from tests/fixtures.py"
-                )
-            if cls._use_postgres and cls._postgres_client is not None:
-                from .postgres_repository import PostgresPersonalityRepository
-                cls._instance = PostgresPersonalityRepository(
-                    cls._postgres_client,
-                    schema=cls._schema,
-                )
-                logger.info("personality_repository_created", type="postgres")
-            else:
-                try:
-                    from solace_infrastructure.database import ConnectionPoolManager
-                    from .postgres_repository import PostgresPersonalityRepository
-                    cls._instance = PostgresPersonalityRepository(
-                        ConnectionPoolManager,
-                        schema=cls._schema,
-                    )
-                    logger.info("personality_repository_created", type="postgres_auto")
-                except (ImportError, Exception) as e:
-                    raise RuntimeError(
-                        "PostgreSQL is required. Set POSTGRES_* environment variables."
-                    ) from e
-        return cls._instance
-
-    @classmethod
-    def reset(cls) -> None:
-        cls._instance = None
-        cls._postgres_client = None
-        cls._use_postgres = False
-        cls._schema = "public"
-
-    @classmethod
-    def create_unit_of_work(cls, repository: PersonalityRepositoryPort | None = None) -> UnitOfWork:
-        return UnitOfWork(repository or cls.get_default())
+    def create_unit_of_work(cls, repository: PersonalityRepositoryPort) -> UnitOfWork:
+        return UnitOfWork(repository)

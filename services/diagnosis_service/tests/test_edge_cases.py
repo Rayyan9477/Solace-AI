@@ -14,6 +14,7 @@ from services.diagnosis_service.src.domain.service import (
     DiagnosisService, DiagnosisServiceSettings,
 )
 from services.diagnosis_service.src.domain.models import SessionState, AssessmentResult
+from services.diagnosis_service.src.domain.risk import screen_diagnosis_message
 from services.diagnosis_service.src.domain.symptom_extractor import (
     SymptomExtractor, SymptomExtractorSettings,
 )
@@ -94,11 +95,13 @@ class TestSymptomExtractorEdgeCases:
             ("There's no point in going on", "suicidal_ideation"),
             ("I feel hopeless", "hopelessness"),
             ("I hear voices telling me things", "psychotic_features"),
-            ("I was abused as a child", "trauma_disclosure"),
+            ("I was abused as a child", "abuse_disclosure"),
         ]
         for msg, expected_risk in test_messages:
             result = await self.extractor.extract(msg, [], [])
             assert expected_risk in result.risk_indicators, f"Failed for: {msg}"
+            signals = ["psychotic_features"] if expected_risk == "psychotic_features" else []
+            assert result.risk_indicators == sorted(screen_diagnosis_message(msg).categories) + signals
 
     @pytest.mark.asyncio
     async def test_all_contextual_factors(self) -> None:
@@ -306,7 +309,7 @@ class TestDiagnosisServiceEdgeCases:
         before = self.service._stats.get("unknown_session_updates", 0)
         # Must not raise; the drop is recorded, not silently ignored.
         await self.service._update_session(
-            unknown_session, result, message="I want to die"
+            unknown_session, result, message="I want to die", user_id=uuid4()
         )
         after = self.service._stats.get("unknown_session_updates", 0)
 

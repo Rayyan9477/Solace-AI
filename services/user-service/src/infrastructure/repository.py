@@ -233,6 +233,9 @@ class UserRepository(ABC):
         """
         Count a failed login, and lock the account for ``lockout`` from ``max_attempts`` failures on.
 
+        A failure while the lock is active changes neither the count nor the lock. The first failure after the
+        lock has expired starts a new count.
+
         Returns:
             The failures counted so far, or None if the user does not exist or is deleted
         """

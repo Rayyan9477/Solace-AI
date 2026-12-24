@@ -24,7 +24,7 @@ The User Service manages user accounts, authentication, preferences, and consent
 │  ├── JWTService (Token generation/verification)        │
 │  ├── PasswordService (Argon2/bcrypt hashing)          │
 │  ├── TokenService (Email verification/password reset) │
-│  └── EncryptionService (Field-level PII/PHI encryption)│
+│  └── PostgresUserRepository (PII via the PHI codec)   │
 └────────────────────────────────────────────────────────┘
 ```
 
@@ -41,7 +41,7 @@ The User Service manages user accounts, authentication, preferences, and consent
 - **JWTService**: JWT token generation, verification, and refresh
 - **PasswordService**: Dual algorithm password hashing (Argon2id + bcrypt) with automatic migration
 - **TokenService**: Time-limited tokens for email verification and password reset
-- **EncryptionService**: Field-level encryption for PII/PHI (HIPAA compliance)
+- **PostgresUserRepository**: Stores user PII as AES-256-GCM ciphertext through `solace_security.phi_codec`
 
 ## Features
 
@@ -141,32 +141,29 @@ reset_token = token_service.generate_password_reset_token(user.id, user.email.va
 user_id, email = token_service.verify_password_reset_token(reset_token)
 ```
 
-#### Field-Level Encryption (EncryptionService)
-- **PII/PHI Encryption**: HIPAA-compliant field-level encryption
-- **Fernet Encryption**: AES-128 with automatic key rotation support
-- **Individual Fields**: Encrypt/decrypt single sensitive fields
-- **Batch Operations**: Encrypt multiple dictionary fields at once
-- **Key Rotation**: Re-encrypt data with new keys
+#### User PII at Rest (`solace_security.phi_codec`)
+- **Encrypted columns**: `users.email`, `display_name`, `phone_number` and `bio` are AES-256-GCM ciphertext. Each value
+  is bound to its column and to the row's `id`, so it cannot be copied to another column or user.
+- **Finding an email**: `users.email_hash` is an HMAC blind index of the trimmed, lowercase address. A unique index on
+  it allows one account per address.
+- **No plaintext fallback**: without a valid key nothing is written. A value that cannot be decrypted raises
+  `PHIDecryptError` and logs `user_pii_unreadable` with the user id and the field.
+- **Crisis roster**: one unreadable clinician is left out of the roster and the care team, with that ERROR log. If none
+  can be read, the call fails; an empty list always means that nobody is on call.
+- **Not encrypted**: `password_hash` (a one-way hash), `avatar_url`, `timezone`, `locale`, the role and the flags.
 
-**Usage Example:**
-```python
-from src.infrastructure import create_encryption_service
+`infrastructure/encryption_service.py` (Fernet) is **not** used to store anything. The service reads neither
+`FERNET_FIELD_KEY` nor `USER_SERVICE_FIELD_ENCRYPTION_KEY`.
 
-encryption_service = create_encryption_service(encryption_key=b"your-32-byte-key")
+**Key rotation:** set a new `ENCRYPTION_MASTER_KEY` with a new `ENCRYPTION_KEY_ID` and move the old pair into
+`ENCRYPTION_RETIRED_KEYS_JSON`. A row moves to the new key with its next profile change or its erasure.
+`users.encryption_key_id` names the one key of all four columns, so remove a retired key only when no row has its id.
 
-# Encrypt sensitive field
-encrypted_ssn = encryption_service.encrypt_field("123-45-6789")
+**Never change `ENCRYPTION_SEARCH_HASH_SALT` once there are accounts.** Every stored `email_hash` would stop matching:
+nobody could log in, and every address could register a second time.
 
-# Decrypt field
-ssn = encryption_service.decrypt_field(encrypted_ssn)
-
-# Encrypt multiple fields in dictionary
-user_data = {"name": "John", "ssn": "123-45-6789", "email": "john@example.com"}
-encrypted_data = encryption_service.encrypt_dict_fields(user_data, ["ssn"])
-
-# Key rotation
-new_encrypted = encryption_service.rotate_encryption(encrypted_ssn, old_key=old_key)
-```
+**Older development databases:** there is no backfill. A row without `email_hash` cannot log in, so recreate the volume
+(`docker compose down -v`).
 
 ## Business Rules
 
@@ -218,7 +215,12 @@ pytest --cov=src --cov-report=html
 - `SECURITY_JWT_SECRET`: JWT secret key (required, min 32 chars)
 - `SECURITY_JWT_EXPIRY_MINUTES`: Access token expiry in minutes (default: 15)
 - `SECURITY_JWT_REFRESH_EXPIRY_DAYS`: Refresh token expiry in days (default: 30)
-- `SECURITY_ENCRYPTION_KEY`: Fernet encryption key for PII/PHI (required, 32-byte base64)
+- `FERNET_TOKEN_KEY`: Fernet key of the token service (required, 32-byte base64)
+- `ENCRYPTION_MASTER_KEY`: AES-256 master key for user PII (required: 64 hex characters or `base64:` and 32 bytes)
+- `ENCRYPTION_KEY_ID`: Id of that key, stored with every value (default: k1)
+- `ENCRYPTION_SEARCH_HASH_SALT`: Salt of the email blind index (required in staging and production, at least 16 bytes;
+  never change it)
+- `ENCRYPTION_RETIRED_KEYS_JSON`: Old keys as `{key_id: master_key}`, for decryption only (optional)
 - `SECURITY_PASSWORD_MIN_LENGTH`: Min password length (default: 8)
 - `SECURITY_MAX_LOGIN_ATTEMPTS`: Max login attempts (default: 5)
 
@@ -230,8 +232,12 @@ from cryptography.fernet import Fernet
 import secrets
 jwt_secret = secrets.token_urlsafe(32)
 
-# Generate encryption key (save to SECURITY_ENCRYPTION_KEY)
-encryption_key = Fernet.generate_key()
+# Generate the token service's key (save to FERNET_TOKEN_KEY)
+token_key = Fernet.generate_key()
+
+# Generate the PII master key and the blind index salt (save to ENCRYPTION_MASTER_KEY and ENCRYPTION_SEARCH_HASH_SALT)
+master_key = secrets.token_hex(32)
+search_salt = secrets.token_urlsafe(32)
 ```
 
 ### Kafka
@@ -280,7 +286,7 @@ The service publishes the following domain events:
 - **Security**:
   - Argon2id password hashing (Password Hashing Competition winner)
   - JWT authentication with access/refresh tokens
-  - Field-level encryption for PII/PHI (HIPAA compliance)
+  - User PII encrypted at rest with AES-256-GCM (`solace_security.phi_codec`)
   - Production-grade email validation with email-validator
 - **Code Organization**:
   - Clean Architecture with strict layer boundaries

@@ -1,19 +1,34 @@
 """
 Solace-AI Memory Service - Redis Cache.
 Redis-based cache for working memory, session state, and fast access patterns.
+
+Text is encrypted with the PHI codec, bound to its kind and its user (WS-17.F1). Without a codec no
+text is written or served. An entry that holds clear text is dropped, never served; one that does not
+decrypt raises ``PHIDecryptError``, which callers must not take for a miss.
 """
 from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
 
+from solace_security.phi_codec import PHIDecryptError
+
+if TYPE_CHECKING:
+    from .postgres_repo import FieldCodec
+
 logger = structlog.get_logger(__name__)
+
+# What a value is bound to, next to its user: no database column has these names
+_WORKING_FIELD = "redis_working_memory.items"
+_SESSION_FIELD = "redis_session_state.detail"
+_CONTEXT_FIELD = "redis_context.text"
+_ENVELOPE_PREFIX = "enc:v1:"
 
 
 class RedisSettings(BaseSettings):
@@ -87,10 +102,14 @@ class CachedSessionState:
 class RedisCache:
     """Redis cache for working memory and session state."""
 
-    def __init__(self, settings: RedisSettings | None = None, *, client: Any = None) -> None:
+    def __init__(self, settings: RedisSettings | None = None, *, client: Any = None,
+                 codec: FieldCodec | None = None) -> None:
         self._settings = settings or RedisSettings()
         self._client: Any = client
         self._injected = client is not None
+        self._codec = codec
+        if codec is None:
+            logger.warning("redis_cache_without_phi_codec", hint="no text is cached")
         self._initialized = False
         self._stats = {"hits": 0, "misses": 0, "sets": 0, "deletes": 0}
 
@@ -144,34 +163,65 @@ class RedisCache:
     def _key(self, *parts: str) -> str:
         return self._settings.key_prefix + ":".join(parts)
 
+    @staticmethod
+    def _is_envelope(value: Any) -> bool:
+        """Checked before every decrypt: outside strict the codec returns clear text as it is."""
+        return isinstance(value, str) and value.startswith(_ENVELOPE_PREFIX)
+
+    async def _drop_clear_entry(self, key: str) -> None:
+        """Delete an entry without an envelope, best effort: it is a miss either way."""
+        try:
+            await self._client.delete(key)
+        except Exception as e:
+            logger.warning("clear_entry_delete_failed", error_type=type(e).__name__)
+
+    async def _get_blob(self, key: str, sealed_name: str) -> dict[str, Any] | None:
+        """The JSON object at ``key``, when it holds an envelope under ``sealed_name``."""
+        data = await self._client.get(key)
+        if data:
+            try:
+                blob = json.loads(data)
+            except ValueError:
+                blob = None
+            if isinstance(blob, dict) and self._is_envelope(blob.get(sealed_name)):
+                return blob
+            await self._drop_clear_entry(key)
+        self._stats["misses"] += 1
+        return None
+
     async def set_working_memory(self, memory: CachedWorkingMemory) -> bool:
         """Store working memory state."""
-        if not self._initialized:
+        if not self._initialized or self._codec is None:
             return False
         self._stats["sets"] += 1
         try:
             key = self._key("working", str(memory.user_id), str(memory.session_id))
             memory.updated_at = datetime.now(timezone.utc)
-            await self._client.setex(key, self._settings.working_memory_ttl, json.dumps(memory.to_dict()))
+            blob = memory.to_dict()
+            blob["items_enc"] = self._codec.encrypt(
+                json.dumps(blob.pop("items")), field=_WORKING_FIELD, owner_id=memory.user_id)
+            await self._client.setex(key, self._settings.working_memory_ttl, json.dumps(blob))
             return True
         except Exception as e:
-            logger.error("working_memory_cache_failed", error=str(e))
+            logger.error("working_memory_cache_failed", error_type=type(e).__name__)
             return False
 
     async def get_working_memory(self, user_id: UUID, session_id: UUID) -> CachedWorkingMemory | None:
-        """Get working memory state."""
-        if not self._initialized:
+        """Get working memory state. Raises ``PHIDecryptError`` when it cannot be read."""
+        if not self._initialized or self._codec is None:
             return None
         try:
-            key = self._key("working", str(user_id), str(session_id))
-            data = await self._client.get(key)
-            if data:
-                self._stats["hits"] += 1
-                return CachedWorkingMemory.from_dict(json.loads(data))
-            self._stats["misses"] += 1
-            return None
+            blob = await self._get_blob(self._key("working", str(user_id), str(session_id)), "items_enc")
+            if blob is None:
+                return None
+            blob["items"] = json.loads(
+                self._codec.decrypt(blob["items_enc"], field=_WORKING_FIELD, owner_id=user_id))
+            self._stats["hits"] += 1
+            return CachedWorkingMemory.from_dict(blob)
+        except PHIDecryptError:
+            raise
         except Exception as e:
-            logger.error("working_memory_get_failed", error=str(e))
+            logger.error("working_memory_get_failed", error_type=type(e).__name__)
             return None
 
     async def delete_working_memory(self, user_id: UUID, session_id: UUID) -> bool:
@@ -188,44 +238,57 @@ class RedisCache:
 
     async def set_session_state(self, state: CachedSessionState) -> bool:
         """Store session state."""
-        if not self._initialized:
+        if not self._initialized or self._codec is None:
             return False
         self._stats["sets"] += 1
         try:
             key = self._key("session", str(state.session_id))
             user_key = self._key("user_session", str(state.user_id))
             state.last_activity = datetime.now(timezone.utc)
-            await self._client.setex(key, self._settings.session_ttl, json.dumps(state.to_dict()))
+            blob = state.to_dict()
+            detail = {name: blob.pop(name) for name in ("topics_detected", "metadata")}
+            blob["detail_enc"] = self._codec.encrypt(
+                json.dumps(detail), field=_SESSION_FIELD, owner_id=state.user_id)
+            await self._client.setex(key, self._settings.session_ttl, json.dumps(blob))
             await self._client.setex(user_key, self._settings.session_ttl, str(state.session_id))
             return True
         except Exception as e:
-            logger.error("session_state_cache_failed", error=str(e))
+            logger.error("session_state_cache_failed", error_type=type(e).__name__)
             return False
 
+    async def _read_session(self, session_id: UUID, user_id: UUID | None = None) -> CachedSessionState | None:
+        """Session state, which must be ``user_id``'s when one is given."""
+        blob = await self._get_blob(self._key("session", str(session_id)), "detail_enc")
+        if blob is None:
+            return None
+        detail = json.loads(self._codec.decrypt(
+            blob["detail_enc"], field=_SESSION_FIELD, owner_id=user_id or blob["user_id"]))
+        self._stats["hits"] += 1
+        return CachedSessionState.from_dict(blob | detail)
+
     async def get_session_state(self, session_id: UUID) -> CachedSessionState | None:
-        """Get session state."""
-        if not self._initialized:
+        """Get session state. Raises ``PHIDecryptError`` when it cannot be read."""
+        if not self._initialized or self._codec is None:
             return None
         try:
-            data = await self._client.get(self._key("session", str(session_id)))
-            if data:
-                self._stats["hits"] += 1
-                return CachedSessionState.from_dict(json.loads(data))
-            self._stats["misses"] += 1
-            return None
+            return await self._read_session(session_id)
+        except PHIDecryptError:
+            raise
         except Exception as e:
-            logger.error("session_state_get_failed", error=str(e))
+            logger.error("session_state_get_failed", error_type=type(e).__name__)
             return None
 
     async def get_active_session(self, user_id: UUID) -> CachedSessionState | None:
-        """Get active session for a user."""
-        if not self._initialized:
+        """Get active session for a user. Raises ``PHIDecryptError`` when it cannot be read."""
+        if not self._initialized or self._codec is None:
             return None
         try:
             session_id_str = await self._client.get(self._key("user_session", str(user_id)))
-            return await self.get_session_state(UUID(session_id_str)) if session_id_str else None
+            return await self._read_session(UUID(session_id_str), user_id) if session_id_str else None
+        except PHIDecryptError:
+            raise
         except Exception as e:
-            logger.error("active_session_get_failed", error=str(e))
+            logger.error("active_session_get_failed", error_type=type(e).__name__)
             return None
 
     async def delete_session_state(self, session_id: UUID, user_id: UUID) -> bool:
@@ -242,29 +305,36 @@ class RedisCache:
 
     async def cache_context(self, user_id: UUID, context_key: str, context: str, ttl: int | None = None) -> bool:
         """Cache assembled context for reuse."""
-        if not self._initialized:
+        if not self._initialized or self._codec is None:
             return False
         self._stats["sets"] += 1
         try:
-            await self._client.setex(self._key("context", str(user_id), context_key), ttl or self._settings.cache_ttl, context)
+            sealed = self._codec.encrypt(context, field=_CONTEXT_FIELD, owner_id=user_id)
+            await self._client.setex(self._key("context", str(user_id), context_key), ttl or self._settings.cache_ttl, sealed)
             return True
         except Exception as e:
-            logger.error("context_cache_failed", error=str(e))
+            logger.error("context_cache_failed", error_type=type(e).__name__)
             return False
 
     async def get_cached_context(self, user_id: UUID, context_key: str) -> str | None:
-        """Get cached context."""
-        if not self._initialized:
+        """Get cached context. Raises ``PHIDecryptError`` when it cannot be read."""
+        if not self._initialized or self._codec is None:
             return None
         try:
-            data = await self._client.get(self._key("context", str(user_id), context_key))
-            if data:
+            key = self._key("context", str(user_id), context_key)
+            data = await self._client.get(key)
+            if self._is_envelope(data):
+                context = self._codec.decrypt(data, field=_CONTEXT_FIELD, owner_id=user_id)
                 self._stats["hits"] += 1
-                return data
+                return context
+            if data:
+                await self._drop_clear_entry(key)
             self._stats["misses"] += 1
             return None
+        except PHIDecryptError:
+            raise
         except Exception as e:
-            logger.error("context_get_failed", error=str(e))
+            logger.error("context_get_failed", error_type=type(e).__name__)
             return None
 
     async def cache_embedding(self, content_hash: str, embedding: list[float], ttl: int = 3600) -> bool:
@@ -306,8 +376,10 @@ class RedisCache:
                 await self.set_session_state(state)
                 return state.message_count
             return 0
+        except PHIDecryptError:
+            raise
         except Exception as e:
-            logger.error("message_count_increment_failed", error=str(e))
+            logger.error("message_count_increment_failed", error_type=type(e).__name__)
             return 0
 
     async def add_session_topic(self, session_id: UUID, topic: str) -> bool:
@@ -321,8 +393,10 @@ class RedisCache:
                 await self.set_session_state(state)
                 return True
             return False
+        except PHIDecryptError:
+            raise
         except Exception as e:
-            logger.error("topic_add_failed", error=str(e))
+            logger.error("topic_add_failed", error_type=type(e).__name__)
             return False
 
     async def get_user_session_count(self, user_id: UUID) -> int:

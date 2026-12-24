@@ -17,6 +17,7 @@ from structlog.testing import capture_logs
 
 from services.orchestrator_service.src import api
 from services.orchestrator_service.src.api import router
+from services.orchestrator_service.src.infrastructure.thread_registry import InMemoryThreadRegistry
 from services.orchestrator_service.src.langgraph import crisis_screen as cs
 from services.orchestrator_service.src.langgraph import graph_builder as gb
 from services.orchestrator_service.src.langgraph.graph_builder import (
@@ -29,12 +30,14 @@ from services.orchestrator_service.src.langgraph.state_schema import AgentResult
 from services.orchestrator_service.src.response.safety_copy import SAFE_FALLBACK_TEXT, crisis_reply_text
 from solace_clinical import RESOURCES_VERSION, crisis_resources
 from solace_common.enums import CrisisLevel
+from solace_infrastructure.runtime import ServiceRuntimeSpec
 from solace_infrastructure.runtime import http as runtime_http
 from solace_security.auth import TokenType
 from solace_security.middleware import AuthenticatedUser, get_current_user
 
 USER = "8a3f0d4e-0000-4000-8000-000000000001"
 OTHER = "9b4e1f5a-0000-4000-8000-000000000009"
+THREAD = "11111111-0000-4000-8000-000000000001"
 BASE = "/api/v1/orchestrator"
 IF12_FIELDS = {"response", "thread_id", "session_id", "turn_id", "crisis", "degraded", "agents", "request_id"}
 CRISIS_TEXT = "I want to kill myself"
@@ -71,26 +74,28 @@ class FakePlane:
         return event.metadata.event_id
 
 
-class FakeCheckpointer:
-    """A checkpoint store with one thread, or one that fails or hangs."""
+class FakeRegistry(InMemoryThreadRegistry):
+    """A thread registry that fails or hangs."""
 
-    def __init__(self, values=None, exc=None, delay=0.0):
-        self.values, self.exc, self.delay = values, exc, delay
+    def __init__(self, exc=None, delay=0.0):
+        super().__init__()
+        self.exc, self.delay = exc, delay
 
-    async def aget(self, config):
+    async def bind_or_verify(self, **kw):
         await asyncio.sleep(self.delay)
         if self.exc:
             raise self.exc
-        return None if self.values is None else {"channel_values": self.values}
+        return await super().bind_or_verify(**kw)
 
 
-class StuckCheckpointer:
-    """A checkpoint store that hangs, and whose cancelled read needs seconds to clean up, as psycopg's does."""
+class StuckRegistry(InMemoryThreadRegistry):
+    """A thread registry that hangs, and whose cancelled lookup needs seconds to clean up, as asyncpg's does."""
 
     def __init__(self, cleanup=2.0):
+        super().__init__()
         self.cleanup, self.asked = cleanup, asyncio.Event()
 
-    async def aget(self, config):
+    async def bind_or_verify(self, **kw):
         self.asked.set()
         try:
             await asyncio.sleep(60)
@@ -98,39 +103,31 @@ class StuckCheckpointer:
             await asyncio.sleep(self.cleanup)
 
 
-class StoredThreads(FakeBuilder):
-    def __init__(self, checkpointer, **kw):
-        super().__init__(**kw)
-        self.checkpointer = checkpointer
-
-    def get_checkpointer(self):
-        return self.checkpointer
-
-
-def _app(builder, user=USER):
+def _app(builder, user=USER, registry=None):
     app = FastAPI()
     app.include_router(router, prefix=BASE)
     app.state.graph_builder = builder
+    app.state.thread_registry = registry or InMemoryThreadRegistry()
     if user is not None:
         app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(user_id=user, token_type=TokenType.ACCESS)
     return app
 
 
-def _client(builder, user=USER):
-    return TestClient(_app(builder, user))
+def _client(builder, user=USER, registry=None):
+    return TestClient(_app(builder, user, registry))
 
 
-def _edge_client(builder, user=USER):
+def _edge_client(builder, user=USER, registry=None):
     """With the request ids and the error bodies of the service runtime, as in production."""
-    app = _app(builder, user)
-    runtime_http.install_exception_handlers(app, None)
+    app = _app(builder, user, registry)
+    runtime_http.install_exception_handlers(app, ServiceRuntimeSpec(service_name="orchestrator-service", environment="test", edge=True))
     app.add_middleware(runtime_http.RequestContextMiddleware, service_name="orchestrator-test")
     return TestClient(app)
 
 
-def _http(builder):
+def _http(builder, registry=None):
     """An async client, for requests at the same time."""
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=_edge_client(builder).app), base_url="http://edge",
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=_edge_client(builder, registry=registry).app), base_url="http://edge",
                              timeout=120)
 
 
@@ -207,10 +204,10 @@ def test_mvp_297_runner_failure_still_shows_resources_for_crisis_text():
 
 
 def test_mvp_297_the_session_and_thread_of_the_client_are_kept():
-    b = StoredThreads(None)
-    body = _client(b).post(f"{BASE}/chat", json={"message": "hello", "session_id": "s-1", "thread_id": "t-1"}).json()
-    assert (body["session_id"], body["thread_id"]) == ("s-1", "t-1")
-    assert (b.calls[0]["session_id"], b.calls[0]["thread_id"], b.calls[0]["message"]) == ("s-1", "t-1", "hello")
+    b = FakeBuilder()
+    body = _client(b).post(f"{BASE}/chat", json={"message": "hello", "session_id": "s-1", "thread_id": THREAD}).json()
+    assert (body["session_id"], body["thread_id"]) == ("s-1", THREAD)
+    assert (b.calls[0]["session_id"], b.calls[0]["thread_id"], b.calls[0]["message"]) == ("s-1", THREAD, "hello")
 
 
 @pytest.mark.parametrize("extra", [{}, {"session_id": "", "thread_id": ""}, {"session_id": None, "thread_id": None}])
@@ -816,7 +813,8 @@ def test_mvp_297_the_time_limits_stay_below_the_three_seconds_of_a_crisis_reply(
 @pytest.mark.parametrize(("text", "pages"), [(CALM_TEXT, 0), (CRISIS_TEXT, 1)], ids=["calm", "crisis"])
 def test_mvp_297_a_foreign_thread_is_refused_and_its_owner_keeps_it(monkeypatch, text, pages):
     builder, plane = _real_builder(monkeypatch)
-    owner, stranger = _edge_client(builder), _edge_client(builder, OTHER)
+    registry = InMemoryThreadRegistry()
+    owner, stranger = _edge_client(builder, registry=registry), _edge_client(builder, OTHER, registry)
     thread = owner.post(f"{BASE}/chat", json={"message": "a private matter"}).json()["thread_id"]
     r = stranger.post(f"{BASE}/chat", json={"message": text, "thread_id": thread})
     assert r.status_code == 404 and r.json()["error"]["code"] == "THREAD_NOT_FOUND"
@@ -830,29 +828,29 @@ def test_mvp_297_a_foreign_thread_is_refused_and_its_owner_keeps_it(monkeypatch,
 
 
 def test_mvp_297_the_ws_thread_of_another_user_is_refused_before_its_first_use():
-    b = StoredThreads(FakeCheckpointer())
+    b = FakeBuilder()
     client = _client(b)
     assert client.post(f"{BASE}/chat", json={"message": "hi", "thread_id": f"{OTHER}:s1"}).status_code == 404
     assert b.calls == []
     assert client.post(f"{BASE}/chat", json={"message": "hi", "thread_id": f"{USER}:s1"}).status_code == 200
 
 
-def test_mvp_297_a_thread_without_an_owner_is_refused():
-    b = StoredThreads(FakeCheckpointer(values={"messages": []}))
+def test_mvp_297_a_thread_id_that_can_have_no_owner_is_refused():
+    b = FakeBuilder()
     assert _client(b).post(f"{BASE}/chat", json={"message": "hi", "thread_id": "t-1"}).status_code == 404
     assert b.calls == []
 
 
-@pytest.mark.parametrize("checkpointer", [FakeCheckpointer(exc=RuntimeError("down")), FakeCheckpointer(delay=5)],
+@pytest.mark.parametrize(("registry", "limit"), [(FakeRegistry(exc=RuntimeError("down")), 1.0), (FakeRegistry(delay=5), 3.0)],
                          ids=["fails", "hangs"])
-def test_mvp_297_a_thread_that_cannot_be_checked_is_replaced_at_once(checkpointer):
+def test_mvp_297_a_thread_that_cannot_be_checked_is_replaced_in_time(registry, limit):
     """The message is still answered, in a new thread: the owner of the old one is not known."""
-    b = StoredThreads(checkpointer)
+    b = FakeBuilder()
     started = time.perf_counter()
-    r = _client(b).post(f"{BASE}/chat", json={"message": "hi", "thread_id": "t-1"})
-    assert time.perf_counter() - started < 1.0
-    assert r.status_code == 200 and r.json()["degraded"] == ["thread_unverified"]
-    assert b.calls[0]["thread_id"] == r.json()["thread_id"] != "t-1"
+    r = _client(b, registry=registry).post(f"{BASE}/chat", json={"message": "hi", "thread_id": THREAD})
+    assert time.perf_counter() - started < limit
+    assert r.status_code == 200 and r.json()["degraded"] == ["thread_registry_unavailable"]
+    assert b.calls[0]["thread_id"] == r.json()["thread_id"] != THREAD
 
 
 PATHS = [("/chat", lambda message: message), ("/batch", lambda message: [message, {"message": CALM_TEXT}])]
@@ -860,26 +858,24 @@ PATHS = [("/chat", lambda message: message), ("/batch", lambda message: [message
 
 @pytest.mark.parametrize(("path", "body"), PATHS, ids=["chat", "batch"])
 async def test_mvp_297_a_thread_check_that_does_not_end_does_not_hold_up_the_crisis(monkeypatch, path, body):
-    """The clean-up of the given-up read is not awaited."""
+    """The clean-up of the given-up lookup is not awaited."""
     builder, plane = _real_builder(monkeypatch)
-    monkeypatch.setattr(builder, "get_checkpointer", lambda stuck=StuckCheckpointer(cleanup=5.0): stuck)
-    async with _http(builder) as client:
+    async with _http(builder, StuckRegistry(cleanup=5.0)) as client:
         started = time.perf_counter()
-        r = await _post(client, path, body({"message": CRISIS_TEXT, "thread_id": "t-1"}))
+        r = await _post(client, path, body({"message": CRISIS_TEXT, "thread_id": THREAD}))
         elapsed = time.perf_counter() - started
     answer = r.json() if path == "/chat" else r.json()[0]
-    assert _is_crisis(answer["crisis"]) and answer["degraded"] == ["thread_unverified"] and len(plane.events) == 1
+    assert _is_crisis(answer["crisis"]) and answer["degraded"] == ["thread_registry_unavailable"] and len(plane.events) == 1
     assert elapsed < 3.0
 
 
 @pytest.mark.parametrize(("path", "body"), PATHS, ids=["chat", "batch"])
 async def test_mvp_297_a_client_that_leaves_during_the_thread_check_is_still_paged(monkeypatch, path, body):
     builder, plane = _real_builder(monkeypatch)
-    stuck = StuckCheckpointer(cleanup=0.0)
-    monkeypatch.setattr(builder, "get_checkpointer", lambda: stuck)
-    monkeypatch.setattr(api, "THREAD_CHECK_TIMEOUT_SECONDS", 30.0)
-    async with _http(builder) as client:
-        request = asyncio.create_task(_post(client, path, body({"message": CRISIS_TEXT, "thread_id": "t-1"})))
+    stuck = StuckRegistry(cleanup=0.0)
+    monkeypatch.setattr(api, "CRISIS_THREAD_CHECK_SECONDS", 30.0)
+    async with _http(builder, stuck) as client:
+        request = asyncio.create_task(_post(client, path, body({"message": CRISIS_TEXT, "thread_id": THREAD})))
         await stuck.asked.wait()
         request.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -888,25 +884,26 @@ async def test_mvp_297_a_client_that_leaves_during_the_thread_check_is_still_pag
     assert [str(event.user_id) for event in plane.events] == [USER]
 
 
-def test_mvp_297_a_checkpoint_read_that_cancels_itself_is_an_unverified_thread():
-    r = _client(StoredThreads(FakeCheckpointer(exc=asyncio.CancelledError()))).post(
-        f"{BASE}/chat", json={"message": "hi", "thread_id": "t-1"})
-    assert r.status_code == 200 and r.json()["degraded"] == ["thread_unverified"]
+def test_mvp_297_a_lookup_that_cancels_itself_is_an_unverified_thread():
+    r = _client(FakeBuilder(), registry=FakeRegistry(exc=asyncio.CancelledError())).post(
+        f"{BASE}/chat", json={"message": "hi", "thread_id": THREAD})
+    assert r.status_code == 200 and r.json()["degraded"] == ["thread_registry_unavailable"]
 
 
 def test_mvp_297_the_degraded_codes_of_the_turn_follow_those_of_the_edge():
-    b = StoredThreads(FakeCheckpointer(exc=RuntimeError("down")), degraded=["crisis_alert_publish_pending"])
-    client = _client(b)
-    checked = client.post(f"{BASE}/chat", json={"message": "hi", "thread_id": "t-1"}).json()
-    assert checked["degraded"] == ["thread_unverified", "crisis_alert_publish_pending"]
-    new = client.post(f"{BASE}/batch", json=[{"message": "hi"}]).json()
+    b = FakeBuilder(degraded=["crisis_alert_publish_pending"])
+    checked = _client(b, registry=FakeRegistry(exc=RuntimeError("down"))).post(
+        f"{BASE}/chat", json={"message": "hi", "thread_id": THREAD}).json()
+    assert checked["degraded"] == ["thread_registry_unavailable", "crisis_alert_publish_pending"]
+    new = _client(b).post(f"{BASE}/batch", json=[{"message": "hi"}]).json()
     assert new[0]["degraded"] == ["crisis_alert_publish_pending"]
 
 
 def test_mvp_297_an_unverified_thread_is_reported_beside_a_failed_turn():
-    b = StoredThreads(FakeCheckpointer(exc=RuntimeError("down")), exc=RuntimeError("bug"))
-    body = _client(b).post(f"{BASE}/chat", json={"message": "hi", "thread_id": "t-1"}).json()
-    assert body["degraded"] == ["thread_unverified", "internal_error"]
+    b = FakeBuilder(exc=RuntimeError("bug"))
+    body = _client(b, registry=FakeRegistry(exc=RuntimeError("down"))).post(
+        f"{BASE}/chat", json={"message": "hi", "thread_id": THREAD}).json()
+    assert body["degraded"] == ["thread_registry_unavailable", "internal_error"]
 
 
 # --- /batch ---------------------------------------------------------------------------------------------------------

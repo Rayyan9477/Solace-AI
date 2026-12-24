@@ -3,7 +3,7 @@ Solace-AI Diagnosis Service - Domain Events.
 Event definitions and dispatcher for diagnosis workflow.
 """
 from __future__ import annotations
-import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -11,14 +11,17 @@ from typing import Any, Callable, Awaitable
 from uuid import UUID, uuid4
 import structlog
 
-from solace_clinical import CATEGORIES
+from solace_clinical import CATEGORIES, level_rank
+from solace_common.enums import CrisisLevel
+from solace_events.schemas import CrisisDetectedEvent, EventMetadata
 from .schemas import DiagnosisPhase, SeverityLevel
 
 logger = structlog.get_logger(__name__)
 
-# Safety flags whose name differs from the solace_clinical category code of the same risk.
+SERVICE_NAME = "diagnosis-service"
+
+# Safety flags whose name differs from the solace_clinical category code of the same risk (used by ``domain.risk``).
 _FLAG_TO_CATEGORY = {"harm_to_others": "homicidal_ideation"}
-_FLAG_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
 EventHandler = Callable[["DiagnosisEvent"], Awaitable[None]]
 
@@ -120,11 +123,13 @@ class DiagnosisRecordedEvent(DiagnosisEvent):
 
 @dataclass
 class SafetyFlagRaisedEvent(DiagnosisEvent):
-    """Event fired when a safety flag is raised. Carries the flag name only, never the user's words."""
+    """Event fired once per crisis turn, inside this process only: the page is ``build_crisis_detected_event``.
+    Carries the level and the category codes, never the user's words."""
     event_type: str = "safety_flag_raised"
-    flag_type: str = ""
-    severity: str = "moderate"
-    recommended_action: str = ""
+    level: str = ""
+    categories: tuple[str, ...] = ()
+    detection_layer: int = 1
+    correlation_id: UUID | None = None
 
 
 @dataclass
@@ -135,14 +140,29 @@ class UserDataDeletedEvent(DiagnosisEvent):
     sessions_deleted: int = 0
 
 
-def _category_indicators(flag_type: str) -> list[str]:
-    """The flag's risk category code, or [] with a WARNING: free text never leaves the service."""
-    code = _FLAG_TO_CATEGORY.get(flag_type, flag_type)
-    if code in CATEGORIES:
-        return [code]
-    logger.warning("safety_flag_without_category_code",
-                   flag_type=flag_type if _FLAG_NAME.fullmatch(str(flag_type)) else "not_a_flag_name")
-    return []
+def build_crisis_detected_event(*, user_id: UUID, session_id: UUID, level: CrisisLevel, categories: Iterable[str],
+                                turn_id: UUID, detection_layer: int) -> CrisisDetectedEvent:
+    """The ``safety.crisis.detected`` event of one turn (IF-06), which pages a clinician.
+
+    ``trigger_indicators`` holds category codes only, never message text; a crisis without a known category is
+    ``imminent_danger``, so that it does not lose the page.
+
+    Raises:
+        ValueError: ``level`` is below HIGH, which pages no one (D-06).
+    """
+    if level_rank(level) < level_rank(CrisisLevel.HIGH):
+        raise ValueError(f"no crisis event below HIGH, got {level.value}")
+    return CrisisDetectedEvent(
+        user_id=user_id,
+        session_id=session_id,
+        metadata=EventMetadata(correlation_id=turn_id, source_service=SERVICE_NAME),
+        crisis_level=level,
+        trigger_indicators=sorted(CATEGORIES.intersection(categories)) or ["imminent_danger"],
+        detection_layer=detection_layer,
+        confidence=Decimal("0.90") if detection_layer == 1 else Decimal("0.60"),
+        escalation_action="page_on_call",
+        requires_human_review=True,
+    )
 
 
 def _without_user_text(event: DiagnosisEvent) -> DiagnosisEvent:
@@ -155,18 +175,15 @@ def _without_user_text(event: DiagnosisEvent) -> DiagnosisEvent:
 def to_kafka_event(event: DiagnosisEvent) -> Any:
     """Convert local diagnosis event to canonical Kafka event for inter-service messaging.
 
-    Maps diagnosis completion and safety flag events to canonical schemas.
-    Returns None for internal-only events or if solace_events is not available.
+    Maps diagnosis completion events to canonical schemas. Returns None for internal-only events, a safety flag
+    included (the service publishes the crisis event itself), or if solace_events is not available.
     """
     try:
-        from decimal import Decimal as _Decimal
         from solace_events.schemas import (
             EventMetadata as KafkaMetadata,
             DiagnosisCompletedEvent as KafkaDiagnosisCompleted,
-            CrisisDetectedEvent as KafkaCrisisDetected,
             ClinicalHypothesis, Confidence,
         )
-        from solace_common.enums import CrisisLevel
     except ImportError:
         logger.debug("solace_events_not_available_for_bridge")
         return None
@@ -176,7 +193,7 @@ def to_kafka_event(event: DiagnosisEvent) -> Any:
 
     meta = KafkaMetadata(
         event_id=event.event_id, timestamp=event.timestamp,
-        source_service="diagnosis-service",
+        source_service=SERVICE_NAME,
     )
     base: dict[str, Any] = {"user_id": event.user_id, "session_id": event.session_id, "metadata": meta}
 
@@ -195,29 +212,6 @@ def to_kafka_event(event: DiagnosisEvent) -> Any:
         return KafkaDiagnosisCompleted(
             **base, assessment_id=event.record_id, primary_hypothesis=primary,
             stepped_care_level=0,
-        )
-
-    if isinstance(event, SafetyFlagRaisedEvent):
-        # Map severity string to CrisisLevel enum
-        severity_to_crisis = {
-            "low": CrisisLevel.LOW,
-            "moderate": CrisisLevel.ELEVATED,
-            "high": CrisisLevel.HIGH,
-            "critical": CrisisLevel.CRITICAL,
-            "severe": CrisisLevel.HIGH,
-        }
-        crisis_level = severity_to_crisis.get(
-            event.severity.lower(), CrisisLevel.ELEVATED,
-        )
-        pages = crisis_level in (CrisisLevel.HIGH, CrisisLevel.CRITICAL)
-        return KafkaCrisisDetected(
-            **base,
-            crisis_level=crisis_level,
-            trigger_indicators=_category_indicators(event.flag_type),
-            detection_layer=1,
-            confidence=_Decimal("0.7"),
-            escalation_action="page_on_call" if pages else event.recommended_action or "review",
-            requires_human_review=pages,
         )
 
     return None
@@ -341,8 +335,8 @@ class EventFactory:
                                          challenges=challenges, biases_detected=biases)
 
     @staticmethod
-    def safety_flag_raised(user_id: UUID, session_id: UUID, flag_type: str,
-                           severity: str, action: str) -> SafetyFlagRaisedEvent:
+    def safety_flag_raised(user_id: UUID | None, session_id: UUID | None, level: str, categories: tuple[str, ...],
+                           detection_layer: int, correlation_id: UUID | None) -> SafetyFlagRaisedEvent:
         """Create safety flag raised event."""
-        return SafetyFlagRaisedEvent(user_id=user_id, session_id=session_id, flag_type=flag_type,
-                                     severity=severity, recommended_action=action)
+        return SafetyFlagRaisedEvent(user_id=user_id, session_id=session_id, level=level, categories=categories,
+                                     detection_layer=detection_layer, correlation_id=correlation_id)

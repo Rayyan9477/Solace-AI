@@ -1,4 +1,4 @@
-"""Slot 019: therapy service. Empty until filled.
+"""Slot 019: therapy service (outcome_measures under per-user RLS).
 
 Revision ID: 019_therapy
 Revises: 018_memory
@@ -20,14 +20,17 @@ is created ``WITH (security_invoker = true)``.
 """
 from __future__ import annotations
 
-import sqlalchemy as sa  # noqa: F401  (for the owner's upgrade() and downgrade())
-from alembic import context, op  # noqa: F401  (for the owner's upgrade() and downgrade())
+import sqlalchemy as sa
+from alembic import context, op
+from sqlalchemy.dialects import postgresql
 
 # Alembic identifiers
 revision = "019_therapy"
 down_revision = "018_memory"
 branch_labels = None
 depends_on = None
+
+_NULLIF_PREDICATE = "user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid"  # as in 009
 
 
 def _is_postgres() -> bool:
@@ -36,8 +39,36 @@ def _is_postgres() -> bool:
 
 
 def upgrade() -> None:
-    pass
+    if not _is_postgres():
+        return
+    # MVP-097: the store that therapy's erasure already registers. encryption_key_id has no default on purpose: a
+    # writer that does not say which key encrypted the row is refused. DML for solace_app comes from 009.
+    op.create_table(
+        "outcome_measures",
+        sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+        sa.Column("user_id", postgresql.UUID(as_uuid=True),
+                  sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+        sa.Column("session_id", postgresql.UUID(as_uuid=True), nullable=True),
+        sa.Column("instrument", sa.String(20), nullable=False),
+        sa.Column("raw_score", sa.Integer(), nullable=False),
+        sa.Column("subscale_scores", postgresql.JSONB(), nullable=False, server_default=sa.text("'{}'::jsonb")),
+        sa.Column("recorded_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("notes", sa.Text(), nullable=True),
+        sa.Column("encryption_key_id", sa.String(64), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")),
+    )
+    op.create_index("ix_outcome_measures_user_instrument_recorded", "outcome_measures",
+                    ["user_id", "instrument", "recorded_at"])
+    op.execute("ALTER TABLE outcome_measures ENABLE ROW LEVEL SECURITY")
+    op.execute("ALTER TABLE outcome_measures FORCE ROW LEVEL SECURITY")
+    op.execute("CREATE POLICY outcome_measures_by_user ON outcome_measures "
+               f"USING ({_NULLIF_PREDICATE}) WITH CHECK ({_NULLIF_PREDICATE})")
 
 
 def downgrade() -> None:
-    pass
+    if not _is_postgres():
+        return
+    op.execute("DROP POLICY outcome_measures_by_user ON outcome_measures")
+    op.drop_index("ix_outcome_measures_user_instrument_recorded", table_name="outcome_measures")
+    op.drop_table("outcome_measures")

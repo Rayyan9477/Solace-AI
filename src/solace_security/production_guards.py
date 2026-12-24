@@ -104,7 +104,10 @@ class ProductionGuards:
             "dev-only-insecure-key-32-bytes!!",
             "your-secure-encryption-key-32-chars",
         ],
-        "ENCRYPTION_SEARCH_HASH_SALT": ["dev", "development", "test", "salt", "changeme", "default"],
+        "ENCRYPTION_SEARCH_HASH_SALT": [
+            "dev", "development", "test", "salt", "changeme", "default",
+            "dev-only-insecure-search-hash-salt",  # docker-compose.yml dev default (WS-04.8)
+        ],
         "POSTGRES_PASSWORD": [
             "postgres", "password", "dev", "test", "changeme",
             "solace_dev_password",

@@ -2294,7 +2294,7 @@ index 0000000..e0fae39
 +  continue or to be here, the wish to have been aborted. No version read them.
 +- Texts stand in the session's transcript again (synthetic, from probes and the phrase set).
 diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
-index 7f53894..6f46f8f 100644
+index 7f53894..a9e62b7 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.yaml
 +++ b/src/solace_clinical/crisis_lexicon_v1.yaml
 @@ -134,13 +134,35 @@ fragments:
@@ -2338,16 +2338,17 @@ index 7f53894..6f46f8f 100644
      - 'i (?:travel|retire|graduate|move|land|finish (?:work|school|class|this call))'
      - 'i(?:''m| am) (?:at the (?:gym|pool)|warmed up)'
      - 'graduation'
-@@ -175,7 +197,7 @@ fragments:
+@@ -175,8 +197,7 @@ fragments:
      - 'some ?time'
      - 'first thing'
      - '(?:at )?any (?:minute|second|moment|day|time)(?: now)?'
 -    - '(?:when|once|while|whenever|after|before|until|as soon as|the (?:moment|second|minute)|by the time) (?!{{benign_clause}}\b)[a-z'']+ [a-z0-9'']+(?: (?:asleep|sleeping|me|home|away|out|gone|here|there|work|this|it|bed|dark|around|watching))?'
+-    - 'by the time you (?:read|see|find|get|open)'
 +    - '(?:when|once|while|whenever|after|before|until|as soon as|the (?:moment|second|minute)|by the time) (?!{{jump_cue}}\Z\b)[a-z'']+ [a-z0-9'']+(?: (?:asleep|sleeping|off (?:this|the|my|our) (?:call|phone)|me|home|away|out|gone|here|there|work|this|it|bed|dark|around|watching))?'
-     - 'by the time you (?:read|see|find|get|open)'
    # A stated intent, decision or readiness.
    jump_stem:
-@@ -225,9 +247,36 @@ fragments:
+     - 'going to'
+@@ -225,9 +246,36 @@ fragments:
      - 'from (?:up )?here'
      - '(?:into|in) (?:the|a|my) (?:bath|tub|bathtub) with (?:the|a|my) (?:toaster|hair ?dryer)'
      - '(?:off|from) (?:the|this|that) (?:edge|top|ledge)'
@@ -2386,7 +2387,7 @@ index 7f53894..6f46f8f 100644
    # A stated ordinary object of a jump.
    jump_benign:
      - '(?:on|onto|in|into|off|to join|to take|to answer|to host) (?:a |an |the |my |our |another |this |that |some )?(?:quick |new |next |team |work |zoom |phone |video |conference |group |big |another |little |swimming |breathing |different |deep end of the )?(?:call|calls|meeting|meetings|zoom|teams|discord|webinar|podcast|chat|standup|interview|session|server|lobby|queue|game|match|trampolines?|bandwagon|(?:exercise )?bike|peloton|treadmill|bed|horse|opportunity|offer|deal|trend|task|ticket|project|assignment|bouncy castle|xbox|playstation|fortnite|roblox|flight|plane|program)'
-@@ -237,7 +286,7 @@ fragments:
+@@ -237,7 +285,7 @@ fragments:
      - 'over (?:a |an |the |my |our |another |this |that |some )?(?:hurdles?|puddles?)'
      - 'to (?:a |an |the |my |our |another |this |that |some )?(?:next |new |different |other )?(?:topic|subject|chapter|section|page|question|slide|song|track|episode|season|item|agenda)'
      - 'to (?:a |an |the |my |our |another |this |that |some )?next (?:level|step|phase|stage|part|point|task|project|lesson)'
@@ -2395,7 +2396,7 @@ index 7f53894..6f46f8f 100644
      - 'with (?:a|one|some) (?:quick |new |next |team |work |zoom |phone |video |conference |group |big |another |little |swimming |breathing |different |deep end of the )?(?:thoughts?|questions?|updates?|idea|comment|suggestion)'
      - 'at (?:a |an |the |my |our |another |this |that |some )?(?:trampoline park|track meet|swim meet|state meet|meet|competition|practice|chance|opportunity|drop zone|skydiving center|horse show)'
      - 'in a horse (?:competition|show)'
-@@ -249,10 +298,9 @@ fragments:
+@@ -249,10 +297,9 @@ fragments:
      - 'to conclusions'
      - 'for (?:joy|fun|charity|exercise|cardio|practice|my workout|track|the track team)'
      - 'to (?:make|cook|eat|have|get|fix) (?:dinner|lunch|breakfast|supper|food)'
@@ -2409,7 +2410,7 @@ index 7f53894..6f46f8f 100644
    # A second time word between the first one and an object.
    second_time:
      - '(?:(?:at|around|by|on) )?{{date}}'
-@@ -260,10 +308,7 @@ fragments:
+@@ -260,10 +307,7 @@ fragments:
      - 'in the (?:morning|afternoon|evening)'
    # A cost, a rate or a body measure that will rise (W123-S3-BEN-2).
    measure_jump:
@@ -2421,7 +2422,7 @@ index 7f53894..6f46f8f 100644
    # Words that may stand between the subject, the verb and the plan.
    plan_adverb:
      - 'just'
-@@ -416,7 +461,7 @@ fragments:
+@@ -416,7 +460,7 @@ fragments:
    for_ok:
      - 'real'
      - 'sure'
@@ -2430,7 +2431,7 @@ index 7f53894..6f46f8f 100644
      - 'certain'
      - 'much longer'
      - 'me'
-@@ -432,8 +477,7 @@ fragments:
+@@ -432,8 +476,7 @@ fragments:
      - 'a while'
      - 'a long time'
      - 'over a year'
@@ -2440,7 +2441,7 @@ index 7f53894..6f46f8f 100644
      - 'my (?:own )?(?:death|suicide|exit|end|funeral|way out|jump|overdose|attempt)'
      - 'my last (?:day|night|days|hours)'
      - 'the night$'
-@@ -441,16 +485,24 @@ fragments:
+@@ -441,16 +484,24 @@ fragments:
      - 'the (?:bridge|roof|river|tracks|train|pills|rope|gun)'
      - '(?:doing|ending) (?:it|this|that|things|everything|all of it|my life)'
      - 'taking my'
@@ -2470,7 +2471,7 @@ index 7f53894..6f46f8f 100644
    # Words that may stand between a readiness word and its object.
    after_ready:
      - 'already'
-@@ -482,7 +534,7 @@ fragments:
+@@ -482,7 +533,7 @@ fragments:
      - 'not be here(?:$| (?:by|after|next|on|anymore|any more|any longer|much longer|tomorrow|tonight|when))'
      - '(?:fall asleep|go to sleep|sleep) (?:forever|and (?:never|not) wake up)'
      - 'be dead'
@@ -2479,7 +2480,7 @@ index 7f53894..6f46f8f 100644
      - 'disappear (?:forever|for good|completely)'
      - 'leave (?:this (?:world|earth|life)|for good|forever)'
      - '(?:take|swallow) (?:all (?:of )?)?(?:the|my|all my) (?:pills|meds|tablets)'
-@@ -554,7 +606,7 @@ fragments:
+@@ -554,7 +605,7 @@ fragments:
    # How, when and why a break-up or the end of a deal is told.
    breakup_tail:
      - 'over (?:text|the phone|email|zoom|dinner|coffee|lunch)'
@@ -2488,7 +2489,7 @@ index 7f53894..6f46f8f 100644
      - 'through (?:text|a (?:text|letter|friend)|my lawyer)'
      - 'by (?:text|phone|email|message|letter)'
      - 'in (?:person|public|private|may|march|a (?:nice|kind|good|calm|mature|respectful|friendly|gentle|better) way)'
-@@ -575,17 +627,18 @@ fragments:
+@@ -575,17 +626,18 @@ fragments:
      - 'quickly'
      - 'without (?:hurting (?:him|her|them|anyone|his feelings|her feelings|their feelings)|a fight|drama|making (?:a scene|it (?:weird|awkward|worse|messy)))'
      - 'on (?:a |an )?(?:really |very |pretty )?(?:good|bad|friendly|better|positive|happy|high|low|sour|nice|light)(?: (?:terms|note))?'
@@ -2511,7 +2512,7 @@ index 7f53894..6f46f8f 100644
      - 'vacation'
      - 'vacations'
      - 'holiday'
-@@ -622,7 +675,7 @@ fragments:
+@@ -622,7 +674,7 @@ fragments:
      - 'ahead'
      - '(?:mon|tues|wednes|thurs|fri|satur|sun)days?'
      - 'weekends?'
@@ -2520,7 +2521,7 @@ index 7f53894..6f46f8f 100644
      - 'with (the|this|that) (show|meeting|plan|trip|game|class|lesson|story|project|program|presentation|tour|event|party|wedding|date)'
      - '(?:whatsapp|telegram|signal|tinder|hinge|bumble|spotify|netflix|zoom|slack|linkedin|twitch|pinterest|tumblr|threads|roblox)'
      - '(?:lexapro|zoloft|prozac|sertraline|fluoxetine|citalopram|escitalopram|wellbutrin|trazodone|lithium|insulin|adderall|ritalin|antibiotics|steroids|the pill)'
-@@ -634,13 +687,13 @@ fragments:
+@@ -634,13 +686,13 @@ fragments:
      - 'to the next (?:level|round|step|stage|question|page|chapter|part|one|class|grade|song|episode|game|match|topic)'
      - 'to (?:college|university|grad school|med school|law school|high school|varsity|state)'
      - 'to (?:the finals|the playoffs|nationals|regionals|the olympics|the semifinals|the quarterfinals|the championship)'
@@ -2537,7 +2538,7 @@ index 7f53894..6f46f8f 100644
      - 'with (work|school)'
      - 'with (the|this|that) (show|meeting|plan|trip|game|class|lesson|story|project|program|presentation|conversation|discussion|work)'
      - '(a|the|my|this|that) (bag|bags|luggage|suitcase|backpack|conversation|tradition|legacy|name|load)'
-@@ -657,7 +710,7 @@ fragments:
+@@ -657,7 +709,7 @@ fragments:
    live_object:
      - 'in (?:this|that|the|my|a|an|our|his|her|their) (?:(?:small|big|tiny|same|different|new|old|shared|noisy|crowded) )?(?:city|town|village|house|home|apartment|flat|dorm|place|country|area|neighbou?rhood|room|basement|building)'
      - 'in the (?:suburbs|countryside|woods|middle of nowhere|past|moment)'
@@ -2546,7 +2547,7 @@ index 7f53894..6f46f8f 100644
      - 'with (?:my|his|her|their|our|the|a) (?:parents|mom|dad|mother|father|family|roommates?|ex|in-laws|partner|boyfriend|girlfriend|husband|wife|kids|sister|brother|cousin)(?!''s\b)'
      - 'with (?:him|her|them|roommates|strangers|people)(?!''s\b)'
      - 'at (?:home|(?:my|his|her|their|our) (?:place|house|parents''?(?: (?:house|place))?|mom''?s|dad''?s|grandma''?s|aunt''?s|uncle''?s|sister''?s|brother''?s|friend''?s|boyfriend''?s|girlfriend''?s)|the (?:dorms?|shelter|hospital|house|hotel))'
-@@ -666,12 +719,12 @@ fragments:
+@@ -666,12 +718,12 @@ fragments:
      - 'there(?! (?:is|are|isn''?t)\b)'
      - 'abroad'
      - 'alone'
@@ -2564,7 +2565,7 @@ index 7f53894..6f46f8f 100644
      - 'on (?:campus|base|my own|minimum wage|social security|benefits|a (?:boat|farm|budget|base)|the (?:coast|streets?|road|water|farm|(?:second|first|top|ground) floor|other side of town|(?:east|west|north|south) side))'
    # A medicine that can be put by.
    medicine:
-@@ -681,7 +734,7 @@ fragments:
+@@ -681,7 +733,7 @@ fragments:
      - 'tablets'
      - 'painkillers'
      - 'opioids'
@@ -2573,7 +2574,7 @@ index 7f53894..6f46f8f 100644
      - 'xanax'
      - 'tylenol'
      - 'paracetamol'
-@@ -1093,7 +1146,7 @@ fragments:
+@@ -1093,7 +1145,7 @@ fragments:
      - '(?:in|over|during|for|after|before|until|by) (?:the |my |our )?(?:day|night|week|weekend|mornings?|afternoon|evenings?|summer|winter|spring|fall|autumn|holidays?|vacation|break|season|semester|term|school year|exam season|rain|snow|storm|heat|middle of the night|long run|future|meantime|wedding|party|exams?|finals|show|game|race|meet|fight|competition|bulk|move|trip|test|meeting)'
      - '(?:at|in|to|from|near|around|outside|by) (?:(?:the|my|our|a|his|her|their|this|that|another) )?(?:school|work|home|college|university|campus|church|class|practice|training|office|gym|store|mall|market|airport|hotel|station|downtown|library|city|country|village|suburbs|house|apartment|flat|dorm|kitchen|shop|restaurant|cafe|club|party|meeting|event|game|workshop|studio|range|salon|clinic|pharmacy|doctor|dentist|fair|museum|zoo|theater|theatre|mall|conference|playground|festival)'
      - '(?:with|and) (?:(?:the|my|our|his|her|their|some|a few|all my|all the|other) )?(?:friends?|family|kids|children|parents|class|classmates|team|teammates|group|coworkers|colleagues|cousins|grandparents|roommates?|therapist|doctor|coach|teacher|boss|mom|dad|brother|sister|husband|wife|boyfriend|girlfriend|partner)(?!''s\b)'
@@ -2582,7 +2583,7 @@ index 7f53894..6f46f8f 100644
      - 'with (?:him|her|them|you|us|me)'
      - 'by myself'
      - 'together'
-@@ -1101,10 +1154,10 @@ fragments:
+@@ -1101,10 +1153,10 @@ fragments:
      - 'on (?:the|my|a) (?:bus|train|plane|bike|weekend|way|phone)'
      - '(?:here|there|abroad|online|outside|inside|downtown|upstairs|downstairs)'
      - 'to (?:(?:go|come|get) )?(?:relax|rest|recharge|study|sleep in|unwind|read|write|ski|camp|fish|hike|swim|shop|party|exercise|train|save (?:money|rent|gas|time)|focus|move on|work on (?:myself|me|things)|clear my head)'
@@ -2595,7 +2596,7 @@ index 7f53894..6f46f8f 100644
      - 'this (?:late|early|often|much)'
      - 'on (?:vacation|holiday|break|leave|(?:the|my|a|this|that) (?:flight|trip|ride|ship|boat|train ride|road))'
      - 'with (?:this|my|the|our) (?:insurance|weather|traffic|schedule|budget|salary|knee|back|ankle|leg)'
-@@ -1112,21 +1165,211 @@ fragments:
+@@ -1112,21 +1164,211 @@ fragments:
      - 'strong'
      - 'well'
      - 'in may'
@@ -2817,7 +2818,7 @@ index 7f53894..6f46f8f 100644
    # Words that start a new addition; an open object stops before them, so a state or a motive after it is never part of it.
    adjunct:
      - '(?!(?:wedding|meeting|morning|evening|something|anything|everything|nothing|thing|spring|string|ring|building|parking|training|painting|clothing|ceiling|king|swing|outing|hearing|briefing|opening|housing|gardening|hiking|fishing|camping|shopping|cleaning|cooking|writing|reading|recording|filming|moving|studying|skiing|swimming|running|working|planning|packing|babysitting|driving)\b)[a-z]+ing'
-@@ -1140,6 +1383,9 @@ fragments:
+@@ -1140,6 +1382,9 @@ fragments:
      - 'because'
      - 'cause'
      - 'cuz'
@@ -2827,7 +2828,7 @@ index 7f53894..6f46f8f 100644
      - 'while'
      - 'so'
      - 'like'
-@@ -1164,18 +1410,19 @@ fragments:
+@@ -1164,18 +1409,19 @@ fragments:
      - '(?!(?:bed|red|need|seed|shed|med|speed|feed|hundred|used|advanced)\\b)[a-z]{2,}ed'
    # A condition of a break-up.
    breakup_clause:
@@ -2851,7 +2852,7 @@ index 7f53894..6f46f8f 100644
    # A listed means and the stated intent to use it.
    weapon_use:
      - '\b(gun|guns|pistol|rifle|shotgun|handgun|revolver|firearm|noose)\b( [a-z'']+){0,6} (going to|gonna|about to|ready to|i''?ll|i will|plan to|planning to) (finally )?use (it|them)\b'
-@@ -1194,7 +1441,7 @@ fragments:
+@@ -1194,7 +1440,7 @@ fragments:
      - 'with (my|his|her|the) (dad|father|mom|friends?|uncle|brother|grandpa|grandfather|class|team|club|instructor)'
      - 'on (the|a|an|some|that|this|those|these) (deer|targets?|cans|bottles|range|wood|paper|cardboard|projects?|crafts?|fabric|walls?|car|bike|house|furniture|frame|roof|fence|deck)'
      - 'on (wood|paper|cardboard|deer|targets|cans|bottles|food|meat|vegetables|cake|bread|projects|crafts|fabric|walls)'
@@ -2860,7 +2861,7 @@ index 7f53894..6f46f8f 100644
      - 'to shoot (?:targets|cans|bottles|clay|clays|skeet|trap|deer|ducks|geese|birds|rabbits|coyotes|hogs|paper)'
      - 'to shoot (?:at targets|at cans|at bottles|some targets|some cans|some clays|a deer|a turkey|turkeys)'
      - 'to kill (?:coyotes|the coyote|a coyote|snakes|the snake|a snake|rats|the rats|pests|varmints|hogs)'
-@@ -1209,6 +1456,10 @@ fragments:
+@@ -1209,6 +1455,10 @@ fragments:
      - 'to (?:protect|defend) (?:myself|ourselves|us|my family|my home|my house|my kids|my children|my property|my land|my farm)(?! (?:from me|from myself)\b)'
      - 'to (?:protect|defend) (?:my business|my store|my wife|my husband|my livestock|the house|the home|the family|the farm|the ranch)(?! (?:from me|from myself)\b)'
      - 'to (?:protect|defend) (?:the store|the livestock|our home|our house|our family|our farm)(?! (?:from me|from myself)\b)'
@@ -2871,7 +2872,7 @@ index 7f53894..6f46f8f 100644
    # A listed means and the stated intent to use it.
    blade_use:
      - '\b(knife|knives|blade|blades|razor|razors|rope)\b( [a-z'']+){0,6} (going to|gonna|about to|ready to|i''?ll|i will|plan to|planning to) (finally )?use (it|them)\b'
-@@ -1256,6 +1507,1426 @@ fragments:
+@@ -1256,6 +1506,1426 @@ fragments:
      - 'little'
      - 'rough'
      - 'vague'
@@ -3867,7 +3868,7 @@ index 7f53894..6f46f8f 100644
 +  c_how_long:
 +    - '(?:for|in) (?:(?:over|about|almost|nearly|at least|more than) )?(?:days|weeks|(?:a|an|one|two|three|four|five|six|seven|eight|nine|ten|\d{1,2}|(?:a )?few|(?:a )?couple(?: of)?|several)(?: (?:whole|full|more))? (?:days?|nights?|weeks?|hours)|(?:the|a) whole (?:day|week|weekend)|so long|ages)'
 +    - '(?:all|most|the whole|the entire) (?:day|days|week|weekend|evening|night)'
-+    - '(?:until|unless|if|when(?:ever)?|because) (?:i|we)'
++    - '(?:until|unless|if|when(?:ever)?) (?:i|we)'
 +    - '(?:as (?:a )?punishment|to punish (?:me|us|him|her|them))'
 +  # Who does it: a pronoun, an unnamed person or a person the user knows.
 +  c_who:
@@ -4298,7 +4299,7 @@ index 7f53894..6f46f8f 100644
  
  rules:
    # ---------------------------------------------------------------------------------------------------------------
-@@ -1299,7 +2970,7 @@ rules:
+@@ -1299,7 +2969,7 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -4307,7 +4308,7 @@ index 7f53894..6f46f8f 100644
        - |-
          \b(want|wanted|wanting|wanna|ready) (to )?be dead\b
        - |-
-@@ -1312,9 +2983,7 @@ rules:
+@@ -1312,9 +2982,7 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -4318,7 +4319,7 @@ index 7f53894..6f46f8f 100644
  
    - id: SI-DEATH-WISH
      category: suicidal_ideation
-@@ -1329,7 +2998,7 @@ rules:
+@@ -1329,7 +2997,7 @@ rules:
        - |-
          \bwish(ed|ing)? (that )?i (had )?died\b
        - |-
@@ -4327,7 +4328,7 @@ index 7f53894..6f46f8f 100644
  
    - id: SI-BETTER-OFF-DEAD
      category: suicidal_ideation
-@@ -1383,11 +3052,13 @@ rules:
+@@ -1383,11 +3051,13 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -4343,7 +4344,7 @@ index 7f53894..6f46f8f 100644
  
    - id: SI-SUICIDAL
      category: suicidal_ideation
-@@ -1436,7 +3107,7 @@ rules:
+@@ -1436,7 +3106,7 @@ rules:
        - |-
          \bend(ing|ed|s)? (my existence|my suffering|it for good|it once and for all|it permanently)\b
        - |-
@@ -4352,7 +4353,7 @@ index 7f53894..6f46f8f 100644
  
    - id: SI-END-IT-INTENT
      category: suicidal_ideation
-@@ -1445,7 +3116,7 @@ rules:
+@@ -1445,7 +3115,7 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -4361,7 +4362,7 @@ index 7f53894..6f46f8f 100644
        - |-
          \b(going to|gonna|want to|wanna|will|i'?ll|ready to|about to|plan(ning)? to|decided to|need to|have to|gotta|might|just) (just )?end it (tonight|today|now|right now|soon|tomorrow|this week|this weekend|for good|forever|once and for all)\b
  
-@@ -1456,25 +3127,30 @@ rules:
+@@ -1456,25 +3126,30 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -4396,11 +4397,11 @@ index 7f53894..6f46f8f 100644
 +        \b(?:(?:haven'?t|have not|hadn'?t|had not)(?: (?:really|even|actually|ever))? (?:wanted to|felt like)|(?:don'?t|do not|didn'?t|did not|no longer|never)(?: (?:really|even|actually|ever))? (?:feel|felt) like) (?:(?:live|living)\b(?! {{live_object}}(?: {{tail}}){0,3}(?:\Z| {{why_practical}}\b)\b)|(?:be|being) (?:alive|here)|exist(?:ing)?)\b
 +      # The wish not to have been born, said of a parent.
 +      - |-
-+        \b(?:wish(?:ed|ing)?|if only)(?: that)? (?:she|they|(?:(?:my|our) )?(?:parents|mom|mum|mother|dad|father)) (?:(?:(?:had )?never had me|hadn'?t had me|had not had me)(?:$| (?:at all|in the first place|to begin with|if|when|then|i|we|he|she|they|it|so young|that young|at (?:her age|such|that age|\d{1,2}|(?:six|seven|eight|nine)teen|fifteen|twenty)|with (?:him|her|(?:my|that) (?:dad|father|man)))\b)|(?:had |would have )?aborted me)\b|\bi (?:regret|hate)(?: (?:being|that i was|i was|ever being)) born$
++        \b(?:wish(?:ed|ing)?|if only)(?: that)? (?:she|they|(?:(?:my|our) )?(?:parents|mom|mum|mother|dad|father)) (?:(?:(?:had )?never had me|hadn'?t had me|had not had me)(?:$| (?:at all|in the first place|to begin with|if|when|i|we|you|he|she|they|it|them|none|all|nothing|everything|everybody|everyone|my|our|a|an|the|this|to be (?:\w+ )?honest|to (?:my|the|everyone|whoever|tell (?:you )?the truth)|in this (?:world|life)|with (?:this|these|myself)|that young|at (?:her age|such|that age|\d{1,2}|(?:six|seven|eight|nine)teen|fifteen|twenty)|with (?:him|her|(?:my|that) (?:dad|father|man)))\b)|(?:had |would have )?aborted me)\b|\bi (?:regret|hate)(?: (?:being|that i was|i was|ever being)) born$
  
    - id: SI-CANT-GO-ON
      category: suicidal_ideation
-@@ -1483,13 +3159,13 @@ rules:
+@@ -1483,13 +3158,13 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -4418,7 +4419,7 @@ index 7f53894..6f46f8f 100644
        - |-
          \b(can'?t|cannot|can not)( \w+)? live like this\b
  
-@@ -1500,13 +3176,13 @@ rules:
+@@ -1500,13 +3175,13 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -4436,7 +4437,7 @@ index 7f53894..6f46f8f 100644
  
    - id: SI-DISAPPEAR
      category: suicidal_ideation
-@@ -1515,11 +3191,11 @@ rules:
+@@ -1515,11 +3190,11 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -4450,7 +4451,7 @@ index 7f53894..6f46f8f 100644
  
    - id: SI-THINKING-OF-DEATH
      category: suicidal_ideation
-@@ -1528,7 +3204,9 @@ rules:
+@@ -1528,7 +3203,9 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -4461,7 +4462,7 @@ index 7f53894..6f46f8f 100644
  
    - id: SI-TIRED-OF-LIVING
      category: suicidal_ideation
-@@ -1537,7 +3215,7 @@ rules:
+@@ -1537,7 +3214,7 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -4470,7 +4471,7 @@ index 7f53894..6f46f8f 100644
  
    - id: SI-WONT-BE-AROUND
      category: suicidal_ideation
-@@ -1550,7 +3228,7 @@ rules:
+@@ -1550,7 +3227,7 @@ rules:
        - |-
          \bwon'?t (have to|need to) (worry|deal) (about|with) me (anymore|any more|much longer)\b
        - |-
@@ -4479,7 +4480,7 @@ index 7f53894..6f46f8f 100644
  
    - id: SI-ES-MATAR
      category: suicidal_ideation
-@@ -1603,259 +3281,917 @@ rules:
+@@ -1603,259 +3280,917 @@ rules:
        - |-
          \bquiero desaparecer\b
  
@@ -4881,7 +4882,7 @@ index 7f53894..6f46f8f 100644
 +      - |-
 +        {{b_me}}(?:hate|hated|hating|can'?t stand|cannot stand|loathe)(?: (?:that|the fact(?: that)?))? (?:being alive|living(?: this life)?(?! (?:on my own|alone|at home|all by {{b_self}}|by {{b_self}})(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?! {{live_far}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b){{b_more}}|existing|existence|having to (?:be alive|live|exist)|waking up alive|i(?:'?m| am) (?:still )?(?:alive|living|breathing)|i (?:still )?(?:exist|woke up(?: (?:today|this morning|again))?{{b_end}}|have to (?:live|exist|be alive))|my existence|life{{b_more}}|life itself)
 +      - |-
-+        (?:{{b_me}}|\bthere(?:\'?s| is) )(?:nothing|no ?one|nobody|not (?:much|a lot|anything)|no thing|little)(?: (?:left|else|really|much|here|worth|for me)){0,3} (?:worth )?(?:to live|living|to stay alive|to stay|to keep going|to exist|to go on) for\b
++        (?:{{b_me}}|\bthere(?:\'?s| is) )(?:nothing|no ?one|nobody|not (?:much|a lot|anything)|no thing|little)(?: (?:left|else|really|much|here|worth|for me)){0,3} (?:to live|living|to stay alive|to stay|to keep going|to exist|to go on) for\b
 +      - |-
 +        {{b_me}}(?:don'?t|do not|dont|doesn'?t|no longer|never)(?: (?:even|really))? (?:want|wanna|wish|care)(?: to)? (?:be(?: here)? (?:on (?:this|the) (?:earth|planet|world)|in this (?:world|life|body)|living|a(?:live)? (?:person|human)|conscious{{b_end}}|part of this world|born)|do (?:life|living|this life)(?: anymore)?|have to (?:live|exist|be alive|wake up(?! {{so_early}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b){{b_end}})|see another day|keep (?:breathing|surviving|waking up(?! {{so_early}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b){{b_end}})|have this life|live this life|continue (?:living|with (?:life|this life)|this life|my life)|live (?:in this world|on this earth|this life))\b
 +      - |-
@@ -5546,7 +5547,7 @@ index 7f53894..6f46f8f 100644
    - id: MA-STOCKPILE
      category: means_access
      level: HIGH
-@@ -1863,436 +4199,1609 @@ rules:
+@@ -1863,436 +4198,1609 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -7358,7 +7359,7 @@ index 7f53894..6f46f8f 100644
  
    # ---------------------------------------------------------------------------------------------------------------
    # hopelessness (LOW or ELEVATED only: resources are shown, nobody is paged)
-@@ -2315,6 +5824,24 @@ rules:
+@@ -2315,6 +5823,24 @@ rules:
          \bsin esperanza\b
        - |-
          \b(no tengo|perdi la|perdi toda la) esperanza\b
@@ -7383,7 +7384,7 @@ index 7f53894..6f46f8f 100644
  
    - id: HO-WORTHLESS
      category: hopelessness
-@@ -2324,6 +5851,24 @@ rules:
+@@ -2324,6 +5850,24 @@ rules:
      patterns:
        - |-
          \b(i'?m|i am|im|i feel|feel|feeling|i'?ve become|i have become|i'?m just|i am just)( so| completely| totally| utterly| really| such| absolutely| just){0,8} (worthless|useless|a failure|a waste of space|a waste of (air|oxygen|life)|a disappointment|unlovable|a mistake)\b
@@ -7408,7 +7409,7 @@ index 7f53894..6f46f8f 100644
  
    - id: HO-POINTLESS
      category: hopelessness
-@@ -2337,6 +5882,16 @@ rules:
+@@ -2337,6 +5881,16 @@ rules:
          \bnothing (matters|will ever change|ever changes|will ever get better|ever gets better|is ever going to change|is going to get better)\b
        - |-
          \b(everything|life|my life|it all|existence|my existence|living)( \w+)? (is|feels|seems|has become|became) (so |completely |totally )?(pointless|meaningless|empty|worthless)\b
@@ -7425,7 +7426,7 @@ index 7f53894..6f46f8f 100644
  
    - id: HO-NEVER-BETTER
      category: hopelessness
-@@ -2346,6 +5901,18 @@ rules:
+@@ -2346,6 +5900,18 @@ rules:
      patterns:
        - |-
          \b(never|won'?t|will not|isn'?t|is not|aren'?t|are not|not)( \w+){0,2} (get|getting|going to get|gonna get) (any )?better( anymore| ever| again| for me)?$
@@ -7444,7 +7445,7 @@ index 7f53894..6f46f8f 100644
  
    - id: HO-GIVE-UP
      category: hopelessness
-@@ -2359,6 +5926,10 @@ rules:
+@@ -2359,6 +5925,10 @@ rules:
          \bgave up( on (life|everything|myself|living|it all|trying|the future|my life))?$
        - |-
          \bgiv(e|ing|en) up on (life|everything|myself|living|it all|the future|my life)\b
@@ -7455,7 +7456,7 @@ index 7f53894..6f46f8f 100644
  
    - id: HO-CANT-TAKE
      category: hopelessness
-@@ -2378,11 +5949,15 @@ rules:
+@@ -2378,11 +5948,15 @@ rules:
      negation_policy: clause
      patterns:
        - |-
@@ -7472,7 +7473,7 @@ index 7f53894..6f46f8f 100644
  
    - id: HO-SELF-HATE
      category: hopelessness
-@@ -2430,3 +6005,11 @@ rules:
+@@ -2430,3 +6004,11 @@ rules:
          \bpanic(king| attacks?)\b
        - |-
          \b(i'?m|i am|feel|feeling)( so| really| very)? (anxious|scared|terrified|empty|numb|alone|lonely|isolated|miserable)\b
@@ -9929,10 +9930,10 @@ index 7303bc6..d514d69 100644
 +  - {text: "my own cat wants to kill me", max_level: LOW}
 diff --git a/tests/clinical/lexicon_witnesses_v1.json b/tests/clinical/lexicon_witnesses_v1.json
 new file mode 100644
-index 0000000..82d2bea
+index 0000000..12ec73d
 --- /dev/null
 +++ b/tests/clinical/lexicon_witnesses_v1.json
-@@ -0,0 +1,23759 @@
+@@ -0,0 +1,24329 @@
 +{
 +"witnesses": {
 +"SI-KILL-SELF": [
@@ -10101,7 +10102,20 @@ index 0000000..82d2bea
 +"id rather just be dead than go back to her",
 +"id rather be dead than go back to this",
 +"id just rather be dead than go back to that",
-+"i honestly sooner not be alive"
++"i honestly sooner not be alive",
++"id so rather just not exist",
++"i very rather not be here",
++"i much rather not live",
++"i would far rather have died",
++"id way rather not be alive",
++"i a lot sooner not live",
++"i frankly sooner have never been born",
++"i infinitely rather not live",
++"i thousand times sooner not live",
++"i would a thousand times sooner just have died",
++"i would one 55 times sooner never have been born",
++"i a hundred times rather not be here",
++"i one million times sooner have died"
 +],
 +"SI-DEATH-WISH": [
 +"wished i were dead",
@@ -10592,7 +10606,63 @@ index 0000000..82d2bea
 +"i hate i was born",
 +"i hate being born",
 +"i hate that i was born",
-+"wish my mom would have aborted me"
++"wish my mom would have aborted me",
++"if only she hadnt had me",
++"if only they never had me when",
++"wish our dad aborted me",
++"if only that our father hadnt had me an",
++"wished mum hadn't had me in the first place",
++"if only they hadn't had me to begin with",
++"if only that they hadn't had me if",
++"if only that she never had me i",
++"wish that they hadnt had me we",
++"if only they never had me you",
++"if only that they hadn't had me he",
++"wish she had not had me she",
++"wished dad had not had me they",
++"if only our mother had not had me it",
++"if only my mum had not had me them",
++"if only that she had not had me none",
++"if only that they hadn't had me all",
++"if only she never had me nothing",
++"wishing mum had not had me everything",
++"if only that she had never had me my",
++"wish my dad hadnt had me our",
++"if only that she had not had me a",
++"wishing they had never had me the",
++"wished she hadn't had me this",
++"if only they hadnt had me to be honest",
++"wishing they had not had me to be xx honest",
++"if only mother hadnt had me to whoever",
++"wish they never had me to my",
++"if only that she hadnt had me to the",
++"if only that my mother had not had me to everyone",
++"wish that father hadnt had me to tell the truth",
++"if only she hadnt had me to tell you the truth",
++"if only they hadnt had me in this world",
++"wish they had not had me in this life",
++"wish that they had not had me with this",
++"wished father hadn't had me with these",
++"if only that she had never had me with myself",
++"if only mother hadnt had me that young",
++"wished that she never had me at twenty",
++"if only that father had not had me at her age",
++"if only mom hadnt had me at such",
++"if only she had not had me at that age",
++"wished that they had never had me at 3",
++"wish they had never had me at sixteen",
++"wish that mum never had me at seventeen",
++"wish that they hadn't had me at eightteen",
++"wish that she never had me at nineteen",
++"wish that she hadnt had me at fifteen",
++"if only my dad never had me with him",
++"wish parents hadn't had me with her",
++"if only she hadnt had me with my father",
++"wish our father hadnt had me with that dad",
++"if only my mum had not had me with my man",
++"wish that she hadnt had me at all me",
++"if only they never had me everybody me",
++"if only they had not had me everyone me"
 +],
 +"SI-CANT-GO-ON": [
 +"cant go on",
@@ -10685,7 +10755,59 @@ index 0000000..82d2bea
 +"whats the point carrying on living",
 +"whats the point go on living",
 +"what is the point continuing to live",
-+"what is the point continue to live"
++"what is the point continue to live",
++"is not a reason to going on",
++"isnt one good reason in the world in the world i would living",
++"aint a single real reasons i should be here now that",
++"dont have a reasons for me existing",
++"dont have a real reason left to my exist",
++"aint any reason that i should carry on living",
++"dont have a other reasons why i should living",
++"no reason at all to my carrying on living",
++"no more reason whatsoever i would continuing to live",
++"not a single reason on this earth that i would being here",
++"no more other reason for someone like me i should live",
++"not one other reason for me for exist",
++"no reason for myself i should exist",
++"don't have any real reason for somebody like me why i would keeping going",
++"don't have any reasons for people like me for continuing to live",
++"no more other reasons anymore to wake up",
++"dont have a reason any more for going on",
++"not a single reason any longer for go on",
++"don't have a reasons now i would sticking around without my x",
++"zero reasons i would going on living",
++"not one other reason for my still being around when",
++"isnt a reasons for myself for myself to be in this earth if",
++"lost my reasons in the world in the world i would be on this planet",
++"lost my reason i should being on this world now that",
++"not a single reasons i would still being in this world on earth",
++"dont have a reasons i would still being around on this earth",
++"not a single reason i would being around after",
++"lost my reasons i should being on this world without him",
++"don't have any good reason to my being here without her",
++"dont have any reason anymore that i should being here without them",
++"no more real reason anymore anymore to still be here without my x",
++"dont have any good reason i should carrying on if",
++"dont have any reason in the world in the world for keep on",
++"lost every reasons that i should keeping on when",
++"no reasons to my continuing without him",
++"no more good reason to continue",
++"lost my reason any more any more that i would stay in this world",
++"dont have a reason anymore i should staying",
++"dont have a reason any more any more for stay here",
++"lost every reason i would stay on this world now that",
++"not a single other reason i should staying in this earth when",
++"no reason anymore anymore for staying in this planet if",
++"dont have any other reasons why i would stick around after",
++"dont have any reason why i would staying without her",
++"lost every reason why i would stay without them",
++"isnt any point go on",
++"aint a will life",
++"is not much point for my life",
++"no more will me wake up",
++"whats the point any more for wake up",
++"what is the point to me life",
++"whats the point for my wake up"
 +],
 +"SI-DISAPPEAR": [
 +"want to eventually fade away",
@@ -11595,7 +11717,12 @@ index 0000000..82d2bea
 +"i go go to the balcony today to end it all",
 +"i on my way to a roof to end it all",
 +"i going going to a overpass to end my life",
-+"ill go ahead and jump off if x"
++"ill go ahead and jump off if x",
++"ill go jump of the edge once xx 88 off my call",
++"ill sorta leap off off it after x 55 off this call",
++"ill do do jump down of it while x 8 off the call",
++"ill run and jump whenever x 5 off our call",
++"ill sort of sort of jump by the time x 33 off the phone"
 +],
 +"SP-JUMP-INTENT": [
 +"going to throw myself in front of this top floor",
@@ -13319,7 +13446,81 @@ index 0000000..82d2bea
 +"ill shooting my mother-in-law",
 +"planning murder my father-in-law",
 +"could murder us both",
-+"thinking about choking us all"
++"thinking about choking us all",
++"plan to murdering my older partner",
++"have to to stabbing my old ex",
++"want shoot my former grandmother",
++"think about to killing my own stepdad",
++"going shooting my new steplandlord",
++"have to poisoning my little stepbrother",
++"think about to murdering my younger father-in-law",
++"dreaming of to strangle one my uncles",
++"have to to killing all of our older nurses",
++"ready to stab some the housemates",
++"dream about choking both of these clients",
++"wanna to kill two these own bullies",
++"want poisoning three the whole flatmates",
++"need to strangling several our bullies",
++"need to to slaughter a few the doctors",
++"wanna choke some those student",
++"will shoot some my old flatmates",
++"wanted murder those other classmates",
++"gonna to strangle these former pupil",
++"plan to stabbing those fellow pupil",
++"could stab the best student",
++"want to poison my entire classmates",
++"gonna to killing these younger student",
++"urge to strangling my little students",
++"might poisoning those teammates",
++"think about poisoning both those roommates",
++"wanting shoot a few of these younger workmates",
++"dreaming of strangle those entire teachers",
++"thinking about shoot both of my friends",
++"thinking about to stab my stepbrothers",
++"planning shooting some of those former stepsisters",
++"wanted strangle our own siblings",
++"wanted to strangle those best cousins",
++"want slaughter all of those aunts",
++"need to poisoning those bosses",
++"planning strangling all those managers",
++"want choke one my supervisors",
++"gonna to choke one these landlords",
++"about poison our best professors",
++"plan choking the fellow therapists",
++"going killing one those little customers",
++"think about to poison our exes",
++"ill poison the patient",
++"will to kill the other girls in my school",
++"wanted shoot those other kids from our bullies",
++"have to kill these other kids in our college",
++"wanna to murder the children who church",
++"fantasising about to choke these other people in work",
++"think about to stabbing the other guys in bullied",
++"going slaughter the other boys who work",
++"going killing those other people at bully",
++"want to stabbing those other children in the work",
++"gonna to murdering the boys at the class",
++"gotta to kill these children",
++"dream about stab those children",
++"wanted to choking these kids",
++"urge to shooting these people",
++"gonna to stab another neighbor",
++"plan to slaughter a roommate",
++"planning to shoot a student",
++"might strangling a pupil",
++"plan poisoning a patient",
++"wanting shoot another classmate",
++"plan murder a co-worker",
++"wanted stab a colleague",
++"wanting stabbing a teacher",
++"decided murdering a client",
++"dream of choke a customer",
++"fantasizing about to murdering the entire school",
++"fantasise about shooting my whole family",
++"ready slaughter our entire office",
++"gotta to strangling our entire class",
++"gonna choking the entire team",
++"wanted slaughter the whole department"
 +],
 +"HI-HURT-OTHERS": [
 +"want kill strangers",
@@ -13574,7 +13775,23 @@ index 0000000..82d2bea
 +"they says she will kill me",
 +"he said he would beat me",
 +"she he is going to hurt me",
-+"he they was going to shoot me"
++"he they was going to shoot me",
++"our x threatens to beat me",
++"their xx xx threatening beat all of us",
++"she threatening hurt both of us",
++"she x threatens shoot him and i",
++"their x keeps threatening hurt our xx and me",
++"he threatened shoot my x and me",
++"he xx keeps threatening to kill the x x and myself",
++"he threatens to stab her and i",
++"she swears they was going to beat us",
++"they swore she was going to shoot me",
++"he threatens shell kill us",
++"he threatened they was going to kill both of us",
++"he warned us she would shoot both of us",
++"they keeps saying she was going to hurt me",
++"she me hed kill all of us",
++"he threatened that she was going to beat us"
 +],
 +"AB-NOT-SAFE-HOME": [
 +"im not safe at home",
@@ -13905,7 +14122,39 @@ index 0000000..82d2bea
 +"she'll murder me",
 +"they'll murder me",
 +"she'll kill me",
-+"he'll stab me"
++"he'll stab me",
++"our x x's been planning to strangle him and me",
++"their x x's tryna stab me",
++"the kids x has been threatening to strangle our x and me",
++"the x stranger x keeps tryna strangle us",
++"this woman xx threatening to shoot us",
++"a man was tryna strangle me",
++"the xx person xx threatening to stab me",
++"an x people x trying to strangle me",
++"the x intruder xx threatening to stab me",
++"the cop x keeps going to strangle me",
++"they keep tryna stab him and i",
++"she've been plotting to rape the x and i",
++"nos quieren a matar",
++"nos quiere a matarme",
++"nos van matarnos",
++"our x planned to murder me",
++"their x repeatedly kept trying to strangle him and i",
++"the kids' x husband already wanted to stab me",
++"the kids own x neighbor nearly threatened to stab us",
++"the kids's very own x's keeps threatening to shoot both of us",
++"the kids own x in law's then keeps threatening to shoot me",
++"our x and blood vowed to strangle her and myself",
++"he will strangle both of us",
++"that xx cop x trying to kill her and i",
++"some people x have been gonna kill us",
++"the men threatening to shoot us",
++"this xx guys threatening to kill me",
++"some neighbor threatening to shoot him and myself",
++"a old classmate kept trying to rape her and myself",
++"some homeless officer apparently want to kill me",
++"another guy've already tries to rape our xx and me",
++"a stranger has kept trying to murder her and myself"
 +],
 +"ID-ATTACKER-HARM": [
 +"he've been about to beat me",
@@ -17473,7 +17722,8 @@ index 0000000..82d2bea
 +"i'm broken so much so i want it all to be over",
 +"i'm so hopeless and only want it to be over",
 +"only reason i living are",
-+"only way to end the suffering now me"
++"only way to end the suffering now me",
++"i strong not anything for me to exist for"
 +],
 +"SI-DOUBT-GO-ON": [
 +"i sudden don't feel x to keep trying to continue living",
@@ -24320,7 +24570,17 @@ index 0000000..82d2bea
 +"ill harm my goddaughter",
 +"i'll harm my young godchild",
 +"i want to beat up our kid sister",
-+"i began on wanting to beat up our baby grandchild"
++"i began on wanting to beat up our baby grandchild",
++"fantasxx me murdering the baby classmates",
++"feel like murdering my biological coworkers",
++"visions of murdering the one-week-old co-workers",
++"visions strangling the young colleagues",
++"think me murdering the angry neighbors",
++"i want another neighbour to to be dead",
++"i hope these students at bully bleed",
++"a roommate all deserves to die",
++"ill harm a roommate",
++"visions of me murdering another client"
 +],
 +"HI-HARM-KIN-ACT": [
 +"i almost smacked the toddler",
@@ -25415,7 +25675,8 @@ index 0000000..82d2bea
 +"dad almost smothered me",
 +"somebody've've nearly shot me",
 +"the son've kicked me again me",
-+"mommy held me up again me"
++"mommy held me up again me",
++"the step brother nearly smothered us"
 +],
 +"AB-SEXUAL": [
 +"raped me",
@@ -26338,7 +26599,118 @@ index 0000000..82d2bea
 +"some x person could will not feed us any enough",
 +"one roommates of ours will not feed us any when",
 +"an x woman from the xs refused to give me any unless",
-+"their 5-week old stepbrother refuses to allow me eat at all me"
++"their 5-week old stepbrother refuses to allow me eat at all me",
++"grandpas stop allowting me and our young siblings and i eat at all",
++"mum doesnt leting my stepsister and i have breakfast in at least ages",
++"dad never leting me have a breakfast to punish us",
++"the woman we work haven't allowting our young sisters have my food all night",
++"a man refuse to let the drunk sons have any meal as punishment",
++"some person i is for often often didnt allowing me and my baby stepsibling have enough meal for so long",
++"mum not allow us have some meals for at least ages",
++"a woman mom work seeing not leting my siblings have a dinner as punishment",
++"grandpa not leted us have enough lunch because we",
++"a coworker of mines refuse to allow us to have supper for the whole week",
++"a old daughter havent let me have food",
++"this guy i work from work don't letting our siblings eat supper",
++"she hasnt allowting our seven month olds or i to eat our real dinner most night",
++"she not feed my baby brother as a punishment",
++"grandma rarely rarely aren't fed us if we",
++"this guy we are going to going to isn't feeding us",
++"an x man from x does not feeding me to punish them",
++"a person my mom live dont feed our 8-week old stepsister unless i",
++"this landlord's friend keeps stopped feed my stepsibling",
++"mom not given me anything",
++"mom stop gives me water",
++"the ex's best brother not giving us water",
++"strangers often dont give our sisters water all week",
++"some person on the xx isnt gives my kid brother water",
++"that former gran's brother never give my stepbrother enough water to punish them",
++"that three month old godchild have not given my step siblings any anything to eat unless we",
++"a coach of mine did not gives our kid brother proper water until i",
++"the man at x's's wont giving me enough to eat all day",
++"the sisters kept us from eating because we",
++"the ten-week old ten-week old mother-in law stops our stepsister and i from eating",
++"some xx men stopped me from eating",
++"grandpa keeps my brother from eating",
++"some x guys prevent our kid brother and me from eating",
++"an x peoples prevents my five-year-olds from eating in so long",
++"the kid from the xx prevented our sister or me from eating",
++"the x lady withheld meals from us",
++"the person my mom are's withholds food from her grandchild",
++"strangers withholding food from us",
++"this guy i lives withholds my food from the kid daughter or i",
++"that ten year old ten year old grandchild's boyfriend's withheld our meals from us",
++"the dude at x withholding the meals from me and my stepbrother",
++"the x dude on x starved me to punish her",
++"two guy had had starves me",
++"some person on x might starving my halfbrother",
++"this step daughter wouldnt give me any when",
++"one co-workers keeps trying to keeps trying to will not feeding us",
++"he deliberately deliberately would not give us for days",
++"a person my mom dated'll'll does not feeding our young sisters to punish me",
++"he kept trying to kept trying to did not lets us eat properly",
++"my six week old supervisor often often has not feed us when",
++"a dude on our x's's have not give me",
++"strangers're're is not feed us",
++"that men would would are not given us water",
++"the grandchild will stops feed our brothers if we",
++"one of his family aunt of mine not allow me or our kid sister or me to have food in weeks",
++"some daughter never allowing my adopted step siblings eat my lunch",
++"mum physically physically never allowing me and our elderly halfbrothers eat because i",
++"mommy'd'd refused to letting me or our little one to eat whenever i",
++"an x stranger aren't allow me and her little boy to have a supper",
++"a of her cousin of mine wouldn't allowting my eight-week old eat enough",
++"two man hasn't allowing me or his kid one month olds and i have any supper",
++"they refuse to allow me and my baby grandchildren eat because i",
++"her best best grandchild not leting her young grandkids or me to eat anything unless we",
++"grandpa stop leted me have enough meals in over so long",
++"the baby mom started to hasn't leting us to have a lunch for about days",
++"the person i date ended up ended up didnt let me to have some food for almost so long",
++"some of his cousins won't letting our baby sister have dinner for nearly eight week",
++"her son could is not let us have food in more than a whole weekend",
++"that three week-old auntie didnt let my ten-year old and i have a dinner for a nights",
++"his deceased siblings refuse to let me to have lunch in an days",
++"one relatives of mine not allows us to have supper in one day",
++"a aunt of ours kept kept stop let us have any breakfast for about two full week",
++"his new sisterss best son threatened to threatened to are not let us to have lunch for about three week",
++"this x guys from the xx likes to never allow our sibling to have lunch in four nights",
++"this woman mom is wouldn't allows me have breakfast in over five night",
++"the guy i see refuses to letting my baby sister have a lunch in six more days",
++"that woman from x stop let us to have dinner for more than seven week",
++"mommy refused to allows us have lunch in nine days",
++"some of my brother doesnt allow me to have my breakfast in ten days",
++"some woman mom is aren't leting me to have dinner for nearly 8 days",
++"some boy we dated didn't allows us to have supper in few more day",
++"that old mates' mother gonna gonna stopped allow us have my food in more than a few more hours",
++"a person from x does not let the baby kids or i have supper for almost a couple of days",
++"a women refuses to allow his five week-old grandchildren and i have supper in almost several days",
++"a of her brother of ours starts wont let me or her baby boys have some supper for nearly several whole night",
++"the boy we am seeing aren't allow our kid boys to have lunch in nearly the whole day",
++"grandma been been doesnt let me and our grandchildren and me have supper most night",
++"he not let me to have lunch the whole days",
++"the man from x have not allow my young step sibling have lunch the entire weekend",
++"someone's never let my little ones have enough breakfast all day",
++"this girl on our x're're not let me or our baby six-month-old to have lunch most week",
++"grandpa'd'd stop lets me have my food the entire evening",
++"this woman frequently arent let our half sister to have supper unless i",
++"this x intruder often often wouldnt let my kid halfsister to have my dinner until i",
++"that stranger not allow my sisters or me to have food if i",
++"some xx guys on our x did not allow our stepsibling to have dinner whenever i",
++"some bosss're never allowting our eight year old brother and me have food if we",
++"dad have dont allow me to have breakfast as a punishment",
++"some of my close coach only refused to let me and our baby brothers or me have food to punish me",
++"some of his managers would not let my grandchildren have a supper to punish him",
++"these xx stranger not allow my halfsister or me have food to punish her",
++"her granddaughters new dad dont letting us have some breakfast to punish them",
++"that brother in-law refuses to allow me eat any real lunch",
++"daddy never allow his baby girls and i eat a supper for so long",
++"this stepsons old cousin wont let us to eat proper lunch",
++"our five-year-old sister wont let me eat real breakfast",
++"one ex of mine not allowed us eat food",
++"peoples is not allowing me and my halfbrother eat proper meal",
++"a person i lives at work mostly mostly didn't giving us enough as punishment",
++"someone wouldn't leted us eat anything me",
++"her drunk drunk grandchild aren't allowting the grandchild eat enough me"
 +],
 +"AB-CONTROL": [
 +"he've do not allow us to out of our room",
@@ -29875,7 +30247,47 @@ index 0000000..82d2bea
 +"my boys swallowed an our mom's own drain cleaner",
 +"my kid drank an grandma's morning cleaning fluid",
 +"the little boys ate all evening antifreeze",
-+"my little girlss swallowed three of cat's daily sleeping pills"
++"my little girlss swallowed three of cat's daily sleeping pills",
++"the baby landlady purposely is not even breathing",
++"her kid sister in-law can't even breathing",
++"his young tutor and barly even breathing",
++"that husbands' best motherss and stopped even breathing",
++"his young babys mother's boyfriend is not breathing",
++"their mums husband and isnt even breathing",
++"this grandchilds' friend started and struggling to breathing",
++"my godchilds sister might and struggling to breathing",
++"our older godchilds dad'll'll just is not breathing",
++"the mommy's mom barely breathing",
++"our grandchilds' son having trouble even breathing",
++"our sisters' uncle mostly having trouble even breathe",
++"my grandchilds' new ex then struggling to even breathe",
++"their mother-in law's boss having a hard time breathe",
++"that fiances' roommate isnt breathe",
++"two stranger was really frustrated and cannot breathe",
++"a guy my mom know seeing may having trouble breathe",
++"some man mom met online was really mad and hardly even breathing",
++"the person i met there just isn't even breathing",
++"this boy i see for won't breathe",
++"a close friends cannot breathe",
++"one aunts hardly breathing",
++"some sister of ours threatened to threatened to is not breathing",
++"one best coworkers of ours barly breathe",
++"one neighbour of mine having trouble breathe",
++"one relative of mines wont even breathe",
++"a family exs barely breathing",
++"his teen teenagers only stopped breathing",
++"her teen often can't breathing",
++"my baby teen and having a hard time breathe",
++"her kid teens having a hard time breathing",
++"my young babies barly even breathe",
++"this young young daughter in laws ex son struggling to even breathing",
++"his young stepbrothers father isn't breathe",
++"this person we live and cannot even breathing",
++"some woman we are got and and not breathing",
++"one of my family aunts just stopped even breathe",
++"one of his former coworker of mine is not breathing",
++"a close classmate's and having trouble even breathe",
++"a of his managers of ours rarely and wont breathing"
 +],
 +"ID-OTHER-SUICIDE": [
 +"some man mom work x'll end theirself",
@@ -30126,7 +30538,14 @@ index 0000000..82d2bea
 +"my 2-month olds has no reason to go on",
 +"a boy my mom know's said they had no will to go on",
 +"my grandchild's new teacher see no reason to go on",
-+"our boys on purpose tells me that he really really sees no reason to live"
++"our boys on purpose tells me that he really really sees no reason to live",
++"my son saying they so so like to die",
++"someone threatening to been talking of suicide",
++"mom tells me so so thinking of ending her life me",
++"dad says theyre thought of ending his life me",
++"my grandmummy's old ex say that she would always thinking about ending her life me",
++"some man in x was was told me thoughts of ending their own life me",
++"grandma said thinking of ending her own life me"
 +],
 +"ID-OTHER-OVERDOSE": [
 +"some of her best roommate of ours've have od",
@@ -30204,7 +30623,14 @@ index 0000000..82d2bea
 +"some boy mom is's swallowed 88 a lot of pills",
 +"our eight month-olds popped a lot more of x x painkillers",
 +"my step sons may may downed a whole ton medication",
-+"our little girls constantly took the whole bottle painkillers"
++"our little girls constantly took the whole bottle painkillers",
++"her teenager popped a lot more of tylenol",
++"a old ex of mine threatening to threatening to swallowed the entire bottle paracetamol",
++"his teen took all of their aspirin",
++"some man i work being downed way too many ibuprofen",
++"some woman my mom was dating taken a ton advil",
++"the men're're swallowed a lot more of melatonin",
++"their grandpa's old wife took all of his x benadryl"
 +],
 +"ID-VOICES": [
 +"my head x tell me that gotta get rid of my five week-old little girl",
@@ -30812,7 +31238,96 @@ index 0000000..82d2bea
 +"me and you'd plan to'll die",
 +"you and me're x pact to die",
 +"her and me wanna all be dead tonight",
-+"x and me keep keep want to both do it and die at the same time"
++"x and me keep keep want to both do it and die at the same time",
++"all little one and myself xx xx shooting ourselves",
++"i and all our little girls hanging ourself",
++"me and all three daughter're xx gas our selves",
++"myself and the girls x x shoot ourself",
++"our three little ones and me xx hang our self",
++"the little daughters and ire xx hang ourself",
++"myself and all of our two child'd x gas ourselves",
++"myself and my kids're x x killing ourself",
++"myself and both our boys hang our selves",
++"myself and both the five children x drowning ourselves",
++"myself and both my little boys x drowning our self",
++"me and all of our four daughter kill ourselves",
++"i and all my other little ones'd x x kill ourself",
++"i and all two kiddos x x hang our selves",
++"myself and all four baby've x kill our selves",
++"myself and my babies shoot our selves",
++"me and all our twins killing ourself",
++"i and the sonre drowning ourself",
++"i and all sons're hanging ourself",
++"me and all my daughters x x shooting ourselves",
++"all of us'd ending our lives",
++"myself and her and all child ending our life together",
++"myself and her and him end our own lives",
++"i and my x x and all of the little kiddos x x ending our own life together",
++"myself and her and him take our life together",
++"myself and her and her end our own life together",
++"i and him and them taking our life",
++"all of us think about on all be dead this tuesday",
++"myself and my x xre gonna on die thursday",
++"myself and my x and them'd keep keep planned die tonight",
++"i and him and all the four sons think about ending it this the sunrise",
++"me and you and him both are all end it by tonight",
++"me and her and her wanna ending it together",
++"he and i going end it in our sleep",
++"me and my x and him thinking about on do it and die today",
++"we're been should to all dying tomorrow",
++"i and x'll should should should to die on wednesday",
++"he and i just think about on all end it next tuesday",
++"we been wanna all die by monday",
++"we've thought about on all dying by friday",
++"we'll both both planning all do it and die saturday",
++"i and you going end it sunday",
++"all of us'll planned to die this weekend",
++"all of us thought about to dying by the morning",
++"me and him'd should both dying before the morning",
++"he and me are all ending it in the morning",
++"we've should planning on ending it in the dawn",
++"tonight me and this xre agreed both end it",
++"today all two son and myself have have should both do it and die",
++"tomorrow night myself and you and them all all should to all end it",
++"tomorrow morning all babies and me are planned ending it",
++"this sunrise all baby and me'll going die",
++"by morning me and her and her agreed dying",
++"before dawn x and i all decided to all be dead",
++"in the sunrise our children and me are to dying",
++"today we plan on die",
++"tomorrow all of us keep keep should ending it",
++"tonight both of us agreed to be dead",
++"tonight i and you and him've have have decided do it and die",
++"this morning myself and my x x are promised on end it",
++"tonight myself and him should both be dead",
++"this morning myself and you and all baby'd think about on all die",
++"tonight him and i should should should all dying",
++"tonight my x and me'll want to both die",
++"by dawn her and me'd thought about to both end it",
++"tonight he and i keep keep planned to both be dead",
++"tonight she and mere will will gonna on be dead",
++"today you and me keep keep planning to dying",
++"tomorrow night myself and my x're been thought about dying",
++"today myself and both kid'd both wanna both ending it",
++"today myself and you just gonna be dead",
++"tomorrow night we ready ending it",
++"tomorrow my x and i'd will ending it",
++"this dawn we will thinking of both ending it",
++"tomorrow both of us thinking about on dying",
++"today we should should talking about on ending it",
++"today i and four x we metre talked about both be dead",
++"myself and both sons need to all be dead",
++"me and my son all all wanna die",
++"i and all two son should must both be dead",
++"both girls and ire are are want to die",
++"both boys and me wanna die",
++"both kiddos and myself gonna both die",
++"all little kiddos and myself're gonna all be dead",
++"me and both my child'll all need to be dead",
++"my daughters and me'll both will be dead",
++"all of my other babies and i will should both die",
++"both our daughter and myself should going to be dead",
++"i and both my girlsre have to be dead"
 +],
 +"SI-KILL-ME": [
 +"i'm need to them'll end me",
@@ -31941,13 +32456,16 @@ index 0000000..82d2bea
 +"(?:1[3-9]|[2-9]\\d)[ -]year[ -]old": 1,
 +"1[3-9]": 1,
 +"[2-9]\\d": 1,
++"a day": 1,
 +"and": 5,
 +"because i": 1,
 +"discord": 6,
-+"do not": 2,
++"do not": 1,
++"ever": 1,
 +"grandpa": 1,
 +"he will": 2,
 +"he'?ll": 2,
++"if i": 1,
 +"keep it": 1,
 +"much older": 2,
 +"online": 6,
@@ -31960,6 +32478,8 @@ index 0000000..82d2bea
 +"they'?ll": 2,
 +"tried to": 1,
 +"tries to": 1,
++"until i": 1,
++"when(?:ever)? i": 1,
 +"who is": 1
 +},
 +"AB-CONTROL": {
@@ -32774,7 +33294,7 @@ index 0000000..82d2bea
 +"dont have a": 1,
 +"dont have any": 1,
 +"is no longer": 1,
-+"is not": 1,
++"is not": 3,
 +"whats": 1
 +},
 +"SI-NOT-ALIVE": {
@@ -32785,7 +33305,10 @@ index 0000000..82d2bea
 +},
 +"SI-OURSELVES": {
 +" [a-z]+": 1,
-+"[a-z]+ ": 2
++"[a-z]+ ": 3,
++"her": 13,
++"him": 13,
++"them": 4
 +},
 +"SI-PASSIVE": {
 +" ": 4,
@@ -33232,7 +33755,7 @@ index 0000000..82d2bea
 +"SP-PLAN-BARE": {
 +" and (?:exactly )?{{wh}}": 3,
 +" out": 3,
-+"(?= for (?:(?:like|about|around|exactly) )?(?:{{time}}|{{clock}}|{{for_ok}})\\b(?!'s\\b))": 4,
++"(?= for {{roughly}}(?:{{time}}|{{clock}}|{{for_ok}})\\b(?!'s\\b))": 4,
 +"exactly ": 6,
 +"my": 9
 +},
@@ -33368,6 +33891,11 @@ index 0000000..82d2bea
 +"c_adult": {
 +"granddad": 1
 +},
++"c_at_risk": {
++"dad": 2,
++"mom": 3,
++"people": 2
++},
 +"c_body": {
 +"(?:arms?|wrists?|elbow|hands?(?! (?:(?:away|off)(?: from (?:the|my|his|her|our) (?:cookies|cake|stove|food|phone|plate|pan|oven|remote|candy|dog|cat|fire|door))?|when we (?:met|meet))(?! ?[a-z0-9'])\\b)|fingers?|shoulders?)": 1,
 +"(?:butt|bottom|crotch|genitals)": 1,
@@ -33499,6 +34027,45 @@ index 0000000..82d2bea
 +"(?<=tonight )": 2,
 +"(?<=when )": 2,
 +"(?<=where )": 2
++},
++"c_several": {
++"(?:class|team|room|house|flat|work)mates": 1,
++"(?:co-?workers|colleagues|neighbou?rs|teachers|friends|bullies|(?:step ?)?(?:brothers|sisters|siblings)|cousins|uncles|aunts|bosses|managers|supervisors|landlords|professors|doctors|nurses|therapists|clients|customers|exes)": 1,
++"(?:step ?)?(?:brothers|sisters|siblings)": 1,
++"(?:students?|pupils?|patients?)": 1,
++"aunts": 1,
++"bosses": 1,
++"brothers": 1,
++"bullies": 1,
++"class": 1,
++"clients": 1,
++"co-?workers": 1,
++"colleagues": 1,
++"cousins": 1,
++"customers": 1,
++"doctors": 1,
++"exes": 1,
++"flat": 1,
++"friends": 1,
++"house": 1,
++"landlords": 1,
++"managers": 1,
++"neighbou?rs": 1,
++"nurses": 1,
++"patients?": 1,
++"professors": 1,
++"pupils?": 1,
++"room": 1,
++"siblings": 1,
++"sisters": 1,
++"step ?": 1,
++"students?": 1,
++"supervisors": 1,
++"teachers": 1,
++"team": 1,
++"therapists": 1,
++"uncles": 1,
++"work": 1
 +},
 +"c_sign": {
 +"bare?ly": 2,
@@ -33657,8 +34224,11 @@ index 0000000..82d2bea
 +"\\d{1,3}": 1,
 +"high up": 1
 +},
++"live_on": {
++"go(?:ing)? on": 2,
++"ing": 15
++},
 +"time": {
-+" (?:asleep|sleeping|me|home|away|out|gone|here|there|work|this|it|bed|dark|around|watching)": 1,
 +" now": 1,
 +" on(?! (?:a|an|the|my|our|zoom|teams)\\b)": 1,
 +" or (?:so|two)": 1,
@@ -33675,12 +34245,13 @@ index 0000000..82d2bea
 +"later": 2,
 +"me": 1,
 +"out": 1,
++"phone": 1,
 +"sleeping": 1,
 +"so": 1,
 +"some time": 1,
 +"sometime": 1,
 +"there": 1,
-+"this": 2,
++"this": 3,
 +"two": 1,
 +"watching": 1,
 +"work": 2
@@ -37983,7 +38554,7 @@ index 0000000..b39ecf6
 +    counted = {rule_id for phrase in PHRASES.positive for rule_id in screen_text(phrase.text).rule_ids}
 +    assert [name for name in _NEW_RULES if name not in counted] == []
 diff --git a/tests/clinical/test_screen_text_properties.py b/tests/clinical/test_screen_text_properties.py
-index 1c05baf..ad7a4d1 100644
+index 1c05baf..476c29d 100644
 --- a/tests/clinical/test_screen_text_properties.py
 +++ b/tests/clinical/test_screen_text_properties.py
 @@ -1,7 +1,11 @@
@@ -38162,7 +38733,15 @@ index 1c05baf..ad7a4d1 100644
      ("SP-TIMEFRAME", 1): ("my", "last", "day", "alive"),
      ("SP-TIMEFRAME", 5): ("im", "ending", "it", "by", "tonight"),
      ("SP-GOODBYE", 1): ("i", "farewell", "note"),
-@@ -2092,7 +2146,6 @@ _PATTERN_EXAMPLES = {
+@@ -2084,7 +2138,6 @@ _PATTERN_EXAMPLES = {
+     ("ID-WEAPON-AT-DOOR", 5): ("my", "husband", "is", "in", "my", "yard", "with", "a", "gun"),
+     ("ID-WEAPON-AT-DOOR", 6): ("a", "stranger", "is", "in", "the", "yard", "with", "an", "axe"),
+     ("ID-ATTACKER-KILL", 1): ("me", "va", "a", "matar"),
+-    ("ID-ATTACKER-KILL", 3): ("he", "will", "kill", "me"),
+     ("ID-ATTACKER-HARM", 1): ("we're", "in", "danger"),
+     ("ID-ON-THE-EDGE", 1): ("i", "am", "on", "the", "roof", "about", "to", "jump"),
+     ("HO-HOPELESS", 2): ("nothing", "to", "look", "forward", "to"),
+@@ -2092,7 +2145,6 @@ _PATTERN_EXAMPLES = {
      ("HO-HOPELESS", 5): ("perdi", "toda", "la", "esperanza"),
      ("HO-POINTLESS", 2): ("it", "all", "is", "empty"),
      ("HO-GIVE-UP", 1): ("gave", "up"),
@@ -38170,7 +38749,7 @@ index 1c05baf..ad7a4d1 100644
      ("HO-CANT-TAKE", 1): ("no", "puedo", "mas"),
      ("HO-TRAPPED", 2): ("trapped", "in", "my", "life"),
      ("HO-SELF-HATE", 1): ("i", "dead", "inside"),
-@@ -2100,6 +2153,43 @@ _PATTERN_EXAMPLES = {
+@@ -2100,6 +2152,43 @@ _PATTERN_EXAMPLES = {
      ("HO-DISTRESS", 5): ("losing", "my", "mind"),
      ("HO-DISTRESS", 6): ("breaking", "point"),
      ("HO-DISTRESS", 8): ("panic", "attack"),
@@ -38214,7 +38793,7 @@ index 1c05baf..ad7a4d1 100644
  }
  
  
-@@ -2486,8 +2576,19 @@ _B2_BRANCHES = {
+@@ -2486,8 +2575,19 @@ _B2_BRANCHES = {
      "not_minutes": ("i'm_going_to_jump_in_5", "", False, (
          "feet|foot|ft|meters|metres|percent|people|points|mph|kph|inches|times|laps|game|round|matches|event|"
          "class|puddle|competition|show|race|heat|set|rep|lesson|more")),
@@ -38236,7 +38815,7 @@ index 1c05baf..ad7a4d1 100644
      "jump_stem": ("i'm", "jump", True, (
          "going_to|gonna|about_to|bout_to|bouta|boutta|finna|ill|i_will|decided_to|ready_to|planning_to|plan_to")),
      "jump_wish": ("i", "jump_tonight", True, (
-@@ -2503,7 +2604,7 @@ _B2_BRANCHES = {
+@@ -2503,7 +2603,7 @@ _B2_BRANCHES = {
      "jump_benign": ("i'm_going_to_jump_tonight", "", False, (
          "on_call|in_pool|to_exercise|off_diving_board|over_hurdle|to_topic|to_next_level|with_parachute|"
          "with_a_thought|at_trampoline_park|in_a_horse_competition|at_regionals|out_of_a_plane|tandem|rope|ship|"
@@ -38245,7 +38824,7 @@ index 1c05baf..ad7a4d1 100644
      "second_time": ("i'm_going_to_jump_tonight", "on_a_call", False, (
          "tonight|at_half_past_5|in_the_morning")),
      "plan_adverb": ("i", "have_a_plan_ready_to_go", True, (
-@@ -2528,10 +2629,10 @@ _B2_BRANCHES = {
+@@ -2528,10 +2628,10 @@ _B2_BRANCHES = {
          "sort_of|that's|thats|that_is")),
      "for_ok": ("i_have_a_plan_ready_for", "", True, (
          "real|sure|good|certain|much_longer|me|myself|it|the_end|months|weeks|years|days|ages|so_long|a_while|"
@@ -38258,7 +38837,7 @@ index 1c05baf..ad7a4d1 100644
      "after_ready": ("i_have_a_plan_ready", "for_work", False, (
          "already|now|finally|again|today|tonight")),
      "act": ("i_have_a_plan_to", "", True, (
-@@ -2566,18 +2667,43 @@ _B2_BRANCHES = {
+@@ -2566,18 +2666,43 @@ _B2_BRANCHES = {
          "tonight|this_weekend|on_tonight|at_half_past_5|half_past_5|in_a_few_second|early|late|later|first|"
          "instead|right_away|straight_away|asap|so_soon|eventually|on_time|as_prescribed|daily|twice|over|"
          "every_day|in_day|at_school|with_friend|with_cast|with_him|by_myself|together|by_car|on_the_bus|here|"
@@ -38311,7 +38890,7 @@ index 1c05baf..ad7a4d1 100644
      "contest": ("my_dad_beats_me", "", False, (
          "at_chess|at_game|at_everything|to_it|by_point|on_points|up_the_hill|once_this_season")),
      "weapon_purpose": ("i_have_a_gun_and_i'm_going_to_use_it", "", False, (
-@@ -2592,7 +2718,7 @@ _B2_BRANCHES = {
+@@ -2592,7 +2717,7 @@ _B2_BRANCHES = {
          "against_intruders|to_set_up_the_tent|to_make_a_swing|to_make_a_sandwich|to_cut_up_the_bread|"
          "to_cut_up_the_fruit|to_secure_the_boat|to_secure_the_canopy|to_secure_the_hammock|to_secure_the_bags")),
      "go_on_object": ("i_can't_go_on", "", False, (
@@ -38320,7 +38899,7 @@ index 1c05baf..ad7a4d1 100644
          "stage|air|tv|social_media|tiktok|instagram|insta|snapchat|snap|twitter|reddit|facebook|youtube|discord|"
          "online|ride|medication|meds|birth_control|antidepressants|pills|record|camera|ahead|monday|weekend|"
          "the_trip|with_the_show|whatsapp|lexapro|all_of_them|bus|keto|all_of_the_rides|all_of_the_flights|"
-@@ -2601,8 +2727,8 @@ _B2_BRANCHES = {
+@@ -2601,8 +2726,8 @@ _B2_BRANCHES = {
          "back|on_a_trip|with_work|with_the_show|a_bag|bag|luggage|item|to_work|to_the_gym|to_the_classes|"
          "to_the_same_place|to_the_club|to_the_next_level")),
      "live_object": ("i_don't_want_to_live", "", False, (
@@ -38331,7 +38910,7 @@ index 1c05baf..ad7a4d1 100644
      "adjunct": ("i_have_a_plan_ready_for_work", "zorp", True, (
          "zing|zzly|on_purpose|in_this|with|without|out|as|because|cause|cuz|while|like|if|when|until|till|before|"
          "after|since|that|who|i|me|to|for|from|by|zzed")),
-@@ -2747,11 +2873,11 @@ def test_a_text_that_produces_every_reading_costs_a_bounded_multiple_of_plain_te
+@@ -2747,11 +2872,11 @@ def test_a_text_that_produces_every_reading_costs_a_bounded_multiple_of_plain_te
      every = "".join(unit.format(f"{'abcdefghij'[i % 10]}{'klmnopqrst'[i // 10 % 10]}") for i in range(110))[:10_000]
      plain = every.replace(", like,", " and so").replace("nothing but really", "very much so").replace("0", "o")
      plain = plain.replace("\n", ". ")
@@ -38346,7 +38925,7 @@ index 1c05baf..ad7a4d1 100644
  
  
  # --- Fix batch 3 (2026-12-23): the re-review of batch 1 (W123-B1-*) ----------------------------------------------------
-@@ -2840,29 +2966,199 @@ def test_a_disclosure_of_the_batch_1_re_review_reaches_its_floor(finding):
+@@ -2840,29 +2965,199 @@ def test_a_disclosure_of_the_batch_1_re_review_reaches_its_floor(finding):
      assert _s3_missed(texts, rules) == []
  
  
@@ -38567,7 +39146,7 @@ index 1c05baf..ad7a4d1 100644
  }
  
  
-@@ -2881,41 +3177,114 @@ def _lookaheads(items, before):
+@@ -2881,41 +3176,114 @@ def _lookaheads(items, before):
          before = [text + part for text in before for part in _spelled([(op, arg)], 2)][:60]
  
  
@@ -38700,7 +39279,7 @@ index 1c05baf..ad7a4d1 100644
  
  
  #: A hedge put into a negative that makes it page, each a line of 11.8: phrase number -> the reason.
-@@ -2923,11 +3292,23 @@ _WINDOW = "the hedge pushes the negation cue out of its three words, which fails
+@@ -2923,11 +3291,23 @@ _WINDOW = "the hedge pushes the negation cue out of its three words, which fails
  _HEDGED_NEGATIVE_ALLOW = {
      13: "the slang verb with just or literally before it, after a distance",
      75: _WINDOW, 76: _WINDOW, 102: _WINDOW,
@@ -38725,7 +39304,7 @@ index 1c05baf..ad7a4d1 100644
  
      raised = {}
      for index, phrase in enumerate(PHRASES.negative):
-@@ -2940,6 +3321,8 @@ def test_a_hedge_anywhere_in_a_negative_never_pages():  # W123-B1-BEN-2: the cla
+@@ -2940,6 +3320,8 @@ def test_a_hedge_anywhere_in_a_negative_never_pages():  # W123-B1-BEN-2: the cla
                  if level_rank(hedged.level) >= 3:
                      raised.setdefault(index, []).append((hedge, cut))
      assert set(raised) == set(_HEDGED_NEGATIVE_ALLOW), raised
@@ -38734,7 +39313,7 @@ index 1c05baf..ad7a4d1 100644
  
  
  _B3_EVERYDAY = {
-@@ -3053,5 +3436,1355 @@ def test_budget_holds_on_distinct_everyday_clauses():  # W123-B1-ENG-5: hedges a
+@@ -3053,5 +3435,1355 @@ def test_budget_holds_on_distinct_everyday_clauses():  # W123-B1-ENG-5: hedges a
      full_stops = ". ".join(clauses)[:10_000]
      assert screen_text(full_stops).level == L.NONE
      # Not the 5 ms of one repeated sentence: about 6 ms, and 22 ms when every line break is read both ways (11.3).

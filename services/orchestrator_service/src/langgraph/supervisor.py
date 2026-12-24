@@ -256,6 +256,13 @@ _COPING_CUES = re.compile(
     r"\b(?:cope[sd]?|manage(?:s|d|able|ment)?|handle[sd]?|deal with|when i feel)\b", re.IGNORECASE)
 _EDUCATION_CUES = re.compile(
     r"\b(?:what is|explain(?:s|ed|ing)?|tell me about|how does|why do i)\b", re.IGNORECASE)
+_DETERIORATION_CUES = re.compile(
+    r"\b(?:worse(?:n|ns|ned|ning)?|hopeless(?:ness)?|can(?:'?t|\s?not)\s+cope)\b", re.IGNORECASE)
+
+
+def _is_deteriorating(message: str) -> bool:
+    """Whether the message says that things get worse. A negated cue ("no worse") counts too: it only adds support."""
+    return _DETERIORATION_CUES.search(message.replace("\u2019", "'")) is not None
 
 
 class IntentClassifier:
@@ -459,6 +466,7 @@ class AgentRouter:
         intent: IntentType,
         safety_flags: dict[str, Any],
         has_active_treatment: bool = False,
+        deteriorating: bool = False,
     ) -> tuple[list[AgentType], str]:
         """
         Select agents to handle the request.
@@ -467,6 +475,7 @@ class AgentRouter:
             intent: Classified user intent
             safety_flags: Current safety assessment
             has_active_treatment: Whether user has an active treatment plan
+            deteriorating: Whether the message says that things get worse; it counts for a progress update only
 
         Returns:
             Tuple of (selected agents list sorted by priority, routing reason)
@@ -489,8 +498,8 @@ class AgentRouter:
                 "P2+P3 treatment inquiry - therapy agent for intervention guidance"
             ),
             IntentType.PROGRESS_UPDATE: (
-                [AgentType.THERAPY, AgentType.DIAGNOSIS] if has_active_treatment else [AgentType.CHAT],
-                "P2 progress update - therapy and diagnosis agents for tracking"
+                self._progress_agents(has_active_treatment, deteriorating),
+                "P2+P3 progress update - therapy with diagnosis or chat, and emotion when it gets worse"
             ),
             IntentType.ASSESSMENT_REQUEST: (
                 [AgentType.ASSESSMENT, AgentType.DIAGNOSIS] if self._settings.enable_diagnosis_agent else [AgentType.CHAT],
@@ -519,6 +528,15 @@ class AgentRouter:
                 agents = agents + [AgentType.PERSONALITY]
         agents = self._sort_by_priority(agents)
         return agents[:self._settings.max_parallel_agents], reason
+
+    def _progress_agents(self, has_active_treatment: bool, deteriorating: bool) -> list[AgentType]:
+        """The agents for a progress update. ``max_parallel_agents`` cuts the end, so EMOTION stands before CHAT."""
+        emotion = [AgentType.EMOTION] if deteriorating else []
+        if not self._settings.enable_therapy_agent:
+            return [*emotion, AgentType.CHAT]
+        if has_active_treatment and self._settings.enable_diagnosis_agent:
+            return [AgentType.THERAPY, AgentType.DIAGNOSIS, *emotion]
+        return [AgentType.THERAPY, *emotion, AgentType.CHAT]
 
 
 class SupervisorAgent:
@@ -628,9 +646,10 @@ class SupervisorAgent:
         refined = await self._intent_classifier.refine_with_llm(message, intent, confidence)
         intent, confidence = refined.intent, refined.confidence
 
-        has_active_treatment = active_treatment is not None
+        # The therapy session makes a treatment active; an empty dict is none.
+        has_active_treatment = bool((active_treatment or {}).get("therapy_session_id"))
         selected_agents, routing_reason = self._agent_router.select_agents(
-            intent, safety_flags, has_active_treatment
+            intent, safety_flags, has_active_treatment, deteriorating=_is_deteriorating(message)
         )
         requires_safety_override = _in_crisis(safety_flags) or intent == IntentType.CRISIS_DISCLOSURE
         if requires_safety_override:

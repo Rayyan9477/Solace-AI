@@ -158,6 +158,10 @@ class InMemoryUserRepository(UserRepository):
             user = self._live(user_id)
             if user is None:
                 return None
+            if user.is_locked():
+                return user.login_attempts
+            if user.lock_expired():
+                user.login_attempts, user.locked_until = 0, None
             user.login_attempts += 1
             if user.login_attempts >= max_attempts:
                 user.locked_until = _now() + lockout
@@ -502,7 +506,7 @@ class InMemoryConsentRepository(ConsentRepository):
         records = [r for r in self._consents.get(user_id, []) if r.consent_type == consent_type]
         if not records:
             return False
-        return max(records, key=lambda r: (r.granted_at, not r.granted)).granted
+        return max(records, key=lambda r: (r.granted_at, not r.granted)).is_active()
 
     # --- Testing Utilities ---
 

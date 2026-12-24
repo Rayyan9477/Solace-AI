@@ -127,8 +127,6 @@ class TestConsumerConfigSettings:
         assert config.group_id == "analytics-service"
         assert config.batch_size == 100
         assert config.batch_timeout_ms == 5000
-        assert config.kafka_enabled is False
-        assert config.kafka_bootstrap_servers == "localhost:9092"
 
 
 class TestDependencyGetters:

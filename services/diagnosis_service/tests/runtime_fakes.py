@@ -1,8 +1,35 @@
-"""Test double for the IF-01 ServiceRuntime (helper module, not collected)."""
+"""Test doubles for the IF-01 ServiceRuntime, the event plane and the event dispatcher (helper module, not collected)."""
 from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any
+from uuid import UUID
+
+
+class CapturingPublisher:
+    """Stand-in for ``ServiceEventPlane.publish``: keeps the events, or raises ``fail`` on every publish."""
+
+    def __init__(self, fail: BaseException | None = None) -> None:
+        self.events: list[Any] = []
+        self.conns: list[Any] = []
+        self._fail = fail
+
+    async def publish(self, event: Any, *, conn: Any = None) -> UUID:
+        if self._fail is not None:
+            raise self._fail
+        self.events.append(event)
+        self.conns.append(conn)
+        return event.metadata.event_id
+
+
+class CapturingDispatcher:
+    """Stand-in for ``EventDispatcher``: keeps the dispatched events."""
+
+    def __init__(self) -> None:
+        self.events: list[Any] = []
+
+    async def dispatch(self, event: Any) -> None:
+        self.events.append(event)
 
 
 def fake_runtime(

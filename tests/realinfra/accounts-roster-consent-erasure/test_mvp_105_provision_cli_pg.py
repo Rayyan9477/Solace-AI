@@ -15,11 +15,14 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from solace_security.phi_codec import get_phi_codec
+
 pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
 REPO = Path(__file__).resolve().parents[3]
 # ``python -m`` puts the working directory before PYTHONPATH. From the repository root ``src`` would be the shared
 # package without user-service's modules; the image merges the two under /app/src.
 SERVICE = REPO / "services" / "user-service"
+ENCRYPTION = ("ENCRYPTION_MASTER_KEY", "ENCRYPTION_SEARCH_HASH_SALT", "ENCRYPTION_KEY_ID")
 
 
 def _env(pg_migrated) -> dict[str, str]:
@@ -29,8 +32,14 @@ def _env(pg_migrated) -> dict[str, str]:
                ENVIRONMENT="test", POSTGRES_HOST=parts.hostname, POSTGRES_PORT=str(parts.port),
                POSTGRES_USER=unquote(parts.username), POSTGRES_PASSWORD=unquote(parts.password),
                POSTGRES_DATABASE=parts.path.lstrip("/"), POSTGRES_SSL_MODE="disable",
-               USER_SERVICE_FRONTEND_URL="https://app.example.test")
+               USER_SERVICE_FRONTEND_URL="https://app.example.test",
+               **{name: os.environ[name] for name in ENCRYPTION})  # set by the autouse phi_codec fixture
     return env
+
+
+def _hash(email: str) -> str:
+    """How the address is found: the column itself holds ciphertext (MVP-218)."""
+    return get_phi_codec().search_hash(email, purpose="users.email")
 
 
 def _command(email: str, *extra: str) -> list[str]:
@@ -89,14 +98,14 @@ async def test_mvp_105_cli_reports_an_unreachable_database_in_one_plain_line(pg_
 @pytest.mark.skipif(sys.platform == "win32", reason="SIGINT cannot be sent to one child process on Windows")
 async def test_mvp_105_ctrl_c_while_the_token_is_issued_leaves_no_account(pg_migrated, superuser_conn) -> None:
     email = f"clin-{uuid4().hex[:8]}@test.invalid"
-    rows = "SELECT count(*) FROM users WHERE email = $1"
+    rows = "SELECT count(*) FROM users WHERE email_hash = $1"
     async with superuser_conn.transaction():
         await superuser_conn.execute("LOCK TABLE account_tokens IN ACCESS EXCLUSIVE MODE")  # the slow database
         run = subprocess.Popen(_command(email, "--on-call"), cwd=SERVICE, env=_env(pg_migrated),
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             async with asyncio.timeout(60):
-                while not await superuser_conn.fetchval(rows, email):
+                while not await superuser_conn.fetchval(rows, _hash(email)):
                     await asyncio.sleep(0.05)
                 while not await superuser_conn.fetchval(
                         "SELECT count(*) FROM pg_locks WHERE NOT granted AND relation = 'account_tokens'::regclass"):
@@ -109,7 +118,7 @@ async def test_mvp_105_ctrl_c_while_the_token_is_issued_leaves_no_account(pg_mig
     assert (run.returncode, out) == (1, ""), err[-500:]
     assert err.splitlines()[-1] == "provision_clinician: interrupted; no account was created"
     assert "Traceback" not in err and email not in err
-    assert await superuser_conn.fetchval(rows, email) == 0
+    assert await superuser_conn.fetchval(rows, _hash(email)) == 0
     assert _provision(pg_migrated, email).returncode == 0
 
 
@@ -138,7 +147,7 @@ async def test_mvp_105_a_second_ctrl_c_during_the_removal_ends_the_run_with_a_pl
     assert err.splitlines()[-1] == ("provision_clinician: interrupted; an account may exist: rerun, "
                                     "and see the runbook if it exits 3")
     assert "Traceback" not in err and email not in err
-    assert await superuser_conn.fetchval("SELECT count(*) FROM users WHERE email = $1", email) == 1
+    assert await superuser_conn.fetchval("SELECT count(*) FROM users WHERE email_hash = $1", _hash(email)) == 1
     assert _provision(pg_migrated, email).returncode == 3
 
 
@@ -161,7 +170,7 @@ async def test_mvp_105_a_failed_token_insert_leaves_no_row_and_the_link_works_on
         patch.setattr(tokens, "issue", broken)
         failed = await svc.provision_privileged_account(**account)
     assert (failed.error_code, failed.user_id) == ("PROVISION_FAILED", None)
-    assert await superuser_conn.fetchval("SELECT count(*) FROM users WHERE email = $1", email) == 0
+    assert await superuser_conn.fetchval("SELECT count(*) FROM users WHERE email_hash = $1", _hash(email)) == 0
 
     made = await svc.provision_privileged_account(**account)
     assert made.success and (await svc.provision_privileged_account(**account)).error_code == "EMAIL_EXISTS"

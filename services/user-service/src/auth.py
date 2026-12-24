@@ -10,10 +10,12 @@ Principles: Single Responsibility, Separation of Concerns
 from __future__ import annotations
 
 import asyncio
-import json
+import math
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
-from typing import Any
+from typing import Any, Literal, Protocol
 from uuid import UUID, uuid4
 
 import os
@@ -26,6 +28,7 @@ from solace_security.production_guards import is_strict_environment
 
 from .domain.entities import User
 from .domain.value_objects import UserRole
+from .infrastructure.jwt_service import TokenBlacklist, TokenExpiredError, identity_backend
 
 logger = structlog.get_logger(__name__)
 
@@ -58,6 +61,12 @@ class SessionConfig(BaseSettings):
         ge=1,
         le=1440,
         description="Session inactivity timeout in minutes",
+    )
+    session_max_age_days: int = Field(
+        default=30,
+        ge=1,
+        le=365,
+        description="Days after sign-in when a session ends, however active it is",
     )
     max_sessions_per_user: int = Field(
         default=5,
@@ -120,6 +129,10 @@ class UserSession(BaseModel):
         description="Device information",
     )
     is_active: bool = Field(default=True, description="Session active status")
+
+    def ends_at(self, max_age_days: int) -> datetime:
+        """The absolute limit, counted from the sign-in. No activity moves it."""
+        return self.created_at + timedelta(days=max_age_days)
 
     def update_activity(self) -> None:
         """Update last activity timestamp."""
@@ -210,6 +223,17 @@ class SessionManager:
             "sessions_expired": 0,
         }
 
+    def ends_at(self, session: UserSession) -> datetime:
+        """When the session ends at the latest; nothing that keeps it usable may live longer."""
+        return session.ends_at(self._config.session_max_age_days)
+
+    def _is_expired(self, session: UserSession) -> bool:
+        """Whether the session ended, was inactive for too long or reached its absolute limit."""
+        return (
+            session.is_expired(self._config.session_timeout_minutes)
+            or datetime.now(timezone.utc) >= self.ends_at(session)
+        )
+
     async def create_session(
         self,
         user: User,
@@ -233,8 +257,13 @@ class SessionManager:
             Created session
         """
         async with self._lock:
-            # Check and enforce session limit
-            user_session_ids = self._user_sessions.get(user.user_id, [])
+            # Check and enforce session limit. Only live sessions count: one that timed out must not push out one
+            # that is older but still in use.
+            user_session_ids = [
+                sid for sid in self._user_sessions.get(user.user_id, [])
+                if not self._is_expired(self._sessions[sid])
+            ]
+            self._user_sessions[user.user_id] = user_session_ids
             while len(user_session_ids) >= self._config.max_sessions_per_user:
                 # Revoke oldest session
                 oldest_session_id = user_session_ids[0]
@@ -251,8 +280,6 @@ class SessionManager:
 
             # Store session
             self._sessions[session.session_id] = session
-            if user.user_id not in self._user_sessions:
-                self._user_sessions[user.user_id] = []
             self._user_sessions[user.user_id].append(session.session_id)
 
             self._stats["sessions_created"] += 1
@@ -278,7 +305,7 @@ class SessionManager:
         """
         session = self._sessions.get(session_id)
         if session and session.is_active:
-            if session.is_expired(self._config.session_timeout_minutes):
+            if self._is_expired(session):
                 await self.revoke_session(session_id)
                 return None
             return session
@@ -297,16 +324,21 @@ class SessionManager:
         session = await self.get_session(session_id)
         return session is not None
 
-    async def update_activity(self, session_id: UUID) -> None:
+    async def update_activity(self, session_id: UUID) -> bool:
         """
         Update session last activity timestamp.
 
         Args:
             session_id: Session identifier
+
+        Returns:
+            False if the session is not live (any more); it is then left as it is
         """
-        session = self._sessions.get(session_id)
-        if session and session.is_active:
-            session.update_activity()
+        session = await self.get_session(session_id)
+        if session is None:
+            return False
+        session.update_activity()
+        return True
 
     async def get_user_sessions(
         self,
@@ -318,19 +350,22 @@ class SessionManager:
 
         Args:
             user_id: User identifier
-            active_only: Only return active sessions
+            active_only: Only return active sessions. Otherwise also those that ended: their last access
+                token may still be alive.
 
         Returns:
             List of user sessions
         """
+        if not active_only:
+            return [session for session in self._sessions.values() if session.user_id == user_id]
         session_ids = self._user_sessions.get(user_id, [])
         sessions = []
         for sid in session_ids:
             session = self._sessions.get(sid)
             if session:
-                if active_only and not session.is_active:
+                if not session.is_active:
                     continue
-                if active_only and session.is_expired(self._config.session_timeout_minutes):
+                if self._is_expired(session):
                     continue
                 sessions.append(session)
         return sessions
@@ -414,9 +449,7 @@ class SessionManager:
         async with self._lock:
             expired = []
             for session_id, session in self._sessions.items():
-                if session.is_active and session.is_expired(
-                    self._config.session_timeout_minutes
-                ):
+                if session.is_active and self._is_expired(session):
                     session.deactivate()
                     expired.append(session_id)
 
@@ -431,7 +464,7 @@ class SessionManager:
         """Get session manager statistics."""
         active_count = sum(
             1 for s in self._sessions.values()
-            if s.is_active and not s.is_expired(self._config.session_timeout_minutes)
+            if s.is_active and not self._is_expired(s)
         )
         return {
             "active_sessions": active_count,
@@ -446,6 +479,14 @@ class RedisSessionManager:
 
     Stores sessions in Redis with TTL-based expiration, supporting
     multi-instance deployments where in-memory session state would be lost.
+
+    A session is live while its record ``session:<sid>`` exists. Its id stays listed until its last access token is
+    dead, so that ending every session reaches that token too: in the sorted set ``user_sessions:<uid>`` (score:
+    creation time), or, once it was revoked on its own, pushed out by the session limit, or found timed out at a later
+    login, in ``ended_sessions:<uid>`` (score: that moment). Only live sessions count towards the limit.
+
+    A record never outlives the absolute limit of its session. The two sets may: they belong to the user, not to one
+    session, and they only help to end sessions.
     """
 
     def __init__(self, redis_client: Any, config: SessionConfig | None = None) -> None:
@@ -453,6 +494,11 @@ class RedisSessionManager:
         self._config = config or SessionConfig()
         self._prefix = "session:"
         self._user_prefix = "user_sessions:"
+        self._ended_prefix = "ended_sessions:"
+        self._record_ttl = self._config.session_timeout_minutes * 60
+        # How long an access token can outlive its session; the minute covers a refresh that was under way.
+        self._token_life = (self._config.access_token_expire_minutes + 1) * 60
+        self._index_ttl = self._record_ttl + self._token_life
         self._stats = {
             "sessions_created": 0,
             "sessions_revoked": 0,
@@ -464,6 +510,18 @@ class RedisSessionManager:
 
     def _user_key(self, user_id: UUID) -> str:
         return f"{self._user_prefix}{user_id}"
+
+    def _ended_key(self, user_id: UUID) -> str:
+        return f"{self._ended_prefix}{user_id}"
+
+    def ends_at(self, session: UserSession) -> datetime:
+        """When the session ends at the latest; nothing that keeps it usable may live longer."""
+        return session.ends_at(self._config.session_max_age_days)
+
+    def _seconds_left(self, session: UserSession) -> int:
+        """The full life of the session's record from now on, cut at the absolute limit; 0 or less once it is over."""
+        left = (self.ends_at(session) - datetime.now(timezone.utc)).total_seconds()
+        return min(self._record_ttl, math.floor(left))
 
     async def create_session(
         self,
@@ -478,32 +536,55 @@ class RedisSessionManager:
             user_agent=user_agent,
             device_info=device_info or {},
         )
-        ttl_seconds = self._config.session_timeout_minutes * 60
-        await self._redis.set(
-            self._session_key(session.session_id),
-            session.model_dump_json(),
-            ex=ttl_seconds,
-        )
-        # Track session IDs per user
         user_key = self._user_key(user.user_id)
-        existing = await self._redis.get(user_key)
-        session_ids: list[str] = json.loads(existing) if existing else []
-        # Enforce max sessions
-        while len(session_ids) >= self._config.max_sessions_per_user:
-            oldest_id = session_ids.pop(0)
-            await self._redis.delete(f"{self._prefix}{oldest_id}")
-        session_ids.append(str(session.session_id))
-        await self._redis.set(user_key, json.dumps(session_ids), ex=ttl_seconds)
+        async with self._redis.pipeline(transaction=True) as pipe:
+            pipe.set(self._session_key(session.session_id), session.model_dump_json(), ex=self._seconds_left(session))
+            pipe.zadd(user_key, {str(session.session_id): session.created_at.timestamp()})
+            pipe.expire(user_key, self._index_ttl)
+            await pipe.execute()
+        await self._enforce_session_limit(user.user_id, now=session.created_at.timestamp())
         self._stats["sessions_created"] += 1
         logger.info("session_created", session_id=str(session.session_id), user_id=str(user.user_id))
         return session
 
-    async def get_session(self, session_id: UUID) -> UserSession | None:
+    async def _listed_sessions(self, key: str) -> list[tuple[UUID, float]]:
+        """The sessions of a sorted set with their times, oldest first."""
+        members = await self._redis.zrange(key, 0, -1, withscores=True)
+        return [(UUID(sid.decode() if isinstance(sid, bytes) else sid), score) for sid, score in members]
+
+    async def _enforce_session_limit(self, user_id: UUID, *, now: float) -> None:
+        """End every live session but the newest ``max_sessions_per_user``."""
+        listed = [sid for sid, _ in await self._listed_sessions(self._user_key(user_id))]
+        records = await self._redis.mget([self._session_key(sid) for sid in listed])
+        live = [sid for sid, record in zip(listed, records, strict=True) if record]
+        kept = set(live[-self._config.max_sessions_per_user:])
+        over = [sid for sid in listed if sid not in kept]
+        if not over:
+            return
+        async with self._redis.pipeline(transaction=True) as pipe:
+            self._queue_end(pipe, user_id, over, now=now)
+            await pipe.execute()
+
+    def _queue_end(self, pipe: Any, user_id: UUID, session_ids: list[UUID], *, now: float) -> None:
+        """Queue the end of sessions; the first result is the number of records that were still there.
+
+        The ids are moved, not dropped, so that ending every session still finds them. One that timed out earlier is
+        listed from ``now`` too: a little longer than its last access token needs, never shorter.
+        """
+        ended_key = self._ended_key(user_id)
+        pipe.delete(*(self._session_key(sid) for sid in session_ids))
+        pipe.zrem(self._user_key(user_id), *(str(sid) for sid in session_ids))
+        pipe.zadd(ended_key, {str(sid): now for sid in session_ids})
+        pipe.zremrangebyscore(ended_key, "-inf", now - self._token_life)
+        pipe.expire(ended_key, self._token_life)
+
+    async def _read_record(self, session_id: UUID) -> UserSession | None:
         data = await self._redis.get(self._session_key(session_id))
-        if not data:
-            return None
-        session = UserSession.model_validate_json(data)
-        if not session.is_active:
+        return UserSession.model_validate_json(data) if data else None
+
+    async def get_session(self, session_id: UUID) -> UserSession | None:
+        session = await self._read_record(session_id)
+        if session is None or not session.is_active or self._seconds_left(session) <= 0:
             return None
         return session
 
@@ -511,64 +592,57 @@ class RedisSessionManager:
         session = await self.get_session(session_id)
         return session is not None
 
-    async def update_activity(self, session_id: UUID) -> None:
+    async def update_activity(self, session_id: UUID) -> bool:
+        """Give a live session its full time again; False if it is not live (any more)."""
         session = await self.get_session(session_id)
-        if session and session.is_active:
-            session.update_activity()
-            ttl_seconds = self._config.session_timeout_minutes * 60
-            await self._redis.set(
-                self._session_key(session_id),
-                session.model_dump_json(),
-                ex=ttl_seconds,
-            )
+        if session is None:
+            return False
+        session.update_activity()
+        seconds_left = self._seconds_left(session)
+        if seconds_left <= 0:
+            return False
+        user_key = self._user_key(session.user_id)
+        async with self._redis.pipeline(transaction=True) as pipe:
+            # xx: a session that was ended since the read must not come back.
+            pipe.set(self._session_key(session_id), session.model_dump_json(), ex=seconds_left, xx=True)
+            pipe.expire(user_key, self._index_ttl)
+            updated, _ = await pipe.execute()
+        return bool(updated)
 
     async def get_user_sessions(self, user_id: UUID, active_only: bool = True) -> list[UserSession]:
-        user_key = self._user_key(user_id)
-        existing = await self._redis.get(user_key)
-        if not existing:
-            return []
-        session_ids = json.loads(existing)
+        """The user's live sessions; without ``active_only`` also those that ended while an access token may live."""
         sessions = []
-        for sid in session_ids:
-            session = await self.get_session(UUID(sid))
-            if session:
-                if active_only and not session.is_active:
-                    continue
+        listed = await self._listed_sessions(self._user_key(user_id))
+        if not active_only:
+            # Read second: a session that is revoked between the two reads moves into this set.
+            listed += await self._listed_sessions(self._ended_key(user_id))
+        for session_id, listed_at in listed:
+            session = await self.get_session(session_id)
+            if session is None and not active_only:
+                created_at = datetime.fromtimestamp(listed_at, tz=timezone.utc)
+                session = UserSession(session_id=session_id, user_id=user_id, created_at=created_at,
+                                      last_activity=created_at, is_active=False)
+            if session is not None:
                 sessions.append(session)
         return sessions
 
     async def revoke_session(self, session_id: UUID) -> bool:
-        session = await self.get_session(session_id)
-        if not session:
+        session = await self._read_record(session_id)  # also one that is past its limit
+        if session is None:
             return False
-        await self._redis.delete(self._session_key(session_id))
-        # Remove from user's session list
-        user_key = self._user_key(session.user_id)
-        existing = await self._redis.get(user_key)
-        if existing:
-            session_ids = json.loads(existing)
-            session_ids = [s for s in session_ids if s != str(session_id)]
-            if session_ids:
-                # M1-gate P2: preserve the index TTL (a bare SET clears it, leaking
-                # the user_sessions key forever) — same ex= fix as the other writes.
-                ttl_seconds = self._config.session_timeout_minutes * 60
-                await self._redis.set(user_key, json.dumps(session_ids), ex=ttl_seconds)
-            else:
-                await self._redis.delete(user_key)
-        self._stats["sessions_revoked"] += 1
-        return True
+        async with self._redis.pipeline(transaction=True) as pipe:
+            self._queue_end(pipe, session.user_id, [session_id], now=datetime.now(timezone.utc).timestamp())
+            deleted, *_ = await pipe.execute()
+        if deleted:
+            self._stats["sessions_revoked"] += 1
+        return bool(deleted)
 
     async def revoke_all_user_sessions(self, user_id: UUID) -> int:
-        user_key = self._user_key(user_id)
-        existing = await self._redis.get(user_key)
-        if not existing:
+        listed = await self._listed_sessions(self._user_key(user_id))
+        if not listed:
             return 0
-        session_ids = json.loads(existing)
-        revoked = 0
-        for sid in session_ids:
-            await self._redis.delete(f"{self._prefix}{sid}")
-            revoked += 1
-        await self._redis.delete(user_key)
+        # The index stays until it expires: if writing the revocations fails afterwards, a retry finds the ids there.
+        revoked = await self._redis.delete(*(self._session_key(sid) for sid, _ in listed))
         self._stats["sessions_revoked"] += revoked
         logger.info("all_user_sessions_revoked", user_id=str(user_id), count=revoked)
         return revoked
@@ -579,6 +653,160 @@ class RedisSessionManager:
 
     def get_statistics(self) -> dict[str, Any]:
         return {**self._stats}
+
+
+# --- Session Revocation ---
+
+
+class SessionRevoker:
+    """Ends sessions in this service and in every other one (MVP-212).
+
+    Deleting the session record stops every refresh for good. The ``sid`` key in the shared revocation store stops the
+    access tokens that are already out, in every service, until the last of them has expired. The record goes first:
+    the key is short-lived, so a key without the deletion would only suspend the refresh token.
+
+    Every method raises ``IdentityBackendUnavailable`` when a store fails; calling it again finishes the work.
+    """
+
+    def __init__(
+        self,
+        session_manager: SessionManager | RedisSessionManager,
+        blacklist: TokenBlacklist,
+        *,
+        access_token_ttl: timedelta,
+    ) -> None:
+        self._session_manager = session_manager
+        self._blacklist = blacklist
+        # The extra minute covers an access token that a refresh under way mints just after the revocation.
+        self._revoked_for = access_token_ttl + timedelta(seconds=60)
+
+    async def revoke_session(self, session_id: UUID, *, reason: str) -> None:
+        """End one session."""
+        with identity_backend("session_revocation"):
+            await self._session_manager.revoke_session(session_id)
+            await self._blacklist.revoke_session(str(session_id), self._until())
+        logger.info("session_tokens_revoked", session_id=str(session_id), reason=reason)
+
+    async def revoke_all(self, user_id: UUID, *, reason: str, caller: UUID | None = None) -> int:
+        """End every session of the user; returns how many were still live.
+
+        ``caller`` is the session of the request. Its access token is stopped last, so that after a failure the same
+        request is still let in and can finish the work.
+        """
+        with identity_backend("session_revocation"):
+            sessions = await self._session_manager.get_user_sessions(user_id, active_only=False)
+            count = await self._session_manager.revoke_all_user_sessions(user_id)
+            until = self._until()
+            for session in sorted(sessions, key=lambda session: session.session_id == caller):
+                await self._blacklist.revoke_session(str(session.session_id), until)
+        logger.info("user_session_tokens_revoked", user_id=str(user_id), reason=reason, count=count)
+        return count
+
+    async def is_revoked(self, session_id: UUID) -> bool:
+        """Whether the session was revoked in the last access-token lifetime."""
+        with identity_backend("session_revocation_check"):
+            return await self._blacklist.is_session_revoked(str(session_id))
+
+    def _until(self) -> datetime:
+        return datetime.now(timezone.utc) + self._revoked_for
+
+
+# --- Refresh Rotation ---
+
+
+# A client that lost the answer to a refresh repeats it. For this long the same token gets the same child again.
+REFRESH_GRACE_SECONDS = 30
+
+# KEYS[1]: refresh_rot:<jti>. ARGV: child jti, TTL in seconds, grace in milliseconds. One script, so that of any number
+# of parallel calls exactly one rotates; Redis TIME, so that all instances share one clock.
+ROTATE_LUA = """
+local t = redis.call('TIME')
+local now_ms = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local v = redis.call('GET', KEYS[1])
+if not v then
+  redis.call('SET', KEYS[1], ARGV[1] .. '|' .. now_ms, 'EX', tonumber(ARGV[2]))
+  return {'rotate', ARGV[1]}
+end
+local sep = string.find(v, '|', 1, true)
+local child, first_ms = string.sub(v, 1, sep - 1), tonumber(string.sub(v, sep + 1))
+if now_ms - first_ms <= tonumber(ARGV[3]) then return {'grace', child} end
+return {'reuse', child}
+"""
+
+
+@dataclass(frozen=True)
+class RotationOutcome:
+    """What the use of a refresh token is, and the id of the one refresh token that replaces it.
+
+    ``rotate``: its first use. ``grace``: a repeat of that use; the same child is minted again, so the family never
+    forks. ``reuse``: a use after the grace, so somebody else may hold the token.
+    """
+
+    kind: Literal["rotate", "grace", "reuse"]
+    child_jti: str
+
+
+class RefreshRotationStore(Protocol):
+    """Remembers which refresh tokens were used, by token id only (MVP-224)."""
+
+    async def consume(self, jti: str, *, expires_at: datetime, child_jti: str) -> RotationOutcome:
+        """Use the token once, atomically. ``child_jti`` becomes its child if this is the first use.
+
+        The use is remembered until ``expires_at``; a time that is past raises ``TokenExpiredError``.
+        """
+        ...
+
+
+def _whole_seconds_until(expires_at: datetime) -> int:
+    """Rounded up: an entry that ended before its token would let the token be used a second time."""
+    seconds = math.ceil((expires_at - datetime.now(timezone.utc)).total_seconds())
+    if seconds <= 0:
+        raise TokenExpiredError("Token has expired")
+    return seconds
+
+
+class InMemoryRefreshRotationStore:
+    """One process only: development and tests."""
+
+    def __init__(self, *, grace_seconds: int = REFRESH_GRACE_SECONDS, clock: Callable[[], float] = time.monotonic) -> None:
+        self._grace_seconds = grace_seconds
+        self._clock = clock
+        self._lock = asyncio.Lock()
+        self._entries: dict[str, tuple[str, float, float]] = {}  # jti: child jti, first use, end
+
+    async def consume(self, jti: str, *, expires_at: datetime, child_jti: str) -> RotationOutcome:
+        kept_for = _whole_seconds_until(expires_at)
+        async with self._lock:
+            now = self._clock()
+            self._entries = {key: entry for key, entry in self._entries.items() if entry[2] > now}
+            if jti not in self._entries:
+                self._entries[jti] = (child_jti, now, now + kept_for)
+                return RotationOutcome("rotate", child_jti)
+            child, first_use, _ = self._entries[jti]
+            return RotationOutcome("grace" if now - first_use <= self._grace_seconds else "reuse", child)
+
+
+class RedisRefreshRotationStore:
+    """All instances: ``refresh_rot:<jti>`` holds ``<child jti>|<first use in ms>``.
+
+    There is no fallback without Lua: a read followed by a write would let two parallel refreshes fork the family.
+    """
+
+    def __init__(
+        self, redis_client: Any, *, grace_seconds: int = REFRESH_GRACE_SECONDS, key_prefix: str = "refresh_rot:",
+    ) -> None:
+        self._redis = redis_client
+        self._grace_seconds = grace_seconds
+        self._prefix = key_prefix
+
+    async def consume(self, jti: str, *, expires_at: datetime, child_jti: str) -> RotationOutcome:
+        answer = await self._redis.eval(
+            ROTATE_LUA, 1, f"{self._prefix}{jti}", child_jti, _whole_seconds_until(expires_at), self._grace_seconds * 1000,
+        )
+        kind, child = (part.decode() if isinstance(part, bytes) else part for part in answer)
+        if kind not in ("rotate", "grace", "reuse"):
+            raise ValueError("Unknown answer of the rotation script")
+        return RotationOutcome(kind, child)
 
 
 # --- Authentication Service ---
@@ -670,6 +898,7 @@ class AuthenticationService:
                 email=user.email,
                 role=user.role.value,
                 session_id=session.session_id,
+                not_after=self._session_manager.ends_at(session),
             )
             access_token = token_pair.access_token
             refresh_token = token_pair.refresh_token
@@ -720,18 +949,19 @@ class AuthenticationService:
             )
 
             # Validate session if session_id present
+            session = None
             if payload.session_id:
                 session_valid = await self._session_manager.validate_session(
                     payload.session_id
                 )
-                if not session_valid:
+                # Updating the activity fails if the session ended since the check
+                if session_valid and await self._session_manager.update_activity(payload.session_id):
+                    session = await self._session_manager.get_session(payload.session_id)
+                if session is None:
                     return TokenRefreshResult(
                         error="Session expired",
                         error_code="SESSION_EXPIRED",
                     )
-
-                # Update session activity
-                await self._session_manager.update_activity(payload.session_id)
 
             # Generate new tokens
             token_pair = self._jwt_service.generate_token_pair(
@@ -739,6 +969,9 @@ class AuthenticationService:
                 email=payload.email,
                 role=payload.role,
                 session_id=payload.session_id,
+                amr=payload.amr,
+                mfa=payload.mfa,
+                not_after=self._session_manager.ends_at(session) if session else payload.expires_at,
             )
 
             logger.info(
@@ -753,9 +986,9 @@ class AuthenticationService:
             )
 
         except Exception as e:
-            logger.warning("token_refresh_failed", error=str(e))
+            logger.warning("token_refresh_failed", error_type=type(e).__name__)
             return TokenRefreshResult(
-                error=str(e),
+                error="Token refresh failed",
                 error_code="REFRESH_FAILED",
             )
 
@@ -791,14 +1024,12 @@ class AuthenticationService:
                 session_valid = await self._session_manager.validate_session(
                     payload.session_id
                 )
-                if not session_valid:
+                # Updating the activity fails if the session ended since the check
+                if not session_valid or not await self._session_manager.update_activity(payload.session_id):
                     return SessionValidationResult(
                         error="Session expired",
                         error_code="SESSION_EXPIRED",
                     )
-
-                # Update session activity
-                await self._session_manager.update_activity(payload.session_id)
 
             return SessionValidationResult(
                 valid=True,
@@ -809,8 +1040,9 @@ class AuthenticationService:
             )
 
         except Exception as e:
+            logger.warning("token_validation_failed", error_type=type(e).__name__)
             return SessionValidationResult(
-                error=str(e),
+                error="Token validation failed",
                 error_code="VALIDATION_FAILED",
             )
 

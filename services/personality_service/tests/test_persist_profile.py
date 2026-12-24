@@ -2,9 +2,8 @@
 save failure and return 200 (REV-36/44 class).
 
 Other services (crisis/therapy adaptation) rely on the persisted profile, so a
-silent write-loss leaves them reading a stale/missing profile. /detect's primary
-value is the returned scores (persistence is a side effect), so we surface the
-failure loudly in production (re-raise) while degrading gracefully in dev/test.
+silent write-loss leaves them reading a stale/missing profile. MVP-304 (WS-18.5): the
+failure is raised as ProfilePersistenceError in every environment, not only in production.
 """
 from __future__ import annotations
 
@@ -14,6 +13,7 @@ from uuid import uuid4
 
 import pytest
 
+from services.personality_service.src.domain.errors import ProfilePersistenceError
 from services.personality_service.src.domain.service import PersonalityOrchestrator
 
 
@@ -35,8 +35,8 @@ async def test_persist_reraises_in_production(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_persist_tolerates_failure_in_dev(monkeypatch) -> None:
+async def test_persist_raises_in_every_environment(monkeypatch) -> None:
     monkeypatch.setenv("ENVIRONMENT", "development")
     orch = _orch_with_failing_repo()
-    # Must not raise — /detect stays available in dev/test/demo on a transient blip.
-    await orch._persist_profile(SimpleNamespace(user_id=uuid4()))
+    with pytest.raises(ProfilePersistenceError):
+        await orch._persist_profile(SimpleNamespace(user_id=uuid4()))

@@ -254,7 +254,7 @@ class TestCallback:
                     "display_name": "Existing",
                 },
             )
-            assert reg.status_code == 201, reg.text
+            assert reg.status_code == 202, reg.text
 
             start = c.get("/api/v1/auth/oauth/google/start", follow_redirects=False)
             state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
@@ -302,7 +302,7 @@ class TestCallback:
         with TestClient(app) as c:
             reg = c.post("/api/v1/auth/register", json={
                 "email": "susp@example.com", "password": "Password123", "display_name": "Susp"})
-            assert reg.status_code == 201, reg.text
+            assert reg.status_code == 202, reg.text
             svc = app.state.service
 
             async def _suspend() -> None:
@@ -330,7 +330,7 @@ class TestCallback:
         with TestClient(app) as c:
             reg = c.post("/api/v1/auth/register", json={
                 "email": "locked@example.com", "password": "Password123", "display_name": "Locked"})
-            assert reg.status_code == 201, reg.text
+            assert reg.status_code == 202, reg.text
             svc = app.state.service
 
             async def _lock() -> None:

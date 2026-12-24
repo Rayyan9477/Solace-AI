@@ -28,7 +28,7 @@ async def test_mvp_034_registration_persists_user_and_preferences(us, cpm_defaul
     assert result.success is True, result.error_code
     uid = result.user.user_id
     row = await superuser_conn.fetchrow("SELECT encryption_key_id, role, status FROM users WHERE id = $1", uid)
-    assert (row["encryption_key_id"], row["role"], row["status"]) == ("none", "user", "pending_verification")
+    assert (row["encryption_key_id"], row["role"], row["status"]) == ("test-k1", "user", "pending_verification")
     prefs = await superuser_conn.fetchrow(
         "SELECT id, jsonb_typeof(notification_channels) AS kind FROM user_preferences WHERE user_id = $1", uid)
     assert prefs is not None and prefs["id"] is not None and prefs["kind"] == "array"

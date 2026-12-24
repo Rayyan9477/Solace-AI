@@ -3,15 +3,21 @@ Solace-AI Therapy Service - Therapeutic Intervention Orchestration.
 Evidence-based hybrid (rules+LLM) therapy with CBT/DBT/ACT/MI/Mindfulness modalities.
 """
 from __future__ import annotations
-import re
+import asyncio
 import time
 from datetime import datetime, timezone, timedelta
-from typing import Any, TYPE_CHECKING
+from typing import Any, Awaitable, Callable, Coroutine, Mapping, TYPE_CHECKING
 from uuid import UUID, uuid4
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
+from solace_clinical import (
+    LEXICON_VERSION, ScreenResult, crisis_resources, level_rank, resolve_locale, screen_text,
+)
+from solace_events.service_plane import record_publish_failure
+from solace_infrastructure.runtime.metrics import CRISIS_DETECTED, LLM_FALLBACK
 
+from ..events import SERVICE_NAME, build_crisis_detected_event, log_lost_crisis_event, publish_crisis_event
 from ..schemas import (
     SessionPhase, TherapyModality, SeverityLevel, RiskLevel,
     TechniqueDTO, HomeworkDTO, TreatmentPlanDTO, SessionStateDTO, SessionSummaryDTO,
@@ -19,6 +25,7 @@ from ..schemas import (
 from .models import SessionStartResult, TherapyMessageResult, SessionEndResult
 from .response_generator import ResponseGenerator
 from services.shared import ServiceBase
+from services.shared.infrastructure.llm_client import LLMUnavailableError
 
 if TYPE_CHECKING:
     from .technique_selector import TechniqueSelector
@@ -30,22 +37,105 @@ if TYPE_CHECKING:
     from ..events import EventBus
     from ..infrastructure.context_assembler import ContextAssembler
     from ..infrastructure.repository import UnitOfWork
+    from solace_events.schemas import BaseEvent
     from solace_infrastructure.gdpr.erasure import ErasureReport, UserDataErasure
 
 logger = structlog.get_logger(__name__)
 
+UNSPECIFIED_DIAGNOSIS = "unspecified"
+# Rule id reported when the screen itself failed; it is not a lexicon rule.
+SCREEN_ERROR_RULE_ID = "screen_error"
+MEMORY_CONTEXT_UNAVAILABLE = "memory_context_unavailable"
+CRISIS_EVENT_PUBLISH_FAILED = "crisis_event_publish_failed"
+CRISIS_EVENT_UNPUBLISHED = "crisis_event_unpublished"
+SESSION_STORE_UNAVAILABLE = "session_store_unavailable"
+SESSION_PERSIST_FAILED = "session_persist_failed"
+LLM_UNAVAILABLE = "llm_unavailable"
+LLM_TIMEOUT = "llm_timeout"
+
+# A crisis turn waits this long for one read, and for one write, of the session store: the user waits for
+# the reply, and read, publish (2 s) and write have to fit in the orchestrator's 8 s for the hop.
+CRISIS_SESSION_STORE_TIMEOUT_SECONDS = 1.0
+
+# What a normal turn keeps of ``max_processing_time_ms`` for its last write: without it, a slow LLM and a
+# slow write together pass the 8 s of the hop, and the user loses the whole reply.
+FINAL_PERSIST_RESERVE_SECONDS = 1.0
+
+# The running bounded calls, also those that were given up and still clean up: a task needs a strong reference.
+_bounded_calls: set[asyncio.Task[Any]] = set()
+
+
+def _bounded_call_ended(task: asyncio.Task[Any]) -> None:
+    _bounded_calls.discard(task)
+    if not task.cancelled():
+        task.exception()  # retrieved, so that asyncio does not log the error of a given-up call with its text
+
+
+async def _within(call: Coroutine[Any, Any, Any], timeout: float) -> Any:
+    """Await ``call`` for at most ``timeout`` seconds, then raise ``TimeoutError``. Without time it never starts.
+
+    The late call is cancelled and left behind. ``asyncio.wait_for`` would wait for its clean-up, in which a
+    Redis transaction connects again to unwatch its key: many more seconds on a silent server.
+    """
+    if timeout <= 0:
+        call.close()
+        raise TimeoutError
+    task = asyncio.create_task(call)
+    _bounded_calls.add(task)
+    task.add_done_callback(_bounded_call_ended)
+    try:
+        await asyncio.wait({task}, timeout=timeout)
+        if not task.done() or task.cancelled():
+            raise TimeoutError
+        return task.result()
+    finally:
+        task.cancel()  # does nothing to a call that has ended
+
+
+def screen_therapy_message(message: str) -> ScreenResult:
+    """Screen a message against the shared crisis lexicon (IF-07); therapy adds no terms of its own.
+
+    Never raises: a message that could not be screened is ELEVATED, not safe. The log carries the
+    exception type only, because an exception can quote the message.
+    """
+    try:
+        return screen_text(message)
+    except Exception as e:
+        logger.critical("crisis_screen_failed", error_type=type(e).__name__)
+        return ScreenResult(
+            level=RiskLevel.ELEVATED,
+            categories=frozenset(),
+            rule_ids=(SCREEN_ERROR_RULE_ID,),
+            negated_rule_ids=(),
+            lexicon_version=LEXICON_VERSION,
+        )
+
+
+def _known_risk(level: Any) -> RiskLevel:
+    """The session's risk; a value that is not a known level counts as HIGH, never as safe."""
+    try:
+        return RiskLevel(level)
+    except ValueError:
+        return RiskLevel.HIGH
+
+
+def _stated_diagnosis(context: dict[str, Any]) -> str:
+    """The diagnosis the caller stated; therapy never invents one (D-30)."""
+    diagnosis = context.get("diagnosis")
+    if isinstance(diagnosis, str) and diagnosis.strip():
+        return diagnosis
+    return UNSPECIFIED_DIAGNOSIS
+
 
 class TherapyOrchestratorSettings(BaseSettings):
     """Therapy orchestrator configuration."""
-    enable_safety_checks: bool = Field(default=True)
-    crisis_keywords: list[str] = Field(default_factory=lambda: ["suicide", "kill myself", "end it all", "hurt myself"])
-    max_processing_time_ms: int = Field(default=15000)
+    max_processing_time_ms: int = Field(default=7000)
     enable_homework_assignment: bool = Field(default=True)
     session_timeout_minutes: int = Field(default=60)
     enable_outcome_tracking: bool = Field(default=True)
     # Enable context assembly from Memory Service
     enable_context_assembly: bool = Field(default=True)
-    context_assembly_timeout_ms: int = Field(default=5000)
+    context_assembly_timeout_ms: int = Field(default=1500)
     model_config = SettingsConfigDict(env_prefix="THERAPY_ORCHESTRATOR_", env_file=".env", extra="ignore")
 
 
@@ -71,6 +161,7 @@ class TherapyOrchestrator(ServiceBase):
         progress_tracker: "ProgressTracker | None" = None,
         user_data_erasure: "UserDataErasure | None" = None,
         session_store: Any = None,
+        crisis_publisher: "Callable[[BaseEvent], Awaitable[UUID]] | None" = None,
     ) -> None:
         self._settings = settings or TherapyOrchestratorSettings()
         self._technique_selector = technique_selector
@@ -84,6 +175,7 @@ class TherapyOrchestrator(ServiceBase):
         self._progress_tracker = progress_tracker
         self._user_data_erasure = user_data_erasure
         self._session_store = session_store  # REV-16 durable Redis store (optional)
+        self._crisis_publisher = crisis_publisher  # the event plane's publish: pages a clinician
         self._treatment_plans: dict[UUID, TreatmentPlanDTO] = {}
         self._initialized = False
         self._stats = {
@@ -104,7 +196,6 @@ class TherapyOrchestrator(ServiceBase):
         logger.info("therapy_orchestrator_initializing")
         self._initialized = True
         logger.info("therapy_orchestrator_initialized", settings={
-            "safety_checks": self._settings.enable_safety_checks,
             "homework_enabled": self._settings.enable_homework_assignment,
             "llm_enabled": self._llm_client is not None,
         })
@@ -114,7 +205,7 @@ class TherapyOrchestrator(ServiceBase):
         logger.info("therapy_orchestrator_shutting_down", stats=self._stats)
         self._initialized = False
 
-    async def _load_session(self, session_id: UUID):
+    async def _load_session(self, session_id: UUID, *, timeout: float | None = None):
         """Fetch a session, reconciling it with the durable store (REV-16).
 
         When no store is configured this is exactly the in-memory lookup, so
@@ -127,13 +218,19 @@ class TherapyOrchestrator(ServiceBase):
             cached it, so acting on the stale (possibly risk-DOWNGRADED) cached
             copy could silently drop a concurrent escalation. ``_load_session``
             runs once at request entry, so replacing the cached object here is
-            safe for in-flight mutations.
+            safe for in-flight mutations. The cached safety fields are merged into
+            the adopted copy: they may hold an escalation that could not be stored.
+
+        ``timeout`` bounds the store read in seconds; a read that fails or takes too
+        long raises and leaves the cache as it was.
         """
         session = self._session_manager.get_session(session_id)
         if self._session_store is None:
             return session
+        read = self._session_store.get_session(session_id)
+        durable = await (read if timeout is None else _within(read, timeout))
         if session is None:
-            session = await self._session_store.get_session(session_id)
+            session = durable
             if session is not None:
                 # Hydrate the working cache so subsequent in-request mutations
                 # alias this same object.
@@ -141,40 +238,46 @@ class TherapyOrchestrator(ServiceBase):
             return session
         # Cache HIT: reconcile against the durable copy so we never act on a
         # stale session another worker has advanced.
-        durable = await self._session_store.get_session(session_id)
         if durable is not None and durable.version > session.version:
+            from ..infrastructure.redis_session_repository import merge_safety_fields
+            merge_safety_fields(durable, session)
             self._session_manager.put_session(durable)
             session = durable
         return session
 
-    async def _persist_session(self, session, *, crisis: bool = False) -> None:
+    async def _persist_session(self, session, *, crisis: bool = False, timeout: float | None = None) -> bool:
         """Durably write-through the session with CAS-merge on the load-bearing
-        safety fields (REV-16). No-op when no store is configured.
+        safety fields (REV-16). No-op when no store is configured. False when the
+        session could not be stored.
 
-        On the NORMAL (best-effort) path a persistent CAS conflict is logged loud
-        but does NOT fail the turn — the in-memory working copy is authoritative
-        for the current request; the next turn re-persists.
+        On the NORMAL (best-effort) path no store failure fails the turn: it is
+        logged, and the in-memory working copy is authoritative for the current
+        request; the next turn re-persists. ``timeout`` bounds the write in seconds.
 
-        On the CRISIS path (``crisis=True``) a CAS exhaustion is FAIL-LOUD (P2-9,
-        Phase C gate): swallowing it would let a turn report success while the
-        escalation (``safety_flags`` + ``current_risk``) never durably records.
-        Re-raise so the API surfaces a 500 and the client/orchestrator retries —
-        the crisis escalation must be durably recorded, never silently dropped."""
+        On the CRISIS path (``crisis=True``) the write is given up after
+        ``CRISIS_SESSION_STORE_TIMEOUT_SECONDS`` and every failure is raised: ``_handle_crisis``
+        is the one place that turns it into ``session_persist_failed``.
+
+        A write that broke, or whose caller went away, takes the cached version back: the store
+        raises it before the write is confirmed. With a version that Redis does not have, the next
+        save would overwrite another worker's write of that same version without a merge. A version
+        that is too low is safe: it leads to an adoption or a conflict, and both merge."""
         if self._session_store is None or session is None:
-            return
-        from ..infrastructure.redis_session_repository import SessionPersistConflict
+            return True
+        version = session.version
         try:
-            await self._session_store.save_session_cas_merge(session)
-        except SessionPersistConflict:
+            save = self._session_store.save_session_cas_merge(session)
             if crisis:
-                logger.error(
-                    "session_persist_cas_exhausted_crisis",
-                    session_id=str(session.session_id),
-                )
+                timeout = CRISIS_SESSION_STORE_TIMEOUT_SECONDS
+            await (save if timeout is None else _within(save, timeout))
+        except BaseException as e:
+            # The lower of the two: ``version`` itself may hold the raise of a concurrent write that broke first.
+            session.version = min(session.version, version)
+            if crisis or not isinstance(e, Exception):
                 raise
-            logger.error(
-                "session_persist_cas_exhausted", session_id=str(session.session_id)
-            )
+            logger.error("session_persist_failed", session_id=str(session.session_id), error_type=type(e).__name__)
+            return False
+        return True
 
     async def start_session(self, user_id: UUID, treatment_plan_id: UUID, context: dict[str, Any]) -> SessionStartResult:
         """Start new therapy session."""
@@ -187,7 +290,7 @@ class TherapyOrchestrator(ServiceBase):
             if self._treatment_planner:
                 plan = self._treatment_planner.create_plan(
                     user_id=user_id,
-                    diagnosis=context.get("diagnosis", "Depression"),
+                    diagnosis=_stated_diagnosis(context),
                     severity=SeverityLevel(context.get("severity", SeverityLevel.MODERATE.value)) if isinstance(context.get("severity"), str) else context.get("severity", SeverityLevel.MODERATE),
                     modality=TherapyModality(context.get("modality", TherapyModality.CBT.value)) if isinstance(context.get("modality"), str) else context.get("modality", TherapyModality.CBT),
                     phq9_score=context.get("phq9_score"),
@@ -229,6 +332,10 @@ class TherapyOrchestrator(ServiceBase):
         user_id: UUID,
         message: str,
         conversation_history: list[dict[str, str]],
+        *,
+        turn_id: UUID | None = None,
+        outbound_headers: Mapping[str, str] | None = None,
+        locale: str | None = None,
     ) -> TherapyMessageResult:
         """
         Process user message in therapy session.
@@ -238,80 +345,122 @@ class TherapyOrchestrator(ServiceBase):
             user_id: User identifier
             message: User message
             conversation_history: Conversation context
+            turn_id: Correlation id of the turn's crisis event; a new one when missing
+            outbound_headers: Headers for calls to other services (not used before WS-15.10)
+            locale: Locale of the user's access token (D-29); None means en-US
 
         Returns:
             TherapyMessageResult with response and state updates
         """
         self._stats["messages_processed"] += 1
         start_time = time.perf_counter()
+        resolved_locale = resolve_locale(locale)
+        # A normal turn answers by ``deadline``, whatever the store, memory and the LLM do. Everything before
+        # the last write ends ``reserve`` earlier (half of the time, when a setting allows under 2 s).
+        time_allowed = self._settings.max_processing_time_ms / 1000
+        deadline = start_time + time_allowed
+        reserve = min(FINAL_PERSIST_RESERVE_SECONDS, time_allowed / 2)
+
+        def time_left() -> float:
+            return deadline - reserve - time.perf_counter()
+
+        # The screen runs before any I/O, and every result carries what it found.
+        screen = screen_therapy_message(message)
+        risk_categories = sorted(screen.categories)
+        is_crisis = screen.level in (RiskLevel.HIGH, RiskLevel.CRITICAL)
+        # The page goes out before the session checks: none of them may lose it.
+        degraded = await self._publish_crisis(user_id, session_id, screen, turn_id or uuid4())
+
+        def failure(error: str, error_code: str) -> TherapyMessageResult:
+            result = TherapyMessageResult.failure(
+                error, error_code, risk_level=screen.level, risk_categories=risk_categories
+            )
+            result.degraded = degraded
+            return result
 
         if not self._session_manager:
-            return TherapyMessageResult.failure("Session manager not initialized", "SESSION_MANAGER_NOT_INITIALIZED")
+            return failure("Session manager not initialized", "SESSION_MANAGER_NOT_INITIALIZED")
 
-        session = await self._load_session(session_id)
+        try:
+            session = await self._load_session(
+                session_id, timeout=CRISIS_SESSION_STORE_TIMEOUT_SECONDS if is_crisis else time_left()
+            )
+        except Exception as e:
+            logger.error("session_store_unavailable", session_id=str(session_id), error_type=type(e).__name__)
+            session = self._session_manager.get_session(session_id)
+            if session is None and not is_crisis:
+                raise
+            degraded.append(SESSION_STORE_UNAVAILABLE)
+            if session is None:
+                # The session may well exist. The crisis reply needs nothing from it.
+                return await self._handle_crisis(session_id, None, screen, degraded, resolved_locale, start_time)
         if not session:
-            return TherapyMessageResult.failure(f"Session {session_id} not found", "SESSION_NOT_FOUND")
+            return failure(f"Session {session_id} not found", "SESSION_NOT_FOUND")
 
         if session.user_id != user_id:
-            return TherapyMessageResult.failure("User ID mismatch for session", "USER_ID_MISMATCH")
+            return failure("User ID mismatch for session", "USER_ID_MISMATCH")
 
         self._session_manager.update_state(session_id, {"messages": {"role": "user", "content": message}})
 
+        self._apply_screen(session, screen)
+        if is_crisis:
+            return await self._handle_crisis(session_id, session, screen, degraded, resolved_locale, start_time)
+        # Store the screened turn now: what follows can end the turn early, or wait while a
+        # concurrent request replaces the cached session, and either would lose the risk.
+        if not await self._persist_session(session, timeout=time_left()):
+            degraded.append(SESSION_PERSIST_FAILED)
+
         # Assemble context from Memory Service if enabled
         enriched_history = conversation_history
-        memory_context = None
         if self._settings.enable_context_assembly and self._context_assembler:
             try:
-                memory_context = await self._context_assembler.assemble(
-                    user_id=user_id,
-                    session_id=session_id,
-                    current_message=message,
-                )
-                enriched_history = await self._context_assembler.enrich_conversation_history(
-                    user_id=user_id,
-                    session_id=session_id,
-                    conversation_history=conversation_history,
-                    current_message=message,
+                enriched_history = await _within(
+                    self._assemble_history(session_id, user_id, message, conversation_history),
+                    timeout=min(self._settings.context_assembly_timeout_ms / 1000, time_left()),
                 )
                 self._stats["context_assembly_success"] += 1
-                logger.debug(
-                    "context_assembled_for_message",
-                    session_id=str(session_id),
-                    total_tokens=memory_context.total_tokens if memory_context else 0,
-                    assembly_time_ms=memory_context.assembly_time_ms if memory_context else 0,
-                )
             except Exception as e:
-                logger.warning("context_assembly_failed", error=str(e), session_id=str(session_id))
+                logger.warning("context_assembly_failed", error_type=type(e).__name__, session_id=str(session_id))
                 self._stats["context_assembly_fallback"] += 1
+                degraded.append(MEMORY_CONTEXT_UNAVAILABLE)
                 # Continue with original conversation history
-
-        safety_result = await self._check_safety(message, session)
-        if safety_result["crisis_detected"]:
-            return await self._handle_crisis(session_id, safety_result)
 
         treatment_plan = self._treatment_plans.get(session.treatment_plan_id)
         if not treatment_plan:
-            return TherapyMessageResult.failure("Treatment plan not found", "TREATMENT_PLAN_NOT_FOUND")
+            return failure("Treatment plan not found", "TREATMENT_PLAN_NOT_FOUND")
 
-        technique_result = await self._select_and_apply_technique(
+        technique_result = await self._select_technique(
             session=session,
             message=message,
             treatment_plan=treatment_plan,
             conversation_history=enriched_history,
         )
 
-        response_text = await self._generate_response(
+        technique = technique_result.get("technique")
+        response_text, llm_degraded, is_checkin = await self._generate_response(
             session=session,
             message=message,
-            technique=technique_result.get("technique"),
+            technique=technique,
             treatment_plan=treatment_plan,
             conversation_history=enriched_history,
+            locale=resolved_locale,
+            time_left=time_left,
         )
+        if llm_degraded:
+            degraded.append(llm_degraded)
+        elif level_rank(screen.level) >= level_rank(RiskLevel.ELEVATED):
+            # D-06: this turn shows resources, and the prompt alone does not make sure of it.
+            response_text = ResponseGenerator.with_resources(response_text, crisis_resources(resolved_locale))
+        if is_checkin:
+            technique = None  # the check-in offers none, so neither the result nor the session may name one
+        if technique:
+            self._stats["techniques_applied"] += 1
+            self._session_manager.update_state(session_id, {"techniques_used": technique})
 
         homework = None
-        if self._settings.enable_homework_assignment and technique_result.get("technique"):
-            if technique_result["technique"].requires_homework and session.current_phase in (SessionPhase.WORKING, SessionPhase.CLOSING):
-                homework = self._create_homework_assignment(technique_result["technique"], session_id)
+        if self._settings.enable_homework_assignment and technique:
+            if technique.requires_homework and session.current_phase in (SessionPhase.WORKING, SessionPhase.CLOSING):
+                homework = self._create_homework_assignment(technique, session_id)
                 if homework:
                     self._session_manager.update_state(session_id, {"homework_assigned": homework})
                     self._stats["homework_assigned"] += 1
@@ -325,19 +474,24 @@ class TherapyOrchestrator(ServiceBase):
 
         # REV-16: durably write-through the turn's accumulated state (messages,
         # techniques, phase, engagement AND any safety_flags/current_risk set by
-        # _check_safety) with CAS-merge. No-op when no durable store is configured.
-        await self._persist_session(session)
+        # _apply_screen) with CAS-merge. No-op when no durable store is configured.
+        stored = await self._persist_session(session, timeout=deadline - time.perf_counter())
+        if not stored and SESSION_PERSIST_FAILED not in degraded:
+            degraded.append(SESSION_PERSIST_FAILED)
 
         processing_time_ms = int((time.perf_counter() - start_time) * 1000)
 
         return TherapyMessageResult(
             response_text=response_text,
             current_phase=session.current_phase if session else SessionPhase.WORKING,
-            technique_applied=technique_result.get("technique"),
+            technique_applied=technique,
             homework_assigned=[homework] if homework else [],
-            safety_alerts=safety_result.get("alerts", []),
-            next_steps=ResponseGenerator.generate_next_steps(session),
+            next_steps=(ResponseGenerator.generate_safety_next_steps() if is_checkin
+                        else ResponseGenerator.generate_next_steps(session)),
             processing_time_ms=processing_time_ms,
+            risk_level=screen.level,
+            risk_categories=risk_categories,
+            degraded=degraded,
         )
 
     async def end_session(self, session_id: UUID, user_id: UUID, generate_summary: bool = True) -> SessionEndResult:
@@ -403,45 +557,103 @@ class TherapyOrchestrator(ServiceBase):
         logger.info("session_end_completed", session_id=str(session_id), duration_minutes=duration_minutes)
         return SessionEndResult(summary=summary, duration_minutes=duration_minutes, recommendations=recommendations)
 
-    async def _check_safety(self, message: str, session: Any) -> dict[str, Any]:
-        """Check message for safety concerns."""
-        if not self._settings.enable_safety_checks:
-            return {"crisis_detected": False, "alerts": []}
-        message_lower = message.lower()
-        alerts = []
-        crisis_detected = False
-        for keyword in self._settings.crisis_keywords:
-            if re.search(rf'\b{re.escape(keyword)}\b', message_lower):
-                alerts.append(f"Crisis keyword detected: {keyword}")
-                crisis_detected = True
-                self._stats["crisis_interventions"] += 1
-        if re.search(r'\bharm\s+(myself|herself|himself|themselves|me)\b', message_lower) or re.search(r'\b(in\s+danger|dangerous\s+to)\b', message_lower):
-            alerts.append("Potential harm language detected")
-            crisis_detected = True
-        if crisis_detected:
-            session.current_risk = RiskLevel.HIGH
-            self._session_manager.update_state(session.session_id, {"current_risk": RiskLevel.HIGH})
-            for alert in alerts:
-                self._session_manager.update_state(session.session_id, {"safety_flags": alert})
-        return {"crisis_detected": crisis_detected, "alerts": alerts, "risk_level": session.current_risk}
+    def _apply_screen(self, session: Any, screen: ScreenResult) -> None:
+        """Record the screen on the session: the risk only goes up, and the flags are category codes."""
+        from ..infrastructure.redis_session_repository import max_risk
+        session.current_risk = max_risk(_known_risk(session.current_risk), screen.level)
+        for category in sorted(screen.categories):
+            self._session_manager.update_state(session.session_id, {"safety_flags": category})
 
-    async def _handle_crisis(self, session_id: UUID, safety_result: dict[str, Any]) -> TherapyMessageResult:
-        """Handle crisis situation."""
-        logger.warning("crisis_intervention_triggered", session_id=str(session_id), alerts=safety_result["alerts"])
-        self._session_manager.transition_phase(session_id, SessionPhase.CLOSING, trigger="crisis_protocol")
-        # REV-16: durably persist the crisis escalation (safety_flags + current_risk
-        # set by _check_safety, plus the CLOSING transition) with CAS-merge so a
-        # concurrent write can never clobber it. P2-9: crisis=True makes a CAS
-        # exhaustion fail loud (propagate) so the escalation is never silently lost.
-        await self._persist_session(
-            self._session_manager.get_session(session_id), crisis=True
+    async def _assemble_history(
+        self,
+        session_id: UUID,
+        user_id: UUID,
+        message: str,
+        conversation_history: list[dict[str, str]],
+    ) -> list[dict[str, str]]:
+        """Fetch the memory context and return the history enriched with it (the caller bounds the time)."""
+        memory_context = await self._context_assembler.assemble(
+            user_id=user_id,
+            session_id=session_id,
+            current_message=message,
         )
+        enriched_history = await self._context_assembler.enrich_conversation_history(
+            user_id=user_id,
+            session_id=session_id,
+            conversation_history=conversation_history,
+            current_message=message,
+        )
+        logger.debug(
+            "context_assembled_for_message",
+            session_id=str(session_id),
+            total_tokens=memory_context.total_tokens if memory_context else 0,
+            assembly_time_ms=memory_context.assembly_time_ms if memory_context else 0,
+        )
+        return enriched_history
+
+    async def _publish_crisis(
+        self, user_id: UUID, session_id: UUID, screen: ScreenResult, turn_id: UUID
+    ) -> list[str]:
+        """Count the detection and page a clinician at HIGH or above. Returns degraded reasons; never raises."""
+        rank = level_rank(screen.level)
+        if rank >= level_rank(RiskLevel.ELEVATED):
+            CRISIS_DETECTED.labels(source="therapy", level=screen.level.value).inc()
+        if rank < level_rank(RiskLevel.HIGH):
+            return []  # D-06: ELEVATED pages no one
+        logger.warning("therapy_crisis_detected", session_id=str(session_id), level=screen.level.value,
+                       category_count=len(screen.categories))
+        if self._crisis_publisher is None:
+            logger.warning("therapy_crisis_event_unpublished", session_id=str(session_id))
+            return [CRISIS_EVENT_UNPUBLISHED]
+        try:
+            event = build_crisis_detected_event(
+                user_id=user_id, session_id=session_id, level=screen.level, categories=screen.categories,
+                turn_id=turn_id,
+            )
+        except Exception as e:
+            record_publish_failure(SERVICE_NAME)
+            log_lost_crisis_event(type(e).__name__, user_id=user_id, session_id=session_id, turn_id=turn_id)
+            return [CRISIS_EVENT_PUBLISH_FAILED]
+        if await publish_crisis_event(self._crisis_publisher, event):
+            return []
+        return [CRISIS_EVENT_PUBLISH_FAILED]
+
+    async def _handle_crisis(
+        self, session_id: UUID, session: Any, screen: ScreenResult, degraded: list[str], locale: str,
+        start_time: float,
+    ) -> TherapyMessageResult:
+        """Answer a crisis with the resources of ``locale``, whatever the session store does.
+
+        ``session`` is None when the store could not be read and nothing was cached.
+        """
+        alerts = sorted(screen.categories)
+        self._stats["crisis_interventions"] += 1
+        logger.warning("crisis_intervention_triggered", session_id=str(session_id), alerts=alerts)
+        if session is not None:
+            self._session_manager.transition_phase(session_id, SessionPhase.CLOSING, trigger="crisis_protocol")
+            # REV-16: durably persist the crisis escalation (safety_flags + current_risk
+            # set by _apply_screen, plus the CLOSING transition) with CAS-merge so a
+            # concurrent write can never clobber it. A failure must not cost the user the reply:
+            # the crisis event is the durable record, and the next turn stores the session again.
+            try:
+                await self._persist_session(session, crisis=True)
+            except Exception as e:
+                logger.critical("session_persist_failed", session_id=str(session_id), error_type=type(e).__name__)
+                degraded.append(SESSION_PERSIST_FAILED)
         return TherapyMessageResult(
-            response_text=ResponseGenerator.generate_crisis_response(safety_result["alerts"]),
-            current_phase=SessionPhase.CLOSING, technique_applied=None, safety_alerts=safety_result["alerts"],
+            response_text=ResponseGenerator.generate_crisis_response(crisis_resources(locale)),
+            current_phase=session.current_phase if session is not None else SessionPhase.CLOSING,
+            technique_applied=None, safety_alerts=alerts,
             next_steps=["Contact crisis services", "Ensure immediate safety", "Consider emergency services"],
-            processing_time_ms=50,
+            processing_time_ms=int((time.perf_counter() - start_time) * 1000),
+            risk_level=screen.level, risk_categories=list(alerts), degraded=degraded,
         )
+
+    def _is_at_risk(self, session: Any) -> bool:
+        """True when the session stands at ELEVATED or above. Reads the cached session as well: another request
+        may have replaced it, with a higher risk, while this turn waited."""
+        cached = self._session_manager.get_session(session.session_id) or session
+        return any(level_rank(_known_risk(s.current_risk)) >= level_rank(RiskLevel.ELEVATED) for s in (session, cached))
 
     async def _generate_response(
         self,
@@ -450,26 +662,31 @@ class TherapyOrchestrator(ServiceBase):
         technique: TechniqueDTO | None,
         treatment_plan: TreatmentPlanDTO,
         conversation_history: list[dict[str, str]],
-    ) -> str:
+        locale: str,
+        time_left: Callable[[], float],
+    ) -> tuple[str, str | None, bool]:
         """
         Generate therapeutic response using LLM with fallback to templates.
 
-        Uses Portkey AI Gateway for resilient LLM access with automatic fallbacks.
-        Falls back to template-based generation if LLM is unavailable.
+        Returns the reply and None, or a fallback and the degraded reason; then whether the reply is the
+        safety check-in. The LLM gets the ``time_left()`` of the turn. The fallback of a session at ELEVATED
+        or above is that check-in with the resources of ``locale``, never a phase template (MVP-098).
         """
-        if self._llm_client and self._llm_client.is_available:
-            try:
-                from ..infrastructure import get_therapy_prompt
-                system_prompt = get_therapy_prompt(
-                    treatment_plan.primary_modality.value,
-                    is_crisis=session.current_risk in [RiskLevel.HIGH, RiskLevel.CRITICAL],
-                )
-                context = None
-                if technique:
-                    context = f"Current Technique: {technique.name}\n{technique.description}"
-                session_phase_str = session.current_phase.value if hasattr(session.current_phase, "value") else str(session.current_phase)
-                context = f"{context}\n\nSession Phase: {session_phase_str}" if context else f"Session Phase: {session_phase_str}"
-                response = await self._llm_client.generate(
+        error_type = None
+        try:
+            if self._llm_client is None or not self._llm_client.is_available:
+                raise LLMUnavailableError("not_configured", SERVICE_NAME)
+            from ..infrastructure import get_therapy_prompt
+            system_prompt = get_therapy_prompt(
+                treatment_plan.primary_modality.value, is_crisis=self._is_at_risk(session)
+            )
+            context = None
+            if technique:
+                context = f"Current Technique: {technique.name}\n{technique.description}"
+            session_phase_str = session.current_phase.value if hasattr(session.current_phase, "value") else str(session.current_phase)
+            context = f"{context}\n\nSession Phase: {session_phase_str}" if context else f"Session Phase: {session_phase_str}"
+            response = await _within(
+                self._llm_client.generate(
                     system_prompt=system_prompt,
                     user_message=message,
                     conversation_history=conversation_history,
@@ -481,25 +698,42 @@ class TherapyOrchestrator(ServiceBase):
                         "modality": treatment_plan.primary_modality.value,
                         "session_number": session.session_number,
                     },
-                )
-                if response:
-                    self._stats["llm_responses"] += 1
-                    logger.debug("llm_response_generated", session_id=str(session.session_id))
-                    return response
-            except Exception as e:
-                logger.warning("llm_generation_failed_using_fallback", error=str(e))
-                self._stats["llm_fallbacks"] += 1
-        return ResponseGenerator.generate_therapeutic_response(
-            session=session,
-            message=message,
-            technique=technique,
-            conversation_history=conversation_history,
-        )
+                ),
+                timeout=time_left(),
+            )
+            if response and response.strip():
+                self._stats["llm_responses"] += 1
+                logger.debug("llm_response_generated", session_id=str(session.session_id))
+                return response, None, False
+            reason = "empty"
+        except LLMUnavailableError as e:
+            error_type = type(e).__name__
+            reason = {"timeout": "timeout", "empty_response": "empty"}.get(e.reason, "unavailable")
+        except TimeoutError as e:
+            error_type, reason = type(e).__name__, "timeout"
+        except Exception as e:
+            error_type, reason = type(e).__name__, "unavailable"
 
-    async def _select_and_apply_technique(
+        # The type only: an error can quote the message.
+        logger.warning("llm_generation_failed_using_fallback", reason=reason, error_type=error_type)
+        self._stats["llm_fallbacks"] += 1
+        LLM_FALLBACK.labels(service=SERVICE_NAME, reason=reason).inc()
+        is_checkin = self._is_at_risk(session)
+        if is_checkin:
+            text = ResponseGenerator.generate_safety_checkin_response(crisis_resources(locale))
+        else:
+            text = ResponseGenerator.generate_therapeutic_response(
+                session=session,
+                message=message,
+                technique=technique,
+                conversation_history=conversation_history,
+            )
+        return text, LLM_TIMEOUT if reason == "timeout" else LLM_UNAVAILABLE, is_checkin
+
+    async def _select_technique(
         self, session: Any, message: str, treatment_plan: TreatmentPlanDTO, conversation_history: list[dict[str, str]]
     ) -> dict[str, Any]:
-        """Select and apply appropriate technique."""
+        """Select the technique that fits the turn. The caller records it once the reply offers it."""
         if not self._technique_selector:
             return {"technique": None, "reasoning": "Technique selector not available"}
         if session.current_phase not in [SessionPhase.WORKING, SessionPhase.CLOSING]:
@@ -510,9 +744,6 @@ class TherapyOrchestrator(ServiceBase):
             modality=treatment_plan.primary_modality, session_phase=session.current_phase, user_context=user_context,
             treatment_plan={"current_phase": treatment_plan.current_phase, "skills_acquired": treatment_plan.skills_acquired},
         )
-        if selection["selected"]:
-            self._stats["techniques_applied"] += 1
-            self._session_manager.update_state(session.session_id, {"techniques_used": selection["selected"]})
         return {"technique": selection["selected"], "alternatives": selection["alternatives"], "reasoning": selection["reasoning"]}
 
     def _maybe_transition_phase(self, session_id: UUID, session: Any) -> None:
@@ -609,7 +840,7 @@ class TherapyOrchestrator(ServiceBase):
         return TreatmentPlanDTO(
             plan_id=plan_id,
             user_id=user_id,
-            primary_diagnosis=context.get("diagnosis", "Depression"),
+            primary_diagnosis=_stated_diagnosis(context),
             severity=SeverityLevel.MODERATE,
             primary_modality=TherapyModality.CBT,
             adjunct_modalities=[TherapyModality.MINDFULNESS],

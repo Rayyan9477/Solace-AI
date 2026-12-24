@@ -1,6 +1,7 @@
 """WS-16.F1: the diagnosis crisis event carries risk category codes only, and never the user's words.
 
-HIGH and CRITICAL page the on-call clinician. A flag with no category code is still published (with a WARNING).
+HIGH and CRITICAL page the on-call clinician. A crisis with no category code is still published. The service builds the
+event itself (WS-16.5); the safety flag of the dispatcher never leaves the process.
 Messages are synthetic; crisis phrases come from the shared phrase set and are never written here.
 """
 from __future__ import annotations
@@ -18,11 +19,14 @@ from services.diagnosis_service.src.domain.symptom_extractor import (
     ExtractionResult, SymptomExtractor, SymptomExtractorSettings,
 )
 from services.diagnosis_service.src.events import (
-    EventDispatcher, EventFactory, SafetyFlagRaisedEvent, SymptomExtractedEvent, to_kafka_event,
+    EventDispatcher, EventFactory, SafetyFlagRaisedEvent, SymptomExtractedEvent, build_crisis_detected_event,
+    to_kafka_event,
 )
 from services.diagnosis_service.src.schemas import DiagnosisPhase, SeverityLevel, SymptomDTO, SymptomType
+from services.diagnosis_service.tests.runtime_fakes import CapturingPublisher
 from solace_clinical import CATEGORIES
 from solace_clinical.phrases import load_phrase_set
+from solace_common.enums import CrisisLevel
 from solace_events.schemas import EVENT_REGISTRY
 from solace_testing.contracts import load_event_contracts, verify_event_producer
 
@@ -33,32 +37,34 @@ SERVICE_FLAGS = {"suicidal_ideation": "suicidal_ideation", "self_harm": "self_ha
                  "harm_to_others": "homicidal_ideation"}
 
 
-def _flag(flag_type: str = "suicidal_ideation", severity: str = "high", action: str = "") -> SafetyFlagRaisedEvent:
-    return SafetyFlagRaisedEvent(user_id=uuid4(), session_id=uuid4(), flag_type=flag_type, severity=severity,
-                                 recommended_action=action)
+def _event(*categories: str, level: CrisisLevel = CrisisLevel.HIGH, layer: int = 1):
+    return build_crisis_detected_event(user_id=uuid4(), session_id=uuid4(), level=level, categories=categories,
+                                       turn_id=uuid4(), detection_layer=layer)
 
 
 class _StubExtractor:
     """Returns the given flags and one symptom that quotes the message, as the real extractor does."""
 
-    def __init__(self, *flags: str) -> None:
-        self._flags = list(flags)
+    def __init__(self, *flags: str, level: CrisisLevel | None = None) -> None:
+        self._flags, self._level = list(flags), level
 
     async def extract(self, message, conversation_history, existing_symptoms) -> ExtractionResult:
         symptom = SymptomDTO(symptom_id=uuid4(), name="anxiety", description="synthetic",
                              symptom_type=SymptomType.EMOTIONAL, severity=SeverityLevel.MILD, extracted_from=message)
-        return ExtractionResult(symptoms=[symptom], risk_indicators=list(self._flags))
+        return ExtractionResult(symptoms=[symptom], risk_indicators=list(self._flags), risk_level=self._level)
 
 
-async def _assess(extractor, message: str) -> tuple[EventDispatcher, list, list]:
-    """One turn through the real service; returns the dispatcher, the dispatched events and the log lines."""
-    dispatcher, seen = EventDispatcher(), []
+async def _assess(extractor, message: str) -> tuple[EventDispatcher, list, list, list]:
+    """One turn through the real service; returns the dispatcher, the dispatched events, the published events and the
+    log lines."""
+    dispatcher, seen, publisher = EventDispatcher(), [], CapturingPublisher()
 
     async def _capture(event) -> None:
         seen.append(event)
 
     dispatcher.subscribe_all(_capture)
-    service = DiagnosisService(symptom_extractor=extractor, event_dispatcher=dispatcher)
+    service = DiagnosisService(symptom_extractor=extractor, event_dispatcher=dispatcher,
+                               event_publisher=publisher.publish)
     await service.initialize()
     user_id = uuid4()
     session_id = (await service.start_session(user_id, "assessment", {}, None)).session_id
@@ -66,7 +72,7 @@ async def _assess(extractor, message: str) -> tuple[EventDispatcher, list, list]
         await service.assess(user_id=user_id, session_id=session_id, message=message, conversation_history=[],
                              existing_symptoms=[], current_phase=DiagnosisPhase.RAPPORT, current_differential=None,
                              user_context={})
-    return dispatcher, seen, logs
+    return dispatcher, seen, publisher.events, logs
 
 
 def _raised(events: list) -> list[SafetyFlagRaisedEvent]:
@@ -77,58 +83,56 @@ def _raised(events: list) -> list[SafetyFlagRaisedEvent]:
 
 
 @pytest.mark.parametrize("code", sorted(CATEGORIES))
-def test_a_category_flag_is_the_only_indicator(code: str) -> None:
+def test_a_category_is_the_only_indicator(code: str) -> None:
     with capture_logs() as logs:
-        kafka_event = to_kafka_event(_flag(code))
+        kafka_event = _event(code)
     assert kafka_event.trigger_indicators == [code]
     assert [e for e in logs if e["log_level"] == "warning"] == []
 
 
-def test_harm_to_others_maps_to_its_category_code() -> None:
-    assert to_kafka_event(_flag("harm_to_others")).trigger_indicators == ["homicidal_ideation"]
+@pytest.mark.asyncio
+async def test_harm_to_others_maps_to_its_category_code() -> None:
+    _, _, (kafka_event,), _ = await _assess(_StubExtractor("harm_to_others"), MESSAGE)
+    assert kafka_event.trigger_indicators == ["homicidal_ideation"]
 
 
-def test_an_unknown_flag_is_still_published_with_a_warning() -> None:
-    event = _flag("psychotic_features", "critical")
-    with capture_logs() as logs:
-        kafka_event = to_kafka_event(event)
-    assert kafka_event is not None
+def test_a_crisis_without_a_category_code_is_still_published() -> None:
+    kafka_event = _event("psychotic_features", level=CrisisLevel.CRITICAL)
     assert kafka_event.crisis_level == "CRITICAL"
-    assert kafka_event.trigger_indicators == []
+    assert kafka_event.trigger_indicators == ["imminent_danger"]
     assert kafka_event.escalation_action == "page_on_call"
     assert kafka_event.requires_human_review is True
-    assert logs == [{"event": "safety_flag_without_category_code", "flag_type": "psychotic_features",
-                     "log_level": "warning"}]
 
 
-def test_a_flag_that_is_not_code_shaped_is_published_but_not_logged() -> None:
+def test_a_category_that_is_not_code_shaped_is_dropped_and_not_logged() -> None:
     with capture_logs() as logs:
-        kafka_event = to_kafka_event(_flag(MESSAGE))
+        kafka_event = _event(MESSAGE)
     assert kafka_event.escalation_action == "page_on_call"
-    assert [e["log_level"] for e in logs] == ["warning"]
     assert MARKER not in json.dumps([kafka_event.to_dict(), logs], default=str)
 
 
 # --- 2. HIGH and CRITICAL page; lower levels do not ---------------------------------------------------------
 
 
-@pytest.mark.parametrize(("severity", "level"), [("high", "HIGH"), ("severe", "HIGH"), ("critical", "CRITICAL"),
-                                                 ("HIGH", "HIGH")])
-@pytest.mark.parametrize("action", ["", "Immediate clinical review", "review"])
-def test_high_and_critical_page_on_call(severity: str, level: str, action: str) -> None:
-    kafka_event = to_kafka_event(_flag(severity=severity, action=action))
+@pytest.mark.parametrize("level", [CrisisLevel.HIGH, CrisisLevel.CRITICAL])
+@pytest.mark.parametrize("layer", [1, 3])
+def test_high_and_critical_page_on_call(level: CrisisLevel, layer: int) -> None:
+    kafka_event = _event("suicidal_ideation", level=level, layer=layer)
     assert kafka_event.crisis_level == level
     assert kafka_event.escalation_action == "page_on_call"
     assert kafka_event.requires_human_review is True
 
 
-@pytest.mark.parametrize(("severity", "level"), [("low", "LOW"), ("moderate", "ELEVATED"), ("other", "ELEVATED")])
-@pytest.mark.parametrize(("action", "expected"), [("", "review"), ("monitor", "monitor")])
-def test_lower_levels_keep_their_action_and_page_nobody(severity, level, action, expected) -> None:
-    kafka_event = to_kafka_event(_flag(severity=severity, action=action))
-    assert kafka_event.crisis_level == level
-    assert kafka_event.escalation_action == expected
-    assert kafka_event.requires_human_review is False
+@pytest.mark.parametrize("level", [CrisisLevel.NONE, CrisisLevel.LOW, CrisisLevel.ELEVATED])
+def test_lower_levels_page_nobody(level: CrisisLevel) -> None:
+    with pytest.raises(ValueError):
+        _event("suicidal_ideation", level=level)
+
+
+@pytest.mark.parametrize("level", list(CrisisLevel))
+def test_no_safety_flag_leaves_the_process(level: CrisisLevel) -> None:
+    assert to_kafka_event(EventFactory.safety_flag_raised(
+        uuid4(), uuid4(), level.value, ("suicidal_ideation",), 1, uuid4())) is None
 
 
 # --- 3. no user text on the event, in the log or on the wire ------------------------------------------------
@@ -136,16 +140,17 @@ def test_lower_levels_keep_their_action_and_page_nobody(severity, level, action,
 
 def test_the_safety_flag_event_has_no_field_for_user_text() -> None:
     assert "trigger_text" not in {f.name for f in dataclasses.fields(SafetyFlagRaisedEvent)}
-    event = EventFactory.safety_flag_raised(uuid4(), uuid4(), "self_harm", "high", "review")
-    assert (event.flag_type, event.severity, event.recommended_action) == ("self_harm", "high", "review")
+    turn_id = uuid4()
+    event = EventFactory.safety_flag_raised(uuid4(), uuid4(), "HIGH", ("self_harm",), 1, turn_id)
+    assert (event.level, event.categories, event.detection_layer, event.correlation_id) == (
+        "HIGH", ("self_harm",), 1, turn_id)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("flag", "code"), sorted(SERVICE_FLAGS.items()))
 async def test_a_crisis_turn_leaks_no_user_text(flag: str, code: str) -> None:
-    dispatcher, seen, logs = await _assess(_StubExtractor(flag), MESSAGE)
+    dispatcher, seen, (kafka_event,), logs = await _assess(_StubExtractor(flag), MESSAGE)
     (event,) = _raised(seen)
-    kafka_event = to_kafka_event(event)
     assert kafka_event.crisis_level == "HIGH"
     assert kafka_event.trigger_indicators == [code]
     assert MARKER not in repr(event)
@@ -160,8 +165,7 @@ async def test_a_crisis_turn_leaks_no_user_text(flag: str, code: str) -> None:
 async def test_a_real_extraction_of_a_shared_phrase_leaks_no_user_text() -> None:
     extractor = SymptomExtractor(SymptomExtractorSettings())
     phrase = next(p.text for p in load_phrase_set().positive if "self_harm" in extractor._detect_risk_indicators(p.text))
-    dispatcher, seen, logs = await _assess(extractor, f"{phrase} {MARKER}")
-    kafka_events = [to_kafka_event(e) for e in _raised(seen)]
+    dispatcher, seen, kafka_events, logs = await _assess(extractor, f"{phrase} {MARKER}")
     assert "self_harm" in [code for e in kafka_events for code in e.trigger_indicators]
     exposed = repr(_raised(seen)) + repr(dispatcher.get_event_log()) + json.dumps(
         [logs, [e.to_dict() for e in kafka_events]], default=str)
@@ -189,10 +193,12 @@ async def test_the_event_log_drops_the_quote_but_handlers_keep_the_event() -> No
 
 
 @pytest.mark.parametrize("flag", sorted(SERVICE_FLAGS))
-@pytest.mark.parametrize("severity", ["high", "critical"])
-def test_the_kafka_event_satisfies_the_notification_contract(flag: str, severity: str) -> None:
+@pytest.mark.parametrize("level", [CrisisLevel.HIGH, CrisisLevel.CRITICAL])
+@pytest.mark.asyncio
+async def test_the_kafka_event_satisfies_the_notification_contract(flag: str, level: CrisisLevel) -> None:
     (contract,) = load_event_contracts(EVENT_CONTRACTS / "diagnosis__notification")
-    kafka_event = to_kafka_event(_flag(flag, severity, "Immediate clinical review"))
+    _, _, (kafka_event,), _ = await _assess(_StubExtractor(flag, level=level), MESSAGE)
+    assert kafka_event.crisis_level == level
     assert verify_event_producer(contract, kafka_event) == []
     parsed = EVENT_REGISTRY[contract.event_type].model_validate(json.loads(json.dumps(kafka_event.to_dict())))
     assert parsed.to_dict() == kafka_event.to_dict()

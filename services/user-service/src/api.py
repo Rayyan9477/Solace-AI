@@ -228,7 +228,7 @@ async def complete_account_setup(
         )
 
     result = await user_service.complete_account_setup(
-        request_data.token, password_service.hash_password(request_data.new_password),
+        request_data.token, await password_service.hash_password_async(request_data.new_password),
     )
     if not result.success:
         raise HTTPException(

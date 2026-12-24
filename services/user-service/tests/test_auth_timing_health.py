@@ -35,6 +35,12 @@ class _RecordingPasswordService:
         self.verify_calls = 0
         self.hash_calls = 0
 
+    async def hash_password_async(self, password: str) -> str:
+        return self.hash_password(password)
+
+    async def verify_password_async(self, password: str, hashed: str):
+        return self.verify_password(password, hashed)
+
     def hash_password(self, password: str) -> str:
         self.hash_calls += 1
         return "$dummy$hash"

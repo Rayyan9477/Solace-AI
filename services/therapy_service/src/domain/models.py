@@ -72,14 +72,27 @@ class TherapyMessageResult:
     safety_alerts: list[str] = field(default_factory=list)
     next_steps: list[str] = field(default_factory=list)
     processing_time_ms: int = 0
+    # This message's own screen: its level and category codes (solace_clinical.CATEGORIES).
+    risk_level: RiskLevel = RiskLevel.NONE
+    risk_categories: list[str] = field(default_factory=list)
+    # Reason codes of what this reply had to do without.
+    degraded: list[str] = field(default_factory=list)
     success: bool = True
     error: str | None = None
     error_code: str | None = None
 
     @classmethod
-    def failure(cls, error: str, error_code: str = "MESSAGE_PROCESSING_ERROR") -> TherapyMessageResult:
-        """Create a failure result."""
-        return cls(success=False, error=error, error_code=error_code)
+    def failure(
+        cls,
+        error: str,
+        error_code: str = "MESSAGE_PROCESSING_ERROR",
+        *,
+        risk_level: RiskLevel = RiskLevel.NONE,
+        risk_categories: list[str] | None = None,
+    ) -> TherapyMessageResult:
+        """Create a failure result. It still carries the risk that the message was screened at."""
+        return cls(success=False, error=error, error_code=error_code,
+                   risk_level=risk_level, risk_categories=risk_categories or [])
 
 
 @dataclass

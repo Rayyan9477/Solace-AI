@@ -22,5 +22,10 @@ os.environ.setdefault("SECURITY_JWT_SECRET", _test_secret)
 os.environ.setdefault("FERNET_TOKEN_KEY", Fernet.generate_key().decode())
 os.environ.setdefault("FERNET_FIELD_KEY", Fernet.generate_key().decode())
 
+# The PHI codec's keys (MVP-218): synthetic, test-only values. WS-08's real-infra conftest mirrors them.
+os.environ.setdefault("ENCRYPTION_MASTER_KEY", "ab" * 32)
+os.environ.setdefault("ENCRYPTION_SEARCH_HASH_SALT", "synthetic-search-salt-for-tests-only")
+os.environ.setdefault("ENCRYPTION_KEY_ID", "test-k1")
+
 # A closed local port: suite runs never wait on DNS for notification-service (MVP-035).
 os.environ.setdefault("SERVICE_NOTIFICATION_SERVICE_URL", "http://127.0.0.1:9")

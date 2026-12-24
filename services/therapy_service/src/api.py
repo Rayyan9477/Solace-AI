@@ -4,7 +4,7 @@ Provides endpoints for evidence-based therapeutic interventions with CBT/DBT/ACT
 """
 from __future__ import annotations
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 import structlog
 
@@ -41,6 +41,16 @@ def get_therapy_orchestrator(request: Request) -> TherapyOrchestrator:
             detail="Therapy orchestrator not initialized"
         )
     return request.app.state.therapy_orchestrator
+
+
+def _turn_id(request: Request) -> UUID:
+    """The turn id of the runtime middleware (also in the logs), else the ``X-Turn-ID`` header, else a new one."""
+    for value in (getattr(request.state, "turn_id", None), request.headers.get("X-Turn-ID")):
+        try:
+            return UUID(str(value))
+        except ValueError:
+            continue
+    return uuid4()
 
 
 @router.post("/sessions/start", response_model=SessionStartResponse, status_code=status.HTTP_201_CREATED)
@@ -105,6 +115,7 @@ async def start_session(
 async def process_message(
     session_id: UUID,
     request: MessageRequest,
+    http_request: Request,
     current_user: AuthenticatedUser = Depends(get_current_user),
     orchestrator: TherapyOrchestrator = Depends(get_therapy_orchestrator),
 ) -> TherapyResponse:
@@ -139,6 +150,7 @@ async def process_message(
             user_id=request.user_id,
             message=request.message,
             conversation_history=request.conversation_history,
+            turn_id=_turn_id(http_request),
         )
 
         if result.safety_alerts:
@@ -166,6 +178,9 @@ async def process_message(
             safety_alerts=result.safety_alerts,
             next_steps=result.next_steps,
             processing_time_ms=result.processing_time_ms,
+            risk_level=result.risk_level,
+            risk_categories=result.risk_categories,
+            degraded=result.degraded,
         )
 
     except ValueError as e:

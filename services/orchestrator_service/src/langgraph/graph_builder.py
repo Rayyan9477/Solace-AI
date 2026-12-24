@@ -4,8 +4,8 @@ Constructs the multi-agent state graph with nodes, edges, and checkpointing.
 """
 from __future__ import annotations
 import asyncio
-from collections.abc import Iterable, Iterator
-from contextlib import asynccontextmanager, contextmanager
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -20,12 +20,14 @@ from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.memory import MemorySaver as InMemorySaver
 from solace_clinical import CATEGORIES, crisis_resource_set, crisis_resources, resolve_locale
 from solace_common.enums import CrisisLevel
-from solace_common.request_context import acting_as_user
+from solace_common.request_context import acting_as_user, get_current_user_id
 from solace_events.schemas import CrisisDetectedEvent
 from solace_events.service_plane import ServiceEventPlane
+from solace_infrastructure.postgres import DatabaseConfigError, PostgresSettings
 from solace_infrastructure.runtime import StartupDependencyError
 from solace_infrastructure.runtime.http import spec_is_strict
 from solace_infrastructure.runtime.metrics import CRISIS_DETECTED
+from solace_security.production_guards import is_strict_environment
 
 from ..config import ServiceEndpoints
 from ..events import (
@@ -39,6 +41,14 @@ from ..response.safety_copy import (
     crisis_reply_text,
     harmful_reply_replacement,
     with_safety_footer,
+)
+from .checkpointer import (
+    CheckpointAccessError,
+    CheckpointerHandle,
+    CheckpointJanitor,
+    build_conninfo,
+    create_checkpointer,
+    has_thread,
 )
 from .crisis_screen import (
     LOCAL_DETECTION_LAYER,
@@ -404,11 +414,14 @@ def _reporting_flags(node: Callable[..., Any]) -> Callable[..., Any]:
 
 
 class TurnSettings(BaseSettings):
-    """How long a turn may take (D-22)."""
+    """How long a turn may take (D-22), and how long a thread is kept (D-24)."""
     turn_timeout_seconds: float = Field(default=20.0, gt=0)
     safety_check_timeout_seconds: float = Field(default=2.0, gt=0)
     # From the entry of the turn to its reply, for a HIGH or CRITICAL message.
     crisis_response_budget_seconds: float = Field(default=2.8, gt=0)
+    # An idle thread is deleted after this.
+    checkpoint_ttl_days: int = Field(default=30, ge=1)
+    checkpoint_janitor_interval_seconds: int = Field(default=3600, ge=1)
     model_config = SettingsConfigDict(env_prefix="ORCHESTRATOR_", env_file=".env", extra="ignore")
 
 
@@ -602,6 +615,14 @@ def _contributing_agents(results: Any) -> list[str]:
     return sorted(agents - {None})
 
 
+def _same_user(owner: Any, caller: str) -> bool:
+    """Two spellings of one UUID are one user."""
+    try:
+        return UUID(str(owner)) == UUID(caller)
+    except ValueError:
+        return str(owner) == caller
+
+
 @dataclass
 class _ThreadLock:
     """A thread's lock and the number of turns that hold it or wait for it."""
@@ -633,7 +654,7 @@ class OrchestratorGraphBuilder:
             safety_client: Checks every message; closed by its owner. Without it only the local screen runs at
                 ingress, and the safety agent makes its own client
             turn_settings: The time limits of a turn
-            checkpointer: Used instead of the one that ``settings`` would give
+            checkpointer: Used instead of the one that ``settings`` would give; staging and production need it
             clock: The time of day, UTC
             publish_retrier: Retries failed publishes; made from ``event_plane`` when omitted, and not started
         """
@@ -667,11 +688,13 @@ class OrchestratorGraphBuilder:
         """
         Build and compile the graph on the service runtime (IF-01).
 
-        At shutdown the retry task ends first; then the pages that still wait get their last attempt, before the
-        event plane stops, and the crisis watches that are being stored get a moment.
+        At shutdown the janitor and the retry task end first; then the pages that still wait get their last attempt,
+        before the event plane stops, and the crisis watches that are being stored get a moment. The checkpoint pool
+        closes after them.
 
         Raises:
-            StartupDependencyError: In staging and production, when there is no event plane to page a clinician with.
+            StartupDependencyError: In staging and production, when there is no event plane to page a clinician with,
+                or no durable, encrypted checkpointer.
             LexiconError: The crisis lexicon is broken.
         """
         plane = runtime.event_plane
@@ -679,12 +702,18 @@ class OrchestratorGraphBuilder:
             if spec_is_strict(runtime.spec):
                 raise StartupDependencyError("event_plane", "the orchestrator cannot page a clinician without it")
             logger.warning("orchestrator_without_event_plane", effect="a crisis pages nobody")
-        turn_settings = TurnSettings()
+        settings, turn_settings = settings or GraphBuilderSettings(), TurnSettings()
+        checkpoints = await cls._open_checkpointer(runtime, settings)
+        if checkpoints is not None:
+            runtime.register_shutdown("checkpointer", checkpoints.aclose)
         client = SafetyCheckClient(
             ServiceEndpoints().safety_service_url, timeout_seconds=turn_settings.safety_check_timeout_seconds
         )
         runtime.register_shutdown("safety_check_client", client.aclose)
-        builder = cls(settings, event_plane=plane, safety_client=client, turn_settings=turn_settings)
+        builder = cls(
+            settings, event_plane=plane, safety_client=client, turn_settings=turn_settings,
+            checkpointer=checkpoints.saver if checkpoints is not None else None,
+        )
         builder.compile()
         runtime.register_shutdown("crisis_watch_flush", builder._finish_watches)
         if builder.publish_retrier is not None:
@@ -693,7 +722,39 @@ class OrchestratorGraphBuilder:
             runtime.register_background_task(
                 "crisis_publish_retry", asyncio.create_task(builder.publish_retrier.run())
             )
+        if checkpoints is not None and checkpoints.durable:
+            janitor = CheckpointJanitor(
+                checkpoints.pool, ttl_days=turn_settings.checkpoint_ttl_days, thread_lock=builder._free_thread_lock
+            )
+            runtime.register_background_task("checkpoint_janitor", asyncio.create_task(
+                janitor.run(interval_seconds=turn_settings.checkpoint_janitor_interval_seconds)
+            ))
         return builder
+
+    @staticmethod
+    async def _open_checkpointer(runtime: ServiceRuntime, settings: GraphBuilderSettings) -> CheckpointerHandle | None:
+        """The service's checkpointer; None when ``settings`` switch it off, which a strict environment refuses."""
+        strict = spec_is_strict(runtime.spec)
+        if not settings.enable_checkpointing:
+            if strict:
+                raise StartupDependencyError(
+                    "checkpointer", "ORCHESTRATOR_GRAPH_ENABLE_CHECKPOINTING is off: a crisis watch would be lost"
+                )
+            return None
+        conninfo = None
+        if runtime.spec.uses_postgres and runtime.pg_pool is not None:
+            try:
+                conninfo = build_conninfo(PostgresSettings(), environment=runtime.spec.environment)
+            except (ValueError, DatabaseConfigError) as e:  # a pydantic error quotes the values
+                failure = type(e).__name__
+                if strict:
+                    raise StartupDependencyError(
+                        "checkpointer", f"the POSTGRES_* settings are not usable ({failure})"
+                    ) from None
+                logger.warning("orchestrator_checkpoint_settings_unusable", error_type=failure)
+        return await create_checkpointer(
+            environment=runtime.spec.environment, conninfo=conninfo, codec=runtime.phi_codec
+        )
 
     @property
     def publish_retrier(self) -> CrisisPublishRetrier | None:
@@ -701,16 +762,15 @@ class OrchestratorGraphBuilder:
         return self._publish_retrier
 
     def _create_checkpointer(self) -> Any:
-        """Create appropriate checkpointer based on configuration."""
-        if not self._settings.enable_checkpointing:
-            return None
-        import os
-        if os.environ.get("ENVIRONMENT", "development").lower() == "production":
-            logger.warning(
-                "in_memory_checkpointer_in_production",
-                msg="InMemorySaver loses state on restart. Pass a durable checkpointer.",
-            )
-        return InMemorySaver()
+        """
+        The checkpointer of a builder that was given none: in memory, or None when it is switched off.
+
+        Raises:
+            StartupDependencyError: In staging and production, where threads and crisis watches must survive a restart.
+        """
+        if is_strict_environment():
+            raise StartupDependencyError("checkpointer", "staging and production need the durable checkpointer")
+        return InMemorySaver() if self._settings.enable_checkpointing else None
 
     def build(self) -> StateGraph:
         """
@@ -799,6 +859,59 @@ class OrchestratorGraphBuilder:
         """Get the checkpointer instance."""
         return self._checkpointer
 
+    async def delete_threads(self, thread_ids: Sequence[str]) -> int:
+        """
+        Delete the threads with everything that is stored of them (D-24); return how many of them had a checkpoint.
+
+        It asks for no owner, so the caller must know that the threads are the user's: never expose it on a route. Each
+        deletion waits for the thread's running turn. A thread that does not exist is not an error. A deletion that
+        fails is raised; those before it stand, and the call can be repeated.
+        """
+        if isinstance(thread_ids, str):
+            raise TypeError("thread_ids must be a sequence of ids, not one id")
+        if self._checkpointer is None:
+            return 0
+        deleted = 0
+        for thread_id in dict.fromkeys(thread_ids):
+            async with self._thread_lock(thread_id):
+                unsaved = self._unsaved_watches.get(thread_id)
+                found = await has_thread(self._checkpointer, thread_id)
+                await self._checkpointer.adelete_thread(thread_id)
+                # It would bring the thread back. A crisis during the deletion has started a newer watch, which stays.
+                if unsaved is not None and self._unsaved_watches.get(thread_id) is unsaved:
+                    del self._unsaved_watches[thread_id]
+            deleted += found
+        logger.info("orchestrator_threads_deleted", count=deleted)
+        return deleted
+
+    async def get_thread_messages(self, thread_id: str, *, limit: int = 50) -> list[dict[str, Any]]:
+        """
+        The newest ``limit`` messages of the caller's own thread, oldest first; none for a thread that does not exist.
+
+        The caller is the user of the request (``acting_as_user``). A message has ``message_id``, ``role``, ``content``
+        and ``timestamp``.
+
+        Raises:
+            CheckpointAccessError: Nobody is acting, the thread is another user's, or it is damaged or its key is lost.
+                The cipher cannot tell these apart: ask the thread registry first whose thread it is. For the owner's
+                own thread it is a server error, never "not found" and never an empty history.
+        """
+        caller = get_current_user_id()
+        if not caller:
+            raise CheckpointAccessError("the messages of a thread are read on behalf of a user")
+        if self._checkpointer is None:
+            return []
+        values = (await self.get_compiled_graph().aget_state({"configurable": {"thread_id": thread_id}})).values
+        messages, owner = values.get("messages") or [], values.get("user_id")
+        if (messages or owner) and not _same_user(owner, caller):
+            raise CheckpointAccessError("the thread belongs to another user")
+        shown = messages[-limit:] if limit > 0 else []
+        return [{key: message.get(key) for key in ("message_id", "role", "content", "timestamp")} for message in shown]
+
+    def _run_options(self) -> dict[str, Any]:
+        """One checkpoint for each run, written at its end, also when it fails or is cancelled."""
+        return {"durability": "exit"} if self._checkpointer is not None else {}
+
     @asynccontextmanager
     async def _thread_lock(self, thread_id: str) -> AsyncIterator[None]:
         """Hold ``thread_id`` for one turn. Not reentrant, and per process.
@@ -815,6 +928,10 @@ class OrchestratorGraphBuilder:
             entry.users -= 1
             if entry.users == 0:
                 del self._thread_locks[thread_id]
+
+    def _free_thread_lock(self, thread_id: str) -> AbstractAsyncContextManager[None] | None:
+        """The thread's lock when nobody holds it or waits for it, else None. Enter it at once: nothing awaits then."""
+        return None if thread_id in self._thread_locks else self._thread_lock(thread_id)
 
     async def invoke(self, state: OrchestratorState, thread_id: str | None = None) -> OrchestratorState:
         """
@@ -833,7 +950,7 @@ class OrchestratorGraphBuilder:
         thread_id = thread_id or state.get("thread_id", "default")
         config = {"configurable": {"thread_id": thread_id}}
         async with self._thread_lock(thread_id):
-            return await graph.ainvoke(build_turn_input(state), config=config)
+            return await graph.ainvoke(build_turn_input(state), config=config, **self._run_options())
 
     async def run_turn(
         self,
@@ -1168,7 +1285,7 @@ class OrchestratorGraphBuilder:
             await self._enter_watch(graph, config, watch, state)
             result: dict[str, Any] = {}
             try:
-                result = dict(await graph.ainvoke(build_turn_input(state), config=config))
+                result = dict(await graph.ainvoke(build_turn_input(state), config=config, **self._run_options()))
                 self._watch_stored(watch.thread_id, state.get("crisis_watch"))
             finally:
                 # Before the next turn of the thread starts, which must find the watch of a level that the graph raised.

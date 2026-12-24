@@ -176,9 +176,13 @@ class ProcessingMetadata:
         return cls(request_id=UUID(data["request_id"]) if isinstance(data.get("request_id"), str) else data.get("request_id", uuid4()), session_id=UUID(data["session_id"]) if data.get("session_id") else None, user_id=UUID(data["user_id"]) if data.get("user_id") else None, correlation_id=UUID(data["correlation_id"]) if data.get("correlation_id") else None, start_time=st, total_processing_time_ms=data.get("total_processing_time_ms", 0.0), active_agents=[AgentType(a) for a in data.get("active_agents", [])], completed_agents=[AgentType(a) for a in data.get("completed_agents", [])], retry_count=data.get("retry_count", 0), is_streaming=data.get("is_streaming", False))
 
 
+# How many messages a thread keeps.
+MAX_THREAD_MESSAGES = 200
+
+
 def add_messages(left: list[dict[str, Any]], right: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Reducer for message aggregation - appends new messages."""
-    return left + right
+    """Reducer for message aggregation - appends new messages and keeps the newest ``MAX_THREAD_MESSAGES``."""
+    return (left + right)[-MAX_THREAD_MESSAGES:]
 
 
 def add_agent_results(left: list[dict[str, Any]], right: list[dict[str, Any]]) -> list[dict[str, Any]]:

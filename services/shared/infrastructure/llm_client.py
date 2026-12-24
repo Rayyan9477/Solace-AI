@@ -253,6 +253,20 @@ def _bedrock_error_details(exc: BaseException) -> tuple[str, str | None]:
 _MAX_CACHE_NAMESPACES = 256
 
 
+# MVP-205 (IF-15): at most this many history messages are sent, the newest ones. The system messages
+# that lead the history and the pinned context are not counted and never trimmed.
+MAX_HISTORY_MESSAGES = 10
+_ALLOWED_ROLES = frozenset({"system", "user", "assistant"})
+
+
+def _chat_message(message: Mapping[str, Any], *, allow_system: bool = True) -> dict[str, Any]:
+    """Copy one message; a missing or unknown role (or ``system`` where it is not allowed) becomes user."""
+    role = message.get("role")
+    if not isinstance(role, str) or role not in _ALLOWED_ROLES or (role == "system" and not allow_system):
+        role = "user"
+    return {"role": role, "content": message.get("content", "")}
+
+
 # Task-type presets for automatic parameter adjustment
 TASK_TYPE_PRESETS: dict[str, dict[str, float]] = {
     "crisis": {"temperature": 0.2, "top_p": 0.9},
@@ -569,6 +583,7 @@ class UnifiedLLMClient:
         max_tokens: int | None = None,
         temperature: float | None = None,
         task_type: str | None = None,
+        pinned_context: list[dict[str, str]] | None = None,
     ) -> str:
         """
         Generate a response using the configured LLM.
@@ -576,7 +591,9 @@ class UnifiedLLMClient:
         Args:
             system_prompt: System prompt with instructions
             user_message: User's message to respond to
-            conversation_history: Previous conversation messages
+            conversation_history: Previous conversation messages. The system messages that lead it
+                are kept; of the rest only the last MAX_HISTORY_MESSAGES are sent, and a system
+                message among them is sent as a user message
             context: Additional context to append to system prompt
             service_name: Name of the calling service for tracing
             metadata: Additional metadata for tracing
@@ -585,6 +602,8 @@ class UnifiedLLMClient:
             task_type: Auto-adjust parameters by task type.
                 Options: ``crisis``, ``therapy``, ``diagnosis``, ``creative``, ``structured``.
                 Explicit ``temperature`` overrides the preset.
+            pinned_context: Messages placed right after the system prompt and never trimmed
+                (for example memory context). Trusted text only: its system messages keep their role
 
         Returns:
             Generated response text
@@ -624,7 +643,9 @@ class UnifiedLLMClient:
             )
 
         self._request_count += 1
-        messages = self._build_messages(system_prompt, user_message, conversation_history, context)
+        messages = self._build_messages(
+            system_prompt, user_message, conversation_history, context, pinned_context=pinned_context
+        )
 
         try:
             response = await self._execute_completion(
@@ -662,20 +683,29 @@ class UnifiedLLMClient:
         user_message: str,
         conversation_history: list[dict[str, str]] | None,
         context: str | None,
+        pinned_context: list[dict[str, str]] | None = None,
     ) -> list[dict[str, Any]]:
-        """Build message array for LLM completion."""
+        """Build message array for LLM completion (MVP-205, IF-15).
+
+        Order: system prompt (+ context), pinned context, the system messages that lead the history,
+        the last MAX_HISTORY_MESSAGES other history messages, the user message. A system message later
+        in the history is sent as user: histories come from request bodies, so it must not gain
+        system authority.
+        """
         full_system = system_prompt
         if context:
             full_system += f"\n\n{context}"
 
         messages: list[dict[str, Any]] = [{"role": "system", "content": full_system}]
 
-        if conversation_history:
-            for msg in conversation_history[-10:]:
-                messages.append({
-                    "role": msg.get("role", "user"),
-                    "content": msg.get("content", "")
-                })
+        messages.extend(_chat_message(msg) for msg in pinned_context or [])
+
+        history = conversation_history or []
+        lead = 0
+        while lead < len(history) and history[lead].get("role") == "system":
+            lead += 1
+        messages.extend(_chat_message(msg) for msg in history[:lead])
+        messages.extend(_chat_message(msg, allow_system=False) for msg in history[lead:][-MAX_HISTORY_MESSAGES:])
 
         messages.append({"role": "user", "content": user_message})
         return messages
@@ -782,7 +812,7 @@ class UnifiedLLMClient:
             system_prompt: System prompt with instructions
             user_message: User's message to respond to
             fallback_response: Response to return if LLM is unavailable
-            **kwargs: Additional arguments passed to generate()
+            **kwargs: Additional arguments passed to generate(), pinned_context included
 
         Returns:
             LLMResult; degraded=True with provider "fallback" when the fallback was used

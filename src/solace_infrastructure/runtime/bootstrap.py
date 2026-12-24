@@ -13,8 +13,8 @@ FastAPI app the same way:
   ``RequestBodyLimitMiddleware``, which answers 413 ``REQUEST_TOO_LARGE`` for a body over
   ``spec.max_request_body_bytes`` (1 MiB by default).
 
-``ServiceRuntime`` is the registry the lifespan fills: datastore clients, readiness checks,
-the service token manager, the event plane, background tasks and shutdown closers.
+``ServiceRuntime`` is the registry the lifespan fills: datastore clients, readiness checks, the
+PHI codec, the service token manager, the event plane, background tasks and shutdown closers.
 
 Every lifespan is bracketed by the runtime (MVP-332). The canonical shape is
 ``service_runtime``, which starts the runtime on entry and stops it on every exit: after the
@@ -85,6 +85,7 @@ from solace_infrastructure.runtime.metrics import (
 from solace_infrastructure.runtime.spec import ServiceRuntimeSpec, StartupDependencyError
 from solace_security.auth import AuthSettings
 from solace_security.middleware import build_token_blacklist, configure_token_blacklist
+from solace_security.phi_codec import PHICodec, PHIConfigError, get_phi_codec
 from solace_security.production_guards import ProductionGuards
 from solace_security.rate_limit import install_rate_limiting
 from solace_security.service_auth import (
@@ -112,6 +113,7 @@ SHUTDOWN_CANCEL_GRACE_SECONDS = 1.0
 
 READINESS_REFRESHER_TASK = "readiness_refresher"
 TOKEN_REVOCATION_COMPONENT = "token_revocation"
+PHI_CODEC_COMPONENT = "phi_codec"
 SERVICE_TOKENS_COMPONENT = "service_tokens"
 EVENT_PLANE_COMPONENT = "event_plane"
 
@@ -140,10 +142,10 @@ class ServiceRuntime:
     """What one service process started, and what ``/live`` and ``/ready`` report on.
 
     The component attributes start as ``None`` and are set by ``start_service_runtime``:
-    ``pg_pool`` (asyncpg pool), ``redis`` (redis.asyncio client) and ``event_plane``
-    (``ServiceEventPlane``), each left ``None`` when the spec does not use it or it failed to
-    start outside strict; ``service_tokens`` (``ServiceTokenManager``) for every service, ``None``
-    only when no token could be minted outside strict; and, from W3, ``phi_codec``.
+    ``pg_pool`` (asyncpg pool), ``redis`` (redis.asyncio client), ``phi_codec`` (``PHICodec``) and
+    ``event_plane`` (``ServiceEventPlane``), each left ``None`` when the spec does not use it or it
+    failed to start outside strict; and ``service_tokens`` (``ServiceTokenManager``) for every
+    service, ``None`` only when no token could be minted outside strict.
     """
 
     def __init__(self, spec: ServiceRuntimeSpec) -> None:
@@ -152,7 +154,7 @@ class ServiceRuntime:
         self.redis: Any = None
         self.event_plane: ServiceEventPlane | None = None
         self.service_tokens: ServiceTokenManager | None = None
-        self.phi_codec: Any = None
+        self.phi_codec: PHICodec | None = None
         self._readiness_checks: dict[str, _RegisteredCheck] = {}
         self._background_tasks: dict[str, asyncio.Task[Any]] = {}
         self._shutdown_closers: list[tuple[str, ShutdownCloser]] = []
@@ -460,10 +462,12 @@ async def start_service_runtime(app: FastAPI, spec: ServiceRuntimeSpec) -> Servi
     2. ``configure_service_logging(spec)``;
     3. the Postgres ``default`` pool when ``spec.uses_postgres`` (plus the schema-head check in
        strict), then Redis from ``REDIS_URL`` when ``spec.uses_redis`` (``datastores``);
-    4. the service token manager (``start_service_tokens``), then the event plane on the
+    4. the PHI codec when ``spec.handles_phi``, so a bad key stops a strict service before any
+       consumer runs;
+    5. the service token manager (``start_service_tokens``), then the event plane on the
        ``default`` pool unless ``spec.event_plane`` is ``"none"``, then the shared token revocation
        store on the Redis client;
-    5. the readiness refresher: a registered background task that re-evaluates readiness every
+    6. the readiness refresher: a registered background task that re-evaluates readiness every
        ``READINESS_REFRESH_SECONDS``, so its death shows on ``/live``.
 
     Sets ``app.state.runtime`` once everything has started. In a strict environment a component
@@ -476,8 +480,8 @@ async def start_service_runtime(app: FastAPI, spec: ServiceRuntimeSpec) -> Servi
     Raises:
         ProductionSecurityError: when the strict start-up guards find a violation.
         StartupDependencyError: from ``configure_service_logging``, or in strict when Postgres
-            (pool or schema head), Redis, the service tokens, the event plane or the token
-            revocation store fails to start.
+            (pool or schema head), Redis, the PHI codec, the service tokens, the event plane or the
+            token revocation store fails to start.
     """
     ProductionGuards.assert_startup(
         spec.environment,
@@ -491,6 +495,8 @@ async def start_service_runtime(app: FastAPI, spec: ServiceRuntimeSpec) -> Servi
             runtime.pg_pool = await start_postgres(spec, runtime)
         if spec.uses_redis:
             runtime.redis = await start_redis(spec, runtime)
+        if spec.handles_phi:
+            runtime.phi_codec = _start_phi_codec(spec, runtime)
         runtime.service_tokens = start_service_tokens(spec, runtime)
         if spec.event_plane != "none":
             runtime.event_plane = await _start_event_plane(spec, runtime)
@@ -527,6 +533,36 @@ def _configure_token_revocation(spec: ServiceRuntimeSpec, runtime: ServiceRuntim
         configure_token_blacklist(None)
 
     runtime.register_shutdown(TOKEN_REVOCATION_COMPONENT, _clear)
+
+
+def _start_phi_codec(spec: ServiceRuntimeSpec, runtime: ServiceRuntime) -> PHICodec | None:
+    """Build the process-wide PHI codec from ``ENCRYPTION_*``, which proves that its keys load.
+
+    ``get_phi_codec()`` returns this same codec from here on. The ``phi_codec`` readiness check
+    shows the active key id, never key material. Outside strict a failure makes that check fail
+    and returns None.
+
+    Raises:
+        StartupDependencyError: in strict, when the codec cannot be built.
+    """
+    try:
+        # The service's own strictness: without it the codec reads only the bare ENVIRONMENT.
+        codec = get_phi_codec(strict=spec_is_strict(spec))
+    except Exception as exc:
+        failure: Exception = exc
+    else:
+        detail = getattr(codec, "active_key_id", "ok")
+
+        async def _loaded() -> tuple[bool, str]:
+            return True, detail
+
+        runtime.register_readiness_check(PHI_CODEC_COMPONENT, _loaded, critical=True)
+        return codec
+    if isinstance(failure, PHIConfigError):
+        # Its text names the variable to fix, never a value.
+        _log.error("phi_codec_config_refused", reason=str(failure))
+    component_start_failed(runtime, PHI_CODEC_COMPONENT, failure)
+    return None
 
 
 def start_service_tokens(
@@ -772,6 +808,7 @@ def _consume_outcome(task: asyncio.Future[Any]) -> None:
 
 __all__ = [
     "EVENT_PLANE_COMPONENT",
+    "PHI_CODEC_COMPONENT",
     "READINESS_CACHE_SECONDS",
     "READINESS_CHECK_TIMEOUT_SECONDS",
     "READINESS_REFRESHER_TASK",

@@ -6,7 +6,8 @@ Implements secure token-based authentication with expiry and refresh capabilitie
 """
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -16,6 +17,9 @@ from uuid import UUID, uuid4
 import jwt
 import structlog
 from pydantic import BaseModel, Field
+
+# Re-exported: the store is shared with every other service (IF-04), so its keys must be the same.
+from solace_security.auth import InMemoryTokenBlacklist, RedisTokenBlacklist, TokenBlacklist  # noqa: F401
 
 logger = structlog.get_logger(__name__)
 
@@ -57,12 +61,20 @@ class JWTConfig(BaseModel):
 
 @dataclass
 class TokenPayload:
-    """JWT token payload data."""
+    """JWT token payload data.
+
+    ``session_id`` is None only in a token from before MVP-212. ``amr`` lists how the user signed in, and
+    ``mfa`` is True after a second factor.
+    """
     user_id: UUID
     email: str
     role: str
     token_type: TokenType
     jti: str | None = None
+    session_id: UUID | None = None
+    amr: tuple[str, ...] = ()
+    mfa: bool = False
+    expires_at: datetime | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert payload to dictionary."""
@@ -71,7 +83,11 @@ class TokenPayload:
             "email": self.email,
             "role": self.role,
             "type": self.token_type.value,
+            "amr": list(self.amr),
+            "mfa": self.mfa,
         }
+        if self.session_id:
+            d["sid"] = str(self.session_id)
         if self.jti:
             d["jti"] = self.jti
         return d
@@ -84,6 +100,8 @@ class TokenPair:
     refresh_token: str
     token_type: str = "Bearer"
     expires_in: int = 900  # 15 minutes in seconds
+    session_id: UUID | None = None
+    refresh_jti: str | None = None
 
 
 class JWTError(Exception):
@@ -101,49 +119,45 @@ class TokenInvalidError(JWTError):
     pass
 
 
-class TokenBlacklist(ABC):
-    """Interface for token revocation blacklisting."""
-
-    @abstractmethod
-    async def add(self, jti: str, expires_at: datetime) -> None:
-        """Add a token JTI to the blacklist until its natural expiry."""
-
-    @abstractmethod
-    async def is_blacklisted(self, jti: str) -> bool:
-        """Check if a token JTI is in the blacklist."""
+class TokenTypeMismatch(TokenInvalidError):
+    """Raised when a genuine token is used as another type; no revocation store was asked about it."""
+    pass
 
 
-class InMemoryTokenBlacklist(TokenBlacklist):
-    """In-memory token blacklist for development/testing."""
-
-    def __init__(self) -> None:
-        self._blacklist: dict[str, datetime] = {}
-
-    async def add(self, jti: str, expires_at: datetime) -> None:
-        self._blacklist[jti] = expires_at
-
-    async def is_blacklisted(self, jti: str) -> bool:
-        if jti in self._blacklist:
-            if self._blacklist[jti] > datetime.now(timezone.utc):
-                return True
-            del self._blacklist[jti]
-        return False
+class TokenRevokedError(TokenInvalidError):
+    """Raised when a genuine token of the expected type has itself been revoked."""
+    pass
 
 
-class RedisTokenBlacklist(TokenBlacklist):
-    """Redis-backed token blacklist for production."""
+class SessionRevokedError(TokenInvalidError):
+    """Raised when the session of a genuine token has been revoked."""
+    pass
 
-    def __init__(self, redis_client: Any) -> None:
-        self._redis = redis_client
 
-    async def add(self, jti: str, expires_at: datetime) -> None:
-        ttl = int((expires_at - datetime.now(timezone.utc)).total_seconds())
-        if ttl > 0:
-            await self._redis.setex(f"token_blacklist:{jti}", ttl, "1")
+class IdentityBackendUnavailable(JWTError):
+    """The revocation or session store failed, so the caller cannot be let in or logged out (D-26: 503).
 
-    async def is_blacklisted(self, jti: str) -> bool:
-        result = await self._redis.get(f"token_blacklist:{jti}")
-        return result is not None
+    ``error_type`` is the class name of the cause. Its text is left out: it can hold the store's URL.
+    """
+
+    def __init__(self, operation: str, error_type: str) -> None:
+        super().__init__(f"Identity backend unavailable: {operation}")
+        self.operation = operation
+        self.error_type = error_type
+
+
+@contextmanager
+def identity_backend(operation: str) -> Iterator[None]:
+    """Turn any failure of the store calls in the block into ``IdentityBackendUnavailable``.
+
+    Put only store calls in it: a decision made inside the block could come out as an outage.
+    """
+    try:
+        yield
+    except JWTError:
+        raise
+    except Exception as e:
+        raise IdentityBackendUnavailable(operation, type(e).__name__) from e
 
 
 class JWTService:
@@ -190,7 +204,7 @@ class JWTService:
                     public_keys=config.public_keys or {},
                 )
             except Exception as e:  # pragma: no cover - defensive
-                self.logger.warning("rs256_key_manager_init_failed", error=str(e))
+                self.logger.warning("rs256_key_manager_init_failed", error_type=type(e).__name__)
                 self._keys = None
 
     def _decode_claims(self, token: str) -> dict[str, Any]:
@@ -231,6 +245,12 @@ class JWTService:
         user_id: UUID,
         email: str,
         role: str,
+        *,
+        session_id: UUID | None = None,
+        amr: tuple[str, ...] = ("pwd",),
+        mfa: bool = False,
+        refresh_jti: str | None = None,
+        not_after: datetime | None = None,
     ) -> TokenPair:
         """
         Generate access and refresh token pair.
@@ -239,18 +259,34 @@ class JWTService:
             user_id: User ID
             email: User email
             role: User role
+            session_id: The session both tokens belong to; ending it ends them
+            amr: How the user signed in
+            mfa: Whether a second factor was completed
+            refresh_jti: The id of the refresh token; a new one if None. A repeated refresh passes the id it already
+                handed out, so that all copies count as one token (MVP-224)
+            not_after: When the session ends at the latest; neither token expires later
 
         Returns:
             TokenPair with access and refresh tokens
         """
+        refresh_jti = refresh_jti or str(uuid4())
+        expires_in = self.config.access_token_expire_minutes * 60
+        if not_after is not None:
+            left = (not_after - datetime.now(timezone.utc)).total_seconds()
+            expires_in = max(0, min(expires_in, int(left)))
+
         access_token = self._generate_token(
             payload=TokenPayload(
                 user_id=user_id,
                 email=email,
                 role=role,
                 token_type=TokenType.ACCESS,
+                session_id=session_id,
+                amr=amr,
+                mfa=mfa,
             ),
             expires_delta=timedelta(minutes=self.config.access_token_expire_minutes),
+            not_after=not_after,
         )
 
         refresh_token = self._generate_token(
@@ -259,26 +295,35 @@ class JWTService:
                 email=email,
                 role=role,
                 token_type=TokenType.REFRESH,
+                jti=refresh_jti,
+                session_id=session_id,
+                amr=amr,
+                mfa=mfa,
             ),
             expires_delta=timedelta(days=self.config.refresh_token_expire_days),
+            not_after=not_after,
         )
 
         self.logger.info(
             "generated_token_pair",
             user_id=str(user_id),
-            email=email,
             role=role,
         )
 
         return TokenPair(
             access_token=access_token,
             refresh_token=refresh_token,
-            expires_in=self.config.access_token_expire_minutes * 60,
+            expires_in=expires_in,
+            session_id=session_id,
+            refresh_jti=refresh_jti,
         )
 
     async def verify_token(self, token: str, expected_type: TokenType = TokenType.ACCESS) -> TokenPayload:
         """
         Verify and decode JWT token.
+
+        The type is checked right after the signature (MVP-228). So a revoked access token that is posted as a
+        refresh token is a wrong type, never a replayed refresh token.
 
         Args:
             token: JWT token string
@@ -289,21 +334,33 @@ class JWTService:
 
         Raises:
             TokenExpiredError: If token has expired
-            TokenInvalidError: If token is invalid or revoked
+            TokenInvalidError: If token is invalid
+            TokenTypeMismatch: If the token is not of the expected type
+            TokenRevokedError: If the token itself is revoked
+            SessionRevokedError: If the token's session is revoked
+            IdentityBackendUnavailable: If the revocation store cannot answer
         """
         try:
             payload = self._decode_claims(token)
 
+            token_type = TokenType(payload.get("type"))
+            if token_type != expected_type:
+                raise TokenTypeMismatch(f"Expected {expected_type.value} token, got {token_type.value}")
+
             # Check revocation blacklist
             jti = payload.get("jti")
             if jti and self._blacklist:
-                if await self._blacklist.is_blacklisted(jti):
-                    raise TokenInvalidError("Token has been revoked")
+                with identity_backend("token_revocation_check"):
+                    revoked = await self._blacklist.is_blacklisted(jti)
+                if revoked:
+                    raise TokenRevokedError("Token has been revoked")
 
-            # Validate token type
-            token_type = TokenType(payload.get("type"))
-            if token_type != expected_type:
-                raise TokenInvalidError(f"Expected {expected_type.value} token, got {token_type.value}")
+            sid = payload.get("sid")
+            if sid and self._blacklist:
+                with identity_backend("session_revocation_check"):
+                    revoked = await self._blacklist.is_session_revoked(sid)
+                if revoked:
+                    raise SessionRevokedError("Session has been revoked")
 
             # Extract payload
             token_payload = TokenPayload(
@@ -312,6 +369,10 @@ class JWTService:
                 role=payload["role"],
                 token_type=token_type,
                 jti=jti,
+                session_id=UUID(sid) if sid else None,
+                amr=tuple(payload.get("amr") or ()),
+                mfa=payload.get("mfa") is True,
+                expires_at=datetime.fromtimestamp(payload["exp"], tz=timezone.utc) if "exp" in payload else None,
             )
 
             self.logger.debug(
@@ -323,13 +384,13 @@ class JWTService:
             return token_payload
 
         except jwt.ExpiredSignatureError as e:
-            self.logger.warning("token_expired", error=str(e))
+            self.logger.warning("token_expired")
             raise TokenExpiredError("Token has expired") from e
         except jwt.InvalidTokenError as e:
-            self.logger.warning("token_invalid", error=str(e))
+            self.logger.warning("token_invalid", error_type=type(e).__name__)
             raise TokenInvalidError("Invalid token") from e
         except (KeyError, ValueError) as e:
-            self.logger.warning("token_malformed", error=str(e))
+            self.logger.warning("token_malformed", error_type=type(e).__name__)
             raise TokenInvalidError("Malformed token payload") from e
 
     async def revoke_token(self, token: str) -> bool:
@@ -340,29 +401,28 @@ class JWTService:
             token: JWT token string to revoke
 
         Returns:
-            True if token was revoked, False if blacklist unavailable
-        """
-        if not self._blacklist:
-            self.logger.warning("token_revocation_unavailable", hint="No blacklist configured")
-            return False
+            True: the token is revoked, or has expired and needs no revocation
 
+        Raises:
+            TokenInvalidError: If the token cannot be verified, or has no JTI or expiry to revoke it by
+            IdentityBackendUnavailable: If the revocation store is missing or fails
+        """
         try:
             payload = self._decode_claims(token)
-            jti = payload.get("jti")
-            if not jti:
-                self.logger.warning("token_has_no_jti")
-                return False
-
+            jti = payload["jti"]
             expires_at = datetime.fromtimestamp(payload["exp"], tz=timezone.utc)
-            await self._blacklist.add(jti, expires_at)
-            self.logger.info("token_revoked", jti=jti, user_id=payload.get("user_id"))
-            return True
-
         except jwt.ExpiredSignatureError:
             return True  # Already expired, no need to revoke
-        except (jwt.InvalidTokenError, TokenInvalidError) as e:
-            self.logger.warning("revoke_invalid_token", error=str(e))
-            return False
+        except (jwt.InvalidTokenError, KeyError, ValueError) as e:
+            self.logger.warning("revoke_invalid_token", error_type=type(e).__name__)
+            raise TokenInvalidError("Invalid token") from e
+
+        if self._blacklist is None:
+            raise IdentityBackendUnavailable("token_revocation", "NotConfigured")
+        with identity_backend("token_revocation"):
+            await self._blacklist.add(jti, expires_at)
+        self.logger.info("token_revoked", jti=jti, user_id=payload.get("user_id"))
+        return True
 
     async def refresh_access_token(self, refresh_token: str) -> str:
         """
@@ -388,8 +448,12 @@ class JWTService:
                 email=payload.email,
                 role=payload.role,
                 token_type=TokenType.ACCESS,
+                session_id=payload.session_id,
+                amr=payload.amr,
+                mfa=payload.mfa,
             ),
             expires_delta=timedelta(minutes=self.config.access_token_expire_minutes),
+            not_after=payload.expires_at,
         )
 
         self.logger.info(
@@ -416,27 +480,32 @@ class JWTService:
                 algorithms=[self.config.algorithm],
             )
         except Exception as e:
-            self.logger.warning("token_decode_failed", error=str(e))
+            self.logger.warning("token_decode_failed", error_type=type(e).__name__)
             return None
 
     def _generate_token(
         self,
         payload: TokenPayload,
         expires_delta: timedelta,
+        *,
+        not_after: datetime | None = None,
     ) -> str:
         """
         Generate JWT token with payload and expiry.
 
         Args:
-            payload: Token payload data
+            payload: Token payload data; without a jti the token gets a new one
             expires_delta: Token expiration time delta
+            not_after: The latest expiry, whatever the delta
 
         Returns:
             Encoded JWT token string
         """
         now = datetime.now(timezone.utc)
         expires_at = now + expires_delta
-        jti = str(uuid4())
+        if not_after is not None:
+            expires_at = min(expires_at, not_after)
+        jti = payload.jti or str(uuid4())
 
         jwt_payload = {
             **payload.to_dict(),

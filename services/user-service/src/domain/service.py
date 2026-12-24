@@ -26,6 +26,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from solace_common.request_context import acting_as_user
 from solace_infrastructure.runtime import is_strict_environment
+from solace_security.phi_codec import PHIConfigError, PHIDecryptError
 
 from .entities import User, UserPreferences
 from .value_objects import AccountStatus, CareTeam, ClinicianContact, ConsentRecord, ConsentType, UserRole
@@ -355,24 +356,29 @@ class UserService:
         timezone: str = "UTC",
         locale: str = "en-US",
         role: UserRole = UserRole.USER,
+        *,
+        send_verification_email: bool = True,
     ) -> CreateUserResult:
         """
         Create a new user account.
 
         Business Rules:
-        - Email must be unique (checked at repository)
+        - Email must be unique; the insert alone decides it, so that a store which only reads, or cannot decrypt the
+          stored row, gives a known address the same result as a new one (MVP-217)
         - The user and the default preferences are saved together or not at all (MVP-106)
         - Password must already be hashed by caller
         - Initial status is PENDING_VERIFICATION
         - A one-time verification token is issued and emailed once the account is saved
+        - A value that no account may hold is CREATE_FAILED, whether or not the address is known (MVP-217)
 
         Args:
             email: User email (will be normalized)
             password_hash: Pre-hashed password
             display_name: User display name
             timezone: User timezone (IANA format)
-            locale: User locale (ISO 639-1)
+            locale: User locale (ll or ll-CC)
             role: Initial user role
+            send_verification_email: False if the caller sends it itself, with ``send_verification_email``
 
         Returns:
             CreateUserResult with user or error
@@ -381,15 +387,7 @@ class UserService:
         from ..infrastructure.repository import DuplicateEntityError
 
         try:
-            # Check for existing user
-            existing = await self._user_repo.get_by_email(email)
-            if existing:
-                return CreateUserResult(
-                    error="Email already registered",
-                    error_code="EMAIL_EXISTS",
-                )
-
-            # Create user entity
+            # Create user entity. Before the insert: an invalid value must fail alike for a known address.
             user = User(
                 email=email.lower().strip(),
                 password_hash=password_hash,
@@ -427,28 +425,13 @@ class UserService:
 
             logger.info("user_created", user_id=str(saved_user.user_id))
 
-            # Send verification email. A token store failure is logged, not returned, for the same reason:
-            # the account exists and the user can ask for a new link.
-            email_sent = False
-            try:
-                _, email_sent = await self._issue_verification_email(saved_user)
-            except Exception as e:
-                logger.error(
-                    "verification_token_issue_failed",
-                    user_id=str(saved_user.user_id),
-                    error_type=type(e).__name__,
-                )
-
-            if not email_sent:
-                logger.warning(
-                    "initial_verification_email_failed",
-                    user_id=str(saved_user.user_id),
-                )
+            if send_verification_email:
+                await self.send_verification_email(saved_user)
 
             return CreateUserResult(success=True, user=saved_user)
 
         except DuplicateEntityError:
-            # Lost a race with another signup for the same address; the unique index decided it.
+            # The unique index refused the address: it is known, or a signup at the same moment took it.
             return CreateUserResult(
                 error="Email already registered",
                 error_code="EMAIL_EXISTS",
@@ -627,8 +610,9 @@ class UserService:
             if not filtered_updates:
                 return UpdateUserResult(success=True, user=user)
 
-            # Validate the updates using entity method
+            # Validate the updates using entity method, and store them as the entity normalizes them
             user.update_profile(**filtered_updates)
+            filtered_updates = {k: getattr(user, k) for k in filtered_updates}
 
             # Persist only these fields
             updated_user = await self._user_repo.update_profile(user_id, **filtered_updates)
@@ -778,7 +762,7 @@ class UserService:
 
             # Verify current password
             if self._password_service:
-                result = self._password_service.verify_password(
+                result = await self._password_service.verify_password_async(
                     current_password,
                     user.password_hash,
                 )
@@ -918,6 +902,28 @@ class UserService:
                 error_code="VERIFICATION_FAILED",
             )
 
+    async def send_verification_email(self, user: User) -> bool:
+        """Email a new account its first verification link, and report whether the email was accepted.
+
+        Never raises. A token store failure is logged: the account exists and the user can ask for a new link.
+        """
+        email_sent = False
+        try:
+            _, email_sent = await self._issue_verification_email(user)
+        except Exception as e:
+            logger.error(
+                "verification_token_issue_failed",
+                user_id=str(user.user_id),
+                error_type=type(e).__name__,
+            )
+
+        if not email_sent:
+            logger.warning(
+                "initial_verification_email_failed",
+                user_id=str(user.user_id),
+            )
+        return email_sent
+
     async def resend_verification_email(
         self,
         user_id: UUID,
@@ -1021,17 +1027,43 @@ class UserService:
         query = urlencode({"user_id": str(user_id), "token": token})
         verification_link = f"{self._integration_settings.frontend_url.rstrip('/')}/verify-email?{query}"
 
+        return await self._send_account_email(email, "email_verification", {
+            "display_name": display_name,
+            "verification_link": verification_link,
+            "expiry_hours": self._verification_token_expiry_hours,
+        }, log_name="verification_email")
+
+    async def send_account_exists_email(self, user: User) -> bool:
+        """
+        Tell the owner of an account that somebody tried to register their address again (MVP-217).
+
+        Nothing the caller of register typed goes into the mail: they need not be the owner.
+
+        Args:
+            user: The stored account
+
+        Returns:
+            True if the notification service accepted the email, False otherwise
+        """
+        return await self._send_account_email(user.email, "account_exists", {
+            "display_name": user.display_name,
+            "login_link": f"{self._integration_settings.frontend_url.rstrip('/')}/login",
+        }, log_name="account_exists_email")
+
+    async def _send_account_email(
+        self, email: str, template_type: str, variables: dict[str, Any], *, log_name: str,
+    ) -> bool:
+        """Post one email to the notification service: whether it was accepted. Never raises.
+
+        ``log_name`` starts the log events that are not about the notification service as such.
+        """
         url = f"{self._integration_settings.notification_service_url}/api/v1/notifications/email"
         timeout = httpx.Timeout(self._integration_settings.request_timeout)
 
         payload = {
             "to_email": email,
-            "template_type": "email_verification",
-            "variables": {
-                "display_name": display_name,
-                "verification_link": verification_link,
-                "expiry_hours": self._verification_token_expiry_hours,
-            },
+            "template_type": template_type,
+            "variables": variables,
             "priority": "high",
         }
 
@@ -1042,7 +1074,7 @@ class UserService:
                 response = await client.post(url, json=payload, headers=headers)
                 response.raise_for_status()
 
-                logger.info("verification_email_sent", template="email_verification")
+                logger.info(f"{log_name}_sent", template=template_type)
                 return True
 
         except httpx.TimeoutException:
@@ -1055,7 +1087,7 @@ class UserService:
             )
             return False
         except Exception as e:
-            logger.error("verification_email_send_error", error_type=type(e).__name__)
+            logger.error(f"{log_name}_send_error", error_type=type(e).__name__)
             return False
 
     # --- Login Tracking ---
@@ -1286,6 +1318,10 @@ class UserService:
             - display_name: Clinician name
             - email: Contact email
             - phone_number: Contact phone (if available)
+
+        Raises:
+            PHIDecryptError: No on-call clinician's row can be read; that must not look like an empty list
+            PHIConfigError: The encryption keys cannot be loaded
         """
         try:
             clinicians = await self._user_repo.find_on_call_clinicians()
@@ -1299,6 +1335,8 @@ class UserService:
                 }
                 for clinician in clinicians
             ]
+        except (PHIConfigError, PHIDecryptError):
+            raise
         except Exception as e:
             logger.error("get_on_call_clinicians_failed", error_type=type(e).__name__)
             return []
@@ -1318,7 +1356,8 @@ class UserService:
         Business Rules:
         - The patient's name and contact details need their latest ``crisis_contact`` consent to be granted (D-23)
         - Without that consent, or when it cannot be read, they are None and the clinicians are still returned
-        - A failed read of the patient or the clinicians raises; it never looks like an empty care team
+        - A patient whose stored details cannot be decrypted is treated like one without that consent
+        - Any other failed read of the patient or the clinicians raises; it never looks like an empty care team
 
         Args:
             user_id: The patient's user ID
@@ -1326,7 +1365,19 @@ class UserService:
         Returns:
             The care team, or None if the user is unknown or deleted
         """
-        user = await self._user_repo.get_by_id(user_id)
+        try:
+            user = await self._user_repo.get_by_id(user_id)
+        except PHIDecryptError:
+            # The patient exists, and their clinicians must still be paged.
+            logger.error("care_team_patient_unreadable", user_id=str(user_id))
+            return CareTeam(
+                user_id=user_id,
+                display_name=None,
+                contact_email=None,
+                contact_phone_e164=None,
+                crisis_contact_consent=False,
+                clinicians=tuple(await self._user_repo.list_care_team(user_id)),
+            )
         if not user:
             return None
         clinicians = await self._user_repo.list_care_team(user_id)

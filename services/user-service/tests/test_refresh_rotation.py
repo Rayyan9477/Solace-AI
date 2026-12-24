@@ -1,94 +1,62 @@
-"""P2-2: refresh-token rotation + reuse detection on /auth/refresh.
+"""P2-2, MVP-224: refresh-token rotation + reuse detection on /auth/refresh.
 
-Each refresh must revoke the CONSUMED refresh token and issue a fresh pair, so a
-replayed old refresh token is rejected after one rotation. Replaying an already-rotated
-token additionally revokes the whole family (all the user's sessions).
+Each refresh must use up the CONSUMED refresh token and issue a fresh pair, so a
+replayed old refresh token is rejected once the grace for an exact retry is over. Replaying an already-rotated
+token additionally revokes its family (the session it belongs to), and only that one.
 """
 from __future__ import annotations
 
-from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID
 
-import pytest
-from fastapi import HTTPException
+from identity_testkit import SECRET, RotationClock, build_identity_app, claims, client_for, login, seed_user
 
-from src.api_auth import RefreshRequest, refresh_token
-from src.infrastructure.jwt_service import (
-    JWTConfig,
-    JWTService,
-    InMemoryTokenBlacklist,
-)
+from src.auth import InMemoryRefreshRotationStore, SessionConfig, SessionManager
 
-SECRET = "test-secret-key-for-refresh-rotation-32b"
+REFRESH = "/api/v1/auth/refresh"
 
 
-class _FakeSessionManager:
+class _RecordingSessionManager(SessionManager):
     def __init__(self) -> None:
-        self.revoked_users: list = []
-        self.active = True
+        super().__init__(SessionConfig(secret_key=SECRET))
+        self.revoked_sessions: list = []
 
-    async def get_user_sessions(self, user_id, active_only: bool = True):
-        return ["sess-1"] if self.active else []
-
-    async def revoke_all_user_sessions(self, user_id):
-        self.revoked_users.append(user_id)
-        return 1
+    async def revoke_session(self, session_id):
+        self.revoked_sessions.append(session_id)
+        return await super().revoke_session(session_id)
 
 
-def _fake_request():
-    svc = SimpleNamespace(increment_stat=lambda *_: None)
-    return SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(service=svc)))
-
-
-def _service() -> JWTService:
-    return JWTService(JWTConfig(secret_key=SECRET, algorithm="HS256"), blacklist=InMemoryTokenBlacklist())
-
-
-@pytest.mark.asyncio
 async def test_replayed_refresh_token_rejected_after_one_rotation():
-    svc = _service()
-    sessions = _FakeSessionManager()
-    uid = uuid4()
-    pair = svc.generate_token_pair(uid, "u@example.com", "user")
+    sessions, clock = _RecordingSessionManager(), RotationClock()
+    app, state = build_identity_app(session_manager=sessions, rotation_store=InMemoryRefreshRotationStore(clock=clock))
+    uid = (await seed_user(state)).user_id
+    async with client_for(app) as c:
+        pair, other = await login(c), await login(c)
 
-    # First rotation succeeds and returns a fresh pair.
-    resp = await refresh_token(
-        RefreshRequest(refresh_token=pair.refresh_token),
-        _fake_request(),
-        jwt_service=svc,
-        session_manager=sessions,
-    )
-    assert resp.refresh_token and resp.access_token
-    assert resp.refresh_token != pair.refresh_token
+        # First rotation succeeds and returns a fresh pair.
+        resp = await c.post(REFRESH, json={"refresh_token": pair["refresh_token"]})
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["refresh_token"] and resp.json()["access_token"]
+        assert resp.json()["refresh_token"] != pair["refresh_token"]
 
-    # Replaying the ORIGINAL (now consumed) refresh token is rejected...
-    with pytest.raises(HTTPException) as exc:
-        await refresh_token(
-            RefreshRequest(refresh_token=pair.refresh_token),
-            _fake_request(),
-            jwt_service=svc,
-            session_manager=sessions,
-        )
-    assert exc.value.status_code == 401
-    # ...and the reuse triggers a family revoke of all the user's sessions.
-    assert uid in sessions.revoked_users
+        # Replaying the ORIGINAL (now consumed) refresh token after the grace is rejected...
+        clock.now += 31
+        replay = await c.post(REFRESH, json={"refresh_token": pair["refresh_token"]})
+        assert replay.status_code == 401
+        # ...and the reuse revokes the session of that token, and no other session of the user.
+        assert sessions.revoked_sessions == [UUID(claims(pair["refresh_token"])["sid"])]
+        (left,) = await sessions.get_user_sessions(uid)
+        assert str(left.session_id) == claims(other["refresh_token"])["sid"]
+        assert (await c.post(REFRESH, json={"refresh_token": other["refresh_token"]})).status_code == 200
 
 
-@pytest.mark.asyncio
 async def test_rotated_refresh_token_still_works_once():
-    svc = _service()
-    sessions = _FakeSessionManager()
-    uid = uuid4()
-    pair = svc.generate_token_pair(uid, "u@example.com", "user")
-
-    resp1 = await refresh_token(
-        RefreshRequest(refresh_token=pair.refresh_token),
-        _fake_request(), jwt_service=svc, session_manager=sessions,
-    )
-    # The freshly-issued refresh token is itself usable for the next rotation.
-    resp2 = await refresh_token(
-        RefreshRequest(refresh_token=resp1.refresh_token),
-        _fake_request(), jwt_service=svc, session_manager=sessions,
-    )
-    assert resp2.refresh_token and resp2.refresh_token != resp1.refresh_token
-    assert sessions.revoked_users == []  # no reuse, no family revoke
+    sessions = _RecordingSessionManager()
+    app, state = build_identity_app(session_manager=sessions)
+    await seed_user(state)
+    async with client_for(app) as c:
+        pair = await login(c)
+        resp1 = (await c.post(REFRESH, json={"refresh_token": pair["refresh_token"]})).json()
+        # The freshly-issued refresh token is itself usable for the next rotation.
+        resp2 = (await c.post(REFRESH, json={"refresh_token": resp1["refresh_token"]})).json()
+    assert resp2["refresh_token"] and resp2["refresh_token"] != resp1["refresh_token"]
+    assert sessions.revoked_sessions == []  # no reuse, no family revoke
