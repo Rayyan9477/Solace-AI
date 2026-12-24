@@ -303,7 +303,7 @@ index cb1fbef..c6c5a71 100644
 +            return reply
 +        return f"{reply}\n\nIf you need support right away, you can reach out here:\n{_listed(resources)}"
 diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
-index a95b4da..b5f6c97 100644
+index a95b4da..7a7dfec 100644
 --- a/services/therapy_service/src/domain/service.py
 +++ b/services/therapy_service/src/domain/service.py
 @@ -3,49 +3,193 @@ Solace-AI Therapy Service - Therapeutic Intervention Orchestration.
@@ -516,7 +516,7 @@ index a95b4da..b5f6c97 100644
      ) -> None:
          self._settings = settings or TherapyOrchestratorSettings()
          self._technique_selector = technique_selector
-@@ -84,7 +229,18 @@ class TherapyOrchestrator(ServiceBase):
+@@ -84,7 +229,19 @@ class TherapyOrchestrator(ServiceBase):
          self._progress_tracker = progress_tracker
          self._user_data_erasure = user_data_erasure
          self._session_store = session_store  # REV-16 durable Redis store (optional)
@@ -526,7 +526,8 @@ index a95b4da..b5f6c97 100644
 +        # What this process has removed, or removes right now: a call that still runs must not store it again.
 +        self._removed_sessions: OrderedDict[UUID, None] = OrderedDict()  # the removal is complete
 +        self._running_removals: dict[UUID, int] = {}  # so many calls remove the session right now; each can still fail
-+        self._unstored_turns: set[UUID] = set()  # a removal kept a call from storing these; the store may lack that
++        # The sessions that a removal kept a call from storing; False when only the correction of the record has failed.
++        self._unstored_turns: dict[UUID, bool] = {}
 +        self._late_writes: Counter[UUID] = Counter()  # so many writes may have reached the store during the removals
 +        # The risk and flags that the store had when this process last read or wrote the session.
 +        self._stored_safety: dict[UUID, tuple[RiskLevel, frozenset[str]]] = {}
@@ -536,7 +537,7 @@ index a95b4da..b5f6c97 100644
          self._initialized = False
          self._stats = {
              "sessions_started": 0,
-@@ -104,7 +260,6 @@ class TherapyOrchestrator(ServiceBase):
+@@ -104,7 +261,6 @@ class TherapyOrchestrator(ServiceBase):
          logger.info("therapy_orchestrator_initializing")
          self._initialized = True
          logger.info("therapy_orchestrator_initialized", settings={
@@ -544,7 +545,7 @@ index a95b4da..b5f6c97 100644
              "homework_enabled": self._settings.enable_homework_assignment,
              "llm_enabled": self._llm_client is not None,
          })
-@@ -114,7 +269,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -114,7 +270,7 @@ class TherapyOrchestrator(ServiceBase):
          logger.info("therapy_orchestrator_shutting_down", stats=self._stats)
          self._initialized = False
  
@@ -553,7 +554,7 @@ index a95b4da..b5f6c97 100644
          """Fetch a session, reconciling it with the durable store (REV-16).
  
          When no store is configured this is exactly the in-memory lookup, so
-@@ -127,13 +282,39 @@ class TherapyOrchestrator(ServiceBase):
+@@ -127,13 +283,39 @@ class TherapyOrchestrator(ServiceBase):
              cached it, so acting on the stale (possibly risk-DOWNGRADED) cached
              copy could silently drop a concurrent escalation. ``_load_session``
              runs once at request entry, so replacing the cached object here is
@@ -577,6 +578,8 @@ index a95b4da..b5f6c97 100644
 +        began = datetime.now(timezone.utc)
 +        read = self._session_store.get_session(session_id)
 +        durable = await (read if timeout is None else _within(read, timeout))
++        if durable is not None and not self._is_gone(durable):
++            self._stored_safety[session_id] = _safety(durable)
 +        if durable is not None and self._is_removed(durable):
 +            overtaken = self._removal_started(session_id) or self._erased_since(durable.user_id, began)
 +            session = self._session_manager.get_session(session_id) or session
@@ -585,8 +588,6 @@ index a95b4da..b5f6c97 100644
 +                # The removal still runs: its record, or its failure, takes what this turn adds from the cache.
 +                self._session_manager.put_session(durable)
 +            return session or (durable if overtaken else None)
-+        if durable is not None:
-+            self._stored_safety[session_id] = _safety(durable)
 +        # A concurrent request may have cached or replaced the session during the read.
 +        session = self._session_manager.get_session(session_id) or session
          if session is None:
@@ -595,7 +596,7 @@ index a95b4da..b5f6c97 100644
              if session is not None:
                  # Hydrate the working cache so subsequent in-request mutations
                  # alias this same object.
-@@ -141,40 +322,217 @@ class TherapyOrchestrator(ServiceBase):
+@@ -141,40 +323,218 @@ class TherapyOrchestrator(ServiceBase):
              return session
          # Cache HIT: reconcile against the durable copy so we never act on a
          # stale session another worker has advanced.
@@ -652,7 +653,7 @@ index a95b4da..b5f6c97 100644
 +            return True
 +        if self._is_removed(session):
 +            if session.session_id in self._running_removals:
-+                self._unstored_turns.add(session.session_id)
++                self._unstored_turns[session.session_id] = True
 +            return True
 +        version = session.version
          try:
@@ -687,7 +688,7 @@ index a95b4da..b5f6c97 100644
 +        if not self._is_removed(session):
 +            self._stored_safety[session_id] = safety
 +            if noted:
-+                self._unstored_turns.discard(session_id)
++                self._unstored_turns.pop(session_id, None)
 +        elif self._is_gone(session):
 +            # The write and the removal were on their way together, and Redis can have taken the write last.
 +            await self._session_store.delete_session(session_id)
@@ -697,7 +698,7 @@ index a95b4da..b5f6c97 100644
 +            # The same, but the removal can still fail, and by now the key can hold a turn of another worker. So
 +            # only the removal deletes it (again), and stores the session when it fails.
 +            self._late_writes[session_id] += 1
-+            self._unstored_turns.add(session_id)
++            self._unstored_turns[session_id] = True
 +        return True
 +
 +    def _removal_started(self, session_id: UUID) -> bool:
@@ -747,17 +748,18 @@ index a95b4da..b5f6c97 100644
 +                except Exception as e:  # the caller gets the error of the removal
 +                    logger.error("session_persist_failed", session_id=str(session_id), error_type=type(e).__name__)
 +            raise
-+        self._unstored_turns.discard(session_id)
++        self._unstored_turns.pop(session_id, None)
 +        self._stored_safety.pop(session_id, None)
 +
 +    async def _store_unstored_turn(self, session_id: UUID) -> None:
 +        """Store the cached session after a failed removal. A key that is gone, although the delete failed, is created
-+        again only for a risk or a flag that the store did not have: another worker may have removed the session."""
++        again only for a turn with a risk or a flag that the store did not have: another worker may have removed it."""
 +        while self._session_store is not None and session_id not in self._running_removals:
 +            durable = await self._session_store.get_session(session_id)
 +            session = self._session_manager.get_session(session_id) if self._session_manager else None
-+            if session is None or (durable is None and not self._is_above_the_store(session)):
-+                self._unstored_turns.discard(session_id)
++            if session is None or (durable is None and not (
++                    self._unstored_turns.get(session_id) and self._is_above_the_store(session))):
++                self._unstored_turns.pop(session_id, None)
 +                return
 +            if durable is not None:
 +                session = self._reconcile(session, durable)
@@ -793,13 +795,13 @@ index a95b4da..b5f6c97 100644
 +                    return
 +        except (Exception, asyncio.CancelledError):
 +            if deleted:
-+                self._unstored_turns.add(session_id)
++                self._unstored_turns[session_id] = True
 +                self._stored_safety.pop(session_id, None)  # this worker has deleted the only copy
 +            elif correct_record is not None:
 +                try:
 +                    await _within(correct_record(), CRISIS_SESSION_STORE_TIMEOUT_SECONDS)
 +                except (Exception, asyncio.CancelledError) as e:
-+                    self._unstored_turns.add(session_id)
++                    self._unstored_turns.setdefault(session_id, False)
 +                    logger.error("session_record_not_corrected", session_id=str(session_id), error_type=type(e).__name__)
 +                    if isinstance(e, asyncio.CancelledError):
 +                        raise  # else the caller gets the error of the delete
@@ -839,7 +841,7 @@ index a95b4da..b5f6c97 100644
  
      async def start_session(self, user_id: UUID, treatment_plan_id: UUID, context: dict[str, Any]) -> SessionStartResult:
          """Start new therapy session."""
-@@ -182,21 +540,31 @@ class TherapyOrchestrator(ServiceBase):
+@@ -182,21 +542,31 @@ class TherapyOrchestrator(ServiceBase):
          start_time = time.perf_counter()
          if not self._session_manager:
              return SessionStartResult.failure("Session manager not initialized", "SESSION_MANAGER_NOT_INITIALIZED")
@@ -874,7 +876,7 @@ index a95b4da..b5f6c97 100644
          session_id, session = self._session_manager.create_session(user_id=user_id, treatment_plan_id=treatment_plan_id, context=context)
          initial_message = ResponseGenerator.generate_initial_message(session.session_number, treatment_plan)
          suggested_agenda = ResponseGenerator.generate_suggested_agenda(treatment_plan, session.session_number)
-@@ -229,6 +597,10 @@ class TherapyOrchestrator(ServiceBase):
+@@ -229,6 +599,10 @@ class TherapyOrchestrator(ServiceBase):
          user_id: UUID,
          message: str,
          conversation_history: list[dict[str, str]],
@@ -885,7 +887,7 @@ index a95b4da..b5f6c97 100644
      ) -> TherapyMessageResult:
          """
          Process user message in therapy session.
-@@ -238,80 +610,151 @@ class TherapyOrchestrator(ServiceBase):
+@@ -238,80 +612,151 @@ class TherapyOrchestrator(ServiceBase):
              user_id: User identifier
              message: User message
              conversation_history: Conversation context
@@ -1071,7 +1073,7 @@ index a95b4da..b5f6c97 100644
                  if homework:
                      self._session_manager.update_state(session_id, {"homework_assigned": homework})
                      self._stats["homework_assigned"] += 1
-@@ -321,23 +764,28 @@ class TherapyOrchestrator(ServiceBase):
+@@ -321,23 +766,28 @@ class TherapyOrchestrator(ServiceBase):
          engagement = self._session_manager.calculate_engagement_score(session)
          self._session_manager.update_state(session_id, {"engagement_score": engagement})
  
@@ -1106,7 +1108,7 @@ index a95b4da..b5f6c97 100644
          )
  
      async def end_session(self, session_id: UUID, user_id: UUID, generate_summary: bool = True) -> SessionEndResult:
-@@ -371,9 +819,13 @@ class TherapyOrchestrator(ServiceBase):
+@@ -371,9 +821,13 @@ class TherapyOrchestrator(ServiceBase):
              await self._event_bus.publish(event)
  
          # Persist session to repository before deleting from memory
@@ -1121,7 +1123,7 @@ index a95b4da..b5f6c97 100644
                  entity = TherapySessionEntity(
                      session_id=session_id,
                      user_id=user_id,
-@@ -382,9 +834,20 @@ class TherapyOrchestrator(ServiceBase):
+@@ -382,9 +836,20 @@ class TherapyOrchestrator(ServiceBase):
                      current_phase=SessionPhase.POST_SESSION,
                      started_at=session.started_at,
                      ended_at=datetime.now(timezone.utc),
@@ -1143,7 +1145,7 @@ index a95b4da..b5f6c97 100644
                  logger.info("session_persisted", session_id=str(session_id))
              except Exception as e:
                  # M1-gate R2 (P1, sibling of REV-36): do NOT swallow a clinical-record
-@@ -392,57 +855,142 @@ class TherapyOrchestrator(ServiceBase):
+@@ -392,57 +857,142 @@ class TherapyOrchestrator(ServiceBase):
                  # deleting the in-memory session while the therapy record never
                  # persisted silently loses clinical data. Fail loud so the caller/API
                  # surfaces it (500) and can retry; keep the in-memory session.
@@ -1325,7 +1327,7 @@ index a95b4da..b5f6c97 100644
      async def _generate_response(
          self,
          session: Any,
-@@ -450,26 +998,31 @@ class TherapyOrchestrator(ServiceBase):
+@@ -450,26 +1000,31 @@ class TherapyOrchestrator(ServiceBase):
          technique: TechniqueDTO | None,
          treatment_plan: TreatmentPlanDTO,
          conversation_history: list[dict[str, str]],
@@ -1373,7 +1375,7 @@ index a95b4da..b5f6c97 100644
                      system_prompt=system_prompt,
                      user_message=message,
                      conversation_history=conversation_history,
-@@ -481,25 +1034,42 @@ class TherapyOrchestrator(ServiceBase):
+@@ -481,25 +1036,42 @@ class TherapyOrchestrator(ServiceBase):
                          "modality": treatment_plan.primary_modality.value,
                          "session_number": session.session_number,
                      },
@@ -1432,7 +1434,7 @@ index a95b4da..b5f6c97 100644
          if not self._technique_selector:
              return {"technique": None, "reasoning": "Technique selector not available"}
          if session.current_phase not in [SessionPhase.WORKING, SessionPhase.CLOSING]:
-@@ -510,9 +1080,6 @@ class TherapyOrchestrator(ServiceBase):
+@@ -510,9 +1082,6 @@ class TherapyOrchestrator(ServiceBase):
              modality=treatment_plan.primary_modality, session_phase=session.current_phase, user_context=user_context,
              treatment_plan={"current_phase": treatment_plan.current_phase, "skills_acquired": treatment_plan.skills_acquired},
          )
@@ -1442,7 +1444,7 @@ index a95b4da..b5f6c97 100644
          return {"technique": selection["selected"], "alternatives": selection["alternatives"], "reasoning": selection["reasoning"]}
  
      def _maybe_transition_phase(self, session_id: UUID, session: Any) -> None:
-@@ -581,12 +1148,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -581,12 +1150,8 @@ class TherapyOrchestrator(ServiceBase):
              technique_id=technique.technique_id, due_date=None, completed=False,
          )
  
@@ -1457,7 +1459,7 @@ index a95b4da..b5f6c97 100644
          return TreatmentPlanDTO(
              plan_id=plan_id,
              user_id=plan.user_id,
-@@ -594,7 +1157,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -594,7 +1159,7 @@ class TherapyOrchestrator(ServiceBase):
              severity=plan.severity,
              primary_modality=plan.primary_modality,
              adjunct_modalities=plan.adjunct_modalities,
@@ -1466,7 +1468,7 @@ index a95b4da..b5f6c97 100644
              sessions_completed=plan.total_sessions_completed,
              skills_acquired=plan.skills_acquired,
          )
-@@ -609,7 +1172,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -609,7 +1174,7 @@ class TherapyOrchestrator(ServiceBase):
          return TreatmentPlanDTO(
              plan_id=plan_id,
              user_id=user_id,
@@ -1475,7 +1477,7 @@ index a95b4da..b5f6c97 100644
              severity=SeverityLevel.MODERATE,
              primary_modality=TherapyModality.CBT,
              adjunct_modalities=[TherapyModality.MINDFULNESS],
-@@ -650,7 +1213,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -650,7 +1215,7 @@ class TherapyOrchestrator(ServiceBase):
          if not session:
              return None
  
@@ -1484,7 +1486,7 @@ index a95b4da..b5f6c97 100644
  
      async def assign_homework(
          self, session_id: UUID, homework: HomeworkDTO, user_id: UUID | None = None
-@@ -684,10 +1247,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -684,10 +1249,7 @@ class TherapyOrchestrator(ServiceBase):
  
      async def delete_session(self, session_id: UUID) -> None:
          """Delete session data."""
@@ -1496,7 +1498,7 @@ index a95b4da..b5f6c97 100644
  
      async def erase_user_data(
          self, user_id: UUID, *, audit_emit: Any = None
-@@ -714,12 +1274,27 @@ class TherapyOrchestrator(ServiceBase):
+@@ -714,12 +1276,28 @@ class TherapyOrchestrator(ServiceBase):
              set_current_user_id,
          )
          token = set_current_user_id(str(user_id))
@@ -1519,12 +1521,13 @@ index a95b4da..b5f6c97 100644
 +            for session in self._session_manager.get_user_sessions(user_id):
 +                self._session_manager.delete_session(session.session_id)
 +                self._stored_safety.pop(session.session_id, None)
++                self._unstored_turns.pop(session.session_id, None)
 +        for plan_id in [pid for pid, plan in self._treatment_plans.items() if plan.user_id == user_id]:
 +            del self._treatment_plans[plan_id]
  
      async def get_user_progress(self, user_id: UUID) -> dict[str, Any]:
          """
-@@ -771,6 +1346,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -771,6 +1349,8 @@ class TherapyOrchestrator(ServiceBase):
                          session_dates.append(ps.started_at)
                          if last_session is None or ps.started_at > last_session:
                              last_session = ps.started_at
@@ -5035,10 +5038,10 @@ index 0000000..33c4c97
 +    assert await _keys(worker) == []
 diff --git a/services/therapy_service/tests/test_mvp_192_failed_removals.py b/services/therapy_service/tests/test_mvp_192_failed_removals.py
 new file mode 100644
-index 0000000..e79a11b
+index 0000000..238bc00
 --- /dev/null
 +++ b/services/therapy_service/tests/test_mvp_192_failed_removals.py
-@@ -0,0 +1,966 @@
+@@ -0,0 +1,1067 @@
 +"""MVP-192 / MVP-196: a removal that fails leaves the session live for every worker, with the risk that a message raised
 +while it ran; of removals that overlap, one that fails does not open the session again while another one still runs.
 +It writes back only what this worker did not store because of the removal, and never over what another worker did."""
@@ -5263,7 +5266,8 @@ index 0000000..e79a11b
 +    assert worker.orch._session_manager.get_session(worker.sid).current_risk == screen_text(text).level
 +
 +
-+async def test_a_failed_removal_reports_its_own_error_and_still_stores_the_session() -> None:
++@pytest.mark.parametrize("deleted", [False, True], ids=["kept", "deleted"])
++async def test_a_failed_removal_reports_its_own_error_and_still_stores_the_session(deleted) -> None:
 +    """Postgres fails too: the caller sees the error of the delete, and Redis gets the risk."""
 +    worker = await _started()
 +    save = worker.uow.sessions.save
@@ -5272,7 +5276,7 @@ index 0000000..e79a11b
 +        await worker.turn(CRITICAL_TEXT)
 +        worker.uow.sessions.save = _raising(DatabaseDownError())
 +        raise RedisDownError
-+    _once(worker.store, "delete_session", before=_message_then_outage)
++    _once(worker.store, "delete_session", **{"after" if deleted else "before": _message_then_outage})
 +    with pytest.raises(RedisDownError):
 +        await worker.remove("end")
 +    worker.uow.sessions.save = save
@@ -5474,6 +5478,12 @@ index 0000000..e79a11b
 +
 +async def _stored(worker):
 +    return await worker.other_client.get_session(worker.sid)
++
++
++async def _expire(worker) -> None:
++    """The key is gone, and the cached session is at the version of a new one, so no write finds a conflict."""
++    await worker.other_client._client.delete(worker.store._session_key(worker.sid))
++    worker.orch._session_manager.get_session(worker.sid).version = 0
 +
 +
 +def _said(session) -> list[str]:
@@ -5753,7 +5763,7 @@ index 0000000..e79a11b
 +        _once(worker.store, "delete_session", before=_turn(worker, CRITICAL_TEXT))
 +        await worker.remove(how)
 +        await worker.assert_gone()
-+    assert not worker.orch._unstored_turns and not worker.orch._running_removals
++    assert worker.orch._unstored_turns == {} == worker.orch._running_removals
 +
 +
 +# ---- Closing round 2: what the store had decides, and only a removal deletes the key while it runs ----
@@ -5836,8 +5846,9 @@ index 0000000..e79a11b
 +@REMOVALS
 +@pytest.mark.parametrize("second", ["succeeds", "fails", "fails-late"])
 +async def test_a_removal_deletes_again_what_a_late_write_brought_back(second, how, text) -> None:
-+    """Redis takes the write after the delete. When the second delete fails, the whole removal has failed."""
++    """The key had expired, so Redis takes the write after the delete. When the second delete fails, the removal has."""
 +    worker = await _started()
++    await _expire(worker)
 +    removal, deleting = _Waiting(worker, how, deleted=True), []
 +
 +    async def _second() -> None:
@@ -5868,12 +5879,14 @@ index 0000000..e79a11b
 +async def test_every_removal_that_overlaps_a_late_write_deletes_it() -> None:
 +    """The one that has deleted again fails; the other one must not count on it."""
 +    worker = await _started()
++    await _expire(worker)
 +    overlap, removals = _Overlap(worker), []
 +
 +    async def _start() -> None:
 +        removals.extend(await overlap.start("delete", "delete"))
 +    _at_exec(worker.store, _start)
 +    await _turn(worker, NORMAL)()
++    assert await _stored(worker) is not None
 +    overlap.answers[0].set_result(None)
 +    await asyncio.sleep(0.05)
 +    overlap.answers[1].set_result(None)
@@ -5904,7 +5917,7 @@ index 0000000..e79a11b
 +    await _assert_live(worker, CRITICAL_TEXT)
 +
 +
-+@pytest.mark.parametrize("ends", ["stored", "removed"])
++@pytest.mark.parametrize("ends", ["stored", "delete", "erase"])
 +async def test_a_note_ends_with_the_next_write_or_removal_that_succeeds(ends) -> None:
 +    worker = await _started()
 +
@@ -5913,8 +5926,8 @@ index 0000000..e79a11b
 +    await _fails(worker, "delete", _turn(worker, CRITICAL_TEXT), _outage)
 +    del worker.store.get_session
 +    assert worker.sid in worker.orch._unstored_turns
-+    if ends == "removed":
-+        await worker.remove("delete")
++    if ends != "stored":
++        await worker.remove(ends)
 +        await worker.assert_gone()
 +    else:
 +        await worker.turn(NORMAL)
@@ -6004,6 +6017,97 @@ index 0000000..e79a11b
 +        await worker.remove("end")
 +    worker.uow.sessions.save = save
 +    assert (await _record(worker)).current_risk == RiskLevel.NONE
++    await _assert_live(worker, CRITICAL_TEXT)
++
++
++async def test_a_message_that_read_the_risk_before_the_removals_never_creates_the_session_again() -> None:
++    """After a restart: what the turn read is all that this worker knows of a session that is gone by now."""
++    worker = await _started()
++    await worker.turn(CRITICAL_TEXT)
++    worker.orch._session_manager._active_sessions.clear()
++    worker.orch._stored_safety.clear()
++    other, removal = _other_worker(worker), _Waiting(worker, "delete")
++
++    async def _removals() -> None:
++        await other.remove("end")
++        await removal.start()
++    _once(worker.store, "get_session", after=_removals)
++    await _turn(worker, NORMAL)()
++    await removal.fail()
++    assert await _stored(worker) is None
++
++
++@REMOVALS
++async def test_a_message_never_creates_a_session_that_was_gone_with_its_risk_before_the_removal(how) -> None:
++    """The removal finds no key, so what this worker stored last tells what the store had."""
++    worker = await _started()
++    await worker.turn(CRITICAL_TEXT)
++    await _other_worker(worker).remove("end")
++    await _fails(worker, how, _turn(worker, NORMAL))
++    assert await _stored(worker) is None
++
++
++async def test_a_crisis_during_the_write_of_another_message_does_not_count_as_stored() -> None:
++    """That write was already on its way without the risk; then the key goes, and the removal keeps the crisis out."""
++    worker = await _started()
++    paging, paged, turns = asyncio.Event(), asyncio.Event(), []
++
++    async def _publish(event):
++        paging.set()
++        await paged.wait()
++    worker.orch._crisis_publisher = _publish
++
++    async def _crisis_starts() -> None:
++        turns.append(asyncio.create_task(worker.turn(CRITICAL_TEXT)))
++        await paging.wait()
++    _at_exec(worker.store, _crisis_starts)
++    await worker.orch._persist_session(worker.orch._session_manager.get_session(worker.sid))
++    assert (await _stored(worker)).current_risk == RiskLevel.NONE
++    await _other_worker(worker).remove("delete")
++
++    async def _crisis_ends() -> None:
++        paged.set()
++        assert (await turns[0]).success is True
++    await _fails(worker, "delete", _crisis_ends)
++    await _assert_live(worker, CRITICAL_TEXT)
++
++
++async def test_a_write_from_before_the_skipped_message_does_not_end_the_note() -> None:
++    """It lands after a removal whose write-back has failed too, and it does not hold the crisis."""
++    worker = await _started()
++
++    async def _outage() -> None:
++        worker.store.get_session = _raising(RedisDownError())
++
++    async def _removal() -> None:
++        await _fails(worker, "delete", _turn(worker, CRITICAL_TEXT), _outage)
++        del worker.store.get_session
++    _at_exec(worker.store, _removal)
++    await worker.orch._persist_session(worker.orch._session_manager.get_session(worker.sid))
++    stored = await _stored(worker)
++    assert (stored.version, stored.current_risk) == (2, RiskLevel.NONE)
++    await _fails(worker, "delete")
++    await _assert_live(worker, CRITICAL_TEXT)
++
++
++async def test_the_record_gets_the_risk_of_a_message_during_a_second_delete_that_fails() -> None:
++    worker = await _started()
++    await _expire(worker)
++    removal = _Waiting(worker, "end", deleted=True)
++
++    async def _crisis_then_failure() -> None:
++        await _turn(worker, CRITICAL_TEXT)()
++        raise RedisDownError
++
++    async def _starts() -> None:
++        await removal.start()
++        _once(worker.store, "delete_session", before=_crisis_then_failure)
++    _at_exec(worker.store, _starts)
++    await worker.orch._persist_session(worker.orch._session_manager.get_session(worker.sid))
++    removal.answer.set_result(None)
++    with pytest.raises(RedisDownError):
++        await removal.removal
++    assert (await _record(worker)).current_risk == RiskLevel.CRITICAL
 +    await _assert_live(worker, CRITICAL_TEXT)
 diff --git a/services/therapy_service/tests/test_mvp_192_removed_sessions.py b/services/therapy_service/tests/test_mvp_192_removed_sessions.py
 new file mode 100644

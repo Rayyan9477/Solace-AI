@@ -1,0 +1,33 @@
+{
+  "consumer": "user-service",
+  "producer": "orchestrator-service",
+  "event_type": "user.erasure.completed",
+  "example": {
+    "event_type": "user.erasure.completed",
+    "user_id": "00000000-0000-4000-a000-000000000001",
+    "session_id": null,
+    "metadata": {
+      "event_id": "00000000-0000-4000-f000-000000000017",
+      "timestamp": "2026-12-24T00:00:00+00:00",
+      "correlation_id": "00000000-0000-4000-e000-000000000002",
+      "causation_id": "00000000-0000-4000-f000-000000000010",
+      "version": 1,
+      "source_service": "orchestrator-service"
+    },
+    "service_name": "orchestrator-service",
+    "erasure_request_id": "00000000-0000-4000-e000-000000000002",
+    "stores": {
+      "orchestrator_checkpoints": 1,
+      "orchestrator_threads": 1,
+      "event_tables": 1
+    },
+    "completed_at": "2026-12-24T00:00:00Z"
+  },
+  "rules": {
+    "service_name": "equals:\"orchestrator-service\"",
+    "erasure_request_id": "uuid",
+    "metadata.source_service": "equals:\"orchestrator-service\"",
+    "metadata.correlation_id": "uuid",
+    "user_id": "uuid"
+  }
+}

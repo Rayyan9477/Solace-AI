@@ -22,10 +22,12 @@ from uuid import UUID
 
 import structlog
 
+from solace_common.request_context import get_current_user_id
 from solace_infrastructure.database import ConnectionPoolManager
 from solace_security.phi_codec import PHICodec
 
 from ..domain.entities import PersonalityProfile, ProfileSnapshot, TraitAssessment
+from ..domain.errors import ProfileErasedError, ProfileVersionConflictError
 from ..domain.value_objects import AssessmentMetadata, CommunicationStyle, OceanScores
 from ..schemas import AssessmentSource
 from .repository import PersonalityRepositoryPort
@@ -52,6 +54,7 @@ class PostgresPersonalityRepository(PersonalityRepositoryPort):
     _profiles_table = "public.personality_profiles"
     _assessments_table = "public.trait_assessments"
     _snapshots_table = "public.profile_snapshots"
+    _tombstones_table = "public.personality_erasure_tombstones"
 
     def __init__(self, *, codec: PHICodec, pool_name: str = "default") -> None:
         self._codec = codec
@@ -72,6 +75,15 @@ class PostgresPersonalityRepository(PersonalityRepositoryPort):
             self._codec.decrypt(value, field=f"personality_profiles.{column}", owner_id=row["user_id"])
         )
 
+    @staticmethod
+    async def _lock_user(conn: Any, user_id: UUID) -> None:
+        """Wait until no other transaction, in any process, saves or erases this user's profile.
+
+        A statement of its own: the next one then sees what the earlier transaction committed.
+        """
+        await conn.fetchval(
+            "SELECT pg_advisory_xact_lock(hashtext('personality_profiles:' || $1::text))", str(user_id))
+
     async def save_profile(self, profile: PersonalityProfile) -> None:
         """Save the user's one personality profile, with its clinical columns encrypted.
 
@@ -81,6 +93,11 @@ class PostgresPersonalityRepository(PersonalityRepositoryPort):
         Saves for one user run one at a time, in every process. Two overlapping first saves share the
         profile id, and the one that loses would fail on the primary key, which ``ON CONFLICT (user_id)``
         does not cover.
+
+        Raises:
+            ProfileErasedError: the user has a tombstone (see ``delete_user_data``). Nothing was stored.
+            ProfileVersionConflictError: ``profile.version`` does not follow the stored version, so the profile
+                was made from an older one. Nothing was stored.
         """
         profile.touch()
         owner_id = profile.user_id
@@ -94,9 +111,10 @@ class PostgresPersonalityRepository(PersonalityRepositoryPort):
                 id, user_id, ocean_scores, communication_style,
                 assessment_count, stability_score, assessment_history,
                 created_at, updated_at, version, encryption_key_id
-            ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
             )
+            SELECT $1::uuid, $2::uuid, $3::jsonb, $4::jsonb, $5::integer, $6::double precision, $7::jsonb,
+                   $8::timestamptz, $9::timestamptz, $10::integer, $11::text
+            WHERE NOT EXISTS (SELECT 1 FROM {self._tombstones_table} WHERE user_id = $2::uuid)
             ON CONFLICT (user_id) DO UPDATE SET
                 ocean_scores = EXCLUDED.ocean_scores,
                 communication_style = EXCLUDED.communication_style,
@@ -106,11 +124,11 @@ class PostgresPersonalityRepository(PersonalityRepositoryPort):
                 updated_at = EXCLUDED.updated_at,
                 version = EXCLUDED.version,
                 encryption_key_id = EXCLUDED.encryption_key_id
+            WHERE personality_profiles.version = EXCLUDED.version - 1
         """
         async with ConnectionPoolManager.transaction(self._pool_name) as conn:
-            await conn.fetchval(
-                "SELECT pg_advisory_xact_lock(hashtext('personality_profiles:' || $1::text))", str(owner_id))
-            await conn.execute(
+            await self._lock_user(conn, owner_id)
+            result = await conn.execute(
                 query,
                 profile.profile_id,
                 owner_id,
@@ -124,8 +142,19 @@ class PostgresPersonalityRepository(PersonalityRepositoryPort):
                 profile.version,
                 self._codec.active_key_id,
             )
+            if result.split()[-1] == "0":
+                await self._raise_not_saved(conn, owner_id)
         self._stats["profiles_saved"] += 1
         logger.debug("profile_saved_postgres", profile_id=str(profile.profile_id))
+
+    async def _raise_not_saved(self, conn: Any, user_id: UUID) -> NoReturn:
+        """Say why the upsert changed no row. Without a tombstone only the version check can stop it."""
+        version = await conn.fetchval(
+            f"SELECT version FROM {self._profiles_table} WHERE user_id = $1 "
+            f"AND NOT EXISTS (SELECT 1 FROM {self._tombstones_table} WHERE user_id = $1)", user_id)
+        if version is None:
+            raise ProfileErasedError("the user's personality data has been erased")
+        raise ProfileVersionConflictError("the stored personality profile has another version")
 
     async def get_profile(self, profile_id: UUID) -> PersonalityProfile | None:
         """Get a profile by ID from PostgreSQL."""
@@ -225,30 +254,25 @@ class PostgresPersonalityRepository(PersonalityRepositoryPort):
             return [self._row_to_snapshot(dict(row)) for row in rows]
 
     async def delete_user_data(self, user_id: UUID) -> int:
-        """Delete all data for a user (GDPR) from PostgreSQL."""
+        """Delete all of the user's personality data (GDPR) and leave a tombstone, in one transaction.
+
+        From then on ``save_profile`` refuses the user. Returns the rows deleted: 0 when a repeated erase finds
+        nothing, and the tombstone keeps its first time.
+
+        Raises:
+            PermissionError: the caller does not act as this user. RLS would hide the rows, and "0 deleted" would
+                look like a finished erasure.
+        """
+        if get_current_user_id() != str(user_id):
+            raise PermissionError("personality data can be erased only while acting as its owner")
         deleted_count = 0
-
         async with ConnectionPoolManager.transaction(self._pool_name) as conn:
-            # Get profile ID first
-            query = f"SELECT id FROM {self._profiles_table} WHERE user_id = $1"
-            row = await conn.fetchrow(query, user_id)
-            profile_id = row["id"] if row else None
-
-            # Delete snapshots
-            if profile_id:
-                snapshots_query = f"DELETE FROM {self._snapshots_table} WHERE profile_id = $1"
-                result = await conn.execute(snapshots_query, profile_id)
+            await self._lock_user(conn, user_id)
+            for table in (self._snapshots_table, self._assessments_table, self._profiles_table):
+                result = await conn.execute(f"DELETE FROM {table} WHERE user_id = $1", user_id)
                 deleted_count += int(result.split()[-1])
-
-            # Delete assessments
-            assessments_query = f"DELETE FROM {self._assessments_table} WHERE user_id = $1"
-            result = await conn.execute(assessments_query, user_id)
-            deleted_count += int(result.split()[-1])
-
-            # Delete profile
-            profiles_query = f"DELETE FROM {self._profiles_table} WHERE user_id = $1"
-            result = await conn.execute(profiles_query, user_id)
-            deleted_count += int(result.split()[-1])
+            await conn.execute(
+                f"INSERT INTO {self._tombstones_table} (user_id) VALUES ($1) ON CONFLICT DO NOTHING", user_id)
 
         self._stats["deletes"] += deleted_count
         logger.info("user_data_deleted_postgres", user_id=str(user_id), deleted_count=deleted_count)

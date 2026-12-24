@@ -46,7 +46,7 @@ def app(mock_orchestrator: MagicMock):
         user_id=TEST_USER_ID, token_type=TokenType.ACCESS, roles=["user"],
     )
     test_app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(
-        service_name="test-service", permissions=["personality:read", "personality:write"],
+        service_name="test-service", permissions=["service:read:personality", "service:write:personality"],
     )
     return test_app
 
@@ -240,8 +240,13 @@ class TestErrorHandling:
     def test_service_unavailable(self) -> None:
         """Test error when service not initialized."""
         from fastapi import FastAPI
+        from solace_security.middleware import AuthenticatedService, get_current_service
+
         test_app = FastAPI()
         test_app.include_router(router, prefix="/api/v1/personality")
+        # A caller is authenticated before anything else is looked at (the access audit is first).
+        test_app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(
+            service_name="test-service", permissions=["service:write:personality"])
         client = TestClient(test_app, raise_server_exceptions=False)
         response = client.post(
             "/api/v1/personality/detect",

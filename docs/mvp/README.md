@@ -6,25 +6,25 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 ## Current state
 
-*Edit this section by hand when the phase changes. Last updated 2026-12-24 20:45 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
+*Edit this section by hand when the phase changes. Last updated 2026-12-24 21:35 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
 
-- **Phase:** W0 passed (barrier tree `fe7022d`, 2026-11-24). W1 is open: 49 of 69 tasks are done (without the F tasks), and WS-12.3 (crisis lexicon v1) is in its last part and closing batch. No W1 chat task is on the branch yet: they are held patches. W2 is 1 of 77 and W3 is 0 of 64; both are being built and held. Work is on branch `claude/sleepy-bell-1va8qc` (HEAD `dc654d7`, pushed: the W1 landing `dc80962`, the W2 landing step 1 `250c5e9`, then `e32c13b`, `351c556` and `dc654d7`). `main` is `1a720d3` and is untouched.
-- **Counts (20:45 UTC, from the task rows in TRACKER.md):** 189 of 334 done (W1 69 of 70 rows, WS-12.3 open; W2 54 of 77); 55 built and reviewed and held in `exec-state/pending/` (127 files); 11 in progress; 79 not started.
+- **Phase:** W0 passed (barrier tree `fe7022d`, 2026-11-24). W1 is open: 49 of 69 tasks are done (without the F tasks), and WS-12.3 (crisis lexicon v1) is in its last part and closing batch. No W1 chat task is on the branch yet: they are held patches. W2 is 1 of 77 and W3 is 0 of 64; both are being built and held. Work is on branch `claude/sleepy-bell-1va8qc` (HEAD `91cc373`, pushed; the W3 landing step 1 commit follows at about 22:05 UTC). `main` is `1a720d3` and is untouched.
+- **Counts (21:29 UTC, from the task rows in TRACKER.md):** 230 of 334 done (W0 65, W1 69 of 70 with WS-12.3 open, W2 55 of 77, W3 41 of 64); 17 built and reviewed and held in `exec-state/pending/` (130 files); 12 in progress; 75 not started. The controller's 219 counts without the F tasks.
 - **Decided today (owner, 2026-12-23):**
   - The provisional crisis values are accepted for building (gate R-33 open).
   - Clinician sign-off (X-15, X-04) comes after a controlled launch.
   - D13: the shared revocation check fails open on a Redis error for access and service tokens, and refuses refresh and API-key tokens.
   - Target: W1 to W3 engineering by 2026-12-25 19:00 UTC, with quality first.
-- **Landed on the branch (unchanged):** W1 68 of 69 (controller's count); W2 54 of 77 (55 with WS-17.F1); W3 none yet. **Corrected:** the W2 landing's 3 red clinical-record cases are fixed in `dc654d7`. **WS-12.3 (word list):** one last bounded round in `lexfin` (22 points; six reference versions as the floor; E2 withdrawn); then W1 landing step 2, the live runs and the W1 barrier. Known red until then: `test_danger_to_others_is_flagged`. **Held since 17:39:** WS-10.15, WS-16.7, WS-16.10 with WS-16.11, WS-11.11 (W2); WS-06.12, WS-14.F3 (W3); WS-18.15, WS-18.18, WS-18.19 (W5). **In the hold check:** WS-18.8 (W3), WS-11.8 and WS-05.11 (W2). **Owner (17:20 UTC):** use a swarm of Opus and Sonnet agents. **Docker Hub refuses sign-in from this VM since about 16:50 UTC;** `build-local.sh` uses the digest from `mirror.gcr.io`. **W3 joint run** in `w3final`: the red groups found so far are fixed. New: `briefs/W4-W5-readiness.md` and `plan/W4-W5-order.md`. Patches of landed tasks stay in `pending/` as history (HANDOVER section 4).
-- **Next:** WS-12.3 final round (`lexfin`), then W1 landing step 2, the live runs and the W1 barrier; then the W2 landing step 2 and the W3 landing step 1 (after the `w3final` joint run); then W4 and W5 after W3 (see HANDOVER sections 4 and 5).
+- **W3 landing step 1** (41 tracker tasks plus WS-14.F3 and WS-18.F1) is on the working tree; the commit follows at about 22:05 UTC. **Usage limit:** new agents were refused from about 20:57 to 21:05 UTC; they work again; the limit resets 2026-12-29 02:00 UTC. **Held now:** WS-11.8, WS-11.12 (W2); WS-18.15, WS-18.18, WS-18.19 (W5). **In hold checks:** WS-05.11, WS-17.17 with WS-17.18, WS-08.14. **Running:** see `lanes.txt`. **WS-12.3:** the last word-list round (`lexfin`); then W1 landing step 2 and the live runs. **Estimate given to the owner:** W1 on 25 December (evening, Pakistan time), W2 on 26 December, W3 on 27 December; about 31 December if the usage limit blocks until its reset. Patches of landed tasks stay in `pending/` as history (HANDOVER section 4).
+- **Next:** WS-12.3 final round, then W1 landing step 2, the live runs and the W1 barrier; then the W2 landing step 2 and the W3 landing step 1 (the commit at about 22:05 UTC); then W4 and W5 after W3 (see HANDOVER sections 4 and 5).
 - **Owner actions open:** X-05 (named on-call clinicians; blocks go-live), X-07 (public age keys by the end of W3), X-14 (cloud egress host), X-01, X-03, X-06, X-08 and X-09. See [OPEN-ITEMS.md](OPEN-ITEMS.md).
 
 ## Progress
 
 <!-- mvp:summary:start -->
 
-- Tasks done: **189 / 334** (active 70, blocked 0, deferred 0).
-- Register entries fixed: **197 / 351**.
+- Tasks done: **230 / 334** (active 30, blocked 0, deferred 0).
+- Register entries fixed: **231 / 351**.
 - Per-wave and per-workstream counts: [TRACKER.md](TRACKER.md).
 
 <!-- mvp:summary:end -->

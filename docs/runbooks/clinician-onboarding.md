@@ -9,12 +9,12 @@ monitored fallback mailbox in `NOTIFICATION_FALLBACK_ONCALL_EMAIL`.
 ## 1. Create the account
 
 ```bash
-docker compose exec -T user-service python -m scripts.provision_clinician \
+docker compose exec -T user-service /app/docker/entrypoint.sh python -m scripts.provision_clinician \
   --email "clinician@example.org" --display-name "Dr Example" --phone "+15555550100"
 ```
 
-If the deployment passes secrets as `*_FILE`, put `/app/docker/entrypoint.sh` before `python`: `exec` skips the entry
-script that loads them.
+Keep `/app/docker/entrypoint.sh` in the command: `exec` skips the entry script that loads the secrets from their files,
+and without it the command stops before it creates anything.
 
 | Flag | Meaning |
 |---|---|

@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 from uuid import uuid4
@@ -310,9 +310,16 @@ CALLS: dict[tuple[type, str], Callable[[Any], Awaitable[Any]]] = {
     (PostgresOutboxStore, "reset_to_pending"): lambda s: s.reset_to_pending(uuid4()),
     (PostgresOutboxStore, "mark_failed"): lambda s: s.mark_failed(uuid4(), "RuntimeError"),
     (PostgresOutboxStore, "increment_retry"): lambda s: s.increment_retry(uuid4()),
+    (PostgresOutboxStore, "delete_for_user"): lambda s: s.delete_for_user(
+        uuid4(), keep_event_types=(), keep_unsent_event_types=()),
+    (PostgresOutboxStore, "count_unsent_for_user"): lambda s: s.count_unsent_for_user(uuid4(), ()),
+    (PostgresOutboxStore, "purge_published"): lambda s: s.purge_published(timedelta(days=7)),
+    (PostgresOutboxStore, "purge_failed"): lambda s: s.purge_failed(timedelta(days=30)),
+    (PostgresOutboxStore, "count_failed_without_dead_letter"): lambda s: s.count_failed_without_dead_letter(),
     (PostgresIdempotencyStore, "ensure_table"): lambda s: s.ensure_table(),
     (PostgresIdempotencyStore, "mark_processed"): lambda s: s.mark_processed(uuid4(), "g-f1"),
     (PostgresIdempotencyStore, "was_processed"): lambda s: s.was_processed(uuid4(), "g-f1"),
+    (PostgresIdempotencyStore, "purge"): lambda s: s.purge(["g-f1"], timedelta(days=30)),
     (PostgresDLQStore, "ensure_table"): lambda s: s.ensure_table(),
     (PostgresDLQStore, "save"): lambda s: s.save(_dlq_record()),
     (PostgresDLQStore, "get"): lambda s: s.get(uuid4()),
@@ -326,9 +333,14 @@ CALLS: dict[tuple[type, str], Callable[[Any], Awaitable[Any]]] = {
     (PostgresDLQStore, "record_redrive_failure"): lambda s: s.record_redrive_failure(uuid4(), "x", None, False),
     (PostgresDLQStore, "release_redrivable"): lambda s: s.release_redrivable([_dlq_record()]),
     (PostgresDLQStore, "count_unresolved_by_group"): lambda s: s.count_unresolved_by_group(["g-f1"]),
+    (PostgresDLQStore, "delete_for_user"): lambda s: s.delete_for_user(
+        uuid4(), ["g-f1"], keep_event_types=(), keep_unresolved_event_types=()),
+    (PostgresDLQStore, "count_unresolved_for_user"): lambda s: s.count_unresolved_for_user(uuid4(), ["g-f1"], ()),
+    (PostgresDLQStore, "purge_resolved"): lambda s: s.purge_resolved(["g-f1"], timedelta(days=30)),
 }
 _ANSWERS_WITH_A_ROW = {"pending_stats": {"pending": 0, "oldest_seconds": 0.0}, "increment_retry": {"retry_count": 1},
-                       "count_unresolved": {"cnt": 0}}
+                       "count_unresolved": {"cnt": 0}, "count_unsent_for_user": {"cnt": 0},
+                       "count_failed_without_dead_letter": {"cnt": 0}, "count_unresolved_for_user": {"cnt": 0}}
 every_method = pytest.mark.parametrize(
     ("cls", "method"), CALLS, ids=[f"{cls.__name__}.{method}" for cls, method in CALLS])
 

@@ -499,7 +499,7 @@ def test_the_log_chain_masks_escaped_numbers_in_exceptions_bodies_and_keys(monke
     redacted = runtime_logging.redact_credentials(None, "error", event)
     logged = phi_sanitizer_processor(None, "error", redacted)
     assert not re.search(r"7946|2079", json.dumps(logged))
-    assert logged["error"] == "KeyError('********0123')"
+    assert logged["error"] == "KeyError: [REDACTED]"
     assert logged["by_contact"] == {"[key]": "seen"}
 
 
@@ -653,7 +653,9 @@ def test_operational_values_read_exactly_as_before(kind):
     changed = [
         (value, masked)
         for value in (_log_value(rng, kind) for _ in range(1500))
-        if (masked := detector.detect(value).masked_text) != _old_mask(value)
+        # A UUID is never masked, whatever the old patterns did with it (WS-09.14).
+        if (masked := detector.detect(value).masked_text)
+        != (value if kind == "uuid" else _old_mask(value))
     ]
     assert changed[:5] == []
 

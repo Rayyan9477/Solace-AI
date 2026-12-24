@@ -15,6 +15,8 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from deploy.env.compose_render import container_environment
+from deploy.env.registry import load_registry
 from solace_security.rate_limit import AUTH_ROUTE_LIMITS
 from solace_testing.e2e import MVP_SERVICES, StackConfig, compose_config
 
@@ -41,7 +43,11 @@ def render(tmp_path_factory):
                             "--environment", environment, "--out", str(run)], cwd=REPO, check=True, capture_output=True,
                            timeout=300)
             config = StackConfig(profile, environment, run_dir=run)
-            cache[profile, environment] = compose_config(config.compose_files, config.env_file)["services"]
+            rendered = compose_config(config.compose_files, config.env_file)
+            # what each process sees: a secret arrives as a file (IF-22), so NAME_FILE alone says nothing
+            for name, spec in rendered["services"].items():
+                spec["process_env"] = container_environment(rendered, name)
+            cache[profile, environment] = rendered["services"]
         return cache[profile, environment]
 
     return _render
@@ -63,7 +69,9 @@ def test_d04_dev_stacks_reach_the_fake_llm_as_bedrock(render):
         env = services[svc]["environment"]
         assert _differs(env, {"LLM_PROVIDER": "bedrock", "BEDROCK_ENDPOINT_URL": "http://fake-llm:8080",
                               "BEDROCK_MODEL_ID": "fake-llm-model", "LLM_PHI_EGRESS_APPROVED": "true"}) == [], svc
-        assert _set(env, NO_LLM_KEYS) == [], svc
+        assert _set(services[svc]["process_env"], NO_LLM_KEYS) == [], svc
+        # the entry script refuses NAME beside NAME_FILE, also when NAME is empty: the service would not start
+        assert not {"LLM_PORTKEY_API_KEY", "LLM_ANTHROPIC_API_KEY"} & set(env), svc
 
 
 @pytest.mark.parametrize("environment", ["staging", "production"])
@@ -72,7 +80,7 @@ def test_d04_strict_stacks_run_bedrock_with_the_llm_off_and_no_override(render, 
     for svc in LLM_SERVICES:
         env = services[svc]["environment"]
         assert _differs(env, {"LLM_PROVIDER": "bedrock", "LLM_PHI_EGRESS_APPROVED": "false"}) == [], svc
-        assert _set(env, NO_LLM_KEYS) == [], svc
+        assert _set(env, NO_LLM_KEYS) == _set(services[svc]["process_env"], NO_LLM_KEYS) == [], svc
     # the prod file removes the dev-only names; the overlay must not bring one back, not even empty
     returned = {svc: sorted({*DEV_ONLY_LLM_KEYS} & set(services[svc]["environment"])) for svc in MVP_SERVICES}
     assert {svc: names for svc, names in returned.items() if names} == {}
@@ -135,6 +143,29 @@ def test_mvp_039_alert_mails_go_to_the_ops_mailbox_in_mailpit(render, profile, e
     assert set(alertmanager["networks"]) & set(services["mailpit"]["networks"]) & set(services["prometheus"]["networks"])
     assert not alertmanager.get("ports") and not alertmanager.get("container_name")
     assert alertmanager["image"].startswith("prom/alertmanager:")
+
+
+# required in strict only: the dev mailpit offers no login
+STRICT_ONLY = {"EMAIL_SMTP_USERNAME", "EMAIL_SMTP_PASSWORD"}
+
+
+@pytest.mark.parametrize(("profile", "environment"), STACKS)
+def test_mvp_349_every_required_secret_of_the_run_reaches_its_readers(render, profile, environment):
+    """The generator's two forms (values in dev, files in strict) both end in the file each container loads."""
+    services, seen = render(profile, environment), 0
+    empty = []
+    for row in load_registry():
+        if not (row.secret and row.source and row.required_in_strict) or row.retired:
+            continue
+        for svc in set(row.services) & set(services):
+            seen += 1
+            if bool(services[svc]["process_env"].get(row.name)) != (profile == "strict" or row.name not in STRICT_ONLY):
+                empty.append((svc, row.name))
+    assert seen > 80 and empty == []
+    for svc in MVP_SERVICES:
+        env = services[svc]["process_env"]
+        assert env["REDIS_URL"] == f"redis://:{services['redis']['process_env']['REDIS_PASSWORD']}@redis:6379/0", svc
+        assert env["POSTGRES_PASSWORD"] == services["postgres"]["process_env"]["SOLACE_APP_PASSWORD"], svc
 
 
 @pytest.mark.parametrize(("profile", "environment"), STACKS)

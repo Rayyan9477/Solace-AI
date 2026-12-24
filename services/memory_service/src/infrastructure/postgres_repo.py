@@ -51,6 +51,7 @@ from sqlalchemy.sql.dml import Insert
 from sqlalchemy.sql.selectable import Select
 
 from solace_clinical import CATEGORIES
+from solace_common.request_context import get_current_user_id
 from solace_infrastructure.database.connection_manager import ConnectionPoolManager
 from solace_security.phi_codec import PHICodec, PHIDecryptError
 
@@ -109,25 +110,6 @@ memory_user_profiles = Table(
     "memory_user_profiles", metadata,
     Column("id", PG_UUID(as_uuid=True), primary_key=True),
     Column("user_id", PG_UUID(as_uuid=True), nullable=False),
-)
-
-user_facts = Table(
-    "user_facts", metadata,
-    Column("id", PG_UUID(as_uuid=True), primary_key=True, default=uuid4),
-    Column("user_id", PG_UUID(as_uuid=True), nullable=False, index=True),
-    Column("category", String(50), nullable=False, index=True),
-    Column("content", Text, nullable=False),
-    Column("confidence", Numeric(5, 4), default=Decimal("0.7")),
-    Column("importance", Numeric(5, 4), default=Decimal("0.5")),
-    Column("status", String(50), default="active"),
-    Column("source_session_id", PG_UUID(as_uuid=True), nullable=True),
-    Column("version", Numeric, default=1),
-    Column("supersedes", PG_UUID(as_uuid=True), nullable=True),
-    Column("verified_at", DateTime(timezone=True), nullable=True),
-    Column("created_at", DateTime(timezone=True), default=lambda: datetime.now(UTC)),
-    Column("updated_at", DateTime(timezone=True), default=lambda: datetime.now(UTC)),
-    Column("related_entities", JSON, default=list),
-    Column("metadata", JSON, default=dict),
 )
 
 therapeutic_events = Table(
@@ -672,7 +654,13 @@ class PostgresRepository:
         """Delete all data for a user (GDPR compliance).
 
         Returns the rows removed as (records, summaries, profiles, events); facts are records.
+
+        Raises:
+            RuntimeError: the caller does not act as the user. Row level security would hide the rows, and
+                the erasure would remove none and look complete.
         """
+        if get_current_user_id() != str(user_id):
+            raise RuntimeError("a user's memory rows can only be erased as that user (acting_as_user)")
         async with self.session() as session:
             r1 = await session.execute(delete(memory_records).where(memory_records.c.user_id == user_id))
             r2 = await session.execute(delete(session_summaries).where(session_summaries.c.user_id == user_id))

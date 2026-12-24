@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import weakref
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import uuid4
@@ -12,7 +13,7 @@ from structlog.testing import capture_logs
 
 from services.memory_service.src.domain.models import MemoryRecord, MemoryServiceSettings
 from services.memory_service.src.domain.service import MemoryService
-from services.memory_service.src.infrastructure.hybrid_search import HybridSearchEngine
+from services.memory_service.src.infrastructure import hybrid_search
 from services.memory_service.src.infrastructure.postgres_repo import PostgresRepository
 
 SETTINGS = MemoryServiceSettings(enable_auto_consolidation=False, enable_decay=False)
@@ -154,51 +155,83 @@ async def test_mvp_283_a_query_ranks_more_candidates_than_it_returns(query, limi
     assert len(result.records) == limit
 
 
-# --- the service: the search index, shared by all users, holds text only while it is searched -----
+# --- the service: a search index holds text only while it is searched -----------------------------
 
 
-def _index_text(engine: HybridSearchEngine) -> list:
-    """Everything the engine still knows of the texts it was given."""
-    return [*engine._bm25._documents.values(), *engine._semantic._documents.values(),
-            *([] if engine._bm25._retriever is None else [engine._bm25._retriever.vocab_dict])]
+class _WatchedIndexes:
+    """Sees every index the service builds and every text put in one, and keeps none of them alive."""
+
+    def __init__(self, monkeypatch) -> None:
+        self._seen: list[weakref.ref] = []
+        self._searches = 0
+        self.texts_alive: list[int] = []  # at each search; the service catches an assert made there
+        watch = self
+
+        class _Index(hybrid_search.BM25Index):
+            def __init__(self, **options) -> None:
+                super().__init__(**options)
+                watch._seen.append(weakref.ref(self))
+
+            def add_document(self, doc) -> None:
+                watch._seen.append(weakref.ref(doc))
+                super().add_document(doc)
+
+            def search(self, query, limit=20):
+                watch._searches += 1
+                watch.texts_alive.append(
+                    sum(isinstance(seen, hybrid_search.SearchDocument) for seen in _index_text(watch)))
+                return super().search(query, limit)
+
+        self.index_class = _Index
+        monkeypatch.setattr(hybrid_search, "BM25Index", _Index)
+
+    def get_statistics(self) -> dict[str, int]:
+        return {"searches": self._searches}
 
 
-def _searching_service(repo=None) -> tuple[MemoryService, HybridSearchEngine]:
-    engine = HybridSearchEngine()
-    return MemoryService(settings=SETTINGS, postgres_repo=repo, search_engine=engine), engine
+def _index_text(engine: _WatchedIndexes) -> list:
+    """Every index and every indexed text that is still in the process."""
+    return [seen() for seen in engine._seen if seen() is not None]
+
+
+def _searching_service(monkeypatch, repo=None) -> tuple[MemoryService, _WatchedIndexes]:
+    return MemoryService(settings=SETTINGS, postgres_repo=repo), _WatchedIndexes(monkeypatch)
 
 
 # "sister" is ranked, "absent" matches nothing
 @pytest.mark.parametrize(("query", "found"), [("sister", 20), ("absent", 0)])
 @pytest.mark.parametrize("durable", [True, False], ids=["store", "process"])
-async def test_mvp_061_no_text_stays_in_the_search_index(durable, query, found) -> None:
+async def test_mvp_061_no_text_stays_in_the_search_index(monkeypatch, durable, query, found) -> None:
     user_id = uuid4()
     texts = [f"synthetic note {i} about my sister" for i in range(30)]
-    service, engine = _searching_service(_RecordingRepo(records=[_row(content=t) for t in texts]) if durable else None)
+    service, engine = _searching_service(
+        monkeypatch, _RecordingRepo(records=[_row(content=t) for t in texts]) if durable else None)
     for text in () if durable else texts:
         service._store_to_tier(MemoryRecord(user_id=user_id, tier="tier_3_session", content=text), "tier_3_session")
     result = await service.retrieve_memories(**_retrieve(user_id, query=query))
     assert len(result.records) == found
     assert engine.get_statistics()["searches"] == 1  # the index was used
+    assert engine.texts_alive == [30]  # and the watch saw every text in it
     assert _index_text(engine) == []
 
 
-@pytest.mark.parametrize("broken", ["index_document", "search"])
+@pytest.mark.parametrize("broken", ["add_document", "search"])
 async def test_mvp_061_no_text_stays_when_the_search_fails(monkeypatch, broken) -> None:
-    service, engine = _searching_service(_RecordingRepo(records=[_row(content=f"sister {MARKER}")] * 2))
-    real_index, indexed = engine.index_document, []
+    service, engine = _searching_service(
+        monkeypatch, _RecordingRepo(records=[_row(content=f"sister {MARKER}") for _ in range(2)]))
+    real_index, indexed = engine.index_class.add_document, []
 
-    def _index(doc_id, content):
-        if broken == "index_document" and indexed:
+    def _index(self, doc):
+        if broken == "add_document" and indexed:
             raise RuntimeError(f"index failed: {MARKER}")
-        indexed.append(doc_id)
-        real_index(doc_id, content)
+        indexed.append(doc.doc_id)
+        real_index(self, doc)
 
-    def _search(query, limit):
+    def _search(self, query, limit):
         raise RuntimeError(f"search failed: {MARKER}")
 
-    monkeypatch.setattr(engine, "index_document", _index)
-    monkeypatch.setattr(engine, "search", _search)
+    monkeypatch.setattr(engine.index_class, "add_document", _index)
+    monkeypatch.setattr(engine.index_class, "search", _search)
     with capture_logs() as logs:
         result = await service.retrieve_memories(**_retrieve(query="sister"))
     assert len(result.records) == 2 and indexed  # the substring match answers
@@ -207,7 +240,7 @@ async def test_mvp_061_no_text_stays_when_the_search_fails(monkeypatch, broken) 
     assert [e["error_type"] for e in logs if e["event"] == "hybrid_search_failed_using_fallback"] == ["RuntimeError"]
 
 
-async def test_mvp_061_a_read_in_flight_leaves_no_text_behind_an_erasure() -> None:
+async def test_mvp_061_a_read_in_flight_leaves_no_text_behind_an_erasure(monkeypatch) -> None:
     reading, erased = asyncio.Event(), asyncio.Event()
 
     class _SlowRepo(_RecordingRepo):
@@ -220,13 +253,14 @@ async def test_mvp_061_a_read_in_flight_leaves_no_text_behind_an_erasure() -> No
             return {}
 
     user_id = uuid4()
-    service, engine = _searching_service(_SlowRepo(records=[_row(content="my sister")]))
+    service, engine = _searching_service(monkeypatch, _SlowRepo(records=[_row(content="my sister")]))
     read = asyncio.create_task(service.retrieve_memories(**_retrieve(user_id, query="sister")))
     await reading.wait()
     await service.delete_user_data(user_id)
     erased.set()
     await read
     assert engine.get_statistics()["searches"] == 1
+    assert engine.texts_alive == [1]
     assert _index_text(engine) == []
 
 

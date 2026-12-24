@@ -43,6 +43,10 @@ SWEEP_STOP_SECONDS = 4.0
 _CHANNEL = ChannelType.EMAIL
 
 
+class _ErasedMeanwhile(Exception):  # noqa: N818 - an outcome, not an error
+    """The user was erased after the sweep listed the window (D-24): nothing is owed, and nobody else is mailed."""
+
+
 class RiskDigest:
     """One ``RISK_ALERT`` mail per user and window: to the clinicians on call, else to the fallback mailbox."""
 
@@ -72,7 +76,8 @@ class RiskDigest:
         """Mail the summary of every window that is over; return how many reached someone.
 
         A window that reached nobody stays due until ``RISK_DIGEST_MAX_ATTEMPTS``. One window's failure does not stop
-        the next one. Once ``stopping()`` is true no other window is started.
+        the next one. A window that was erased after the listing is dropped, which is no failure. Once ``stopping()``
+        is true no other window is started.
         """
         windows = await self._episodes.due_risk_windows(
             now=self._clock(), window_seconds=self._settings.alert_coalesce_seconds)
@@ -85,6 +90,9 @@ class RiskDigest:
                 break
             try:
                 errors = await self._send(window, clinicians)
+            except _ErasedMeanwhile:
+                logger.info("risk_window_erased_during_send")
+                continue
             except Exception as exc:
                 errors = [type(exc).__name__]
             if errors:
@@ -105,7 +113,10 @@ class RiskDigest:
         return _once(_recipients((c for c in on_call if not c.is_backup), "on_call"))
 
     async def _send(self, window: RiskWindow, clinicians: list[AlertRecipient]) -> list[str]:
-        """One pass: every clinician at once, then the fallback mailbox. Empty when someone has it, else the errors."""
+        """One pass: every clinician at once, then the fallback mailbox. Empty when someone has it, else the errors.
+
+        ``_ErasedMeanwhile`` ends it before the next mail; only the mails already in hand can still go out.
+        """
         rendered = self._notifier.render(TemplateType.RISK_ALERT, {
             "level": window.max_level,
             # The window holds codes only, so whether an indicator was withheld is unknown here.
@@ -119,10 +130,15 @@ class RiskDigest:
         fallback = [AlertRecipient(address=address, role="fallback")] if address else []
         errors: list[str] = []
         for tier in (clinicians, _once(fallback, already=clinicians)):
+            # Read again for every tier: the listing can be minutes old by now, and the tier before took its time.
+            if not await self._episodes.has_risk_window(window.user_id, started_at=window.window_started_at):
+                raise _ErasedMeanwhile
             results = await asyncio.gather(
                 *(self._deliver(window, recipient, rendered) for recipient in tier), return_exceptions=True)
             if None in results:
                 return []
+            if any(isinstance(r, _ErasedMeanwhile) for r in results):
+                raise _ErasedMeanwhile
             errors += [type(r).__name__ if isinstance(r, BaseException) else str(r) for r in results]
         return errors or ["NoRecipient"]
 
@@ -135,9 +151,13 @@ class RiskDigest:
         started = time.monotonic()
         result = await self._notifier.deliver_one(
             _CHANNEL, recipient.address, rendered, timeout_seconds=RISK_DELIVERY_TIMEOUT_SECONDS)
-        await self._deliveries.record_attempt(
-            claim, delivered=result.success, error_code=result.error_message,
-            duration_ms=int((time.monotonic() - started) * 1000), now=self._clock(), external_message_id=result.message_id)
+        try:
+            await self._deliveries.record_attempt(
+                claim, delivered=result.success, error_code=result.error_message,
+                duration_ms=int((time.monotonic() - started) * 1000), now=self._clock(),
+                external_message_id=result.message_id)
+        except LookupError:  # only the erasure removes a record; it does so before it deletes the window
+            raise _ErasedMeanwhile from None
         logger.info("risk_alert_attempt", recipient_role=recipient.role, error_type=result.error_message,
                     outcome="delivered" if result.success else "failed")
         return None if result.success else result.error_message or "Unknown"
@@ -145,7 +165,11 @@ class RiskDigest:
     async def _failed(self, window: RiskWindow, errors: list[str]) -> None:
         MONITORING_ALERT_DELIVERY_TOTAL.labels(outcome="failed").inc()
         logger.error("risk_alert_delivery_failed", attempt=window.attempts + 1, error_types=sorted(set(errors)))
-        after = await self._episodes.mark_risk_failed_attempt(window.user_id, max_attempts=RISK_DIGEST_MAX_ATTEMPTS)
+        try:
+            after = await self._episodes.mark_risk_failed_attempt(window.user_id, max_attempts=RISK_DIGEST_MAX_ATTEMPTS)
+        except LookupError:  # the user was erased meanwhile (D-24): nothing is owed, and the next window must go on
+            logger.info("risk_window_erased_during_send")
+            return
         if after.status == "failed":
             logger.critical("risk_alert_undeliverable", attempts=after.attempts, level=after.max_level,
                             assessments=after.assessment_count,

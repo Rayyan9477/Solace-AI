@@ -157,7 +157,7 @@ class LLMGrader:
                 return DocumentGrade.PARTIALLY_RELEVANT, score
             return DocumentGrade.NOT_RELEVANT, score
         except Exception as e:
-            logger.debug("llm_grader_fallback", error=str(e))
+            logger.debug("llm_grader_fallback", error_type=type(e).__name__)
             return await self._fallback.grade(query, document)
 
 
@@ -268,7 +268,7 @@ class RAGPipeline:
             return [RetrievedDocument(doc_id=r.get("doc_id", uuid4()), content=r.get("content", ""), score=r.get("score", 0.0),
                                       source=r.get("source", "retriever"), metadata=r.get("metadata", {})) for r in results]
         except Exception as e:
-            logger.error("retrieval_failed", error=str(e))
+            logger.error("retrieval_failed", error_type=type(e).__name__)
             return []
 
     async def _grade_documents(self, query: str, documents: list[RetrievedDocument]) -> list[RetrievedDocument]:

@@ -19,16 +19,27 @@ from fastapi import FastAPI
 import src.main as main
 from solace_infrastructure.runtime import StartupDependencyError
 from solace_infrastructure.runtime import bootstrap
+from solace_security.phi_codec import PHIConfigError, reset_phi_codec
 from src.domain.channels import ChannelRegistry
 from src.infrastructure.crisis_alert_repository import InMemoryCrisisAlertRepository, PostgresCrisisAlertRepository
 from src.infrastructure.delivery_repository import PostgresDeliveryRepository
 
 STRICT = [("production", "production"), ("staging", "staging"), ("development", "production"), ("staging", "development")]
 GROUP = "solace-group-notifications"
+ERASURE_GROUP = "solace-group-erasure-notification-service"
+SALT = "ENCRYPTION_SEARCH_HASH_SALT"
 SETTINGS_ENV = {
     "NOTIFICATION_FALLBACK_ONCALL_EMAIL": "fallback-oncall@test.invalid", "NOTIFICATION_ACK_BASE_URL": "https://api.clinic.test",
     "SERVICE_USER_SERVICE_URL": "http://user-service:8001",
 }
+
+
+@pytest.fixture(autouse=True)
+def _forget_the_salt():
+    """The salt and its strictness belong to the process: a strict start here must not reach the next test."""
+    reset_phi_codec()
+    yield
+    reset_phi_codec()
 
 
 class _Pool:
@@ -75,6 +86,7 @@ def _environment(monkeypatch, service_env: str, bare_env: str) -> None:
     monkeypatch.setattr(main, "SPEC", dataclasses.replace(main.SPEC, environment=service_env))
     for name, value in SETTINGS_ENV.items():
         monkeypatch.setenv(name, value)
+    monkeypatch.setenv(SALT, "unit-test-search-salt-0123456789abcdef")
 
 
 async def _boot(monkeypatch, runtime: _FakeRuntime) -> SimpleNamespace:
@@ -144,17 +156,34 @@ async def test_strict_lifespan_with_everything_in_place_consumes_and_sweeps(monk
     plane, pool = _Plane(), _Pool()
     runtime = _FakeRuntime(pg_pool=pool, event_plane=plane)
     state = await _boot(monkeypatch, runtime)
-    assert plane.subscribed == [("solace.safety", GROUP)]
-    assert set(runtime.tasks) == {f"consumer:{GROUP}", "risk_digest", "crisis_page_retry", "crisis_repager"}
+    # The crisis consumer first: nothing about an erasure may keep it from starting.
+    assert plane.subscribed == [("solace.safety", GROUP), ("solace.users", ERASURE_GROUP)]
+    assert set(runtime.tasks) == {f"consumer:{GROUP}", f"consumer:{ERASURE_GROUP}", "risk_digest", "crisis_page_retry", "crisis_repager"}
     assert set(state.background_tasks) == {"risk_digest", "crisis_page_retry", "crisis_repager"}
     assert isinstance(state.crisis_alerts, PostgresCrisisAlertRepository) and state.crisis_alerts._pool is pool
     assert isinstance(state.deliveries, PostgresDeliveryRepository) and state.deliveries._pool is pool
 
 
+@pytest.mark.parametrize(("service_env", "bare_env"), STRICT)
+@pytest.mark.parametrize("salt", [None, "too-short"])
+async def test_mvp_029_strict_lifespan_without_the_search_salt_is_refused(monkeypatch, service_env, bare_env, salt):
+    """An unsalted pseudonym can be traced back to the user. Refused before the first event, so no page is half handled."""
+    _environment(monkeypatch, service_env, bare_env)
+    if salt is None:
+        monkeypatch.delenv(SALT)
+    else:
+        monkeypatch.setenv(SALT, salt)
+    plane = _Plane()
+    runtime = _FakeRuntime(pg_pool=_Pool(), event_plane=plane)
+    with pytest.raises(PHIConfigError, match=SALT):
+        await _boot(monkeypatch, runtime)
+    assert plane.subscribed == [] and runtime.tasks == {}
+
+
 @pytest.mark.parametrize("env", ["development", "test"])
 async def test_non_strict_lifespan_without_plane_and_pool_still_boots(monkeypatch, env):
     _environment(monkeypatch, env, env)
-    for name in SETTINGS_ENV:
+    for name in (*SETTINGS_ENV, SALT):
         monkeypatch.delenv(name)
     runtime = _FakeRuntime()
     state = await _boot(monkeypatch, runtime)
@@ -174,6 +203,9 @@ def _real_bracket(monkeypatch, *, pool) -> None:
     monkeypatch.setattr(bootstrap, "start_postgres", lambda spec, runtime: _started(pool))
     monkeypatch.setattr(bootstrap, "start_redis", lambda spec, runtime: _started(None))
     monkeypatch.setenv("AUTH_SECRET_KEY", "unit-test-key-that-is-long-enough-0123456789")
+    monkeypatch.setenv("AUDIT_HMAC_KEY", "synthetic-audit-key-that-is-long-enough-0123456789")
+    monkeypatch.setenv("AUDIT_HMAC_RETIRED_KEYS_JSON", "")
+    monkeypatch.setattr("solace_security.audit_runtime._runtime", None)  # the start configures it; put back afterwards
     monkeypatch.setenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:29092")
 
 
@@ -182,6 +214,8 @@ def _real_bracket(monkeypatch, *, pool) -> None:
 async def test_a_strict_start_that_could_lose_a_crisis_event_is_refused(monkeypatch, service_env, bare_env, fault):
     _environment(monkeypatch, service_env, bare_env)
     _real_bracket(monkeypatch, pool=None if fault == "no_pool" else _Pool())
+    if fault == "no_pool":  # the audit trail starts first and refuses this too; here the event plane must do it
+        monkeypatch.setattr(main, "SPEC", dataclasses.replace(main.SPEC, audited=False))
     if fault == "events_off":
         monkeypatch.setenv("EVENTS_ENABLED", "false")
     if fault == "local_broker":

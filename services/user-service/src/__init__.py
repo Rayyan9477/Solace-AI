@@ -10,7 +10,7 @@ Architecture:
 Usage:
     # Domain layer
     from src.domain import User, UserPreferences, EmailAddress, UserRole
-    from src.domain import ConsentService, ConsentType
+    from src.domain import ConsentType, evaluate_consent_status
 
     # Infrastructure layer
     from src.infrastructure import create_jwt_service, create_password_service

@@ -25,11 +25,28 @@ from services.safety_service.src.events import SafetyEventPublisher
 from solace_common.enums import CrisisLevel as L
 from solace_events.errors import EventPublishError
 from solace_events.service_plane import shutdown_service_event_plane, start_service_event_plane
+from solace_security.phi_codec import get_phi_codec, reset_phi_codec
 
 pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
 
 SERVICE = "safety-service"
 EVENTS = Counter(["safety.crisis.detected", "safety.escalation.triggered", "safety.assessment.completed"])
+
+
+@pytest.fixture(autouse=True)
+def _codec(monkeypatch):
+    """``reason`` is encrypted (WS-12.12). Test values only."""
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "ab" * 32)
+    monkeypatch.setenv("ENCRYPTION_KEY_ID", "test-k1")
+    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", "synthetic-search-salt-for-tests")
+    reset_phi_codec()
+    yield
+    reset_phi_codec()
+
+
+def _reason(row) -> str | None:
+    assert row["encryption_key_id"] == "test-k1" and row["reason"].startswith("enc:v1:test-k1:")
+    return get_phi_codec().decrypt(row["reason"], field="escalations.reason", owner_id=row["user_id"])
 
 
 class _Detector(CrisisDetector):
@@ -79,7 +96,7 @@ async def test_mvp_081_row_and_outbox_commit_together(pg_migrated, plane) -> Non
         [row] = await _rows(pg_migrated, turn)
         assert await _events(pg_migrated, turn) == EVENTS
     assert (row["user_id"], row["source"], row["status"], row["detection_layer"]) == (user, "auto", "PENDING", 1)
-    assert row["reason"] == "auto:CRITICAL:suicidal_ideation" and row["categories"] == ["suicidal_ideation"]
+    assert _reason(row) == "auto:CRITICAL:suicidal_ideation" and row["categories"] == ["suicidal_ideation"]
     [types] = await pg_migrated.superuser_fetch(
         "SELECT jsonb_typeof(actions_taken) AS actions, jsonb_typeof(notifications_sent) AS sent, "
         "jsonb_typeof(context) AS context FROM escalations WHERE correlation_id = $1", turn)
@@ -119,7 +136,7 @@ async def test_a_higher_level_raises_the_row_and_pages_again(pg_migrated, plane)
         await service.check_safety(user, None, "synthetic", "pre_check", turn_id=turn)
     [row] = await _rows(pg_migrated, turn)
     assert (row["crisis_level"], row["priority"]) == ("CRITICAL", "CRITICAL")
-    assert row["reason"] == "auto:CRITICAL:suicidal_ideation"
+    assert _reason(row) == "auto:CRITICAL:suicidal_ideation"
     assert await _events(pg_migrated, turn) == EVENTS + EVENTS
 
 

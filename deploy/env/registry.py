@@ -3,7 +3,11 @@
 Each registry row describes one container variable for one set of services:
 
 - ``name``: the variable the container sees; ``services``: the compose services that get it;
-- ``source``: the env-file / secrets-store key it is interpolated from (None: a compose literal);
+- ``source``: the env-file / secrets-store key it is interpolated from (None: a compose literal). For a
+  secret it is also the name of its file under ``/run/secrets``: the container gets ``file_variable(row)``
+  (``NAME_FILE``) and never the value (IF-22);
+- ``derive``: for a secret that only wraps another one (a URL with a password), the template that builds
+  it, for example ``redis://:{REDIS_PASSWORD}@redis:6379/0``; nobody supplies such a source;
 - ``profiles``: ``dev`` (docker-compose.yml) and/or ``strict`` (+ docker-compose.prod.yml);
 - ``secret``, ``format`` (one of ``FORMATS``), ``required_in_strict`` (the strict overlay uses
   ``${SOURCE:?...}``), ``dev_default`` (the committed dev fallback or literal, None when the value
@@ -19,7 +23,7 @@ import os
 import re
 import secrets
 import string
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, Literal
@@ -56,6 +60,13 @@ DENIED_NAMES: frozenset[str] = frozenset({
     "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE", "AWS_BEARER_TOKEN_BEDROCK",
 })
 
+# The uid that reads /run/secrets in each container; a container that is not named here reads as root. Compose mounts
+# the host's file as it is and ignores uid, gid and mode, so a 0400 file must belong to its reader (WS-03.8).
+SECRET_READER_UIDS: dict[str, int] = {**dict.fromkeys((*APP_SERVICES, "migrate"), 1000), "grafana": 472, "alertmanager": 65534}
+
+# Containers that read as root and keep CAP_DAC_OVERRIDE, so they can share the 0400 file of another uid.
+ROOT_READERS_WITH_DAC_OVERRIDE: frozenset[str] = frozenset({"postgres", "redis", "pg-backup", "pg-restore", "backup", "weaviate"})
+
 PROFILES: tuple[str, ...] = ("dev", "strict")
 
 FORMATS: frozenset[str] = frozenset({
@@ -65,6 +76,10 @@ FORMATS: frozenset[str] = frozenset({
 
 # Formats generate_value can produce without an example.
 GENERATED_FORMATS: frozenset[str] = frozenset({"urlsafe24", "urlsafe48", "hex64", "fernet", "bcrypt", "pem"})
+
+# Required in strict, but blank in generated dev files: the client logs in when it has a username, and the dev mail
+# sink offers no login, so a generated value would stop every mail and crisis page.
+DEV_BLANK_SECRETS: frozenset[str] = frozenset({"EMAIL_SMTP_USERNAME", "EMAIL_SMTP_PASSWORD"})
 
 # Extra sources (names the compose files still interpolate but the registry no longer lists)
 # get this format when synthetic_values is asked for them.
@@ -78,11 +93,20 @@ class RegistryError(ValueError):
     """The registry file is malformed or internally inconsistent."""
 
 
+class SecretOwnershipError(ValueError):
+    """No single uid can own the file of these secrets (``names``)."""
+
+    def __init__(self, names: Iterable[str]) -> None:
+        self.names = list(names)
+        super().__init__(f"no single owner can serve every reader of {', '.join(self.names)}")
+
+
 @dataclass(frozen=True)
 class EnvVar:
     name: str
     services: tuple[str, ...]
     source: str | None = None
+    derive: str | None = None
     profiles: tuple[str, ...] = PROFILES
     secret: bool = False
     format: str = "text"
@@ -96,7 +120,7 @@ class EnvVar:
 
 
 _FIELD_NAMES = frozenset(f.name for f in fields(EnvVar))
-_TEXT_FIELDS = ("dev_default", "strict_default", "example")
+_TEXT_FIELDS = ("dev_default", "strict_default", "example", "derive")
 
 
 def _as_text(value: Any) -> str | None:
@@ -115,6 +139,17 @@ def _as_tuple(value: Any, what: str, where: str) -> tuple[str, ...]:
     if not all(isinstance(v, str) and v for v in value):
         raise RegistryError(f"{where}: {what} must hold non-empty strings")
     return tuple(value)
+
+
+def template_sources(source: str, template: str) -> list[str]:
+    """The sources that the ``derive`` template of ``source`` names; at least one."""
+    try:
+        names = [name for _, name, _, _ in string.Formatter().parse(template) if name is not None]
+    except ValueError as exc:
+        raise RegistryError(f"{source}: derive is not a template ({exc})") from None
+    if not names:
+        raise RegistryError(f"{source}: derive names no source")
+    return names
 
 
 def _row(raw: Any, index: int) -> EnvVar:
@@ -159,6 +194,8 @@ def _row(raw: Any, index: int) -> EnvVar:
         raise RegistryError(f"{where}: group is required")
     if row.secret and (row.strict_default is not None or row.example is not None):
         raise RegistryError(f"{where}: a secret has no committed strict_default or example")
+    if row.derive is not None and not (row.secret and row.source):
+        raise RegistryError(f"{where}: derive is for a secret with a source")
     if row.required_in_strict and row.source is None:
         raise RegistryError(f"{where}: a compose literal cannot be required_in_strict")
     return row
@@ -175,9 +212,14 @@ def _check_consistency(rows: list[EnvVar]) -> None:
         if row.source is None or row.retired:
             continue
         first = by_source.setdefault(row.source, row)
-        if (first.secret, first.format) != (row.secret, row.format):
-            raise RegistryError(f"rows sourced from {row.source} disagree on secret/format "
+        if (first.secret, first.format, first.derive) != (row.secret, row.format, row.derive):
+            raise RegistryError(f"rows sourced from {row.source} disagree on secret/format/derive "
                                 f"({first.name} vs {row.name})")
+    for source, first in by_source.items():
+        for needed in template_sources(source, first.derive) if first.derive is not None else ():
+            password = by_source.get(needed)
+            if password is None or not password.secret or password.derive is not None:
+                raise RegistryError(f"{source} is derived from {needed}, which is not a secret source an operator supplies")
     for source, rows_for_source in sources(rows, "strict").items():
         required = any(r.required_in_strict for r in rows_for_source)
         if required and source != "ENVIRONMENT" and not rows_for_source[0].secret:
@@ -202,6 +244,73 @@ def sources(registry: Iterable[EnvVar], profile: str | None = None) -> dict[str,
         if row.source and not row.retired and (profile is None or profile in row.profiles):
             out.setdefault(row.source, []).append(row)
     return out
+
+
+def file_variable(row: EnvVar) -> str:
+    """The container variable that names a secret's file: ``NAME_FILE``, or Grafana's own ``NAME__FILE``."""
+    return f"{row.name}__FILE" if row.name.startswith("GF_") else f"{row.name}_FILE"
+
+
+def _secret_heads(registry: Iterable[EnvVar], profile: str | None) -> dict[str, list[EnvVar]]:
+    return {s: rows for s, rows in sources(registry, profile).items() if rows[0].secret}
+
+
+def file_secret_sources(registry: Iterable[EnvVar], profile: str | None = None) -> list[str]:
+    """The secret sources somebody supplies or generates, one file each (file order; derived ones left out)."""
+    return [source for source, rows in _secret_heads(registry, profile).items() if rows[0].derive is None]
+
+
+def derive_secrets(registry: Iterable[EnvVar], values: Mapping[str, str], profile: str | None = None) -> dict[str, str]:
+    """The value of every ``derive`` source, built from ``values``; a missing or empty ingredient is refused."""
+    out: dict[str, str] = {}
+    for source, rows in _secret_heads(registry, profile).items():
+        template = rows[0].derive
+        if template is None:
+            continue
+        names = template_sources(source, template)
+        missing = [name for name in names if not values.get(name)]
+        if missing:
+            raise RegistryError(f"{source} is derived from {', '.join(missing)}, which has no value")
+        out[source] = template.format(**{name: values[name] for name in names})
+    return out
+
+
+def secret_file_owner(registry: Iterable[EnvVar], source: str) -> int:
+    """The uid that owns the 0400 file of ``source``: the one non-root uid that reads it, else root.
+
+    ``SecretOwnershipError`` when nobody reads it, when two non-root uids do, or when a root container outside
+    ``ROOT_READERS_WITH_DAC_OVERRIDE`` would have to read the file of another uid.
+    """
+    readers = {s for row in registry if row.source == source and row.secret and not row.retired for s in row.services}
+    uids = {SECRET_READER_UIDS.get(service, 0) for service in readers}
+    others = uids - {0}
+    plain_root = {s for s in readers if SECRET_READER_UIDS.get(s, 0) == 0} - ROOT_READERS_WITH_DAC_OVERRIDE
+    if not uids or len(others) > 1 or (others and plain_root):
+        raise SecretOwnershipError([source])
+    return others.pop() if others else 0
+
+
+def secret_values_for_render(
+    registry: Iterable[EnvVar], profile: Literal["dev", "strict"], *, values: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """The content of every secret file ``profile`` mounts: ``values`` first, then a fresh value for a source that
+    strict requires (dev: except ``DEV_BLANK_SECRETS``), "" for an optional one, and the derived ones.
+
+    An optional file must exist, or compose cannot mount it; empty means the feature behind it stays off.
+    """
+    rows = list(registry)
+    given = values or {}
+    blank = DEV_BLANK_SECRETS if profile == "dev" else frozenset()
+    out: dict[str, str] = {}
+    for source in file_secret_sources(rows, profile):
+        users = sources(rows, profile)[source]
+        if source in given:
+            out[source] = given[source]
+        elif source not in blank and any(r.required_in_strict for r in users):
+            out[source] = generate_value(users[0].format)
+        else:
+            out[source] = ""
+    return out | derive_secrets(rows, out, profile)
 
 
 def _pem_private_key() -> str:
@@ -254,12 +363,14 @@ def synthetic_values(
 
     dev: only ``ENVIRONMENT``, so every committed dev default applies (as on a fresh checkout).
     strict: ``ENVIRONMENT``, a fresh value for every source a row requires in strict (secrets
-    generated, non-secrets from their ``example``) and every non-secret source with an
-    ``example`` (operator-supplied settings). Optional secrets stay unset.
+    generated or derived, non-secrets from their ``example``) and every non-secret source with an
+    ``example`` (operator-supplied settings). Optional secrets stay unset. A strict container reads the
+    secrets from files, so they belong in ``SOLACE_SECRETS_DIR``, not in the env file.
     ``extra_sources`` get fresh ``urlsafe48`` values in both profiles.
     """
     if profile not in PROFILES:
         raise ValueError(f"profile must be one of {PROFILES}")
+    registry = list(registry)
     values: dict[str, str] = {"ENVIRONMENT": environment}
     if profile == "strict":
         for source, rows in sources(registry, profile).items():
@@ -269,12 +380,13 @@ def synthetic_values(
             example = next((r.example for r in rows if r.example is not None), None)
             required = any(r.required_in_strict for r in rows)
             if head.secret:
-                if required:
+                if required and head.derive is None:
                     values[source] = generate_value(head.format)
             elif example is not None:
                 values[source] = example
             elif required:
                 raise RegistryError(f"{source} is required in strict but has no example")
+        values.update(derive_secrets(registry, values, profile))
     for name in extra_sources:
         values.setdefault(name, generate_value(EXTRA_SOURCE_FORMAT))
     return values
@@ -287,14 +399,17 @@ def write_synthetic_env(
     environment: str,
     registry: Iterable[EnvVar] | None = None,
 ) -> None:
-    """Write ``synthetic_values`` as a compose ``--env-file`` (single-quoted lines, mode 0600).
+    """Write ``synthetic_values`` as a compose ``--env-file`` (single-quoted lines, mode 0600), without the secrets,
+    which strict reads from files only.
 
     The values are written, never printed.
     """
     from deploy.env.compose_render import format_env_file
 
     rows = list(registry) if registry is not None else load_registry()
-    text = format_env_file(synthetic_values(rows, profile=profile, environment=environment))
+    secret = {r.source for r in rows if r.secret}
+    values = synthetic_values(rows, profile=profile, environment=environment)
+    text = format_env_file({k: v for k, v in values.items() if k not in secret})
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

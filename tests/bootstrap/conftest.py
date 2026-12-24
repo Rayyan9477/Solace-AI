@@ -9,14 +9,16 @@ Fixtures:
   keyword overrides replace any field. The runtime is imported lazily, so this module loads
   before ``solace_infrastructure.runtime`` exists (WS-04.1 lands before WS-04.2).
 - ``strict_secrets``: sets random values for the variables strict environments require, plus
-  a non-superuser ``POSTGRES_USER`` and ``POSTGRES_SSL_MODE=verify-full``, removes the retired
-  and debug variables, and returns the mapping it set.
+  a non-superuser ``POSTGRES_USER`` and ``POSTGRES_SSL_MODE=verify-full``, and the ``NAME_FILE``
+  that docker/entrypoint.sh leaves beside each secret (WS-04.11); removes the retired and debug
+  variables, and returns the mapping it set (without the ``NAME_FILE`` ones).
 - ``calls`` and ``fakes`` (WS-04.4): ``fakes`` replaces the guards, logging, the Postgres pool
   manager, the schema-head check and the Redis client with fakes that append to ``calls``, sets
   ``REDIS_URL``, a random ``AUTH_SECRET_KEY`` (the runtime mints a service token) and valid
-  ``ENCRYPTION_*`` values (it loads the PHI codec, WS-04.8), forgets the process-wide codec before
-  and after, and returns the fake pool. The runtime modules are imported inside the fixture
-  body, so collection never breaks before they exist.
+  ``ENCRYPTION_*`` and ``AUDIT_HMAC_*`` values (it loads the PHI codec, WS-04.8, and configures the
+  audit trail, WS-04.10), forgets both process-wide objects before and after, and returns the fake
+  pool. The runtime modules are imported inside the fixture body, so collection never breaks before
+  they exist.
 """
 from __future__ import annotations
 
@@ -116,9 +118,10 @@ def strict_secrets(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
         "ENCRYPTION_MASTER_KEY": secrets.token_hex(32),
         "ENCRYPTION_SEARCH_HASH_SALT": secrets.token_urlsafe(32),
         "POSTGRES_PASSWORD": secrets.token_urlsafe(24),
-        "POSTGRES_USER": "solace_app",
-        "POSTGRES_SSL_MODE": "verify-full",
     }
+    for name in values:
+        monkeypatch.setenv(f"{name}_FILE", f"/run/secrets/{name}")
+    values |= {"POSTGRES_USER": "solace_app", "POSTGRES_SSL_MODE": "verify-full"}
     for name, value in values.items():
         monkeypatch.setenv(name, value)
     return values
@@ -132,6 +135,7 @@ def calls():
 @pytest.fixture
 def fakes(monkeypatch, calls):
     from solace_infrastructure.runtime import bootstrap as bs, datastores as ds
+    from solace_security.audit_runtime import reset_audit_runtime
     from solace_security.phi_codec import reset_phi_codec
     class Pool:
         pass
@@ -167,11 +171,15 @@ def fakes(monkeypatch, calls):
     monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", secrets.token_urlsafe(32))
     monkeypatch.setenv("ENCRYPTION_KEY_ID", "k1")
     monkeypatch.setenv("ENCRYPTION_RETIRED_KEYS_JSON", "")
+    monkeypatch.setenv("AUDIT_HMAC_KEY", secrets.token_hex(32))
+    monkeypatch.setenv("AUDIT_HMAC_RETIRED_KEYS_JSON", "")
     # The runtime replaces the process's token manager; put the old one back afterwards.
     monkeypatch.setattr("solace_security.service_auth._service_token_manager", None)
     monkeypatch.setattr(bs.ProductionGuards, "assert_startup",
                         classmethod(lambda cls, env, **kw: calls.append(("guards", tuple(sorted(kw["required_vars"]))))))
     monkeypatch.setattr(bs, "configure_service_logging", lambda spec: calls.append("logging"))
     reset_phi_codec()
+    reset_audit_runtime()
     yield pool
     reset_phi_codec()
+    reset_audit_runtime()

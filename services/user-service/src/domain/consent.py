@@ -1,8 +1,8 @@
 """
-Solace-AI User Service - Consent Management Domain Service.
+Solace-AI User Service - Consent Policy.
 
-Manages user consent for HIPAA/GDPR compliance.
-Implements audit trail, versioning, and expiry logic for consent records.
+Which consents chat needs, and whether a user's consent records give them (MVP-100, D-23). The records are written
+and read by ``UserService``; the answer reaches the other services as the ``cns`` claim of the access token.
 
 Architecture Layer: Domain
 Principles: Clean Architecture, HIPAA Compliance, GDPR Compliance
@@ -10,314 +10,66 @@ Compliance: Consent must be freely given, specific, informed, unambiguous
 """
 from __future__ import annotations
 
+import re
+from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import datetime, timezone, timedelta
-from typing import Protocol
-from uuid import UUID, uuid4
+from datetime import UTC, datetime
 
-from .entities import User
-from .value_objects import ConsentType, ConsentRecord
-from ..events import ConsentGrantedEvent, ConsentRevokedEvent
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
-import structlog
+from .value_objects import REQUIRED_CONSENTS, ConsentRecord, ConsentType
 
-logger = structlog.get_logger(__name__)
+# The versions a consent record can hold; use it with ``fullmatch``.
+_DOCUMENT_VERSION = re.compile(r"[0-9]+\.[0-9]+(\.[0-9]+)?")
 
 
-class ConsentRepository(Protocol):
-    """Port for consent persistence (Hexagonal Architecture adapter)."""
-    async def save(self, consent: ConsentRecord) -> ConsentRecord: ...
-    async def get_by_id(self, consent_id: UUID) -> ConsentRecord | None: ...
-    async def get_by_user(self, user_id: UUID) -> list[ConsentRecord]: ...
-    async def get_by_user_and_type(self, user_id: UUID, consent_type: ConsentType) -> list[ConsentRecord]: ...
-    async def get_active_consent(self, user_id: UUID, consent_type: ConsentType) -> ConsentRecord | None: ...
+class ConsentPolicySettings(BaseSettings):
+    """The version of the legal documents that users have to accept."""
+
+    # At most 20 characters: the column of the consent records holds no more.
+    document_version: str = Field(default="1.0", max_length=20, description="Current version of the consent documents")
+
+    model_config = SettingsConfigDict(env_prefix="USER_SERVICE_CONSENT_", env_file=".env", extra="ignore")
+
+    @field_validator("document_version")
+    @classmethod
+    def _is_a_version(cls, v: str) -> str:
+        """No record could match another format, so chat would stay closed for everybody."""
+        if not _DOCUMENT_VERSION.fullmatch(v):
+            raise ValueError("USER_SERVICE_CONSENT_DOCUMENT_VERSION must be X.Y or X.Y.Z")
+        return v
 
 
-class EventPublisher(Protocol):
-    """Port for event publishing (Hexagonal Architecture adapter)."""
-    async def publish(self, event: ConsentGrantedEvent | ConsentRevokedEvent) -> None: ...
+@dataclass(frozen=True)
+class ConsentStatus:
+    """Whether a user gave every required consent at ``version``, and which types are ``missing``."""
+
+    ok: bool
+    version: str
+    missing: tuple[str, ...]
 
 
-@dataclass
-class ConsentGrantResult:
-    """Result of consent granting operation."""
-    consent: ConsentRecord | None = None
-    error: str | None = None
-
-
-@dataclass
-class ConsentRevokeResult:
-    """Result of consent revocation operation."""
-    success: bool = False
-    error: str | None = None
-
-
-@dataclass
-class ConsentVerificationResult:
-    """Result of consent verification."""
-    is_valid: bool = False
-    consent: ConsentRecord | None = None
-    reason: str | None = None
-
-
-class ConsentService:
+def evaluate_consent_status(
+    records: Iterable[ConsentRecord], *, document_version: str, now: datetime | None = None,
+) -> ConsentStatus:
     """
-    Domain service for consent management (HIPAA/GDPR compliance).
+    Judge one user's consent records, in any order.
 
-    Business Rules: Consent must be explicit, documented, and revocable.
-    HIPAA consents require audit metadata. Records are immutable.
+    Of each required type only the latest record counts, and of two with the same time the revocation. It has to be
+    a grant of ``document_version`` that has not expired; an older one never comes back.
     """
+    now = now or datetime.now(UTC)
+    latest: dict[ConsentType, ConsentRecord] = {}
+    for record in records:
+        known = latest.get(record.consent_type)
+        if known is None or (record.granted_at, not record.granted) > (known.granted_at, not known.granted):
+            latest[record.consent_type] = record
 
-    def __init__(
-        self,
-        repository: ConsentRepository | None = None,
-        event_publisher: EventPublisher | None = None,
-    ) -> None:
-        self._repository = repository
-        self._event_publisher = event_publisher
+    def _is_given(consent_type: ConsentType) -> bool:
+        record = latest.get(consent_type)
+        return (record is not None and record.granted and record.version == document_version
+                and (record.expires_at is None or record.expires_at > now))
 
-    async def grant_consent(
-        self,
-        user_id: UUID,
-        consent_type: ConsentType,
-        version: str,
-        ip_address: str | None = None,
-        user_agent: str | None = None,
-        expires_in_days: int | None = None,
-    ) -> ConsentGrantResult:
-        """Grant user consent. HIPAA consents require audit metadata."""
-        if not self._repository:
-            return ConsentGrantResult(error="Repository not configured")
-
-        if consent_type.is_hipaa_protected():
-            if not ip_address:
-                logger.warning(
-                    "hipaa_consent_without_ip",
-                    user_id=str(user_id),
-                    consent_type=consent_type.value
-                )
-
-        expires_at = None
-        if expires_in_days:
-            expires_at = datetime.now(timezone.utc) + timedelta(days=expires_in_days)
-
-        consent = ConsentRecord(
-            consent_id=uuid4(),
-            user_id=user_id,
-            consent_type=consent_type,
-            granted=True,
-            version=version,
-            ip_address=ip_address,
-            user_agent=user_agent,
-            expires_at=expires_at,
-        )
-
-        try:
-            saved_consent = await self._repository.save(consent)
-
-            if self._event_publisher:
-                event = ConsentGrantedEvent(
-                    aggregate_id=user_id,
-                    consent_type=consent_type.value,
-                    version=version,
-                    ip_address=ip_address,
-                )
-                await self._event_publisher.publish(event)
-
-            logger.info(
-                "consent_granted",
-                user_id=str(user_id),
-                consent_type=consent_type.value,
-                version=version,
-                expires_at=expires_at.isoformat() if expires_at else None,
-            )
-
-            return ConsentGrantResult(consent=saved_consent)
-
-        except Exception as e:
-            logger.error("consent_grant_failed", user_id=str(user_id), error=str(e))
-            return ConsentGrantResult(error=f"Failed to grant consent: {str(e)}")
-
-    async def revoke_consent(
-        self,
-        user_id: UUID,
-        consent_type: ConsentType,
-        reason: str | None = None,
-    ) -> ConsentRevokeResult:
-        """Revoke user consent. Creates revocation record and publishes event."""
-        if not self._repository:
-            return ConsentRevokeResult(error="Repository not configured")
-
-        if consent_type.is_required():
-            logger.warning(
-                "attempted_revoke_required_consent",
-                user_id=str(user_id),
-                consent_type=consent_type.value,
-            )
-            return ConsentRevokeResult(error=f"Cannot revoke required consent: {consent_type.value}")
-
-        active_consent = await self._repository.get_active_consent(user_id, consent_type)
-        if not active_consent:
-            return ConsentRevokeResult(error="No active consent to revoke")
-
-        revocation = ConsentRecord(
-            consent_id=uuid4(),
-            user_id=user_id,
-            consent_type=consent_type,
-            granted=False,
-            version=active_consent.version,
-        )
-
-        try:
-            await self._repository.save(revocation)
-
-            if self._event_publisher:
-                event = ConsentRevokedEvent(
-                    aggregate_id=user_id,
-                    consent_type=consent_type.value,
-                    reason=reason,
-                )
-                await self._event_publisher.publish(event)
-
-            logger.info(
-                "consent_revoked",
-                user_id=str(user_id),
-                consent_type=consent_type.value,
-                reason=reason,
-            )
-
-            return ConsentRevokeResult(success=True)
-
-        except Exception as e:
-            logger.error("consent_revoke_failed", user_id=str(user_id), error=str(e))
-            return ConsentRevokeResult(error=f"Failed to revoke consent: {str(e)}")
-
-    async def verify_consent(
-        self,
-        user_id: UUID,
-        consent_type: ConsentType,
-    ) -> ConsentVerificationResult:
-        """Verify if user has valid active consent (granted and not expired)."""
-        if not self._repository:
-            return ConsentVerificationResult(
-                is_valid=False,
-                reason="Repository not configured"
-            )
-
-        try:
-            # Get all consent records for this type and find the most recent one
-            all_consents = await self._repository.get_by_user_and_type(user_id, consent_type)
-
-            if not all_consents:
-                return ConsentVerificationResult(
-                    is_valid=False,
-                    reason=f"No consent records for {consent_type.value}"
-                )
-
-            # Get the most recent consent record (latest granted_at)
-            latest_consent = max(all_consents, key=lambda c: c.granted_at)
-
-            if not latest_consent.granted:
-                return ConsentVerificationResult(
-                    is_valid=False,
-                    consent=latest_consent,
-                    reason="Consent has been revoked"
-                )
-
-            if latest_consent.is_expired():
-                return ConsentVerificationResult(
-                    is_valid=False,
-                    consent=latest_consent,
-                    reason="Consent has expired"
-                )
-
-            return ConsentVerificationResult(
-                is_valid=True,
-                consent=latest_consent
-            )
-
-        except Exception as e:
-            logger.error("consent_verification_failed", user_id=str(user_id), error=str(e))
-            return ConsentVerificationResult(
-                is_valid=False,
-                reason=f"Verification failed: {str(e)}"
-            )
-
-    async def get_consent_records(self, user_id: UUID) -> list[ConsentRecord]:
-        """Get all consent records for user (audit trail, sorted by granted_at desc)."""
-        if not self._repository:
-            return []
-
-        records = await self._repository.get_by_user(user_id)
-        return sorted(records, key=lambda r: r.granted_at, reverse=True)
-
-    async def get_active_consents(self, user_id: UUID) -> dict[ConsentType, ConsentRecord]:
-        """Get all active consents for user (dict mapping type to record)."""
-        if not self._repository:
-            return {}
-
-        all_records = await self._repository.get_by_user(user_id)
-
-        # Group by consent type and get the latest record
-        # If timestamps are equal, prefer revocation (granted=False)
-        latest_records: dict[ConsentType, ConsentRecord] = {}
-        for record in all_records:
-            if record.consent_type not in latest_records:
-                latest_records[record.consent_type] = record
-            else:
-                current_latest = latest_records[record.consent_type]
-                # Replace if this record is newer, or if same time but this is a revocation
-                if (record.granted_at > current_latest.granted_at or
-                    (record.granted_at == current_latest.granted_at and not record.granted)):
-                    latest_records[record.consent_type] = record
-
-        # Filter to only include active (granted and not expired) consents
-        active_consents: dict[ConsentType, ConsentRecord] = {}
-        for consent_type, record in latest_records.items():
-            if record.is_active():
-                active_consents[consent_type] = record
-
-        return active_consents
-
-    async def check_required_consents(self, user: User) -> tuple[bool, list[ConsentType]]:
-        """Check if user has all required consents. Returns (has_all, missing_types)."""
-        required_consents = [
-            ConsentType.TERMS_OF_SERVICE,
-            ConsentType.PRIVACY_POLICY,
-            ConsentType.DATA_PROCESSING,
-        ]
-
-        missing_consents: list[ConsentType] = []
-
-        for consent_type in required_consents:
-            result = await self.verify_consent(user.user_id, consent_type)
-            if not result.is_valid:
-                missing_consents.append(consent_type)
-
-        has_all = len(missing_consents) == 0
-
-        if not has_all:
-            logger.warning(
-                "missing_required_consents",
-                user_id=str(user.user_id),
-                missing=[ ct.value for ct in missing_consents]
-            )
-
-        return has_all, missing_consents
-
-    async def expire_old_consents(self, user_id: UUID) -> int:
-        """Utility to count expired consents (called by background jobs). Returns count."""
-        if not self._repository:
-            return 0
-
-        all_records = await self._repository.get_by_user(user_id)
-        expired_count = 0
-
-        for record in all_records:
-            if record.granted and record.is_expired():
-                expired_count += 1
-
-        if expired_count > 0:
-            logger.info("consents_expired", user_id=str(user_id), count=expired_count)
-
-        return expired_count
+    missing = tuple(consent_type.value for consent_type in REQUIRED_CONSENTS if not _is_given(consent_type))
+    return ConsentStatus(ok=not missing, version=document_version, missing=missing)

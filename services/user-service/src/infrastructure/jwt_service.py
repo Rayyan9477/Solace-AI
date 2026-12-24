@@ -6,7 +6,7 @@ Implements secure token-based authentication with expiry and refresh capabilitie
 """
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -28,6 +28,11 @@ class TokenType(str, Enum):
     """JWT token types."""
     ACCESS = "access"
     REFRESH = "refresh"
+    REAUTH = "reauth"
+
+
+# How long a re-authentication lets one action through (MVP-229).
+REAUTH_TOKEN_TTL_SECONDS = 300
 
 
 class JWTConfig(BaseModel):
@@ -132,6 +137,19 @@ class TokenRevokedError(TokenInvalidError):
 class SessionRevokedError(TokenInvalidError):
     """Raised when the session of a genuine token has been revoked."""
     pass
+
+
+class ReauthPurposeMismatch(TokenInvalidError):
+    """Raised when a good reauth token was issued for another purpose."""
+    pass
+
+
+@dataclass(frozen=True)
+class ReauthClaim:
+    """A verified reauth token: the id to use it up by, and when it could no longer be used anyway."""
+
+    jti: str
+    expires_at: datetime
 
 
 class IdentityBackendUnavailable(JWTError):
@@ -251,6 +269,8 @@ class JWTService:
         mfa: bool = False,
         refresh_jti: str | None = None,
         not_after: datetime | None = None,
+        cns: Mapping[str, Any] | None = None,
+        loc: str | None = None,
     ) -> TokenPair:
         """
         Generate access and refresh token pair.
@@ -265,6 +285,8 @@ class JWTService:
             refresh_jti: The id of the refresh token; a new one if None. A repeated refresh passes the id it already
                 handed out, so that all copies count as one token (MVP-224)
             not_after: When the session ends at the latest; neither token expires later
+            cns: The consent claim (IF-08), for the access token only: a refresh reads it again
+            loc: The locale claim (D-29), for the access token only
 
         Returns:
             TokenPair with access and refresh tokens
@@ -274,6 +296,12 @@ class JWTService:
         if not_after is not None:
             left = (not_after - datetime.now(timezone.utc)).total_seconds()
             expires_in = max(0, min(expires_in, int(left)))
+
+        extra_claims: dict[str, Any] = {}
+        if cns is not None:
+            extra_claims["cns"] = dict(cns)
+        if loc is not None:
+            extra_claims["loc"] = loc
 
         access_token = self._generate_token(
             payload=TokenPayload(
@@ -287,6 +315,7 @@ class JWTService:
             ),
             expires_delta=timedelta(minutes=self.config.access_token_expire_minutes),
             not_after=not_after,
+            extra_claims=extra_claims,
         )
 
         refresh_token = self._generate_token(
@@ -424,6 +453,77 @@ class JWTService:
         self.logger.info("token_revoked", jti=jti, user_id=payload.get("user_id"))
         return True
 
+    def create_reauth_token(self, user_id: UUID, session_id: UUID, purpose: str) -> str:
+        """
+        Generate the proof that the user has just signed in again (MVP-229).
+
+        It names no email and no role, so that no service can take it for an access token.
+
+        Args:
+            user_id: User ID
+            session_id: The only session that may use the token
+            purpose: The only thing the token may be used for
+
+        Returns:
+            Encoded JWT, good for ``REAUTH_TOKEN_TTL_SECONDS``
+        """
+        now = datetime.now(timezone.utc)
+        return self._sign({
+            "sub": str(user_id),
+            "type": TokenType.REAUTH.value,
+            "sid": str(session_id),
+            "purpose": purpose,
+            "jti": str(uuid4()),
+            "exp": now + timedelta(seconds=REAUTH_TOKEN_TTL_SECONDS),
+            "iat": now,
+            "nbf": now,
+            "iss": self.config.issuer,
+            "aud": self.config.audience,
+        })
+
+    async def verify_reauth_token(self, token: str, *, user_id: UUID, session_id: UUID, purpose: str) -> ReauthClaim:
+        """
+        Verify a reauth token. This does not use it up: the caller claims the returned id before it acts.
+
+        Args:
+            token: JWT token string
+            user_id: The user of the request
+            session_id: The session of the request
+            purpose: What the request is about to do
+
+        Returns:
+            ReauthClaim with the token's id and expiry
+
+        Raises:
+            TokenInvalidError: If the token is not a reauth token, expired, revoked, or of another user or session
+            ReauthPurposeMismatch: If the token is good, but for another purpose
+            IdentityBackendUnavailable: If the revocation store is missing or cannot answer
+        """
+        try:
+            # The issuer checks its own tokens, and none is older than five minutes: even while legacy HS256 access
+            # tokens are accepted, whoever holds that shared secret must not be able to make this one.
+            if jwt.get_unverified_header(token).get("alg") != self.config.algorithm:
+                raise TokenInvalidError("Unexpected algorithm of a reauth token")
+            claims = self._decode_claims(token)
+            jti = claims["jti"]
+            expires_at = datetime.fromtimestamp(claims["exp"], tz=timezone.utc)
+            genuine = (claims["type"], claims["sub"], claims["sid"]) == (
+                TokenType.REAUTH.value, str(user_id), str(session_id))
+        except (jwt.InvalidTokenError, KeyError, ValueError) as e:
+            raise TokenInvalidError("Invalid reauth token") from e
+        if not genuine:
+            raise TokenInvalidError("Reauth token of another type, user or session")
+
+        if self._blacklist is None:
+            raise IdentityBackendUnavailable("reauth_token_check", "NotConfigured")
+        with identity_backend("reauth_token_check"):
+            revoked = await self._blacklist.is_blacklisted(jti)
+        if revoked:
+            raise TokenRevokedError("Token has been revoked")
+        if claims.get("purpose") != purpose:
+            raise ReauthPurposeMismatch("Reauth token of another purpose")
+        return ReauthClaim(jti=jti, expires_at=expires_at)
+
     async def refresh_access_token(self, refresh_token: str) -> str:
         """
         Generate new access token from refresh token.
@@ -489,6 +589,7 @@ class JWTService:
         expires_delta: timedelta,
         *,
         not_after: datetime | None = None,
+        extra_claims: Mapping[str, Any] | None = None,
     ) -> str:
         """
         Generate JWT token with payload and expiry.
@@ -497,6 +598,7 @@ class JWTService:
             payload: Token payload data; without a jti the token gets a new one
             expires_delta: Token expiration time delta
             not_after: The latest expiry, whatever the delta
+            extra_claims: More claims; they never replace one of the token's own
 
         Returns:
             Encoded JWT token string
@@ -508,6 +610,7 @@ class JWTService:
         jti = payload.jti or str(uuid4())
 
         jwt_payload = {
+            **(extra_claims or {}),
             **payload.to_dict(),
             # UNION claim schema (P1-1): user-service's own verifier reads
             # user_id/email/role; the shared solace_security validators (used by every
@@ -522,7 +625,10 @@ class JWTService:
             "iss": self.config.issuer,
             "aud": self.config.audience,
         }
+        return self._sign(jwt_payload)
 
+    def _sign(self, jwt_payload: dict[str, Any]) -> str:
+        """Encode the claims with the key this issuer signs with."""
         # RS256 issuer path: sign with the issuer-only private key (stamps kid header).
         if self.config.algorithm == "RS256":
             if not (self._keys and self._keys.can_sign):

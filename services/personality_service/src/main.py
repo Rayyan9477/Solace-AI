@@ -9,12 +9,14 @@ from ``solace_infrastructure.runtime``. This module composes the personality ser
 from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import TYPE_CHECKING
 
 import structlog
 from fastapi import FastAPI
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from solace_infrastructure.gdpr import consumer as erasure_consumer
 from solace_infrastructure.runtime import (
     ServiceRuntime,
     ServiceRuntimeSpec,
@@ -28,6 +30,9 @@ from services.shared.infrastructure import LLMClientSettings, UnifiedLLMClient
 from .api import router
 from .domain.service import PersonalityOrchestrator, PersonalityServiceSettings
 from .events import EventBus
+
+if TYPE_CHECKING:
+    from solace_events.service_plane import ServiceEventPlane
 
 logger = structlog.get_logger(__name__)
 
@@ -127,6 +132,16 @@ def build_personality_orchestrator(
     )
 
 
+def register_personality_erasure(plane: ServiceEventPlane, orchestrator: PersonalityOrchestrator) -> None:
+    """Erase the personality data of every user whose account is deleted (``user.deleted``, MVP-172)."""
+    erasure_consumer.register_user_erasure_consumer(
+        plane,
+        service_name=SPEC.service_name,
+        erasure=orchestrator.build_erasure(),
+        purge_caches=orchestrator.purge_user_state,
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Application lifespan: the IF-01 runtime brackets the personality composition."""
@@ -151,6 +166,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await orchestrator.initialize()
         runtime.register_shutdown("personality_llm_client", llm_client.shutdown)
         runtime.register_shutdown("personality_orchestrator", orchestrator.shutdown)
+        if runtime.event_plane is not None:
+            register_personality_erasure(runtime.event_plane, orchestrator)
+            erasure_consumer.watch_late_consumer(runtime, erasure_consumer.erasure_group_id(SPEC.service_name))
+        elif is_strict_environment(settings.environment) or is_strict_environment():
+            raise StartupDependencyError(
+                "event_plane", "personality-service could not erase the users whose accounts are deleted"
+            )
 
         async def _orchestrator_ready() -> tuple[bool, str]:
             ok = orchestrator.is_initialized

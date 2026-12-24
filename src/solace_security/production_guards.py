@@ -1,8 +1,9 @@
 """Production environment guards for Solace-AI.
 
 Strict environments (``staging`` and ``production``; see ``is_strict_environment``) must
-provide the secrets the services actually read, must not run with development values or
-debug flags, and must talk to Postgres over ``verify-full`` TLS as a non-superuser.
+provide the secrets the services actually read, each of them random and from a file
+(``NAME_FILE``, MVP-349), must not run with development values or debug flags, and must
+talk to Postgres over ``verify-full`` TLS as a non-superuser.
 Validation runs at startup and raises ``ProductionSecurityError`` on any violation.
 
 Every violation string starts with the variable name followed by a space and never
@@ -28,9 +29,12 @@ Usage:
 
 from __future__ import annotations
 
+import hashlib
+import math
 import os
 import re
-from collections.abc import Collection
+from collections import Counter
+from collections.abc import Collection, Sequence
 from typing import ClassVar
 from urllib.parse import unquote, urlsplit
 
@@ -50,6 +54,104 @@ DEFAULT_REQUIRED_IN_STRICT: tuple[str, ...] = (
     "ENCRYPTION_SEARCH_HASH_SALT",
     "POSTGRES_PASSWORD",
 )
+
+# MVP-349: SHA-256 (value stripped, in lower case) of secret values this repository has published:
+# - every dev default of deploy/env/env-contract.yaml. A test enforces it: whoever adds a dev default adds its digest;
+# - earlier defaults and placeholders of .env.example and user-service;
+# - the key, salt and password literals of CI, docs and tests that pass the entropy floors below, found by one search
+#   on 2026-12-24 of the tree and the commits of a shallow clone. Nothing enforces this part: an older or later
+#   literal is not here until someone adds it, and one that fails the floors is refused for the required names only.
+KNOWN_DEV_VALUE_SHA256: frozenset[str] = frozenset({
+    # docker-compose.yml: AUTH_SECRET_KEY, USER_SERVICE_FIELD_ENCRYPTION_KEY, FERNET_TOKEN_KEY, FERNET_FIELD_KEY
+    "22c13f659f510f44cc0a2aef9c8f1228a0ec7893e95776658ad91b1cdaeec270",
+    "96ee16d96756090c9648d5560c6dc5032fb43ad9d099c4ccffeba53ccdfc0254",
+    "f087cee5e6ec2948f57f6da28e56266ae930378f8cb821d3d127030dd3b2c0e0",
+    "ea9e953ff1c14cca69b9ba5e789a4b52c6a369aefebf78d00aa986a727a3af9c",
+    # docker-compose.yml: WEAVIATE_API_KEY, the three Postgres roles, REDIS_PASSWORD
+    "9713bd2e9f03bcffa812de593d3c299c4d5f7c031487d7ca8cea344b645389fb",
+    "f6d42f259248cabbd296528f0e8ae481c150946a06f08b231f25c1cd716b72ec",
+    "ca4c7020e6ed1519d558832a3c6d06699622e5b82d137f4afcf4e17705d18f9d",
+    "6c75dc1ced7a8e3bec33c1e969eeca5f5038a58581c6188ad511a934151b4bc7",
+    "e51fa654f9401fc1c39aea5852add276b82a5c3bf5aa6f9b3f26f20f7536f3e0",
+    # docker-compose.yml: ENCRYPTION_MASTER_KEY (raw, as hex, as base64), ENCRYPTION_SEARCH_HASH_SALT, AUDIT_HMAC_KEY
+    "5f0e57bc5a36fed1b562b28b250feb737ea86ad7f478700fe42f5adab42c2110",
+    "4beb3f09112eae45f9238e523c3e2b520835fc1dcfe493267698cf076e64d8d8",
+    "cb39ddef4e6c032e21fe3319f790ed837a56f8e3c0e0e3cfc7e9f1ebd3671e57",
+    "a3e7c2e6c86c6a85af801cdd4bb5e093611d513e8efff36c8854465da1b9a04f",
+    "0fa2ff77b24414d347e39791174e4cdcf7dfd3b6da8d999863b5cc08d097480b",
+    # docker-compose.yml: BASIC_AUTH_HASH
+    "8e0a712f72ed08aec3ffd3a909a8b4202553e0be6266ef423c151364138ef1e8",
+    # earlier defaults and placeholders (.env.example, user-service)
+    "4d01942fd7c3ca7c1c88368a8545fb1300f80530c3384b495544fed96450acb9",
+    "a596f6eafe501e2fb101ffb777cb62949b80842651b5abb7e6ca732c96a29696",
+    "c9358eb8ea4abd99f2a3dfda542cb463b68c9529034abb5fc8a9f0b0b44364bb",
+    "3bc297e476e688746b265c3b00c7ce0ae4aa69bb8e3601dd1559eb8c20c5b929",
+    "01832a4e0c926493bd93f8cea0c41faa2b95c8154f35b2d673f43f5d970371f1",
+    "a5eb2745b556418efd38f786660d900f778d976a8fc1f116c01917efa188e553",
+    # ci.yml of earlier commits
+    "b7bbef7a36aff100cbbfc0a555f9488364da3a7cedabae3eb66e4d86c2f0092b",
+    "6ef75fe173f35faf00a183b8007d088b4cabba717b3ebc045dfab50e7bb7d411",
+    "2b0fc65ca98241e281ae800756d9eebae81b5c0c871b3eb461b5b1b4cc60f0a4",
+    "cb0402fe07a1211a57066687fddf92daff354d3d7490620ba6fc8b30a91fd95c",
+    "5562800c2b8c381ada09f6c5128d41efe1e1b33f69ef46ee747eee47ec39caf5",
+    # documentation and plans, also of earlier commits
+    "0d356ede0ba49981912e357d2b5ef4a870a721fd186a5b0881e7425f08b68e13",
+    "cc1da9a397f7582c999a21df93926d40e237cf1f89915a70aba90ca7232f1ca9",
+    "656ab269c634e55bd2d4b3556b21c38bce151265edc8ac9bf59b840f4f339867",
+    "849eb2ea28f97f21327932a81d7caff148f01529ff5416fe385d59eb110b6505",
+    "87d3fe40583a0f189b9a361adaddcd2b5076017643969bffb263703001774e21",
+    "e5a0d59fc71781ea856d24a0ac76e28842964ec81bb5b423aad95eccfc2897e1",
+    "8a5331552cb46acd7b0676fa643212433724875c969d828cab7a68445cfc0d6c",
+    # keys, salts and passwords of the tests
+    "49625b9779563e1f746480d1a50f08fc2d58c1ad6ca6d5f79474a77809e8e655",
+    "a5a59476251ecb82164b86774998bac3f55f8207c75d655a23a9a5cd523c014f",
+    "00f73ff123531cfd850f61b851563e5c1dbad90e1029f3760cded24b2029fa34",
+    "645411fc78f78557a89c8416dc066fa2749f7b12117f8c887c47f5011da15bf6",
+    "a7f2144b9d26113a511aa72f27df2fd1e2fedd79e2aa503bae020275a7a29071",
+    "f211afbec3dcd8f24b9ecc0c81ef3b47d6b6a7e4b3a0cf700facd0cb16cf952f",
+    "c0a60ba43f303e993bbde5b230e5b7cbd403104e0e3e41dfaa909d80d7d3debb",
+    "0c062af71221c9101bb7fae22732bfb1ff84f2089098b6fd4d2448173d585b72",
+    "aad892cad13e707264227e8750e5b8903fe817589b601cffeecca3ff764e1c20",
+    "0838da50125d2e08878fde19fb63e8e07ae0828a22c202c7d093953f7527c9b0",
+    "565e5aaccf3ae2c58d114075756ca5b18c783678c99d2b4a21a2794bd20ee2c1",
+    "943636f4c16d52fd295ddeef5523b0efde78f30b9d58a61918263a97bd20a152",
+    "6190695ec03e32d42d7059229ca9a06d4c69a697c79a583192d3ef7f15f2f872",
+    "eeb7fe65d6070a2fd0e7af334fe4aedffda860de5b225646e426dcdb12963d92",
+    "424ff1ca2c8cdc919d082752721f6c1c7f5d5d89b450c6ba0f9baa757b7ebbbb",
+    "1573af9835f4a505b592d3b1ecb5c62fc1ea780b7bc8c383c7d098445383e5e5",
+    "cab8dac8dfd0c4dcc47fdbba5f4bea02bcc6414fb9bfd1c57a3e363b303e511e",
+    "77c130ac7cbcbd428843002ceb27fdf2ba8c331c855017c41bd648b3a131a922",
+    "5e363e905f8dab9e4ea2eb5d21ff2f38f3937e73dc0d4fe47040333f0007981a",
+    "3320163a99d592f4450eb92e61a9120fbadbefffa89de31cc417ec5c353593ec",
+    "aaf1ce2e9347b355b70033dbb3ef29601f51194a002dc2843156b265f19a01e6",
+    "36523df7699f3dc259390f254595610a4ec98d6535a699206c1d3e28a376e34b",
+    "9c21749562990b1f4d90737c3b4c0c670cc028c923e4d7319de4b1b90582cf89",
+    "995b51823a94eb707f5c010ed2320edac8b55e790ac07e0013f17f485e0856e8",
+    "9ebe9a98722a72c6e4014259c4143e7ad453edba6175f2fa84afd172076f34f7",
+    "9e68124d1d79dc8a5c0900cba82e37ffa29f5324f3cd81ccd704166688ff9896",
+    "9fec152d1cd2ffa5e676224d1470f086e0670b315e4b2947151668be8073aca9",
+    "a015d2d4bbf7b86992f3c6c63782c1474a7b058198dae85776010194d7219265",
+    "3bd9bbe922840c9e984e3036be5ed00a93eb8b3c45decaa794602a5d7bb4cf3a",
+    "77b00a6fdfc2fdf2aa4fda06dbbdf67e952f7aadebc9f134b5062d7d2d0929ec",
+    "b36cfee520c3c18bd4ff5ba184530a6945afd7762e6cd5d7747aa05839c288d3",
+    "bb188f60158d62319752b9badaaf2769ae78dd5619e845398b89513f488ca787",
+    "4efcbf962da2c3f11eba2dd8bc87d94ad6b6f7585da12afddc9903187bf18add",
+    "438201405858b814ab11246680e43bfbe96f85eb2cc7cfc0879abff9a85e41b4",
+    "6de0133ac4b2d510b5107aac47575fc12aace475cb2b9614537187d9f3b70223",
+    # generated FERNET_* and field-encryption keys of an earlier ci.yml and conftest.py
+    "60500c292ae140aed01e4fc1af4258c42044274ffccbe834fbb4b5f02ede8d04",
+    "8024687890fe5a3df5276bd87518a90f76ab986a3e1156506fbf190fb550a310",
+    "97558a95d61ddef6866d5ad2aba302c05a6f16d7283614af448a9ad81e71096c",
+    "a00a155e5ad0a392056a5fcbdc1c3b3d1778c97ce97403bd718784ba0eff4867",
+    "c49a2c9d7311ff573d7c078b333212c481a4d33fe4ecbb0f8f642f2c514f01eb",
+})
+
+# Floors for a required secret, on the Shannon entropy measured in the value itself. That estimate
+# undercounts a short random text: token_urlsafe(24), 192 random bits, measures 146 bits on average and
+# less than 128 once in about 6000 values, so a floor of 128 would now and then refuse a good password at
+# a deploy. 112 stays clear of every generated format and still refuses a random text of 22 characters.
+MIN_SECRET_ENTROPY_BITS_PER_CHAR = 3.0
+MIN_SECRET_BITS = 112
 
 
 def is_strict_environment(env: str | None = None) -> bool:
@@ -83,6 +185,8 @@ class ProductionGuards:
     Checks for:
     - Missing required secrets (the caller's set, else ``DEFAULT_REQUIRED_IN_STRICT``)
     - Known development/default values for those secrets
+    - Where those secrets come from (``NAME_FILE``) and their entropy, and a published development
+      value in any variable that arrives by file
     - Debug/test flags enabled
     - Postgres not on ``verify-full`` TLS, or connecting as a superuser
     - An encryption master key that does not parse as exactly 32 bytes (``parse_master_key(strict=True)``)
@@ -107,6 +211,10 @@ class ProductionGuards:
         "ENCRYPTION_SEARCH_HASH_SALT": [
             "dev", "development", "test", "salt", "changeme", "default",
             "dev-only-insecure-search-hash-salt",  # docker-compose.yml dev default (WS-04.8)
+        ],
+        "AUDIT_HMAC_KEY": [
+            "dev", "development", "test", "secret", "changeme", "default",
+            "dev-only-insecure-audit-chain-hmac-key",  # docker-compose.yml dev default (WS-04.10)
         ],
         "POSTGRES_PASSWORD": [
             "postgres", "password", "dev", "test", "changeme",
@@ -275,9 +383,10 @@ class ProductionGuards:
 
         Args:
             required_vars: The secret names that must be set. None means
-                ``DEFAULT_REQUIRED_IN_STRICT``. Forbidden-value checks run only for these
-                names, and the Postgres checks run only when ``POSTGRES_PASSWORD`` is one
-                of them.
+                ``DEFAULT_REQUIRED_IN_STRICT``. Forbidden-value, entropy and file checks run
+                only for these names (the known development values also for every other
+                variable that arrives by file), and the Postgres checks run only when
+                ``POSTGRES_PASSWORD`` is one of them.
 
         Raises:
             ProductionSecurityError: If any violations are detected in a strict environment.
@@ -292,12 +401,13 @@ class ProductionGuards:
             return
 
         required = cls._resolve_required(required_vars)
-        checks: list[str] = ["required_variables", "forbidden_values", "forbidden_flags"]
+        checks: list[str] = ["required_variables", "forbidden_values", "secret_sources", "forbidden_flags"]
         violations: list[str] = []
 
         violations.extend(cls._check_required_variables(required))
         violations.extend(cls._check_forbidden_values(required))
         violations.extend(cls._check_redis_url(required))
+        violations.extend(cls._check_secret_sources(required))
         violations.extend(cls._check_forbidden_flags())
         if "POSTGRES_PASSWORD" in required:
             checks.append("database_security")
@@ -400,6 +510,64 @@ class ProductionGuards:
         return []
 
     @classmethod
+    def _check_secret_sources(cls, required: Sequence[str]) -> list[str]:
+        """Check known values, entropy and provenance (MVP-349; values never echoed).
+
+        Entropy and provenance: the required names. Known development values: also every other
+        variable with a ``NAME_FILE`` beside it, which docker/entrypoint.sh leaves set. A blank value
+        is the required-variables check's business; an optional secret may be blank.
+        """
+        by_file = sorted(n.removesuffix("_FILE") for n in os.environ if n.endswith("_FILE"))
+        violations = [
+            f"{name} matches a known development value"
+            for name in dict.fromkeys((*required, *by_file))
+            if cls._is_known_dev_value(os.getenv(name, ""))
+        ]
+        for name in required:
+            value = os.getenv(name, "").strip()
+            if name == "REDIS_URL":
+                # The fixed text of the URL would lift any password over the floor.
+                password = cls._url_password(value)
+                if password and not cls._has_enough_entropy(password):
+                    violations.append(
+                        "REDIS_URL has insufficient entropy in its password. "
+                        "Use a generated value of 32 characters or more."
+                    )
+            elif value and not cls._has_enough_entropy(value):
+                violations.append(f"{name} has insufficient entropy")
+        violations.extend(
+            f"{name} must be supplied through {name}_FILE in strict environments"
+            for name in required
+            if not cls._is_set(f"{name}_FILE")
+        )
+        return violations
+
+    @classmethod
+    def _is_known_dev_value(cls, value: str) -> bool:
+        """True for a published value, alone or as the password of a URL."""
+        # surrogatepass: a value that is not UTF-8 must not raise an error that quotes it
+        return any(
+            hashlib.sha256(text.strip().lower().encode("utf-8", "surrogatepass")).hexdigest()
+            in KNOWN_DEV_VALUE_SHA256
+            for text in (value, cls._url_password(value))
+        )
+
+    @staticmethod
+    def _url_password(value: str) -> str:
+        """The unquoted password of a URL; "" when there is none or the value does not parse."""
+        try:
+            return unquote(urlsplit(value.strip()).password or "").strip()
+        except ValueError:
+            return ""
+
+    @staticmethod
+    def _has_enough_entropy(value: str) -> bool:
+        """True when the value reaches both floors, per character and in total."""
+        size = len(value)
+        per_char = -sum(n / size * math.log2(n / size) for n in Counter(value).values())
+        return per_char >= MIN_SECRET_ENTROPY_BITS_PER_CHAR and per_char * size >= MIN_SECRET_BITS
+
+    @classmethod
     def _check_forbidden_flags(cls) -> list[str]:
         """Check that debug/test flags are not enabled (values never echoed)."""
         violations = []
@@ -481,6 +649,9 @@ class ProductionGuards:
 # Export public API
 __all__ = [
     "DEFAULT_REQUIRED_IN_STRICT",
+    "KNOWN_DEV_VALUE_SHA256",
+    "MIN_SECRET_BITS",
+    "MIN_SECRET_ENTROPY_BITS_PER_CHAR",
     "STRICT_ENVIRONMENT_NAMES",
     "ProductionGuards",
     "ProductionSecurityError",

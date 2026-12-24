@@ -60,6 +60,18 @@ class TestAuditSettings:
         assert settings.retention_days == 365
         assert settings.async_logging
 
+    @pytest.mark.parametrize("environment", ["staging", "production", " Staging "])
+    @pytest.mark.parametrize("key", ["", "   "], ids=["empty", "blank"])
+    def test_strict_environment_refuses_an_empty_hmac_key(self, monkeypatch, environment, key):
+        monkeypatch.setenv("ENVIRONMENT", environment)
+        with pytest.raises(RuntimeError, match="AUDIT_HMAC_KEY"):
+            AuditLogger(InMemoryAuditStore(), AuditSettings(hmac_key=key, _env_file=None))
+
+    @pytest.mark.parametrize("environment", ["development", "test"])
+    def test_lax_environment_accepts_an_empty_hmac_key(self, monkeypatch, environment):
+        monkeypatch.setenv("ENVIRONMENT", environment)
+        AuditLogger(InMemoryAuditStore(), AuditSettings(hmac_key="", _env_file=None))
+
 
 class TestAuditActor:
     """Tests for AuditActor model."""

@@ -44,6 +44,27 @@ Hofstede-dimensional adaptation (individualism, power distance,
 uncertainty avoidance, masculinity-femininity) was specified in the
 design but not implemented. Style adaptation is currently OCEAN-only.
 
+### 1.6 Everybody is shown the US crisis resources (D-29)
+
+Every user, whatever their country or locale, is shown the US resources
+(988, 741741, 911): by the safety service, by the orchestrator, by the
+therapy service and in the reply to a message that the rate limit refuses.
+These numbers do not work in most other countries.
+
+A registry with one entry per locale exists
+(`src/solace_clinical/resources.py`). Only en-US is populated. For any
+other locale it has a generic fallback: call the local emergency number,
+and the Find A Helpline directory. But no reply passes a user's locale yet,
+so nobody sees that fallback, and its counter
+`solace_crisis_resources_fallback_total` stays at zero. A zero does not
+mean that every user is in the US. The locale arrives with WS-07.12,
+WS-08.21, WS-11.21, WS-14.22 and WS-15.23.
+
+**Do not admit a user from outside the US before those tasks are done**,
+also not into the pilot cohort (D-31). A country is then added with
+clinician-verified resources before its users join. The US texts and the
+fallback still need the clinician's sign-off.
+
 ---
 
 ## 2. Modality and feature scope
@@ -74,15 +95,31 @@ Program enrollment ($99/yr) the team chose to defer.
 ### 3.1 Single-VPS docker-compose deployment
 
 Production on Hetzner CX32 (cheapest tier per user direction). No
-Kubernetes. No multi-AZ failover. RTO is "redeploy from git+ env.prod"
-which is on the order of minutes, not seconds. Acceptable for the
+Kubernetes. No multi-AZ failover. RTO is "redeploy the archive and render
+the secrets again" which is on the order of minutes, not seconds. Acceptable for the
 demo phase; not a production posture for many concurrent users.
 
-### 3.2 No HashiCorp Vault
+### 3.2 Secrets: SOPS + age files, no central secret service (D-07)
 
-Secrets live in `.env.prod` on the VPS, owned by the deployer's
-unix account. Rotation is a manual operation. Vault integration is
-planned post-MVP.
+Each strict environment has one encrypted file, `deploy/secrets/<env>.sops.yaml`,
+and its own age key pair. The operator keeps the private key off the host and
+supplies it for each render. `deploy/render_secrets.py` writes one root-only 0400
+file per secret into the tmpfs `/run/secrets/<env>` and fails closed. Rotation and
+re-key are manual, documented steps ([secrets runbook](runbooks/secrets.md)).
+What remains:
+
+- **A reboot needs a person.** After a reboot or a recovery of the host the tmpfs is
+  empty, and no container starts until an operator supplies the key and renders
+  again. The crisis path is down until then.
+- **Every container can reach the instance role.** IMDSv2 runs with hop limit 2,
+  because the LLM services call Bedrock with that role. The role may only invoke the
+  chosen Bedrock models, use Session Manager and reach its artifact paths.
+- **Plaintext on the operator's workstation.** `sops edit` keeps the decrypted file in
+  a temporary file while the editor is open. The commands of the runbook avoid it.
+- **No access log.** Nobody records who decrypted a file. Whoever has the key can read
+  every secret of that environment, and every earlier version of the file.
+- **Four values cannot be rotated** without losing search or stored user data: the
+  search-hash salt and the three user-service keys. The runbook lists them.
 
 ### 3.3 No mTLS between services
 

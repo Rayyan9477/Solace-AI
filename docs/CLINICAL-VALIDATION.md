@@ -1445,8 +1445,9 @@ Alert id: <alert id>
 - *Locale* (D-29). Every user gets the en-US resources today, whatever their locale. A user outside the US is shown 988,
   741741 and 911, which are US numbers and do not work in most other countries. The fallback of §11.6, with the local
   emergency number and Find A Helpline, reaches nobody yet:
-  - the access token carries no locale, and the orchestrator passes none, neither to a turn nor to the screen of a
-    refused message. This ends with WS-08.21, WS-07.12 and WS-11.21, all in wave W3;
+  - the access token carries the locale of the user's profile (WS-08.21), but the orchestrator does not use it yet,
+    neither for a turn nor for the screen of a refused message. This ends with WS-11.21, in wave W3. A profile whose
+    locale names no country gets the fallback then, not the US list;
   - `/check`, `/resources` and the output filter of the safety service always give the en-US set, and no task changes
     that. The orchestrator does not show those lists to the user.
 - *Restart.* A restart of the safety service forgets its crisis watch (§11.4) and the messages behind the trajectory

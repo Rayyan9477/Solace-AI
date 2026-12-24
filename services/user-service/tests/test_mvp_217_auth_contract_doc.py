@@ -93,13 +93,14 @@ def test_the_page_promises_no_more_than_the_service_does():
     assert "does not wait for any email" in register and "equally fast" not in register
     assert "not delivered yet" in register  # international domains, until notification-service keeps the ASCII form
     callback = _section("GET", "/api/v1/auth/oauth/google/callback")
-    [bad_request] = [line for line in callback.splitlines() if "`BAD_REQUEST`" in line]
-    assert "Start again" in bad_request and "do not retry" in bad_request
+    [failed] = [line for line in callback.splitlines() if "`oauth_failed`" in line]
+    assert "Start again" in failed and "do not retry" in failed
 
 
 def test_the_claims_table_is_that_of_a_real_access_token():
     pair = JWTService(JWTConfig(secret_key="synthetic-" * 4)).generate_token_pair(
-        user_id=uuid4(), email="a@example.com", role="user", session_id=uuid4())
+        user_id=uuid4(), email="a@example.com", role="user", session_id=uuid4(),
+        cns={"ok": True, "version": "1.0"}, loc="en-US")  # as at every sign-in and refresh
     claims = jwt.decode(pair.access_token, options={"verify_signature": False})
     text = DOC.read_text(encoding="utf-8")
     table = text[text.index("## Token claims"):]

@@ -116,8 +116,14 @@ def _build_test_app() -> FastAPI:
 
 
 @pytest.fixture
-def client():
+def client(monkeypatch):
     """Create test client with in-memory services."""
+    # The audit of a PHI read verifies the token with the shared solace_security manager too (WS-14.18).
+    manager = JWTManager(
+        AuthSettings(secret_key="test_secret_key_for_pytest_only_not_for_production_use_minimum_32_chars"),
+        token_blacklist=SharedInMemoryTokenBlacklist(),
+    )
+    monkeypatch.setattr(security_middleware, "_get_jwt_manager", lambda: manager)
     app = _build_test_app()
     with TestClient(app) as c:
         yield c

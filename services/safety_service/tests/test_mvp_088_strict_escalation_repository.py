@@ -205,8 +205,6 @@ def strict_composition(monkeypatch, request):
     monkeypatch.delenv("BEDROCK_ENDPOINT_URL", raising=False)
     monkeypatch.setenv("ENCRYPTION_MASTER_KEY", secrets.token_hex(32))
     monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", secrets.token_urlsafe(32))
-    monkeypatch.setattr("solace_infrastructure.database.base_models.configure_phi_encryption",
-                        lambda field_encryptor: None)
     import services.safety_service.src.events as events
     import services.safety_service.src.infrastructure.event_bridge as event_bridge
     import services.safety_service.src.main as main
@@ -215,9 +213,19 @@ def strict_composition(monkeypatch, request):
 
     stopped: list[str] = []
     checks: dict[str, bool] = {}
+    subscriptions: list[str] = []
+
+    class _Plane:
+        """What ``register_user_erasure_consumer`` and ``watch_late_consumer`` use of a plane."""
+
+        def subscribe(self, topic, event_types, handler, **options) -> None:
+            subscriptions.append(options["group_id"])
+
+        def long_running_tasks(self) -> dict:
+            return {}
 
     class _Runtime:
-        event_plane = object()
+        event_plane = _Plane()
 
         def __init__(self) -> None:
             self.pg_pool = composition.pg_pool
@@ -247,7 +255,8 @@ def strict_composition(monkeypatch, request):
                 stopped.append(name)
 
     monkeypatch.setattr(main, "service_runtime", _service_runtime)
-    composition = SimpleNamespace(main=main, event_bridge=event_bridge, stopped=stopped, checks=checks, pg_pool=object())
+    composition = SimpleNamespace(main=main, event_bridge=event_bridge, stopped=stopped, checks=checks, pg_pool=object(),
+                                  subscriptions=subscriptions, runtime_class=_Runtime)
     yield composition
 
 
@@ -357,25 +366,25 @@ async def test_ws_12_9_the_retry_loop_survives_an_error(monkeypatch):
 
 
 @pytest.mark.parametrize("strict_composition", STRICT_CASES[1:], indirect=True)
-def test_ws_12_1_strict_phi_encryption_failure_stops_the_boot(strict_composition, monkeypatch):
-    """Strict: PHI encryption that cannot be activated fails the boot, never a warning."""
-    def _no_encryptor(field_encryptor):
-        raise RuntimeError("encryptor unavailable")
-
-    monkeypatch.setattr("solace_infrastructure.database.base_models.configure_phi_encryption",
-                        _no_encryptor)
-    bridge_starts: list[dict] = []
+def test_ws_12_12_strict_without_an_event_plane_stops_the_boot(strict_composition, monkeypatch):
+    """Without a plane no deleted user would ever be erased here, and nothing would say so."""
+    seen = []
 
     async def _record(**kwargs):
-        bridge_starts.append(kwargs)
-        raise AssertionError("the boot must stop at PHI encryption, before the bridge")
+        seen.append(kwargs)
+        raise ConnectionError("synthetic")
 
     monkeypatch.setattr(strict_composition.event_bridge, "initialize_notification_bridge", _record)
-    with pytest.raises(RuntimeError, match="PHI encryption is required"):
+    with pytest.raises(ConnectionError):
         with TestClient(strict_composition.main.app):
             pass
-    assert bridge_starts == []
-    assert strict_composition.stopped == _COMPOSED
+    assert strict_composition.subscriptions == ["solace-group-erasure-safety-service"] and len(seen) == 1
+
+    strict_composition.runtime_class.event_plane = None
+    with pytest.raises(StartupDependencyError, match="event plane"):
+        with TestClient(strict_composition.main.app):
+            pass
+    assert len(seen) == 1
 
 
 @pytest.mark.parametrize("strict_composition", STRICT_CASES, indirect=True)

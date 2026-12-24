@@ -3,14 +3,16 @@
 Acceptance criteria (encoded RED-first):
 
   * ``build_user_data_erasure`` registers exactly the user-service's PHI stores
-    under the shared erasure contract: ``user_profile`` then ``user_preferences``.
-  * Running erasure ANONYMIZES the users row in place (soft-delete: the row is
-    RETAINED for FK integrity + legal/audit retention, with email/display_name/
-    PII scrubbed) and HARD-deletes the user_preferences row(s).
+    under the shared erasure contract: ``user_preferences``, ``clinician_assignments``
+    and, when its repository is given, ``account_tokens`` (MVP-216).
+  * Running erasure HARD-deletes the user_preferences row(s) and leaves the users row
+    alone; ``UserService.delete_user`` ANONYMIZES it in place as the final step
+    (soft-delete: the row is RETAINED for FK integrity + legal/audit retention, with
+    email/display_name/PII scrubbed).
   * The users row must NOT be hard-deleted (guards against over-reach that would
     rip out the deliberate soft-delete semantics).
   * If any store raises, erasure is fail-loud (``ErasureIncomplete``) yet still
-    attempts every store (the surviving user_profile is still anonymized).
+    attempts every store, and the users row is still live and not anonymized.
   * The production ``UserService.delete_user`` path drives the erasure contract:
     it hard-deletes preferences AND leaves the users row retained-but-anonymized.
 """
@@ -63,15 +65,14 @@ def test_registry_registers_expected_store_names() -> None:
         InMemoryUserPreferencesRepository(),
     )
     assert erasure.store_names == (
-        "user_profile",
         "user_preferences",
         "clinician_assignments",
     )
 
 
 @pytest.mark.asyncio
-async def test_erase_anonymizes_user_row_and_hard_deletes_preferences() -> None:
-    """users row retained-but-anonymized; user_preferences hard-deleted."""
+async def test_erase_hard_deletes_preferences_and_leaves_the_users_row() -> None:
+    """user_preferences hard-deleted; the users row is for ``delete_user`` to anonymize last."""
     user_repo = InMemoryUserRepository()
     prefs_repo = InMemoryUserPreferencesRepository()
     user = await _seed_user(user_repo, prefs_repo)
@@ -82,24 +83,13 @@ async def test_erase_anonymizes_user_row_and_hard_deletes_preferences() -> None:
 
     assert report.complete is True
     assert report.deleted == {
-        "user_profile": 1,
         "user_preferences": 1,
         "clinician_assignments": 0,
     }
 
-    # users row is RETAINED (NOT hard-deleted) but fully anonymized.
-    assert await user_repo.count(include_deleted=True) == 1
-    retained = await user_repo.list_users(include_deleted=True)
-    assert len(retained) == 1
-    anon = retained[0]
-    assert anon.user_id == uid
-    assert anon.deleted_at is not None
-    assert anon.status == AccountStatus.INACTIVE
-    assert anon.email == f"deleted_{uid}@deleted.solace-ai.com"
-    assert anon.display_name == "Deleted User"
-    assert anon.password_hash == "DELETED"
-    assert anon.phone_number is None
-    assert anon.bio is None
+    live = await user_repo.get_by_id(uid)
+    assert live is not None and live.deleted_at is None
+    assert (live.email, live.bio) == ("erase@example.com", "something personal")
 
     # user_preferences row is HARD-deleted.
     assert await prefs_repo.get_by_user_id(uid) is None
@@ -116,7 +106,6 @@ async def test_erase_missing_user_reports_zero_not_failure() -> None:
 
     assert report.complete is True
     assert report.deleted == {
-        "user_profile": 0,
         "user_preferences": 0,
         "clinician_assignments": 0,
     }
@@ -167,11 +156,12 @@ async def test_erase_fails_loud_when_a_store_raises() -> None:
     report = excinfo.value.report
     assert report.complete is False
     assert "user_preferences" in report.failed
-    # The user_profile deleter still ran and anonymized the row.
-    assert report.deleted.get("user_profile") == 1
-    retained = await user_repo.list_users(include_deleted=True)
-    assert retained[0].deleted_at is not None
-    assert retained[0].email == f"deleted_{uid}@deleted.solace-ai.com"
+    # The next store was still attempted.
+    assert report.deleted == {"clinician_assignments": 0}
+    # The users row is still live and not anonymized, so a retry finds the account.
+    live = await user_repo.get_by_id(uid)
+    assert live is not None and live.deleted_at is None
+    assert (live.email, live.display_name) == ("erase@example.com", "Erase Me")
 
 
 @pytest.mark.asyncio
@@ -196,6 +186,12 @@ async def test_delete_user_routes_through_erasure() -> None:
     assert await user_repo.count(include_deleted=True) == 1
     retained = await user_repo.list_users(include_deleted=True)
     assert len(retained) == 1
-    assert retained[0].email == f"deleted_{uid}@deleted.solace-ai.com"
-    assert retained[0].status == AccountStatus.INACTIVE
-    assert retained[0].deleted_at is not None
+    anon = retained[0]
+    assert anon.user_id == uid
+    assert anon.deleted_at is not None
+    assert anon.status == AccountStatus.INACTIVE
+    assert anon.email == f"deleted_{uid}@deleted.solace-ai.com"
+    assert anon.display_name == "Deleted User"
+    assert anon.password_hash == "DELETED"
+    assert anon.phone_number is None
+    assert anon.bio is None

@@ -1,6 +1,7 @@
 """Solace-AI event plane errors."""
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -79,6 +80,11 @@ class MalformedEventError(NonRetryableEventError):
 
 
 _SAFE_MESSAGE_MAX_CHARS = 200
+# Where an error text starts to quote a value: pydantic (as text, ``errors()`` or ``json()``), PostgreSQL and asyncpg.
+_QUOTED_VALUE = re.compile(
+    r"""input_value=|['"]input['"]:|DETAIL:|CONTEXT:|Failing row contains"""
+    r"|invalid input for query argument|invalid input syntax for"
+)
 
 
 def _text_safe(text: str) -> str:
@@ -86,14 +92,21 @@ def _text_safe(text: str) -> str:
     return text.replace("\x00", "\\x00").encode("utf-8", "backslashreplace").decode("utf-8")
 
 
+def _bounded(text: str) -> str:
+    """``text`` as Postgres TEXT can hold it, cut to the limit after the escaping, which makes it longer."""
+    return _text_safe(text[:_SAFE_MESSAGE_MAX_CHARS])[:_SAFE_MESSAGE_MAX_CHARS]
+
+
 def safe_error_message(exc: BaseException) -> str:
     """An error message safe to store and log: no input values, bounded length, storable as Postgres TEXT.
 
     A pydantic ``ValidationError`` renders the rejected input values (``input_value=...``), which can be PHI, so it
     is reduced to ``"ValidationError: <n> error(s) at <loc>[, <loc>]"``: the error count and the field locations
-    only. Any other exception gives ``"<type name>: <first 200 characters of str(exc)>"`` (``<unprintable>`` when
-    ``str(exc)`` raises). A location can carry a key taken from the payload, so NUL and lone surrogates are escaped
-    (``\\x00``, ``\\ud800``): a DLQ row whose message TEXT cannot hold would never be written (W063-CRI-3).
+    only. Any other exception gives ``"<type name>: <str(exc)>"`` (``<unprintable>`` when ``str(exc)`` raises), cut where
+    it starts to quote a value, as an error that wraps a ``ValidationError`` or a database error does (MVP-054). What
+    follows the type name is at most 200 characters, the error count, the locations and all escapes included. A
+    location can carry a key taken from the payload, so NUL and lone surrogates are escaped (``\\x00``, ``\\ud800``): a
+    DLQ row whose message TEXT cannot hold would never be written (W063-CRI-3).
     """
     from pydantic import ValidationError
 
@@ -101,9 +114,10 @@ def safe_error_message(exc: BaseException) -> str:
         errors = exc.errors(include_url=False, include_context=False, include_input=False)
         locations = list(dict.fromkeys(".".join(str(part) for part in err.get("loc", ())) or "<root>"
                                        for err in errors))
-        return _text_safe(f"ValidationError: {len(errors)} error(s) at {', '.join(locations)}")
+        return f"ValidationError: {_bounded(f'{len(errors)} error(s) at ' + ', '.join(locations))}"
     try:
         text = str(exc)
     except Exception:  # a message that cannot be rendered must not stop the dead letter
         text = "<unprintable>"
-    return _text_safe(f"{type(exc).__name__}: {text[:_SAFE_MESSAGE_MAX_CHARS]}")
+    text = _QUOTED_VALUE.split(text, maxsplit=1)[0]
+    return f"{_text_safe(type(exc).__name__)}: {_bounded(text)}"

@@ -3,11 +3,12 @@
 #
 # Alertmanager reads no environment variables, so this script renders alertmanager.yml.tmpl from the six
 # ALERTMANAGER_* variables into /run/alertmanager (a tmpfs) and starts Alertmanager. RENDER_ONLY=1 stops after
-# the render.
+# the render. The password comes from the file ALERTMANAGER_SMTP_PASSWORD_FILE names (IF-22; an empty file: no
+# password) or, without that name, from ALERTMANAGER_SMTP_PASSWORD.
 #
 # It exits 64 and names the variable when the mails could never be sent (no recipient, relay or sender, a login
-# without a password, a TLS flag that is neither true nor false) or would leave the host in clear text (TLS
-# switched off for a relay that is not a local sink, or together with a login).
+# without a password, a password file it cannot read, a TLS flag that is neither true nor false) or would leave the
+# host in clear text (TLS switched off for a relay that is not a local sink, or together with a login).
 #
 # This script handles the SMTP password: never add `set -x`, never print a value, and keep messages to variable
 # names only. POSIX sh (busybox in the image), LF line endings.
@@ -26,6 +27,21 @@ _fail() {
 _quoted() {
     printf '%s\n' "$1" | sed -e "s/'/''/g" -e 's/[\\&|]/\\&/g'
 }
+
+# The file's content minus exactly one trailing newline, as docker/entrypoint.sh loads a NAME_FILE.
+_nl='
+'
+if [ -n "${ALERTMANAGER_SMTP_PASSWORD_FILE+set}" ]; then
+    [ -z "${ALERTMANAGER_SMTP_PASSWORD+set}" ] ||
+        _fail "ALERTMANAGER_SMTP_PASSWORD and ALERTMANAGER_SMTP_PASSWORD_FILE are both set; set only one"
+    if [ ! -f "$ALERTMANAGER_SMTP_PASSWORD_FILE" ] || [ ! -r "$ALERTMANAGER_SMTP_PASSWORD_FILE" ]; then
+        _fail "ALERTMANAGER_SMTP_PASSWORD_FILE does not name a readable file"
+    fi
+    _value=$(cat "$ALERTMANAGER_SMTP_PASSWORD_FILE" 2>/dev/null && printf x) ||
+        _fail "ALERTMANAGER_SMTP_PASSWORD_FILE could not be read"
+    _value=${_value%x}
+    ALERTMANAGER_SMTP_PASSWORD=${_value%"$_nl"}
+fi
 
 for _name in ALERTMANAGER_EMAIL_TO ALERTMANAGER_SMTP_SMARTHOST ALERTMANAGER_EMAIL_FROM \
     ALERTMANAGER_SMTP_USERNAME ALERTMANAGER_SMTP_PASSWORD; do
@@ -52,6 +68,9 @@ esac
 
 _user=${ALERTMANAGER_SMTP_USERNAME:-}
 if [ -n "$_user" ] && [ -z "${ALERTMANAGER_SMTP_PASSWORD:-}" ]; then
+    # strict ignores a password in the env file, which is where an operator would look first
+    [ -z "${ALERTMANAGER_SMTP_PASSWORD_FILE+set}" ] ||
+        _fail "ALERTMANAGER_SMTP_PASSWORD must be set when ALERTMANAGER_SMTP_USERNAME is; strict reads it only from the file ALERTMANAGER_SMTP_PASSWORD in SOLACE_SECRETS_DIR"
     _fail "ALERTMANAGER_SMTP_PASSWORD must be set when ALERTMANAGER_SMTP_USERNAME is"
 fi
 

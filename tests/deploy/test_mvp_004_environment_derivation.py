@@ -56,6 +56,7 @@ def test_strict_overlay_pins_the_environment_on_the_edge_and_every_app_service(r
 
 def test_dev_file_alone_still_renders_with_its_defaults_and_no_strict_gate(render):
     r = render("dev", environment="development")
-    assert not r.config.get("configs")
+    # the dev file's own configs are its secrets (MVP-349); no gate of the strict overlay
+    assert [n for n in r.config.get("configs") or {} if n.startswith("strict-")] == []
     for service in STRICT_GATED:
-        assert not r.services[service].get("configs"), service
+        assert [c["source"] for c in r.services[service].get("configs") or [] if c["source"].startswith("strict-")] == [], service

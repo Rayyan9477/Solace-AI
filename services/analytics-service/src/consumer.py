@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field, ConfigDict
 import structlog
 
 from solace_events.errors import NonRetryableEventError
-from solace_events.schemas import BaseEvent
+from solace_events.schemas import EVENT_REGISTRY, BaseEvent
 
 try:
     from .aggregations import AnalyticsAggregator, as_utc
@@ -31,6 +31,29 @@ except ImportError:
 logger = structlog.get_logger(__name__)
 
 EventHandler = Callable[["AnalyticsEvent"], Awaitable[None]]
+
+# Log contract (MVP-109): a failure line carries event_type, event_id, error_type and counts only.
+# No payload value, identifier value or exception text is logged.
+# The aggregator gets the safe type too: it logs it, and keeps it as a metric name, a label and a total.
+
+
+def safe_event_type(value: Any) -> str:
+    """An event type that may be logged or counted: a registered name. Anything else is the sender's own text."""
+    return value if isinstance(value, str) and value in EVENT_REGISTRY else "unregistered"
+
+
+def _safe_event_id(value: Any) -> str:
+    """An event id that may be logged: a parsed UUID, or the nil UUID."""
+    try:
+        return str(UUID(str(value)))
+    except ValueError:
+        return str(UUID(int=0))
+
+
+def _raw_event_id(event_data: Any) -> str:
+    """The loggable id of an event that has not been normalised, whatever its shape."""
+    metadata = event_data.get("metadata") if isinstance(event_data, dict) else None
+    return _safe_event_id(metadata.get("event_id") if isinstance(metadata, dict) else None)
 
 
 class EventCategory(str, Enum):
@@ -67,7 +90,7 @@ class AnalyticsEvent:
         try:
             return UUID(str(value))
         except (ValueError, AttributeError):
-            logger.warning("invalid_uuid_in_event", field=field_name, value=str(value)[:50])
+            logger.warning("invalid_uuid_in_event", field=field_name)
             return cls._NIL_UUID
 
     @classmethod
@@ -251,7 +274,7 @@ class AnalyticsEventProcessor:
             await self._handle_system_event(event)
         else:
             logger.debug("unhandled_event_category", category=event.category.value,
-                         event_type=event.event_type)
+                         event_type=safe_event_type(event.event_type))
 
     async def _handle_session_event(self, event: AnalyticsEvent) -> None:
         """Handle session-related events."""
@@ -263,7 +286,7 @@ class AnalyticsEventProcessor:
         }
         metadata = {k: v for k, v in metadata.items() if v is not None}
         await self._aggregator.track_session_event(
-            event_type=event.event_type,
+            event_type=safe_event_type(event.event_type),
             user_id=event.user_id,
             session_id=event.session_id,
             metadata=metadata,
@@ -304,7 +327,7 @@ class AnalyticsEventProcessor:
             # Other safety.* events (crisis.resolved, incident.*, plan.*,
             # risk.level_changed, ...) are not clinical counters here — ignore them so
             # they don't inflate the assessment count.
-            logger.debug("safety_event_not_counted", event_type=event.event_type)
+            logger.debug("safety_event_not_counted", event_type=safe_event_type(event.event_type))
 
     async def _handle_therapy_event(self, event: AnalyticsEvent) -> None:
         """Handle therapy-related events."""
@@ -325,7 +348,7 @@ class AnalyticsEventProcessor:
         severity = primary.get("severity", "unknown") if isinstance(primary, dict) else "unknown"
         stepped_care = event.payload.get("stepped_care_level", 0)
         await self._aggregator.track_diagnosis_event(
-            assessment_type=event.event_type,
+            assessment_type=safe_event_type(event.event_type),
             severity=str(severity),
             stepped_care_level=int(stepped_care),
             timestamp=event.timestamp,
@@ -340,7 +363,7 @@ class AnalyticsEventProcessor:
         }
         metadata = {k: v for k, v in metadata.items() if v is not None}
         await self._aggregator.track_session_event(
-            event_type=event.event_type,
+            event_type=safe_event_type(event.event_type),
             user_id=event.user_id,
             session_id=event.session_id,
             metadata=metadata,
@@ -356,7 +379,7 @@ class AnalyticsEventProcessor:
         }
         metadata = {k: v for k, v in metadata.items() if v is not None}
         await self._aggregator.track_session_event(
-            event_type=event.event_type,
+            event_type=safe_event_type(event.event_type),
             user_id=event.user_id,
             session_id=event.session_id,
             metadata=metadata,
@@ -365,8 +388,7 @@ class AnalyticsEventProcessor:
 
     async def _handle_system_event(self, event: AnalyticsEvent) -> None:
         """Handle system-level events (health, errors, metrics)."""
-        logger.debug("system_event_tracked", event_type=event.event_type,
-                     source=event.source_service)
+        logger.debug("system_event_tracked", event_type=safe_event_type(event.event_type))
 
 
 class AnalyticsConsumer:
@@ -438,7 +460,7 @@ class AnalyticsConsumer:
 
             logger.debug(
                 "event_processed",
-                event_type=event.event_type,
+                event_type=safe_event_type(event.event_type),
                 category=event.category.value,
                 processing_time_ms=processing_time,
             )
@@ -447,8 +469,9 @@ class AnalyticsConsumer:
         except Exception as e:
             self._metrics.record_failure()
             # No message and no event: both carry the caller's payload (PHI).
-            logger.error("event_processing_failed", event_type=str(event_data.get("event_type")),
-                         error_type=type(e).__name__)
+            raw_type = event_data.get("event_type") if isinstance(event_data, dict) else None
+            logger.error("event_processing_failed", event_type=safe_event_type(raw_type),
+                         event_id=_raw_event_id(event_data), error_type=type(e).__name__)
             return False
 
     async def handle_event(self, event: BaseEvent) -> None:
@@ -484,8 +507,8 @@ class AnalyticsConsumer:
         """Count a failed plane event, and log nothing of its content (PHI)."""
         self._metrics.record_failure()
         metadata = getattr(event, "metadata", None)
-        logger.error("event_processing_failed", event_type=event.event_type,
-                     event_id=str(getattr(metadata, "event_id", None)), error_type=type(error).__name__)
+        logger.error("event_processing_failed", event_type=safe_event_type(event.event_type),
+                     event_id=_safe_event_id(getattr(metadata, "event_id", None)), error_type=type(error).__name__)
 
     async def consume_loop(self) -> None:
         """Main consumption loop for batch processing."""
@@ -509,7 +532,7 @@ class AnalyticsConsumer:
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.error("consume_loop_error", error=str(e))
+                logger.error("consume_loop_error", error_type=type(e).__name__)
                 await asyncio.sleep(1)
 
     async def _process_batch(self) -> None:
@@ -534,7 +557,7 @@ class AnalyticsConsumer:
             except Exception as e:
                 self._metrics.record_failure()
                 failed += 1
-                logger.error("batch_event_failed", event_type=event.event_type, error=str(e))
+                logger.error("batch_event_failed", error_type=type(e).__name__)
 
         total_time = int((datetime.now(timezone.utc) - start_time).total_seconds() * 1000)
         logger.info(

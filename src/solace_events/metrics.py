@@ -42,6 +42,10 @@ DLQ_UNRESOLVED = _metric(
 EVENT_PUBLISH_FAILURES = _metric(
     Counter, "solace_event_publish_failures_total", "Events the service failed to publish: they were not captured.",
     ("service",))
+EVENT_PAYLOAD_REDACTIONS = _metric(
+    Counter, "solace_event_payload_redactions_total",
+    "Events the service published with text in them, which was taken out: a defect of the producer.",
+    ("service", "event_type"))
 CONSUMER_HANDLER_FAILURES = _metric(
     Counter, "solace_consumer_handler_failures_total", "Failed attempts to handle an event, by group and event type.",
     ("group", "event_type"))
@@ -50,6 +54,7 @@ __all__ = [
     "CONSUMER_HANDLER_FAILURES",
     "CONSUMER_LAG",
     "DLQ_UNRESOLVED",
+    "EVENT_PAYLOAD_REDACTIONS",
     "EVENT_PUBLISH_FAILURES",
     "OUTBOX_OLDEST_PENDING_SECONDS",
     "OUTBOX_PENDING",

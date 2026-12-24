@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import json
 import os
+import secrets
 import signal
 import subprocess
 import sys
@@ -15,6 +16,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from solace_security.audit_runtime import AuditKeyring, verify_chain_on
 from solace_security.phi_codec import get_phi_codec
 
 pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
@@ -86,6 +88,32 @@ async def test_mvp_105_cli_assigns_a_patient_and_refuses_the_same_email_again(
         "SELECT count(*) FROM clinician_patient_assignments WHERE clinician_id = $1 AND patient_id = $2", uid, patient) == 1
     again = _provision(pg_migrated, email)
     assert (again.returncode, again.stdout) == (3, "") and email not in again.stderr
+
+
+async def test_mvp_105_cli_leaves_its_rows_in_the_audit_chain(pg_migrated, superuser_conn, seed_user, cpm_default) -> None:
+    """WS-14.18: both rows are in the table when the command ends, name no person, and verify."""
+    patient = await seed_user(role="user", status="active", locale="en-US")
+    key = secrets.token_hex(32)
+    before = await superuser_conn.fetchval("SELECT coalesce(max(chain_seq), 0) FROM audit_events")
+    out = _provision(pg_migrated, f"clin-{uuid4().hex[:8]}@test.invalid", "--on-call", "--assign", str(patient),
+                     AUDIT_HMAC_KEY=key)
+    assert out.returncode == 0 and len(out.stdout.splitlines()) == 2, out.stderr[-500:]
+    assert "provision_audit_not_configured" not in out.stderr and key not in out.stderr
+    clinician = UUID(out.stdout.splitlines()[0].removeprefix("user_id="))
+    rows = [dict(row) for row in await superuser_conn.fetch(
+        "SELECT chain_seq, event_type, writer_service, actor_type, actor_id, outcome, subject_user_id, resource_id,"
+        " details::text AS details FROM audit_events WHERE chain_seq > $1 ORDER BY chain_seq", before)]
+    first = rows[0].pop("chain_seq")
+    last = rows[1].pop("chain_seq")
+    cli = {"writer_service": "user-service", "actor_type": "system", "actor_id": "provision_clinician_cli",
+           "outcome": "success", "resource_id": str(clinician)}
+    assert [row | {"details": json.loads(row["details"])} for row in rows] == [
+        {"event_type": "admin_clinician_provisioned", "subject_user_id": clinician,
+         "details": {"role": "clinician", "on_call": True, "backup": False}, **cli},
+        {"event_type": "admin_assignment_changed", "subject_user_id": patient, "details": {"role": "clinician"}, **cli},
+    ]
+    checked = await verify_chain_on(cpm_default, AuditKeyring.from_keys(key), start_seq=first, end_seq=last)
+    assert (checked.ok, checked.checked) == (True, 2)
 
 
 async def test_mvp_105_cli_reports_an_unreachable_database_in_one_plain_line(pg_migrated) -> None:

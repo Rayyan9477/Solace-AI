@@ -50,6 +50,25 @@ def test_mvp_039_generates_every_registry_secret_without_printing_values(tmp_pat
                for k, v in env.items() if k != "ORCHESTRATOR_TURN_TIMEOUT_SECONDS")
 
 
+def test_mvp_349_a_derived_secret_follows_the_registrys_template(tmp_path):
+    # one rule for every consumer: the registry's derive template, never a copy of it in the generator
+    registry = REGISTRY + (
+        "- {name: REDIS_PASSWORD, source: REDIS_PASSWORD, services: [redis], secret: true}\n"
+        "- {name: REDIS_URL, source: REDIS_URL, derive: 'redis://:{REDIS_PASSWORD}@redis:6379/0', services: [x], secret: true}\n"
+        "- {name: NEW_DSN, source: NEW_DSN, derive: 'pg://u:{REDIS_PASSWORD}@h/{AUTH_SECRET_KEY}', services: [x], secret: true}\n")
+    assert _gen(tmp_path, registry=registry).returncode == 0
+    env = {k: v.strip('"') for k, v in _env(tmp_path).items()}
+    assert env["REDIS_PASSWORD"] and env["REDIS_URL"] == f"redis://:{env['REDIS_PASSWORD']}@redis:6379/0"
+    assert env["NEW_DSN"] == f"pg://u:{env['REDIS_PASSWORD']}@h/{env['AUTH_SECRET_KEY']}"
+
+
+def test_mvp_349_a_derived_secret_without_its_source_fails_loud(tmp_path):
+    registry = REGISTRY + "- {name: REDIS_URL, source: REDIS_URL, derive: 'redis://:{ABSENT}@redis', services: [x], secret: true}\n"
+    r = _gen(tmp_path, registry=registry)
+    assert r.returncode == 2 and "REDIS_URL" in r.stderr and "ABSENT" in r.stderr
+    assert not (tmp_path / "run").exists()
+
+
 def test_mvp_039_unknown_secret_name_fails_loud(tmp_path):
     r = _gen(tmp_path, registry=REGISTRY + "- {name: NEW_VENDOR_TOKEN, services: [x], secret: true, required_in_strict: true, dev_default: null, notes: '', retired: false}\n")
     assert r.returncode == 2 and "no format rule for NEW_VENDOR_TOKEN" in r.stderr
@@ -87,8 +106,9 @@ def test_mvp_039_profiles_set_the_smtp_tls_mode(tmp_path):
     secrets_dir = strict / "run" / "secrets"
     assert Path(env["SOLACE_SECRETS_DIR"].strip('"')) == secrets_dir
     # the Postgres TLS files (IF-22 names, SAN postgres) and the mailpit CA, certificate and key (SAN mailpit)
-    assert {p.name for p in secrets_dir.iterdir()} == {"postgres-ca.crt", "server.crt", "server.key",
-                                                       "e2e-ca.crt", "mailpit.crt", "mailpit.key"}
+    assert {p.name for p in secrets_dir.iterdir()} - {"AUTH_SECRET_KEY", "ENCRYPTION_MASTER_KEY", "FERNET_FIELD_KEY",
+                                                      "BASIC_AUTH_HASH"} == {
+        "postgres-ca.crt", "server.crt", "server.key", "e2e-ca.crt", "mailpit.crt", "mailpit.key"}
     assert "for postgres" in (secrets_dir / "server.crt").read_text() and "for mailpit" in (secrets_dir / "mailpit.crt").read_text()
     assert "for mailpit" in (secrets_dir / "e2e-ca.crt").read_text()
     assert (strict / "run" / RUN_MARKER).is_file()          # the marker the harness checks before deleting a run dir
@@ -179,6 +199,9 @@ def test_mvp_039_posix_run_files_have_the_documented_modes(tmp_path):
     assert mode["secrets"] == 0o700 and mode["e2e.env"] == 0o600 and stat.S_IMODE(run.stat().st_mode) == 0o700
     assert mode["secrets/e2e-ca.crt"] == mode["secrets/postgres-ca.crt"] == mode["secrets/server.crt"] == 0o644
     assert mode["secrets/mailpit.crt"] == 0o644 and mode["secrets/mailpit.key"] == mode["secrets/server.key"] == 0o600
+    # app services (uid 1000), grafana (472) and alertmanager (65534) read their secrets; the 0700 directories above
+    # keep every other user of the host away
+    assert mode["secrets/AUTH_SECRET_KEY"] == mode["secrets/BASIC_AUTH_HASH"] == 0o644
 
 
 def test_mvp_039_alert_mail_settings_exist_in_both_profiles(tmp_path):
@@ -207,3 +230,54 @@ def test_d04_no_provider_key_is_generated(tmp_path):
         for name in ("LLM_PORTKEY_API_KEY", "LLM_ANTHROPIC_API_KEY"))
     assert _gen(tmp_path, "--certs-cmd", _fake_certs_cmd(tmp_path), registry=registry).returncode == 0
     assert [name for name in _env(tmp_path) if name.startswith("LLM_")] == []
+
+
+SECRET_REGISTRY = REGISTRY + (
+    "- {name: REDIS_PASSWORD, source: REDIS_PASSWORD, services: [redis], secret: true, required_in_strict: true}\n"
+    "- {name: REDIS_URL, source: REDIS_URL, derive: 'redis://:{REDIS_PASSWORD}@redis:6379/0', services: [x], secret: true}\n"
+    "- {name: EMAIL_SMTP_USERNAME, source: EMAIL_SMTP_USERNAME, services: [x], secret: true, required_in_strict: true}\n"
+    "- {name: ENCRYPTION_RETIRED_KEYS_JSON, source: ENCRYPTION_RETIRED_KEYS_JSON, services: [x], secret: true}\n"
+    "- {name: SMS_AUTH_TOKEN, source: SMS_AUTH_TOKEN, services: [x], secret: true}\n"
+    "- {name: LLM_PORTKEY_API_KEY, source: LLM_PORTKEY_API_KEY, services: [x], profiles: [dev], secret: true}\n")
+STRICT_FILES = {"AUTH_SECRET_KEY", "ENCRYPTION_MASTER_KEY", "FERNET_FIELD_KEY", "BASIC_AUTH_HASH", "REDIS_PASSWORD", "REDIS_URL",
+                "EMAIL_SMTP_USERNAME", "ENCRYPTION_RETIRED_KEYS_JSON", "SMS_AUTH_TOKEN"}
+CERT_FILES = {"postgres-ca.crt", "server.crt", "server.key", "e2e-ca.crt", "mailpit.crt", "mailpit.key"}
+
+
+def test_mvp_039_strict_writes_secret_files_and_name_file_vars(tmp_path):
+    r = _gen(tmp_path, "--certs-cmd", _fake_certs_cmd(tmp_path), registry=SECRET_REGISTRY, profile="strict",
+             environment="production")
+    assert r.returncode == 0, r.stderr
+    env, secrets_dir = {k: v.strip('"') for k, v in _env(tmp_path).items()}, tmp_path / "run" / "secrets"
+    files = {p.name: p.read_text(encoding="utf-8") for p in secrets_dir.iterdir() if p.name not in CERT_FILES}
+    assert set(files) == STRICT_FILES                                        # none for a dev-only secret
+    assert not STRICT_FILES & env.keys()
+    assert {n: env.get(f"{n}_FILE") for n in STRICT_FILES} == {n: f"/run/secrets/{n}" for n in STRICT_FILES}
+    assert {n for n, v in files.items() if not v} == {"SMS_AUTH_TOKEN"}      # optional: empty, so that it can be mounted
+    assert files["REDIS_URL"] == f"redis://:{files['REDIS_PASSWORD']}@redis:6379/0"
+    assert files["ENCRYPTION_RETIRED_KEYS_JSON"] == "{}"
+    # the hash is a plain file: no compose escaping; its password stays in e2e.env for the harness
+    import bcrypt
+    assert bcrypt.checkpw(env["E2E_BASIC_AUTH_PASSWORD"].encode(), files["BASIC_AUTH_HASH"].encode())
+    everything = (tmp_path / "run" / "e2e.env").read_text(encoding="utf-8") + r.stdout + r.stderr
+    assert [n for n, v in files.items() if len(v) >= 8 and v in everything] == []
+
+
+def test_mvp_039_dev_keeps_its_values_in_the_env_file(tmp_path):
+    # dev interpolates them into docker-compose.yml's inline files, so it needs no secret file of its own
+    assert _gen(tmp_path, "--certs-cmd", _fake_certs_cmd(tmp_path), registry=SECRET_REGISTRY).returncode == 0
+    env = _env(tmp_path)
+    assert {"AUTH_SECRET_KEY", "REDIS_PASSWORD", "REDIS_URL", "BASIC_AUTH_HASH"} <= env.keys()
+    assert not [name for name in env if name.endswith("_FILE") and name != "E2E_SSL_CERT_FILE"]
+    assert not {"EMAIL_SMTP_USERNAME", "SMS_AUTH_TOKEN", "LLM_PORTKEY_API_KEY"} & env.keys()
+    assert {p.name for p in (tmp_path / "run" / "secrets").iterdir()} == {"e2e-ca.crt", "mailpit.crt", "mailpit.key"}
+
+
+def test_mvp_039_a_strict_rotation_replaces_the_secret_files(tmp_path):
+    certs = _fake_certs_cmd(tmp_path)
+    path = tmp_path / "run" / "secrets" / "AUTH_SECRET_KEY"
+    strict = {"registry": SECRET_REGISTRY, "profile": "strict", "environment": "production"}
+    assert _gen(tmp_path, "--certs-cmd", certs, **strict).returncode == 0
+    first = path.read_text(encoding="utf-8")
+    assert _gen(tmp_path, "--certs-cmd", certs, "--rotate", **strict).returncode == 0
+    assert path.read_text(encoding="utf-8") != first

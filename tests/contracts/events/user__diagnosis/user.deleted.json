@@ -1,0 +1,24 @@
+{
+  "consumer": "diagnosis-service",
+  "producer": "user-service",
+  "event_type": "user.deleted",
+  "example": {
+    "event_type": "user.deleted",
+    "user_id": "00000000-0000-4000-a000-000000000001",
+    "session_id": null,
+    "metadata": {
+      "event_id": "00000000-0000-4000-f000-000000000010",
+      "timestamp": "2026-12-24T00:00:00+00:00",
+      "correlation_id": "00000000-0000-4000-e000-000000000002",
+      "causation_id": null,
+      "version": 1,
+      "source_service": "user-service"
+    },
+    "reason": "user_request"
+  },
+  "rules": {
+    "metadata.source_service": "equals:\"user-service\"",
+    "metadata.correlation_id": "uuid",
+    "user_id": "uuid"
+  }
+}

@@ -496,7 +496,7 @@ async def test_mvp_353_a_topic_that_is_gone_takes_its_lag_with_it(broker):
     assert [_value(LAG, labels) for labels in gone] == [0, 0]
 
 
-@pytest.mark.parametrize("enabled,expected", [("true", {"outbox_poller", "dlq_reaper", "metrics_sampler"}),
+@pytest.mark.parametrize("enabled,expected", [("true", {"outbox_poller", "dlq_reaper", "metrics_sampler", "retention_purger"}),
                                               ("false", set())])
 async def test_mvp_353_mock_and_disabled_planes_do_not_watch_the_crisis_group(monkeypatch, broker, enabled, expected):
     monkeypatch.setenv("EVENTS_ENABLED", enabled)
@@ -710,7 +710,8 @@ def test_mvp_353_the_metric_names_and_labels_are_the_ones_the_alert_rules_use():
 
     # name -> labels, as Prometheus stores them (IF-05, frozen)
     exported = {PENDING: {"service"}, OLDEST: {"service"}, LAG: {"group", "topic"}, DLQ: {"group"},
-                PUBLISH_FAILURES: {"service"}, HANDLER_FAILURES: {"group", "event_type"}}
+                PUBLISH_FAILURES: {"service"}, HANDLER_FAILURES: {"group", "event_type"},
+                "solace_event_payload_redactions_total": {"service", "event_type"}}  # WS-06.12, beyond the IF-05 six
     built = {}
     for metric in vars(metrics).values():
         if hasattr(metric, "_labelnames"):

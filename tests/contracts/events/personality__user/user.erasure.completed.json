@@ -1,0 +1,32 @@
+{
+  "consumer": "user-service",
+  "producer": "personality-service",
+  "event_type": "user.erasure.completed",
+  "example": {
+    "event_type": "user.erasure.completed",
+    "user_id": "00000000-0000-4000-a000-000000000001",
+    "session_id": null,
+    "metadata": {
+      "event_id": "00000000-0000-4000-f000-000000000022",
+      "timestamp": "2026-12-24T00:00:00+00:00",
+      "correlation_id": "00000000-0000-4000-e000-000000000002",
+      "causation_id": "00000000-0000-4000-f000-000000000010",
+      "version": 1,
+      "source_service": "personality-service"
+    },
+    "service_name": "personality-service",
+    "erasure_request_id": "00000000-0000-4000-e000-000000000002",
+    "stores": {
+      "personality_postgres": 1,
+      "event_tables": 1
+    },
+    "completed_at": "2026-12-24T00:00:00Z"
+  },
+  "rules": {
+    "service_name": "equals:\"personality-service\"",
+    "erasure_request_id": "uuid",
+    "metadata.source_service": "equals:\"personality-service\"",
+    "metadata.correlation_id": "uuid",
+    "user_id": "uuid"
+  }
+}

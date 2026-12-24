@@ -510,8 +510,8 @@ STATEMENTS = [
     "No task changes that sentence: it waits for the clinician",
     "A user outside the US is shown 988, 741741 and 911, which are US numbers and do not work in most other countries.",
     "The fallback of §11.6, with the local emergency number and Find A Helpline, reaches nobody yet",
-    "the access token carries no locale, and the orchestrator passes none, neither to a turn nor to the screen of a "
-    "refused message",
+    "the access token carries the locale of the user's profile (WS-08.21), but the orchestrator does not use it yet, "
+    "neither for a turn nor for the screen of a refused message.",
     "The orchestrator does not show those lists to the user.",
     "a long message or a batch is not screened when another one of the same user is still being screened, or when all "
     "places are taken; neither is a body that takes over",

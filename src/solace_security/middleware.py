@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Iterator
+from contextvars import Token
 from functools import lru_cache
 from typing import Any, NoReturn
 from uuid import UUID
@@ -43,7 +44,13 @@ from .auth import (
     TokenPayload,
     TokenType,
 )
-from .authorization import ROLE_PERMISSIONS, Role
+from .authorization import (
+    CLINICIAN_ACK_ACCESS_HOURS,
+    ROLE_PERMISSIONS,
+    PostgresSubjectAccessChecker,
+    Role,
+    SubjectAccessChecker,
+)
 from .production_guards import is_strict_environment
 from .service_auth import OBO_TOKEN_TTL_SECONDS, ServicePermission, resolve_service_permissions
 
@@ -64,6 +71,10 @@ class AuthenticatedUser(BaseModel):
     amr: list[str] = Field(default_factory=list, description="Authentication methods")
     mfa: bool = Field(default=False, description="MFA completed")
     cns: dict | None = Field(default=None, description="Consent claim")
+    locale: str | None = Field(
+        default=None,
+        description="The loc claim unchanged; solace_clinical.resolve_locale validates and defaults it",
+    )
     via_service: str | None = Field(default=None, description="Calling service on behalf of the user")
     metadata: dict = Field(default_factory=dict, description="Additional token metadata")
 
@@ -79,6 +90,7 @@ class AuthenticatedUser(BaseModel):
             amr=payload.amr,
             mfa=payload.mfa,
             cns=payload.cns,
+            locale=payload.loc,
             metadata=payload.metadata,
         )
 
@@ -617,6 +629,100 @@ def require_service_permission(*permissions: str) -> Callable:
 
     _check_service_permissions.__solace_service_permissions__ = permissions  # type: ignore[attr-defined]
     return _check_service_permissions
+
+
+def _canonical_uuid(value: str | UUID) -> str | None:
+    """The canonical lower-case UUID string, or None when ``value`` is not a UUID."""
+    if not isinstance(value, str | UUID):
+        return None  # str() of an int would be re-read as hex and silently become another identity
+    try:
+        return str(UUID(str(value)))
+    except ValueError:
+        return None
+
+
+async def can_access_subject(
+    principal: AuthenticatedUser,
+    subject_user_id: str | UUID,
+    *,
+    checker: SubjectAccessChecker | None = None,
+) -> bool:
+    """Whether ``principal`` may reach the PHI of ``subject_user_id`` (IF-04, D-21).
+
+    True for the user themself, also through an on-behalf-of token, without a lookup. True for a
+    clinician with their own access token when the user is assigned to them, or when they acknowledged a
+    crisis episode of that user in the last ``CLINICIAN_ACK_ACCESS_HOURS``. False for every other role,
+    admins included, and when either id is not a UUID. ``checker`` defaults to
+    ``PostgresSubjectAccessChecker()``; a failed lookup raises and is never an answer.
+
+    The answer does not depend on the verb: an assigned clinician passes for every one. A route that
+    deletes a user's data must not use this check.
+    """
+    caller = _canonical_uuid(principal.user_id)
+    subject = _canonical_uuid(subject_user_id)
+
+    if caller is None or subject is None:
+        reason = "not_a_uuid"
+    elif caller == subject:
+        return True
+    elif (
+        Role.CLINICIAN.value not in principal.roles
+        or principal.token_type is not TokenType.ACCESS
+        or principal.via_service is not None
+    ):
+        reason = "role"
+    else:
+        if checker is None:
+            checker = PostgresSubjectAccessChecker()
+        if await checker.is_assigned(caller, subject):
+            return True
+        if await checker.acknowledged_recent_episode(caller, subject, within_hours=CLINICIAN_ACK_ACCESS_HOURS):
+            return True
+        reason = "unassigned"
+
+    # Canonical ids only: a rejected value may be an e-mail address or other PII.
+    logger.warning("subject_access_denied", user_id=caller, subject_user_id=subject, reason=reason)
+    return False
+
+
+def set_subject_context(subject_user_id: str | UUID) -> Token:
+    """Set the RLS user to the data owner; call it only after ``can_access_subject`` said True.
+
+    Returns the token for ``reset_current_user_id``.
+
+    Raises:
+        ValueError: the value is not a UUID; nothing is set and the value is not echoed.
+    """
+    subject = _canonical_uuid(subject_user_id)
+    if subject is None:
+        raise ValueError("set_subject_context requires a UUID user id")
+    from solace_common.request_context import set_current_user_id
+
+    return set_current_user_id(subject)
+
+
+async def authorize_subject(
+    principal: AuthenticatedUser,
+    subject_user_id: str | UUID,
+    *,
+    checker: SubjectAccessChecker | None = None,
+) -> None:
+    """Let ``principal`` act on the data of ``subject_user_id``, or raise 403 (IF-04, D-21).
+
+    After success the RLS user is the data owner for the rest of the request; after a refusal or a
+    failed lookup it is unchanged. Await it in an ``async def`` handler or an async dependency: a sync
+    one runs on a copy of the context, so the RLS user would be lost. Never use it to guard the
+    deletion of a user's data (see ``can_access_subject``).
+
+    Raises:
+        HTTPException: 403 with code ``SUBJECT_FORBIDDEN``.
+    """
+    if not await can_access_subject(principal, subject_user_id, checker=checker):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "SUBJECT_FORBIDDEN", "message": "Not permitted for this user"},
+        )
+    set_subject_context(subject_user_id)
 
 
 def _iter_dependency_calls(dependant: Dependant) -> Iterator[Any]:

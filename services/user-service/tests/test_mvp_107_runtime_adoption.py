@@ -107,7 +107,7 @@ async def test_mvp_107_strict_event_bridge_failure_stops_startup(monkeypatch: py
     monkeypatch.setenv("USER_SERVICE_FRONTEND_URL", "https://app.example.test")
     monkeypatch.setenv("AUTH_SECRET_KEY", "synthetic-signing-key-for-tests-0123456789")
     monkeypatch.setattr(main, "SPEC", dataclasses.replace(main.SPEC, environment="production"))
-    _lifespan_on_fake_runtime(monkeypatch, fake_runtime(redis=client, environment="production"),
+    _lifespan_on_fake_runtime(monkeypatch, fake_runtime(redis=client, pg_pool=object(), environment="production"),
                               ConnectionError("broker down"))
     with pytest.raises(ConnectionError):
         async with main.lifespan(FastAPI()):
@@ -123,6 +123,113 @@ async def test_mvp_107_dev_event_bridge_failure_boots_not_ready(monkeypatch: pyt
         assert critical is True and await check() == (False, "unavailable")
         assert "user_event_bridge" not in runtime.shutdowns
     assert "user_service_state" in runtime.shutdowns
+
+
+def _strict_composition(monkeypatch: pytest.MonkeyPatch) -> None:
+    """What a strict composition needs before it reaches the bridge (WS-14.6)."""
+    monkeypatch.setattr(service_auth, "_service_token_manager", None)
+    monkeypatch.setenv("USER_SERVICE_FRONTEND_URL", "https://app.example.test")
+    monkeypatch.setenv("AUTH_SECRET_KEY", "synthetic-signing-key-for-tests-0123456789")
+    monkeypatch.setattr(main, "SPEC", dataclasses.replace(main.SPEC, environment="production"))
+
+
+def _bridge_starts(monkeypatch: pytest.MonkeyPatch) -> None:
+    import src.infrastructure.event_bridge as event_bridge
+
+    class _Bridge:
+        async def stop(self) -> None:
+            return None
+
+    async def _initialize(**_kwargs):
+        return _Bridge()
+
+    monkeypatch.setattr(event_bridge, "initialize_event_bridge", _initialize)
+
+
+class _FakePlane:
+    def __init__(self) -> None:
+        self.subscriptions: list[tuple] = []
+
+    def subscribe(self, topic, event_types, handler, *, group_id, max_attempts=5) -> None:
+        self.subscriptions.append((topic, list(event_types), handler, group_id))
+
+
+@pytest.mark.asyncio
+async def test_mvp_029_strict_without_an_event_plane_refuses_to_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    _strict_composition(monkeypatch)
+    runtime = fake_runtime(redis=fakeredis.aioredis.FakeRedis(decode_responses=True), pg_pool=object(),
+                           environment="production")
+    _lifespan_on_fake_runtime(monkeypatch, runtime, ConnectionError("not used"))
+    _bridge_starts(monkeypatch)
+    with pytest.raises(StartupDependencyError) as refused:
+        async with main.lifespan(FastAPI()):
+            pytest.fail("a strict boot must not serve when no account can be erased everywhere")
+    assert refused.value.component == "event_plane"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("environment", ["development", "production"])
+async def test_mvp_029_the_completion_tracker_subscribes_with_its_group(monkeypatch, environment) -> None:
+    from src.domain.erasure import ERASURE_TRACKER_GROUP
+    from src.infrastructure.postgres_repository import PostgresErasureRequestRepository
+
+    if environment == "production":
+        _strict_composition(monkeypatch)
+    plane, app = _FakePlane(), FastAPI()
+    runtime = fake_runtime(redis=fakeredis.aioredis.FakeRedis(decode_responses=True), event_plane=plane,
+                           pg_pool=object(), environment=environment)
+    _lifespan_on_fake_runtime(monkeypatch, runtime, ConnectionError("not used"))
+    _bridge_starts(monkeypatch)
+    async with main.lifespan(app):
+        service = app.state.service.user_service
+        assert plane.subscriptions == [
+            ("solace.users", ["user.erasure.completed"], service.handle_erasure_completed, ERASURE_TRACKER_GROUP)]
+        assert ERASURE_TRACKER_GROUP == "solace-group-erasure-user-service"
+        assert service._event_plane is plane and service._strict is (environment == "production")
+        assert isinstance(service._erasure_requests, PostgresErasureRequestRepository)
+        assert "event_tables" in service._get_user_data_erasure().store_names
+
+
+@pytest.mark.asyncio
+async def test_mvp_029_a_real_event_plane_accepts_the_trackers_subscription(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The plane refuses an event type that does not exist."""
+    from solace_events.service_plane import shutdown_service_event_plane, start_service_event_plane
+
+    plane = await start_service_event_plane("user-service", pool=None, strict=False, use_mock=True)
+    try:
+        runtime = fake_runtime(redis=None, event_plane=plane, environment="development")
+        _lifespan_on_fake_runtime(monkeypatch, runtime, ConnectionError("not used"))
+        _bridge_starts(monkeypatch)
+        async with main.lifespan(FastAPI()):
+            assert plane.consumer_groups() == ("solace-group-erasure-user-service",)
+    finally:
+        await shutdown_service_event_plane("user-service")
+
+
+@pytest.mark.asyncio
+async def test_mvp_029_dev_without_an_event_plane_boots_without_a_tracker(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime, app = fake_runtime(redis=None, environment="development"), FastAPI()
+    _lifespan_on_fake_runtime(monkeypatch, runtime, ConnectionError("not used"))
+    _bridge_starts(monkeypatch)
+    async with main.lifespan(app):
+        assert "event_tables" not in app.state.service.user_service._get_user_data_erasure().store_names
+
+
+@pytest.mark.asyncio
+async def test_mvp_029_the_oauth_account_store_is_erased_once_identity_provides_it(monkeypatch) -> None:
+    class _OAuthAccounts:
+        async def delete_for_user(self, user_id) -> int:
+            return 0
+
+    start_identity = main.start_identity
+
+    async def _with_oauth_accounts(runtime, app) -> None:
+        await start_identity(runtime, app)
+        app.state.service.oauth_account_repository = _OAuthAccounts()  # WS-08.12
+
+    monkeypatch.setattr(main, "start_identity", _with_oauth_accounts)
+    state = await main.build_user_service_state(fake_runtime(redis=None), FastAPI())
+    assert "oauth_accounts" in state.user_service._get_user_data_erasure().store_names
 
 
 @pytest.mark.asyncio

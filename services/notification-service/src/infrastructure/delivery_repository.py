@@ -106,6 +106,14 @@ class DeliveryRepository(Protocol):
         """``(recipient_hash, channel)`` to status, for every recipient of one page."""
         ...
 
+    async def erase_subject(self, user_id: UUID) -> int:
+        """Delete every record about this user with its attempts, and return how many records (D-24).
+
+        ``record_attempt`` raises for a mail in hand. A page then stays pending and is sent once more;
+        a digest ends there.
+        """
+        ...
+
 
 class PostgresDeliveryRepository:
     """``notifications`` and ``delivery_attempts`` (not under row level security, IF-03) as ``solace_app``."""
@@ -163,6 +171,12 @@ class PostgresDeliveryRepository:
                                     "WHERE alert_id = $1 AND page_seq = $2 AND recipient_hash IS NOT NULL", alert_id, page_seq)
         return {(row["recipient_hash"], row["channel"]): row["status"] for row in rows}
 
+    async def erase_subject(self, user_id: UUID) -> int:
+        async with self._pool.acquire() as conn:
+            # user_id is the account column of slot 001. This service leaves it empty; an older row can have it.
+            deleted = await conn.execute("DELETE FROM notifications WHERE subject_user_id = $1 OR user_id = $1", user_id)
+        return int(deleted.split()[-1])
+
 
 class InMemoryDeliveryRepository:
     """Development and test only: a restart forgets which recipients were paged. No method yields, so each is atomic."""
@@ -198,6 +212,12 @@ class InMemoryDeliveryRepository:
     async def page_status(self, *, alert_id: UUID, page_seq: int) -> dict[tuple[str, str], str]:
         return {(r.recipient_hash, r.channel): r.status for r in self._records.values()
                 if (r.alert_id, r.page_seq) == (alert_id, page_seq) and r.recipient_hash is not None}
+
+    async def erase_subject(self, user_id: UUID) -> int:
+        about = [r.notification_id for r in self._records.values() if r.subject_user_id == user_id]
+        for notification_id in about:
+            del self._records[notification_id]
+        return len(about)
 
     def records(self) -> list[DeliveryRecord]:
         """Every record in the order it was claimed (test inspection)."""

@@ -9,7 +9,8 @@
 #   CADDY_AUTH_SITE     the user-service site address: auth.<DOMAIN> / http://auth.localhost:8088
 #   DOMAIN              the primary domain (ops dashboards and the apex)
 #   CADDY_ADMIN_EMAIL   the ACME (Let's Encrypt) contact
-#   BASIC_AUTH_HASH     bcrypt hash for the ops dashboards (single-quote it in the env file)
+#   BASIC_AUTH_HASH     bcrypt hash for the ops dashboards, loaded from /run/secrets/BASIC_AUTH_HASH
+#                       (single quotes matter only in a dev .env)
 #
 # Rules (MVP-250, IF-18):
 #   - upstream health checks probe /live, which never depends on downstream services, and

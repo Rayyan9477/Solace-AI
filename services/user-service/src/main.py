@@ -18,21 +18,25 @@ Architecture: Clean Architecture with DDD
 """
 from __future__ import annotations
 
+import asyncio
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from functools import partial
 from typing import Any
 
 from fastapi import APIRouter, FastAPI
 import structlog
 
+from solace_events.service_plane import erase_user_events
 from solace_infrastructure.runtime import (
     ServiceRuntimeSpec,
     StartupDependencyError,
     create_service_app,
     service_runtime,
 )
+from solace_security import audit_runtime
 
 from .config import ServiceConfig, UserServiceSettings, allow_special_use_tlds
 from .api import router as api_router
@@ -40,9 +44,10 @@ from .api_auth import auth_router
 from .internal_api import internal_router
 from .identity_wiring import _is_strict, start_identity, stop_identity
 from .infrastructure.jwt_service import JWTService, TokenBlacklist
+from .infrastructure.oauth_account_repository import LinksErasedWithAccount
 from .infrastructure.password_service import PasswordService
 from .infrastructure.token_service import TokenService, create_token_service
-from .infrastructure.postgres_repository import PostgresAccountTokenRepository
+from .infrastructure.postgres_repository import PostgresAccountTokenRepository, PostgresErasureRequestRepository
 from .infrastructure.repository import (
     RepositoryFactory,
     RepositoryConfig,
@@ -51,8 +56,10 @@ from .infrastructure.repository import (
     ConsentRepository,
     reset_repositories,
 )
+from .domain.consent import ConsentPolicySettings
+from .domain.erasure import ERASURE_REPEAT_TASK, ERASURE_TRACKER_GROUP, repeat_erasures_forever
 from .domain.service import ServiceIntegrationSettings, UserService
-from .auth import AuthenticationService, RefreshRotationStore, SessionManager, SessionRevoker
+from .auth import AuthenticationService, RefreshRotationStore, SessionManager, SessionRevoker, StepUpGuard
 
 logger = structlog.get_logger(__name__)
 
@@ -107,14 +114,19 @@ class ServiceState:
         self.session_manager: SessionManager | None = None
         self.session_revoker: SessionRevoker | None = None
         self.rotation_store: RefreshRotationStore | None = None
+        self.step_up_guard: StepUpGuard | None = None
         self.auth_service: AuthenticationService | None = None
 
         # OAuth (REV-22) — inert unless Google OAuth is configured. When
         # oauth_settings is None the /auth/oauth/google/* routes return 404.
         self.oauth_settings: Any = None
         self.oauth_state_store: Any = None
+        self.oauth_code_store: Any = None
+        self.oauth_allowed_origins: Any = None
         self.oauth_http_client_factory: Any = None
         self.oauth_id_token_verifier: Any = None
+        self.oauth_jwks_cache: Any = None
+        self.oauth_account_repository: Any = None  # set with Google off too: the links are erased with the account
 
         # State tracking
         self.initialized: bool = False
@@ -236,6 +248,7 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
     consent_repository = repository_factory.get_consent_repository()
 
     # --- 4. Domain Layer ---
+    has_account_links = getattr(state, "oauth_account_repository", None) is not None  # set by identity (WS-08.12)
     user_service = UserService(
         user_repository=user_repository,
         preferences_repository=preferences_repository,
@@ -246,6 +259,12 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
         lockout_duration_minutes=settings.security.lockout_duration_minutes,
         verification_token_expiry_hours=settings.service.email_verification_expiry_hours,
         account_token_repository=PostgresAccountTokenRepository(),
+        erasure_request_repository=PostgresErasureRequestRepository(),
+        event_plane=runtime.event_plane,
+        erase_events=erase_user_events if runtime.event_plane is not None else None,
+        oauth_account_repository=LinksErasedWithAccount() if has_account_links else None,
+        strict=_is_strict(SPEC.environment),
+        consent_policy=ConsentPolicySettings(),  # an invalid document version refuses the start
     )
 
     # --- Store in App State ---
@@ -306,6 +325,31 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if bridge is not None:
             state.event_bridge = bridge
             runtime.register_shutdown("user_event_bridge", bridge.stop)
+
+        # Every service that holds a user's data reports its erasure on this subscription (MVP-029).
+        if runtime.event_plane is not None:
+            runtime.event_plane.subscribe(
+                "solace.users", ["user.erasure.completed"], state.user_service.handle_erasure_completed,
+                group_id=ERASURE_TRACKER_GROUP)
+            # Erases what was stored after an erasure (WS-14.F3). It needs no graceful stop: a repeat cut off is made later.
+            repeats = state.settings.erasure_repeat
+            runtime.register_background_task(ERASURE_REPEAT_TASK, asyncio.create_task(repeat_erasures_forever(
+                partial(state.user_service.repeat_due_erasures, repeats.delays),
+                interval_seconds=repeats.check_seconds), name=ERASURE_REPEAT_TASK))
+        elif _is_strict(SPEC.environment):
+            raise StartupDependencyError("event_plane", "account erasure needs a running event plane")
+
+        # The one service that checks the audit chain, which all services share. Without a configured trail
+        # (outside strict, already a failed readiness check) it would report a broken chain.
+        if audit_runtime._runtime is not None:
+            stop_verifier = asyncio.Event()
+
+            async def _stop_audit_chain_verifier() -> None:
+                stop_verifier.set()
+
+            runtime.register_background_task("audit_chain_verifier", asyncio.create_task(
+                audit_runtime.audit_chain_verifier(stop_event=stop_verifier)))
+            runtime.register_shutdown("audit_chain_verifier_stop", _stop_audit_chain_verifier)
         yield
 
 

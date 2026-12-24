@@ -5,10 +5,14 @@ import re
 from abc import ABC, abstractmethod
 from datetime import UTC, datetime
 from enum import Enum
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol
+from uuid import UUID
 
 import structlog
 from pydantic import BaseModel, Field
+
+if TYPE_CHECKING:
+    import asyncpg
 
 logger = structlog.get_logger(__name__)
 
@@ -369,3 +373,75 @@ def create_default_policy_engine() -> PolicyEngine:
 def create_authorizer(engine: PolicyEngine | None = None) -> Authorizer:
     """Factory function to create authorizer."""
     return Authorizer(engine or create_default_policy_engine())
+
+
+# How long an acknowledged crisis episode lets the acknowledging clinician reach that user (D-21).
+CLINICIAN_ACK_ACCESS_HOURS = 72
+
+
+class SubjectAccessChecker(Protocol):
+    """The two facts that let a clinician reach another user's PHI (IF-04, D-21)."""
+
+    async def is_assigned(self, clinician_id: str, subject_user_id: str) -> bool:
+        """True when the user is assigned to the clinician now."""
+        ...
+
+    async def acknowledged_recent_episode(
+        self, clinician_id: str, subject_user_id: str, *, within_hours: int = CLINICIAN_ACK_ACCESS_HOURS
+    ) -> bool:
+        """True when the clinician acknowledged a crisis episode of the user in the last ``within_hours``."""
+        ...
+
+
+class PostgresSubjectAccessChecker:
+    """``SubjectAccessChecker`` on ``clinician_patient_assignments`` and ``crisis_alerts``.
+
+    Uses ``pool`` when one is given, else ``ConnectionPoolManager``'s ``"default"`` pool. Neither table
+    has RLS. An id that is not a UUID answers False without a query. A failed query raises: it is never
+    an answer. Nothing is cached, so a removed assignment ends the access at once.
+    """
+
+    _ASSIGNED_SQL: ClassVar[str] = (
+        "SELECT 1 FROM clinician_patient_assignments WHERE clinician_id = $1 AND patient_id = $2 LIMIT 1"
+    )
+    # Not filtered by status: an episode that opens again keeps its earlier acknowledgement. An
+    # acknowledgement through the e-mail link has no acknowledged_by, so it gives no access.
+    _ACKNOWLEDGED_SQL: ClassVar[str] = (
+        "SELECT 1 FROM crisis_alerts WHERE user_id = $1 AND acknowledged_by = $2 "
+        "AND acknowledged_at > now() - make_interval(hours => $3) LIMIT 1"
+    )
+
+    def __init__(self, pool: asyncpg.Pool | None = None) -> None:
+        self._pool = pool
+
+    async def is_assigned(self, clinician_id: str, subject_user_id: str) -> bool:
+        ids = self._as_uuids(clinician_id, subject_user_id)
+        if ids is None:
+            return False
+        clinician, subject = ids
+        return await self._exists(self._ASSIGNED_SQL, clinician, subject)
+
+    async def acknowledged_recent_episode(
+        self, clinician_id: str, subject_user_id: str, *, within_hours: int = CLINICIAN_ACK_ACCESS_HOURS
+    ) -> bool:
+        ids = self._as_uuids(clinician_id, subject_user_id)
+        if ids is None:
+            return False
+        clinician, subject = ids
+        return await self._exists(self._ACKNOWLEDGED_SQL, subject, clinician, within_hours)
+
+    @staticmethod
+    def _as_uuids(clinician_id: str, subject_user_id: str) -> tuple[UUID, UUID] | None:
+        try:
+            return UUID(str(clinician_id)), UUID(str(subject_user_id))
+        except ValueError:
+            return None
+
+    async def _exists(self, query: str, *args: Any) -> bool:
+        if self._pool is not None:
+            return await self._pool.fetchval(query, *args) is not None
+        # Imported here: the security package must not import the infrastructure package at module level.
+        from solace_infrastructure.database.connection_manager import ConnectionPoolManager
+
+        async with ConnectionPoolManager.acquire("default") as conn:
+            return await conn.fetchval(query, *args) is not None

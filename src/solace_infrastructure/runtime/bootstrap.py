@@ -83,6 +83,7 @@ from solace_infrastructure.runtime.metrics import (
     register_metrics_route,
 )
 from solace_infrastructure.runtime.spec import ServiceRuntimeSpec, StartupDependencyError
+from solace_security.audit_runtime import AuditConfigError, configure_service_audit
 from solace_security.auth import AuthSettings
 from solace_security.middleware import build_token_blacklist, configure_token_blacklist
 from solace_security.phi_codec import PHICodec, PHIConfigError, get_phi_codec
@@ -114,6 +115,7 @@ SHUTDOWN_CANCEL_GRACE_SECONDS = 1.0
 READINESS_REFRESHER_TASK = "readiness_refresher"
 TOKEN_REVOCATION_COMPONENT = "token_revocation"
 PHI_CODEC_COMPONENT = "phi_codec"
+AUDIT_COMPONENT = "audit"
 SERVICE_TOKENS_COMPONENT = "service_tokens"
 EVENT_PLANE_COMPONENT = "event_plane"
 
@@ -440,7 +442,7 @@ def required_secrets_for(spec: ServiceRuntimeSpec) -> tuple[str, ...]:
 
     ``AUTH_SECRET_KEY`` always; ``POSTGRES_PASSWORD`` when the spec uses Postgres; ``REDIS_URL``
     when it uses Redis; ``ENCRYPTION_MASTER_KEY`` and ``ENCRYPTION_SEARCH_HASH_SALT`` when it
-    handles PHI.
+    handles PHI; ``AUDIT_HMAC_KEY`` when it is audited.
     """
     names = ["AUTH_SECRET_KEY"]
     if spec.uses_postgres:
@@ -449,6 +451,8 @@ def required_secrets_for(spec: ServiceRuntimeSpec) -> tuple[str, ...]:
         names.append("REDIS_URL")
     if spec.handles_phi:
         names.extend(("ENCRYPTION_MASTER_KEY", "ENCRYPTION_SEARCH_HASH_SALT"))
+    if spec.audited:
+        names.append("AUDIT_HMAC_KEY")
     return tuple(names)
 
 
@@ -464,10 +468,12 @@ async def start_service_runtime(app: FastAPI, spec: ServiceRuntimeSpec) -> Servi
        strict), then Redis from ``REDIS_URL`` when ``spec.uses_redis`` (``datastores``);
     4. the PHI codec when ``spec.handles_phi``, so a bad key stops a strict service before any
        consumer runs;
-    5. the service token manager (``start_service_tokens``), then the event plane on the
+    5. the audit trail on the ``default`` pool when ``spec.audited``, so nothing that writes to it
+       runs before it is there;
+    6. the service token manager (``start_service_tokens``), then the event plane on the
        ``default`` pool unless ``spec.event_plane`` is ``"none"``, then the shared token revocation
        store on the Redis client;
-    6. the readiness refresher: a registered background task that re-evaluates readiness every
+    7. the readiness refresher: a registered background task that re-evaluates readiness every
        ``READINESS_REFRESH_SECONDS``, so its death shows on ``/live``.
 
     Sets ``app.state.runtime`` once everything has started. In a strict environment a component
@@ -480,8 +486,8 @@ async def start_service_runtime(app: FastAPI, spec: ServiceRuntimeSpec) -> Servi
     Raises:
         ProductionSecurityError: when the strict start-up guards find a violation.
         StartupDependencyError: from ``configure_service_logging``, or in strict when Postgres
-            (pool or schema head), Redis, the PHI codec, the service tokens, the event plane or the
-            token revocation store fails to start.
+            (pool or schema head), Redis, the PHI codec, the audit trail, the service tokens, the
+            event plane or the token revocation store fails to start.
     """
     ProductionGuards.assert_startup(
         spec.environment,
@@ -497,6 +503,8 @@ async def start_service_runtime(app: FastAPI, spec: ServiceRuntimeSpec) -> Servi
             runtime.redis = await start_redis(spec, runtime)
         if spec.handles_phi:
             runtime.phi_codec = _start_phi_codec(spec, runtime)
+        if spec.audited:
+            await _start_audit(spec, runtime)
         runtime.service_tokens = start_service_tokens(spec, runtime)
         if spec.event_plane != "none":
             runtime.event_plane = await _start_event_plane(spec, runtime)
@@ -563,6 +571,38 @@ def _start_phi_codec(spec: ServiceRuntimeSpec, runtime: ServiceRuntime) -> PHICo
         _log.error("phi_codec_config_refused", reason=str(failure))
     component_start_failed(runtime, PHI_CODEC_COMPONENT, failure)
     return None
+
+
+async def _start_audit(spec: ServiceRuntimeSpec, runtime: ServiceRuntime) -> None:
+    """Let ``audit()`` write as this service on the ``default`` pool, with ``AUDIT_HMAC_KEY``.
+
+    Runs no query, so the ``audit`` readiness check says that the trail is configured, not that a
+    write works: a lost row shows on ``solace_audit_write_failures_total``. Outside strict a failure
+    makes the check fail, and ``audit()`` writes nothing.
+
+    Raises:
+        StartupDependencyError: in strict, when the trail cannot be configured, also for an audited
+            spec without ``uses_postgres``.
+    """
+    try:
+        if runtime.pg_pool is None:
+            raise AuditConfigError("the audit trail needs the PostgreSQL pool of the service")
+        await configure_service_audit(
+            spec.service_name, runtime.pg_pool, strict=spec_is_strict(spec)
+        )
+    except Exception as exc:
+        failure: Exception = exc
+    else:
+
+        async def _configured() -> tuple[bool, str]:
+            return True, "ok"
+
+        runtime.register_readiness_check(AUDIT_COMPONENT, _configured, critical=True)
+        return
+    if isinstance(failure, AuditConfigError):
+        # Its text names the variable to fix, never a value.
+        _log.error("audit_config_refused", reason=str(failure))
+    component_start_failed(runtime, AUDIT_COMPONENT, failure)
 
 
 def start_service_tokens(
@@ -807,6 +847,7 @@ def _consume_outcome(task: asyncio.Future[Any]) -> None:
 
 
 __all__ = [
+    "AUDIT_COMPONENT",
     "EVENT_PLANE_COMPONENT",
     "PHI_CODEC_COMPONENT",
     "READINESS_CACHE_SECONDS",

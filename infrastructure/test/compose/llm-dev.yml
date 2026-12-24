@@ -5,17 +5,16 @@
 # with template replies, as a strict deployment does until the AWS BAA is recorded.
 #
 # No credential: with the endpoint override the client sends unsigned requests. BEDROCK_MODEL_ID is synthetic, never
-# a real AWS model id. The Portkey and direct Anthropic settings are blanked, because the base file defaults the
-# gateway URL to the real provider. They are blank and not `!reset null`: compose (v5.8.1) drops an environment key
-# only from the second file of a render, and silently ignores the reset here, in the third.
+# a real AWS model id. The Portkey gateway URL is blanked, because the base file defaults it to the real
+# provider. It is blank and not `!reset null`: compose (v5.8.1) drops an environment key only from the second file of a
+# render, and silently ignores the reset here, in the third. The two provider keys are secret files that the generator
+# leaves empty; never set their plain names here, because the entry script refuses NAME beside NAME_FILE.
 
 x-llm-dev-environment: &llm-dev-env
   BEDROCK_ENDPOINT_URL: http://fake-llm:8080
   BEDROCK_MODEL_ID: fake-llm-model
   LLM_PHI_EGRESS_APPROVED: "true"
-  LLM_PORTKEY_API_KEY: ""
   LLM_PORTKEY_GATEWAY_URL: ""
-  LLM_ANTHROPIC_API_KEY: ""
 
 services:
   orchestrator-service:

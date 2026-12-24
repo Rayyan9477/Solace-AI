@@ -7,7 +7,7 @@ from deploy.env.registry import APP_SERVICES
 from tests.deploy.conftest import REPO
 
 def _notif(r):
-    return r.services["notification-service"]["environment"]
+    return r.container_env("notification-service")
 
 def test_strict_smtp_comes_from_the_operator(render):
     r = render("strict")
@@ -92,8 +92,8 @@ def test_strict_submission_defaults_are_port_587_with_starttls(render):
 
 @pytest.mark.parametrize("source", ["EMAIL_SMTP_USERNAME", "EMAIL_SMTP_PASSWORD"])
 def test_strict_render_requires_the_smtp_credentials(render, source):
-    with pytest.raises(ComposeRenderError, match=source):
-        render("strict", drop=[source])
+    # a secret is a file (MVP-349): nothing stands in for an absent one, so compose cannot start the service
+    assert render("strict", drop=[source]).missing_secret_files() == [source]
 
 # C-5 (W0 bug round): strict must refuse a paging channel that cannot send, or that sends without TLS
 @pytest.mark.parametrize("override", [{"EMAIL_SMTP_TLS_MODE": "none"}, {"EMAIL_SMTP_TLS_MODE": "STARTTLS"},
@@ -129,11 +129,10 @@ def test_strict_refuses_a_port_that_does_not_fit_the_tls_mode(render, environmen
         render("strict", environment=environment, overrides=override)
 
 # Fix round 1 (SPEC-2, CRITICAL-2): an env file copied from .env.example must not satisfy a strict ${SOURCE:?...}
-# guard with a dev placeholder. Two sources keep a value: strict refuses ENVIRONMENT=development by name, and
-# SOLACE_SECRETS_DIR is a real path (the stack cannot start while its files are missing).
-PREFILLED_ON_PURPOSE = {"ENVIRONMENT", "SOLACE_SECRETS_DIR"}
+# guard with a dev placeholder. One source keeps a value: strict refuses ENVIRONMENT=development by name.
+PREFILLED_ON_PURPOSE = {"ENVIRONMENT"}
 OPERATOR_SOURCES = ("CADDY_ADMIN_EMAIL", "CORS_ALLOWED_ORIGINS", "DOMAIN", "EMAIL_FROM_EMAIL", "EMAIL_SMTP_HOST",
-                    "NOTIFICATION_FALLBACK_ONCALL_EMAIL", "USER_SERVICE_FRONTEND_URL")
+                    "NOTIFICATION_FALLBACK_ONCALL_EMAIL", "SOLACE_SECRETS_DIR", "USER_SERVICE_FRONTEND_URL")
 
 def _env_example():
     lines = (REPO / ".env.example").read_text(encoding="utf-8").splitlines()
@@ -167,8 +166,8 @@ def test_strict_refuses_an_env_file_copied_from_env_example(render, registry):
 def test_an_env_file_copied_from_env_example_still_renders_the_dev_defaults(render):
     # a blank line falls back to the committed dev default (${X:-default}), as on a fresh checkout
     bare, copied = render("dev", environment="development"), render("dev", environment="development", overrides=_env_example())
-    changed = sorted((s, n) for s, d in bare.services.items() for n, v in (d.get("environment") or {}).items()
-                     if copied.services[s]["environment"].get(n) != v)
+    changed = sorted((s, n) for s in bare.services for n, v in bare.container_env(s).items()
+                     if copied.container_env(s).get(n) != v)
     assert changed == []
 
 def test_strict_ack_link_ignores_an_env_override(render):
@@ -278,6 +277,13 @@ def test_the_e2e_generator_covers_the_real_registry(registry, tmp_path, profile,
     assert proc.returncode == 0, proc.stderr[-2000:]
     names = {line.split("=", 1)[0] for line in (out / "e2e.env").read_text(encoding="utf-8").splitlines()
              if "=" in line and not line.startswith("#")}
+    files = {p.name: p.read_text(encoding="utf-8") for p in (out / "secrets").iterdir()}
+    secret = {v.source for v in registry if v.secret and v.source and not v.retired and "strict" in v.profiles}
+    if profile == "strict":   # every secret is a file (IF-22), and the env file holds none of them
+        assert secret <= set(files) and not secret & names
+        names |= {n for n in secret if files[n]}
+    else:
+        assert not secret & set(files)
     # the client logs in only over STARTTLS: dev (plain mailpit) gets no SMTP credentials
     assert ("EMAIL_SMTP_USERNAME" in names, "EMAIL_SMTP_PASSWORD" in names) == ((profile == "strict"),) * 2
     assert "SMS_AUTH_TOKEN" not in names   # SMS stays off in the overlay: nothing may reach a real provider

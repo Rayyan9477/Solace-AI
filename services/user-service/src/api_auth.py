@@ -14,7 +14,7 @@ Architecture Layer: Presentation
 from __future__ import annotations
 
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
@@ -28,8 +28,10 @@ import structlog
 from .domain.entities import User, normalize_email, normalize_locale
 from .domain.service import UserService
 from .infrastructure.jwt_service import (
+    REAUTH_TOKEN_TTL_SECONDS,
     IdentityBackendUnavailable,
     JWTService,
+    ReauthPurposeMismatch,
     SessionRevokedError,
     TokenPayload,
     TokenType,
@@ -41,7 +43,14 @@ from .infrastructure.jwt_service import (
 )
 from .infrastructure.password_service import PasswordService
 from .infrastructure.repository import UserRepository
-from .auth import REFRESH_GRACE_SECONDS, RefreshRotationStore, SessionManager, SessionRevoker
+from .auth import (
+    REFRESH_GRACE_SECONDS,
+    RefreshRotationStore,
+    SessionManager,
+    SessionRevoker,
+    StepUpGuard,
+    issue_token_pair,
+)
 from .api_deps import (
     TokenResponse,
     get_current_user,
@@ -50,13 +59,15 @@ from .api_deps import (
     get_rotation_store,
     get_session_manager,
     get_session_revoker,
+    get_step_up_guard,
     get_user_repository,
     get_user_service,
     identity_backend_or_503,
     in_strict_environment,
+    request_ip,
     token_error_message,
 )
-from .oauth import oauth_router
+from .oauth import no_store, oauth_router
 
 logger = structlog.get_logger(__name__)
 router = APIRouter()
@@ -134,6 +145,21 @@ def _invalid_token() -> HTTPException:
     )
 
 
+def _account_unavailable() -> HTTPException:
+    """The answer to a session of an account that is gone or stopped."""
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail={"code": "ACCOUNT_UNAVAILABLE", "message": "This account cannot be used at the moment"},
+    )
+
+
+def _reauth_required(message: str = "Confirm that it is you, then try again") -> HTTPException:
+    """The answer to a request that needs a sign-in of just now."""
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED, detail={"code": "REAUTH_REQUIRED", "message": message},
+    )
+
+
 async def _refuse_reused_token(session_revoker: SessionRevoker, session_id: UUID, user_id: UUID) -> HTTPException:
     """End the one session of a refresh token that was used up, its access tokens too, and return the answer.
 
@@ -203,13 +229,28 @@ async def _is_password_now(
     return user is not None and (await password_service.verify_password_async(password, user.password_hash)).is_valid
 
 
-async def _is_account_gone(user_repository: UserRepository, user_id: UUID) -> bool:
-    """Whether the account no longer exists. If the store fails, assume so: an owner who still has it logs in again."""
+async def _delete_account_links(request: Request, user_id: UUID) -> None:
+    """Delete the links to external accounts of an account that has ended. Never call it on a guess.
+
+    An erasure with a request has deleted them: the transaction that ends the account does it. One without a request
+    (development) has not. A failure is only logged, because the deletion cannot be repeated.
+    """
+    links = getattr(request.app.state.service, "oauth_account_repository", None)
+    if links is None:
+        return
+    try:
+        await links.delete_for_user(user_id)
+    except Exception as exc:
+        logger.error("erased_account_links_not_removed", user_id=str(user_id), error_type=type(exc).__name__)
+
+
+async def _is_account_gone(user_repository: UserRepository, user_id: UUID) -> bool | None:
+    """Whether the account no longer exists; None if the store fails, so that nobody knows."""
     try:
         return await user_repository.get_by_id(user_id) is None
     except Exception as e:
         logger.error("deletion_recheck_failed", user_id=str(user_id), error_type=type(e).__name__)
-        return True
+        return None
 
 
 # P2-4: per-account (per-email) anti-email-bomb throttle for /auth/resend-verification.
@@ -383,6 +424,27 @@ class RefreshRequest(BaseModel):
     refresh_token: str = Field(..., description="Refresh token")
 
 
+class ReauthRequest(BaseModel):
+    """Re-authentication request. Without a password it relies on a Google sign-in of the last minutes.
+
+    The lengths also refuse a lone surrogate, which the password hasher cannot take.
+    """
+    password: str | None = Field(default=None, min_length=1, max_length=1024, description="Password")
+    code: str | None = Field(default=None, min_length=1, max_length=64, description="Second-factor code")
+    purpose: Literal["account_delete", "sensitive"] = Field(default="sensitive", description="What it is for")
+
+
+class ReauthResponse(BaseModel):
+    """The proof of a sign-in of just now, for one use in the same session."""
+    reauth_token: str = Field(..., description="Value of the X-Reauth-Token header")
+    expires_in: int = Field(..., description="Expiry in seconds")
+
+
+class AccountDeletionResponse(BaseModel):
+    """The receipt of a deletion; null outside staging and production when no other service could be told."""
+    erasure_request_id: UUID | None = Field(..., description="ID of the erasure request")
+
+
 class PasswordChangeRequest(BaseModel):
     """Password change request."""
     current_password: str = Field(..., description="Current password")
@@ -464,6 +526,7 @@ async def register(
 @router.post(
     "/auth/login",
     response_model=TokenResponse,
+    dependencies=[Depends(no_store)],
     tags=["Authentication"],
 )
 async def login(
@@ -559,7 +622,7 @@ async def login(
     with identity_backend_or_503("login", user_id=user.user_id), identity_backend("session_create"):
         session = await session_manager.create_session(
             user=user,
-            ip_address=request.client.host if request.client else None,
+            ip_address=request_ip(request),
             user_agent=request.headers.get("user-agent"),
         )
 
@@ -574,10 +637,8 @@ async def login(
         raise _invalid_credentials()
 
     # Generate tokens
-    token_pair = jwt_service.generate_token_pair(
-        user_id=user.user_id,
-        email=user.email,
-        role=user.role.value,
+    token_pair = await issue_token_pair(
+        jwt_service, user_service, user,
         session_id=session.session_id,
         amr=("pwd",),
         not_after=session_manager.ends_at(session),
@@ -599,6 +660,7 @@ async def login(
 @router.post(
     "/auth/refresh",
     response_model=TokenResponse,
+    dependencies=[Depends(no_store)],
     tags=["Authentication"],
 )
 async def refresh_token(
@@ -609,6 +671,7 @@ async def refresh_token(
     session_revoker: SessionRevoker = Depends(get_session_revoker),
     rotation_store: RefreshRotationStore = Depends(get_rotation_store),
     user_repository: UserRepository = Depends(get_user_repository),
+    user_service: UserService = Depends(get_user_service),
 ) -> TokenResponse:
     """
     Refresh access token using refresh token.
@@ -617,9 +680,9 @@ async def refresh_token(
     The token names its session, and only that session, still live and not revoked, lets it mint new tokens
     (MVP-212). The new pair keeps the session and the sign-in method.
 
-    The account is read again, and the new pair carries its address and role of now. An account that is not usable any
-    more loses the session (MVP-330). A successful refresh gives the session its full time again, but never past the
-    absolute limit counted from the sign-in (MVP-214).
+    The account and its consents are read again, and the new pair carries the address, role, locale and consent claim of
+    now. An account that is not usable any more loses the session (MVP-330). A successful refresh gives the session its
+    full time again, but never past the absolute limit counted from the sign-in (MVP-214).
 
     A refresh token is used up last, once nothing else can refuse it (MVP-224). The same token again within
     ``REFRESH_GRACE_SECONDS`` is a client that lost the answer: it gets the same child again. Later it is a reuse, which
@@ -673,10 +736,7 @@ async def refresh_token(
             if not can_refresh and (reason != _VERIFICATION_REQUIRED or in_strict_environment()):
                 logger.warning("token_refresh_denied_account_unavailable", user_id=str(payload.user_id), reason=reason)
                 await session_revoker.revoke_session(session_id, reason="account_unavailable")
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail={"code": "ACCOUNT_UNAVAILABLE", "message": "This account cannot be used at the moment"},
-                )
+                raise _account_unavailable()
 
             # A logout or a password change since the check above has ended the session; it must stay ended.
             with identity_backend("session_extend"):
@@ -700,10 +760,8 @@ async def refresh_token(
         raise await _refuse_reused_token(session_revoker, session_id, payload.user_id)
 
     # Generate new token pair
-    token_pair = jwt_service.generate_token_pair(
-        user_id=user.user_id,
-        email=user.email,
-        role=user.role.value,
+    token_pair = await issue_token_pair(
+        jwt_service, user_service, user,
         session_id=session_id,
         amr=payload.amr,
         mfa=payload.mfa,
@@ -721,6 +779,85 @@ async def refresh_token(
         refresh_token=token_pair.refresh_token,
         token_type=token_pair.token_type,
         expires_in=token_pair.expires_in,
+    )
+
+
+@router.post(
+    "/auth/reauth",
+    response_model=ReauthResponse,
+    dependencies=[Depends(no_store)],
+    tags=["Authentication"],
+)
+async def reauth(
+    request_data: ReauthRequest,
+    current_user: TokenPayload = Depends(get_current_user),
+    jwt_service: JWTService = Depends(get_jwt_service),
+    password_service: PasswordService = Depends(get_password_service),
+    user_repository: UserRepository = Depends(get_user_repository),
+    session_manager: SessionManager = Depends(get_session_manager),
+    session_revoker: SessionRevoker = Depends(get_session_revoker),
+    step_up_guard: StepUpGuard = Depends(get_step_up_guard),
+) -> ReauthResponse:
+    """
+    Prove again who is asking, for one action that a stolen access token must not reach (MVP-229).
+
+    The token holds for the caller's session and one purpose, for ``REAUTH_TOKEN_TTL_SECONDS``. Five wrong passwords
+    within 15 minutes end the session. They do not count at the login: guessing here must not lock the owner out.
+
+    An account that Google made has a password that nobody knows. There a Google sign-in of the last minutes counts as
+    the proof; a refresh does not renew it. Neither that nor its refusal changes the count of wrong passwords.
+    """
+    user_id, session_id = current_user.user_id, current_user.session_id
+    if session_id is None:
+        raise _invalid_token()
+
+    with identity_backend_or_503("reauth", user_id=user_id):
+        with identity_backend("account_read"):
+            user = await user_repository.get_by_id(user_id)
+        can_go_on, reason = user.can_refresh() if user else (False, "Account not found")
+        if not can_go_on and (reason != _VERIFICATION_REQUIRED or in_strict_environment()):
+            logger.warning("reauth_denied_account_unavailable", user_id=str(user_id), reason=reason)
+            await session_revoker.revoke_session(session_id, reason="account_unavailable")
+            raise _account_unavailable()
+
+        if request_data.code is not None:  # WS-08.17 checks it
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"code": "MFA_NOT_ENROLLED", "message": "This account has no second factor"},
+            )
+
+        if request_data.password is None:
+            if "google" not in current_user.amr:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={"code": "PASSWORD_REQUIRED", "message": "Enter your password"},
+                )
+            with identity_backend("session_check"):
+                session = await session_manager.get_session(session_id)
+            fresh_for = timedelta(seconds=REAUTH_TOKEN_TTL_SECONDS)
+            if session is None or datetime.now(timezone.utc) - session.created_at > fresh_for:
+                raise _reauth_required("Sign in with Google again, then try again")
+        else:
+            result = await password_service.verify_password_async(request_data.password, user.password_hash)
+            if not result.is_valid:
+                if await step_up_guard.record_failure(session_id):
+                    logger.warning("reauth_session_ended", user_id=str(user_id), session_id=str(session_id))
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail={"code": "SESSION_REVOKED",
+                                "message": "Too many wrong passwords. This session was ended, please log in again."},
+                    )
+                logger.warning("reauth_failed", user_id=str(user_id), session_id=str(session_id))
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail={"code": "INVALID_CREDENTIALS", "message": "Wrong password"},
+                )
+            await step_up_guard.clear(session_id)
+
+    logger.info("reauth_succeeded", user_id=str(user_id), session_id=str(session_id), purpose=request_data.purpose)
+    return ReauthResponse(
+        reauth_token=jwt_service.create_reauth_token(user_id, session_id, request_data.purpose),
+        expires_in=REAUTH_TOKEN_TTL_SECONDS,
     )
 
 
@@ -845,49 +982,80 @@ async def change_password(
 
 @router.delete(
     "/users/me",
-    status_code=status.HTTP_204_NO_CONTENT,
+    response_model=AccountDeletionResponse,
+    status_code=status.HTTP_202_ACCEPTED,
     tags=["Users"],
 )
 async def delete_current_user(
+    request: Request,
     current_user: TokenPayload = Depends(get_current_user),
+    jwt_service: JWTService = Depends(get_jwt_service),
+    rotation_store: RefreshRotationStore = Depends(get_rotation_store),
     user_service: UserService = Depends(get_user_service),
     user_repository: UserRepository = Depends(get_user_repository),
     session_revoker: SessionRevoker = Depends(get_session_revoker),
-) -> None:
-    """Delete current user's account (soft delete for GDPR compliance) and end every session.
+    x_reauth_token: str | None = Header(None),
+) -> AccountDeletionResponse:
+    """Erase the current user's account at once and for good, and end every session.
 
-    A deletion that reports a failure can still have removed the account: another store or the event failed, or an
-    earlier request removed it and could not end the sessions. They are ended then too, and the answer stays an error,
-    because this route cannot tell whether the whole erasure was done.
+    An access token alone is not enough (MVP-229): ``X-Reauth-Token`` must hold a token of ``reauth`` for this session and
+    the purpose ``account_delete``. It is used up before anything is erased, so of parallel requests one goes on, and
+    whoever wants to repeat a failed deletion signs in for it again. If its use cannot be recorded, nothing is erased.
+
+    The sessions end once the account is gone, whatever the erasure answered: nobody could end them later. If that
+    fails, the answer stays the same: the erasure cannot be repeated, and its id is the user's only receipt. A refresh
+    of such a session is refused, because the account is read again there.
+
+    After a failed erasure the account is read again. If that fails too, the sessions end, because an owner who still
+    has the account can sign in again, but the links to external accounts stay: one can be the owner's only way in.
     """
-    result = await user_service.delete_user(
-        user_id=current_user.user_id,
-        reason="User requested account deletion",
-    )
-
-    # Revoke all sessions
-    if result.success or await _is_account_gone(user_repository, current_user.user_id):
-        if result.success:
-            done = "Your account was deleted, but"
-        elif result.error_code == "DELETE_FAILED":
-            done = "The deletion did not finish, and"
-        else:  # an earlier request removed the account, and nothing here says whether it erased the rest
-            done = "Your account can no longer be found, but"
-        with identity_backend_or_503(
-            "account_deletion", user_id=current_user.user_id,
-            message=f"{done} your devices could not be logged out. Please try again later.",
-        ):
-            await session_revoker.revoke_all(
-                current_user.user_id, reason="account_deletion", caller=current_user.session_id,
+    user_id = current_user.user_id
+    if not x_reauth_token or current_user.session_id is None:
+        raise _reauth_required()
+    try:
+        with identity_backend_or_503("account_deletion", user_id=user_id):
+            claim = await jwt_service.verify_reauth_token(
+                x_reauth_token, user_id=user_id, session_id=current_user.session_id, purpose="account_delete",
             )
+            with identity_backend("reauth_token_claim"):
+                use = await rotation_store.consume(claim.jti, expires_at=claim.expires_at, child_jti=str(uuid4()))
+    except ReauthPurposeMismatch:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "REAUTH_PURPOSE_MISMATCH", "message": "This confirmation was given for something else"},
+        ) from None
+    except (TokenExpiredError, TokenInvalidError) as e:
+        logger.warning("account_deletion_refused", user_id=str(user_id), error_type=type(e).__name__)
+        raise _reauth_required() from None
+    if use.kind != "rotate":
+        logger.warning("account_deletion_refused", user_id=str(user_id), error_type="ReauthTokenUsed")
+        raise _reauth_required()
+
+    result = await user_service.delete_user(user_id=user_id, reason="user_request")
+
+    gone = result.success or await _is_account_gone(user_repository, user_id)
+    if gone and result.erasure_request_id is None:
+        await _delete_account_links(request, user_id)
+    if gone is not False:
+        try:
+            await session_revoker.revoke_all(user_id, reason="account_deleted", caller=current_user.session_id)
+        except IdentityBackendUnavailable as e:
+            logger.error("erased_account_sessions_not_revoked", user_id=str(user_id), erased=result.success,
+                         step=e.operation, error_type=e.error_type)
 
     if not result.success:
+        if result.error_code == "USER_NOT_FOUND":
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "USER_NOT_FOUND", "message": "User not found"},
+            )
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=result.error or "Failed to delete account",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": "ERASURE_INCOMPLETE", "message": "Your account could not be deleted, try again later"},
         )
 
-    logger.info("user_deleted_self", user_id=str(current_user.user_id))
+    logger.info("user_deleted_self", user_id=str(user_id))
+    return AccountDeletionResponse(erasure_request_id=result.erasure_request_id)
 
 
 # --- Email Verification Endpoints ---

@@ -32,6 +32,13 @@ class MemoryPersistenceError(RuntimeError):
         super().__init__("the durable memory store failed")
 
 
+class SessionOwnershipError(LookupError):
+    """The active session with this id belongs to another user. The message is fixed and names nobody."""
+
+    def __init__(self) -> None:
+        super().__init__("Session not found")
+
+
 @dataclass
 class MemoryRecord:
     """Internal memory record representation."""

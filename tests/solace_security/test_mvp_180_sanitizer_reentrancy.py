@@ -142,9 +142,7 @@ def test_bound_phi_looking_context_is_logged_once_masked_and_never_recurses(caps
 
 def test_two_hundred_uuid4_request_ids_all_log(capsys):
     ids = _uuid4_ids(200, seed=0)
-    quiet = PHIDetector(PHISettings(log_detections=False))
-    expected = [quiet.detect(request_id).masked_text for request_id in ids]
-    assert any(m != r for m, r in zip(expected, ids, strict=True)), "the seed must give a flagged uuid4"
+    expected = ids  # a UUID is an identifier: none of them is masked (WS-09.14)
     configure_service_logging(_spec())
     capsys.readouterr()
     log = structlog.get_logger("t")
@@ -273,28 +271,28 @@ def test_a_nested_call_while_sanitizing_is_masked_and_writes_nothing(capsys):
     assert phi_protection._phi_sanitizing.get() is False
 
 
-def _log_once_from_inside_sanitize_dict(
+def _log_once_from_inside_sanitize_event(
     monkeypatch: pytest.MonkeyPatch, action: Any
 ) -> list[bool]:
-    """Run ``action`` once, from inside the first ``sanitize_dict`` call (the guard is set)."""
-    original = phi_protection.PHISanitizer.sanitize_dict
+    """Run ``action`` once, from inside the first ``sanitize_event`` call (the guard is set)."""
+    original = phi_protection.LogEventSanitizer.sanitize_event
     fired: list[bool] = []
 
-    def _wrapped(self: Any, data: dict[str, Any], sensitive_keys: Any = None) -> dict[str, Any]:
+    def _wrapped(self: Any, event_dict: dict[str, Any]) -> dict[str, Any]:
         if not fired:
             fired.append(phi_protection._phi_sanitizing.get())
             action()
-        return original(self, data, sensitive_keys)
+        return original(self, event_dict)
 
-    monkeypatch.setattr(phi_protection.PHISanitizer, "sanitize_dict", _wrapped)
+    monkeypatch.setattr(phi_protection.LogEventSanitizer, "sanitize_event", _wrapped)
     return fired
 
 
-def test_a_line_logged_from_inside_sanitize_dict_is_masked(capsys, monkeypatch):
+def test_a_line_logged_from_inside_sanitize_event_is_masked(capsys, monkeypatch):
     configure_service_logging(_spec())
     capsys.readouterr()
     structlog.contextvars.bind_contextvars(**_PHI_LOOKING_IDS)
-    fired = _log_once_from_inside_sanitize_dict(
+    fired = _log_once_from_inside_sanitize_event(
         monkeypatch, lambda: structlog.get_logger("inner").info("inner_line", phone="555-867-5309")
     )
 
@@ -322,7 +320,7 @@ def test_a_finalizer_run_while_sanitizing_logs_masked(capsys, monkeypatch):
     configure_service_logging(_spec())
     capsys.readouterr()
     structlog.contextvars.bind_contextvars(**_PHI_LOOKING_IDS)
-    fired = _log_once_from_inside_sanitize_dict(monkeypatch, gc.collect)
+    fired = _log_once_from_inside_sanitize_event(monkeypatch, gc.collect)
     was_enabled = gc.isenabled()
     gc.disable()
     try:
@@ -349,7 +347,7 @@ def test_a_callback_scheduled_while_sanitizing_logs_masked(capsys, monkeypatch):
     structlog.contextvars.bind_contextvars(**_PHI_LOOKING_IDS)
     loop = asyncio.new_event_loop()
     try:
-        fired = _log_once_from_inside_sanitize_dict(
+        fired = _log_once_from_inside_sanitize_event(
             monkeypatch,
             lambda: loop.call_soon(
                 lambda: structlog.get_logger("cb").info("callback_line", phone="555-867-5309")
@@ -373,12 +371,14 @@ def test_the_guard_is_reset_when_sanitizing_raises(monkeypatch):
     class _BoomError(Exception):
         pass
 
-    def _explode(self: Any, data: dict[str, Any], sensitive_keys: Any = None) -> dict[str, Any]:
-        raise _BoomError
+    def _explode(self: Any, event_dict: dict[str, Any]) -> dict[str, Any]:
+        raise _BoomError(_CANARY)
 
-    monkeypatch.setattr(phi_protection.PHISanitizer, "sanitize_dict", _explode)
-    with pytest.raises(_BoomError):
-        phi_sanitizer_processor(None, "info", {"event": _CANARY})
+    monkeypatch.setattr(phi_protection.LogEventSanitizer, "sanitize_event", _explode)
+    # WS-09.13: the processor never raises, and the fixed line it gives instead has no raw text.
+    out = phi_sanitizer_processor(None, "info", {"event": _CANARY})
+    assert out == {"event": "log_event", "sanitizer_error": "_BoomError"}
+    assert phi_protection._phi_sanitizing.get() is False
     monkeypatch.undo()
 
     assert phi_sanitizer_processor(None, "info", {"event": _CANARY}) == {"event": _CANARY_MASKED}

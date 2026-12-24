@@ -67,6 +67,8 @@ OBSERVABILITY_FILE = ROOT / "docker-compose.observability.yml"  # Alertmanager (
 ALERTMANAGER_FILE = ROOT / "infrastructure" / "test" / "compose" / "alertmanager-e2e.yml"  # only with OBSERVABILITY_FILE
 LLM_DEV_FILE = ROOT / "infrastructure" / "test" / "compose" / "llm-dev.yml"  # dev profile only: strict refuses it
 ENV_FILE_NAME = "e2e.env"
+SECRETS_DIR_NAME = "secrets"
+_SECRET_NAME_RE = re.compile(r"[A-Z][A-Z0-9_]*")   # a registry source; the certificate files have lower-case names
 # Written by scripts/test/gen_e2e_env.py into every run dir it creates; only a dir holding it (or an empty one) is
 # ever deleted by the harness.
 RUN_MARKER = ".solace-e2e-run"
@@ -77,7 +79,7 @@ SERVICE_PORTS = {"orchestrator-service": 8000, "user-service": 8001, "safety-ser
 MVP_SERVICES = tuple(SERVICE_PORTS)
 
 # docker-compose.test.yml, key by key (tests/solace_testing/test_mvp_039_e2e_helpers.py holds the file to these).
-OVERLAY_SERVICES = ("fake-llm", "mailpit")                   # the services only the overlay defines
+OVERLAY_SERVICES = ("fake-llm", "mailpit", "stub-oidc")      # the services only the overlay defines
 OVERLAY_RESET_KEYS = ("container_name", "ports", "env_file")  # reset on every service of the base and prod files
 OVERLAY_APP_ENV_KEYS = frozenset({
     "EMAIL_ENABLED", "EMAIL_SMTP_HOST", "EMAIL_SMTP_PORT", "EMAIL_SMTP_TLS_MODE", "SSL_CERT_FILE",
@@ -87,9 +89,12 @@ OVERLAY_APP_ENV_KEYS = frozenset({
     "NOTIFICATION_REPAGE_AFTER_SECONDS", "NOTIFICATION_ALERT_COALESCE_SECONDS", "NOTIFICATION_MAX_REPAGES",
     "WEAVIATE_ENABLED",
 })
-# user-service only: the test-only WS-14.1 setting that lets the harness's @test.invalid addresses register, and the
-# base of its account links.
-OVERLAY_USER_ENV_KEYS = frozenset({"USER_EMAIL_ALLOW_SPECIAL_USE_TLDS", "USER_SERVICE_FRONTEND_URL"})
+# user-service only: the test-only WS-14.1 setting that lets the harness's @test.invalid addresses register, the
+# base of its account links, and Google sign-in against stub-oidc.
+OVERLAY_USER_ENV_KEYS = frozenset({
+    "USER_EMAIL_ALLOW_SPECIAL_USE_TLDS", "USER_SERVICE_FRONTEND_URL",
+    "GOOGLE_OAUTH_ISSUER", "GOOGLE_OAUTH_AUTHORIZE_URL", "GOOGLE_OAUTH_TOKEN_URL", "GOOGLE_OAUTH_JWKS_URL",
+    "GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_REDIRECT_URI", "OAUTH_ALLOWED_REDIRECT_ORIGINS"})
 OVERLAY_CADDY_ENV_KEYS = frozenset({"CADDY_API_SITE", "CADDY_AUTH_SITE", "DOMAIN"})
 # The one service key the overlay adds to the app services: ``secrets: [e2e-ca.crt]``, the per-run CA that
 # SSL_CERT_FILE names in strict, mounted at /run/secrets/e2e-ca.crt (both profiles, so one overlay serves both).
@@ -104,6 +109,8 @@ EDGE_AUTH_PORT = 8081
 MAILPIT_API_PORT = 8025
 MAILPIT_SMTP = ("mailpit", 1025)
 FAKE_LLM_PORT = 8080
+
+ENTRY_SCRIPT = "/app/docker/entrypoint.sh"   # of every image built here (IF-21)
 
 EMAIL_KINDS = ("user", "clin", "reject", "ops", "fallback")
 EMAIL_DOMAIN = "test.invalid"
@@ -139,7 +146,7 @@ _ENV_KEEP = frozenset({
     "LANG", "LC_ALL", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "SOLACE_IMAGE_TAG",
 })
 _ENV_KEEP_PREFIXES = ("DOCKER_", "BUILDKIT_")
-# e2e.env keys whose values are not secret (everything else is scrubbed from error messages).
+# e2e.env keys whose values are not secret (everything else, and every secret file, is scrubbed from error messages).
 _PUBLIC_ENV_KEYS = frozenset({
     "ENVIRONMENT", "E2E_SMTP_TLS_MODE", "E2E_SSL_CERT_FILE", "SOLACE_SECRETS_DIR", "ENCRYPTION_KEY_ID",
     "DOMAIN", "CADDY_ADMIN_EMAIL", "ALERTMANAGER_EMAIL_TO", "ALERTMANAGER_EMAIL_FROM", "ALERTMANAGER_SMTP_SMARTHOST",
@@ -339,12 +346,24 @@ def read_env_file(path: Path) -> dict[str, str]:
     return values
 
 
-def _hidden_values(env_file: Path) -> set[str]:
+def _run_secrets(env_file: Path) -> dict[str, str]:
+    """``{name: value}`` of a run: e2e.env without its public names, then the secret files beside it (IF-22; strict
+    only) without the certificates and their keys."""
     try:
-        values = read_env_file(env_file)
+        env = read_env_file(env_file)
     except OSError:
-        return set()
-    return {v for k, v in values.items() if k not in _PUBLIC_ENV_KEYS and len(v) >= 8}
+        env = {}
+    values = {k: v for k, v in env.items() if k not in _PUBLIC_ENV_KEYS and not k.endswith("_FILE")}
+    directory = env_file.parent / SECRETS_DIR_NAME
+    for path in sorted(directory.iterdir()) if directory.is_dir() else ():
+        if _SECRET_NAME_RE.fullmatch(path.name):
+            values[path.name] = path.read_text(encoding="utf-8")
+    return values
+
+
+def _hidden_values(env_file: Path) -> set[str]:
+    """Every value of the run that a message must never show."""
+    return {v for v in _run_secrets(env_file).values() if len(v) >= 8}
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -665,6 +684,18 @@ class Stack:
         values = read_env_file(self.config.env_file)
         if name not in values:
             raise KeyError(f"{name} is not in this run's {ENV_FILE_NAME}")
+        return values[name]
+
+    def secret_exists(self, name: str) -> bool:
+        """Whether this run generated a secret of that name (an optional one may be empty)."""
+        return name in _run_secrets(self.config.env_file)
+
+    def secret_value(self, name: str) -> str:
+        """A secret of this run, from its file (strict) or e2e.env (dev). For harness assertions only: never print or
+        log it, nor compare it in an assertion that would show it."""
+        values = _run_secrets(self.config.env_file)
+        if name not in values:
+            raise KeyError(f"{name} is not a secret of this run")
         return values[name]
 
     def _edge_base(self, site: str) -> str:
@@ -998,7 +1029,8 @@ def provision_clinician(stack: Stack, email: str, phone: str, on_call: bool = Tr
     the one-time link (``POST /api/v1/users/account-setup``) and log in. The caller names the hop."""
     if role not in ("CLINICIAN", "ADMIN"):
         raise ValueError(f"role must be CLINICIAN or ADMIN, not {role!r}")
-    args = ["exec", "-T", "user-service", "python", "-m", "scripts.provision_clinician", "--email", email,
+    # exec skips the image's entry script, which loads the secrets from their files (IF-22)
+    args = ["exec", "-T", "user-service", ENTRY_SCRIPT, "python", "-m", "scripts.provision_clinician", "--email", email,
             "--display-name", "E2E Clinician", "--phone", phone, "--role", role]
     if on_call:
         args.append("--on-call")

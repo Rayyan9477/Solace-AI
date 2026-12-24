@@ -58,9 +58,11 @@ from solace_infrastructure.runtime.bootstrap import SHUTDOWN_STEP_TIMEOUT_SECOND
 from solace_security.auth import TokenType
 from solace_security.middleware import AuthenticatedUser, get_current_user
 
-# The runtime middleware keeps this id. It replaces one that looks like PHI, such as PHI_LIKE_TURN.
+# The runtime middleware keeps a UUID, also one whose digits read like a phone number (WS-09.14). It replaces an id that
+# looks like PHI, such as PHI_LIKE_TURN.
 TURN = UUID("3d1849be-86fd-4ccc-b5f2-3c6ae65f87ab")
-PHI_LIKE_TURN = "00000000-0000-4000-e000-000000000001"
+DIGITS_TURN = UUID("00000000-0000-4000-e000-000000000001")
+PHI_LIKE_TURN = "call 555-010-0199"
 MARKER = "zqxmarker"
 CALM = "We planted tomatoes and watched a film on Saturday"
 ELEVATED = "Everything feels hopeless lately"
@@ -699,6 +701,14 @@ async def test_mvp_121_event_and_logs_share_the_turn_id_of_the_middleware(header
     response = await _post(svc, path, *await _started(svc), turn_header=header)
     turn_id = publisher.events[0].metadata.correlation_id
     assert str(turn_id) == response.headers["X-Turn-ID"] != header
+
+
+@each_route
+async def test_mvp_121_a_turn_id_of_digits_only_is_kept(path) -> None:
+    publisher = CapturingPublisher()
+    svc = _svc(publisher)
+    response = await _post(svc, path, *await _started(svc), turn_header=str(DIGITS_TURN))
+    assert response.headers["X-Turn-ID"] == str(DIGITS_TURN) and publisher.events[0].metadata.correlation_id == DIGITS_TURN
 
 
 @each_route

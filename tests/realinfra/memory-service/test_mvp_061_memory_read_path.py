@@ -1,6 +1,7 @@
 """MVP-061/MVP-283/MVP-149 against the migrated schema (WS-17.6)."""
 from __future__ import annotations
 
+import weakref
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ import pytest
 
 from services.memory_service.src import main as memory_main
 from services.memory_service.src.domain.models import MemoryRecord
+from services.memory_service.src.infrastructure.hybrid_search import BM25Index
 from solace_common.request_context import acting_as_user
 
 pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
@@ -99,16 +101,30 @@ async def test_mvp_283_the_longest_time_ranges_reach_the_store(cpm_default, seed
             assert record.content == "synthetic note"
 
 
-async def test_mvp_061_a_query_leaves_no_text_in_the_process(cpm_default, seed_users, phi_codec) -> None:
+async def test_mvp_061_a_query_leaves_no_text_in_the_process(
+        monkeypatch, cpm_default, seed_users, phi_codec) -> None:
     (user_id,) = await seed_users(1)
+    indexed, searches, add_document, search = [], [], BM25Index.add_document, BM25Index.search
+
+    def _add_document(self, doc):  # sees each indexed text without keeping it alive
+        indexed.append(weakref.ref(doc))
+        add_document(self, doc)
+
+    def _search(self, query, limit=20):
+        searches.append([doc() for doc in indexed].count(None))
+        return search(self, query, limit)
+
+    monkeypatch.setattr(BM25Index, "add_document", _add_document)
+    monkeypatch.setattr(BM25Index, "search", _search)
     with acting_as_user(user_id):
         await _store(_service(phi_codec), user_id, uuid4(), "synthetic note about my sister")
-        fresh = _service(phi_codec)  # the composed service, with its real search engine
+        fresh = _service(phi_codec)  # the composed service, with its real ranking
+        fresh._stores_not_started = ()  # Postgres is the subject, so let the erasure complete without Redis
         assert len(await _retrieve(fresh, user_id, query="sister")) == 1
-        assert fresh._search_engine.get_statistics()["searches"] == 1
-        assert fresh._search_engine._bm25._documents == {}
+        assert searches == [0]  # one search, with the text still there
+        assert [doc() for doc in indexed] == [None]
         await fresh.delete_user_data(user_id)
-        assert fresh._search_engine._bm25._documents == {}
+        assert [doc() for doc in indexed] == [None]
         assert await _retrieve(fresh, user_id, query="sister") == []
 
 

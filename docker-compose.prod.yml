@@ -3,7 +3,7 @@
 # Applied on top of the base ``docker-compose.yml``. ${...} interpolation reads the file named by
 # --env-file instead of a dev .env, but a variable already set in the shell that runs compose
 # OVERRIDES that file, so run it from a clean environment:
-#   docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml up -d
+#   docker compose --env-file /etc/solace/production.env -f docker-compose.yml -f docker-compose.prod.yml up -d
 #
 # The env contract lives in deploy/env/env-contract.yaml (IF-02); .env.example is rendered from
 # it and tests/deploy/test_env_contract.py renders this overlay to enforce it.
@@ -21,7 +21,7 @@
 # No service reads an env_file: each container receives only the variables listed for it here
 # and in the base file. Every source the registry marks required_in_strict uses ${SOURCE:?...},
 # so compose FAILS FAST when it is unset instead of falling back to a base-file dev default.
-# Caddy receives only DOMAIN, CADDY_ADMIN_EMAIL, BASIC_AUTH_HASH, CADDY_API_SITE and CADDY_AUTH_SITE
+# Caddy receives only DOMAIN, CADDY_ADMIN_EMAIL, BASIC_AUTH_HASH_FILE, CADDY_API_SITE and CADDY_AUTH_SITE
 # (the two sites are api.<DOMAIN> and auth.<DOMAIN>, never read from the env file).
 #
 # Adds:
@@ -35,12 +35,24 @@
 #     (Compose 2.24+), because a plain `ports: []` merges with the base file's list instead of
 #     replacing it, so only caddy publishes host ports.
 #
-# Required sources (see .env.example for format and notes):
-#   ENVIRONMENT, AUTH_SECRET_KEY, ENCRYPTION_MASTER_KEY, ENCRYPTION_SEARCH_HASH_SALT,
-#   AUDIT_HMAC_KEY, POSTGRES_PASSWORD, POSTGRES_MIGRATOR_PASSWORD, POSTGRES_SUPERUSER_PASSWORD,
-#   REDIS_PASSWORD, USER_SERVICE_FIELD_ENCRYPTION_KEY, FERNET_TOKEN_KEY, FERNET_FIELD_KEY,
-#   WEAVIATE_API_KEY, GRAFANA_ADMIN_PASSWORD, DOMAIN, CADDY_ADMIN_EMAIL, BASIC_AUTH_HASH,
-#   CORS_ALLOWED_ORIGINS, SOLACE_SECRETS_DIR, EMAIL_SMTP_HOST, EMAIL_SMTP_USERNAME, EMAIL_SMTP_PASSWORD,
+# Secrets (IF-22, MVP-348, MVP-349): SOLACE_SECRETS_DIR is a host directory holding one file per secret, named as in
+# deploy/env/env-contract.yaml; python -m deploy.render_secrets writes it from the environment's SOPS file into the
+# tmpfs /run/secrets/<env> (docs/runbooks/secrets.md). The base file already gives each container only its own secrets, as files under
+# /run/secrets named by <NAME>_FILE; the top-level configs below replace the content of every one with that host
+# file, so no dev default and no value of an env file ever reaches a strict container. Compose does not start a
+# container whose file is missing, and no container starts on an empty file of a required secret: the app services
+# check theirs with the config strict-require-secrets (below), the others in their own start command. An optional
+# secret is an empty file:
+#   ENCRYPTION_RETIRED_KEYS_JSON, AUDIT_HMAC_RETIRED_KEYS_JSON, AUTH_PRIVATE_KEY_PEM, GOOGLE_OAUTH_CLIENT_SECRET,
+#   SMS_AUTH_TOKEN, ALERTMANAGER_SMTP_PASSWORD (empty: no relay login, so ALERTMANAGER_SMTP_USERNAME stays unset too).
+#
+# A changed file does NOT reach a running container: compose never compares file contents, so `up -d` reports Running
+# and every service keeps the old value, a revoked one included. After any change recreate the whole stack:
+#   docker compose --env-file /etc/solace/production.env -f docker-compose.yml -f docker-compose.prod.yml up -d --force-recreate
+# (with every other -f file of the stack). The Postgres roles keep their passwords: change those in the database too.
+#
+# Required settings (see .env.example for format and notes):
+#   ENVIRONMENT, DOMAIN, CADDY_ADMIN_EMAIL, CORS_ALLOWED_ORIGINS, SOLACE_SECRETS_DIR, EMAIL_SMTP_HOST,
 #   EMAIL_FROM_EMAIL, NOTIFICATION_FALLBACK_ONCALL_EMAIL, USER_SERVICE_FRONTEND_URL.
 # With GOOGLE_OAUTH_CLIENT_ID set (Google sign-in on), also GOOGLE_OAUTH_REDIRECT_URI and
 # OAUTH_ALLOWED_REDIRECT_ORIGINS.
@@ -51,16 +63,15 @@
 # or 2465, the ports Amazon SES serves, D-12), so any other combination fails the render the same way. A relay
 # on another port needs its own config name below.
 # REDIS_PASSWORD must be URL-safe (for example python -c "import secrets; print(secrets.token_urlsafe(24))"):
-# it is written into REDIS_URL and SAFETY_REPO_REDIS_URL, and into the server's config file.
+# the REDIS_URL file carries it, and so does the server's config file.
 #
 # LLM (D-04): the five LLM services use Bedrock only (a literal, so no env file can select Portkey), with the
 # host's instance role and never static AWS keys. BEDROCK_MODEL_ID is chosen at deploy; empty keeps the LLM off,
 # and startup requires it once LLM_PHI_EGRESS_APPROVED=true (after the AWS BAA is recorded).
 #
-# Postgres TLS (D-15): SOLACE_SECRETS_DIR is a host directory holding one file per secret; compose
-# mounts each one under /run/secrets/ only in the services that need it. Generate the three TLS
-# files into it once per environment (rotate: regenerate with --force and restart the stack):
-#   python -m scripts.db.gen_certs --out "$SOLACE_SECRETS_DIR" --san postgres
+# Postgres TLS (D-15): SOLACE_SECRETS_DIR also holds the three TLS files. Generate them into it once per
+# environment (rotate: regenerate with --force and restart the stack):
+#   python -m scripts.db.gen_certs --out "$SOLACE_SECRETS_DIR" --san postgres      (a later render keeps them)
 # (add --san localhost --ip 127.0.0.1 only for a host-side verify-full client that reaches Postgres
 # through a published port). postgres-ca.crt goes to every database client, server.crt and
 # server.key to postgres only. Postgres starts through scripts/db/pg_tls_entrypoint.sh with
@@ -89,20 +100,12 @@ x-strict-db-client: &strict-db-client
   secrets:
     - postgres-ca.crt
 
-# Every app service: the strict gate source and the secrets all nine read
-# (ProductionGuards.DEFAULT_REQUIRED_IN_STRICT plus the audit chain key, P1-8).
+# Every app service: the strict gate source and verified database TLS.
 x-app-strict-environment: &app-strict-env
   ENVIRONMENT: ${ENVIRONMENT:?ENVIRONMENT must be set}
-  AUTH_SECRET_KEY: ${AUTH_SECRET_KEY:?AUTH_SECRET_KEY must be set}
-  ENCRYPTION_MASTER_KEY: ${ENCRYPTION_MASTER_KEY:?ENCRYPTION_MASTER_KEY must be set}
-  ENCRYPTION_SEARCH_HASH_SALT: ${ENCRYPTION_SEARCH_HASH_SALT:?ENCRYPTION_SEARCH_HASH_SALT must be set}
-  AUDIT_HMAC_KEY: ${AUDIT_HMAC_KEY:?AUDIT_HMAC_KEY must be set}
-  POSTGRES_PASSWORD: &strict-app-db-password ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
   # D-15: literals, so no env file can weaken the TLS of any database client.
   POSTGRES_SSL_MODE: &strict-ssl-mode verify-full
   POSTGRES_SSL_ROOT_CERT: &strict-ssl-root-cert /run/secrets/postgres-ca.crt
-  # MVP-118: the one REDIS_PASSWORD source, required in strict (no base-file dev default survives).
-  REDIS_URL: &strict-redis-url redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
 
 # The five LLM services (D-04). Each one also removes the development-only names with `!reset null` in its own
 # environment block: compose silently ignores a !reset inside an anchor that is merged through a list.
@@ -110,15 +113,31 @@ x-llm-strict-environment: &llm-strict-env
   LLM_PROVIDER: bedrock
   BEDROCK_MODEL_ID: ${BEDROCK_MODEL_ID:-}
 
-# The Redis password in strict; every legacy *_REDIS_PASSWORD below is an alias of it.
-x-strict-redis:
-  password: &strict-redis-password ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+# The five LLM services write out their whole mount list with !override, because the base list also holds the two
+# development-only provider keys, which no strict container may mount.
+x-secret-mounts:
+  - &s-auth {source: AUTH_SECRET_KEY, target: /run/secrets/AUTH_SECRET_KEY}
+  - &s-master {source: ENCRYPTION_MASTER_KEY, target: /run/secrets/ENCRYPTION_MASTER_KEY}
+  - &s-salt {source: ENCRYPTION_SEARCH_HASH_SALT, target: /run/secrets/ENCRYPTION_SEARCH_HASH_SALT}
+  - &s-retired {source: ENCRYPTION_RETIRED_KEYS_JSON, target: /run/secrets/ENCRYPTION_RETIRED_KEYS_JSON}
+  - &s-audit {source: AUDIT_HMAC_KEY, target: /run/secrets/AUDIT_HMAC_KEY}
+  - &s-audit-retired {source: AUDIT_HMAC_RETIRED_KEYS_JSON, target: /run/secrets/AUDIT_HMAC_RETIRED_KEYS_JSON}
+  - &s-pg-app {source: POSTGRES_PASSWORD, target: /run/secrets/POSTGRES_PASSWORD}
+  - &s-redis-url {source: REDIS_URL, target: /run/secrets/REDIS_URL}
+  - &s-redis {source: REDIS_PASSWORD, target: /run/secrets/REDIS_PASSWORD}
+  - &strict-environment-mount
+    source: strict-environment-${ENVIRONMENT:?ENVIRONMENT must be set}
+    target: /run/solace/strict-environment
+  - &require-secrets-mount {source: strict-require-secrets, target: /run/solace/require-secrets}
+
+# The app services whose base mount list needs no replacement: the strict environment and the empty-secret check.
+x-strict-app: &strict-app
+  configs: [*strict-environment-mount, *require-secrets-mount]
 
 services:
   # The edge is defined in docker-compose.yml (WS-03.5); strict publishes 80/443 instead of the
   # dev loopback port, pins the sites to plain hosts (automatic HTTPS; no env file can turn them
-  # into http:// addresses) and requires every Caddy source. BASIC_AUTH_HASH contains $: the env
-  # file must single-quote it (MVP-117).
+  # into http:// addresses) and requires every Caddy source.
   caddy:
     ports: !override
       - "80:80"
@@ -127,7 +146,6 @@ services:
     environment:
       DOMAIN: ${DOMAIN:?DOMAIN must be set}
       CADDY_ADMIN_EMAIL: ${CADDY_ADMIN_EMAIL:?CADDY_ADMIN_EMAIL must be set}
-      BASIC_AUTH_HASH: ${BASIC_AUTH_HASH:?BASIC_AUTH_HASH must be set}
       CADDY_API_SITE: api.${DOMAIN:?DOMAIN must be set}
       CADDY_AUTH_SITE: auth.${DOMAIN:?DOMAIN must be set}
     networks:
@@ -144,12 +162,14 @@ services:
   # ---- App services: close host ports, add restart + log rotation ----
   orchestrator-service:
     ports: !reset []  # Only reachable via Caddy
+    # the empty-secret check, then the CMD of the image
+    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.orchestrator_service.src.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--log-level", "warning", "--proxy-headers", "--ws-max-size", "16384"]
     environment:
       <<: [*app-strict-env, *llm-strict-env]
       BEDROCK_ENDPOINT_URL: !reset null
-      LLM_PORTKEY_API_KEY: !reset null
+      LLM_PORTKEY_API_KEY_FILE: !reset null
       LLM_PORTKEY_GATEWAY_URL: !reset null
-      LLM_ANTHROPIC_API_KEY: !reset null
+      LLM_ANTHROPIC_API_KEY_FILE: !reset null
       ORCHESTRATOR_ENVIRONMENT: ${ENVIRONMENT:?ENVIRONMENT must be set}
       # P2-12: Caddy appends exactly one X-Forwarded-For hop. With hops=0 the orchestrator
       # keys every anonymous request on Caddy's internal IP (one shared rate-limit bucket).
@@ -160,8 +180,10 @@ services:
       ORCHESTRATOR_CORS_ORIGINS: ${CORS_ALLOWED_ORIGINS:?CORS_ALLOWED_ORIGINS must be set}
       # PYSEC-2026-83: langgraph's strict msgpack checkpoint decoding is opt-in (WS-01.F2).
       LANGGRAPH_STRICT_MSGPACK: "true"
+    configs: !override [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+                        *strict-environment-mount, *require-secrets-mount]
     logging: *default-logging
-    <<: [*default-restart, *strict-db-client, *strict-environment]
+    <<: [*default-restart, *strict-db-client]
     deploy:
       resources:
         limits:
@@ -169,16 +191,10 @@ services:
 
   user-service:
     ports: !reset []
+    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8001", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
     environment:
       <<: *app-strict-env
       USER_SERVICE_ENV: ${ENVIRONMENT:?ENVIRONMENT must be set}
-      USER_SERVICE_JWT_SECRET_KEY: ${AUTH_SECRET_KEY:?AUTH_SECRET_KEY must be set}
-      SECURITY_JWT_SECRET: ${AUTH_SECRET_KEY:?AUTH_SECRET_KEY must be set}
-      USER_SERVICE_FIELD_ENCRYPTION_KEY: ${USER_SERVICE_FIELD_ENCRYPTION_KEY:?USER_SERVICE_FIELD_ENCRYPTION_KEY must be set}
-      FERNET_TOKEN_KEY: ${FERNET_TOKEN_KEY:?FERNET_TOKEN_KEY must be set}
-      FERNET_FIELD_KEY: ${FERNET_FIELD_KEY:?FERNET_FIELD_KEY must be set}
-      USER_DB_PASSWORD: *strict-app-db-password
-      USER_REDIS_PASSWORD: *strict-redis-password
       USER_SERVICE_FRONTEND_URL: ${USER_SERVICE_FRONTEND_URL:?USER_SERVICE_FRONTEND_URL must be set}
       # The localhost OAuth defaults are development only. Strict: empty while Google sign-in is off
       # (no client id), required once it is on.
@@ -188,7 +204,7 @@ services:
       TRUSTED_PROXY_HOPS: "1"
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:?CORS_ALLOWED_ORIGINS must be set}
     logging: *default-logging
-    <<: [*default-restart, *strict-db-client, *strict-environment]
+    <<: [*default-restart, *strict-db-client, *strict-app]
     deploy:
       resources:
         limits:
@@ -196,17 +212,19 @@ services:
 
   safety-service:
     ports: !reset []
+    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.safety_service.src.main:app", "--host", "0.0.0.0", "--port", "8002", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
     environment:
       <<: [*app-strict-env, *llm-strict-env]
       BEDROCK_ENDPOINT_URL: !reset null
-      LLM_PORTKEY_API_KEY: !reset null
+      LLM_PORTKEY_API_KEY_FILE: !reset null
       LLM_PORTKEY_GATEWAY_URL: !reset null
-      LLM_ANTHROPIC_API_KEY: !reset null
+      LLM_ANTHROPIC_API_KEY_FILE: !reset null
       SAFETY_ENVIRONMENT: ${ENVIRONMENT:?ENVIRONMENT must be set}
-      SAFETY_REPO_POSTGRES_DSN: postgresql+asyncpg://solace_app:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/solace
-      SAFETY_REPO_REDIS_URL: *strict-redis-url
+    configs: !override [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+                        {source: SAFETY_REPO_POSTGRES_DSN, target: /run/secrets/SAFETY_REPO_POSTGRES_DSN},
+                        *strict-environment-mount, *require-secrets-mount]
     logging: *default-logging
-    <<: [*default-restart, *strict-db-client, *strict-environment]
+    <<: [*default-restart, *strict-db-client]
     deploy:
       resources:
         limits:
@@ -214,18 +232,18 @@ services:
 
   diagnosis-service:
     ports: !reset []
+    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.diagnosis_service.src.main:app", "--host", "0.0.0.0", "--port", "8004", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
     environment:
       <<: [*app-strict-env, *llm-strict-env]
       BEDROCK_ENDPOINT_URL: !reset null
-      LLM_PORTKEY_API_KEY: !reset null
+      LLM_PORTKEY_API_KEY_FILE: !reset null
       LLM_PORTKEY_GATEWAY_URL: !reset null
-      LLM_ANTHROPIC_API_KEY: !reset null
+      LLM_ANTHROPIC_API_KEY_FILE: !reset null
       DIAGNOSIS_ENVIRONMENT: ${ENVIRONMENT:?ENVIRONMENT must be set}
-      DIAGNOSIS_DB_PASSWORD: *strict-app-db-password
-      DIAGNOSIS_REDIS_PASSWORD: *strict-redis-password
-      DIAGNOSIS_SESSION_REDIS_PASSWORD: *strict-redis-password
+    configs: !override [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url, *s-redis,
+                        *strict-environment-mount, *require-secrets-mount]
     logging: *default-logging
-    <<: [*default-restart, *strict-db-client, *strict-environment]
+    <<: [*default-restart, *strict-db-client]
     deploy:
       resources:
         limits:
@@ -233,18 +251,18 @@ services:
 
   therapy-service:
     ports: !reset []
+    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.therapy_service.src.main:app", "--host", "0.0.0.0", "--port", "8006", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
     environment:
       <<: [*app-strict-env, *llm-strict-env]
       BEDROCK_ENDPOINT_URL: !reset null
-      LLM_PORTKEY_API_KEY: !reset null
+      LLM_PORTKEY_API_KEY_FILE: !reset null
       LLM_PORTKEY_GATEWAY_URL: !reset null
-      LLM_ANTHROPIC_API_KEY: !reset null
+      LLM_ANTHROPIC_API_KEY_FILE: !reset null
       THERAPY_ENVIRONMENT: ${ENVIRONMENT:?ENVIRONMENT must be set}
-      THERAPY_DB_PASSWORD: *strict-app-db-password
-      THERAPY_REDIS_PASSWORD: *strict-redis-password
-      THERAPY_SESSION_REDIS_PASSWORD: *strict-redis-password
+    configs: !override [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url, *s-redis,
+                        *strict-environment-mount, *require-secrets-mount]
     logging: *default-logging
-    <<: [*default-restart, *strict-db-client, *strict-environment]
+    <<: [*default-restart, *strict-db-client]
     deploy:
       resources:
         limits:
@@ -252,18 +270,14 @@ services:
 
   memory-service:
     ports: !reset []
+    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.memory_service.src.main:app", "--host", "0.0.0.0", "--port", "8005", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
     environment:
       <<: *app-strict-env
       # P1-9: the memory runtime gate (MemoryServiceAppSettings.environment) follows ENVIRONMENT
       # so the production PHI-encryption / PHI-log-sanitizer guards are reachable.
       MEMORY_ENVIRONMENT: ${ENVIRONMENT:?ENVIRONMENT must be set}
-      MEMORY_DB_PASSWORD: *strict-app-db-password
-      MEMORY_REDIS_PASSWORD: *strict-redis-password
-      REDIS_PASSWORD: *strict-redis-password
-      # P2-16: Weaviate holds PHI-derived embeddings; never the public dev key.
-      WEAVIATE_API_KEY: ${WEAVIATE_API_KEY:?WEAVIATE_API_KEY must be set}
     logging: *default-logging
-    <<: [*default-restart, *strict-db-client, *strict-environment]
+    <<: [*default-restart, *strict-db-client, *strict-app]
     deploy:
       resources:
         limits:
@@ -271,17 +285,18 @@ services:
 
   personality-service:
     ports: !reset []
+    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "services.personality_service.src.main:app", "--host", "0.0.0.0", "--port", "8007", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
     environment:
       <<: [*app-strict-env, *llm-strict-env]
       BEDROCK_ENDPOINT_URL: !reset null
-      LLM_PORTKEY_API_KEY: !reset null
+      LLM_PORTKEY_API_KEY_FILE: !reset null
       LLM_PORTKEY_GATEWAY_URL: !reset null
-      LLM_ANTHROPIC_API_KEY: !reset null
+      LLM_ANTHROPIC_API_KEY_FILE: !reset null
       PERSONALITY_ENVIRONMENT: ${ENVIRONMENT:?ENVIRONMENT must be set}
-      PERSONALITY_DB_PASSWORD: *strict-app-db-password
-      PERSONALITY_REDIS_PASSWORD: *strict-redis-password
+    configs: !override [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url, *s-redis,
+                        *strict-environment-mount, *require-secrets-mount]
     logging: *default-logging
-    <<: [*default-restart, *strict-db-client, *strict-environment]
+    <<: [*default-restart, *strict-db-client]
     deploy:
       resources:
         # RoBERTa model inflates memory footprint
@@ -290,6 +305,7 @@ services:
 
   notification-service:
     ports: !reset []
+    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8003", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
     environment:
       <<: *app-strict-env
       # P1-9: the notification runtime gate (ServiceConfig.env) follows ENVIRONMENT so the
@@ -298,18 +314,16 @@ services:
       # MVP-042, D-12: crisis pages go out through the operator's relay over TLS, never the dev mailhog.
       EMAIL_SMTP_HOST: ${EMAIL_SMTP_HOST:?EMAIL_SMTP_HOST must be set}
       EMAIL_SMTP_PORT: ${EMAIL_SMTP_PORT:-587}
-      EMAIL_SMTP_USERNAME: ${EMAIL_SMTP_USERNAME:?EMAIL_SMTP_USERNAME must be set}
-      EMAIL_SMTP_PASSWORD: ${EMAIL_SMTP_PASSWORD:?EMAIL_SMTP_PASSWORD must be set}
       EMAIL_SMTP_TLS_MODE: ${EMAIL_SMTP_TLS_MODE:-starttls}
       EMAIL_FROM_EMAIL: ${EMAIL_FROM_EMAIL:?EMAIL_FROM_EMAIL must be set}
       NOTIFICATION_FALLBACK_ONCALL_EMAIL: ${NOTIFICATION_FALLBACK_ONCALL_EMAIL:?NOTIFICATION_FALLBACK_ONCALL_EMAIL must be set}
       # always the API site (the link holds a one-time token); no env file can change it
       NOTIFICATION_ACK_BASE_URL: https://api.${DOMAIN:?DOMAIN must be set}
-    # x-strict-environment's config plus the paging check (see the header); compose replaces a merged
-    # list, so both are written out here.
+    # x-strict-app's configs plus the paging check (see the header); compose replaces a merged
+    # list, so all are written out here.
     configs:
-      - source: strict-environment-${ENVIRONMENT:?ENVIRONMENT must be set}
-        target: /run/solace/strict-environment
+      - *strict-environment-mount
+      - *require-secrets-mount
       - source: strict-email-${EMAIL_ENABLED:-true}-${EMAIL_SMTP_TLS_MODE:-starttls}-${EMAIL_SMTP_PORT:-587}
         target: /run/solace/strict-email
     logging: *default-logging
@@ -317,20 +331,20 @@ services:
 
   analytics-service:
     ports: !reset []
+    command: ["sh", "/run/solace/require-secrets", "python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8009", "--no-access-log", "--log-level", "warning", "--proxy-headers"]
     environment:
       <<: *app-strict-env
       # P1-9: the analytics runtime gate (ServiceConfig.env) follows ENVIRONMENT so docs/CORS
       # lockdown and the PHI-log-sanitizer production guard fire.
       ANALYTICS_SERVICE_ENV: ${ENVIRONMENT:?ENVIRONMENT must be set}
     logging: *default-logging
-    <<: [*default-restart, *strict-db-client, *strict-environment]
+    <<: [*default-restart, *strict-db-client, *strict-app]
 
   # The schema job: solace_migrator over verified TLS (the base file holds its command and image).
   migrate:
     ports: !reset []
     environment:
       ENVIRONMENT: ${ENVIRONMENT:?ENVIRONMENT must be set}
-      DATABASE_URL: postgresql+asyncpg://solace_migrator:${POSTGRES_MIGRATOR_PASSWORD:?POSTGRES_MIGRATOR_PASSWORD must be set}@postgres:5432/solace
       POSTGRES_SSL_MODE: *strict-ssl-mode
       POSTGRES_SSL_ROOT_CERT: *strict-ssl-root-cert
     logging: *default-logging
@@ -339,18 +353,12 @@ services:
   # ---- Infra services: keep internal-only (no host port publication) ----
   postgres:
     ports: !reset []
-    # D-15: the wrapper copies /run/secrets/server.crt and server.key (owner postgres, key mode
+    # D-15: the wrapper (the base file's entrypoint) copies /run/secrets/server.crt and server.key (owner postgres, key mode
     # 0600) into /var/lib/postgresql/tls, writes a hostssl-only pg_hba.conf (SOLACE_PG_TLS=required)
     # and execs the image's docker-entrypoint.sh.
-    entrypoint: ["sh", "/usr/local/bin/solace-pg-entrypoint.sh"]
     command: ["postgres", "-c", "ssl=on", "-c", "ssl_cert_file=/var/lib/postgresql/tls/server.crt", "-c", "ssl_key_file=/var/lib/postgresql/tls/server.key"]
     environment:
-      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?POSTGRES_SUPERUSER_PASSWORD must be set}
-      SOLACE_APP_PASSWORD: *strict-app-db-password
-      SOLACE_MIGRATOR_PASSWORD: ${POSTGRES_MIGRATOR_PASSWORD:?POSTGRES_MIGRATOR_PASSWORD must be set}
       SOLACE_PG_TLS: required
-    volumes:
-      - ./scripts/db/pg_tls_entrypoint.sh:/usr/local/bin/solace-pg-entrypoint.sh:ro
     secrets:
       - server.crt
       - server.key
@@ -363,8 +371,6 @@ services:
 
   redis:
     ports: !reset []
-    environment:
-      REDIS_PASSWORD: *strict-redis-password
     logging: *default-logging
     <<: *default-restart
     deploy:
@@ -374,10 +380,6 @@ services:
 
   weaviate:
     ports: !reset []
-    environment:
-      # P2-16: the base file falls back to the publicly known dev key; the server's allowed key
-      # has no fallback here, so a missing key fails the deploy.
-      AUTHENTICATION_APIKEY_ALLOWED_KEYS: ${WEAVIATE_API_KEY:?WEAVIATE_API_KEY must be set}
     logging: *default-logging
     <<: *default-restart
     deploy:
@@ -408,14 +410,11 @@ services:
   # ---- Observability: only reachable via Caddy's basic-auth frontend ----
   grafana:
     ports: !reset []
-    # MVP-040: Grafana applies GF_SECURITY_ADMIN_PASSWORD only when it first creates grafana.db, so a
-    # reused (dev-seeded) grafana_data volume would keep admin/admin. On every start the wrapper resets
-    # the admin password from the variable, on stdin (never argv; grafana 10.1.0 supports
+    # MVP-040: Grafana applies its admin password only when it first creates grafana.db, so a reused
+    # (dev-seeded) grafana_data volume would keep admin/admin. On every start the wrapper refuses an empty
+    # password file, resets the admin password from it on stdin (never argv; grafana 10.1.0 supports
     # --password-from-stdin), stops the container if that fails, then execs the image's /run.sh.
-    entrypoint: ["sh", "-c", "printf '%s' \"$$GF_SECURITY_ADMIN_PASSWORD\" | grafana cli --homepath \"$$GF_PATHS_HOME\" --config \"$$GF_PATHS_CONFIG\" admin reset-admin-password --password-from-stdin >/dev/null 2>&1 || { echo 'grafana: resetting the admin password from GF_SECURITY_ADMIN_PASSWORD failed' >&2; exit 1; }; exec /run.sh"]
-    environment:
-      # MVP-040: Grafana never boots on admin/admin; there is no default in strict.
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD must be set}
+    entrypoint: ["sh", "-c", "if [ ! -s \"$$GF_SECURITY_ADMIN_PASSWORD__FILE\" ]; then echo 'grafana: GF_SECURITY_ADMIN_PASSWORD__FILE names no password' >&2; exit 1; fi; printf '%s' \"$$(cat \"$$GF_SECURITY_ADMIN_PASSWORD__FILE\")\" | grafana cli --homepath \"$$GF_PATHS_HOME\" --config \"$$GF_PATHS_CONFIG\" admin reset-admin-password --password-from-stdin >/dev/null 2>&1 || { echo 'grafana: resetting the admin password failed' >&2; exit 1; }; exec /run.sh"]
     logging: *default-logging
     <<: *default-restart
 
@@ -440,8 +439,6 @@ networks:
   frontend:
     driver: bridge
 
-# File secrets (D-15): one file per secret in the SOLACE_SECRETS_DIR host directory, mounted at
-# /run/secrets/<name> only in the services that list it.
 # WS-03.F1: the only two ENVIRONMENT values this overlay accepts (x-strict-environment above).
 configs:
   strict-environment-staging:
@@ -459,7 +456,85 @@ configs:
     content: tls
   strict-email-true-tls-2465:
     content: tls
+  # MVP-349: runs behind the image's entry script, in front of its command, and refuses a required secret file with
+  # nothing in it: without an SMTP login every crisis page fails at the relay, long after the deploy. A file that is
+  # not named here as optional is required (tests/deploy/test_mvp_349_dev_secrets.py compares the list with
+  # env-contract.yaml). It prints names only.
+  strict-require-secrets:
+    content: |
+      set -eu
+      names=$$(env | sed -n 's|^\([A-Z][A-Z0-9_]*_FILE\)=/run/secrets/[A-Z0-9_]*$$|\1|p' | sort -u)
+      if [ -z "$$names" ]; then
+          echo "require-secrets: no secret file is configured" >&2
+          exit 1
+      fi
+      for name in $$names; do
+          eval "path=\$${$$name-}"
+          case "$${path##*/}" in
+              ENCRYPTION_RETIRED_KEYS_JSON | AUDIT_HMAC_RETIRED_KEYS_JSON | AUTH_PRIVATE_KEY_PEM) continue ;;
+              GOOGLE_OAUTH_CLIENT_SECRET | SMS_AUTH_TOKEN) continue ;;
+          esac
+          if ! grep -q '[^[:space:]]' "$$path"; then
+              echo "require-secrets: the file $${path##*/} in SOLACE_SECRETS_DIR holds no value" >&2
+              exit 1
+          fi
+      done
+      unset names name path
+      exec "$$@"
+  # MVP-349: every secret is one file of the SOLACE_SECRETS_DIR host directory. !override replaces the base file's
+  # inline dev content; compose refuses a config with both.
+  AUTH_SECRET_KEY: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/AUTH_SECRET_KEY
+  AUTH_PRIVATE_KEY_PEM: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/AUTH_PRIVATE_KEY_PEM
+  ENCRYPTION_MASTER_KEY: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/ENCRYPTION_MASTER_KEY
+  ENCRYPTION_SEARCH_HASH_SALT: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/ENCRYPTION_SEARCH_HASH_SALT
+  ENCRYPTION_RETIRED_KEYS_JSON: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/ENCRYPTION_RETIRED_KEYS_JSON
+  AUDIT_HMAC_KEY: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/AUDIT_HMAC_KEY
+  AUDIT_HMAC_RETIRED_KEYS_JSON: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/AUDIT_HMAC_RETIRED_KEYS_JSON
+  FERNET_TOKEN_KEY: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/FERNET_TOKEN_KEY
+  FERNET_FIELD_KEY: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/FERNET_FIELD_KEY
+  USER_SERVICE_FIELD_ENCRYPTION_KEY: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/USER_SERVICE_FIELD_ENCRYPTION_KEY
+  POSTGRES_PASSWORD: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/POSTGRES_PASSWORD
+  POSTGRES_SUPERUSER_PASSWORD: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/POSTGRES_SUPERUSER_PASSWORD
+  POSTGRES_MIGRATOR_PASSWORD: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/POSTGRES_MIGRATOR_PASSWORD
+  DATABASE_URL: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/DATABASE_URL
+  REDIS_PASSWORD: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/REDIS_PASSWORD
+  REDIS_URL: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/REDIS_URL
+  GOOGLE_OAUTH_CLIENT_SECRET: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/GOOGLE_OAUTH_CLIENT_SECRET
+  WEAVIATE_API_KEY: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/WEAVIATE_API_KEY
+  EMAIL_SMTP_USERNAME: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/EMAIL_SMTP_USERNAME
+  EMAIL_SMTP_PASSWORD: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/EMAIL_SMTP_PASSWORD
+  SMS_AUTH_TOKEN: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/SMS_AUTH_TOKEN
+  ALERTMANAGER_SMTP_PASSWORD: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/ALERTMANAGER_SMTP_PASSWORD
+  BASIC_AUTH_HASH: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/BASIC_AUTH_HASH
+  GRAFANA_ADMIN_PASSWORD: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/GRAFANA_ADMIN_PASSWORD
+  SAFETY_REPO_POSTGRES_DSN: !override
+    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/SAFETY_REPO_POSTGRES_DSN
 
+# The Postgres TLS files (D-15), from the same directory.
 secrets:
   postgres-ca.crt:
     file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/postgres-ca.crt

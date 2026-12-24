@@ -4,6 +4,10 @@ This module provides a structlog processor (PHISanitizer) that automatically
 redacts emails, phone numbers, SSNs, and other PHI patterns from log output.
 Injected into the structlog chain before the renderer in all service main.py
 files. See also: user-service api.py _mask_email() for explicit masking.
+
+Patterns cannot recognise a name or what a patient wrote, so the processor also applies a policy
+per key (LogEventSanitizer, WS-09.13): free text, exception messages and quoted database values
+leave the line, codes and identifiers stay.
 """
 
 from __future__ import annotations
@@ -11,9 +15,13 @@ import contextvars
 import logging
 import re
 from abc import ABC, abstractmethod
-from datetime import datetime, timezone
+from bisect import bisect_right
+from collections.abc import Callable, Mapping
+from datetime import date, datetime, time, timezone
+from decimal import Decimal
 from enum import Enum
 from typing import Any
+from uuid import UUID
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
@@ -438,6 +446,43 @@ _CARD = rf"(?:\d{{4}}(?:[-\s]|{_ESCAPED_BLANK}|{_escaped('u002d', '2d')}|{_MARKS
 _IP = r"(?:\d{1,3}\.){3}\d{1,3}\b"
 _MRN_SEP = rf"(?:[:\s#+]|{_ESCAPED_BLANK}|{_escaped('[nr]', '0[ad]|23|3a')})*+"
 
+# --- UUIDs are identifiers, never PHI (WS-09.14: MVP-189) ---
+_UUID = rf"{_HEX}{{8}}-(?:{_HEX}{{4}}-){{3}}{_HEX}{{12}}"
+_WHOLE_UUID = re.compile(_UUID, re.IGNORECASE)
+# A UUID that stands on its own; the letter or digit that ends an escape ("\n", "%20") is no
+# neighbour. Glued to what precedes or follows it, it is searched like any other text. The first
+# lookahead keeps the scan fast.
+_UUID_IN_TEXT = re.compile(
+    rf"(?={_HEX}{{8}}-)(?:(?<![\w%.+\-])|{_AFTER_ESCAPE}){_UUID}(?![\w\-]|{_EMAIL_AT})",
+    re.IGNORECASE,
+)
+_ADDRESS = re.compile(_EMAIL, re.IGNORECASE)
+
+
+def blank_uuids(text: str) -> str:
+    """``text`` with each UUID replaced by as many NULs, so that no PHI pattern reads into one.
+
+    A UUID in an email address, in its local part or its domain, stays: without it the pattern
+    would miss the address, or a part of it. The email pattern itself decides what an address is.
+
+    Only for searching: positions stay the same, so a match found here is cut from ``text``. A
+    number after a UUID is still found, which dropping the matches that overlap one would not do.
+    """
+    if not _UUID_IN_TEXT.search(text):
+        return text
+    addresses = [match.span() for match in _ADDRESS.finditer(text)]
+    ends = [end for _, end in addresses]
+
+    def blank(match: re.Match[str]) -> str:
+        # The first address that ends after the UUID starts is the only one that can hold it.
+        nearest = bisect_right(ends, match.start())
+        if nearest < len(ends) and addresses[nearest][0] < match.end():
+            return match.group()
+        return "\0" * len(match.group())
+
+    return _UUID_IN_TEXT.sub(blank, text)
+
+
 DEFAULT_PATTERNS: list[PHIPattern] = [
     # High-confidence patterns (0.90+) - reliable detection
     PHIPattern(
@@ -631,8 +676,9 @@ class PHIDetector:
                 contains_phi=False, original_text=text, masked_text=text
             )
         matches: list[PHIMatch] = []
+        searched = blank_uuids(text)
         for pattern, regex in self._compiled:
-            for match in regex.finditer(text):
+            for match in regex.finditer(searched):
                 value = match.group()
                 masked = self._masker.mask(value, pattern.phi_type)
                 phi_match = PHIMatch(
@@ -727,7 +773,8 @@ class PHISanitizer:
         """Sanitize dictionary values."""
         result = {}
         sensitive = {k.lower() for k in sensitive_keys} if sensitive_keys else set()
-        for key, value in data.items():
+        for raw_key, value in data.items():
+            key = str(raw_key)
             if isinstance(value, str):
                 is_sensitive = key.lower() in sensitive or self._is_sensitive_key(key)
                 if is_sensitive:
@@ -772,21 +819,502 @@ class PHISanitizer:
         return result
 
     def _is_sensitive_key(self, key: str) -> bool:
-        sensitive_patterns = [
-            "ssn",
-            "social",
-            "phone",
-            "email",
-            "address",
-            "dob",
-            "birth",
-            "medical",
-            "health",
-            "card",
-            "account",
-        ]
-        key_lower = key.lower()
-        return any(p in key_lower for p in sensitive_patterns)
+        return _is_sensitive_name(_key_tokens(key))
+
+
+# --- The policy for log events (WS-09.13: MVP-093, MVP-315, MVP-316) ---
+# Keys are compared as their words joined with "_", so "displayName" and "display-name" are
+# "display_name".
+SAFE_KEYS = frozenset({
+    "event", "level", "log_level", "timestamp", "logger", "logger_name", "service", "service_name",
+    "method", "route", "path", "status", "status_code", "request_id", "correlation_id", "turn_id",
+    "trace_id", "span_id", "duration_ms", "hint", "func_name", "lineno", "module", "event_type",
+    "template", "template_id", "topic", "group_id", "consumer_group", "pool_name", "environment",
+    "version", "reason_code", "error_type", "error_code", "violations", "missing", "fields", "checks",
+})  # fmt: skip
+ALWAYS_REDACT_KEYS = frozenset({
+    "display_name", "name", "full_name", "first_name", "last_name", "bio", "password", "token",
+    "access_token", "refresh_token", "authorization", "api_key", "secret",
+})  # fmt: skip
+FREE_TEXT_KEYS = frozenset({
+    "message", "msg", "content", "text", "body", "payload", "prompt", "response", "completion",
+    "transcript", "query", "notes", "summary", "reason", "description", "input", "output",
+    "user_message", "event_data", "raw", "data", "context", "history", "messages", "detail",
+    "details", "args", "kwargs", "trigger_indicators", "evidence", "risk_factors", "symptoms",
+    "diagnosis", "escalation_reason", "ctx", "loc", "errors",
+})  # fmt: skip
+ERROR_KEYS = frozenset({"error", "error_message", "err", "exc"})
+TRACEBACK_KEYS = frozenset(
+    {"exception", "exc_info", "stack", "stack_info", "stack_trace", "traceback"}
+)
+SENSITIVE_KEY_TOKENS = frozenset(
+    {"ssn", "social", "phone", "email", "address", "dob", "birth", "birthdate", "mrn"}
+)
+# Text of this many words or more under a key without a rule is prose.
+PROSE_MIN_WORDS = 4
+# A list or a mapping nested deeper than this is not rendered.
+MAX_DEPTH = 8
+
+# "clientSecret", "patient_name": the end of a key that names a person or a credential.
+_ALWAYS_REDACT_ENDINGS = (
+    *(f"_{key}" for key in sorted(ALWAYS_REDACT_KEYS - {"name", "token"})),
+    *("_auth_token", "_id_token", "patient_name", "clinician_name", "user_name", "contact_name"),
+)
+# Words that are often written together with others: "useremail", "homephone", "birthday".
+_SENSITIVE_WORD_PARTS = ("phone", "email", "address", "birth")
+_SENSITIVE_PHRASES = ("medical_record", "health_plan", "card_number", "account_number")
+# Free-text keys whose containers keep their structure: the reduced errors of the runtime, and
+# "detail", where every string below follows the free-text rule whatever its own key is.
+_ERROR_LIST_KEY = "errors"
+_DETAIL_KEY = "detail"
+_LOCATION_KEY = "loc"
+# The reason of these start-up events is a fixed text that names variables, never a value.
+_FIXED_REASON_EVENTS = frozenset({"audit_config_refused", "event_plane_config_refused", "phi_codec_config_refused"})
+# One dict of pydantic's errors() has "type", "loc" and some of the others, which quote the input.
+_ERROR_DICT_KEYS = frozenset({"type", "loc"})
+_ERROR_DICT_TEXT = frozenset({"msg", "input", "ctx"})
+
+_REDACTED = "[REDACTED]"
+_MASKED_KEY = "[key]"
+_ERROR_TEXT_LIMIT = 300
+# Longer text is no code and no masked value, so it need not be searched for patterns.
+_SHORT_TEXT = 256
+_CODE_LIKE = re.compile(r"[a-z0-9_.:\-]{1,64}")
+_PATH_LIKE = re.compile(r"/[a-z0-9_.{}/\-]{0,63}")
+# An event name that may be shown when the event could not be sanitized: no run of digits.
+_PLAIN_EVENT = re.compile(r"(?!.*\d{4})[a-z][a-z0-9_.:\-]{0,63}")
+_PLAIN_KEY = re.compile(r"[A-Za-z_.\-]{1,64}|\[key\](?:#\d{1,6})?")
+# A key that can only be the name of a field, not an address or a number.
+_FIELD_KEY = re.compile(r"(?:[A-Za-z_][A-Za-z0-9_.\-]{0,63}|\[key\])(?:#\d{1,6})?")
+# The first line of a pydantic or FastAPI validation message.
+_VALIDATION_TITLE = r"(?<!\d)\d{1,6} validation errors?(?: for [^\s\\'\"]{1,200})?:?"
+# What this module and the runtime's redact_credentials write themselves. Exact, so that a
+# patient's own "[REDACTED ...]" is not kept.
+_PLACEHOLDER = re.compile(
+    rf"{_VALIDATION_TITLE}|\[REDACTED(?::[a-z_]{{1,64}}(?: (?:len|items)=\d{{1,12}})?)?\]"
+    r"|\[withheld: text quoting validation input\]|[A-Za-z_]\w{0,100}: \[REDACTED\]"
+)
+# From one of these on, a text quotes a stored row, a statement's arguments or validation input.
+_QUOTE_MARK_ESCAPED = r"(?:\\{0,16}['\"]|\\{1,16}u00(?:22|27))"
+_QUOTING_TEXT = re.compile(
+    rf"(?P<title>{_VALIDATION_TITLE})"
+    r"|DETAIL:|CONTEXT:|QUERY:|STATEMENT:|Failing row contains|Key (?=\([^)\n]{1,200}\)=\()"
+    r"|invalid input (?:syntax|value|for query argument)[^:\n]{0,100}:|out of range:|malformed \w{1,30} literal:"
+    r"|(?:Value error|Assertion failed),|\b[A-Za-z_]\w{0,80}(?:Error|Exception)\(|\bexception=\w{1,80}\("
+    rf"|{_QUOTE_MARK_ESCAPED}loc{_QUOTE_MARK_ESCAPED}\s{{0,4}}:"
+)
+_INPUT_VALUE = re.compile(r"input_value=.*?(?=, input_type=|\Z)", re.DOTALL)
+# A quotation mark. An apostrophe between two letters ("can't") is none.
+_ANY_QUOTE = re.compile(r"[\"'`\u00ab\u00bb\u2018-\u201f]")
+_QUOTATION = re.compile(
+    r"[\"`\u00ab\u00bb\u201a-\u201f]|['\u2018\u2019](?:(?<![^\W\d_].)|(?![^\W\d_]))"
+)
+# "+" and "%20" are the blanks of a URL. Chinese, Japanese, Thai, Lao, Burmese and Khmer write no
+# blanks between words, so each of their letters counts as one.
+_WORD_BREAK = re.compile(r"(?:\s|\+|%20)+")
+_UNSPACED_LETTER = re.compile(
+    r"[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]"
+)
+
+_TRACEBACK_HEADER = re.compile(
+    r"(?:(?:Exception Group )?Traceback|Stack) \(most recent call last\):"
+)
+_TRACEBACK_IN_TEXT = re.compile(rf"{_TRACEBACK_HEADER.pattern}(?=\n|\Z)")
+_TRACEBACK_LINK = re.compile(
+    r"The above exception was the direct cause of the following exception:"
+    r"|During handling of the above exception, another exception occurred:"
+)
+# "  | " or "  + " before each line of an exception group, and the lines between its members.
+_GROUP_PREFIX = re.compile(r" {0,64}[|+] | {0,64}\|(?=\Z)")
+_GROUP_RULE = re.compile(r" {0,64}\+(?:-\+)?-{4,64}(?: (?:\d{1,6}|\.\.\.) -{4,64})?")
+# A SyntaxError adds a frame without a name; the line after it is the text that was parsed.
+# Jinja2 names the frames of a template "top-level template code" and "block 'name'".
+_FRAME = re.compile(
+    r"  File \"[^\"\n]{1,1024}\", line \d{1,9}(, in (?:\S{1,300}|top-level template code|block '\w{1,100}'))?"
+)
+_SOURCE = re.compile(r" {4}.*", re.DOTALL)
+_MARKER = re.compile(r" {4}[ ~^]*[~^][ ~^]*")
+_REPEATED = re.compile(r"  \[Previous line repeated \d{1,9} more times?\]")
+# A class defined in a function is "module.function.<locals>.Name".
+_EXCEPTION_LINE = re.compile(
+    r"((?:(?:[A-Za-z_]\w{0,100}|<locals>|<lambda>)\.){0,20}[A-Za-z_]\w{0,100})(?::(.*))?", re.DOTALL
+)
+_EXCEPTION_NAME = re.compile(r".*(?:Error|Exception|Exit|Interrupt|Iteration|Warning|Group)", re.DOTALL)
+
+_LIST_BREAK = re.compile(r"[\s,;]+")
+_CAMEL_BREAK = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_NOT_WORD = re.compile(r"[^a-z0-9]+")
+
+
+def _key_tokens(key: str) -> list[str]:
+    """The words of a key in lower case: "clientEmail" and "client-email" are client, email."""
+    return [t for t in _NOT_WORD.split(_CAMEL_BREAK.sub("_", key).lower()) if t]
+
+
+def _is_sensitive_name(tokens: list[str]) -> bool:
+    """Whether a key names contact data: by whole words, their plurals, or words run together."""
+    for token in tokens:
+        word = token.rstrip("0123456789")
+        if word in SENSITIVE_KEY_TOKENS or word.removesuffix("s") in SENSITIVE_KEY_TOKENS:
+            return True
+        if word.startswith(_SENSITIVE_WORD_PARTS) or word.endswith(_SENSITIVE_WORD_PARTS):
+            return True
+    name = "_".join(("", *tokens, ""))
+    return any(f"_{phrase}_" in name for phrase in _SENSITIVE_PHRASES)
+
+
+def _cut_quoting_text(text: str) -> str:
+    """``text`` up to the point where it starts to quote a row, an argument or an input."""
+    match = _QUOTING_TEXT.search(text)
+    if match is None:
+        return text
+    if match["title"]:
+        return text[: match.end()]
+    return f"{text[: match.end()].rstrip()} {_REDACTED}"
+
+
+def _redact_quoted(text: str) -> str:
+    """Everything from the first to the last quotation mark, as one ``[REDACTED]``.
+
+    Postgres writes a value between quotes without escaping the quotes inside it, so pairing them
+    would show parts of the value. A quotation that does not end reaches to the end of the text.
+    """
+    marks = list(_QUOTATION.finditer(text))
+    if not marks:
+        return text
+    first, last = _ANY_QUOTE.search(text), marks[-1]
+    start = min(first.start(), marks[0].start()) if first else marks[0].start()
+    opens = text[last.end() : last.end() + 1].isalnum() and not text[: last.start()][-1:].isalnum()
+    end = len(text) if opens or len(marks) % 2 else last.end()
+    return text[:start] + _REDACTED + text[end:]
+
+
+def _error_text(text: str) -> str:
+    return _redact_quoted(_INPUT_VALUE.sub(f"input_value={_REDACTED}", _cut_quoting_text(text)))
+
+
+def _word_count(text: str) -> int:
+    words = sum(1 for word in _WORD_BREAK.split(text) if word)
+    return words + len(_UNSPACED_LETTER.findall(text))
+
+
+def _redacted_text(text: str) -> str:
+    return f"[REDACTED:free_text len={len(text)}]"
+
+
+def _redact_traceback(text: str, message: Callable[[str], str] | None = None) -> str:
+    """Traceback text without its messages: headers, frames, source lines and class names stay.
+
+    An exception's message can have any number of lines, so after the line with the class name
+    everything is redacted until the next header, link sentence or group rule. ``message`` says
+    what the first line of a message becomes (default: ``[REDACTED]``).
+    """
+    lines: list[str] = []
+    # "start": no header or rule seen yet, or text that a SyntaxError quotes; "frames": a frame or
+    # the exception follows; "source": the line after a frame; "message": inside a message.
+    state, prefix = "start", ""
+    # format_stack() text has no header, so its first line may be a frame.
+    first = True
+    for raw in text.split("\n"):
+        if state != "source" or not raw.startswith(prefix):
+            match = _GROUP_PREFIX.match(raw)
+            prefix = match.group() if match else ""
+        line = raw[len(prefix) :]
+        if _GROUP_RULE.fullmatch(raw):
+            state, prefix, line = "frames", "", raw
+        elif _TRACEBACK_HEADER.fullmatch(line):
+            state = "frames"
+        elif _TRACEBACK_LINK.fullmatch(line):
+            state = "message"
+        elif not line.strip():
+            pass
+        elif (first or state in ("frames", "source")) and (frame := _FRAME.fullmatch(line)):
+            state = "source" if frame[1] else "start"
+        elif state == "source" and _SOURCE.fullmatch(line):
+            state = "frames"
+        elif state == "frames" and _MARKER.fullmatch(line):
+            pass
+        elif state in ("frames", "source") and _REPEATED.fullmatch(line):
+            pass
+        else:
+            named = _EXCEPTION_LINE.fullmatch(line) if state != "message" else None
+            if named and (state != "start" or _EXCEPTION_NAME.fullmatch(named[1])):
+                state = "message"
+                if named[2] is not None:
+                    shown = message(named[2].strip()) if message else _REDACTED
+                    line = f"{named[1]}: {shown}"
+            else:
+                if state != "start" and not line.startswith(" ") and line != _REDACTED:
+                    # A class name that is not known as one: the lines after it are its message.
+                    # What an earlier pass left in place of a line says nothing about the next one.
+                    state = "message"
+                elif state == "source":
+                    state = "frames"
+                line = _REDACTED
+        first = first and not line.strip()
+        line = prefix + line
+        # A long message is one line, not thousands.
+        repeats = bool(lines) and lines[-1] == line
+        if not (repeats and (line.endswith(_REDACTED) or not line.strip(" |"))):
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def _free_name(name: str, taken: Mapping[str, Any], next_suffix: dict[str, int]) -> str:
+    """``name``, or ``name#2``, ``name#3``... if it is taken. The count goes on from the last one:
+    starting again for every masked key of a large mapping takes seconds."""
+    if name not in taken:
+        return name
+    suffix = next_suffix.get(name, 2)
+    while f"{name}#{suffix}" in taken:
+        suffix += 1
+    next_suffix[name] = suffix + 1
+    return f"{name}#{suffix}"
+
+
+class _UnrenderableError(Exception):
+    """A value whose own code failed while it was read."""
+
+
+def _read(render: Callable[[], Any]) -> Any:
+    """What ``render`` returns. Its exception can quote the value, so it is not passed on."""
+    try:
+        return render()
+    except Exception:
+        raise _UnrenderableError from None
+
+
+class _Rule(Enum):
+    """What happens to a string, by the key that holds it."""
+
+    REDACT = "redact"  # never shown
+    SENSITIVE = "sensitive"  # contact data: masked
+    SENSITIVE_PART = "sensitive_part"  # inside a container of contact data: short numbers too
+    TRACEBACK = "traceback"
+    FREE_TEXT = "free_text"  # codes only; a container is replaced
+    LOCATION = "location"  # as FREE_TEXT, and a path stays
+    TEXT = "text"  # codes only; a container keeps its structure
+    ERROR = "error"
+    SAFE = "safe"
+    OTHER = "other"
+
+
+_CONTACT_RULES = (_Rule.SENSITIVE, _Rule.SENSITIVE_PART)
+
+
+def _key_rule(key: str) -> _Rule:
+    tokens = _key_tokens(key)
+    name = "_".join(tokens)
+    if name in SAFE_KEYS:
+        return _Rule.SAFE
+    if name in ALWAYS_REDACT_KEYS or name.endswith(_ALWAYS_REDACT_ENDINGS):
+        return _Rule.REDACT
+    if name in TRACEBACK_KEYS:
+        return _Rule.TRACEBACK
+    if name in (_ERROR_LIST_KEY, _DETAIL_KEY):
+        return _Rule.TEXT
+    if name == _LOCATION_KEY:
+        return _Rule.LOCATION
+    if name in FREE_TEXT_KEYS:
+        return _Rule.FREE_TEXT
+    if name in ERROR_KEYS:
+        return _Rule.ERROR
+    return _Rule.SENSITIVE if _is_sensitive_name(tokens) else _Rule.OTHER
+
+
+class LogEventSanitizer:
+    """Apply the log policy to one event: a rule per key, then the PHI patterns.
+
+    It returns a new dict that holds JSON-friendly data and is safe to sanitize again: a second
+    pass changes nothing. ``sanitizer`` brings the patterns and the masking settings.
+    """
+
+    def __init__(self, sanitizer: PHISanitizer) -> None:
+        self.source = sanitizer
+        # One class, never alternatives that can match the same text: that would be exponential.
+        run = rf"[*{re.escape(sanitizer._detector._settings.mask_character)}]+"
+        # What the masking of this module leaves behind, e.g. "******5309" or "j***@example.com".
+        self._masked = re.compile(
+            rf"{run}\d{{0,4}}|(?:{run}-){{2}}\d{{4}}|\S{run}(?:\S|(?:@|%40)[A-Za-z0-9.\-]{{1,253}})"
+        )
+
+    def sanitize_event(self, event_dict: Mapping[Any, Any]) -> dict[str, Any]:
+        """The event with every value reduced to what its key allows."""
+        event = event_dict.get("event")
+        fixed_reason = isinstance(event, str) and event in _FIXED_REASON_EVENTS
+        return self._mapping(event_dict, 0, strict=False, fixed_reason=fixed_reason)
+
+    def _mapping(
+        self,
+        mapping: Mapping[Any, Any],
+        depth: int,
+        *,
+        strict: bool,
+        contact: bool = False,
+        fixed_reason: bool = False,
+    ) -> dict[str, Any]:
+        items = _read(lambda: list(mapping.items()))
+        names = {key for key, _ in items if isinstance(key, str)}
+        # An errors() dict, logged as it is or spread into the event: "loc" can be a sender's key.
+        error_dict = names >= _ERROR_DICT_KEYS and not names.isdisjoint(_ERROR_DICT_TEXT)
+        result: dict[str, Any] = {}
+        next_suffix: dict[str, int] = {}
+        for raw_key, value in items:
+            key = self._key(raw_key)
+            if contact and not _FIELD_KEY.fullmatch(key):
+                key = _MASKED_KEY
+            rule = _key_rule(key)
+            if error_dict and (key == "loc" or key in _ERROR_DICT_TEXT):
+                rule = _Rule.REDACT
+            elif contact:
+                # "line1" or "home" says nothing by itself: what holds it is contact data.
+                rule = rule if rule is _Rule.REDACT else _Rule.SENSITIVE_PART
+            elif key == "reason" and fixed_reason:
+                rule = _Rule.SAFE
+            elif strict and rule in (_Rule.SAFE, _Rule.ERROR, _Rule.OTHER):
+                rule = _Rule.TEXT
+            elif depth and rule is _Rule.SAFE:
+                # Only the event's own fields are known to be written by code.
+                rule = _Rule.OTHER
+            name = _free_name(key, result, next_suffix)
+            below = strict or key == _DETAIL_KEY
+            try:
+                result[name] = self._value(value, rule, depth + 1, strict=below)
+            except _UnrenderableError:
+                result[name] = "[REDACTED:unrenderable]"
+        return result
+
+    def _key(self, key: Any) -> str:
+        """A key as text; text that is no identifier becomes ``[key]``."""
+        try:
+            text = _read(lambda: str(key))
+        except _UnrenderableError:
+            return _MASKED_KEY
+        if _PLAIN_KEY.fullmatch(text):
+            return text
+        if _word_count(text) >= PROSE_MIN_WORDS or _QUOTATION.search(text):
+            return _MASKED_KEY
+        return text if self.source.sanitize_string(text) == text else _MASKED_KEY
+
+    def _value(self, value: Any, rule: _Rule, depth: int, *, strict: bool) -> Any:
+        if value is None or isinstance(value, bool):
+            return value
+        if rule is _Rule.REDACT:
+            return _REDACTED
+        if isinstance(value, Enum):
+            if rule not in _CONTACT_RULES:
+                return value
+            value = value.value
+        if isinstance(value, str):
+            return self._string(value, rule)
+        if isinstance(value, int | float | Decimal | datetime | date | time | UUID):
+            return self._scalar(value, rule)
+        if isinstance(value, BaseException):
+            return f"{type(value).__name__}: {_REDACTED}"
+        if isinstance(value, bytes | bytearray | memoryview):
+            return f"[REDACTED:bytes len={len(value)}]"
+        if isinstance(value, BaseModel):
+            hidden = {n for n, field in type(value).model_fields.items() if not field.repr}
+            model = value
+            value = _read(lambda: model.model_dump(mode="json", exclude=hidden, warnings=False))
+        if isinstance(value, Mapping | list | tuple | set | frozenset):
+            is_mapping = isinstance(value, Mapping)
+            replaced = rule in (_Rule.FREE_TEXT, _Rule.LOCATION)
+            # A mapping is no traceback, and its own keys do not say that it quotes a message.
+            if replaced or (is_mapping and rule is _Rule.TRACEBACK):
+                kind = "dict" if is_mapping else type(value).__name__.lower()
+                return f"[REDACTED:{kind[:64]} items={len(value)}]"
+            if depth > MAX_DEPTH:
+                return "[REDACTED:depth]"
+            contact = rule in _CONTACT_RULES
+            if is_mapping:
+                return self._mapping(value, depth, strict=strict, contact=contact)
+            if contact:
+                rule = _Rule.SENSITIVE_PART
+            return [self._value(item, rule, depth + 1, strict=strict) for item in value]
+        return self._string(_read(lambda: str(value)), rule)
+
+    def _scalar(self, value: Any, rule: _Rule) -> Any:
+        """Numbers, dates and ids stay, unless the key says that they are a phone or a birthday."""
+        if rule in _CONTACT_RULES and not isinstance(value, UUID):
+            text = str(value)
+            # A single short number can be a count ("email_count"); a part of a whole is not.
+            part = rule is _Rule.SENSITIVE_PART
+            if part or isinstance(value, date) or sum(map(str.isdigit, text)) >= 7:
+                return self._string(text, rule)
+        return value
+
+    def _string(self, text: str, rule: _Rule) -> str:
+        if _WHOLE_UUID.fullmatch(text):
+            return text
+        if rule is _Rule.TRACEBACK:
+            if text.startswith("[REDACTED") and _PLACEHOLDER.fullmatch(text):
+                return text
+            return self._mask(_redact_traceback(text))
+        if rule in _CONTACT_RULES:
+            return self._sensitive(text)
+        if rule is _Rule.SAFE:
+            return self._mask(self._safe(text))
+        if _PLACEHOLDER.fullmatch(text):
+            return text
+        if rule is _Rule.ERROR:
+            masked = self._mask(_error_text(text))
+            if len(masked) > _ERROR_TEXT_LIMIT:
+                # Masked again: the cut can leave a number that reads like another pattern.
+                masked = self._mask(masked[:_ERROR_TEXT_LIMIT])[:_ERROR_TEXT_LIMIT]
+            return masked
+        if rule is _Rule.OTHER:
+            masked = self._mask(_redact_quoted(_cut_quoting_text(text)))
+            is_prose = _word_count(masked) >= PROSE_MIN_WORDS and not _PLACEHOLDER.fullmatch(masked)
+            return _redacted_text(text) if is_prose else masked
+        return self._free_text(text, path=rule is _Rule.LOCATION)
+
+    def _free_text(self, text: str, *, path: bool) -> str:
+        """A code, a masked value or a validation error's title; anything else only as its length."""
+        title = _cut_quoting_text(text)
+        if _PLACEHOLDER.fullmatch(title):
+            return title
+        if len(text) <= _SHORT_TEXT:
+            masked = self._mask(text)
+            if not masked or _CODE_LIKE.fullmatch(masked) or self._masked.fullmatch(masked):
+                return masked
+            if path and _PATH_LIKE.fullmatch(masked):
+                return masked
+        return _redacted_text(text)
+
+    def _safe(self, text: str) -> str:
+        """Text written by code: only a quoted row, an input or an exception's message leaves it."""
+        header = _TRACEBACK_IN_TEXT.search(text)
+        if header is None:
+            return _cut_quoting_text(text)
+        start = text.rfind("\n", 0, header.start()) + 1
+        if text[start : header.start()].strip(" +|"):
+            start = header.start()
+        before = _cut_quoting_text(text[:start])
+        if before != text[:start]:
+            before += "\n"  # the cut took the line break with it
+        # An event can be a whole traceback (Starlette's lifespan failure).
+        return before + _redact_traceback(text[start:], _error_text)
+
+    def _sensitive(self, text: str) -> str:
+        """Contact data: the pattern's mask if a pattern covers all of it, else first and last."""
+        parts = [part for part in _LIST_BREAK.split(text) if re.search(r"\w|\*", part)]
+        if _PLACEHOLDER.fullmatch(text) or all(map(self._masked.fullmatch, parts)):
+            return text
+        found = self.source._detector.detect(text)
+        if found.contains_phi:
+            rest, end = [], 0
+            for match in found.matches:
+                rest.append(text[end : match.start_pos])
+                end = match.end_pos
+            covered = not re.search(r"\w", "".join((*rest, text[end:])))
+            # A one-letter address ("x@example.com") has nothing that the pattern's mask hides.
+            if covered and found.masked_text != text:
+                return found.masked_text
+        return self.source._mask_sensitive_value(text)
+
+    def _mask(self, text: str) -> str:
+        return self.source.sanitize_string(text)
 
 
 def create_phi_detector(settings: PHISettings | None = None) -> PHIDetector:
@@ -810,11 +1338,11 @@ def mask_phi(text: str) -> str:
 
 
 _structlog_sanitizer: PHISanitizer | None = None
+# The policy for log events, built from _structlog_sanitizer (tests replace that object).
+_event_sanitizer: LogEventSanitizer | None = None
 # Masks events logged while another event is being sanitized. Its detector never logs, so it
 # cannot start another round of the chain (MVP-180).
-_nested_sanitizer: PHISanitizer | None = None
-# The _structlog_sanitizer that _nested_sanitizer was copied from.
-_nested_source: PHISanitizer | None = None
+_nested_sanitizer: LogEventSanitizer | None = None
 
 
 def _quiet_copy(sanitizer: PHISanitizer) -> PHISanitizer:
@@ -824,17 +1352,31 @@ def _quiet_copy(sanitizer: PHISanitizer) -> PHISanitizer:
     return PHISanitizer(PHIDetector(settings, detector._patterns))
 
 
+def _sanitize_or_drop(sanitizer: LogEventSanitizer, event_dict: Mapping[Any, Any]) -> dict[str, Any]:
+    """The sanitized event, or a fixed line when that fails: never an exception, never raw text."""
+    try:
+        return sanitizer.sanitize_event(event_dict)
+    except Exception as exc:
+        event = event_dict.get("event")
+        shown = isinstance(event, str) and _PLAIN_EVENT.fullmatch(event) is not None
+        return {"event": event if shown else "log_event", "sanitizer_error": type(exc).__name__}
+
+
 def phi_sanitizer_processor(
     logger_: Any, method_name: str, event_dict: dict[str, Any]
 ) -> dict[str, Any]:
-    """Structlog processor that sanitizes PHI from log event dicts.
+    """Structlog processor that applies the log policy (``LogEventSanitizer``) to an event.
 
-    Add to the structlog processor chain before the renderer:
+    Add to the structlog processor chain after ``format_exc_info`` and before the renderer:
         processors=[
             ...,
             phi_sanitizer_processor,
             structlog.processors.JSONRenderer(),
         ]
+
+    Sanitizing an event never raises (MVP-315): an internal error gives the event's name, if it
+    reads like one, and the error's type. Building the sanitizer does raise on invalid ``PHI_*``
+    settings, so that a service does not start with them.
 
     Re-entry guard (MVP-180). Lines can be logged while an event is being sanitized: the
     stdlib DEBUG ``phi_detected`` counter, but also GC finalizers, ``__del__`` methods,
@@ -843,22 +1385,23 @@ def phi_sanitizer_processor(
     That sanitizer's detector never logs, so the chain never recurses and nothing is emitted
     unmasked.
     """
-    global _structlog_sanitizer, _nested_sanitizer, _nested_source
+    global _structlog_sanitizer, _event_sanitizer, _nested_sanitizer
     if _phi_sanitizing.get():
         nested = _nested_sanitizer
         if nested is None:
-            nested = _nested_sanitizer = PHISanitizer(
-                PHIDetector(PHISettings(log_detections=False))
+            nested = _nested_sanitizer = LogEventSanitizer(
+                PHISanitizer(PHIDetector(PHISettings(log_detections=False)))
             )
-        return nested.sanitize_dict(event_dict)
+        return _sanitize_or_drop(nested, event_dict)
     if _structlog_sanitizer is None:
         _structlog_sanitizer = PHISanitizer()
-    sanitizer = _structlog_sanitizer
-    if _nested_source is not sanitizer:
+    source, sanitizer = _structlog_sanitizer, _event_sanitizer
+    if sanitizer is None or sanitizer.source is not source:
         # Built here, outside the guard, so a nested call (a finalizer, say) never has to.
-        _nested_sanitizer, _nested_source = _quiet_copy(sanitizer), sanitizer
+        _nested_sanitizer = LogEventSanitizer(_quiet_copy(source))
+        sanitizer = _event_sanitizer = LogEventSanitizer(source)
     token = _phi_sanitizing.set(True)
     try:
-        return sanitizer.sanitize_dict(event_dict)
+        return _sanitize_or_drop(sanitizer, event_dict)
     finally:
         _phi_sanitizing.reset(token)

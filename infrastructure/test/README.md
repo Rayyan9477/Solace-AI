@@ -15,3 +15,21 @@ Standard-library LLM test double. Build context: `infrastructure/test/fake-llm`.
 - `FAKE_LLM_TIMEOUT_SECONDS` (default 65) controls the `timeout` mode sleep.
 
 Dev-profile stacks reach the Converse route with `LLM_PROVIDER=bedrock` and `BEDROCK_ENDPOINT_URL=http://fake-llm:8080`.
+
+## stub-oidc
+
+Stand-in for Google sign-in (OpenID Connect). Build context: repository root. Port 8090, internal to the stack:
+`/__control/identity` has no authentication, so no port is published.
+
+- `POST /__control/identity {sub, email, email_verified}`: who the next `/authorize` signs in (none at start).
+- `GET /authorize`: 302 to `redirect_uri` with `code` and `state`; PKCE S256 and `nonce` are optional. 400, never a
+  redirect, for an unregistered `redirect_uri` (exact match) or a `scope` without `openid` or with a scope other than
+  `openid`, `email` and `profile`.
+- `POST /token` (`authorization_code`, `client_secret` in the form): an RS256 `id_token`, with `email` and
+  `email_verified` only when the scope had `email`. Codes are single use and live 60 seconds; `redirect_uri` and the
+  PKCE verifier are checked.
+- `GET /jwks`, `GET /.well-known/openid-configuration`. The signing key is new at every start.
+- Settings, all required: `STUB_OIDC_ISSUER`, `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET(_FILE)`,
+  `STUB_OIDC_REDIRECT_URIS` (the registered callbacks, separated by spaces).
+
+user-service ignores the `GOOGLE_OAUTH_*_URL` variables until WS-08.9, so a full sign-in does not run yet.

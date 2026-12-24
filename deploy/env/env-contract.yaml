@@ -2,13 +2,19 @@
 #
 # One row per container variable and service set. Fields (deploy/env/registry.py validates them):
 #   name                the variable the container sees
-#   source              the env-file / secrets-store key it is interpolated from; null = compose literal
+#   source              the env-file / secrets-store key it is interpolated from; null = compose literal. For a
+#                       secret also its file: the container gets NAME_FILE=/run/secrets/<source>, never the value
+#   derive              only for a secret built from another one: the template, e.g. redis://:{REDIS_PASSWORD}@...
 #   services            compose services that receive it
 #   profiles            dev (docker-compose.yml) and/or strict (+ docker-compose.prod.yml); default both;
 #                       [] = registered, but neither compose profile may set it (test overlay or dev shell only)
-#   secret              never committed; .env.example writes it blank; strict values are generated in tests
+#   secret              never committed but for the public dev defaults; .env.example writes it blank. Strict reads
+#                       it only from the file <source> in SOLACE_SECRETS_DIR, dev from its env value or dev_default
 #   format              text|int|bool|url|email|hostport|csv|json|urlsafe24|urlsafe48|hex64|fernet|bcrypt|pem
-#   required_in_strict  the strict overlay uses ${SOURCE:?...}, so a strict render fails while it is unset
+#   required_in_strict  the strict overlay uses ${SOURCE:?...}, so a strict render fails while it is unset; a secret
+#                       file must exist (compose cannot start on a missing one) and hold a value (the container that reads
+#                       it refuses an empty one: the config strict-require-secrets of docker-compose.prod.yml, or its
+#                       own start command)
 #   dev_default         the committed dev fallback (or the literal); null = empty unless supplied
 #   strict_default      the strict value when the source is unset; null + required = ${SOURCE:?...}
 #   example             placeholder for operator-supplied non-secrets (never for a secret)
@@ -162,8 +168,16 @@ variables:
     secret: true
     format: urlsafe48
     required_in_strict: true
+    dev_default: dev-only-insecure-audit-chain-hmac-key
     group: phi-audit
-    notes: audit chain HMAC key (P1-8).
+    notes: audit chain HMAC key (P1-8), at least 32 bytes. The public dev default is refused in strict.
+  - name: AUDIT_HMAC_RETIRED_KEYS_JSON
+    source: AUDIT_HMAC_RETIRED_KEYS_JSON
+    services: *app
+    secret: true
+    format: json
+    group: phi-audit
+    notes: JSON array of retired AUDIT_HMAC_KEY values, verify-only (WS-09.11); empty means none. In a rotation every service gets the new key and this list in the same rollout.
   - {name: FERNET_TOKEN_KEY, source: FERNET_TOKEN_KEY, services: [user-service], secret: true, format: fernet, required_in_strict: true, dev_default: 8kTaL3nRf9xQpZmVwYdE7gHjKbNcSuW2A5iO0tP4rXs=, group: phi-audit, notes: user-service token encryption key until PHI codec adoption}
   - {name: FERNET_FIELD_KEY, source: FERNET_FIELD_KEY, services: [user-service], secret: true, format: fernet, required_in_strict: true, dev_default: 3mBvN7xRtYfW0pLqKjH8dS5gC2eA9iZuO6wTrXnMaQs=, group: phi-audit, notes: user-service field encryption key until PHI codec adoption}
   - name: USER_SERVICE_FIELD_ENCRYPTION_KEY
@@ -222,10 +236,11 @@ variables:
     group: database
     notes: solace_migrator's password (the migrate job only); init-db creates the role with it. URL-safe, because DATABASE_URL carries it.
   - name: DATABASE_URL
-    source: POSTGRES_MIGRATOR_PASSWORD
+    source: DATABASE_URL
+    derive: postgresql+asyncpg://solace_migrator:{POSTGRES_MIGRATOR_PASSWORD}@postgres:5432/solace
     services: [migrate]
     secret: true
-    format: urlsafe24
+    format: url
     required_in_strict: true
     dev_default: postgresql+asyncpg://solace_migrator:solace_migrator_dev_only@postgres:5432/solace
     group: database
@@ -234,11 +249,12 @@ variables:
   - name: SOLACE_SECRETS_DIR
     source: SOLACE_SECRETS_DIR
     services: [compose]
-    profiles: [strict]
     required_in_strict: true
-    example: /run/solace/secrets
+    dev_default: ""
+    example: /run/secrets/staging
     group: database
-    notes: "host directory holding one file per secret, mounted per service under /run/secrets/; W0 holds the Postgres TLS files from python -m scripts.db.gen_certs --out DIR --san postgres (postgres-ca.crt, server.crt, server.key). Compose interpolation only."
+    notes: "host directory holding one file per secret, mounted per service under /run/secrets/, plus the Postgres TLS files from python -m scripts.db.gen_certs --out DIR --san postgres (postgres-ca.crt, server.crt, server.key). Strict reads every secret there, for example /run/secrets/staging, which python -m deploy.render_secrets writes. Dev uses it only with docker-compose.secrets.yml and python -m deploy.env.generate_dev_env; blank in dev: ./.secrets/dev. Compose interpolation only."
+  - {name: SOLACE_SECRETS_GID, source: SOLACE_SECRETS_GID, services: [compose], format: int, dev_default: "1000", strict_default: "1000", group: database, notes: "group that may read the secret files; every container that mounts one joins it (group_add). Compose interpolation only."}
 
   # --- redis (IF-02 Redis block; MVP-118: requirepass always on, one REDIS_PASSWORD source) -------
   - name: REDIS_PASSWORD
@@ -251,14 +267,15 @@ variables:
     group: redis
     notes: the Redis server's requirepass and every client's password (one source, so a rotation reaches them all). URL-safe, because REDIS_URL carries it.
   - name: REDIS_URL
-    source: REDIS_PASSWORD
+    source: REDIS_URL
+    derive: redis://:{REDIS_PASSWORD}@redis:6379/0
     services: *app
     secret: true
-    format: urlsafe24
+    format: url
     required_in_strict: true
     dev_default: redis://:solace_redis_dev_only@redis:6379/0
     group: redis
-    notes: "redis://:REDIS_PASSWORD@redis:6379/0; the runtime has no localhost fallback."
+    notes: the runtime has no localhost fallback.
 
   # --- kafka (IF-02) --------------------------------------------------------------------------------
   - {name: KAFKA_BOOTSTRAP_SERVERS, services: *app, format: hostport, dev_default: "kafka:9092", strict_default: "kafka:9092", group: kafka}
@@ -311,6 +328,7 @@ variables:
     example: https://app.solace.example.invalid
     group: accounts
     notes: base of verification and set-password links; never localhost in strict.
+  - {name: USER_SERVICE_CONSENT_DOCUMENT_VERSION, services: [user-service], dev_default: "1.0", strict_default: "1.0", group: accounts, notes: "version of the legal documents that chat needs consent to (D-23). Raising it asks every user again"}
 
   # --- LLM (the five LLM services, existing LLM_ prefix; D-04) -------------------------------
   # Strict traffic goes only to Bedrock, with the host's instance role (never static AWS keys:
@@ -565,7 +583,7 @@ variables:
     example: "smtp.ops-mail.example.invalid:587"
     group: alerting
     notes: "SMTP relay as host:port; use another provider than EMAIL_SMTP_HOST, so an outage of the crisis relay can still be reported."
-  - {name: ALERTMANAGER_SMTP_USERNAME, source: ALERTMANAGER_SMTP_USERNAME, services: [alertmanager], group: alerting, notes: SMTP login of the alert relay}
+  - {name: ALERTMANAGER_SMTP_USERNAME, source: ALERTMANAGER_SMTP_USERNAME, services: [alertmanager], group: alerting, notes: "SMTP login of the alert relay; empty means no login. Set it only together with the password: strict reads that only from the file ALERTMANAGER_SMTP_PASSWORD in SOLACE_SECRETS_DIR"}
   - {name: ALERTMANAGER_SMTP_PASSWORD, source: ALERTMANAGER_SMTP_PASSWORD, services: [alertmanager], secret: true, format: urlsafe24, group: alerting, notes: SMTP password of the alert relay}
   - {name: ALERTMANAGER_SMTP_REQUIRE_TLS, source: ALERTMANAGER_SMTP_REQUIRE_TLS, services: [alertmanager], format: bool, dev_default: "true", strict_default: "true", group: alerting, notes: false only for a local sink without TLS}
 
@@ -598,7 +616,7 @@ variables:
     required_in_strict: true
     dev_default: "$2a$14$/Jn6FNBQkYv/3QutdDyzjeg3AhRwCVGXSzsk.okBdnbT06rOAApZ6"
     group: edge
-    notes: "bcrypt hash for the ops dashboards (caddy hash-password). Write it single-quoted in the env file (BASIC_AUTH_HASH='$2a$14$...'), because unquoted every $ starts an interpolation and the hash arrives mangled (MVP-117). The dev default is the hash of a discarded random password."
+    notes: "bcrypt hash for the ops dashboards (caddy hash-password). In a dev env file put it in single quotes ('$2a$14$...'), because unquoted every $ starts an interpolation and the hash arrives mangled (MVP-117); the strict file holds the bare hash. The dev default is the hash of a discarded random password."
   - {name: CADDY_API_SITE, source: DOMAIN, services: [caddy], required_in_strict: true, dev_default: "http://api.localhost:8088", group: edge, notes: "the orchestrator site address. Strict: always api.<DOMAIN> (a plain host, so automatic HTTPS applies; the env file cannot change it). Dev: CADDY_API_SITE, default http://api.localhost:8088"}
   - {name: CADDY_AUTH_SITE, source: DOMAIN, services: [caddy], required_in_strict: true, dev_default: "http://auth.localhost:8088", group: edge, notes: "the user-service site address. Strict: always auth.<DOMAIN>. Dev: CADDY_AUTH_SITE, default http://auth.localhost:8088"}
   - {name: CADDY_API_SITE, source: CADDY_API_SITE, services: [compose], profiles: [dev], dev_default: "http://api.localhost:8088", group: edge, notes: "dev and test only: Caddy's orchestrator site address (an explicit http:// address); strict ignores it and uses api.<DOMAIN>"}
@@ -628,7 +646,7 @@ variables:
     format: urlsafe24
     required_in_strict: true
     group: observability
-    notes: the Grafana admin password; no committed default, and the strict render fails without it.
+    notes: the Grafana admin password; no committed default, and strict Grafana does not start without it.
   - {name: GF_USERS_ALLOW_SIGN_UP, services: [grafana], format: bool, dev_default: "false", strict_default: "false", group: observability}
 
   # --- service ports and peers (compose literals) ---------------------------------------------
@@ -657,7 +675,7 @@ variables:
   - {name: CLINICIAN_REGISTRY_USER_SERVICE_URL, services: [safety-service], format: url, dev_default: "http://user-service:8001", strict_default: "http://user-service:8001", group: legacy}
   - {name: NOTIFICATION_USER_SERVICE_URL, services: [notification-service], format: url, dev_default: "http://user-service:8001", strict_default: "http://user-service:8001", group: legacy}
   - {name: THERAPY_CONTEXT_MEMORY_SERVICE_URL, services: [therapy-service], format: url, dev_default: "http://memory-service:8005", strict_default: "http://memory-service:8005", group: legacy}
-  - {name: USER_SERVICE_THERAPY_SERVICE_URL, services: [user-service], format: url, dev_default: "http://therapy-service:8006", strict_default: "http://therapy-service:8006", group: legacy}
+  - {name: USER_SERVICE_THERAPY_SERVICE_URL, services: [user-service], format: url, dev_default: "http://therapy-service:8006", strict_default: "http://therapy-service:8006", group: legacy, retired: true}
   - {name: USER_SERVICE_NOTIFICATION_SERVICE_URL, services: [user-service], format: url, dev_default: "http://notification-service:8003", strict_default: "http://notification-service:8003", group: legacy}
   - {name: ORCHESTRATOR_SAFETY_AGENT_SERVICE_URL, services: [orchestrator-service], format: url, dev_default: "http://safety-service:8002", strict_default: "http://safety-service:8002", group: legacy}
   - {name: ORCHESTRATOR_THERAPY_AGENT_SERVICE_URL, services: [orchestrator-service], format: url, dev_default: "http://therapy-service:8006", strict_default: "http://therapy-service:8006", group: legacy}
@@ -665,8 +683,8 @@ variables:
   - {name: ORCHESTRATOR_PERSONALITY_AGENT_SERVICE_URL, services: [orchestrator-service], format: url, dev_default: "http://personality-service:8007", strict_default: "http://personality-service:8007", group: legacy}
   - {name: ORCHESTRATOR_ASSESSMENT_AGENT_SERVICE_URL, services: [orchestrator-service], format: url, dev_default: "http://diagnosis-service:8004", strict_default: "http://diagnosis-service:8004", group: legacy, notes: the assessment agent calls diagnosis-service}
   - {name: SERVICE_TREATMENT_SERVICE_URL, services: [orchestrator-service], format: url, dev_default: "http://therapy-service:8006", strict_default: "http://therapy-service:8006", group: legacy, notes: the orchestrator's treatment client calls therapy-service}
-  - {name: SAFETY_REPO_POSTGRES_DSN, source: POSTGRES_PASSWORD, services: [safety-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: "postgresql+asyncpg://solace_app:solace_app_dev_only@postgres:5432/solace", group: legacy, notes: solace_app's DSN built from POSTGRES_PASSWORD}
-  - {name: SAFETY_REPO_REDIS_URL, source: REDIS_PASSWORD, services: [safety-service], secret: true, format: urlsafe24, required_in_strict: true, dev_default: "redis://:solace_redis_dev_only@redis:6379/0", group: legacy, notes: equals REDIS_URL}
+  - {name: SAFETY_REPO_POSTGRES_DSN, source: SAFETY_REPO_POSTGRES_DSN, derive: "postgresql+asyncpg://solace_app:{POSTGRES_PASSWORD}@postgres:5432/solace", services: [safety-service], secret: true, format: url, required_in_strict: true, dev_default: "postgresql+asyncpg://solace_app:solace_app_dev_only@postgres:5432/solace", group: legacy, notes: solace_app's DSN built from POSTGRES_PASSWORD}
+  - {name: SAFETY_REPO_REDIS_URL, source: REDIS_URL, derive: "redis://:{REDIS_PASSWORD}@redis:6379/0", services: [safety-service], secret: true, format: url, required_in_strict: true, dev_default: "redis://:solace_redis_dev_only@redis:6379/0", group: legacy, notes: equals REDIS_URL}
   - {name: SAFETY_KAFKA_ENABLED, services: [safety-service], format: bool, dev_default: "true", strict_default: "true", group: legacy}
   - {name: SAFETY_KAFKA_BOOTSTRAP_SERVERS, services: [safety-service], format: hostport, dev_default: "kafka:9092", strict_default: "kafka:9092", group: legacy}
   - {name: SAFETY_EVENTS_KAFKA_BOOTSTRAP_SERVERS, services: [safety-service], format: hostport, dev_default: "kafka:9092", strict_default: "kafka:9092", group: legacy}

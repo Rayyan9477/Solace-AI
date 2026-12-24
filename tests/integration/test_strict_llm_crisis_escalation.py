@@ -110,6 +110,12 @@ class _RecordingPlane:
     def __init__(self) -> None:
         self.events: list[Any] = []
 
+    def subscribe(self, *args: Any, **kwargs: Any) -> None:
+        """The erasure consumer (WS-12.12); no user is deleted here."""
+
+    def long_running_tasks(self) -> dict[str, Any]:
+        return {}
+
     async def publish(self, event: Any, *, conn: Any = None) -> Any:
         self.events.append(event)
         return event.metadata.event_id

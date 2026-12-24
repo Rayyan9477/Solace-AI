@@ -14,18 +14,21 @@ import asyncpg
 import pytest
 import pytest_asyncio
 
-from services.safety_service.src.domain.escalation import EscalationRecord, PostgresEscalationRepository
-from services.safety_service.src.infrastructure.gdpr import erase_user_data
+from services.safety_service.src.domain.escalation import (
+    EscalationRecord,
+    PostgresEscalationRepository,
+)
+from services.safety_service.src.infrastructure.gdpr import (
+    SafetyClinicalTablesEraser,
+    build_user_data_erasure,
+)
 from services.safety_service.src.infrastructure.repository import (
     PostgresSafetyAssessmentRepository,
     PostgresSafetyPlanRepository,
 )
-from services.safety_service.tests.fixtures import (
-    InMemorySafetyIncidentRepository,
-    InMemoryUserRiskProfileRepository,
-)
 from solace_common.request_context import acting_as_user
 from solace_infrastructure.database.connection_manager import ConnectionPoolManager
+from solace_security.phi_codec import crisis_pseudonym, reset_phi_codec
 
 pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
 
@@ -179,24 +182,31 @@ async def test_mvp_041_delete_user_data_removes_the_owners_rows_for_any_caller(
     assert await _owner_rows(pg_migrated, table, users.b) == 1
 
 
-async def test_mvp_041_erase_user_data_leaves_no_crisis_row_behind(users, pg_migrated) -> None:
-    """The incident and risk profile tables exist in no migration, so those two stores are the in-memory ones."""
+async def test_mvp_041_the_erasure_leaves_no_row_of_the_user_behind(users, pg_migrated, monkeypatch) -> None:
+    """The escalation is kept under the pseudonym (D-24, WS-12.12); the rows of the other tables are gone."""
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "ab" * 32)
+    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", "synthetic-search-salt-for-tests")
+    reset_phi_codec()
     for uid in users:
-        await _seed("safety_assessments", uid)
-        await _seed("safety_plans", uid)
+        for table in TABLES:
+            if table != "safety_assessments":  # the row of risk_factors brings its own
+                await _seed(table, uid)
     escalations = PostgresEscalationRepository(pg_migrated.app_pool)
     await escalations.save_escalation(EscalationRecord(user_id=users.a, crisis_level="CRITICAL", reason="synthetic"))
-    report = await erase_user_data(
-        users.a,
-        assessment_repo=PostgresSafetyAssessmentRepository(),
-        incident_repo=InMemorySafetyIncidentRepository(),
-        profile_repo=InMemoryUserRiskProfileRepository(),
-        plan_repo=PostgresSafetyPlanRepository(),
-        escalation_repo=escalations,
-    )
+
+    async def nothing(user_id: str) -> int:
+        return 0
+
+    erasure = build_user_data_erasure(
+        escalation_repo=escalations, clinical_tables=SafetyClinicalTablesEraser(), purge_in_memory=nothing)
+    with acting_as_user(users.a):
+        report = await erasure.erase(str(users.a))
     assert report.complete is True
-    assert (report.deleted["safety_assessments"], report.deleted["safety_plans"], report.deleted["escalations"]) == (1, 1, 1)
-    for table in ("safety_assessments", "safety_plans", "escalations"):
+    assert report.deleted == {"safety_in_memory_state": 0, "safety_assessments": 1, "safety_plans": 1,
+                              "safety_events": 1, "contraindication_checks": 1, "escalations": 1}
+    for table in (*TABLES, "escalations"):
         assert await _owner_rows(pg_migrated, table, users.a) == 0
-    for table in ("safety_assessments", "safety_plans"):
+    for table in TABLES:
         assert await _owner_rows(pg_migrated, table, users.b) == 1
+    assert await _owner_rows(pg_migrated, "escalations", crisis_pseudonym(users.a)) == 1
+    reset_phi_codec()

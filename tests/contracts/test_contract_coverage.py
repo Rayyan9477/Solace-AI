@@ -26,6 +26,11 @@ EXPECTED_REST_PAIRS = {
     ("orchestrator", "personality"), ("orchestrator", "memory"), ("therapy", "memory"),
     ("notification", "user"), ("client", "orchestrator"),
 }
+PHI_SERVICES = ("orchestrator", "safety", "therapy", "diagnosis", "memory", "personality", "notification")
+EXPECTED_ERASURE_CHAIN = {  # (producer, consumer, event type), IF-16 and D-24
+    link for service in PHI_SERVICES
+    for link in (("user", service, "user.deleted"), (service, "user", "user.erasure.completed"))
+}
 PROVIDER_SUITES = {
     "orchestrator": "services/orchestrator_service/tests",
     "safety": "services/safety_service/tests",
@@ -72,6 +77,14 @@ def _is_checked(provider: str, function: str, pair: str) -> bool:
     return any(_checks_pair(source, function, pair) for _, source in _test_files(provider))
 
 
+def _compares_the_stores(producer: str, pair: str) -> bool:
+    """True when a file that checks ``pair`` also has an ``==`` with ``<contract>.example["stores"]`` in it."""
+    return any(
+        isinstance(node, ast.Compare) and isinstance(node.ops[0], ast.Eq) and ".example['stores']" in ast.unparse(node)
+        for _, source in _test_files(producer) if _checks_pair(source, "verify_event_producer", pair)
+        for node in ast.walk(ast.parse(source)))
+
+
 def _contract(name: str) -> dict:
     return json.loads((CONTRACTS / name).read_text(encoding="utf-8"))
 
@@ -100,6 +113,33 @@ def test_event_contract_has_a_producer_verification(contract):
     with hop("producer_verification"):
         checked = _is_checked(producer, "verify_event_producer", f"{producer}__{consumer}")
         assert checked, f"no {producer} test verifies {producer}__{consumer}"
+        if contract.event_type == "user.erasure.completed":
+            compared = _compares_the_stores(producer, f"{producer}__{consumer}")
+            assert compared, f"the {producer} test of {producer}__{consumer} does not compare the store names"
+
+
+@pytest.mark.parametrize("line,expected", [
+    ('assert set(report.stores) == set(contract.example["stores"])', True),
+    ('assert contract.example["stores"].keys() == report.stores.keys()', True),
+    ('assert set(report.stores) <= set(contract.example["stores"])', False),
+    ('assert contract.example["stores"]', False),
+    ('# set(report.stores) == set(contract.example["stores"])', False),
+    ('assert report.service_name == contract.example["service_name"]', False),
+], ids=["sets", "keys", "subset", "no-comparison", "comment", "other-field"])
+def test_an_erasure_producer_check_must_compare_the_store_names(monkeypatch, line, expected):
+    """No rule names the stores, so ``verify_event_producer`` alone accepts a report that leaves one out."""
+    check = 'P = "a__user"\nverify_event_producer(contract, report)\n'
+    elsewhere = 'assert set(report.stores) == set(contract.example["stores"])'  # in a file that checks nothing
+    monkeypatch.setitem(globals(), "_test_files", lambda _: ((Path("a.py"), check + line), (Path("b.py"), elsewhere)))
+    assert _is_checked("a", "verify_event_producer", "a__user")
+    assert _compares_the_stores("a", "a__user") is expected
+
+
+def test_every_link_of_the_erasure_chain_has_a_contract_file():
+    """The producer check above is made from the files: a deleted file would take its case with it."""
+    found = {(c.producer.removesuffix("-service"), c.consumer.removesuffix("-service"), c.event_type)
+             for c in load_event_contracts(CONTRACTS / "events")}
+    assert EXPECTED_ERASURE_CHAIN - found == set()
 
 
 def test_every_rest_contract_directory_is_an_expected_pair():

@@ -15,7 +15,7 @@ The User Service manages user accounts, authentication, preferences, and consent
 │              Domain Layer (Core Business Logic)        │
 │  ├── Entities (User, UserPreferences)                  │
 │  ├── Value Objects (UserRole, EmailAddress, etc.)     │
-│  ├── Domain Services (ConsentService)                  │
+│  ├── Domain Services (UserService, consent policy)     │
 │  └── Domain Events                                     │
 └────────────────────────────────────────────────────────┘
                           ↓
@@ -33,7 +33,7 @@ The User Service manages user accounts, authentication, preferences, and consent
 #### Domain Layer
 - **Entities**: `User`, `UserPreferences` with business rules and invariants
 - **Value Objects**: `UserRole`, `AccountStatus`, `EmailAddress`, `ConsentType`, `ConsentRecord`
-- **Domain Services**: `ConsentService` for consent management
+- **Domain Services**: `UserService`; `evaluate_consent_status` decides whether a user gave every required consent
 - **Events**: Domain events for event-driven architecture
 - **Config**: Externalized configuration with environment variables
 
@@ -174,10 +174,14 @@ nobody could log in, and every address could register a second time.
 4. Status transitions follow strict lifecycle
 
 ### Consent
-1. Required consents: Terms of Service, Privacy Policy, Data Processing
+1. Required for chat, at the current document version: Terms of Service, Privacy Policy, Data Processing,
+   AI Companion Disclosure. Only the latest record of each counts. A grant of another version is refused with
+   `CONSENT_VERSION_MISMATCH`, and the message names the current version
 2. HIPAA consents require audit metadata (IP, user agent)
 3. Consent records are immutable (new record for changes)
-4. Users can revoke consent at any time
+4. Users can revoke consent at any time. Revoking a required one ends all their sessions; they can log in and consent
+   again
+5. An access token carries the state of its time of issue, so a client refreshes its token after a grant
 
 ## Installation
 
@@ -240,6 +244,10 @@ master_key = secrets.token_hex(32)
 search_salt = secrets.token_urlsafe(32)
 ```
 
+### Consent
+- `USER_SERVICE_CONSENT_DOCUMENT_VERSION`: Current version of the consent documents, `X.Y` or `X.Y.Z` (default: 1.0).
+  A new version asks every user again
+
 ### Kafka
 - `KAFKA_BOOTSTRAP_SERVERS`: Kafka servers (default: localhost:9092)
 - `KAFKA_TOPIC_USERS`: User events topic (default: solace.users)
@@ -257,8 +265,7 @@ The service publishes the following domain events:
 - `user.email_verified` - Email verified
 - `user.password_changed` - Password changed
 - `user.preferences_updated` - Preferences updated
-- `user.consent_granted` - Consent granted
-- `user.consent_revoked` - Consent revoked
+- `user.consent_changed` - Consent granted or revoked: type and action only
 - `user.login_successful` - Successful login
 - `user.login_failed` - Failed login attempt
 - `user.account_locked` - Account locked

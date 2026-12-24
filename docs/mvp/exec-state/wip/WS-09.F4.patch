@@ -1,0 +1,789 @@
+diff --git a/services/memory_service/src/api.py b/services/memory_service/src/api.py
+index 26f9e37..edba7f3 100644
+--- a/services/memory_service/src/api.py
++++ b/services/memory_service/src/api.py
+@@ -26,7 +26,8 @@ from .schemas import (
+ )
+ 
+ from solace_infrastructure.gdpr import ErasureIncomplete
+-from solace_security.audit_runtime import audit_phi_access
++from solace_security.audit import AuditEventType
++from solace_security.audit_runtime import audit_phi_access, route_uuid
+ from solace_security.middleware import (
+     AuthenticatedUser,
+     AuthenticatedService,
+@@ -51,18 +52,16 @@ _requested_subject: ContextVar[str | None] = ContextVar("memory_requested_subjec
+ def _audited_subject(request: Request) -> str | None:
+     """The patient of the request, also when it was refused; None when it never named one.
+ 
+-    Always the canonical id: the audit writer does not take every form that a route does, and the caller
+-    must not be able to choose one that leaves the patient out of the row. The path decides only when the
+-    handler never ran. The value is taken, not read: another request in the same task must not find it.
++    Always the canonical id. The path decides only when the handler never ran, and it is read as the
++    route reads it, so the caller cannot choose a spelling that leaves the patient out of the row, and a
++    text that the route refuses names nobody. The value is taken, not read: another request in the same
++    task must not find it.
+     """
+     checked = _requested_subject.get()
+     _requested_subject.set(None)
+     if checked is not None:
+         return checked
+-    try:
+-        return str(UUID(request.path_params["user_id"]))
+-    except (KeyError, ValueError):
+-        return None
++    return route_uuid(request.path_params.get("user_id"))
+ 
+ 
+ # Metadata that only this API writes, on what staff store about a patient
+@@ -70,6 +69,8 @@ _STAFF_MARKS = frozenset({"author", "about_session"})
+ 
+ # On every route with a subject, first in its list: a refusal by an earlier dependency would leave no row.
+ _AUDITED = [Depends(audit_phi_access("memory", subject=_audited_subject))]
++# A read that is sent as a POST: the method alone would record a write.
++_AUDITED_READ = [Depends(audit_phi_access("memory", subject=_audited_subject, event_type=AuditEventType.PHI_READ))]
+ 
+ 
+ def get_memory_service(request: Request) -> MemoryService:
+@@ -207,7 +208,8 @@ async def store_memory(
+     )
+ 
+ 
+-@router.post("/retrieve", response_model=RetrieveMemoryResponse, dependencies=_AUDITED, status_code=status.HTTP_200_OK)
++@router.post("/retrieve", response_model=RetrieveMemoryResponse,
++             dependencies=_AUDITED_READ, status_code=status.HTTP_200_OK)
+ async def retrieve_memories(
+     request: RetrieveMemoryRequest,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+@@ -238,7 +240,8 @@ async def retrieve_memories(
+     )
+ 
+ 
+-@router.post("/context", response_model=ContextAssemblyResponse, dependencies=_AUDITED, status_code=status.HTTP_200_OK)
++@router.post("/context", response_model=ContextAssemblyResponse,
++             dependencies=_AUDITED_READ, status_code=status.HTTP_200_OK)
+ async def assemble_context(
+     request: ContextAssemblyRequest,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+diff --git a/services/memory_service/tests/test_mvp_091_memory_phi_audit.py b/services/memory_service/tests/test_mvp_091_memory_phi_audit.py
+index 53da805..7e8f6dc 100644
+--- a/services/memory_service/tests/test_mvp_091_memory_phi_audit.py
++++ b/services/memory_service/tests/test_mvp_091_memory_phi_audit.py
+@@ -25,12 +25,14 @@ from solace_clinical import LEXICON_VERSION, ScreenResult
+ from solace_common.enums import CrisisLevel
+ from solace_security import middleware as mw
+ from solace_security.audit import AuditEventType, AuditOutcome
++from solace_security.audit_runtime import AuditKeyring, AuditWriter
+ from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager
+ from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManager
+ 
+ SECRET = "test-secret-key-32-bytes-long!!!"
+ BASE = "/api/v1/memory"
+ EVENTS = {"GET": AuditEventType.PHI_READ, "POST": AuditEventType.PHI_WRITE, "DELETE": AuditEventType.PHI_DELETE}
++READS_BY_POST = {f"{BASE}/context", f"{BASE}/retrieve"}  # WS-09.F4
+ 
+ 
+ def test_supports_mvp_091_context_read_writes_one_audit_row(memory_api, monkeypatch) -> None:
+@@ -136,7 +138,7 @@ def test_supports_mvp_091_every_route_with_a_subject_writes_one_row(memory_api,
+     method, path, _body = route
+     template = path("{user_id}")
+     [(event, kwargs)] = rows
+-    assert event == EVENTS[method]
++    assert event == (AuditEventType.PHI_READ if template in READS_BY_POST else EVENTS[method])
+     assert kwargs == {
+         "actor_id": user_id, "actor_type": "user", "action": f"{method} {template}",
+         "outcome": AuditOutcome.SUCCESS, "resource_type": "memory", "subject_user_id": user_id,
+@@ -293,3 +295,28 @@ def test_supports_mvp_091_no_row_holds_the_text_of_a_request(memory_api, rows, p
+     assert FREE_TEXT not in repr(rows)
+     if "session_id" in extra:
+         assert extra["session_id"] not in repr(rows)
++
++
++# --- WS-09.F4 ------------------------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("path", sorted(READS_BY_POST))
++def test_ws09_f4_a_refused_and_an_invalid_read_by_post_are_reads(memory_api, roster, rows, path) -> None:
++    caller, patient = str(uuid4()), str(uuid4())
++    client = memory_api(caller)
++    assert client.post(path, json={"user_id": patient, "current_message": "synthetic"}).status_code == 403
++    assert client.post(path, json={"user_id": FREE_TEXT}).status_code == 422
++    assert [(event, kwargs["outcome"]) for event, kwargs in rows] == [
++        (AuditEventType.PHI_READ, AuditOutcome.DENIED), (AuditEventType.PHI_READ, AuditOutcome.FAILURE)]
++    assert FREE_TEXT not in repr(rows)
++
++
++@pytest.mark.parametrize("not_an_id", ["{%s", "uuid:%s", "%s}}_"], ids=["one-brace", "prefix", "tail"])
++def test_ws09_f4_a_path_the_route_refuses_names_nobody(memory_api, rows, not_an_id) -> None:
++    """``UUID()`` reads a person into such a text; the route's parser does not."""
++    caller = str(uuid4())
++    assert memory_api(caller).get(f"{BASE}/profile/{not_an_id % uuid4()}").status_code == 422
++    [(_event, kwargs)] = rows
++    writer = AuditWriter("memory-service", None, AuditKeyring.from_keys("synthetic-key-" + "a" * 32))
++    stored = writer._prepare(_event, **kwargs)
++    assert stored["subject_user_id"] is None
+diff --git a/services/personality_service/src/api.py b/services/personality_service/src/api.py
+index 662ba96..005c55b 100644
+--- a/services/personality_service/src/api.py
++++ b/services/personality_service/src/api.py
+@@ -3,12 +3,10 @@ Solace-AI Personality Service - REST API Endpoints.
+ Personality detection, profile management, and style adaptation endpoints.
+ """
+ from __future__ import annotations
+-from collections.abc import AsyncIterator
+ from contextvars import ContextVar
+ from typing import Annotated
+ from uuid import UUID
+ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+-from pydantic import TypeAdapter, ValidationError
+ import structlog
+ 
+ from .schemas import (
+@@ -27,7 +25,6 @@ from solace_security.middleware import (
+     AuthenticatedUser,
+     AuthenticatedService,
+     get_current_user,
+-    get_current_service,
+     require_service_permission,
+ )
+ from solace_security.service_auth import ServicePermission
+@@ -54,7 +51,6 @@ OrchestratorDep = Annotated[PersonalityOrchestrator, Depends(get_orchestrator)]
+ # WS-18.F1: every route that reads, writes or deletes a person's personality data writes one access audit row.
+ # A route that takes the person from its body names them here, as the first line of its handler.
+ _requested_subject: ContextVar[str | None] = ContextVar("personality_requested_subject", default=None)
+-_PATH_USER_ID = TypeAdapter(UUID)
+ 
+ 
+ def _body_subject(_request: Request) -> str | None:
+@@ -64,57 +60,13 @@ def _body_subject(_request: Request) -> str | None:
+     return subject
+ 
+ 
+-def _path_subject(request: Request) -> str | None:
+-    """The person in the path, as the handler reads it: FastAPI also takes ``urn:uuid:<id>`` and ``{<id>}``.
++def _path_subject(request: Request) -> str:
++    """The person in the path; a text that is no id goes on, so the row says that it was none."""
++    raw = request.path_params["user_id"]
++    return audit_runtime.route_uuid(raw) or raw
+ 
+-    A text that is no id goes on as it is: the audit writer does not store it, only that it was no id.
+-    """
+-    raw = request.path_params.get("user_id")
+-    try:
+-        return str(_PATH_USER_ID.validate_python(raw))
+-    except ValidationError:
+-        return raw
+-
+-
+-async def _audit_service_access(
+-    request: Request, response: Response, service: AuthenticatedService = Depends(get_current_service),
+-) -> AsyncIterator[None]:
+-    """``audit_phi_access`` for a route behind a service token, which has no user principal to depend on.
+ 
+-    Status and outcome follow the shared dependency. The actor is the calling service; ``on_behalf_of`` names the
+-    user of an on-behalf-of token when the subject column does not.
+-    """
+-    route = request.scope.get("route")
+-    status_code = 500
+-    try:
+-        yield
+-        status_code = response.status_code or getattr(route, "status_code", None) or 200
+-    except BaseException as exc:  # a cancelled request too: the data may have been read
+-        status_code = audit_runtime._status_of(exc)
+-        raise
+-    finally:
+-        template = getattr(route, "path", None) or audit_runtime._UNMATCHED_ROUTE
+-        details: dict[str, str | int | bool] = {
+-            "method": request.method, "route": template, "status_code": status_code,
+-        }
+-        subject = _body_subject(request)
+-        if service.on_behalf_of:
+-            details["via_service"] = service.service_name
+-            if audit_runtime._uuid_or_none(subject) != service.on_behalf_of:  # else the subject column names them
+-                details["on_behalf_of"] = service.on_behalf_of
+-        await audit_runtime.bounded(audit_runtime.audit(
+-            audit_runtime.AuditEventType.PHI_WRITE,  # every service route is a POST
+-            actor_id=service.service_name,
+-            actor_type="service",
+-            action=f"{request.method} {template}",
+-            outcome=audit_runtime._outcome_of(status_code),
+-            resource_type="personality",
+-            subject_user_id=subject,
+-            details=details,
+-        ))
+-
+-
+-_AUDIT_SERVICE = Depends(_audit_service_access)
++_AUDIT_SERVICE = Depends(audit_runtime.audit_phi_service_access("personality", subject=_body_subject))
+ _AUDIT_USER_PATH = Depends(audit_runtime.audit_phi_access("personality", subject=_path_subject))
+ 
+ # WS-18.8: the permissions come from the matrix of solace_security, never from the caller's token.
+diff --git a/services/user-service/tests/test_ws09_f4_audit_subject.py b/services/user-service/tests/test_ws09_f4_audit_subject.py
+new file mode 100644
+index 0000000..25bc953
+--- /dev/null
++++ b/services/user-service/tests/test_ws09_f4_audit_subject.py
+@@ -0,0 +1,29 @@
++"""WS-09.F4: every spelling of an id that GET /users/{user_id} accepts puts the same person in the audit row."""
++from __future__ import annotations
++
++import pytest
++from test_mvp_120_user_lookup_scoping import (  # noqa: F401 - the fixture is found by name
++    _get,
++    _token,
++    world,
++)
++
++from solace_security.audit import AuditEventType
++
++SPELLINGS = {"canonical": str, "upper": lambda u: str(u).upper(), "hex": lambda u: u.hex}
++REFUSED = {"urn": lambda u: u.urn, "braces": lambda u: f"{{{u}}}"}
++
++
++@pytest.mark.parametrize("spelling", SPELLINGS.values(), ids=SPELLINGS)
++def test_ws09_f4_an_accepted_spelling_names_the_person(world, spelling) -> None:  # noqa: F811
++    patient = world.patient.user_id
++    assert _get(world, spelling(patient), _token(patient, "user")).status_code == 200
++    [(event_type, row)] = world.audits
++    assert (event_type, row["subject_user_id"]) == (AuditEventType.PHI_READ, str(patient))
++
++
++@pytest.mark.parametrize("spelling", REFUSED.values(), ids=REFUSED)
++def test_ws09_f4_a_spelling_the_route_does_not_take_reaches_nobodys_data(world, spelling) -> None:  # noqa: F811
++    patient = world.patient.user_id
++    assert _get(world, spelling(patient), _token(patient, "user")).status_code == 404
++    assert world.audits == [] and world.reads == []
+diff --git a/src/solace_security/audit_runtime.py b/src/solace_security/audit_runtime.py
+index 4294e16..a3cbe1c 100644
+--- a/src/solace_security/audit_runtime.py
++++ b/src/solace_security/audit_runtime.py
+@@ -10,7 +10,8 @@ column and the hash of the row before. ``verify_chain`` recomputes it. Rows hold
+ ``audit()`` never raises: a login or a crisis page must not depend on it. A lost row shows as the log line
+ ``audit_write_failed`` and on ``solace_audit_write_failures_total``.
+ 
+-A route that reads or changes PHI gets its row from ``audit_phi_access``. user-service runs ``audit_chain_verifier``.
++A route that reads or changes PHI gets its row from ``audit_phi_access``, or from ``audit_phi_service_access`` when
++it takes a service token only. user-service runs ``audit_chain_verifier``.
+ 
+ On demand and from the nightly job:
+ 
+@@ -43,10 +44,16 @@ import structlog
+ from fastapi import Depends, Request, Response
+ from fastapi.exceptions import RequestValidationError
+ from prometheus_client import REGISTRY, CollectorRegistry, Gauge, write_to_textfile
++from pydantic import TypeAdapter, ValidationError
+ from starlette.exceptions import HTTPException
+ 
+ from .audit import AuditEventType, AuditOutcome, AuditSettings
+-from .middleware import AuthenticatedUser, get_current_user
++from .middleware import (
++    AuthenticatedService,
++    AuthenticatedUser,
++    get_current_service,
++    get_current_user,
++)
+ from .production_guards import is_strict_environment
+ 
+ if TYPE_CHECKING:
+@@ -740,8 +747,10 @@ async def audit_chain_verifier(*, interval_seconds: float = 86400.0, stop_event:
+ _EVENT_BY_METHOD = {
+     "GET": AuditEventType.PHI_READ, "HEAD": AuditEventType.PHI_READ, "DELETE": AuditEventType.PHI_DELETE,
+ }
++_PHI_EVENTS = (AuditEventType.PHI_READ, AuditEventType.PHI_WRITE, AuditEventType.PHI_DELETE)
+ _DENIED_STATUS = frozenset({401, 403, 404})
+ _UNMATCHED_ROUTE = "__unmatched__"  # as in the metrics; the raw path holds ids
++_ROUTE_UUID = TypeAdapter(UUID)  # the parser that FastAPI uses for an id in a path
+ 
+ 
+ def _status_of(error: BaseException) -> int:
+@@ -756,16 +765,85 @@ def _outcome_of(status_code: int) -> AuditOutcome:
+     return AuditOutcome.DENIED if status_code in _DENIED_STATUS else AuditOutcome.FAILURE
+ 
+ 
++def route_uuid(value: object) -> str | None:
++    """The canonical form of every spelling of an id that a route accepts (``urn:uuid:<id>`` too), else None."""
++    try:
++        return str(_ROUTE_UUID.validate_python(value))
++    except ValidationError:  # its text quotes the input, so it is not logged
++        return None
++
++
+ def _subject_of(request: Request, subject: Callable[[Request], str | None]) -> str | None:
++    """What ``subject`` names. A spelling that only a route takes is rewritten, or the writer would lose the person.
++
++    Anything else goes on as it is: the writer stores no text that is no id, only that it was none.
++    """
+     try:
+-        return subject(request)
++        named = subject(request)
+     except Exception as exc:
+         logger.warning("audit_subject_unknown", error_type=type(exc).__name__)
+         return None
++    if named is None or _uuid_or_none(named) is not None:
++        return named
++    return route_uuid(named) or named
++
++
++def _check_event_type(event_type: AuditEventType | None) -> None:
++    if event_type is not None and not (isinstance(event_type, AuditEventType) and event_type in _PHI_EVENTS):
++        raise ValueError("event_type must be PHI_READ, PHI_WRITE or PHI_DELETE")
++
++
++@dataclass(frozen=True)
++class _Access:
++    """Who did it and to whom. ``via_service`` is set for a service that acts for the user ``acting_for``."""
++
++    actor_id: str
++    actor_type: ActorType
++    subject_user_id: str | None
++    via_service: str | None
++    acting_for: str | None
++
++
++@contextlib.asynccontextmanager
++async def _audited(
++    request: Request, response: Response, resource_type: str, event_type: AuditEventType | None,
++    access: Callable[[], _Access],
++) -> AsyncIterator[None]:
++    """Run the request and write its row; ``access`` is called after the handler."""
++    route = request.scope.get("route")
++    status_code = 500
++    try:
++        yield
++        # FastAPI hands one Response, without a status, to all dependencies and the handler.
++        status_code = response.status_code or getattr(route, "status_code", None) or 200
++    except BaseException as exc:  # a cancelled request too: the data may have been read
++        status_code = _status_of(exc)
++        raise
++    finally:
++        template = getattr(route, "path", None) or _UNMATCHED_ROUTE
++        details: dict[str, str | int | bool] = {
++            "method": request.method, "route": template, "status_code": status_code,
++        }
++        who = access()
++        if who.via_service:
++            details["via_service"] = who.via_service
++            if _uuid_or_none(who.subject_user_id) != who.acting_for:  # else the subject column names the user
++                details["on_behalf_of"] = who.acting_for
++        await bounded(audit(
++            event_type or _EVENT_BY_METHOD.get(request.method, AuditEventType.PHI_WRITE),
++            actor_id=who.actor_id,
++            actor_type=who.actor_type,
++            action=f"{request.method} {template}",
++            outcome=_outcome_of(status_code),
++            resource_type=resource_type,
++            subject_user_id=who.subject_user_id,
++            details=details,
++        ))
+ 
+ 
+ def audit_phi_access(
+     resource_type: str, *, subject: Callable[[Request], str | None] | None = None,
++    event_type: AuditEventType | None = None,
+ ) -> Callable[..., AsyncIterator[None]]:
+     """A dependency that writes one audit row for each request to a PHI route.
+ 
+@@ -778,7 +856,10 @@ def audit_phi_access(
+ 
+     ``subject`` names the patient. It runs after the handler, so a route that reads the patient from its body can keep
+     the id while it runs. Without it the subject is the caller: pass it on every route where a clinician can ask for
+-    the data of another person.
++    the data of another person. It may return any spelling of a UUID that a route accepts; other text is never stored.
++
++    ``event_type`` is ``PHI_READ``, ``PHI_WRITE`` or ``PHI_DELETE`` (``ValueError`` for any other value). Without it
++    the method decides: GET and HEAD read, DELETE deletes, every other one writes. Set it on a read by POST.
+ 
+     For an on-behalf-of token the actor is the calling service. The detail ``on_behalf_of`` then names the user it acted
+     for, unless that user is the subject.
+@@ -790,42 +871,53 @@ def audit_phi_access(
+ 
+     A normal reply is sent before the row is written. An error reply is sent after it and waits a second at most.
+     """
++    _check_event_type(event_type)
+ 
+     async def _dependency(
+         request: Request, response: Response, principal: AuthenticatedUser = Depends(get_current_user),
+     ) -> AsyncIterator[None]:
+-        route = request.scope.get("route")
+-        status_code = 500
+-        try:
+-            yield
+-            # FastAPI hands one Response, without a status, to all dependencies and the handler.
+-            status_code = response.status_code or getattr(route, "status_code", None) or 200
+-        except BaseException as exc:  # a cancelled request too: the data may have been read
+-            status_code = _status_of(exc)
+-            raise
+-        finally:
+-            template = getattr(route, "path", None) or _UNMATCHED_ROUTE
+-            details: dict[str, str | int | bool] = {
+-                "method": request.method, "route": template, "status_code": status_code,
+-            }
++        def _access() -> _Access:
+             via_service = None
+             if principal.is_service_token:  # a user token can carry this name in its own claims
+                 via_service = principal.via_service or principal.metadata.get("via_service")
+-            subject_user_id = principal.user_id if subject is None else _subject_of(request, subject)
+-            if via_service:
+-                details["via_service"] = via_service
+-                if _uuid_or_none(subject_user_id) != principal.user_id:  # else the subject column names the user
+-                    details["on_behalf_of"] = principal.user_id
+-            await bounded(audit(
+-                _EVENT_BY_METHOD.get(request.method, AuditEventType.PHI_WRITE),
++            return _Access(
+                 actor_id=via_service or principal.user_id,
+                 actor_type="service" if via_service else "user",
+-                action=f"{request.method} {template}",
+-                outcome=_outcome_of(status_code),
+-                resource_type=resource_type,
+-                subject_user_id=subject_user_id,
+-                details=details,
+-            ))
++                subject_user_id=principal.user_id if subject is None else _subject_of(request, subject),
++                via_service=via_service,
++                acting_for=principal.user_id,
++            )
++
++        async with _audited(request, response, resource_type, event_type, _access):
++            yield
++
++    return _dependency
++
++
++def audit_phi_service_access(
++    resource_type: str, *, subject: Callable[[Request], str | None], event_type: AuditEventType | None = None,
++) -> Callable[..., AsyncIterator[None]]:
++    """``audit_phi_access`` for a route behind a service token (``get_current_service``), which has no user.
++
++    The actor is the calling service. ``subject`` is required: a service has no data of its own. For an on-behalf-of
++    token ``via_service`` is set, and ``on_behalf_of`` names that user when the subject column does not.
++    """
++    _check_event_type(event_type)
++
++    async def _dependency(
++        request: Request, response: Response, service: AuthenticatedService = Depends(get_current_service),
++    ) -> AsyncIterator[None]:
++        def _access() -> _Access:
++            return _Access(
++                actor_id=service.service_name,
++                actor_type="service",
++                subject_user_id=_subject_of(request, subject),
++                via_service=service.service_name if service.on_behalf_of else None,
++                acting_for=service.on_behalf_of,
++            )
++
++        async with _audited(request, response, resource_type, event_type, _access):
++            yield
+ 
+     return _dependency
+ 
+diff --git a/tests/realinfra/phi-codec-audit-llm/test_ws09_f4_audit_access_pg.py b/tests/realinfra/phi-codec-audit-llm/test_ws09_f4_audit_access_pg.py
+new file mode 100644
+index 0000000..0144aff
+--- /dev/null
++++ b/tests/realinfra/phi-codec-audit-llm/test_ws09_f4_audit_access_pg.py
+@@ -0,0 +1,86 @@
++"""WS-09.F4: the stored row of a read by POST and of a service request, on the real slot 011 table."""
++from __future__ import annotations
++
++import json
++import uuid
++
++import asyncpg
++import pytest
++import pytest_asyncio
++from fastapi import Depends, FastAPI, Request
++from httpx import ASGITransport, AsyncClient
++
++from solace_security import audit_runtime as ar
++from solace_security.audit import AuditEventType
++from solace_security.auth import TokenType
++from solace_security.middleware import (
++    AuthenticatedService,
++    AuthenticatedUser,
++    get_current_service,
++    get_current_user,
++)
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.asyncio(loop_scope="session")]
++KEY = "audit-key-A-" + "a" * 32
++CALLER = "99999999-2222-4333-8444-555555555555"
++LETTERS = "abcdefab-2222-4333-8444-5555555abcde"
++TEXT = "zzsynthetic private words"
++
++
++@pytest_asyncio.fixture(scope="module", loop_scope="session")
++async def db(pg_migrated):
++    return await pg_migrated.create_database(f"audit09f4_{uuid.uuid4().hex[:8]}")
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def configured(db, monkeypatch):
++    monkeypatch.setenv("AUDIT_HMAC_KEY", KEY)
++    monkeypatch.setenv("AUDIT_HMAC_RETIRED_KEYS_JSON", "")
++    ar.reset_audit_runtime()
++    await ar.configure_service_audit("memory-service", db.app_pool)
++    conn = await asyncpg.connect(db.dsn_superuser, timeout=30)
++    try:
++        yield conn
++    finally:
++        ar.reset_audit_runtime()
++        await conn.close()
++
++
++def _path(request: Request) -> str:
++    return request.path_params["user_id"]
++
++
++async def test_ws09_f4_the_stored_rows_name_the_person_and_the_event(configured) -> None:
++    app = FastAPI()
++    read = ar.audit_phi_access("memory", subject=_path, event_type=AuditEventType.PHI_READ)
++    by_service = ar.audit_phi_service_access("personality", subject=_path, event_type=AuditEventType.PHI_READ)
++
++    @app.post("/read/{user_id}", dependencies=[Depends(read)])
++    async def read_route(user_id: str):
++        return {}
++
++    @app.post("/service/{user_id}", dependencies=[Depends(by_service)])
++    async def service_route(user_id: str):
++        return {}
++
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(user_id=CALLER, token_type=TokenType.ACCESS)
++    app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(
++        service_name="orchestrator-service", on_behalf_of=CALLER)
++    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
++        for path in (f"/read/urn:uuid:{LETTERS}", f"/service/{{{LETTERS}}}", f"/read/{TEXT}"):
++            assert (await client.post(path, json={"note": TEXT})).status_code == 200
++
++    rows = await configured.fetch(
++        "SELECT event_type, actor_type, actor_id, action, subject_user_id::text AS subject, details::text AS details"
++        " FROM audit_events ORDER BY chain_seq")
++    stored = [(row["event_type"], row["actor_type"], row["actor_id"], row["action"], row["subject"]) for row in rows]
++    read_row = (AuditEventType.PHI_READ.value, "user", CALLER, "POST /read/{user_id}")
++    assert stored == [
++        (*read_row, LETTERS),
++        (AuditEventType.PHI_READ.value, "service", "orchestrator-service", "POST /service/{user_id}", LETTERS),
++        (*read_row, None),
++    ]
++    assert json.loads(rows[1]["details"])["on_behalf_of"] == CALLER
++    assert json.loads(rows[2]["details"])["reason_code"] == "subject_not_a_uuid"
++    assert TEXT not in repr([dict(row) for row in rows])
++    assert (await ar.verify_chain()).ok
+diff --git a/tests/solace_security/test_ws09_f4_audit_access.py b/tests/solace_security/test_ws09_f4_audit_access.py
+new file mode 100644
+index 0000000..70b569d
+--- /dev/null
++++ b/tests/solace_security/test_ws09_f4_audit_access.py
+@@ -0,0 +1,213 @@
++"""WS-09.F4: the shared PHI audit dependency takes an event type, serves service routes and reads a path id as the
++route does."""
++from __future__ import annotations
++
++import asyncio
++import json
++from uuid import UUID
++
++import pytest
++from fastapi import Depends, FastAPI, HTTPException, Request
++from fastapi.testclient import TestClient
++from pydantic import BaseModel
++from structlog.testing import capture_logs
++
++import solace_security.audit_runtime as ar
++from solace_security.audit import AuditEventType, AuditOutcome
++from solace_security.auth import TokenType
++from solace_security.middleware import (
++    AuthenticatedService,
++    AuthenticatedUser,
++    get_current_service,
++    get_current_user,
++)
++
++CALLER = "99999999-2222-4333-8444-555555555555"
++LETTERS = "abcdefab-2222-4333-8444-5555555abcde"
++SERVICE = "orchestrator-service"
++TEXT = "zzsynthetic private words"
++SPELLINGS = {"canonical": LETTERS, "upper": LETTERS.upper(), "hex": LETTERS.replace("-", ""),
++             "urn": f"urn:uuid:{LETTERS}", "braces": f"{{{LETTERS}}}"}
++NOT_IDS = [TEXT, f"{{{LETTERS}", f"uuid:{LETTERS}", LETTERS[:-2] + "_1", ""]
++
++
++class _Note(BaseModel):
++    text: str
++
++
++@pytest.fixture
++def recorded(monkeypatch) -> list:
++    calls: list = []
++
++    async def fake_audit(event_type, **kwargs):
++        calls.append((event_type, kwargs))
++
++    monkeypatch.setattr(ar, "audit", fake_audit)
++    return calls
++
++
++def _stored(recorded: list) -> tuple[str | None, str | None]:
++    """The subject column and the reason code that the real writer stores for the one recorded row."""
++    [(event_type, row)] = recorded
++    writer = ar.AuditWriter("synthetic-service", None, ar.AuditKeyring.from_keys("synthetic-key-" + "a" * 32))
++    stored = writer._prepare(event_type, **row)
++    return stored["subject_user_id"], json.loads(stored["details"]).get("reason_code")
++
++
++def _app(dependency, handler, *, path="/x", method="POST", service: AuthenticatedService | None = None) -> FastAPI:
++    app = FastAPI()
++    app.add_api_route(path, handler, methods=[method], dependencies=[Depends(dependency)])
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(user_id=CALLER, token_type=TokenType.ACCESS)
++    app.dependency_overrides[get_current_service] = lambda: service or AuthenticatedService(service_name=SERVICE)
++    return app
++
++
++def _client(app: FastAPI) -> TestClient:
++    return TestClient(app, raise_server_exceptions=False)
++
++
++def _by_path(request: Request) -> str:
++    return request.path_params["user_id"]
++
++
++def _ok(note: _Note):
++    return {}
++
++
++def _refused(note: _Note):
++    raise HTTPException(status_code=403)
++
++
++def _crashing(note: _Note):
++    raise RuntimeError(note.text)
++
++
++# (handler, body, status, outcome) of a request that is served, refused, invalid and crashing
++ENDINGS = {
++    "served": (_ok, {"text": TEXT}, 200, AuditOutcome.SUCCESS),
++    "refused": (_refused, {"text": TEXT}, 403, AuditOutcome.DENIED),
++    "invalid": (_ok, {"text": {TEXT: 1}}, 422, AuditOutcome.FAILURE),
++    "crashing": (_crashing, {"text": TEXT}, 500, AuditOutcome.FAILURE),
++}
++
++
++# --- the event type ------------------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("ending", ENDINGS.values(), ids=ENDINGS)
++def test_a_read_by_post_is_recorded_as_a_read(recorded, ending) -> None:
++    handler, body, status_code, outcome = ending
++    phi = ar.audit_phi_access("memory", event_type=AuditEventType.PHI_READ)
++    with capture_logs() as logs:
++        assert _client(_app(phi, handler)).post("/x", json=body).status_code == status_code
++    [(event_type, row)] = recorded
++    assert (event_type, row["outcome"], row["details"]["status_code"]) == (
++        AuditEventType.PHI_READ, outcome, status_code)
++    assert row["action"] == "POST /x"
++    assert TEXT not in repr(recorded) and TEXT not in repr(logs)
++
++
++@pytest.mark.parametrize("event_type", [AuditEventType.PHI_READ, AuditEventType.PHI_WRITE, AuditEventType.PHI_DELETE])
++def test_each_phi_event_type_is_taken(recorded, event_type) -> None:
++    phi = ar.audit_phi_access("memory", event_type=event_type)
++    assert _client(_app(phi, lambda: None, method="GET")).get("/x").status_code == 200
++    assert [call[0] for call in recorded] == [event_type]
++
++
++@pytest.mark.parametrize("build", [ar.audit_phi_access, "service"], ids=["user", "service"])
++@pytest.mark.parametrize("event_type", [AuditEventType.CONSENT_CHANGED, "phi_read"], ids=["other-event", "text"])
++def test_another_event_type_is_refused_when_the_route_is_built(build, event_type) -> None:
++    if build == "service":
++        build = ar.audit_phi_service_access
++    with pytest.raises(ValueError, match="event_type"):
++        build("memory", subject=_by_path, event_type=event_type)
++
++
++# --- the path subject ----------------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("spelling", SPELLINGS.values(), ids=SPELLINGS)
++def test_every_spelling_the_route_accepts_gives_the_same_subject(recorded, spelling) -> None:
++    def handler(user_id: UUID):
++        return {}
++
++    phi = ar.audit_phi_access("memory", subject=_by_path)
++    app = _app(phi, handler, path="/p/{user_id}", method="GET")
++    assert _client(app).get(f"/p/{spelling}").status_code == 200
++    assert _stored(recorded) == (LETTERS, None)
++
++
++@pytest.mark.parametrize("not_an_id", NOT_IDS)
++def test_a_subject_that_is_no_id_names_nobody_and_is_never_stored_or_logged(recorded, not_an_id) -> None:
++    phi = ar.audit_phi_access("memory", subject=lambda _request: not_an_id)
++    with capture_logs() as logs:
++        _client(_app(phi, lambda: None, method="GET")).get("/x")
++    assert _stored(recorded) == (None, "subject_not_a_uuid")
++    if not_an_id:
++        assert not_an_id not in repr(logs)
++
++
++# --- a service principal -------------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("ending", ENDINGS.values(), ids=ENDINGS)
++@pytest.mark.parametrize("acting_for", [None, CALLER, LETTERS], ids=["own-call", "for-another", "for-the-subject"])
++def test_a_service_route_writes_the_row_of_the_service(recorded, ending, acting_for) -> None:
++    handler, body, status_code, outcome = ending
++    phi = ar.audit_phi_service_access(
++        "personality", subject=lambda _request: f"urn:uuid:{LETTERS}", event_type=AuditEventType.PHI_READ)
++    app = _app(phi, handler, service=AuthenticatedService(service_name=SERVICE, on_behalf_of=acting_for))
++    assert _client(app).post("/x", json=body).status_code == status_code
++    details: dict = {"method": "POST", "route": "/x", "status_code": status_code}
++    if acting_for:
++        details["via_service"] = SERVICE
++    if acting_for == CALLER:
++        details["on_behalf_of"] = CALLER
++    assert recorded == [(AuditEventType.PHI_READ, {
++        "actor_id": SERVICE, "actor_type": "service", "action": "POST /x", "outcome": outcome,
++        "resource_type": "personality", "subject_user_id": LETTERS, "details": details,
++    })]
++
++
++def test_a_service_route_without_an_event_type_takes_it_from_the_method(recorded) -> None:
++    phi = ar.audit_phi_service_access("personality", subject=lambda _request: None)
++    assert _client(_app(phi, lambda: None)).post("/x").status_code == 200
++    [(event_type, row)] = recorded
++    assert (event_type, row["subject_user_id"]) == (AuditEventType.PHI_WRITE, None)
++
++
++def test_a_service_route_without_a_token_writes_no_row(recorded) -> None:
++    app = _app(ar.audit_phi_service_access("personality", subject=_by_path), lambda: None)
++    app.dependency_overrides.clear()
++    assert _client(app).post("/x").status_code == 401
++    assert recorded == []
++
++
++async def test_a_service_request_that_is_cut_off_is_still_audited(recorded) -> None:
++    running = asyncio.Event()
++
++    async def handler():
++        running.set()
++        await asyncio.Event().wait()
++
++    app = _app(ar.audit_phi_service_access("personality", subject=lambda _request: LETTERS), handler)
++    messages = [{"type": "http.request", "body": b"", "more_body": False}]
++
++    async def receive():
++        if messages:
++            return messages.pop()
++        await asyncio.Event().wait()
++
++    async def send(_message):
++        return None
++
++    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "path": "/x",
++             "raw_path": b"/x", "root_path": "", "scheme": "http", "query_string": b"", "headers": [],
++             "client": ("test", 1), "server": ("test", 80)}
++    request = asyncio.create_task(app(scope, receive, send))
++    await asyncio.wait_for(running.wait(), 5)
++    request.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await request
++    [(_, row)] = recorded
++    assert (row["outcome"], row["details"]["status_code"]) == (AuditOutcome.FAILURE, 500)

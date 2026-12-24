@@ -19,6 +19,7 @@ import structlog
 from solace_clinical import LEXICON_VERSION, normalize_text, screen_text
 from solace_clinical.lexicon import load_lexicon
 from solace_common.enums import CrisisLevel
+from solace_common.request_context import acting_as_user
 from solace_security.phi_codec import PHIDecryptError
 from solace_security.production_guards import is_strict_environment
 
@@ -26,16 +27,18 @@ from .models import (
     MemoryServiceSettings, MemoryRecord, SessionState,
     StoreMemoryResult, RetrieveMemoryResult, ContextAssemblyResult,
     SessionStartResult, SessionEndResult, AddMessageResult,
-    ConsolidationResult, UserProfileResult, MemoryPersistenceError,
+    ConsolidationResult, UserProfileResult, MemoryPersistenceError, SessionOwnershipError,
 )
 from .context_assembler import one_line, speaker
 from .erasure import build_user_data_erasure
+from ..infrastructure.hybrid_search import rank_bm25
 from services.shared import ServiceBase
 
 if TYPE_CHECKING:
     from .context_assembler import ContextAssembler
     from .consolidation import ConsolidationPipeline
     from .decay_manager import DecayManager
+    from solace_infrastructure.gdpr import UserDataErasure
     from ..infrastructure.postgres_repo import PostgresRepository
     from ..infrastructure.weaviate_repo import WeaviateRepository
     from ..infrastructure.redis_cache import RedisCache
@@ -53,6 +56,9 @@ _CONTEXT_FACTS = 10
 # Metadata that only the service writes, and only on crisis content
 _CRISIS_METADATA_KEYS = frozenset({"crisis_categories", "lexicon_version", "crisis_source"})
 
+# Everything in the metadata that says what a record is: a caller's value for these keys is dropped
+_RESERVED_METADATA_KEYS = _CRISIS_METADATA_KEYS | {"role", "emotion", "is_safety_critical"}
+
 # The start of a generated summary: labels the pipeline chooses itself, none of them the user's words.
 # Text in another form does not match, so it is screened
 _SUMMARY_LABELS = re.compile(
@@ -60,6 +66,11 @@ _SUMMARY_LABELS = re.compile(
     r"(?: Main topics: [a-z_]+(?:, [a-z_]+)*\.)?"
     r"(?: Therapeutic approaches: [a-z_]+(?:, [a-z_]+)*\.)?"
 )
+
+
+def _strip_reserved(metadata: dict[str, Any]) -> dict[str, Any]:
+    """A copy of the caller's metadata without the keys that only the service writes."""
+    return {k: v for k, v in metadata.items() if k not in _RESERVED_METADATA_KEYS}
 
 
 @contextmanager
@@ -116,17 +127,17 @@ class MemoryService(ServiceBase):
                  context_assembler: ContextAssembler | None = None,
                  consolidation_pipeline: ConsolidationPipeline | None = None,
                  postgres_repo: PostgresRepository | None = None,
-                 search_engine: Any | None = None,
                  weaviate_repo: WeaviateRepository | None = None,
                  redis_cache: RedisCache | None = None,
-                 decay_manager: DecayManager | None = None) -> None:
+                 decay_manager: DecayManager | None = None,
+                 stores_not_started: tuple[str, ...] = ()) -> None:
         self._settings = settings or MemoryServiceSettings()
         self._context_assembler = context_assembler
         self._consolidation_pipeline = consolidation_pipeline
         self._postgres_repo = postgres_repo
-        self._search_engine = search_engine
         self._weaviate_repo = weaviate_repo
         self._redis = redis_cache
+        self._stores_not_started = stores_not_started  # an erasure cannot be complete without them
         self._decay_manager = decay_manager
         # Tiers 1-2: always in-memory (ephemeral per-session data)
         self._tier_1_input: dict[UUID, MemoryRecord] = {}
@@ -158,13 +169,13 @@ class MemoryService(ServiceBase):
                 await self._weaviate_repo.initialize()
                 logger.info("memory_service_weaviate_connected")
             except Exception as e:
-                # D-14 (W0-close LA-SEC-1): an enabled Weaviate that fails to initialize refuses a strict boot;
-                # strict = the service's own MEMORY_ENVIRONMENT OR the bare ENVIRONMENT. Dev and test degrade.
+                # D-14: an enabled Weaviate that cannot be reached, or whose client package is missing, refuses a
+                # strict boot; strict = the service's own MEMORY_ENVIRONMENT OR the bare ENVIRONMENT. Dev and test
+                # go on without it, but it stays registered: vectors of an earlier run must still be erased.
                 if is_strict_environment(os.environ.get("MEMORY_ENVIRONMENT") or "") or is_strict_environment():
-                    logger.error("weaviate_init_failed", error=str(e), strict=True)
+                    logger.error("weaviate_init_failed", error_type=type(e).__name__, strict=True)
                     raise
-                logger.warning("weaviate_init_failed", error=str(e), hint="Vector search unavailable")
-                self._weaviate_repo = None
+                logger.warning("weaviate_init_failed", error_type=type(e).__name__, hint="Vector search unavailable")
         self._initialized = True
         logger.info("memory_service_initialized", settings={
             "working_memory_max": self._settings.working_memory_max_tokens,
@@ -203,24 +214,19 @@ class MemoryService(ServiceBase):
         async with gate.lock:
             yield gate.erasures == erasures
 
-    async def _generate_embedding(self, text: str) -> list[float] | None:
-        """Generate text embedding via OpenAI API. Returns None if unavailable."""
-        api_key = os.environ.get("OPENAI_API_KEY")
-        if not api_key or not text.strip():
-            return None
-        try:
-            import httpx
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.post(
-                    "https://api.openai.com/v1/embeddings",
-                    json={"model": "text-embedding-3-small", "input": text[:8000]},
-                    headers={"Authorization": f"Bearer {api_key}"},
-                )
-                resp.raise_for_status()
-                return resp.json()["data"][0]["embedding"]
-        except Exception:
-            logger.debug("embedding_generation_failed", text_len=len(text))
-            return None
+    @asynccontextmanager
+    async def _erasing(self, user_id: UUID) -> AsyncIterator[None]:
+        """Hold off the writes of this user for an erasure step, and forget what the process holds of them.
+
+        The state goes twice: at once, because a write whose store hangs can hold the gate for long, and again
+        when the writes in flight are done. When the step fails, a write that waited is stored after all.
+        """
+        self._forget_user(user_id)
+        gate = self._user_gate(user_id)
+        async with gate.lock:
+            self._forget_user(user_id)
+            yield
+            gate.erasures += 1
 
     def _classify_crisis(self, content: str) -> tuple[bool, tuple[str, ...], str]:
         """Whether ``content`` must be kept for good, its category codes (sorted) and the lexicon version.
@@ -272,18 +278,19 @@ class MemoryService(ServiceBase):
                            importance_score: Decimal, metadata: dict[str, Any]) -> StoreMemoryResult:
         """Store a memory record to the specified tier.
 
-        Nobody checked who wrote the text, so it counts as the user's: another ``role`` in the
-        metadata is dropped, or it could take a disclosure out of the crisis history.
+        The reserved metadata keys are dropped. Nobody checked who wrote the text, so it counts as the
+        user's: only the ``role`` "user" is kept, because another one could take a disclosure out of the
+        crisis history.
         Raises ``MemoryPersistenceError``, with nothing cached, when the durable store fails.
         ``stored`` is False when the user was erased before the record could be written.
         """
         start_time = time.perf_counter()
         self._stats["total_stores"] += 1
+        role = {"role": "user"} if metadata.get("role") == "user" else {}
         record = MemoryRecord(
             user_id=user_id, session_id=session_id, tier=tier, content=content,
             content_type=content_type, retention_category=retention_category,
-            importance_score=importance_score,
-            metadata={k: v for k, v in metadata.items() if k != "role" or v == "user"},
+            importance_score=importance_score, metadata={**_strip_reserved(metadata), **role},
         )
         # Safety override: crisis content is always permanent
         self._apply_crisis_retention(record, "crisis_safety_override_store")
@@ -296,8 +303,9 @@ class MemoryService(ServiceBase):
                     await self._postgres_repo.store_memory_record(record)
             # In-memory cache for active session access
             self._store_to_tier(record, tier)
-            # Index in Weaviate for vector search (tiers 3-5 only — persistent memories)
-            if self._weaviate_repo and tier in ("tier_3_session", "tier_4_episodic", "tier_5_semantic"):
+            # Index in Weaviate (tiers 3-5 only — persistent memories)
+            if (self._weaviate_repo and self._weaviate_repo.is_initialized()
+                    and tier in ("tier_3_session", "tier_4_episodic", "tier_5_semantic")):
                 try:
                     from ..infrastructure.weaviate_repo import VectorRecord, CollectionName
                     _tier_to_collection = {
@@ -305,13 +313,12 @@ class MemoryService(ServiceBase):
                         "tier_4_episodic": CollectionName.SESSION_SUMMARY.value,
                         "tier_5_semantic": CollectionName.USER_FACT.value,
                     }
-                    embedding = await self._generate_embedding(content)
                     vector_record = VectorRecord(
                         record_id=record.record_id, user_id=user_id,
                         session_id=session_id, content=content,
                         collection=_tier_to_collection.get(tier, CollectionName.CONVERSATION_MEMORY.value),
                         importance=float(record.importance_score), metadata=record.metadata,
-                        embedding=embedding or [],
+                        embedding=[],  # D-04: no embedding vendor is approved
                     )
                     await self._weaviate_repo.store_vector(vector_record)
                 except Exception:
@@ -388,8 +395,11 @@ class MemoryService(ServiceBase):
                                 all_records.append(record)
 
         if query:
-            all_records = await self._semantic_filter(all_records, query, user_id=user_id)
-        all_records = sorted(all_records, key=lambda r: (r.importance_score, r.created_at), reverse=True)[:limit]
+            # Relevance decides here, not importance: safety records would come first for every query
+            all_records = self._semantic_filter(all_records, query)
+        else:
+            all_records = sorted(all_records, key=lambda r: (r.importance_score, r.created_at), reverse=True)
+        all_records = all_records[:limit]
         retrieval_time_ms = int((time.perf_counter() - start_time) * 1000)
         return RetrieveMemoryResult(
             records=all_records, total_found=len(all_records),
@@ -521,9 +531,23 @@ class MemoryService(ServiceBase):
             previous_session_summary=previous_summary, user_profile_loaded=True,
         )
 
+    def _require_session_owner(self, user_id: UUID, session_id: UUID) -> None:
+        """Raise ``SessionOwnershipError`` when the active session belongs to somebody other than the user.
+
+        An active session is found by its id alone. An id without one passes: callers may use an id that
+        was never started here, and its records are looked up by user.
+        """
+        session = self._active_sessions.get(session_id)
+        if session is not None and session.user_id != user_id:
+            raise SessionOwnershipError
+
     async def end_session(self, user_id: UUID, session_id: UUID,
                           trigger_consolidation: bool, include_summary: bool) -> SessionEndResult:
-        """End a session and optionally trigger consolidation."""
+        """End a session and optionally trigger consolidation.
+
+        Raises ``SessionOwnershipError``, with nothing changed, when it is another user's session.
+        """
+        self._require_session_owner(user_id, session_id)
         self._stats["sessions_ended"] += 1
         session = self._active_sessions.get(session_id)
         if not session:
@@ -572,16 +596,19 @@ class MemoryService(ServiceBase):
                           metadata: dict[str, Any]) -> AddMessageResult:
         """Add a message to the current session.
 
+        ``role`` and ``emotion_detected`` win over the metadata, whose reserved keys are dropped.
+        Raises ``SessionOwnershipError``, with nothing stored, when it is another user's session.
         Raises ``MemoryPersistenceError``, with nothing cached, when the durable store fails.
         ``working_memory_updated`` is False when the user was erased before the message could be written.
         """
+        self._require_session_owner(user_id, session_id)
         start_time = time.perf_counter()
         importance = importance_override if importance_override is not None else self._calculate_importance(content, role)
         record = MemoryRecord(
             user_id=user_id, session_id=session_id, tier="tier_3_session",
             content=content, content_type="message", importance_score=importance,
             retention_category="medium_term",
-            metadata={"emotion": emotion_detected, **metadata, "role": role},
+            metadata={**_strip_reserved(metadata), "role": role, "emotion": emotion_detected},
         )
         # Safety override: crisis content is always permanent
         self._apply_crisis_retention(record, "crisis_safety_override_message")
@@ -637,11 +664,13 @@ class MemoryService(ServiceBase):
                           apply_decay: bool) -> ConsolidationResult:
         """Trigger memory consolidation pipeline.
 
+        Raises ``SessionOwnershipError``, with nothing changed, when it is another user's session.
         Raises ``MemoryPersistenceError`` when a durable write fails; the summary and the facts are
         cached only once all of them are stored. The writes are separate transactions: repeating the
         call decays the memories again and replaces the summary, but stores again the facts that were
         already written. Does nothing when the user was erased before it could begin.
         """
+        self._require_session_owner(user_id, session_id)
         self._stats["consolidations"] += 1
         async with self._writing(user_id) as current:
             if not current or not self._consolidation_pipeline:
@@ -784,69 +813,51 @@ class MemoryService(ServiceBase):
         )
 
     async def delete_user_data(self, user_id: UUID) -> None:
-        """Delete all user data (GDPR right-to-erasure, REV-17).
+        """Delete all user data (GDPR right-to-erasure, REV-17), as the DELETE route asks for it.
 
-        Routes every persistent store the service owns — Postgres, Weaviate AND
-        Redis — through the shared, fail-loud ``UserDataErasure`` orchestrator:
-        ALL registered stores are attempted, and if ANY fails an
-        ``ErasureIncomplete`` is raised so a partial erasure is NEVER reported
-        complete. In-memory tier caches are cleared only **after** the durable
-        stores have been fully purged. Preserves the existing contract (returns
-        ``None``; the DELETE endpoint maps that to HTTP 204).
+        Every store is attempted, as the target user: row level security would hide the rows from anybody
+        else, an admin included. Raises ``ErasureIncomplete`` when one of them fails. The process has
+        forgotten the user by then in either case.
 
-        It waits for the user's writes in flight and holds off new ones, so that none of
-        them fills a store or a cache again behind the erasure.
+        It waits for the user's writes in flight and holds off new ones until the last store is done, so that
+        none of them fills a store or a cache again behind the erasure. It leaves no mark on the user, who may
+        keep the account and write again.
         """
-        gate = self._user_gate(user_id)
-        async with gate.lock:
-            await self._erase_user(user_id)
-            gate.erasures += 1
-
-    async def _erase_user(self, user_id: UUID) -> None:
-        """The erasure itself; the caller holds the user's gate."""
-        # 1. Delete from all durable stores under the fail-loud contract. Wiring
-        #    Redis in here (previously never called) is part of REV-17.
-        erasure = build_user_data_erasure(
-            postgres_repo=self._postgres_repo,
-            weaviate_repo=self._weaviate_repo,
-            redis_cache=self._redis,
-        )
-        if erasure.store_names:
-            # P1-2 (Phase C gate) / C.2 RLS: the memory Postgres tables are
-            # RLS-protected (migration 006). The erase endpoint authenticates the
-            # CALLER, so the request GUC (app.current_user_id) is the caller's id.
-            # For an admin erasing ANOTHER user that would RLS-filter every DELETE
-            # to the admin's own rows and silently erase nothing while attesting
-            # complete. Scope the GUC to the TARGET user for the duration of the
-            # erase (so RLS admits the target's rows), then restore the caller's
-            # context in finally.
-            from solace_common.request_context import (
-                reset_current_user_id,
-                set_current_user_id,
-            )
-            token = set_current_user_id(str(user_id))
-            try:
-                await erasure.erase(
-                    str(user_id),
-                    audit_emit=lambda report: logger.info(
-                        "gdpr_erasure_complete", **report.to_dict()
-                    ),
-                )
-            finally:
-                reset_current_user_id(token)
-
-        # 2. Only clear in-memory caches after persistent deletes succeed.
-        self._tier_1_input.pop(user_id, None)
-        self._tier_2_working.pop(user_id, None)
-        self._tier_3_session.pop(user_id, None)
-        self._tier_4_episodic.pop(user_id, None)
-        self._tier_5_semantic.pop(user_id, None)
-        self._user_profiles.pop(user_id, None)
-        self._user_session_counts.pop(user_id, None)
-        for sid, session in list(self._active_sessions.items()):
-            if session.user_id == user_id:
-                del self._active_sessions[sid]
+        async with self._erasing(user_id):
+            erasure = self._store_erasure()
+            if erasure.store_names:
+                with acting_as_user(user_id):
+                    await erasure.erase(
+                        str(user_id),
+                        audit_emit=lambda report: logger.info("gdpr_erasure_complete", **report.to_dict()),
+                    )
         logger.info("user_data_deleted", user_id=str(user_id))
+
+    def build_erasure(self) -> UserDataErasure:
+        """The erasure of this service's stores for the ``user.deleted`` consumer, which acts as the user.
+
+        The consumer runs it store by store, so each store holds off the user's writes by itself. A write
+        that waited for one is dropped; one sent between two stores is kept like any other new data.
+        """
+        return self._store_erasure(guard=self._erasing)
+
+    def _store_erasure(self, **options: Any) -> UserDataErasure:
+        return build_user_data_erasure(postgres_repo=self._postgres_repo, weaviate_repo=self._weaviate_repo,
+                                       redis_cache=self._redis, not_started=self._stores_not_started, **options)
+
+    async def purge_user_state(self, user_id: UUID) -> None:
+        """Forget what the process holds of the user, once their writes in flight are done. Can be repeated."""
+        async with self._erasing(user_id):
+            pass
+
+    def _forget_user(self, user_id: UUID) -> None:
+        """Drop the user from every tier, session, profile and count of this process."""
+        for held in (self._tier_1_input, self._tier_2_working, self._tier_3_session, self._tier_4_episodic,
+                     self._tier_5_semantic, self._user_profiles, self._user_session_counts):
+            held.pop(user_id, None)
+        for session_id, session in list(self._active_sessions.items()):
+            if session.user_id == user_id:
+                del self._active_sessions[session_id]
 
     async def get_status(self) -> dict[str, Any]:
         """Get service status and statistics."""
@@ -940,41 +951,23 @@ class MemoryService(ServiceBase):
         except OverflowError:
             return None
 
-    async def _semantic_filter(self, records: list[MemoryRecord], query: str,
-                                user_id: UUID | None = None) -> list[MemoryRecord]:
-        """Filter records using Weaviate vector search, in-memory BM25, or substring fallback."""
-        # Tier 1: Weaviate keyword search (no embedding needed)
-        if self._weaviate_repo and user_id:
-            try:
-                weaviate_results = await self._weaviate_repo.search_by_keyword(
-                    keyword=query, user_id=user_id, limit=len(records),
-                )
-                if weaviate_results:
-                    ranked_ids = {str(r.record_id) for r in weaviate_results if r.score > 0}
-                    filtered = [r for r in records if str(r.record_id) in ranked_ids]
-                    if filtered:
-                        return filtered
-            except Exception as e:
-                logger.warning("weaviate_search_failed", error=str(e))
+    @staticmethod
+    def _semantic_filter(records: list[MemoryRecord], query: str) -> list[MemoryRecord]:
+        """The caller's records that match the query, each once: the best match first, then the newest.
 
-        # Tier 2: In-memory hybrid search engine
-        if self._search_engine is not None:
-            try:
-                # All users share the engine and no erasure reaches it, so it holds the text only for
-                # this search. Do not await before the clear: another call would see or lose text.
-                try:
-                    for record in records:
-                        self._search_engine.index_document(record.record_id, record.content)
-                    results = self._search_engine.search(query, limit=len(records))
-                finally:
-                    self._search_engine.clear()
-                ranked_ids = {r.doc_id for r in results if r.score > 0}
-                return [r for r in records if r.record_id in ranked_ids]
-            except Exception as e:
-                logger.warning("hybrid_search_failed_using_fallback", error_type=type(e).__name__)
-
-        # Tier 3: Substring fallback
-        return [r for r in records if query.lower() in r.content.lower()]
+        They are ranked with BM25; only when that finds nothing does a substring match decide.
+        """
+        # A record can be in two tiers. The deeper tier has the full copy: Redis keeps no safety flag
+        by_id = {r.record_id: r for r in sorted(records, key=lambda r: r.tier)}
+        scores: dict[UUID, float] = {}
+        try:
+            scores = dict(rank_bm25([(r.record_id, r.content) for r in by_id.values()], query, limit=len(by_id)))
+        except Exception as e:
+            logger.warning("hybrid_search_failed_using_fallback", error_type=type(e).__name__)
+        if not scores:
+            scores = {r.record_id: 0.0 for r in by_id.values() if query.lower() in r.content.lower()}
+        return sorted((by_id[record_id] for record_id in scores),
+                      key=lambda r: (scores[r.record_id], r.created_at), reverse=True)
 
     async def _get_previous_session_summary(self, user_id: UUID) -> str | None:
         """Get summary from previous session: from the durable store alone when there is one."""

@@ -12,10 +12,10 @@ Prometheus evaluates `infrastructure/prometheus/rules/solace.yml` every 15 secon
 
 ## Set up
 
-Every `docker compose` command in this runbook needs the production env file and the same three compose files. Go to the repository root and set both once in each shell (Compose 2.24 or later, as for `docker-compose.prod.yml`):
+Every `docker compose` command in this runbook needs the environment's settings file, which holds no secret (`/etc/solace/staging.env` on staging), and the same three compose files. Only root can read that file: open a root shell (`sudo -i`), go to the repository root (`/opt/solace` on the AWS host) and set both once in each shell (Compose 2.24 or later, as for `docker-compose.prod.yml`):
 
 ```bash
-export COMPOSE_ENV_FILES=.env.prod
+export COMPOSE_ENV_FILES=/etc/solace/production.env
 export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml
 ```
 
@@ -34,8 +34,10 @@ Without `docker-compose.observability.yml` the rules still run, but nobody is ma
 | `ALERTMANAGER_EMAIL_TO` | The operations mailbox. Required. A person must watch it at all hours. |
 | `ALERTMANAGER_EMAIL_FROM` | The sender. Required by the container, although the env contract does not enforce it. |
 | `ALERTMANAGER_SMTP_SMARTHOST` | The relay, as `host:port`. Required. Port 587 uses STARTTLS, port 465 uses TLS from the start. |
-| `ALERTMANAGER_SMTP_USERNAME`, `ALERTMANAGER_SMTP_PASSWORD` | The relay login. Set both or neither. With only a password, the login is left out. |
+| `ALERTMANAGER_SMTP_USERNAME` | The relay login. Set it only together with the password file below; empty means no login. |
 | `ALERTMANAGER_SMTP_REQUIRE_TLS` | `true` (default) or `false`. `false` turns TLS off and is only for a local mail sink: the container refuses it for any host that is not a plain compose service name or `localhost`, and together with a login. |
+
+**The relay password is a file, not a line of the env file.** It is an entry of the environment's SOPS file, and the render writes it into the file `ALERTMANAGER_SMTP_PASSWORD` in `SOLACE_SECRETS_DIR`; staging and production ignore a line of that name in the env file. The file must exist, and an empty one means no login. After a change render again and run `docker compose up -d --force-recreate`: a plain `up -d` keeps the old value ([secrets runbook](secrets.md)).
 
 **Use a different mail provider from `EMAIL_SMTP_HOST` (D-12).** If both use the same relay, an outage that stops the crisis pages also stops the mail that reports it.
 

@@ -5,12 +5,13 @@ Provides endpoints for 5-tier memory operations, context assembly, and consolida
 from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 from uuid import UUID
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 import structlog
 
-from .domain.models import MemoryPersistenceError
+from .domain.models import MemoryPersistenceError, SessionOwnershipError
 from .domain.service import MemoryService
 from .schemas import (
     MemoryTier, RetentionCategory, MemoryRecordDTO,
@@ -25,14 +26,17 @@ from .schemas import (
 )
 
 from solace_infrastructure.gdpr import ErasureIncomplete
+from solace_security.audit_runtime import audit_phi_access
 from solace_security.middleware import (
     AuthenticatedUser,
     AuthenticatedService,
+    can_access_subject,
     get_current_user,
     get_current_user_optional,
     require_roles,
     require_permissions,
     require_service_permission,
+    set_subject_context,
 )
 from solace_security import Role, Permission
 from solace_security.service_auth import ServicePermission
@@ -40,8 +44,32 @@ from solace_security.service_auth import ServicePermission
 logger = structlog.get_logger(__name__)
 router = APIRouter(tags=["memory"])
 
-# Roles that may read and write another user's memory (D-21) until WS-17.12 scopes them.
-_STAFF_ROLES = (Role.CLINICIAN.value, Role.ADMIN.value)
+# Whose memory the running request asked for, as the access check saw it: that is the id the audit names.
+_requested_subject: ContextVar[str | None] = ContextVar("memory_requested_subject", default=None)
+
+
+def _audited_subject(request: Request) -> str | None:
+    """The patient of the request, also when it was refused; None when it never named one.
+
+    Always the canonical id: the audit writer does not take every form that a route does, and the caller
+    must not be able to choose one that leaves the patient out of the row. The path decides only when the
+    handler never ran. The value is taken, not read: another request in the same task must not find it.
+    """
+    checked = _requested_subject.get()
+    _requested_subject.set(None)
+    if checked is not None:
+        return checked
+    try:
+        return str(UUID(request.path_params["user_id"]))
+    except (KeyError, ValueError):
+        return None
+
+
+# Metadata that only this API writes, on what staff store about a patient
+_STAFF_MARKS = frozenset({"author", "about_session"})
+
+# On every route with a subject, first in its list: a refusal by an earlier dependency would leave no row.
+_AUDITED = [Depends(audit_phi_access("memory", subject=_audited_subject))]
 
 
 def get_memory_service(request: Request) -> MemoryService:
@@ -52,30 +80,93 @@ def get_memory_service(request: Request) -> MemoryService:
     return request.app.state.memory_service
 
 
-def _authorize(
-    current_user: AuthenticatedUser, subject_user_id: UUID, *, staff_roles: tuple[str, ...]
-) -> None:
-    """403 unless the caller is the subject or holds one of ``staff_roles``.
+async def _authorize(current_user: AuthenticatedUser, subject_user_id: UUID) -> None:
+    """403 unless the caller may reach the subject's memory (D-21); then the subject is the RLS user.
 
-    The subject is a ``UUID`` and the principal's id a ``str``, so both are compared as
-    strings (MVP-059). Call it first in a handler, before any log line or service call.
+    The subject themself may, and a clinician who is assigned to them or answered their crisis; an admin
+    may not. Await it first in a handler, before any log line or service call. A failed lookup raises:
+    it never lets anybody in. Never use it for a deletion, see ``_authorize_deletion``.
     """
-    if str(subject_user_id) == str(current_user.user_id) or current_user.has_any_role(list(staff_roles)):
-        return
-    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot access another user's memory")
+    subject = str(subject_user_id)
+    _requested_subject.set(subject)
+    if not await can_access_subject(current_user, subject):
+        raise _forbidden()
+    set_subject_context(subject)
 
 
-def _require_session_owner(memory_service: MemoryService, subject_user_id: UUID, session_id: UUID) -> None:
-    """404 when the active session belongs to somebody other than the subject.
+def _authorize_deletion(current_user: AuthenticatedUser, subject_user_id: UUID) -> None:
+    """403 unless the caller is the subject or an admin; then the subject is the RLS user.
 
-    The service finds an active session by its id alone, so the subject that ``_authorize``
-    accepted says nothing about the session. Call it straight after ``_authorize``. An id
-    without an active session passes: callers may use one that was never started here.
-    WS-17.12 moves this check into ``MemoryService``.
+    An assigned clinician passes ``can_access_subject`` for every verb, so it does not decide here.
     """
-    session = memory_service._active_sessions.get(session_id)
-    if session is not None and session.user_id != subject_user_id:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
+    subject = str(subject_user_id)
+    _requested_subject.set(subject)
+    if subject != str(current_user.user_id) and not current_user.has_role(Role.ADMIN.value):
+        raise _forbidden()
+    set_subject_context(subject)
+
+
+def _forbidden() -> HTTPException:
+    return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot access another user's memory")
+
+
+def _is_subject(current_user: AuthenticatedUser, subject_user_id: UUID) -> bool:
+    """Whether the caller is the subject. A service acting for them is: it carries the subject's id."""
+    try:
+        return UUID(current_user.user_id) == subject_user_id
+    except ValueError:
+        return False
+
+
+def _require_own_message(current_user: AuthenticatedUser, subject_user_id: UUID) -> None:
+    """403 when somebody other than the subject sends a message, an assigned clinician included.
+
+    It would read as the subject's own words in the chat context and in the crisis history.
+    """
+    if not _is_subject(current_user, subject_user_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="Only the user, or a service acting for them, may add a message")
+
+
+def _without_staff_marks(metadata: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in metadata.items() if key not in _STAFF_MARKS}
+
+
+def _as_staff_note(request: StoreMemoryRequest) -> tuple[UUID | None, dict[str, Any]]:
+    """The session and the metadata of what somebody other than the subject stores.
+
+    Every turn of a session without the role "assistant" reads as the subject's own words, in the chat
+    context too. So such a note claims no speaker, is refused in the working memory, and in the session
+    memory it is no turn: the session it is about is a mark only.
+    """
+    if request.tier is MemoryTier.WORKING_MEMORY:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="Only the user, or a service acting for them, may write to the working memory")
+    metadata = {key: value for key, value in _without_staff_marks(request.metadata).items() if key != "role"}
+    metadata["author"] = "staff"
+    if request.tier is not MemoryTier.SESSION_MEMORY or request.session_id is None:
+        return request.session_id, metadata
+    return None, {**metadata, "about_session": str(request.session_id)}
+
+
+def _require_service_for_assistant_role(current_user: AuthenticatedUser, role: str) -> None:
+    """403 when somebody other than a service, acting for the user, sends a message as the assistant.
+
+    What the assistant wrote is left out of the crisis history, so a user's own token must not be
+    able to label a disclosure that way.
+    """
+    if role != "user" and current_user.via_service is None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="Only a service may add an assistant message")
+
+
+@contextmanager
+def _foreign_session_as_404() -> Iterator[None]:
+    """Answer 404 for another user's session: a 403 would confirm that it exists."""
+    try:
+        yield
+    except SessionOwnershipError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found") from None
 
 
 @contextmanager
@@ -88,22 +179,26 @@ def _store_unavailable_as_503() -> Iterator[None]:
                             detail="Memory store unavailable") from None
 
 
-@router.post("/store", response_model=StoreMemoryResponse, status_code=status.HTTP_201_CREATED)
+@router.post("/store", response_model=StoreMemoryResponse, dependencies=_AUDITED, status_code=status.HTTP_201_CREATED)
 async def store_memory(
     request: StoreMemoryRequest,
     current_user: AuthenticatedUser = Depends(get_current_user),
     memory_service: MemoryService = Depends(get_memory_service),
 ) -> StoreMemoryResponse:
     """Store a memory record to the specified tier."""
-    _authorize(current_user, request.user_id, staff_roles=_STAFF_ROLES)
+    await _authorize(current_user, request.user_id)
+    if _is_subject(current_user, request.user_id):
+        session_id, metadata = request.session_id, _without_staff_marks(request.metadata)
+    else:
+        session_id, metadata = _as_staff_note(request)
     logger.info("store_memory_requested", user_id=str(request.user_id), tier=request.tier.value,
                 authenticated_user=str(current_user.user_id))
     with _store_unavailable_as_503():
         result = await memory_service.store_memory(
-            user_id=request.user_id, session_id=request.session_id, content=request.content,
+            user_id=request.user_id, session_id=session_id, content=request.content,
             content_type=request.content_type, tier=request.tier.value,
             retention_category=request.retention_category.value,
-            importance_score=request.importance_score, metadata=request.metadata,
+            importance_score=request.importance_score, metadata=metadata,
         )
     return StoreMemoryResponse(
         record_id=result.record_id, user_id=request.user_id,
@@ -112,14 +207,14 @@ async def store_memory(
     )
 
 
-@router.post("/retrieve", response_model=RetrieveMemoryResponse, status_code=status.HTTP_200_OK)
+@router.post("/retrieve", response_model=RetrieveMemoryResponse, dependencies=_AUDITED, status_code=status.HTTP_200_OK)
 async def retrieve_memories(
     request: RetrieveMemoryRequest,
     current_user: AuthenticatedUser = Depends(get_current_user),
     memory_service: MemoryService = Depends(get_memory_service),
 ) -> RetrieveMemoryResponse:
     """Retrieve memories based on query and filters."""
-    _authorize(current_user, request.user_id, staff_roles=_STAFF_ROLES)
+    await _authorize(current_user, request.user_id)
     logger.info("retrieve_memories_requested", user_id=str(request.user_id),
                 query_present=request.query is not None, query_length=len(request.query or ""),
                 authenticated_user=str(current_user.user_id))
@@ -143,14 +238,14 @@ async def retrieve_memories(
     )
 
 
-@router.post("/context", response_model=ContextAssemblyResponse, status_code=status.HTTP_200_OK)
+@router.post("/context", response_model=ContextAssemblyResponse, dependencies=_AUDITED, status_code=status.HTTP_200_OK)
 async def assemble_context(
     request: ContextAssemblyRequest,
     current_user: AuthenticatedUser = Depends(get_current_user),
     memory_service: MemoryService = Depends(get_memory_service),
 ) -> ContextAssemblyResponse:
     """Assemble context for LLM within token budget."""
-    _authorize(current_user, request.user_id, staff_roles=_STAFF_ROLES)
+    await _authorize(current_user, request.user_id)
     logger.info("context_assembly_requested", user_id=str(request.user_id),
                 token_budget=request.token_budget, authenticated_user=str(current_user.user_id))
     with _store_unavailable_as_503():
@@ -169,14 +264,15 @@ async def assemble_context(
     )
 
 
-@router.post("/session/start", response_model=SessionStartResponse, status_code=status.HTTP_201_CREATED)
+@router.post("/session/start", response_model=SessionStartResponse,
+             dependencies=_AUDITED, status_code=status.HTTP_201_CREATED)
 async def start_session(
     request: SessionStartRequest,
     current_user: AuthenticatedUser = Depends(get_current_user),
     memory_service: MemoryService = Depends(get_memory_service),
 ) -> SessionStartResponse:
     """Start a new session for user."""
-    _authorize(current_user, request.user_id, staff_roles=_STAFF_ROLES)
+    await _authorize(current_user, request.user_id)
     logger.info("session_start_requested", user_id=str(request.user_id),
                 authenticated_user=str(current_user.user_id))
     with _store_unavailable_as_503():
@@ -192,18 +288,17 @@ async def start_session(
     )
 
 
-@router.post("/session/end", response_model=SessionEndResponse, status_code=status.HTTP_200_OK)
+@router.post("/session/end", response_model=SessionEndResponse, dependencies=_AUDITED, status_code=status.HTTP_200_OK)
 async def end_session(
     request: SessionEndRequest,
     current_user: AuthenticatedUser = Depends(get_current_user),
     memory_service: MemoryService = Depends(get_memory_service),
 ) -> SessionEndResponse:
     """End a session and optionally trigger consolidation."""
-    _authorize(current_user, request.user_id, staff_roles=_STAFF_ROLES)
-    _require_session_owner(memory_service, request.user_id, request.session_id)
+    await _authorize(current_user, request.user_id)
     logger.info("session_end_requested", user_id=str(request.user_id),
                 session_id=str(request.session_id), authenticated_user=str(current_user.user_id))
-    with _store_unavailable_as_503():
+    with _store_unavailable_as_503(), _foreign_session_as_404():
         result = await memory_service.end_session(
             user_id=request.user_id, session_id=request.session_id,
             trigger_consolidation=request.trigger_consolidation,
@@ -217,24 +312,26 @@ async def end_session(
     )
 
 
-@router.post("/session/message", response_model=AddMessageResponse, status_code=status.HTTP_201_CREATED)
+@router.post("/session/message", response_model=AddMessageResponse,
+             dependencies=_AUDITED, status_code=status.HTTP_201_CREATED)
 async def add_message(
     request: AddMessageRequest,
     current_user: AuthenticatedUser = Depends(get_current_user),
     memory_service: MemoryService = Depends(get_memory_service),
 ) -> AddMessageResponse:
     """Add a message to the current session."""
-    _authorize(current_user, request.user_id, staff_roles=_STAFF_ROLES)
-    _require_session_owner(memory_service, request.user_id, request.session_id)
+    await _authorize(current_user, request.user_id)
+    _require_service_for_assistant_role(current_user, request.role)
+    _require_own_message(current_user, request.user_id)
     logger.info("add_message_requested", user_id=str(request.user_id),
                 session_id=str(request.session_id), role=request.role,
                 authenticated_user=str(current_user.user_id))
-    with _store_unavailable_as_503():
+    with _store_unavailable_as_503(), _foreign_session_as_404():
         result = await memory_service.add_message(
             user_id=request.user_id, session_id=request.session_id,
             role=request.role, content=request.content,
             emotion_detected=request.emotion_detected,
-            importance_override=request.importance_override, metadata=request.metadata,
+            importance_override=request.importance_override, metadata=_without_staff_marks(request.metadata),
         )
     return AddMessageResponse(
         message_id=result.message_id, session_id=request.session_id,
@@ -244,18 +341,18 @@ async def add_message(
     )
 
 
-@router.post("/consolidate", response_model=ConsolidationResponse, status_code=status.HTTP_200_OK)
+@router.post("/consolidate", response_model=ConsolidationResponse,
+             dependencies=_AUDITED, status_code=status.HTTP_200_OK)
 async def trigger_consolidation(
     request: ConsolidationRequest,
     current_user: AuthenticatedUser = Depends(get_current_user),
     memory_service: MemoryService = Depends(get_memory_service),
 ) -> ConsolidationResponse:
     """Trigger memory consolidation pipeline for a session."""
-    _authorize(current_user, request.user_id, staff_roles=_STAFF_ROLES)
-    _require_session_owner(memory_service, request.user_id, request.session_id)
+    await _authorize(current_user, request.user_id)
     logger.info("consolidation_requested", user_id=str(request.user_id),
                 session_id=str(request.session_id), authenticated_user=str(current_user.user_id))
-    with _store_unavailable_as_503():
+    with _store_unavailable_as_503(), _foreign_session_as_404():
         result = await memory_service.consolidate(
             user_id=request.user_id, session_id=request.session_id,
             extract_facts=request.extract_facts, generate_summary=request.generate_summary,
@@ -270,17 +367,18 @@ async def trigger_consolidation(
     )
 
 
-@router.get("/profile/{user_id}", response_model=UserProfileResponse, status_code=status.HTTP_200_OK)
+@router.get("/profile/{user_id}", response_model=UserProfileResponse,
+            dependencies=_AUDITED, status_code=status.HTTP_200_OK)
 async def get_user_profile(
     user_id: UUID,
     include_knowledge_graph: bool = False,
     include_session_history: bool = True,
-    session_limit: int = 10,
+    session_limit: int = Query(default=10, ge=1, le=50),
     current_user: AuthenticatedUser = Depends(get_current_user),
     memory_service: MemoryService = Depends(get_memory_service),
 ) -> UserProfileResponse:
     """Get user profile from memory."""
-    _authorize(current_user, user_id, staff_roles=_STAFF_ROLES)
+    await _authorize(current_user, user_id)
     logger.info("user_profile_requested", user_id=str(user_id), authenticated_user=str(current_user.user_id))
     with _store_unavailable_as_503():
         result = await memory_service.get_user_profile(
@@ -311,15 +409,15 @@ async def get_service_status(
         return await memory_service.get_status()
 
 
-@router.delete("/user/{user_id}", status_code=status.HTTP_204_NO_CONTENT, response_class=Response)
+@router.delete("/user/{user_id}",
+               dependencies=_AUDITED, status_code=status.HTTP_204_NO_CONTENT, response_class=Response)
 async def delete_user_data(
     user_id: UUID,
     current_user: AuthenticatedUser = Depends(get_current_user),
     memory_service: MemoryService = Depends(get_memory_service),
 ) -> Response:
     """Delete all memory data for a user (GDPR compliance)."""
-    # Only self-deletion or admin deletion
-    _authorize(current_user, user_id, staff_roles=(Role.ADMIN.value,))
+    _authorize_deletion(current_user, user_id)
     logger.info("user_data_deletion_requested", user_id=str(user_id),
                 authenticated_user=str(current_user.user_id))
     with _store_unavailable_as_503():

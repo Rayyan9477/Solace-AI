@@ -20,8 +20,9 @@ from identity_testkit import (
     claims,
     client_for,
     enable_google_oauth,
-    google_round_trip,
+    google_sign_in,
     login,
+    reauth_headers,
     seed_user,
 )
 from runtime_fakes import fake_runtime
@@ -50,6 +51,11 @@ STORES = pytest.mark.parametrize("make_manager", [
     SessionManager,
     lambda config: RedisSessionManager(fakeredis.aioredis.FakeRedis(decode_responses=True), config),
 ], ids=["memory", "redis"])
+
+
+async def _change_headers(client, tokens, method) -> dict[str, str]:
+    """A deletion also needs a re-authentication (MVP-229)."""
+    return await reauth_headers(client, tokens) if method == "DELETE" else bearer(tokens["access_token"])
 
 
 def _error(response) -> tuple[int, str]:
@@ -113,13 +119,19 @@ class _DownBlacklist(shared_auth.InMemoryTokenBlacklist):
         raise ConnectionError("redis down")
 
 
+def _revocations_go_to(state, store) -> None:
+    """The session manager writes them for the revoker too (WS-08.13)."""
+    state.session_revoker._blacklist = store
+    state.session_manager.attach_revocation_blacklist(store, access_token_ttl=QUARTER)
+
+
 async def test_mvp_212_revocation_backend_errors_fail_closed():
     app, state = build_identity_app()
     await seed_user(state)
     async with client_for(app) as c:
         tokens = await login(c)
         state.jwt_service._blacklist = _DownBlacklist()
-        state.session_revoker._blacklist = state.jwt_service._blacklist
+        _revocations_go_to(state, state.jwt_service._blacklist)
         r = await c.post(LOGOUT, headers=bearer(tokens["access_token"]))
     assert r.status_code == 503 and r.json()["error"]["code"] == "IDENTITY_BACKEND_UNAVAILABLE"
 
@@ -224,15 +236,15 @@ async def test_mvp_212_a_logout_without_a_session_claim_ends_every_session():
             assert (await c.post(LOGOUT, headers=bearer(token))).status_code == 401
 
 
-@pytest.mark.parametrize("method, path, body", [("POST", PASSWORD_CHANGE, CHANGE), ("DELETE", ME, None)],
+@pytest.mark.parametrize("method, path, body, answer", [("POST", PASSWORD_CHANGE, CHANGE, 204), ("DELETE", ME, None, 202)],
                          ids=["password-change", "account-deletion"])
-async def test_mvp_212_an_account_change_ends_the_access_tokens_of_every_device(method, path, body):
+async def test_mvp_212_an_account_change_ends_the_access_tokens_of_every_device(method, path, body, answer):
     app, state = build_identity_app()
     await seed_user(state)
     async with client_for(app) as c:
         devices = [await login(c), await login(c)]
-        r = await c.request(method, path, headers=bearer(devices[0]["access_token"]), json=body)
-        assert r.status_code == 204, r.text
+        r = await c.request(method, path, headers=await _change_headers(c, devices[0], method), json=body)
+        assert r.status_code == answer, r.text
         for device in devices:
             assert (await c.post(LOGOUT, headers=bearer(device["access_token"]))).status_code == 401
             assert await state.token_blacklist.is_session_revoked(claims(device["access_token"])["sid"])
@@ -257,7 +269,7 @@ async def test_mvp_212_google_tokens_carry_the_session_and_method():
     enable_google_oauth(state, identity=GoogleIdentity(provider_user_id="g-1", email="new@example.com",
                                                        email_verified=True))
     async with client_for(app) as c:
-        tokens = (await google_round_trip(c)).json()
+        tokens = (await google_sign_in(c)).json()
         access = claims(tokens["access_token"])
         assert (access["amr"], access["mfa"]) == (["google"], False)
         assert await state.session_manager.validate_session(UUID(access["sid"]))
@@ -364,7 +376,8 @@ async def _down(*args, **kwargs):
 
 async def test_mvp_212_a_failing_session_store_is_503_on_every_sign_in_route(monkeypatch):
     app, state = build_identity_app()
-    await seed_user(state)
+    user = await seed_user(state)
+    await state.oauth_account_repository.link(user.user_id, "google", "g-1")
     enable_google_oauth(state, identity=GoogleIdentity(provider_user_id="g-1", email="alice@example.com",
                                                        email_verified=True))
     async with client_for(app) as c:
@@ -375,32 +388,27 @@ async def test_mvp_212_a_failing_session_store_is_503_on_every_sign_in_route(mon
             answers = [
                 await c.post("/api/v1/auth/login", json={"email": "alice@example.com", "password": PASSWORD}),
                 await c.post(REFRESH, json={"refresh_token": tokens["refresh_token"]}),
-                await google_round_trip(c),
+                await google_sign_in(c),
             ]
     assert [_error(r) for r in answers] == [(503, "IDENTITY_BACKEND_UNAVAILABLE")] * 3
     assert "synthetic-secret" not in repr(logs) + "".join(r.text for r in answers)
 
 
-@pytest.mark.parametrize("method, path, body, done", [
-    ("POST", PASSWORD_CHANGE, CHANGE, "Your password was changed, but"),
-    ("DELETE", ME, None, "Your account was deleted, but"),
-], ids=["password-change", "account-deletion"])
-async def test_mvp_212_an_account_change_whose_revocation_failed_says_so(method, path, body, done):
+async def test_mvp_212_a_password_change_whose_revocation_failed_says_so():
     app, state = build_identity_app()
     user = await seed_user(state)
     async with client_for(app) as c:
         tokens = await login(c)
-        state.session_revoker._blacklist = _DownBlacklist()
+        _revocations_go_to(state, _DownBlacklist())
         with capture_logs() as logs:
-            r = await c.request(method, path, headers=bearer(tokens["access_token"]), json=body)
+            r = await c.post(PASSWORD_CHANGE, headers=bearer(tokens["access_token"]), json=CHANGE)
         assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
-        assert r.json()["error"]["message"].startswith(done)
-        stored = await state.user_repository.get_by_id(user.user_id)
-        assert stored is None or stored.password_hash != user.password_hash
+        assert r.json()["error"]["message"].startswith("Your password was changed, but")
+        assert (await state.user_repository.get_by_id(user.user_id)).password_hash != user.password_hash
         (line,) = (entry for entry in logs if entry["log_level"] == "error")
         assert (line["user_id"], line["error_type"]) == (str(user.user_id), "ConnectionError")
         # The half that worked holds for good: the sessions are gone, not only blocked for some minutes.
-        state.session_revoker._blacklist = state.token_blacklist  # it holds no key; while it fails the answer is a 503
+        _revocations_go_to(state, state.token_blacklist)  # it holds no key; while it fails the answer is a 503
         refused = await c.post(REFRESH, json={"refresh_token": tokens["refresh_token"]})
         assert _error(refused) == (401, "SESSION_EXPIRED")
 
@@ -431,33 +439,37 @@ async def _assert_all_ended(client, devices) -> None:
 
 @STORES
 @pytest.mark.parametrize("broken", ["index", "first-key", "second-key", "last-key"])
-@pytest.mark.parametrize("method, path, body, answer", [
-    ("POST", PASSWORD_CHANGE, CHANGE, 204), ("DELETE", ME, None, 400),
-], ids=["password-change", "account-deletion"])
-async def test_mvp_212_repeating_a_failed_account_change_ends_every_device(
-    monkeypatch, make_manager, broken, method, path, body, answer,
+@pytest.mark.parametrize("method, path, body", [("POST", PASSWORD_CHANGE, CHANGE), ("DELETE", ME, None)],
+                         ids=["password-change", "account-deletion"])
+async def test_mvp_212_an_account_change_whose_revocation_failed_still_ends_every_device(
+    monkeypatch, make_manager, broken, method, path, body,
 ):
-    """The change itself is stored, so the repeated request meets a changed account; it must still end the sessions."""
+    """The change itself is stored. A repeated password change ends the sessions. A deletion cannot be repeated, and its
+    answer is the receipt (MVP-229), so the ERROR names the user, and each device ends at its own next refresh."""
     store = _Flaky()
     app, state = build_identity_app(session_manager=make_manager(SessionConfig(secret_key=SECRET)),
                                     token_blacklist=store)
     await seed_user(state)
     async with client_for(app) as c:
         devices = await _devices(c)
-        with monkeypatch.context() as outage:
+        headers = await _change_headers(c, devices[0], method)
+        with monkeypatch.context() as outage, capture_logs() as logs:
             if broken == "index":
                 outage.setattr(state.session_manager, "get_user_sessions", _down)
             else:
                 store.left = {"first-key": 0, "second-key": 1, "last-key": LATER_DEVICES}[broken]
-            r = await c.request(method, path, headers=bearer(devices[0]["access_token"]), json=body)
-        assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
-        assert "try again" in r.json()["error"]["message"]
+            r = await c.request(method, path, headers=headers, json=body)
         store.left = None
-        r = await c.request(method, path, headers=bearer(devices[0]["access_token"]), json=body)
-        assert r.status_code == answer, r.text
+        if method == "DELETE":
+            assert r.status_code == 202, r.text
+            assert [e["event"] for e in logs if e["log_level"] == "error"] == ["erased_account_sessions_not_revoked"]
+            assert (await c.request(method, path, headers=headers)).status_code == 401
+        else:
+            assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
+            assert "try again" in r.json()["error"]["message"]
+            assert (await c.request(method, path, headers=headers, json=body)).status_code == 204
+            assert state.stats["password_changes"] == 1
         await _assert_all_ended(c, devices)
-    if answer == 204:
-        assert state.stats["password_changes"] == 1
 
 
 async def test_mvp_212_a_wrong_current_password_ends_nothing():
@@ -472,69 +484,81 @@ async def test_mvp_212_a_wrong_current_password_ends_nothing():
     assert (await state.user_repository.get_by_id(user.user_id)).password_hash == user.password_hash
 
 
-@pytest.mark.parametrize("failing", ["another-store", "event"])
-async def test_mvp_212_a_deletion_that_failed_after_the_account_was_gone_ends_every_device(monkeypatch, failing):
-    """Still an error, because the erasure did not finish; but nobody could end these sessions later."""
+def _lose_the_answer(monkeypatch, state) -> None:
+    """The last step of the erasure is stored, but its answer never arrives: the service reports a failure."""
+    anonymize = state.user_repository.anonymize
+
+    async def stored_but_unanswered(*args, **kwargs):
+        await anonymize(*args, **kwargs)
+        raise ConnectionError("synthetic-secret")
+
+    monkeypatch.setattr(state.user_repository, "anonymize", stored_but_unanswered)
+
+
+@pytest.mark.parametrize("failing, answer", [
+    ("answer-lost", (503, "ERASURE_INCOMPLETE")), ("deleted-meanwhile", (404, "USER_NOT_FOUND")),
+])
+async def test_mvp_212_a_deletion_that_failed_after_the_account_was_gone_ends_every_device(monkeypatch, failing, answer):
+    """Still an error, because nothing here tells how far the erasure went; but nobody could end these sessions later."""
     app, state = build_identity_app()
     user = await seed_user(state)
-    if failing == "event":
-        state.user_service._event_publisher = SimpleNamespace(publish_user_deleted=_down)
-    else:
-        monkeypatch.setattr(state.preferences_repository, "delete", _down)
     async with client_for(app) as c:
         devices = await _devices(c)
-        r = await c.request("DELETE", ME, headers=bearer(devices[0]["access_token"]))
-        assert r.status_code == 400
+        headers = await reauth_headers(c, devices[0])
+        if failing == "answer-lost":
+            _lose_the_answer(monkeypatch, state)
+        else:
+            assert (await state.user_service.delete_user(user.user_id, "user_request")).success
+        r = await c.request("DELETE", ME, headers=headers)
+        assert _error(r) == answer
         assert await state.user_repository.get_by_id(user.user_id) is None
         await _assert_all_ended(c, devices)
 
 
-@pytest.mark.parametrize("failing, told", [
-    ("another-store", "The deletion did not finish, and"), ("event", "The deletion did not finish, and"),
-    ("account-check", "The deletion did not finish, and"),
-    ("repeat-after-all", "Your account can no longer be found, but"),
-    ("repeat-after-some", "Your account can no longer be found, but"),
+@pytest.mark.parametrize("failing, answer", [
+    ("answer-lost", (503, "ERASURE_INCOMPLETE")), ("account-check", (503, "ERASURE_INCOMPLETE")),
+    ("deleted-meanwhile", (404, "USER_NOT_FOUND")),
 ])
-async def test_mvp_212_a_deletion_whose_revocation_failed_says_whether_the_deletion_itself_finished(
-    monkeypatch, failing, told,
-):
-    """Whoever reads "your account was deleted" does not try again, so a partial erasure must never be called that."""
+async def test_mvp_212_a_failed_deletion_whose_revocation_failed_too_keeps_its_own_answer(monkeypatch, failing, answer):
+    """Whoever reads "your account was deleted" does not try again, so an unfinished erasure must never be called that."""
     app, state = build_identity_app()
     user = await seed_user(state)
     async with client_for(app) as c:
-        tokens = await login(c)
-        state.session_revoker._blacklist = _DownBlacklist()
-        if failing == "another-store":
-            monkeypatch.setattr(state.preferences_repository, "delete", _down)
-        elif failing == "event":
-            state.user_service._event_publisher = SimpleNamespace(publish_user_deleted=_down)
+        headers = await reauth_headers(c, await login(c))
+        _revocations_go_to(state, _DownBlacklist())
+        if failing == "answer-lost":
+            _lose_the_answer(monkeypatch, state)
         elif failing == "account-check":
             monkeypatch.setattr(state.user_repository, "get_by_id", _down)
-        else:  # an earlier request erased the account; a repeated one gets the same answer whatever else was left
-            with monkeypatch.context() as outage:
-                if failing == "repeat-after-some":
-                    outage.setattr(state.preferences_repository, "delete", _down)
-                earlier = await state.user_service.delete_user(user.user_id, "earlier request")
-            assert earlier.success is (failing == "repeat-after-all")
-        r = await c.request("DELETE", ME, headers=bearer(tokens["access_token"]))
-    assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
-    assert r.json()["error"]["message"].startswith(told)
+        else:
+            assert (await state.user_service.delete_user(user.user_id, "user_request")).success
+        with capture_logs() as logs:
+            r = await c.request("DELETE", ME, headers=headers)
+    assert _error(r) == answer and "deleted" not in r.json()["error"]["message"].replace("could not be deleted", "")
+    (line,) = (e for e in logs if e["event"] == "erased_account_sessions_not_revoked")
+    assert (line["log_level"], line["user_id"]) == ("error", str(user.user_id))
     assert "synthetic-secret" not in r.text
 
 
-@pytest.mark.parametrize("readable", [True, False], ids=["account-kept", "account-unknown"])
+@pytest.mark.parametrize("failing, ended", [("another-store", False), ("anonymize", False), ("get_by_id", True)],
+                         ids=["another-store", "account-kept", "account-unknown"])
 async def test_mvp_212_a_failed_deletion_ends_the_sessions_unless_the_account_is_known_to_be_there(
-    monkeypatch, readable,
+    monkeypatch, failing, ended,
 ):
     app, state = build_identity_app()
     await seed_user(state)
     async with client_for(app) as c:
         tokens = await login(c)
-        monkeypatch.setattr(state.user_repository, "anonymize" if readable else "get_by_id", _down)
-        r = await c.request("DELETE", ME, headers=bearer(tokens["access_token"]))
-        assert r.status_code == 400
+        headers = await reauth_headers(c, tokens)
+        with monkeypatch.context() as outage:
+            if failing == "another-store":
+                outage.setattr(state.preferences_repository, "delete", _down)
+            else:
+                outage.setattr(state.user_repository, failing, _down)
+            r = await c.request("DELETE", ME, headers=headers)
+        assert _error(r) == (503, "ERASURE_INCOMPLETE")
         after = await c.post(REFRESH, json={"refresh_token": tokens["refresh_token"]})
-        assert after.status_code == (200 if readable else 401)
+        assert after.status_code == (401 if ended else 200)
 
 
 @STORES
@@ -599,9 +623,10 @@ async def test_mvp_212_a_replay_whose_family_revocation_failed_names_the_user_an
 
 
 async def _google_app(monkeypatch, meanwhile):
-    """``meanwhile(state, user_id)`` runs after the callback read the account and before its session exists."""
+    """``meanwhile(state, user_id)`` runs after the exchange read the account and before its session exists."""
     app, state = build_identity_app()
     user = await seed_user(state)
+    await state.oauth_account_repository.link(user.user_id, "google", "g-1")
     enable_google_oauth(state, identity=GoogleIdentity(provider_user_id="g-1", email="alice@example.com",
                                                        email_verified=True))
     create = state.session_manager.create_session
@@ -628,8 +653,8 @@ async def _suspend(state, user_id) -> None:
 async def test_mvp_212_a_google_sign_in_overtaken_by_the_end_of_the_account_is_refused(monkeypatch, meanwhile):
     app, state, user = await _google_app(monkeypatch, meanwhile)
     async with client_for(app) as c:
-        r = await google_round_trip(c)
-    assert r.status_code == 403 and "access_token" not in r.text
+        r = await google_sign_in(c)
+    assert _error(r) == (401, "ACCOUNT_UNAVAILABLE") and "access_token" not in r.text
     assert await state.session_manager.get_user_sessions(user.user_id) == [] and "logins" not in state.stats
 
 
@@ -639,7 +664,7 @@ async def test_mvp_212_a_google_sign_in_that_cannot_recheck_the_account_is_503(m
 
     app, state, user = await _google_app(monkeypatch, _database_down)
     async with client_for(app) as c:
-        r = await google_round_trip(c)
+        r = await google_sign_in(c)
     assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE") and "synthetic-secret" not in r.text
     assert await state.session_manager.get_user_sessions(user.user_id) == []
 
@@ -731,7 +756,7 @@ async def _start(*, redis, environment="test") -> ServiceState:
     app = FastAPI()
     app.state.service = ServiceState()
     app.state.service.settings = UserServiceSettings()
-    await identity_wiring.start_identity(fake_runtime(redis=redis, environment=environment), app)
+    await identity_wiring.start_identity(fake_runtime(redis=redis, pg_pool=object(), environment=environment), app)
     return app.state.service
 
 

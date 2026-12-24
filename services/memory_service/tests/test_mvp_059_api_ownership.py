@@ -42,6 +42,7 @@ SUBJECT_IDS = ["context", "store", "retrieve", "session-start", "session-end", "
                "consolidate", "profile", "delete"]
 STAFF_ROUTES = SUBJECT_ROUTES[:-1]
 STAFF_IDS = SUBJECT_IDS[:-1]
+MESSAGE_PATH = "/api/v1/memory/session/message"
 
 
 def _call(client: TestClient, route, subject: str, **kwargs):
@@ -99,10 +100,56 @@ def test_mvp_059_a_principal_that_is_not_a_uuid_is_refused(memory_api) -> None:
         _assert_refused_before_the_service(memory_api("not-a-uuid"), route)
 
 
-@pytest.mark.parametrize("role", ["clinician", "admin"])
+class _Roster:
+    """Who is assigned to whom, in place of the access checker's tables."""
+
+    def __init__(self) -> None:
+        self.assigned: set[tuple[str, str]] = set()
+
+    async def is_assigned(self, clinician_id: str, subject_user_id: str) -> bool:
+        return (clinician_id, subject_user_id) in self.assigned
+
+    async def acknowledged_recent_episode(self, *_args, **_kwargs) -> bool:
+        return False
+
+
+@pytest.fixture
+def roster(monkeypatch) -> _Roster:
+    roster = _Roster()
+    monkeypatch.setattr(mw, "PostgresSubjectAccessChecker", lambda: roster)
+    return roster
+
+
 @pytest.mark.parametrize("route", STAFF_ROUTES, ids=STAFF_IDS)
-def test_mvp_059_the_staff_bypass_is_unchanged_until_ws_17_12(memory_api, route, role) -> None:
-    response = _call(memory_api(str(uuid4()), [role]), route, str(uuid4()))
+def test_mvp_120_an_admin_reaches_nobodys_memory(memory_api, roster, route) -> None:
+    """Every route but DELETE; an assignment does not help an admin either (D-21)."""
+    admin, patient = str(uuid4()), str(uuid4())
+    roster.assigned.add((admin, patient))
+    client = memory_api(admin, ["admin"])
+    client.app.state.memory_service = service = MagicMock(spec=MemoryService)
+    assert _call(client, route, patient).status_code == 403
+    assert service.mock_calls == []
+
+
+@pytest.mark.parametrize("route", SUBJECT_ROUTES, ids=SUBJECT_IDS)
+def test_mvp_120_an_unassigned_clinician_is_refused_on_every_route(memory_api, roster, route) -> None:
+    clinician = str(uuid4())
+    roster.assigned.add((clinician, str(uuid4())))  # a patient, but another one
+    _assert_refused_before_the_service(memory_api(clinician, ["clinician"]), route)
+
+
+@pytest.mark.parametrize("route", STAFF_ROUTES, ids=STAFF_IDS)
+def test_mvp_120_an_assigned_clinician_is_served(memory_api, roster, route) -> None:
+    """Except on /session/message: what is sent there reads as the patient's own words (WS-17.14)."""
+    clinician, patient = str(uuid4()), str(uuid4())
+    roster.assigned.add((clinician, patient))
+    client = memory_api(clinician, ["clinician"])
+    if route[1](patient) == MESSAGE_PATH:
+        client.app.state.memory_service = service = MagicMock(spec=MemoryService)
+        assert _call(client, route, patient).status_code == 403
+        assert service.mock_calls == []
+        return
+    response = _call(client, route, patient)
     assert response.status_code in (200, 201), response.text
 
 
@@ -220,14 +267,20 @@ def test_ws_17_4_an_obo_call_cannot_use_another_users_session(token_client, live
 
 @pytest.mark.parametrize("path,extra", SESSION_ROUTES, ids=SESSION_IDS)
 def test_ws_17_4_the_session_owner_and_staff_acting_for_them_are_served(
-    memory_api, live_session, path, extra
+    memory_api, live_session, roster, path, extra
 ) -> None:
     owner, session_id = live_session
+    clinician = str(uuid4())
+    roster.assigned.add((clinician, owner))
     body = {"user_id": owner, "session_id": session_id, **extra}
     # /session/end removes the session, and the second call then meets an id nobody holds: also served.
-    for client in (memory_api(str(uuid4()), ["clinician"]), memory_api(owner)):
-        response = client.post(path, json=body)
-        assert response.status_code in (200, 201), response.text
+    by_clinician = memory_api(clinician, ["clinician"]).post(path, json=body)
+    if path == MESSAGE_PATH:  # only the patient, or a service acting for them, adds a message (WS-17.14)
+        assert by_clinician.status_code == 403, by_clinician.text
+    else:
+        assert by_clinician.status_code in (200, 201), by_clinician.text
+    by_owner = memory_api(owner).post(path, json=body)
+    assert by_owner.status_code in (200, 201), by_owner.text
 
 
 @pytest.mark.parametrize("path,extra", [

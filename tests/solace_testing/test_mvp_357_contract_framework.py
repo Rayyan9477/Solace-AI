@@ -402,7 +402,8 @@ _NON_CANONICAL_IDS = ("00000000000040008000000000000001",                  # bar
 @pytest.mark.parametrize("path", ["metadata.correlation_id", "user_id"])
 @pytest.mark.parametrize("value", _NON_CANONICAL_IDS)
 def test_w057_cri_2_uuid_rule_rejects_non_canonical_and_free_text_ids(path, value):
-    contracts = load_event_contracts(CONTRACTS / "events")
+    contracts = [c for c in load_event_contracts(CONTRACTS / "events") if c.consumer == "notification-service"
+                 and c.event_type != "user.deleted"]  # the crisis chain
     assert len(contracts) == 6
     for contract in contracts:
         produced = json.loads(json.dumps(contract.example))

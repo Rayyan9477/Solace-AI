@@ -1175,3 +1175,23 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-11.8) WS-10.F1 or controller: the hand-off on test_mvp_161_guard_different_threads_still_run_concurrently (test_mvp_018_turn_scoped_state.py) is not done, because that file is not declared here. The test passed in this run.
 - [ ] (from WS-11.8) Blocking, controller or WS-16 owner: declare services/diagnosis_service/src/domain/service.py and change `TURN_LIMIT_SECONDS = 7.5` to `TURN_LIMIT_SECONDS = 7.0` (line 48 in this tree). This is the recommended option.
 - [ ] (from WS-11.8) Alternative: record a ruling that 0.5 s is enough, and under it change `gives_up - 1` to `gives_up - 0.5` in test_the_longest_turn_ends_before_the_orchestrators_clients_give_up.
+- [ ] (from WS-11.12) WS-11.14: for /batch, pass writer and background to _answer (or call _memory_write) and run the turns sequentially so the order holds.
+- [ ] (from WS-11.12) WS-11.16/11.17 (socket loop): keep _OrderedWrites, and keep writes.drain() after the screen of left-behind frames.
+- [ ] (from WS-11.12) WS-17.17: verify tests/contracts/orchestrator__memory/{context,session_message}.json.
+- [ ] (from WS-11.12) Compose owner: one more orchestrator shutdown step, memory_writes (up to 4 s).
+- [ ] (from WS-11.12) Alert owner: no rule reads solace_orchestrator_memory_write_failures_total.
+- [ ] (from WS-11.12) WS-11.14: _answer with writer and background starts one write per item, side by side. For the order of a batch, give its items one _OrderedWrites and add them after the response. In tests use `with TestClient(app) as client` and client.portal.call(api.finish_memory_writes).
+- [ ] (from WS-11.12) Compose owner: one more shutdown step, memory_writes, 4 s at most for REST and WebSocket together; the drain of the requests does not grow.
+- [ ] (from WS-11.12) WS-17.17 (verify the two contract files) and the alert owner (no rule reads solace_orchestrator_memory_write_failures_total): unchanged from round 1.
+- [ ] (from WS-05.11) WS-11.7 or the owner of run_turn, before the W2 barrier: measure the crisis budget from the arrival of the request, or take the registry wait out of it; then run both postgres_outage cases again (this was the R-17 re-run).
+- [ ] (from WS-05.11) WS-11.9, 11.10, 11.11, 11.12: the last one to land removes the two entries of test_verified_user_holds_five_turn_rest_and_ws_chats ([rest], [ws]).
+- [ ] (from WS-05.11) WS-11.12: remove the entry of test_phi_is_ciphertext_at_rest[memory].
+- [ ] (from WS-05.11) WS-11.9 and WS-15.9: the later one removes the entry of test_phi_is_ciphertext_at_rest[therapy].
+- [ ] (from WS-05.11) WS-11.13: a turn whose service fails must not list the agent. For short messages personality still counts as a contributor when its style call fails (read in the code, not run).
+- [ ] (from WS-17.17) WS-15.10: make therapy's memory client forward the inbound obo token (Authorization) on /context, /retrieve and /profile.
+- [ ] (from WS-17.17) WS-15.10 or WS-05.10 follow-up: consider adding the optional request fields therapy actually sends to the therapy__memory example. It is tied to memory's published THERAPY_CONTEXT_REQUEST_EXAMPLE.
+- [ ] (from WS-17.17) The ledger hand-offs from WS-17.4 (fixtures) and WS-05.10 (both manifest entries, and the owners[interaction] KeyError for 17.17 and 17.18) can be ticked. WS-18.8 still needs the KeyError check.
+- [ ] (from WS-11.9) WS-11.10: reuse agents/provider_sessions.py: thread_binding, store_provider_session(..., diagnosis_turns=), ProviderRisk('diagnosis', (its code fields)), answer_body, conversation_history. Take 'unauthorized_session' out before ProviderRisk.note, which counts every entry as an alert.
+- [ ] (from WS-11.9) WS-15.11: verify both files in tests/contracts/orchestrator__therapy and remove the manifest entry. Seed the session 00000000-0000-4000-b000-000000000001 from body_example. An empty response_text breaks the contract. The agent already reads risk_level and risk_categories in a failure's detail. Once its statuses are in, the rule '200 without a text is a lost session' can go.
+- [ ] (from WS-11.9) WS-15.14: active_treatment already holds the treatment_plan_id of therapy's start response.
+- [ ] (from WS-11.9) WS-11.10: _within_limit, thread_binding and store_provider_session are now pinned for slow clean-up, cancel, strong reference and late errors (the _SilentRegistry tests in test_mvp_078_therapy_contract.py; the write case uses provider 'diagnosis'). If diagnosis gets a session start of its own, the diagnosis fixtures in test_mvp_021, test_mvp_159 and test_mvp_356 must answer it with success, or the request with the user's text is no longer checked.

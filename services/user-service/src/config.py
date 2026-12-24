@@ -9,6 +9,7 @@ Principles: Configuration Externalization, Type Safety, Validation
 """
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Literal
 
 import email_validator
@@ -250,6 +251,31 @@ class KafkaConfig(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="USER_KAFKA_", env_file=".env", extra="ignore")
 
 
+class ErasureRepeatConfig(BaseSettings):
+    """
+    When the erasure of an account is repeated, for data that was stored after it (WS-14.F3).
+
+    The defaults are the same in every environment. The bounds keep the first repeat later than the access tokens that
+    still work after a deletion (15 minutes by default), and the second within the 24 hours of D-24.
+
+    Environment Variables:
+        USER_ERASURE_REPEAT_FIRST_MINUTES: Minutes from the deletion to the first repeat (default: 60)
+        USER_ERASURE_REPEAT_SECOND_MINUTES: Minutes from the deletion to the second repeat (default: 1380)
+        USER_ERASURE_REPEAT_CHECK_SECONDS: Seconds between two looks for due repeats (default: 300)
+    """
+
+    first_minutes: int = Field(default=60, ge=30, le=360, description="Deletion to first repeat, in minutes")
+    second_minutes: int = Field(default=1380, ge=720, le=1380, description="Deletion to second repeat, in minutes")
+    check_seconds: int = Field(default=300, ge=10, le=900, description="Seconds between two looks for due repeats")
+
+    model_config = SettingsConfigDict(env_prefix="USER_ERASURE_REPEAT_", env_file=".env", extra="ignore")
+
+    @property
+    def delays(self) -> tuple[timedelta, timedelta]:
+        """The two delays, both counted from the deletion."""
+        return timedelta(minutes=self.first_minutes), timedelta(minutes=self.second_minutes)
+
+
 class UserServiceSettings(BaseSettings):
     """
     Complete user service settings aggregating all configuration sections.
@@ -286,6 +312,7 @@ class UserServiceSettings(BaseSettings):
     service: ServiceConfig = Field(default_factory=ServiceConfig)
     kafka: KafkaConfig = Field(default_factory=KafkaConfig)
     email_validation: EmailValidationConfig = Field(default_factory=EmailValidationConfig)
+    erasure_repeat: ErasureRepeatConfig = Field(default_factory=ErasureRepeatConfig)
 
     model_config = SettingsConfigDict(
         env_prefix="USER_SERVICE_",

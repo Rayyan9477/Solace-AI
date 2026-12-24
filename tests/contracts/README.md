@@ -94,6 +94,20 @@ orchestrator, safety, therapy and diagnosis services, and `safety.escalation.tri
 `trigger_indicators`, `escalation_action = "page_on_call"`, `requires_human_review = true`, the producer in
 `metadata.source_service`, and UUIDs in `metadata.correlation_id` (the turn id) and `user_id`.
 
+## The erasure chain (W3)
+
+`events/` also pins the IF-16 erasure fan-out (D-24): `user.deleted` from user-service into each of the seven PHI
+services (`user__<svc>/`), and each service's `user.erasure.completed` back into user-service (`<svc>__user/`).
+The deletion carries the erasure request id in `metadata.correlation_id`. A completion repeats it there and in
+`erasure_request_id`, names its service in `service_name` and `metadata.source_service`, names the deletion's
+event id in `metadata.causation_id`, and counts per store in `stores`. `solace.users` keeps events for days and
+the user id stays in them, so both carry ids and counts only. user-service verifies its event in its own suite,
+and each PHI service verifies its completion; `expected_failures.yaml` lists the services that do not yet.
+
+No rule names the stores, so a completion test also asserts `set(report.stores) == set(contract.example["stores"])` in
+the same file; `test_contract_coverage.py` refuses a check without it. A task that adds, renames or drops an erasure store
+edits the example and `ERASURE_STORES` in `test_event_contract_files.py` in the same change.
+
 ## Running
 
 ```bash

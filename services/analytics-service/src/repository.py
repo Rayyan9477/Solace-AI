@@ -45,7 +45,7 @@ def _safe_uuid(value: Any, field_name: str = "unknown") -> UUID:
     try:
         return UUID(str(value))
     except (ValueError, AttributeError, TypeError):
-        logger.warning("invalid_uuid_in_row", field=field_name, value=str(value)[:50])
+        logger.warning("invalid_uuid_in_row", field=field_name)
         return _NIL_UUID
 
 
@@ -139,7 +139,7 @@ class ClickHouseRepository(AnalyticsRepository):
             except ImportError:
                 raise RepositoryConnectionError("clickhouse-connect package not installed")
             except Exception as e:
-                logger.error("clickhouse_connection_failed", error=str(e))
+                logger.error("clickhouse_connection_failed", error_type=type(e).__name__)
                 raise RepositoryConnectionError(f"Failed to connect to ClickHouse: {e}")
 
     async def disconnect(self) -> None:
@@ -156,7 +156,7 @@ class ClickHouseRepository(AnalyticsRepository):
         try:
             return await asyncio.to_thread(self._client.command, "SELECT 1") == 1
         except Exception as e:
-            logger.warning("clickhouse_health_check_failed", error=str(e))
+            logger.warning("clickhouse_health_check_failed", error_type=type(e).__name__)
             return False
 
     async def insert_event(self, event: AnalyticsEvent) -> None:
@@ -178,7 +178,7 @@ class ClickHouseRepository(AnalyticsRepository):
             logger.debug("events_inserted", count=len(events))
             return len(events)
         except Exception as e:
-            logger.error("event_insert_failed", error=str(e))
+            logger.error("event_insert_failed", error_type=type(e).__name__)
             raise QueryError(f"Failed to insert events: {e}")
 
     async def insert_metric(self, metric: MetricRecord) -> None:
@@ -199,7 +199,7 @@ class ClickHouseRepository(AnalyticsRepository):
             logger.debug("metrics_inserted", count=len(metrics))
             return len(metrics)
         except Exception as e:
-            logger.error("metric_insert_failed", error=str(e))
+            logger.error("metric_insert_failed", error_type=type(e).__name__)
             raise QueryError(f"Failed to insert metrics: {e}")
 
     async def query_events(
@@ -231,7 +231,7 @@ class ClickHouseRepository(AnalyticsRepository):
                 source_service=row[7], payload=row[8] or {}, created_at=row[9],
             ) for row in result.result_rows]
         except Exception as e:
-            logger.error("event_query_failed", error=str(e))
+            logger.error("event_query_failed", error_type=type(e).__name__)
             raise QueryError(f"Failed to query events: {e}")
 
     async def query_metrics(
@@ -258,7 +258,7 @@ class ClickHouseRepository(AnalyticsRepository):
                 window_end=row[6], window_type=row[7], created_at=row[8],
             ) for row in result.result_rows]
         except Exception as e:
-            logger.error("metric_query_failed", error=str(e))
+            logger.error("metric_query_failed", error_type=type(e).__name__)
             raise QueryError(f"Failed to query metrics: {e}")
 
     async def get_aggregations(
@@ -286,7 +286,7 @@ class ClickHouseRepository(AnalyticsRepository):
                 labels=row[10] or {}, computed_at=row[11],
             ) for row in result.result_rows]
         except Exception as e:
-            logger.error("aggregation_query_failed", error=str(e))
+            logger.error("aggregation_query_failed", error_type=type(e).__name__)
             raise QueryError(f"Failed to query aggregations: {e}")
 
     async def store_aggregation(self, aggregation: AggregationRecord) -> None:
@@ -305,7 +305,7 @@ class ClickHouseRepository(AnalyticsRepository):
                 "window_end", "count", "sum_value", "min_value", "max_value",
                 "avg_value", "labels", "computed_at"])
         except Exception as e:
-            logger.error("aggregation_store_failed", error=str(e))
+            logger.error("aggregation_store_failed", error_type=type(e).__name__)
             raise QueryError(f"Failed to store aggregation: {e}")
 
     async def delete_user_data(self, user_id: UUID | str) -> int:
@@ -350,7 +350,7 @@ class ClickHouseRepository(AnalyticsRepository):
                 total += matched
             return total
         except Exception as e:
-            logger.error("clickhouse_user_delete_failed", user_id=uid, error=str(e))
+            logger.error("clickhouse_user_delete_failed", user_id=uid, error_type=type(e).__name__)
             raise QueryError(f"Failed to delete user data: {e}")
 
 

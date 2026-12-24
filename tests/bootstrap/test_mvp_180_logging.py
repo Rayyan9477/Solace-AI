@@ -110,7 +110,11 @@ def test_dsn_password_is_redacted_from_exception_text(capsys):
         structlog.get_logger("t").exception("pool_failed")
     out = capsys.readouterr().out
     assert "S3cretPw9" not in out
-    assert "postgresql://[REDACTED]@db" in _last_json(out)["exception"]
+    # WS-09.13: no exception message is logged; the frames and the class name stay.
+    exception = _last_json(out)["exception"]
+    assert "postgresql://[REDACTED]@db" in exception  # the source line of the raise site
+    assert "Traceback (most recent call last)" in exception and ", in test_dsn_password_is" in exception
+    assert "ConnectionError: [REDACTED]" in exception and "@db" not in exception.splitlines()[-1]
 
 def test_bearer_token_in_a_stdlib_argument_is_redacted(capsys):
     configure_service_logging(_spec())
@@ -254,7 +258,9 @@ def test_uvicorn_lifespan_other_error_keeps_its_traceback(capsys):
     line = _last_json(capsys.readouterr().out)
     assert line["event"].startswith("Exception in 'lifespan' protocol")
     assert "Traceback (most recent call last)" in line["exception"]
-    assert "RuntimeError: startup step failed" in line["exception"]
+    # WS-09.13: the message of an exception leaves the log; the raise site stays.
+    assert ", in test_uvicorn_lifespan_other_error_keeps_its_traceback" in line["exception"]
+    assert "RuntimeError: [REDACTED]" in line["exception"]
 
 def _key_settings_class(monkeypatch):
     from typing import Annotated

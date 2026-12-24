@@ -7,6 +7,7 @@ import math
 import re
 import time
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Callable
 from uuid import UUID
@@ -15,6 +16,27 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
 
 logger = structlog.get_logger(__name__)
+
+# English words that say nothing about what a query is about, as SearchDocument splits them ("don't" is "don").
+# Left out, because in this product they can be the subject: "down", "off", "up", "out", "over" and "through" ("feeling
+# down", "giving up", "what i went through"), the negations "no", "not", "nor", "nothing" and "without", "myself" and
+# the like ("hurting myself"), "someone", "something", "anything", "everyone" and the like ("something happened"),
+# "again" ("cutting again"), and the names "will" and "may". There is no stemming, so such a word can be the only link
+# between "hurt myself" and "hurting myself". A match too many costs less than a loss. The words below can be the only
+# link too ("him", "on", "now"), but they are in so many records that a match on them would tell nothing.
+_COMMON_WORDS = frozenset("""
+    an the and or but if then than so as because while until
+    me my mine we us our ours you your yours he him his she her hers
+    it its they them their theirs this that these those there here
+    some any
+    who whom whose what which when where why how
+    am is are was were be been being do does did doing done have has had having
+    can could would shall should might must
+    of in on at to from by for with about into onto under during before after between
+    only also too very just really ever once now
+    ve ll re ain aren isn wasn weren don doesn didn hasn haven hadn couldn won wouldn shouldn mustn needn
+    im ive dont doesnt didnt cant wont isnt wasnt
+""".split())
 
 
 class HybridSearchSettings(BaseSettings):
@@ -84,8 +106,8 @@ class BM25Index:
             import bm25s
             self._doc_id_list = list(self._documents.keys())
             corpus_tokens = [self._documents[doc_id].tokens for doc_id in self._doc_id_list]
-            self._retriever = bm25s.BM25()
-            self._retriever.index(corpus_tokens)
+            self._retriever = bm25s.BM25(k1=self.k1, b=self.b)
+            self._retriever.index(corpus_tokens, show_progress=False)
             self._index_dirty = False
         except ImportError:
             logger.warning("bm25s_not_installed_using_fallback")
@@ -115,14 +137,15 @@ class BM25Index:
         try:
             import bm25s
             query_tokens_arr = bm25s.tokenize([query], stemmer=None, stopwords=None, show_progress=False)
-            results, scores = self._retriever.retrieve(query_tokens_arr, k=min(limit, len(self._doc_id_list)))
+            results, scores = self._retriever.retrieve(
+                query_tokens_arr, k=min(limit, len(self._doc_id_list)), show_progress=False)
             output: list[tuple[UUID, float]] = []
             for idx, score in zip(results[0], scores[0]):
                 if idx < len(self._doc_id_list) and score > 0:
                     output.append((self._doc_id_list[idx], float(score)))
             return output
         except Exception as e:
-            logger.error("bm25s_search_failed", error=str(e))
+            logger.error("bm25s_search_failed", error_type=type(e).__name__)
             return self._fallback_search(query_tokens, limit)
 
     def _fallback_search(self, query_tokens: list[str], limit: int) -> list[tuple[UUID, float]]:
@@ -159,6 +182,24 @@ class BM25Index:
         self._doc_id_list.clear()
         self._retriever = None
         self._index_dirty = True
+
+
+def rank_bm25(documents: Sequence[tuple[UUID, str]], query: str, *, limit: int,
+              k1: float = 1.5, b: float = 0.75) -> list[tuple[UUID, float]]:
+    """Rank one caller's documents against the query: the matches with their scores, best first.
+
+    The index is built for this call and dropped with it, so no text stays in the process and no
+    other user's documents can change a score. Common words count only in a query that has no other
+    word: a query can be a whole message, and its "it was the" would match almost every document.
+    """
+    words = SearchDocument._tokenize(query)
+    query = " ".join([w for w in words if w not in _COMMON_WORDS] or words)
+    index = BM25Index(k1=k1, b=b)
+    for doc_id, content in documents:
+        doc = SearchDocument(doc_id=doc_id, content=content)
+        if doc.tokens:  # bm25s refuses a corpus without any word
+            index.add_document(doc)
+    return index.search(query, limit=limit)
 
 
 class SemanticSearcher:

@@ -12,7 +12,8 @@
 #
 # What it changes, and nothing else (tests/e2e/test_mvp_039_stack_selftest.py renders the strict profile with
 # and without it; solace_testing.e2e.OVERLAY_ALLOWED_KEYS lists the keys it may add or change):
-#   - adds fake-llm (the D-04 test double; only the dev stack uses it, through llm-dev.yml) and mailpit;
+#   - adds fake-llm (the D-04 test double; only the dev stack uses it, through llm-dev.yml), mailpit and stub-oidc
+#     (the stand-in for Google sign-in; no published port);
 #   - every service of the base and prod files: no fixed container name, no published port, no env_file, so
 #     several lanes run side by side and no internal port reaches the host;
 #   - caddy: published only on ephemeral 127.0.0.1 ports, as plain-HTTP sites :8080 (api) and :8081 (auth), with
@@ -21,8 +22,9 @@
 #     LLM off (D-04), high auth rate limits, test-only notification addresses and re-page delay, Weaviate off, and
 #     the per-run CA mounted at /run/secrets/e2e-ca.crt (the file SSL_CERT_FILE names in strict; mounted in both
 #     profiles, unused in dev).
-#   - user-service: USER_EMAIL_ALLOW_SPECIAL_USE_TLDS=invalid (test-only, WS-14.1), so @test.invalid registers, and
-#     a link base on the harness's app host.
+#   - user-service: USER_EMAIL_ALLOW_SPECIAL_USE_TLDS=invalid (test-only, WS-14.1), so @test.invalid registers, a
+#     link base on the harness's app host, and Google sign-in against stub-oidc (the client secret stays the run's
+#     GOOGLE_OAUTH_CLIENT_SECRET file of the base and prod files).
 # It never touches build or image of a base service, nor any other strict setting.
 #
 # Ports are written "127.0.0.1::<container port>": Docker picks the host port; the harness reads it with
@@ -92,6 +94,23 @@ services:
       - backend
       - monitoring
 
+  # Google sign-in without Google (MVP-039). Internal only: /__control/identity has no authentication.
+  stub-oidc:
+    build:
+      context: .
+      dockerfile: infrastructure/test/stub-oidc/Dockerfile
+    environment:
+      STUB_OIDC_ISSUER: http://stub-oidc:8090
+      # the registered callback: user-service's GOOGLE_OAUTH_REDIRECT_URI below must equal it
+      STUB_OIDC_REDIRECT_URIS: http://auth.e2e.invalid/api/v1/auth/oauth/google/callback
+      GOOGLE_OAUTH_CLIENT_ID: e2e-client
+      GOOGLE_OAUTH_CLIENT_SECRET_FILE: /run/secrets/GOOGLE_OAUTH_CLIENT_SECRET
+    configs:
+      - source: GOOGLE_OAUTH_CLIENT_SECRET
+        target: /run/secrets/GOOGLE_OAUTH_CLIENT_SECRET
+    networks:
+      - backend
+
   # ===========================================================================================================
   # The edge: plain HTTP on two ephemeral loopback ports (CADDY_API_SITE / CADDY_AUTH_SITE, WS-03.5)
   # ===========================================================================================================
@@ -127,6 +146,14 @@ services:
       USER_EMAIL_ALLOW_SPECIAL_USE_TLDS: invalid
       # the base of verification links; strict refuses a local address (WS-14.6)
       USER_SERVICE_FRONTEND_URL: http://app.e2e.invalid
+      # Google sign-in, served by stub-oidc (MVP-039)
+      GOOGLE_OAUTH_ISSUER: http://stub-oidc:8090
+      GOOGLE_OAUTH_AUTHORIZE_URL: http://stub-oidc:8090/authorize
+      GOOGLE_OAUTH_TOKEN_URL: http://stub-oidc:8090/token
+      GOOGLE_OAUTH_JWKS_URL: http://stub-oidc:8090/jwks
+      GOOGLE_OAUTH_CLIENT_ID: e2e-client
+      GOOGLE_OAUTH_REDIRECT_URI: http://auth.e2e.invalid/api/v1/auth/oauth/google/callback
+      OAUTH_ALLOWED_REDIRECT_ORIGINS: http://app.e2e.invalid
     secrets: [e2e-ca.crt]
 
   safety-service:

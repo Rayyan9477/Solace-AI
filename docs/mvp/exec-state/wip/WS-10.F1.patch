@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-10.F1-report.md b/docs/mvp/exec-state/reports/WS-10.F1-report.md
 new file mode 100644
-index 0000000..3101cdd
+index 0000000..41763e8
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-10.F1-report.md
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,110 @@
 +# WS-10.F1: the checkpoint tables do not show who had a crisis
 +
 +Base tree `f95f4b47766a6feff555145495f29b570d6fe4a6`; the head tree is `WS-10.F1:head` in `snapshots.log`. No git writes. Crisis phrases are cited by test id only.
@@ -82,6 +82,38 @@ index 0000000..3101cdd
 +## Not verified
 +
 +The full stack; the size at which the prefix search reaches 10 s; the wall-clock cases above on a quiet machine.
++
++## Fix round 1
++
++Base tree `e6bef5387451ef15ca5ecfbe50fea0c16af333f8`; the head is `WS-10.F1:fix1-head`. All three findings are closed. `graph_builder.py` is unchanged.
++
++| Finding | What changed | RED |
++|---|---|---|
++| SPEC-1 | Each of the four sources in memory (locks, open turns, unsaved watches, reply saves) has a case in which only it knows the thread: the key is taken, the turn is marked `thread_deleted`, another user's is not. Also a whole turn whose checkpoint failed, deleted before its reply save starts | The code was right, so the RED is the mutants: without each source, and without each mark, the new cases fail |
++| SPEC-2 | `OwnerBoundPostgresSaver` refuses a raw id in every method that takes a thread, not only in `ahas_thread`: `aget_tuple`, `alist`, `aget_delta_channel_history`, `adelete_thread`. `auser_threads` takes only the first part of a key (a raw user id found nothing, a blank prefix the threads of everybody) | 5 failed: the call reached the database |
++| MINOR-1 | The scan also sees the purposes as text, through a module and imported under another name, and a table with a schema, quotes, a filled-in schema, as a bare name, and after `TRUNCATE`, `COPY`, `LOCK`, `ONLY` | The old scan missed 10 of the 10 new samples |
++
++- No production code outside the allowed functions is found by the wider scan. `_require_key_in(config)` is now the only place in the saver that reads `configurable`; the scan allows it instead of `aput` and `aput_writes`,
++  and it allows the saver's own `adelete_thread`.
++- Set-up only: three calls of `ahas_thread` in `test_mvp_066_postgres_checkpointer.py` now pass a key.
++- 13 mutants on a copy, all killed (4 sources, 3 of the mark, 6 checks of the saver).
++
++Regression, machine load 12 to 25:
++
++| Suite | Result |
++|---|---|
++| new unit file and `066` unit | 118 passed |
++| `tests/realinfra/orchestrator-graph-crisis` | 52 passed |
++| `services/orchestrator_service/tests` in three parts | 7681 passed, 1 xfailed, 6 failed (below) |
++| `tests/realinfra/orchestrator-edge-contracts` | 21 passed, 3 failed (below) |
++| `tests/integration` | 429 passed |
++| `tests/contracts`, `test_service_conformance.py` | 112 passed, 6 xfailed |
++
++- The 6 are wall-clock cases. Run again alone: the 2 of `019` pass, the 3 of `072` (5 s to read a frame) failed twice more and then passed at a lower load, and passed on the base code.
++  The flood case of `test_mvp_160_refused_chat_message.py` (`many_users`) fails alone too, and in the same way on the base code (`HEAD`, without this task).
++- The 3 of `test_mvp_160_ready_and_refused_chat.py` ran out of the 90 s start or 40 s stop limit as before. In a copy with this code and longer limits all 3 pass.
++
++Not closed by the scan: a purpose or a statement that is put together from pieces with `+` at run time.
 diff --git a/services/orchestrator_service/src/langgraph/checkpointer.py b/services/orchestrator_service/src/langgraph/checkpointer.py
 index c2c89df..9adf7bd 100644
 --- a/services/orchestrator_service/src/langgraph/checkpointer.py

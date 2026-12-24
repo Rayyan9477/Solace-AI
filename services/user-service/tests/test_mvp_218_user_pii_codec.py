@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import pathlib
+import secrets
 import traceback
 from collections.abc import Iterator
 from contextlib import asynccontextmanager
@@ -366,22 +367,24 @@ def test_mvp_218_the_cli_asks_for_a_strict_codec_when_either_environment_is_stri
 
 @pytest.fixture
 def strict_shell(monkeypatch) -> None:
-    """A strict shell in which every setting the CLI reads is safe (synthetic values)."""
+    """A strict shell in which every setting the CLI reads is safe: random values that came from files (WS-04.11)."""
     for name in ("DEBUG", "TESTING", "MOCK_SERVICES", "USE_IN_MEMORY_DB", "ENCRYPTION_RETIRED_KEYS_JSON"):
         monkeypatch.delenv(name, raising=False)
     for name, value in {
         "ENVIRONMENT": "production", "USER_SERVICE_ENV": "production",
-        "POSTGRES_USER": "solace_app", "POSTGRES_PASSWORD": "Synthetic-Pg-Passw0rd-9f3b7c1d",
-        "POSTGRES_SSL_MODE": "verify-full", "ENCRYPTION_MASTER_KEY": "5c" * 32, "ENCRYPTION_KEY_ID": "k1",
-        "ENCRYPTION_SEARCH_HASH_SALT": "synthetic-search-salt-7d1e",
+        "POSTGRES_USER": "solace_app", "POSTGRES_PASSWORD": secrets.token_urlsafe(32),
+        "POSTGRES_SSL_MODE": "verify-full", "ENCRYPTION_MASTER_KEY": secrets.token_hex(32), "ENCRYPTION_KEY_ID": "k1",
+        "ENCRYPTION_SEARCH_HASH_SALT": secrets.token_urlsafe(48), "AUDIT_HMAC_KEY": secrets.token_urlsafe(48),
     }.items():
         monkeypatch.setenv(name, value)
+    for name in ("POSTGRES_PASSWORD", "ENCRYPTION_MASTER_KEY", "ENCRYPTION_SEARCH_HASH_SALT", "AUDIT_HMAC_KEY"):
+        monkeypatch.setenv(f"{name}_FILE", f"/run/secrets/{name.lower()}")
 
 
 def _unsafe_secrets() -> list[tuple[str, str]]:
     """Unset, and every public development value that the services refuse, for each secret the CLI reads."""
-    secrets = ("POSTGRES_PASSWORD", "ENCRYPTION_MASTER_KEY", "ENCRYPTION_SEARCH_HASH_SALT")
-    return [(name, value) for name in secrets for value in ("", *cli.ProductionGuards.FORBIDDEN_VALUES[name])]
+    names = ("POSTGRES_PASSWORD", "ENCRYPTION_MASTER_KEY", "ENCRYPTION_SEARCH_HASH_SALT", "AUDIT_HMAC_KEY")
+    return [(name, value) for name in names for value in ("", *cli.ProductionGuards.FORBIDDEN_VALUES[name])]
 
 
 @pytest.mark.parametrize("environment", ["staging", "production"])

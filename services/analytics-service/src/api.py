@@ -38,7 +38,7 @@ try:
         ReportTimeRange,
         ReportPeriod,
     )
-    from .consumer import AnalyticsConsumer
+    from .consumer import AnalyticsConsumer, safe_event_type
 except ImportError:
     from aggregations import (
         AggregationWindow,
@@ -54,53 +54,24 @@ except ImportError:
         ReportTimeRange,
         ReportPeriod,
     )
-    from consumer import AnalyticsConsumer
+    from consumer import AnalyticsConsumer, safe_event_type
 
-try:
-    from solace_security.middleware import (
-        AuthenticatedUser,
-        AuthenticatedService,
-        get_current_user,
-        get_current_service,
-        require_roles,
-        require_service_permission,
-    )
-    from solace_security.service_auth import ServicePermission
-except ImportError:
-    import warnings as _warnings
-    _warnings.warn("solace_security not installed; using stub auth middleware", stacklevel=2)
-
-    from dataclasses import dataclass, field as _field
-    from enum import Enum as _Enum
-    from uuid import UUID as _UUID
-
-    @dataclass
-    class AuthenticatedUser:
-        user_id: _UUID = None
-        roles: list = _field(default_factory=list)
-
-    @dataclass
-    class AuthenticatedService:
-        service_id: str = "stub"
-
-    async def get_current_user():
-        raise NotImplementedError("solace_security is not installed")
-
-    async def get_current_service():
-        raise NotImplementedError("solace_security is not installed")
-
-    def require_roles(*roles):
-        return get_current_user
-
-    class ServicePermission(str, _Enum):
-        WRITE_ANALYTICS = "service:write:analytics"
-
-    def require_service_permission(*permissions):
-        return get_current_service
+from solace_security.authorization import Role
+from solace_security.middleware import (
+    AuthenticatedService,
+    AuthenticatedUser,
+    require_roles,
+    require_service_permission,
+)
+from solace_security.service_auth import ServicePermission
 
 logger = structlog.get_logger(__name__)
 
 router = APIRouter(prefix="/api/v1/analytics", tags=["analytics"])
+
+# The read routes are for staff only (MVP-234). Clinicians and users, on-behalf-of principals
+# included, get 403. Admins read no PHI here: these are counters (D-18, D-21).
+ANALYTICS_READ_ROLES = (Role.ADMIN.value, Role.SUPERADMIN.value)
 
 
 _analytics_aggregator: AnalyticsAggregator | None = None
@@ -375,7 +346,7 @@ class IngestEventResponse(BaseModel):
 
 @router.get("/dashboard", response_model=DashboardResponse)
 async def get_dashboard(
-    current_user: AuthenticatedUser = Depends(get_current_user),
+    current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
     aggregator: AnalyticsAggregator = Depends(get_aggregator),
 ) -> DashboardResponse:
     """Get dashboard metrics summary."""
@@ -399,11 +370,13 @@ async def get_dashboard(
 @router.post("/metrics/query", response_model=MetricsListResponse)
 async def query_metrics(
     request: MetricQueryRequest,
-    current_user: AuthenticatedUser = Depends(get_current_user),
+    current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
     aggregator: AnalyticsAggregator = Depends(get_aggregator),
 ) -> MetricsListResponse:
     """Query aggregated metrics."""
-    logger.info("metrics_query", metric_name=request.metric_name, window=request.window)
+    # An untracked name is the caller's own text.
+    tracked = request.metric_name in await aggregator.store.get_metric_names()
+    logger.info("metrics_query", metric_name=request.metric_name if tracked else "untracked", window=request.window)
     start_time = datetime.now(timezone.utc)
 
     window_map = {
@@ -452,7 +425,7 @@ async def query_metrics(
 
 @router.get("/metrics/names", response_model=list[str])
 async def list_metric_names(
-    current_user: AuthenticatedUser = Depends(get_current_user),
+    current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
     aggregator: AnalyticsAggregator = Depends(get_aggregator),
 ) -> list[str]:
     """List all available metric names."""
@@ -462,7 +435,7 @@ async def list_metric_names(
 
 @router.get("/reports/types", response_model=ReportTypesResponse)
 async def list_report_types(
-    current_user: AuthenticatedUser = Depends(get_current_user),
+    current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
     report_service: ReportService = Depends(get_report_service),
 ) -> ReportTypesResponse:
     """List available report types."""
@@ -476,7 +449,7 @@ async def generate_report(
     start_time: datetime | None = Query(default=None, description="Start time (UTC)"),
     end_time: datetime | None = Query(default=None, description="End time (UTC)"),
     use_cache: bool = Query(default=True, description="Use cached report if available"),
-    current_user: AuthenticatedUser = Depends(get_current_user),
+    current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
     report_service: ReportService = Depends(get_report_service),
 ) -> ReportResponse:
     """Generate an analytics report."""
@@ -519,7 +492,7 @@ async def generate_report(
 async def get_report(
     report_type: str,
     period: Literal["hourly", "daily", "weekly", "monthly"] = Query(default="daily"),
-    current_user: AuthenticatedUser = Depends(get_current_user),
+    current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
     report_service: ReportService = Depends(get_report_service),
 ) -> ReportResponse:
     """Get a standard period report by type."""
@@ -587,14 +560,14 @@ async def ingest_event(
     success = _is_countable(fields) and await consumer.process_event(event_data)
 
     if success:
-        logger.info("event_ingested", event_id=str(event_id), event_type=request.event_type)
+        logger.info("event_ingested", event_id=str(event_id), event_type=safe_event_type(request.event_type))
         return IngestEventResponse(
             accepted=True,
             event_id=str(event_id),
             message="Event accepted for processing",
         )
     else:
-        logger.warning("event_ingest_failed", event_type=request.event_type)
+        logger.warning("event_ingest_failed", event_type=safe_event_type(request.event_type))
         return IngestEventResponse(
             accepted=False,
             message="Event processing failed",
@@ -603,7 +576,7 @@ async def ingest_event(
 
 @router.get("/consumer/stats", response_model=ConsumerStatsResponse)
 async def get_consumer_stats(
-    current_user: AuthenticatedUser = Depends(get_current_user),
+    current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
     consumer: AnalyticsConsumer = Depends(get_consumer),
 ) -> ConsumerStatsResponse:
     """Get consumer statistics."""
@@ -613,7 +586,7 @@ async def get_consumer_stats(
 
 @router.get("/stats", response_model=ServiceStatsResponse)
 async def get_service_stats(
-    current_user: AuthenticatedUser = Depends(get_current_user),
+    current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
     aggregator: AnalyticsAggregator = Depends(get_aggregator),
     report_service: ReportService = Depends(get_report_service),
     consumer: AnalyticsConsumer = Depends(get_consumer),

@@ -1,0 +1,34 @@
+{
+  "consumer": "user-service",
+  "producer": "notification-service",
+  "event_type": "user.erasure.completed",
+  "example": {
+    "event_type": "user.erasure.completed",
+    "user_id": "00000000-0000-4000-a000-000000000001",
+    "session_id": null,
+    "metadata": {
+      "event_id": "00000000-0000-4000-f000-000000000023",
+      "timestamp": "2026-12-24T00:00:00+00:00",
+      "correlation_id": "00000000-0000-4000-e000-000000000002",
+      "causation_id": "00000000-0000-4000-f000-000000000010",
+      "version": 1,
+      "source_service": "notification-service"
+    },
+    "service_name": "notification-service",
+    "erasure_request_id": "00000000-0000-4000-e000-000000000002",
+    "stores": {
+      "notification_delivery_records": 1,
+      "notification_risk_windows": 1,
+      "crisis_episodes_pseudonymized": 1,
+      "event_tables": 1
+    },
+    "completed_at": "2026-12-24T00:00:00Z"
+  },
+  "rules": {
+    "service_name": "equals:\"notification-service\"",
+    "erasure_request_id": "uuid",
+    "metadata.source_service": "equals:\"notification-service\"",
+    "metadata.correlation_id": "uuid",
+    "user_id": "uuid"
+  }
+}

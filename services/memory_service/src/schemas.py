@@ -170,7 +170,8 @@ class AddMessageRequest(BaseModel):
     """Request to add a message to session."""
     user_id: UUID = Field(..., description="User identifier")
     session_id: UUID = Field(..., description="Session identifier")
-    role: str = Field(..., pattern="^(user|assistant|system)$", description="Message role (user/assistant/system)")
+    role: str = Field(..., pattern="^(user|assistant)$",
+                      description="Who wrote the message (user/assistant); only a service may send 'assistant'")
     content: str = Field(..., min_length=1, max_length=10000)
     emotion_detected: str | None = Field(default=None)
     importance_override: Decimal | None = Field(default=None, ge=0, le=1)

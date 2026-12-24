@@ -5,7 +5,7 @@
 
 One entry per source (env-file key), grouped under ``# --- <group> ---`` headings in registry
 order, each preceded by one comment line with the secret flag, the required-in-strict flag,
-the format and the notes. Secret sources are written blank, except a ``bcrypt`` secret, written
+the format and the notes. A derived secret has no entry: nobody supplies it. Secret sources are written blank, except a ``bcrypt`` secret, written
 as ``''`` so the operator keeps the single quotes its $ signs need (MVP-117). Non-secret sources show
 their dev default (else their example). A value containing ``$`` or whitespace is single-quoted.
 """
@@ -27,9 +27,11 @@ HEADER = (
     "# Do not edit by hand. Change the registry and re-render; tests/deploy/test_env_contract.py checks it.",
     "#",
     "# Secrets are blank here (a bcrypt hash shows '' to keep its quotes); never commit a real value. Single-quote any value that contains",
-    "# a $ (a bcrypt hash, for example) so compose does not interpolate it. Unset values fall back to",
-    "# the dev defaults shown; the strict profile (docker-compose.prod.yml) refuses to render while a",
-    "# source marked 'required in strict' is unset.",
+    "# a $ (a bcrypt hash, for example) so compose does not interpolate it. In dev an unset value falls back to",
+    "# the dev default shown, or for a secret to the public dev-only value in docker-compose.yml.",
+    "# The strict profile (docker-compose.prod.yml) refuses to render while a setting marked 'required in strict' is",
+    "# unset, and it never reads a secret from an env file: each one is the file of that name in SOLACE_SECRETS_DIR.",
+    "# A changed secret reaches the containers only with `docker compose up -d --force-recreate` (docs/runbooks/secrets.md).",
 )
 
 _NEEDS_QUOTES = set("$ \t#\"\\`")
@@ -59,12 +61,21 @@ def _value(primary: EnvVar, rows: list[EnvVar]) -> str:
     return f"'{value}'" if any(ch in _NEEDS_QUOTES for ch in value) else value
 
 
-def _comment(primary: EnvVar, rows: list[EnvVar]) -> str:
+def _strict_need(primary: EnvVar, rows: list[EnvVar]) -> str:
     required = any(r.required_in_strict for r in rows)
+    if not primary.secret:
+        return "yes" if required else "no"
+    if required:
+        return "as a file"
+    # strict ignores the line of an optional secret too, so a bare "no" would send the operator to the wrong place
+    return "no, the file may be empty" if any("strict" in r.profiles for r in rows) else "no"
+
+
+def _comment(primary: EnvVar, rows: list[EnvVar]) -> str:
     profiles = [p for p in PROFILES if any(p in r.profiles for r in rows)]
     parts = [
         f"secret: {'yes' if primary.secret else 'no'}",
-        f"required in strict: {'yes' if required else 'no'}",
+        f"required in strict: {_strict_need(primary, rows)}",
         f"format: {primary.format}",
     ]
     if profiles != list(PROFILES):
@@ -80,6 +91,8 @@ def render_env_example(registry: Iterable[EnvVar]) -> str:
     groups: dict[str, list[tuple[str, EnvVar, list[EnvVar]]]] = {}
     for source, rows in sources(list(registry)).items():
         primary = _primary(source, rows)
+        if primary.derive is not None:
+            continue
         groups.setdefault(primary.group, []).append((source, primary, rows))
     lines = list(HEADER)
     for group, entries in groups.items():

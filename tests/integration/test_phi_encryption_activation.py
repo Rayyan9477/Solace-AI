@@ -7,7 +7,8 @@ installs a *process-global* encryptor that the SQLAlchemy ``ClinicalBase`` event
 listeners consult, so it only matters in a service process that persists
 ClinicalBase clinical rows.
 
-The six clinical services do call it; the four flagged services persist **no**
+The six clinical services encrypt their PHI (today through the runtime's PHI codec, IF-13;
+the last legacy call went with WS-12.12); the four flagged services persist **no**
 ClinicalBase PHI and are exempt with a specific, documented reason:
   * user-service   — own non-ClinicalBase models + dedicated Fernet EncryptionService.
   * notification   — Postgres used only for the operational event outbox.
@@ -21,7 +22,7 @@ cosmetic call, this test locks the real state:
   1. every service is *explicitly classified* as PHI-encrypting (legacy), PHI via
      the runtime, or exempt — a new service forces a conscious decision here;
   2. two activation routes exist: the legacy route (``_PHI_ENCRYPTING``: the service
-     *calls* configure_phi_encryption) and the IF-01 route (``_PHI_VIA_RUNTIME``: the
+     *calls* configure_phi_encryption; no service is left on it) and the IF-01 route (``_PHI_VIA_RUNTIME``: the
      service declares ``ServiceRuntimeSpec(..., handles_phi=True)``, or still has the
      legacy call until its adoption lands). Both are detected via AST, so comments
      and non-literal values do not count;
@@ -36,8 +37,9 @@ import pathlib
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _SERVICES_DIR = _REPO_ROOT / "services"
 
-# Services that persist ClinicalBase PHI and MUST activate encryption at startup.
-_PHI_ENCRYPTING = {"safety_service"}
+# Services on the legacy route: they persist ClinicalBase PHI and MUST activate encryption at startup.
+# None since WS-12.12; every PHI service takes the runtime route.
+_PHI_ENCRYPTING: set[str] = set()
 
 # Services that activate PHI handling through the IF-01 runtime SPEC
 # (``handles_phi=True``) or, until their adoption lands, the legacy call.
@@ -46,6 +48,7 @@ _PHI_VIA_RUNTIME = {
     "memory_service",
     "orchestrator_service",
     "personality_service",
+    "safety_service",
     "therapy_service",
 }
 

@@ -1,105 +1,84 @@
-"""REV-17 / GDPR right-to-erasure wiring for the safety service.
+"""GDPR right to erasure for the safety service (REV-17, MVP-089).
 
-The shared orchestrator (``src/solace_infrastructure/gdpr/erasure.py``) is store
-agnostic: services register a named async deleter per store, then drive them all
-through :meth:`UserDataErasure.erase` under a fail-loud contract (every store is
-attempted; any failure raises :class:`ErasureIncomplete` with the partial report;
-a completion audit fires only on full success).
+The shared orchestrator (``src/solace_infrastructure/gdpr/erasure.py``) runs every registered store and fails loud when
+one of them fails. This module registers what safety holds about a user. ``main`` hands the result to the erasure
+consumer (IF-16), which runs it as that user on ``user.deleted``.
 
-This module builds the safety service's OWN ``UserDataErasure``, registering each
-of the four PHI stores this service owns — safety assessments, incidents, user
-risk profiles, and safety plans — and exposes :func:`erase_user_data` as the
-entry point that erases all of a single user's safety data.
+Crisis records are kept for the duty of care under a pseudonym (D-24); everything else is deleted.
 """
 from __future__ import annotations
 
-from typing import Callable, Optional
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
+from typing import Any
 from uuid import UUID
 
-import structlog
-
 from solace_common.request_context import acting_as_user
-from solace_infrastructure.gdpr import ErasureReport, UserDataErasure
+from solace_infrastructure.database.connection_manager import ConnectionPoolManager
+from solace_infrastructure.gdpr import UserDataErasure
+from solace_infrastructure.gdpr.erasure import StoreDeleter
 
 from ..domain.escalation import EscalationRepository
-from .repository import (
-    SafetyAssessmentRepository,
-    SafetyIncidentRepository,
-    SafetyPlanRepository,
-    UserRiskProfileRepository,
-)
 
-logger = structlog.get_logger(__name__)
-
-# Store names each safety PHI store registers under. Stable and table-aligned so
-# the erasure audit report / structured logs read self-documenting.
+# The names in the erasure report and the audit trail: the table, where the store is one.
+STORE_IN_MEMORY_STATE = "safety_in_memory_state"
 STORE_SAFETY_ASSESSMENTS = "safety_assessments"
-STORE_SAFETY_INCIDENTS = "safety_incidents"
-STORE_USER_RISK_PROFILES = "user_risk_profiles"
 STORE_SAFETY_PLANS = "safety_plans"
+STORE_SAFETY_EVENTS = "safety_events"
+STORE_CONTRAINDICATION_CHECKS = "contraindication_checks"
 STORE_ESCALATIONS = "escalations"
+
+
+class SafetyClinicalTablesEraser:
+    """Deletes a user's rows from the clinical tables of safety. The rows of ``risk_factors`` go with their assessment.
+
+    The tables are under FORCE RLS: in the context of anybody else a DELETE removes nothing and raises nothing, so each
+    call acts as the user itself. An id that is not a UUID raises ``ValueError`` before a connection is taken.
+    """
+
+    def __init__(self, acquire: Callable[[], AbstractAsyncContextManager[Any]] = ConnectionPoolManager.acquire) -> None:
+        self._acquire = acquire
+
+    async def delete_assessments(self, user_id: UUID | str) -> int:
+        return await self._delete(STORE_SAFETY_ASSESSMENTS, user_id)
+
+    async def delete_plans(self, user_id: UUID | str) -> int:
+        return await self._delete(STORE_SAFETY_PLANS, user_id)
+
+    async def delete_events(self, user_id: UUID | str) -> int:
+        """``safety_events``. One row left would also keep the account: its key to ``users`` is ON DELETE RESTRICT."""
+        return await self._delete(STORE_SAFETY_EVENTS, user_id)
+
+    async def delete_contraindication_checks(self, user_id: UUID | str) -> int:
+        """``contraindication_checks``. Its key to ``users`` is ON DELETE RESTRICT too."""
+        return await self._delete(STORE_CONTRAINDICATION_CHECKS, user_id)
+
+    async def _delete(self, table: str, user_id: UUID | str) -> int:
+        """``table`` is one of the constants above, never input."""
+        uid = UUID(str(user_id))
+        with acting_as_user(uid):
+            async with self._acquire() as conn:
+                result = await conn.execute(f"DELETE FROM {table} WHERE user_id = $1", uid)  # noqa: S608
+        return int(result.split()[-1])
 
 
 def build_user_data_erasure(
     *,
-    assessment_repo: SafetyAssessmentRepository,
-    incident_repo: SafetyIncidentRepository,
-    profile_repo: UserRiskProfileRepository,
-    plan_repo: SafetyPlanRepository,
     escalation_repo: EscalationRepository,
+    clinical_tables: SafetyClinicalTablesEraser,
+    purge_in_memory: StoreDeleter,
 ) -> UserDataErasure:
-    """Build a :class:`UserDataErasure` with all FIVE safety PHI stores registered.
+    """The erasure of everything that safety holds about a user, one store per part.
 
-    Each registered deleter is that repo's ``delete_user_data``, which removes
-    ALL of a user's rows from exactly one store keyed on ``user_id``.
-    ``register`` rejects duplicate names fail-loud, so a wiring mistake surfaces
-    at construction time rather than silently skipping a store during erasure.
-
-    ``escalation_repo`` is a REQUIRED store: the ``escalations`` table holds crisis
-    PHI (crisis_level, free-text reason, session_id, context JSONB) keyed on
-    ``user_id`` — omitting it would leave crisis records behind while falsely
-    attesting a complete Art. 17 erasure, so it must be provided at wiring time.
+    ``purge_in_memory`` comes first and the escalations come last: it stores the crisis records that are still open, and
+    a record that is stored after the pseudonymization would keep the real id. ``SafetyService.purge_user``, the last step
+    of the consumer, looks for one that came later all the same.
     """
     erasure = UserDataErasure()
-    erasure.register(STORE_SAFETY_ASSESSMENTS, assessment_repo.delete_user_data)
-    erasure.register(STORE_SAFETY_INCIDENTS, incident_repo.delete_user_data)
-    erasure.register(STORE_USER_RISK_PROFILES, profile_repo.delete_user_data)
-    erasure.register(STORE_SAFETY_PLANS, plan_repo.delete_user_data)
-    erasure.register(STORE_ESCALATIONS, escalation_repo.delete_user_data)
+    erasure.register(STORE_IN_MEMORY_STATE, purge_in_memory)
+    erasure.register(STORE_SAFETY_ASSESSMENTS, clinical_tables.delete_assessments)
+    erasure.register(STORE_SAFETY_PLANS, clinical_tables.delete_plans)
+    erasure.register(STORE_SAFETY_EVENTS, clinical_tables.delete_events)
+    erasure.register(STORE_CONTRAINDICATION_CHECKS, clinical_tables.delete_contraindication_checks)
+    erasure.register(STORE_ESCALATIONS, escalation_repo.pseudonymize_user)
     return erasure
-
-
-async def erase_user_data(
-    user_id: UUID | str,
-    *,
-    assessment_repo: SafetyAssessmentRepository,
-    incident_repo: SafetyIncidentRepository,
-    profile_repo: UserRiskProfileRepository,
-    plan_repo: SafetyPlanRepository,
-    escalation_repo: EscalationRepository,
-    audit_emit: Optional[Callable[[ErasureReport], object]] = None,
-) -> ErasureReport:
-    """Erase all of a user's safety data (GDPR Art. 17 / REV-17).
-
-    Drives every registered safety store through the shared fail-loud
-    orchestrator: all stores are attempted, and if ANY fails an
-    :class:`ErasureIncomplete` is raised carrying the partial report — a partial
-    erasure is never reported complete and a failure is never swallowed.
-    ``audit_emit`` fires only on full success.
-
-    Every store runs as ``user_id`` and the caller's own context comes back
-    afterwards, also on failure. The safety tables are under FORCE RLS: in any
-    other context a delete removes nothing and raises nothing, so the erasure
-    would report complete with crisis data still stored. An id that is not a
-    UUID raises ``ValueError`` before any store is touched.
-    """
-    uid = UUID(str(user_id))
-    erasure = build_user_data_erasure(
-        assessment_repo=assessment_repo,
-        incident_repo=incident_repo,
-        profile_repo=profile_repo,
-        plan_repo=plan_repo,
-        escalation_repo=escalation_repo,
-    )
-    with acting_as_user(uid):
-        return await erasure.erase(str(uid), audit_emit=audit_emit)

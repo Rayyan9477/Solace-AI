@@ -165,6 +165,19 @@ Copy the development environment template:
 cp .env.example .env
 ```
 
+The stack boots on public, dev-only secrets. Optional: to use your own instead, do this once before section 3
+(see [`docs/runbooks/secrets.md`](docs/runbooks/secrets.md)):
+```bash
+python -m deploy.env.generate_dev_env
+docker compose down -v     # only when the stack ran before: its database holds the old passwords
+```
+Then add this line to `.env` in an editor (on Windows with `;` in place of `:`):
+```
+COMPOSE_FILE=docker-compose.yml:docker-compose.secrets.yml
+```
+Every later `docker compose` command then uses both files. After you change a secret, run
+`docker compose up -d --force-recreate`: a plain `up -d` keeps the old value.
+
 ### 3. Start Data Plane & Services
 Launch the backing infrastructure (Postgres, Redis, Kafka, Weaviate, and Caddy) with Docker Compose:
 ```bash

@@ -24,8 +24,14 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from solace_clinical import CATEGORIES, crisis_resources, format_escalation_reason, level_rank
 from solace_common.enums import CrisisLevel
+from solace_security.phi_codec import PHICodec, PHIDecryptError, crisis_pseudonym, get_phi_codec
 
 logger = structlog.get_logger(__name__)
+
+# The encrypted column, as IF-13 names it. The owner that the text is bound to is the ``user_id`` of its row.
+_REASON_FIELD = "escalations.reason"
+# Stored in clear in place of a reason that could not be encrypted, or not be read when the user was erased.
+REASON_UNAVAILABLE = "reason_unavailable"
 
 
 class EscalationPriority(str, Enum):
@@ -118,6 +124,17 @@ class EscalationNotRecordedError(RuntimeError):
     """It is not confirmed that an escalation and its event were stored, so the caller must not count on a page."""
 
 
+def _is_of_the_user(stored: EscalationRecord, user_id: UUID) -> bool:
+    """Whether ``stored`` belongs to ``user_id``, also when an erasure gave it the pseudonym since (WS-12.12)."""
+    if stored.user_id == user_id:
+        return True
+    try:
+        return stored.user_id == crisis_pseudonym(user_id)
+    except Exception as e:  # without the salt it is somebody else's, which pages once too often and never too little
+        logger.error("escalation_pseudonym_unavailable", error_type=type(e).__name__)
+        return False
+
+
 class EscalationRepository(ABC):
     """Repository interface for escalation storage."""
 
@@ -149,7 +166,7 @@ class EscalationRepository(ABC):
         stored = await self._insert_or_get(record, conn)
         if stored is None:
             return record, True
-        if stored.user_id != record.user_id:
+        if not _is_of_the_user(stored, record.user_id):
             own_id = uuid5(record.correlation_id, str(record.user_id))
             logger.critical("safety_crisis_correlation_reused", correlation_id=str(record.correlation_id),
                             user_id=str(record.user_id), new_correlation_id=str(own_id))
@@ -177,7 +194,16 @@ class EscalationRepository(ABC):
 
     @abstractmethod
     async def delete_user_data(self, user_id: UUID) -> int:
-        """Delete ALL of a user's escalation rows (GDPR Art. 17 / REV-17)."""
+        """Delete ALL of a user's escalation rows (GDPR Art. 17 / REV-17). An erasure uses ``pseudonymize_user``."""
+        ...
+
+    @abstractmethod
+    async def pseudonymize_user(self, user_id: UUID | str) -> int:
+        """Keep the user's records for the duty of care, but no longer as theirs (D-24). Returns how many changed.
+
+        ``user_id`` becomes ``crisis_pseudonym(user_id)``, and the session and the context go. The level, the codes,
+        the turn and the times stay. Safe to repeat: a second call finds nothing.
+        """
         ...
 
 
@@ -236,6 +262,15 @@ class InMemoryEscalationRepository(EscalationRepository):
                 del self._records[eid]
         return len(to_remove)
 
+    async def pseudonymize_user(self, user_id: UUID | str) -> int:
+        uid = UUID(str(user_id))
+        pseudonym = crisis_pseudonym(uid)
+        async with self._writing:
+            records = [record for record in self._records.values() if record.user_id == uid]
+            for record in records:
+                self._records[record.escalation_id] = replace(record, user_id=pseudonym, session_id=None, context={})
+        return len(records)
+
 
 # Limits on a silent database connection. A transaction that failed or was given up is rolled back, and a connection
 # that does not answer that is closed, so it does not hold a place in the pool until TCP gives up (about 15 minutes).
@@ -276,21 +311,58 @@ class PostgresEscalationRepository(EscalationRepository):
             correlation_id UUID NULL,            -- slot 014_safety from here
             source VARCHAR(16) NOT NULL DEFAULT 'auto',
             categories TEXT[] NOT NULL DEFAULT '{}',
-            detection_layer SMALLINT NULL
+            detection_layer SMALLINT NULL,
+            encryption_key_id VARCHAR(64) NULL,
+            pseudonymized_at TIMESTAMPTZ NULL
         )
         UNIQUE (correlation_id) WHERE source = 'auto' AND correlation_id IS NOT NULL
 
     The table has no row level security (IF-03), so no call needs a user context. JSONB parameters are Python objects:
     the codec of the pool encodes them.
+
+    ``reason`` is encrypted (IF-13), with the id of its key in ``encryption_key_id``. ``context`` is PHI that nothing
+    reads, so it is never stored.
     """
 
     _TABLE = "escalations"
 
-    def __init__(self, pool: Any) -> None:
+    def __init__(self, pool: Any, *, strict: bool | None = None) -> None:
         """Args:
             pool: an ``asyncpg.Pool`` (or anything exposing ``acquire()``).
+            strict: the service is strict by its own environment, see ``get_phi_codec``.
         """
         self._pool = pool
+        self._strict = strict
+
+    def _codec(self) -> PHICodec:
+        """The codec of the process. Not at construction: a missing key must not stop the crisis path."""
+        return get_phi_codec(strict=self._strict)
+
+    def _sealed_reason(self, record: EscalationRecord) -> tuple[str, str | None]:
+        """The stored form of ``reason`` and the id of its key. Never raises: a page must not depend on encryption.
+
+        The record and its page are one transaction, and ``reason`` only repeats codes that are stored in clear.
+        """
+        try:
+            codec = self._codec()
+            sealed = codec.encrypt(record.reason, field=_REASON_FIELD, owner_id=record.user_id)
+            if sealed is None:
+                raise ValueError("no reason")
+            return sealed, codec.active_key_id
+        except Exception as e:
+            logger.critical("escalation_reason_not_encrypted", error_type=type(e).__name__,
+                            escalation_id=str(record.escalation_id))
+            return REASON_UNAVAILABLE, None
+
+    def _open_reason(self, row: Any) -> str:
+        """The reason of ``row``.
+
+        Raises:
+            PHIDecryptError: it cannot be read. In strict that includes a clear text from before WS-12.12.
+        """
+        if row["reason"] == REASON_UNAVAILABLE:
+            return REASON_UNAVAILABLE
+        return self._codec().decrypt(row["reason"], field=_REASON_FIELD, owner_id=row["user_id"]) or ""
 
     # {_TABLE} and {_INSERT} are class-level constants; all values bind via $N parameters.
     _INSERT = f"""
@@ -299,25 +371,28 @@ class PostgresEscalationRepository(EscalationRepository):
             priority, status, reason, assigned_clinician_id,
             notifications_sent, actions_taken, context,
             created_at, acknowledged_at, resolved_at,
-            correlation_id, source, categories, detection_layer
+            correlation_id, source, categories, detection_layer, encryption_key_id
         )
         VALUES (
             $1, $2, $3, $4, $5, $6, $7, $8,
             $9::jsonb, $10::jsonb, $11::jsonb,
-            $12, $13, $14, $15, $16, $17::text[], $18
+            $12, $13, $14, $15, $16, $17::text[], $18, $19
         )
         """  # noqa: S608
 
-    @staticmethod
-    def _values(record: EscalationRecord) -> tuple[Any, ...]:
+    def _values(self, record: EscalationRecord) -> tuple[Any, ...]:
         """The parameters of ``_INSERT``."""
+        reason, key_id = self._sealed_reason(record)
+        if record.context:
+            logger.warning("escalation_context_dropped", keys=len(record.context),
+                           escalation_id=str(record.escalation_id))
         return (
             record.escalation_id, record.user_id, record.session_id, record.crisis_level,
             record.priority.value if isinstance(record.priority, Enum) else str(record.priority),
-            record.status.value, record.reason, record.assigned_clinician_id,
-            [n.value for n in record.notifications_sent], list(record.actions_taken), dict(record.context),
+            record.status.value, reason, record.assigned_clinician_id,
+            [n.value for n in record.notifications_sent], list(record.actions_taken), {},
             record.created_at, record.acknowledged_at, record.resolved_at,
-            record.correlation_id, record.source, list(record.categories), record.detection_layer,
+            record.correlation_id, record.source, list(record.categories), record.detection_layer, key_id,
         )
 
     @contextlib.asynccontextmanager
@@ -368,14 +443,23 @@ class PostgresEscalationRepository(EscalationRepository):
         )
         if row is None:
             raise EscalationNotRecordedError("the decision of this turn was deleted meanwhile")
-        return self._row_to_record(row)
+        # The caller does not use the stored reason: a raise writes a new one. So one that cannot be read, or a
+        # codec that is broken, must not hold up the page.
+        try:
+            reason = self._open_reason(row)
+        except Exception as e:
+            logger.error("escalation_reason_unreadable", error_type=type(e).__name__,
+                         escalation_id=str(row["escalation_id"]))
+            reason = REASON_UNAVAILABLE
+        return self._row_to_record(row, reason)
 
     async def _raise_level(self, record: EscalationRecord, conn: Any) -> None:
+        reason, key_id = self._sealed_reason(record)
         await conn.execute(
             f"""UPDATE {self._TABLE} SET crisis_level = $2, priority = $3, reason = $4, categories = $5::text[],
-                detection_layer = $6 WHERE escalation_id = $1""",  # noqa: S608
-            record.escalation_id, record.crisis_level, record.priority.value, record.reason, record.categories,
-            record.detection_layer,
+                detection_layer = $6, encryption_key_id = $7 WHERE escalation_id = $1""",  # noqa: S608
+            record.escalation_id, record.crisis_level, record.priority.value, reason, record.categories,
+            record.detection_layer, key_id,
         )
 
     async def save_escalation(self, record: EscalationRecord) -> None:
@@ -401,7 +485,7 @@ class PostgresEscalationRepository(EscalationRepository):
                 f"SELECT * FROM {self._TABLE} WHERE escalation_id = $1",  # noqa: S608
                 escalation_id,
             )
-            return self._row_to_record(row) if row else None
+        return self._read(row) if row else None
 
     async def get_active_escalations(
         self, user_id: UUID | None = None
@@ -431,7 +515,7 @@ class PostgresEscalationRepository(EscalationRepository):
                         ORDER BY created_at ASC""",  # noqa: S608
                     active_statuses,
                 )
-            return [self._row_to_record(r) for r in rows]
+        return [self._read(row) for row in rows]
 
     async def update_status(
         self, escalation_id: UUID, status: EscalationStatus
@@ -464,8 +548,47 @@ class PostgresEscalationRepository(EscalationRepository):
         logger.info("escalations_user_data_deleted", user_id=str(uid), deleted=deleted)
         return deleted
 
+    async def pseudonymize_user(self, user_id: UUID | str) -> int:
+        """See ``EscalationRepository``. One transaction; ``reason`` is encrypted again, bound to the pseudonym.
+
+        Raises:
+            PHIConfigError: the codec or the salt cannot be loaded. Nothing has changed then, so try it again.
+        """
+        uid = UUID(str(user_id))
+        pseudonym, codec = crisis_pseudonym(uid, strict=self._strict), self._codec()
+        async with self.transaction() as conn:
+            rows = await conn.fetch(
+                f"SELECT escalation_id, user_id, reason FROM {self._TABLE} WHERE user_id = $1 FOR UPDATE",  # noqa: S608
+                uid,
+            )
+            if rows:
+                await conn.executemany(
+                    f"""UPDATE {self._TABLE} SET user_id = $2, session_id = NULL, context = '{{}}'::jsonb,
+                        reason = $3, encryption_key_id = $4, pseudonymized_at = now()
+                        WHERE escalation_id = $1""",  # noqa: S608
+                    [(row["escalation_id"], pseudonym, *self._resealed_reason(codec, row, pseudonym)) for row in rows],
+                )
+        # The user and the pseudonym never stand in one log line: that would undo the pseudonym.
+        logger.info("escalations_pseudonymized", records=len(rows))
+        return len(rows)
+
+    def _resealed_reason(self, codec: PHICodec, row: Any, owner: UUID) -> tuple[str, str | None]:
+        """The reason of ``row`` for its new owner, and the id of its key. One that is unreadable is given up."""
+        try:
+            reason = self._open_reason(row)
+        except PHIDecryptError:
+            logger.error("escalation_reason_lost", escalation_id=str(row["escalation_id"]))
+            reason = REASON_UNAVAILABLE
+        if reason == REASON_UNAVAILABLE:
+            return REASON_UNAVAILABLE, None
+        return codec.encrypt(reason, field=_REASON_FIELD, owner_id=owner) or "", codec.active_key_id
+
+    def _read(self, row: Any) -> EscalationRecord:
+        """The record of ``row``. A reason that cannot be read is an error, never an empty text."""
+        return self._row_to_record(row, self._open_reason(row))
+
     @staticmethod
-    def _row_to_record(row: Any) -> EscalationRecord:
+    def _row_to_record(row: Any, reason: str) -> EscalationRecord:
         import json
 
         def _loads(v: Any, default: Any) -> Any:
@@ -486,7 +609,7 @@ class PostgresEscalationRepository(EscalationRepository):
             crisis_level=row["crisis_level"],
             priority=EscalationPriority(row["priority"]),
             status=EscalationStatus(row["status"]),
-            reason=row["reason"],
+            reason=reason,
             assigned_clinician_id=row["assigned_clinician_id"],
             notifications_sent=[NotificationType(n) for n in notifications_raw],
             actions_taken=list(actions_raw),
@@ -596,6 +719,10 @@ class EscalationManager:
     async def get_active_escalations(self, user_id: UUID | None = None) -> list[EscalationRecord]:
         """Get active escalations, optionally filtered by user."""
         return await self._repository.get_active_escalations(user_id)
+
+    async def pseudonymize_user(self, user_id: UUID | str) -> int:
+        """See ``EscalationRepository.pseudonymize_user``."""
+        return await self._repository.pseudonymize_user(user_id)
 
     def get_statistics(self) -> dict[str, Any]:
         """The decisions that this process has recorded since it started. notification-service has their state now."""

@@ -57,7 +57,8 @@ async def test_mvp_327_update_preferences_keeps_stored_choices_without_a_request
     privacy choices. Read as the owner, only the requested field changes."""
     repo, ent, svc_mod = (us.mod("infrastructure.postgres_repository"), us.mod("domain.entities"),
                           us.mod("domain.service"))
-    owner, prefs = await seed_user(), build_repo(repo.PostgresUserPreferencesRepository)
+    owner = await seed_user(role="user", status="active", locale="en-US")
+    prefs = build_repo(repo.PostgresUserPreferencesRepository)
     with acting_as_user(owner):
         await prefs.save(ent.UserPreferences(user_id=owner, data_sharing_improvement=False, notification_email=False))
     svc = svc_mod.UserService(user_repository=build_repo(repo.PostgresUserRepository), preferences_repository=prefs)

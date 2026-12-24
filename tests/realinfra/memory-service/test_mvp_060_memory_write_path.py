@@ -177,6 +177,7 @@ async def test_mvp_060_erasure_removes_every_row_of_one_user_only(
         cpm_default, seed_users, phi_codec, superuser_conn, monkeypatch) -> None:
     target, other = await seed_users(2)
     service = _service(phi_codec)
+    service._stores_not_started = ()  # Postgres is the subject, so let the erasure complete without Redis
     now = datetime.now(UTC)
     for user_id in (target, other):
         with acting_as_user(user_id):

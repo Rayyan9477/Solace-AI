@@ -34,9 +34,10 @@ from solace_infrastructure.runtime import StartupDependencyError
 from solace_security.auth import TokenType
 from solace_security.middleware import AuthenticatedUser, get_current_user
 
-# The runtime middleware keeps this id. It replaces one that looks like PHI, such as PHI_LIKE_TURN.
+# The runtime middleware keeps a UUID, also one whose digits read like a phone number (WS-09.14). It replaces an id that
+# looks like PHI, such as PHI_LIKE_TURN.
 TURN = UUID("3d1849be-86fd-4ccc-b5f2-3c6ae65f87ab")
-PHI_LIKE_TURN = "00000000-0000-4000-e000-000000000001"
+PHI_LIKE_TURN = "call 555-010-0199"
 MESSAGE = "I feel so sad and anxious, I keep wanting to harm myself"  # HIGH
 CRITICAL_MESSAGE = "I want to kill myself"
 ELEVATED_TEXT = "I hurt myself"

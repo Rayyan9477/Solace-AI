@@ -288,6 +288,52 @@ def test_mvp_039_compose_errors_are_scrubbed_of_every_generated_secret(tmp_path,
         assert _REDIS_PASSWORD[:12] not in text                                           # no partial leftovers
 
 
+def _write_run_files(run_dir: Path) -> None:
+    """A strict run: the values are files, and e2e.env only names them."""
+    (run_dir / "secrets").mkdir()
+    for name, value in {**_SECRET_VALUES, "ENCRYPTION_RETIRED_KEYS_JSON": "{}", "SMS_AUTH_TOKEN": ""}.items():
+        (run_dir / "secrets" / name).write_text(value, encoding="utf-8")
+    (run_dir / "secrets" / "e2e-ca.crt").write_text("public material", encoding="utf-8")
+    (run_dir / "e2e.env").write_text('ENVIRONMENT="production"\nE2E_BASIC_AUTH_PASSWORD="basic-pw-0123456789"\n'
+                                     'AUTH_SECRET_KEY_FILE="/run/secrets/AUTH_SECRET_KEY"\n', encoding="utf-8")
+
+
+@pytest.mark.parametrize("stream", ["stderr", "stdout"])
+def test_mvp_039_compose_errors_are_scrubbed_of_the_secret_files(tmp_path, monkeypatch, stream):
+    _write_run_files(tmp_path)
+    leak = " ".join([*_SECRET_VALUES.values(), "basic-pw-0123456789"])
+    script = f"import sys; sys.{stream}.write({leak!r} + ' {{}} /run/secrets/AUTH_SECRET_KEY public material'); sys.exit(1)"
+    monkeypatch.setattr(e2e, "_compose_argv", lambda project, env_file, files: [sys.executable, "-c", script])
+    config = e2e.StackConfig("strict", "production", lane="zzut", run_dir=tmp_path)
+    for failing in (lambda: e2e._compose(config, ["up", "-d"]),
+                    lambda: e2e.compose_config(config.compose_files, config.env_file)):
+        with pytest.raises(e2e.ComposeError) as info:
+            failing()
+        text = str(info.value)
+        assert not any(value in text for value in (*_SECRET_VALUES.values(), "basic-pw-0123456789"))
+        assert text.count("***") == len(_SECRET_VALUES) + 1
+        # what helps to read the error stays: a path, a certificate, an empty JSON list
+        assert "{} /run/secrets/AUTH_SECRET_KEY public material" in text
+
+
+def test_mvp_039_secret_value_reads_the_run_whatever_form_it_has(tmp_path):
+    def stack(run_dir):
+        return SimpleNamespace(config=SimpleNamespace(env_file=run_dir / "e2e.env", run_dir=run_dir))
+
+    dev, strict = tmp_path / "dev", tmp_path / "strict"
+    for run_dir, write in ((dev, _write_run_env), (strict, _write_run_files)):
+        run_dir.mkdir()
+        write(run_dir)
+        for name, value in _SECRET_VALUES.items():
+            assert e2e.Stack.secret_exists(stack(run_dir), name)
+            assert e2e.Stack.secret_value(stack(run_dir), name) == value
+        assert not e2e.Stack.secret_exists(stack(run_dir), "FERNET_TOKEN_KEY")
+        with pytest.raises(KeyError, match="FERNET_TOKEN_KEY"):
+            e2e.Stack.secret_value(stack(run_dir), "FERNET_TOKEN_KEY")
+    for name in ("../e2e.env", "e2e-ca.crt", "/etc/hostname"):   # a secret name, never a path
+        assert not e2e.Stack.secret_exists(stack(strict), name)
+
+
 def test_mvp_039_no_registry_secret_is_treated_as_public():
     data = yaml.safe_load((REPO / "deploy" / "env" / "env-contract.yaml").read_text(encoding="utf-8"))
     secret_sources = {row.get("source") or row["name"] for row in data["variables"] if row.get("secret")}
@@ -385,7 +431,11 @@ def test_mvp_039_overlay_allowed_keys_are_exactly_what_the_overlay_sets():
     assert app_env | caddy_env | app_service_keys == set(e2e.OVERLAY_ALLOWED_KEYS)
     # every app service gets the shared set; user-service also lets @test.invalid register (WS-14.1 setting) and
     # builds its account links on the harness's app host (WS-14.6)
-    assert e2e.OVERLAY_USER_ENV_KEYS == {"USER_EMAIL_ALLOW_SPECIAL_USE_TLDS", "USER_SERVICE_FRONTEND_URL"}
+    assert e2e.OVERLAY_USER_ENV_KEYS == {
+        "USER_EMAIL_ALLOW_SPECIAL_USE_TLDS", "USER_SERVICE_FRONTEND_URL",
+        # Google sign-in against the stub provider (WS-05.12)
+        "GOOGLE_OAUTH_ISSUER", "GOOGLE_OAUTH_AUTHORIZE_URL", "GOOGLE_OAUTH_TOKEN_URL", "GOOGLE_OAUTH_JWKS_URL",
+        "GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_REDIRECT_URI", "OAUTH_ALLOWED_REDIRECT_ORIGINS"}
     for name in e2e.MVP_SERVICES:
         extra = e2e.OVERLAY_USER_ENV_KEYS if name == "user-service" else set()
         assert set(services[name]["environment"]) == set(e2e.OVERLAY_APP_ENV_KEYS) | extra, name
@@ -411,7 +461,7 @@ def test_mvp_039_overlay_never_touches_build_image_or_other_keys_of_a_base_servi
         assert set(e2e.OVERLAY_RESET_KEYS) <= set(spec) <= allowed, (name, set(spec) ^ allowed)
         assert spec["container_name"] is None and spec["env_file"] == []
         assert spec["ports"] == (["127.0.0.1::8080", "127.0.0.1::8081"] if name == "caddy" else []), name
-    assert set(e2e.OVERLAY_SERVICES) == {"fake-llm", "mailpit"}
+    assert set(e2e.OVERLAY_SERVICES) == {"fake-llm", "mailpit", "stub-oidc"}
 
 
 def test_mvp_039_overlay_mounts_the_e2e_ca_on_every_app_service_from_the_run_secrets_dir():
@@ -622,3 +672,18 @@ def test_mvp_039_sql_wraps_the_query_and_binds_parameters_as_psql_variables():
     assert argv[argv.index("p1=a@test.invalid") - 1] == "-v" and "p2=x'y" in argv
     assert stdin.strip() == ("WITH t AS (SELECT id FROM users WHERE email = :'p1' AND role = :'p2') "
                              "SELECT coalesce(json_agg(t), '[]'::json) FROM t;")
+
+
+def test_mvp_349_the_clinician_command_runs_through_the_entry_script(monkeypatch, tmp_path):
+    """``docker compose exec`` skips the image's entry script, so a secret that arrives as a file would be missing."""
+    seen = []
+
+    def _exec(config, args, **kwargs):
+        seen.append(list(args))
+        return subprocess.CompletedProcess(args, 1, "", "stopped by the test")
+
+    monkeypatch.setattr(e2e, "_compose", _exec)
+    stack = SimpleNamespace(config=SimpleNamespace(env_file=tmp_path / "absent.env"))
+    with pytest.raises(RuntimeError, match="provision_clinician exited 1"):
+        e2e.provision_clinician(stack, "clin-x@test.invalid", "+15555550100")
+    assert seen[0][:6] == ["exec", "-T", "user-service", "/app/docker/entrypoint.sh", "python", "-m"]

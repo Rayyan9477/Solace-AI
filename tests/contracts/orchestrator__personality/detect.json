@@ -1,0 +1,40 @@
+{
+  "consumer": "orchestrator",
+  "provider": "personality",
+  "interaction": "detect",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/personality/detect",
+    "headers_required": ["Authorization"],
+    "body_example": {
+      "user_id": "8a3f0d4e-0000-4000-8000-000000000001",
+      "text": "I worry about everything all the time and I get upset really easily when plans change",
+      "session_id": "5c1d2e3f-0000-4000-8000-000000000004",
+      "include_evidence": false,
+      "sources": ["ensemble"]
+    }
+  },
+  "response": {
+    "status": 200,
+    "body_schema": {
+      "type": "object",
+      "required": ["user_id", "ocean_scores", "assessment_source", "confidence"],
+      "properties": {
+        "user_id": {"type": "string", "format": "uuid"},
+        "ocean_scores": {
+          "type": "object",
+          "required": ["openness", "conscientiousness", "extraversion", "agreeableness", "neuroticism"],
+          "properties": {
+            "openness": {"type": "number", "minimum": 0, "maximum": 1},
+            "conscientiousness": {"type": "number", "minimum": 0, "maximum": 1},
+            "extraversion": {"type": "number", "minimum": 0, "maximum": 1},
+            "agreeableness": {"type": "number", "minimum": 0, "maximum": 1},
+            "neuroticism": {"type": "number", "minimum": 0, "maximum": 1}
+          }
+        },
+        "assessment_source": {"type": "string"},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1}
+      }
+    }
+  }
+}

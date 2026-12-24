@@ -26,10 +26,12 @@ this module ships the orchestrator and the registration API.
 """
 from __future__ import annotations
 
+import asyncio
 import inspect
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional, TypeVar
 
 import structlog
 
@@ -40,13 +42,69 @@ logger = structlog.get_logger(__name__)
 # returns the number of rows it removed.
 StoreDeleter = Callable[[str], Awaitable[int]]
 
+T = TypeVar("T")
+
+# The time that ``ErasureBudget`` keeps back for each part that has not run yet.
+_RESERVE_SECONDS = 3.0
+# The event loop holds tasks weakly, so a part that was cut off is kept here until it ends.
+_running: set[asyncio.Future[Any]] = set()
+
+
+def _part_ended(part: asyncio.Future[Any]) -> None:
+    _running.discard(part)
+    if not part.cancelled():
+        part.exception()  # taken, or asyncio logs it with its text, which can quote a row (PHI)
+
+
+async def run_within(part: Awaitable[T], seconds: float) -> T:
+    """The result of ``part``, or ``TimeoutError`` after ``seconds``.
+
+    The part is then cancelled but not waited for: with a server that stopped answering, the cleanup of a cancelled
+    query hangs as well. ``asyncio.timeout`` would wait for it.
+    """
+    task = asyncio.ensure_future(part)
+    _running.add(task)
+    task.add_done_callback(_part_ended)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=seconds)
+    finally:
+        task.cancel()  # does nothing once it is done
+    if not done:
+        raise TimeoutError
+    return task.result()
+
+
+class ErasureBudget:
+    """Divides ``seconds`` over the ``parts`` of one erasure, which run one after the other.
+
+    A part may use all the time that is left but a reserve of 3 s (an equal share, if that is less) for each part after
+    it, so a slow store has room and a store that hangs does not keep the others from their turn. The time starts now.
+
+    A part that hangs uses up that room: every part after it then has the reserve only. So a deleter must normally end
+    within the reserve. One that needs longer fails as well, on every attempt, for as long as the earlier one hangs.
+    """
+
+    def __init__(self, seconds: float, *, parts: int) -> None:
+        self._deadline = time.monotonic() + seconds
+        self._parts_left = parts
+        self._reserve = min(_RESERVE_SECONDS, seconds / parts)
+
+    def next_limit(self) -> float:
+        """Take the turn of the next part, and return its limit in seconds."""
+        self._parts_left -= 1
+        return self._deadline - time.monotonic() - self._reserve * self._parts_left
+
+    async def run(self, part: Awaitable[T]) -> T:
+        """The result of the next part, or ``TimeoutError`` at its limit."""
+        return await run_within(part, self.next_limit())
+
 
 @dataclass
 class ErasureReport:
     """Outcome of a right-to-erasure run for a single user.
 
     ``deleted`` maps store name -> rows removed for the stores that succeeded;
-    ``failed`` maps store name -> error string for the stores that raised.
+    ``failed`` maps store name -> error type for the stores that raised.
     ``complete`` is True only when every registered deleter succeeded.
     """
 
@@ -127,6 +185,7 @@ class UserDataErasure:
         user_id: str,
         *,
         audit_emit: Optional[Callable[[ErasureReport], object]] = None,
+        budget: ErasureBudget | None = None,
     ) -> ErasureReport:
         """Erase one user's data from every registered store.
 
@@ -141,6 +200,9 @@ class UserDataErasure:
         NOT turn a successful erasure into a failure). Note: a deleter raising
         ``asyncio.CancelledError`` (BaseException) aborts the run immediately — remaining
         stores are un-attempted — so callers must treat a cancelled erase() as incomplete.
+
+        With a ``budget`` a deleter that hangs is cut off, and is a failure like any other
+        (``TimeoutError``). Without one, a deleter has no limit of its own.
         """
         if not user_id:
             raise ValueError("user_id must be a non-empty string")
@@ -156,10 +218,12 @@ class UserDataErasure:
         # Snapshot so a concurrent register() can't mutate the dict mid-iteration.
         for name, deleter in list(self._deleters.items()):
             try:
-                raw = await deleter(uid)
+                raw = await (deleter(uid) if budget is None else budget.run(deleter(uid)))
             except Exception as exc:  # noqa: BLE001 - collect, then fail loud below
-                report.failed[name] = str(exc)
-                logger.error("erasure_store_failed", store=name, user_id=uid, error=str(exc))
+                # Type only: the text of a database error can quote a row (PHI).
+                report.failed[name] = type(exc).__name__
+                logger.error("erasure_store_failed", store=name, user_id=uid,
+                             error_type=type(exc).__name__)
                 continue
             # A deleter that succeeded but returned a non-int count is a benign contract
             # slip — record 0 with a warning rather than marking the (completed) delete failed.
@@ -193,7 +257,8 @@ class UserDataErasure:
                 report.audit_emitted = True
             except Exception as exc:  # noqa: BLE001
                 report.audit_emitted = False
-                logger.error("erasure_audit_emit_failed", user_id=uid, error=str(exc))
+                logger.error("erasure_audit_emit_failed", user_id=uid,
+                             error_type=type(exc).__name__)
 
         logger.info(
             "erasure_complete",

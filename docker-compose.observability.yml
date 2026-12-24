@@ -1,12 +1,14 @@
 # Solace-AI alerting (MVP-036, WS-04.7): Alertmanager for the rules in infrastructure/prometheus/rules/solace.yml.
 #
 # Add it after the base files, for example:
-#   docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.observability.yml up -d
+#   docker compose --env-file /etc/solace/production.env -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.observability.yml up -d
 # Without this file Prometheus still evaluates the rules, but nobody is mailed.
 #
 # It adds services only and redefines no base service. The recipient and the relay have no default, so an alert
 # can never go to a placeholder address. The alertmanager environment is exactly the six ALERTMANAGER_* rows of
-# deploy/env/env-contract.yaml. Runbook: docs/runbooks/alerting.md.
+# deploy/env/env-contract.yaml; the password is a file, like every secret (docker-compose.yml, SECRETS): in strict the
+# file ALERTMANAGER_SMTP_PASSWORD of SOLACE_SECRETS_DIR (empty: no login), never a line of the env file.
+# Runbook: docs/runbooks/alerting.md.
 services:
   alertmanager:
     image: prom/alertmanager:v0.27.0
@@ -17,8 +19,11 @@ services:
       ALERTMANAGER_EMAIL_FROM: ${ALERTMANAGER_EMAIL_FROM:-}
       ALERTMANAGER_SMTP_SMARTHOST: ${ALERTMANAGER_SMTP_SMARTHOST:?ALERTMANAGER_SMTP_SMARTHOST must be set}
       ALERTMANAGER_SMTP_USERNAME: ${ALERTMANAGER_SMTP_USERNAME:-}
-      ALERTMANAGER_SMTP_PASSWORD: ${ALERTMANAGER_SMTP_PASSWORD:-}
+      ALERTMANAGER_SMTP_PASSWORD_FILE: /run/secrets/ALERTMANAGER_SMTP_PASSWORD
       ALERTMANAGER_SMTP_REQUIRE_TLS: ${ALERTMANAGER_SMTP_REQUIRE_TLS:-true}
+    configs:
+      - {source: ALERTMANAGER_SMTP_PASSWORD, target: /run/secrets/ALERTMANAGER_SMTP_PASSWORD}
+    group_add: ["${SOLACE_SECRETS_GID:-1000}"]
     volumes:
       - ./infrastructure/alertmanager:/etc/alertmanager-src:ro
       - alertmanager_data:/alertmanager

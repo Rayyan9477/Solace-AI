@@ -11,13 +11,29 @@ Metadata:
   AWS::CloudFormation::Interface:
     ParameterGroups:
       - Label: { default: Compute }
-        Parameters: [InstanceType, VolumeSizeGb, LatestAmiId, DockerComposeVersion]
+        Parameters: [EnvironmentName, InstanceType, VolumeSizeGb, LatestAmiId]
+      - Label: { default: Host tools (pinned downloads) }
+        Parameters:
+          - DockerComposeVersion
+          - DockerComposeSha256
+          - DockerBuildxVersion
+          - DockerBuildxSha256
+          - UvVersion
+          - UvSha256
+      - Label: { default: LLM access }
+        Parameters: [BedrockInvokeResourceArns]
       - Label: { default: Network (default VPC) }
         Parameters: [VpcId, SubnetId]
     ParameterLabels:
       SubnetId: { default: A public subnet in the chosen VPC }
 
 Parameters:
+  EnvironmentName:
+    Type: String
+    Default: staging
+    AllowedValues: [staging, production]
+    Description: The strict environment this host runs (tags and the login banner only; resource names do not change).
+
   InstanceType:
     Type: String
     Default: m5.xlarge
@@ -38,10 +54,55 @@ Parameters:
     Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
     Description: Latest Amazon Linux 2023 x86_64 AMI (resolved from the public SSM parameter).
 
+  # Every *Sha256 default is copied from the checksum file published with that release on github.com.
+  # Change a version and its checksum together: UserData stops on any mismatch.
   DockerComposeVersion:
     Type: String
-    Default: v2.29.7
-    Description: Docker Compose v2 plugin release tag to install.
+    Default: v5.8.1
+    AllowedPattern: "^v[0-9]+\\.[0-9]+\\.[0-9]+$"
+    Description: Docker Compose plugin release tag to install (the version the compose files are tested with).
+
+  DockerComposeSha256:
+    Type: String
+    Default: cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359
+    AllowedPattern: "^[0-9a-f]{64}$"
+    Description: SHA-256 of docker-compose-linux-x86_64 of that release.
+
+  DockerBuildxVersion:
+    Type: String
+    Default: v0.39.1
+    AllowedPattern: "^v[0-9]+\\.[0-9]+\\.[0-9]+$"
+    Description: >
+      Docker Buildx plugin release tag to install. The Amazon Linux docker package ships 0.12,
+      and this Compose release refuses to build with anything older than 0.17.
+
+  DockerBuildxSha256:
+    Type: String
+    Default: 903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4
+    AllowedPattern: "^[0-9a-f]{64}$"
+    Description: SHA-256 of buildx-<version>.linux-amd64 of that release.
+
+  UvVersion:
+    Type: String
+    Default: 0.8.2
+    AllowedPattern: "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    Description: uv release to install (builds the release gate's hash-locked venv).
+
+  UvSha256:
+    Type: String
+    Default: 6dcb28a541868a455aefb2e8d4a1283dd6bf888605a2db710f0530cec888b0ad
+    AllowedPattern: "^[0-9a-f]{64}$"
+    Description: SHA-256 of uv-x86_64-unknown-linux-gnu.tar.gz of that release.
+
+  BedrockInvokeResourceArns:
+    Type: CommaDelimitedList
+    Default: ""
+    AllowedPattern: "^$|^arn:aws:bedrock:[a-z0-9-]*:[0-9]*:(foundation-model|inference-profile|application-inference-profile)/[A-Za-z0-9._:-]+$"
+    Description: >
+      The only Bedrock models the host may invoke: the chosen foundation-model ARN, or the
+      inference-profile ARN plus the foundation-model ARN of every Region it routes to. Read them
+      from list-foundation-models and list-inference-profiles (DEPLOY.md section 0), never guess
+      them. Empty: the host may invoke no model.
 
   VpcId:
     Type: AWS::EC2::VPC::Id
@@ -56,6 +117,9 @@ Parameters:
       aws ec2 describe-subnets --filters "Name=vpc-id,Values=<VpcId>"
       "Name=map-public-ip-on-launch,Values=true" --query "Subnets[].SubnetId"
 
+Conditions:
+  HasBedrockModels: !Not [!Equals [!Join ["", !Ref BedrockInvokeResourceArns], ""]]
+
 Resources:
   InstanceRole:
     Type: AWS::IAM::Role
@@ -67,10 +131,115 @@ Resources:
           - Effect: Allow
             Principal: { Service: ec2.amazonaws.com }
             Action: sts:AssumeRole
+      # the most this role may ever hold. The owner creates it (DEPLOY.md 0.1), and the deployer can create no
+      # role without it. A new permission here also needs a new version of that policy.
+      PermissionsBoundary: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/solace-staging-boundary"
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
       Tags:
         - { Key: Project, Value: solace-staging }
+        - { Key: Environment, Value: !Ref EnvironmentName }
+
+  # LLM calls use this role through IMDSv2; no static AWS key exists on the host.
+  BedrockInvokePolicy:
+    Type: AWS::IAM::RolePolicy
+    Condition: HasBedrockModels
+    Properties:
+      PolicyName: solace-staging-bedrock-invoke
+      RoleName: !Ref InstanceRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - bedrock:InvokeModel
+              - bedrock:InvokeModelWithResponseStream
+            Resource: !Ref BedrockInvokeResourceArns
+
+  # The host reads the code archive and writes only the release gate's results, never an archive.
+  ArtifactAccessPolicy:
+    Type: AWS::IAM::RolePolicy
+    Properties:
+      PolicyName: solace-staging-artifact-access
+      RoleName: !Ref InstanceRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub "${ArtifactBucket.Arn}/artifacts/*"
+          - Effect: Allow
+            Action: s3:PutObject
+            Resource:
+              - !Sub "${ArtifactBucket.Arn}/gate/*/results/*"
+              - !Sub "${ArtifactBucket.Arn}/gate/*/ssm-output/*"
+          # the SSM agent uploads command output with the bucket-owner-full-control ACL
+          - Effect: Allow
+            Action: s3:PutObjectAcl
+            Resource: !Sub "${ArtifactBucket.Arn}/gate/*/ssm-output/*"
+
+  # AmazonSSMManagedInstanceCore allows reading every parameter. Secrets come only from the SOPS
+  # file, so this account's parameters are denied (the public ones carry no account id).
+  NoParameterStorePolicy:
+    Type: AWS::IAM::RolePolicy
+    Properties:
+      PolicyName: solace-staging-no-parameter-store
+      RoleName: !Ref InstanceRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Deny
+            Action: ssm:*
+            Resource: !Sub "arn:${AWS::Partition}:ssm:*:${AWS::AccountId}:parameter/*"
+
+  # Code archives (artifacts/<tree>.zip) and release-gate results (gate/<tree>/). CloudFormation
+  # names it <stack name>-artifactbucket-<suffix>, inside the deployer policy's solace-staging-*.
+  # Retained because a bucket that holds objects cannot be deleted; its objects expire by themselves.
+  ArtifactBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      VersioningConfiguration: { Status: Enabled }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          # no key id: the AWS-managed aws/s3 key, whose own key policy covers this account through S3
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: "aws:kms" }
+            BucketKeyEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-after-14-days
+            Status: Enabled
+            ExpirationInDays: 14
+            NoncurrentVersionExpiration: { NoncurrentDays: 14 }
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 }
+      Tags:
+        - { Key: Project, Value: solace-staging }
+        - { Key: Environment, Value: !Ref EnvironmentName }
+
+  ArtifactBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Bucket: !Ref ArtifactBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyPlainHttp
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt ArtifactBucket.Arn
+              - !Sub "${ArtifactBucket.Arn}/*"
+            Condition:
+              Bool: { "aws:SecureTransport": "false" }
 
   InstanceProfile:
     Type: AWS::IAM::InstanceProfile
@@ -101,6 +270,13 @@ Resources:
       SubnetId: !Ref SubnetId
       SecurityGroupIds:
         - !Ref SecurityGroup
+      # IMDSv2 only. Two hops, because the services call Bedrock from inside containers.
+      MetadataOptions:
+        HttpEndpoint: enabled
+        HttpTokens: required
+        HttpPutResponseHopLimit: 2
+      # the deployer policy launches a volume only with the Project tag
+      PropagateTagsToVolumeOnCreation: true
       BlockDeviceMappings:
         - DeviceName: /dev/xvda
           Ebs:
@@ -111,31 +287,51 @@ Resources:
       Tags:
         - { Key: Name, Value: solace-staging }
         - { Key: Project, Value: solace-staging }
+        - { Key: Environment, Value: !Ref EnvironmentName }
       UserData:
         Fn::Base64:
           Fn::Sub: |
             #!/bin/bash
             set -euxo pipefail
             dnf update -y
-            dnf install -y docker git python3 python3-pip
+            dnf install -y docker git python3 python3-pip python3.12 awscli-2 tar gzip unzip
+
+            # Decrypted secrets live only here: root-only, in memory, empty after every boot.
+            grep -q ' /run/secrets tmpfs ' /etc/fstab || echo \
+              'tmpfs /run/secrets tmpfs size=16m,mode=0700,uid=0,gid=0,nosuid,nodev,noexec 0 0' >>/etc/fstab
+            mkdir -p /run/secrets
+            mountpoint -q /run/secrets || mount /run/secrets
+
+            # fetch URL SHA256 FILE: a wrong checksum ends the script before the file is used
+            fetch() {
+              curl -fsSL --retry 5 -o "$3" "$1"
+              echo "$2  $3" | sha256sum -c -
+            }
+            DL=$(mktemp -d)
+            fetch "https://github.com/docker/compose/releases/download/${DockerComposeVersion}/docker-compose-linux-x86_64" "${DockerComposeSha256}" "$DL/docker-compose"
+            fetch "https://github.com/docker/buildx/releases/download/${DockerBuildxVersion}/buildx-${DockerBuildxVersion}.linux-amd64" "${DockerBuildxSha256}" "$DL/docker-buildx"
+            fetch "https://github.com/astral-sh/uv/releases/download/${UvVersion}/uv-x86_64-unknown-linux-gnu.tar.gz" "${UvSha256}" "$DL/uv.tar.gz"
+            install -d -m 0755 /usr/local/lib/docker/cli-plugins
+            install -m 0755 "$DL/docker-compose" "$DL/docker-buildx" /usr/local/lib/docker/cli-plugins/
+            tar -xzf "$DL/uv.tar.gz" -C "$DL" --no-same-owner
+            install -m 0755 "$DL/uv-x86_64-unknown-linux-gnu/uv" /usr/local/bin/uv
+            rm -rf "$DL"
+
             systemctl enable --now docker
             usermod -aG docker ec2-user || true
-            mkdir -p /usr/local/lib/docker/cli-plugins
-            curl -SL "https://github.com/docker/compose/releases/download/${DockerComposeVersion}/docker-compose-linux-x86_64" \
-              -o /usr/local/lib/docker/cli-plugins/docker-compose
-            chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
-            docker --version || true
-            docker compose version || true
+            docker --version
+            docker compose version
+            docker buildx version
+            python3.12 --version
+            aws --version
+            /usr/local/bin/uv --version
             cat >/etc/motd <<'MOTD'
             ============================================================
-             Solace-AI STAGING host (ephemeral). SYNTHETIC DATA ONLY.
-             No live/real PHI until the HIPAA BAA is signed.
-             Next steps -- see infrastructure/aws-staging/DEPLOY.md:
-               1) Put the repo here (git clone with a token, or scp/S3).
-               2) Create .env.prod  (docs/STAGING-BRINGUP.md section 1).
-               3) docker compose --env-file .env.prod \
-                    -f docker-compose.yml -f docker-compose.prod.yml up -d --build
-               4) alembic upgrade head ; then the health checks (section 5).
+             Solace-AI ${EnvironmentName} host. SYNTHETIC DATA ONLY
+             until the go-live gate is recorded as passed.
+             Code arrives as an archive from the artifact bucket, and
+             secrets only through the render into /run/secrets.
+             Steps: infrastructure/aws-staging/DEPLOY.md
             ============================================================
             MOTD
             touch /opt/solace-staging-ready
@@ -144,8 +340,11 @@ Outputs:
   InstanceId:
     Description: EC2 instance id of the staging host.
     Value: !Ref Instance
+  ArtifactBucketName:
+    Description: Code archives go to artifacts/, release-gate results come back under gate/.
+    Value: !Ref ArtifactBucket
   SsmSessionCommand:
-    Description: Open a keyless shell on the host (requires the AmazonSSMFullAccess grant).
+    Description: Open a keyless shell on the host (requires the deployer policy).
     Value: !Sub "aws ssm start-session --target ${Instance} --region ${AWS::Region}"
   SecurityGroupId:
     Value: !Ref SecurityGroup

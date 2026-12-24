@@ -24,12 +24,10 @@ from fixtures import (
 
 from src.api_auth import LoginRequest, login
 from src.domain.entities import User
-from src.domain.erasure import build_user_data_erasure
 from src.domain.service import UserService
 from src.domain.value_objects import AccountStatus, UserRole
 from src.infrastructure import postgres_repository, repository
-from src.infrastructure.oauth_google import GoogleIdentity
-from src.oauth import _link_or_create_user
+from src.oauth import _mark_email_verified
 
 OLD, NEW, REHASHED = "synthetic-old", "synthetic-new", "synthetic-rehashed"
 EMAIL, PASSWORD = "pat-1@test.invalid", "Password123"
@@ -153,9 +151,9 @@ async def _verify_by_link_only(env) -> str:
 
 
 async def _google(env) -> str:
-    state = SimpleNamespace(user_repository=env.users, user_service=env.svc, password_service=env.passwords)
+    state = SimpleNamespace(user_repository=env.users)
     try:
-        user = await _link_or_create_user(state, GoogleIdentity("google-1", EMAIL, True))
+        user = await _mark_email_verified(state, await env.users.get_by_email(EMAIL))
     except HTTPException as error:
         return str(error.status_code)
     return "ok" if user.can_login()[0] else "blocked"
@@ -298,11 +296,10 @@ async def test_ws14_f2_of_parallel_uses_of_one_link_one_verifies(env) -> None:
 
 
 async def test_ws14_f2_the_erasure_scrubs_everything_and_keeps_what_it_does_not_own(env) -> None:
-    erasure = build_user_data_erasure(env.users, env.prefs)
     _set(env, email_verification_token="legacy")
-    _, (report,) = await _during(env, lambda: _change_the_rest(env), erasure.erase(str(env.uid)))
+    _, (anonymized,) = await _during(env, lambda: _change_the_rest(env), env.users.anonymize(env.uid))
     row = _row(env)
-    assert report.deleted["user_profile"] == 1
+    assert anonymized is True
     scrubbed = {
         "email": f"deleted_{env.uid}@deleted.solace-ai.com", "display_name": "Deleted User", "password_hash": "DELETED",
         "phone_number": None, "avatar_url": None, "bio": None, "email_verified": False,
@@ -311,7 +308,7 @@ async def test_ws14_f2_the_erasure_scrubs_everything_and_keeps_what_it_does_not_
     assert {name: row[name] for name in scrubbed} == scrubbed and row["deleted_at"] is not None
     assert (row["timezone"], row["locale"], row["role"]) == ("Asia/Tokyo", "ja-JP", UserRole.CLINICIAN)
 
-    await erasure.erase(str(env.uid))
+    assert await env.users.anonymize(env.uid) is True
     assert _row(env) == row
     assert await env.users.get_by_email(EMAIL) is None
 
@@ -319,7 +316,7 @@ async def test_ws14_f2_the_erasure_scrubs_everything_and_keeps_what_it_does_not_
 async def test_ws14_f2_the_erasure_also_scrubs_a_row_that_was_only_marked_deleted(env) -> None:
     deleted_at = datetime.now(UTC) - timedelta(days=1)
     _set(env, deleted_at=deleted_at)
-    await build_user_data_erasure(env.users, env.prefs).erase(str(env.uid))
+    await env.users.anonymize(env.uid)
     row = _row(env)
     assert (row["deleted_at"], row["bio"], row["phone_number"], row["password_hash"]) == (
         deleted_at, None, None, "DELETED")

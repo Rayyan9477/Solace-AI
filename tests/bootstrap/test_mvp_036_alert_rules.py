@@ -158,14 +158,23 @@ def test_runbook_commands_use_the_production_env_file_and_all_three_compose_file
     # without them `up` interpolates another .env and `docker compose ps alertmanager` answers "no such service"
     doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
     exports = dict(re.findall(r"^export (COMPOSE_\w+)=(\S+)$", doc, flags=re.M))
-    assert exports == {"COMPOSE_ENV_FILES": ".env.prod", "COMPOSE_FILE": ":".join(STRICT_FILES)}
+    assert exports == {"COMPOSE_ENV_FILES": "/etc/solace/production.env", "COMPOSE_FILE": ":".join(STRICT_FILES)}
     assert doc.index("export COMPOSE_") < doc.index("docker compose ")
     # -f or --env-file on one command would replace the exported values
     assert not re.search(r"docker compose (-f|--file|--env-file)", doc)
 
+def test_runbook_says_that_the_relay_password_is_a_file():
+    # strict ignores the env line: a login set next to it leaves Alertmanager in a restart loop (WS-03.7)
+    setup = _section("Set up")
+    row = next(line for line in setup.splitlines() if line.startswith("| `ALERTMANAGER_SMTP_USERNAME`"))
+    assert "ALERTMANAGER_SMTP_PASSWORD" not in row and "password file" in row
+    note = next(line for line in setup.splitlines() if "`SOLACE_SECRETS_DIR`" in line)
+    assert "`ALERTMANAGER_SMTP_PASSWORD`" in note and "ignore" in note and "empty one means no login" in note
+    assert "docker compose up -d --force-recreate" in note
+
 def test_fragment_header_gives_the_full_start_command():
     header = (REPO / "docker-compose.observability.yml").read_text(encoding="utf-8").split("\nservices:")[0]
-    assert "docker compose --env-file .env.prod " + " ".join(f"-f {f}" for f in STRICT_FILES) + " up -d" in header
+    assert "docker compose --env-file /etc/solace/production.env " + " ".join(f"-f {f}" for f in STRICT_FILES) + " up -d" in header
 
 def test_every_alert_has_a_firing_and_a_silent_promtool_case():
     cases = [c for t in yaml.safe_load(RULE_TESTS.read_text(encoding="utf-8"))["tests"] for c in t["alert_rule_test"]]
@@ -325,3 +334,54 @@ def test_special_characters_survive_and_the_password_stays_in_its_file():
     assert path == "/run/alertmanager/smtp_password"
     out = _alertmanager(env, f'RENDER_ONLY=1 {RENDER} && stat -c %a {path} {CONFIG} && test "$(cat {path})" = "$ALERTMANAGER_SMTP_PASSWORD"')
     assert out.returncode == 0 and out.stdout.split() == ["600", "600"]
+
+# --- WS-03.7: the relay password is a file, like every secret (IF-22, MVP-349) -----------------------
+PASSWORD_FILE = "/run/alertmanager/given"   # in the tmpfs, written by the test's own shell line
+LOGIN = {**VALID_ENV, "ALERTMANAGER_SMTP_USERNAME": "relay-login", "ALERTMANAGER_SMTP_PASSWORD_FILE": PASSWORD_FILE}
+
+def test_fragment_gives_alertmanager_its_password_as_a_file_only():
+    am = yaml.safe_load((REPO / "docker-compose.observability.yml").read_text(encoding="utf-8"))["services"]["alertmanager"]
+    path = "/run/secrets/ALERTMANAGER_SMTP_PASSWORD"
+    assert am["environment"]["ALERTMANAGER_SMTP_PASSWORD_FILE"] == path and "ALERTMANAGER_SMTP_PASSWORD" not in am["environment"]
+    assert am["configs"] == [{"source": "ALERTMANAGER_SMTP_PASSWORD", "target": path}]
+
+@pytest.mark.integration
+@pytest.mark.realinfra
+def test_the_password_file_reaches_the_config_without_its_trailing_newline():
+    password = r"""synthetic-&\1|'"$(id)`id`-pw"""
+    env = {**LOGIN, "GIVEN": password}
+    out = _alertmanager(env, f"printf '%s\\n' \"$GIVEN\" >{PASSWORD_FILE}; RENDER_ONLY=1 {RENDER} && "
+                             f"amtool check-config {CONFIG} >/dev/null && printf %s \"$GIVEN\" | cmp - /run/alertmanager/smtp_password && cat {CONFIG}")
+    assert out.returncode == 0, "render or amtool check failed"
+    assert password not in out.stdout + out.stderr, "the password leaked out of its file"
+    assert yaml.safe_load(out.stdout)["global"]["smtp_auth_username"] == "relay-login"
+
+@pytest.mark.integration
+@pytest.mark.realinfra
+def test_an_empty_password_file_means_no_login():
+    env = {**VALID_ENV, "ALERTMANAGER_SMTP_PASSWORD_FILE": PASSWORD_FILE}
+    out = _alertmanager(env, f"printf '\\n' >{PASSWORD_FILE}; RENDER_ONLY=1 {RENDER} && cat {CONFIG}")
+    assert out.returncode == 0, out.stderr
+    assert [k for k in yaml.safe_load(out.stdout)["global"] if k.startswith("smtp_auth")] == []
+
+@pytest.mark.integration
+@pytest.mark.realinfra
+@pytest.mark.parametrize("env,prepare,named", [
+    (LOGIN, "true", "ALERTMANAGER_SMTP_PASSWORD_FILE"),                                                  # no such file
+    (LOGIN, f"mkdir {PASSWORD_FILE}", "ALERTMANAGER_SMTP_PASSWORD_FILE"),
+    (LOGIN, f"echo synthetic-pw >{PASSWORD_FILE}; chmod 000 {PASSWORD_FILE}", "ALERTMANAGER_SMTP_PASSWORD_FILE"),
+    (LOGIN, f": >{PASSWORD_FILE}", "ALERTMANAGER_SMTP_PASSWORD"),                                        # a login needs one
+    (LOGIN, f"printf 'synthetic-pw\\nsmtp_from: x\\n' >{PASSWORD_FILE}", "ALERTMANAGER_SMTP_PASSWORD"),   # a second line
+    ({**LOGIN, "ALERTMANAGER_SMTP_PASSWORD": "synthetic-pw"}, f"echo synthetic-pw >{PASSWORD_FILE}", "ALERTMANAGER_SMTP_PASSWORD_FILE"),
+], ids=["missing", "directory", "unreadable", "empty_with_login", "second_line", "both_set"])
+def test_a_password_file_that_cannot_be_used_stops_the_start(env, prepare, named):
+    out = _alertmanager(env, f"{prepare}; RENDER_ONLY=1 {RENDER}; code=$?; test ! -e {CONFIG} || echo rendered; exit $code")
+    assert out.returncode == 64 and named in out.stderr and out.stdout == "", out.stderr
+    assert "synthetic-pw" not in out.stderr
+
+@pytest.mark.integration
+@pytest.mark.realinfra
+def test_a_login_without_a_password_names_the_file_the_value_belongs_in():
+    # strict ignores ALERTMANAGER_SMTP_PASSWORD in the env file, so "must be set" alone sends the operator back there
+    out = _alertmanager(LOGIN, f": >{PASSWORD_FILE}; RENDER_ONLY=1 {RENDER}")
+    assert out.returncode == 64 and "the file ALERTMANAGER_SMTP_PASSWORD in SOLACE_SECRETS_DIR" in out.stderr, out.stderr

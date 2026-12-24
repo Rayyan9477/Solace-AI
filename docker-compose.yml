@@ -29,32 +29,61 @@
 # compose interpolation variable only (default dev). Each has pull_policy build, so Compose never
 # asks a registry for that unqualified reference.
 #
+# Secrets (IF-22, MVP-349): no container gets a secret as an environment value. Each one is a file under
+# /run/secrets that only its readers mount, named by <NAME>_FILE; docker/entrypoint.sh (or the image's own
+# *_FILE support) loads it. The files are the top-level configs at the end of this file. Here their content
+# comes from .env or from a public dev-only default, so a plain `docker compose up` works. Two overlays
+# replace every one of them with a file of the host directory SOLACE_SECRETS_DIR:
+#   docker-compose.secrets.yml   dev on values generated per developer (docs/runbooks/secrets.md)
+#   docker-compose.prod.yml      strict: files only, no default and no value from an env file
+# They are compose configs and not compose secrets, because a compose secret cannot have a default.
+# A changed secret (in .env, in a file, or by adding an overlay) does NOT reach a running container: compose never
+# compares the content of a config, so `up -d` reports Running and the old value stays. Recreate the whole stack:
+#   docker compose up -d --force-recreate    # after `docker compose down -v` for a database password (dev only)
+# `docker compose exec` skips the entry script: put /app/docker/entrypoint.sh before a command that needs one.
+#
 # Exposure (MVP-040): every published dev port binds 127.0.0.1 only. Redis always requires
 # REDIS_PASSWORD (MVP-118), and every client gets it from that one source.
 
 # Shared by the nine app services (IF-02 environment, auth, PHI and audit).
 x-app-environment: &app-env
   ENVIRONMENT: ${ENVIRONMENT:-development}
-  AUTH_SECRET_KEY: ${AUTH_SECRET_KEY:-dev-jwt-secret-key-minimum-32-chars}
+  AUTH_SECRET_KEY_FILE: &auth-key-file /run/secrets/AUTH_SECRET_KEY
   AUTH_ALGORITHM: ${AUTH_ALGORITHM:-HS256}
   AUTH_PUBLIC_KEYS_JSON: ${AUTH_PUBLIC_KEYS_JSON:-}
   AUTH_ACTIVE_KID: ${AUTH_ACTIVE_KID:-}
   AUTH_ACCEPT_LEGACY_HS256: ${AUTH_ACCEPT_LEGACY_HS256:-true}
-  # Public dev-only values, so that a PHI service is ready on the defaults (WS-04.8). ProductionGuards
-  # refuses both in staging and production, and docker-compose.prod.yml has no default for either.
-  ENCRYPTION_MASTER_KEY: ${ENCRYPTION_MASTER_KEY:-dev-only-insecure-key-32-bytes!!}
-  ENCRYPTION_SEARCH_HASH_SALT: ${ENCRYPTION_SEARCH_HASH_SALT:-dev-only-insecure-search-hash-salt}
+  ENCRYPTION_MASTER_KEY_FILE: /run/secrets/ENCRYPTION_MASTER_KEY
+  ENCRYPTION_SEARCH_HASH_SALT_FILE: /run/secrets/ENCRYPTION_SEARCH_HASH_SALT
   ENCRYPTION_KEY_ID: ${ENCRYPTION_KEY_ID:-k1}
-  ENCRYPTION_RETIRED_KEYS_JSON: ${ENCRYPTION_RETIRED_KEYS_JSON:-}
-  AUDIT_HMAC_KEY: ${AUDIT_HMAC_KEY:-}
+  ENCRYPTION_RETIRED_KEYS_JSON_FILE: /run/secrets/ENCRYPTION_RETIRED_KEYS_JSON
+  AUDIT_HMAC_KEY_FILE: /run/secrets/AUDIT_HMAC_KEY
+  AUDIT_HMAC_RETIRED_KEYS_JSON_FILE: /run/secrets/AUDIT_HMAC_RETIRED_KEYS_JSON
+
+# The secret mounts that more than one service lists, and the group that may read generated files (0640).
+# YAML cannot append to a list, so every service writes out the full list of what it reads.
+x-secret-mounts:
+  - &s-auth {source: AUTH_SECRET_KEY, target: /run/secrets/AUTH_SECRET_KEY}
+  - &s-master {source: ENCRYPTION_MASTER_KEY, target: /run/secrets/ENCRYPTION_MASTER_KEY}
+  - &s-salt {source: ENCRYPTION_SEARCH_HASH_SALT, target: /run/secrets/ENCRYPTION_SEARCH_HASH_SALT}
+  - &s-retired {source: ENCRYPTION_RETIRED_KEYS_JSON, target: /run/secrets/ENCRYPTION_RETIRED_KEYS_JSON}
+  - &s-audit {source: AUDIT_HMAC_KEY, target: /run/secrets/AUDIT_HMAC_KEY}
+  - &s-audit-retired {source: AUDIT_HMAC_RETIRED_KEYS_JSON, target: /run/secrets/AUDIT_HMAC_RETIRED_KEYS_JSON}
+  - &s-pg-app {source: POSTGRES_PASSWORD, target: /run/secrets/POSTGRES_PASSWORD}
+  - &s-redis-url {source: REDIS_URL, target: /run/secrets/REDIS_URL}
+  - &s-redis {source: REDIS_PASSWORD, target: /run/secrets/REDIS_PASSWORD}
+  - &s-portkey {source: LLM_PORTKEY_API_KEY, target: /run/secrets/LLM_PORTKEY_API_KEY}
+  - &s-anthropic {source: LLM_ANTHROPIC_API_KEY, target: /run/secrets/LLM_ANTHROPIC_API_KEY}
+  - &s-weaviate {source: WEAVIATE_API_KEY, target: /run/secrets/WEAVIATE_API_KEY}
+x-secrets-group: &secrets-group ["${SOLACE_SECRETS_GID:-1000}"]
 
 # The Redis values every client gets (MVP-118). One REDIS_PASSWORD source reaches the server and
 # every client, so a rotation cannot leave one behind; it must be URL-safe, because REDIS_URL carries
-# it. The legacy *_REDIS_HOST/PORT/PASSWORD names below are aliases of these anchors.
+# it. The legacy *_REDIS_HOST/PORT/PASSWORD_FILE names below are aliases of these anchors.
 x-redis-values:
   host: &redis-host redis
   port: &redis-port "6379"
-  password: &redis-password ${REDIS_PASSWORD:-solace_redis_dev_only}
+  password_file: &redis-password-file /run/secrets/REDIS_PASSWORD
 
 # Shared by the nine app services: the IF-02 data plane (Postgres as solace_app, Redis, Kafka and the
 # seven peers). Each value is anchored here once and every legacy alias below is an alias of its
@@ -65,12 +94,12 @@ x-data-plane-environment: &data-plane-env
   POSTGRES_DATABASE: &pg-database solace
   POSTGRES_USER: &pg-app-user solace_app
   # solace_app's password; URL-safe, because SAFETY_REPO_POSTGRES_DSN carries it too.
-  POSTGRES_PASSWORD: &pg-app-password ${POSTGRES_PASSWORD:-solace_app_dev_only}
+  POSTGRES_PASSWORD_FILE: &pg-app-password-file /run/secrets/POSTGRES_PASSWORD
   POSTGRES_SSL_MODE: ${POSTGRES_SSL_MODE:-prefer}
   POSTGRES_MIN_POOL_SIZE: "1"
   POSTGRES_MAX_POOL_SIZE: "8"
   # IF-02: the runtime has no localhost fallback for Redis, and the server always requires the password.
-  REDIS_URL: &redis-url redis://:${REDIS_PASSWORD:-solace_redis_dev_only}@redis:6379/0
+  REDIS_URL_FILE: &redis-url-file /run/secrets/REDIS_URL
   KAFKA_BOOTSTRAP_SERVERS: &kafka-bootstrap kafka:9092
   # false is allowed only in development/test; replaces the per-service Kafka flags in W1 (IF-02).
   EVENTS_ENABLED: "true"
@@ -101,6 +130,7 @@ x-app-service: &app-service
   restart: unless-stopped
   stop_grace_period: 60s
   pull_policy: build
+  group_add: *secrets-group
 
 # IF-18: app healthchecks probe /live (liveness only; /ready gates traffic, not restarts).
 x-live-healthcheck: &live-healthcheck
@@ -118,9 +148,9 @@ x-llm-environment: &llm-env
   BEDROCK_MODEL_ID: ${BEDROCK_MODEL_ID:-}
   BEDROCK_ENDPOINT_URL: ${BEDROCK_ENDPOINT_URL:-}
   BEDROCK_TIMEOUT_SECONDS: ${BEDROCK_TIMEOUT_SECONDS:-20}
-  LLM_PORTKEY_API_KEY: ${LLM_PORTKEY_API_KEY:-}
+  LLM_PORTKEY_API_KEY_FILE: /run/secrets/LLM_PORTKEY_API_KEY
   LLM_PORTKEY_GATEWAY_URL: ${LLM_PORTKEY_GATEWAY_URL:-https://api.portkey.ai/v1}
-  LLM_ANTHROPIC_API_KEY: ${LLM_ANTHROPIC_API_KEY:-}
+  LLM_ANTHROPIC_API_KEY_FILE: /run/secrets/LLM_ANTHROPIC_API_KEY
   LLM_ENABLE_CACHING: "false"
   LLM_TIMEOUT_SECONDS: "30"
   LLM_PHI_EGRESS_APPROVED: ${LLM_PHI_EGRESS_APPROVED:-false}
@@ -132,20 +162,30 @@ services:
 
   postgres:
     image: postgres:16-alpine
+    # The wrapper hands init-db its two passwords, read as root (init-db runs as the postgres user, which
+    # cannot read a 0640 file). TLS stays off here: no server.crt is mounted.
+    entrypoint: ["sh", "/usr/local/bin/solace-pg-entrypoint.sh"]
+    command: ["postgres"]
     environment:
       # The image superuser (init, ops and backups only; D-02) and the one application database.
       # init-db creates solace_app and solace_migrator with these two passwords and fails closed
       # without them (infrastructure/init-db/01-roles.sh).
       POSTGRES_USER: postgres
       POSTGRES_DB: solace
-      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:-solace_superuser_dev_only}
-      SOLACE_APP_PASSWORD: *pg-app-password
-      SOLACE_MIGRATOR_PASSWORD: ${POSTGRES_MIGRATOR_PASSWORD:-solace_migrator_dev_only}
+      POSTGRES_PASSWORD_FILE: /run/secrets/POSTGRES_SUPERUSER_PASSWORD
+      SOLACE_APP_PASSWORD_FILE: *pg-app-password-file
+      SOLACE_MIGRATOR_PASSWORD_FILE: /run/secrets/POSTGRES_MIGRATOR_PASSWORD
+    configs:
+      - *s-pg-app
+      - {source: POSTGRES_MIGRATOR_PASSWORD, target: /run/secrets/POSTGRES_MIGRATOR_PASSWORD}
+      - {source: POSTGRES_SUPERUSER_PASSWORD, target: /run/secrets/POSTGRES_SUPERUSER_PASSWORD}
+    group_add: *secrets-group
     ports:
       - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./infrastructure/init-db:/docker-entrypoint-initdb.d:ro
+      - ./scripts/db/pg_tls_entrypoint.sh:/usr/local/bin/solace-pg-entrypoint.sh:ro
     healthcheck:
       # Healthy only when the server accepts TCP AND both platform roles exist. The entrypoint's
       # temporary init server listens on the unix socket only, so the TCP probe keeps the check from
@@ -173,8 +213,11 @@ services:
     command: ["python", "-m", "scripts.db.migrate", "upgrade", "head"]
     environment:
       ENVIRONMENT: ${ENVIRONMENT:-development}
-      DATABASE_URL: postgresql+asyncpg://solace_migrator:${POSTGRES_MIGRATOR_PASSWORD:-solace_migrator_dev_only}@postgres:5432/solace
+      DATABASE_URL_FILE: /run/secrets/DATABASE_URL
       POSTGRES_SSL_MODE: ${POSTGRES_SSL_MODE:-prefer}
+    configs:
+      - {source: DATABASE_URL, target: /run/secrets/DATABASE_URL}
+    group_add: *secrets-group
     depends_on:
       postgres:
         condition: service_healthy
@@ -185,7 +228,10 @@ services:
   redis:
     image: redis:7-alpine
     environment:
-      REDIS_PASSWORD: *redis-password
+      REDIS_PASSWORD_FILE: *redis-password-file
+    configs: [*s-redis]
+    group_add: *secrets-group
+    entrypoint: ["sh", "/usr/local/bin/solace-entrypoint.sh"]
     # requirepass is always on and the password never reaches argv: the shell writes it into a
     # private config file, then hands redis-server to the image's entrypoint, which drops root and
     # runs it as the redis user (a bare `exec redis-server` here would keep it running as root).
@@ -196,9 +242,11 @@ services:
       - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     volumes:
       - redis_data:/data
+      - ./docker/entrypoint.sh:/usr/local/bin/solace-entrypoint.sh:ro
     healthcheck:
-      # healthy only when the server answers PONG to the configured password (NOAUTH or WRONGPASS fail)
-      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -qx PONG"]
+      # healthy only when the server answers PONG to the configured password (NOAUTH or WRONGPASS fail);
+      # a healthcheck never sees what the entry script exported, so it reads the file
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(cat \"$$REDIS_PASSWORD_FILE\")\" redis-cli ping | grep -qx PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -279,18 +327,23 @@ services:
       # SECURITY: Anonymous access disabled. Use API key authentication.
       AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED: "false"
       AUTHENTICATION_APIKEY_ENABLED: "true"
-      AUTHENTICATION_APIKEY_ALLOWED_KEYS: "${WEAVIATE_API_KEY:-solace-dev-key-change-in-production}"
+      AUTHENTICATION_APIKEY_ALLOWED_KEYS_FILE: /run/secrets/WEAVIATE_API_KEY
       AUTHENTICATION_APIKEY_USERS: "solace-admin"
       PERSISTENCE_DATA_PATH: "/var/lib/weaviate"
       DEFAULT_VECTORIZER_MODULE: "none"
       ENABLE_MODULES: ""
       CLUSTER_HOSTNAME: "node1"
       GRPC_PORT: "50051"
+    configs: [*s-weaviate]
+    group_add: *secrets-group
+    entrypoint: ["sh", "/usr/local/bin/solace-entrypoint.sh"]
+    command: ["/bin/weaviate", "--host", "0.0.0.0", "--port", "8080", "--scheme", "http"]   # the image's own
     ports:
       - "127.0.0.1:${WEAVIATE_PORT:-8080}:8080"
       - "127.0.0.1:${WEAVIATE_GRPC_PORT:-50051}:50051"   # gRPC (weaviate-client v4)
     volumes:
       - weaviate_data:/var/lib/weaviate
+      - ./docker/entrypoint.sh:/usr/local/bin/solace-entrypoint.sh:ro
     healthcheck:
       # MVP-002: the image has wget but no curl, so a curl check never passed
       test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:8080/v1/.well-known/ready || exit 1"]
@@ -342,10 +395,13 @@ services:
   grafana:
     image: grafana/grafana:10.1.0
     environment:
-      # MVP-040: no committed admin password; the strict overlay requires GRAFANA_ADMIN_PASSWORD.
+      # MVP-040: no committed admin password; the strict overlay refuses an empty one. __FILE is Grafana's own.
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-}
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/GRAFANA_ADMIN_PASSWORD
       GF_USERS_ALLOW_SIGN_UP: "false"
+    configs:
+      - {source: GRAFANA_ADMIN_PASSWORD, target: /run/secrets/GRAFANA_ADMIN_PASSWORD}
+    group_add: *secrets-group
     ports:
       - "127.0.0.1:3000:3000"
     volumes:
@@ -370,26 +426,27 @@ services:
       <<: [*app-env, *data-plane-env]
       USER_SERVICE_ENV: ${ENVIRONMENT:-development}
       USER_SERVICE_PORT: 8001
-      USER_SERVICE_JWT_SECRET_KEY: ${AUTH_SECRET_KEY:-dev-jwt-secret-key-minimum-32-chars}
-      USER_SERVICE_FIELD_ENCRYPTION_KEY: ${USER_SERVICE_FIELD_ENCRYPTION_KEY:-dev-encryption-key-32-characters}
-      AUTH_PRIVATE_KEY_PEM: ${AUTH_PRIVATE_KEY_PEM:-}
-      FERNET_TOKEN_KEY: "${FERNET_TOKEN_KEY:-8kTaL3nRf9xQpZmVwYdE7gHjKbNcSuW2A5iO0tP4rXs=}"
-      FERNET_FIELD_KEY: "${FERNET_FIELD_KEY:-3mBvN7xRtYfW0pLqKjH8dS5gC2eA9iZuO6wTrXnMaQs=}"
+      USER_SERVICE_JWT_SECRET_KEY_FILE: *auth-key-file
+      USER_SERVICE_FIELD_ENCRYPTION_KEY_FILE: /run/secrets/USER_SERVICE_FIELD_ENCRYPTION_KEY
+      AUTH_PRIVATE_KEY_PEM_FILE: /run/secrets/AUTH_PRIVATE_KEY_PEM
+      FERNET_TOKEN_KEY_FILE: /run/secrets/FERNET_TOKEN_KEY
+      FERNET_FIELD_KEY_FILE: /run/secrets/FERNET_FIELD_KEY
       # legacy aliases (IF-02): the data-plane anchors until user-service stops reading them
-      USER_DB_PASSWORD: *pg-app-password
+      USER_DB_PASSWORD_FILE: *pg-app-password-file
       USER_REDIS_HOST: *redis-host
       USER_REDIS_PORT: *redis-port
-      USER_REDIS_PASSWORD: *redis-password
+      USER_REDIS_PASSWORD_FILE: *redis-password-file
       USER_KAFKA_ENABLE: "true"
       USER_KAFKA_BOOTSTRAP_SERVERS: *kafka-bootstrap
-      USER_SERVICE_THERAPY_SERVICE_URL: *therapy-url
       USER_SERVICE_NOTIFICATION_SERVICE_URL: *notification-url
-      SECURITY_JWT_SECRET: ${AUTH_SECRET_KEY:-dev-jwt-secret-key-minimum-32-chars}
+      SECURITY_JWT_SECRET_FILE: *auth-key-file
       # base of the verification and set-password links (WS-14.6, WS-14.9)
       USER_SERVICE_FRONTEND_URL: ${USER_SERVICE_FRONTEND_URL:-http://localhost:3000}
+      # version of the legal documents that chat needs consent to (WS-14.17)
+      USER_SERVICE_CONSENT_DOCUMENT_VERSION: "1.0"
       # OAuth is off unless both the client id and secret are set (IF-02, IF-17).
       GOOGLE_OAUTH_CLIENT_ID: ${GOOGLE_OAUTH_CLIENT_ID:-}
-      GOOGLE_OAUTH_CLIENT_SECRET: ${GOOGLE_OAUTH_CLIENT_SECRET:-}
+      GOOGLE_OAUTH_CLIENT_SECRET_FILE: /run/secrets/GOOGLE_OAUTH_CLIENT_SECRET
       GOOGLE_OAUTH_REDIRECT_URI: ${GOOGLE_OAUTH_REDIRECT_URI:-http://localhost:8001/api/v1/auth/oauth/google/callback}
       GOOGLE_OAUTH_ISSUER: https://accounts.google.com
       GOOGLE_OAUTH_AUTHORIZE_URL: https://accounts.google.com/o/oauth2/v2/auth
@@ -400,6 +457,13 @@ services:
       # strict overlay requires the origins and trusts exactly Caddy's one hop).
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000}
       TRUSTED_PROXY_HOPS: "0"
+    configs: [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+              *s-redis,
+              {source: USER_SERVICE_FIELD_ENCRYPTION_KEY, target: /run/secrets/USER_SERVICE_FIELD_ENCRYPTION_KEY},
+              {source: AUTH_PRIVATE_KEY_PEM, target: /run/secrets/AUTH_PRIVATE_KEY_PEM},
+              {source: FERNET_TOKEN_KEY, target: /run/secrets/FERNET_TOKEN_KEY},
+              {source: FERNET_FIELD_KEY, target: /run/secrets/FERNET_FIELD_KEY},
+              {source: GOOGLE_OAUTH_CLIENT_SECRET, target: /run/secrets/GOOGLE_OAUTH_CLIENT_SECRET}]
     ports:
       - "127.0.0.1:8001:8001"
     depends_on:
@@ -429,13 +493,16 @@ services:
       SAFETY_SERVICE_MAX_TRACKED_USERS: "10000"
       SAFETY_SERVICE_STATE_TTL_SECONDS: "86400"
       # legacy aliases (IF-02): the DSN is built from the same POSTGRES_PASSWORD source as solace_app's
-      SAFETY_REPO_POSTGRES_DSN: postgresql+asyncpg://solace_app:${POSTGRES_PASSWORD:-solace_app_dev_only}@postgres:5432/solace
-      SAFETY_REPO_REDIS_URL: *redis-url
+      SAFETY_REPO_POSTGRES_DSN_FILE: /run/secrets/SAFETY_REPO_POSTGRES_DSN
+      SAFETY_REPO_REDIS_URL_FILE: *redis-url-file
       SAFETY_KAFKA_ENABLED: "true"
       SAFETY_KAFKA_BOOTSTRAP_SERVERS: *kafka-bootstrap
       SAFETY_EVENTS_KAFKA_BOOTSTRAP_SERVERS: *kafka-bootstrap
       ESCALATION_NOTIFICATION_SERVICE_URL: *notification-url
       CLINICIAN_REGISTRY_USER_SERVICE_URL: *user-url
+    configs: [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+              *s-portkey, *s-anthropic,
+              {source: SAFETY_REPO_POSTGRES_DSN, target: /run/secrets/SAFETY_REPO_POSTGRES_DSN}]
     ports:
       - "127.0.0.1:8002:8002"
     depends_on:
@@ -467,8 +534,8 @@ services:
       EMAIL_ENABLED: ${EMAIL_ENABLED:-true}
       EMAIL_SMTP_HOST: ${EMAIL_SMTP_HOST:-mailhog}
       EMAIL_SMTP_PORT: ${EMAIL_SMTP_PORT:-1025}
-      EMAIL_SMTP_USERNAME: ${EMAIL_SMTP_USERNAME:-}
-      EMAIL_SMTP_PASSWORD: ${EMAIL_SMTP_PASSWORD:-}
+      EMAIL_SMTP_USERNAME_FILE: /run/secrets/EMAIL_SMTP_USERNAME
+      EMAIL_SMTP_PASSWORD_FILE: /run/secrets/EMAIL_SMTP_PASSWORD
       EMAIL_SMTP_TLS_MODE: ${EMAIL_SMTP_TLS_MODE:-none}
       EMAIL_FROM_EMAIL: ${EMAIL_FROM_EMAIL:-alerts@localhost.invalid}
       EMAIL_FROM_NAME: ${EMAIL_FROM_NAME:-Solace-AI}
@@ -482,12 +549,16 @@ services:
       SMS_ENABLED: ${SMS_ENABLED:-false}
       SMS_PROVIDER_URL: ${SMS_PROVIDER_URL:-https://api.twilio.com/2010-04-01}
       SMS_ACCOUNT_SID: ${SMS_ACCOUNT_SID:-}
-      SMS_AUTH_TOKEN: ${SMS_AUTH_TOKEN:-}
+      SMS_AUTH_TOKEN_FILE: /run/secrets/SMS_AUTH_TOKEN
       SMS_FROM_NUMBER: ${SMS_FROM_NUMBER:-}
       PUSH_ENABLED: "false"
       # legacy aliases (IF-02)
       KAFKA_ENABLED: "true"
       NOTIFICATION_USER_SERVICE_URL: *user-url
+    configs: [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+              {source: EMAIL_SMTP_USERNAME, target: /run/secrets/EMAIL_SMTP_USERNAME},
+              {source: EMAIL_SMTP_PASSWORD, target: /run/secrets/EMAIL_SMTP_PASSWORD},
+              {source: SMS_AUTH_TOKEN, target: /run/secrets/SMS_AUTH_TOKEN}]
     ports:
       - "127.0.0.1:8003:8003"
     # Notification consumes crisis events from Kafka. mailhog is a DEV-only SMTP sink
@@ -521,13 +592,15 @@ services:
       DIAGNOSIS_SESSION_STORE_MAX_MESSAGES: "50"
       DIAGNOSIS_SESSION_STORE_MAX_REASONING_STEPS: "8"
       # legacy aliases (IF-02)
-      DIAGNOSIS_DB_PASSWORD: *pg-app-password
+      DIAGNOSIS_DB_PASSWORD_FILE: *pg-app-password-file
       DIAGNOSIS_REDIS_HOST: *redis-host
       DIAGNOSIS_REDIS_PORT: *redis-port
-      DIAGNOSIS_REDIS_PASSWORD: *redis-password
+      DIAGNOSIS_REDIS_PASSWORD_FILE: *redis-password-file
       DIAGNOSIS_SESSION_REDIS_HOST: *redis-host
       DIAGNOSIS_SESSION_REDIS_PORT: *redis-port
-      DIAGNOSIS_SESSION_REDIS_PASSWORD: *redis-password
+      DIAGNOSIS_SESSION_REDIS_PASSWORD_FILE: *redis-password-file
+    configs: [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+              *s-redis, *s-portkey, *s-anthropic]
     ports:
       - "127.0.0.1:8004:8004"
     depends_on:
@@ -560,21 +633,23 @@ services:
       MEMORY_DB_PORT: *pg-port
       MEMORY_DB_DATABASE: *pg-database
       MEMORY_DB_USER: *pg-app-user
-      MEMORY_DB_PASSWORD: *pg-app-password
+      MEMORY_DB_PASSWORD_FILE: *pg-app-password-file
       MEMORY_REDIS_HOST: *redis-host
       MEMORY_REDIS_PORT: *redis-port
-      MEMORY_REDIS_PASSWORD: *redis-password
+      MEMORY_REDIS_PASSWORD_FILE: *redis-password-file
       REDIS_HOST: *redis-host
       REDIS_PORT: *redis-port
-      REDIS_PASSWORD: *redis-password
+      REDIS_PASSWORD_FILE: *redis-password-file
       # D-04: Weaviate is opt-in (profile vector); off, memory-service serves keyword/BM25 retrieval.
       WEAVIATE_ENABLED: ${WEAVIATE_ENABLED:-false}
       MEMORY_EMBEDDINGS_PROVIDER: none
       WEAVIATE_HOST: weaviate
       WEAVIATE_PORT: 8080
       WEAVIATE_GRPC_PORT: 50051
-      WEAVIATE_API_KEY: ${WEAVIATE_API_KEY:-solace-dev-key-change-in-production}
+      WEAVIATE_API_KEY_FILE: /run/secrets/WEAVIATE_API_KEY
       MEMORY_KAFKA_BOOTSTRAP_SERVERS: *kafka-bootstrap
+    configs: [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+              *s-redis, *s-weaviate]
     ports:
       - "127.0.0.1:8005:8005"
     # MVP-002: never waits for Weaviate (opt-in, and the service degrades without it).
@@ -605,15 +680,17 @@ services:
       THERAPY_SESSION_STORE_SESSION_TTL: "86400"
       THERAPY_SESSION_STORE_MAX_MESSAGES: "50"
       # legacy aliases (IF-02)
-      THERAPY_DB_PASSWORD: *pg-app-password
+      THERAPY_DB_PASSWORD_FILE: *pg-app-password-file
       THERAPY_REDIS_HOST: *redis-host
       THERAPY_REDIS_PORT: *redis-port
-      THERAPY_REDIS_PASSWORD: *redis-password
+      THERAPY_REDIS_PASSWORD_FILE: *redis-password-file
       THERAPY_SESSION_REDIS_HOST: *redis-host
       THERAPY_SESSION_REDIS_PORT: *redis-port
-      THERAPY_SESSION_REDIS_PASSWORD: *redis-password
+      THERAPY_SESSION_REDIS_PASSWORD_FILE: *redis-password-file
       THERAPY_KAFKA_ENABLED: "true"
       THERAPY_CONTEXT_MEMORY_SERVICE_URL: *memory-url
+    configs: [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+              *s-redis, *s-portkey, *s-anthropic]
     ports:
       - "127.0.0.1:8006:8006"
     depends_on:
@@ -638,10 +715,12 @@ services:
       PERSONALITY_ENVIRONMENT: ${ENVIRONMENT:-development}
       PERSONALITY_PORT: 8007
       # legacy aliases (IF-02)
-      PERSONALITY_DB_PASSWORD: *pg-app-password
+      PERSONALITY_DB_PASSWORD_FILE: *pg-app-password-file
       PERSONALITY_REDIS_HOST: *redis-host
       PERSONALITY_REDIS_PORT: *redis-port
-      PERSONALITY_REDIS_PASSWORD: *redis-password
+      PERSONALITY_REDIS_PASSWORD_FILE: *redis-password-file
+    configs: [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+              *s-redis, *s-portkey, *s-anthropic]
     ports:
       - "127.0.0.1:8007:8007"
     depends_on:
@@ -688,6 +767,8 @@ services:
       ORCHESTRATOR_CORS_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000}
       TRUSTED_PROXY_HOPS: "0"
       ORCHESTRATOR_TRUSTED_PROXY_HOPS: "0"
+    configs: [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+              *s-portkey, *s-anthropic]
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
@@ -734,6 +815,7 @@ services:
       # legacy aliases (IF-02)
       CONSUMER_KAFKA_ENABLED: "true"
       CONSUMER_KAFKA_BOOTSTRAP_SERVERS: *kafka-bootstrap
+    configs: [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url]
     ports:
       - "127.0.0.1:8009:8009"
     depends_on:
@@ -759,20 +841,25 @@ services:
   # Caddy, the one edge in both profiles (WS-03.5, MVP-250). Dev serves plain HTTP on
   # 127.0.0.1:8088 (http://api.localhost:8088, http://auth.localhost:8088); the strict overlay
   # publishes 80/443 and pins the sites to api.<DOMAIN> and auth.<DOMAIN> (automatic HTTPS).
-  # Caddy gets only its own variables. The dev BASIC_AUTH_HASH is the bcrypt hash of a random
-  # password that was discarded, so no dev password opens the dashboards; every $ is escaped as $$.
+  # Caddy gets only its own variables, and its one secret, BASIC_AUTH_HASH, as a file.
   caddy:
     image: caddy:2.8-alpine
     environment:
       DOMAIN: ${DOMAIN:-localhost}
       CADDY_ADMIN_EMAIL: ${CADDY_ADMIN_EMAIL:-dev-ops@example.invalid}
-      BASIC_AUTH_HASH: ${BASIC_AUTH_HASH:-$$2a$$14$$/Jn6FNBQkYv/3QutdDyzjeg3AhRwCVGXSzsk.okBdnbT06rOAApZ6}
+      BASIC_AUTH_HASH_FILE: /run/secrets/BASIC_AUTH_HASH
       CADDY_API_SITE: ${CADDY_API_SITE:-http://api.localhost:8088}
       CADDY_AUTH_SITE: ${CADDY_AUTH_SITE:-http://auth.localhost:8088}
+    configs:
+      - {source: BASIC_AUTH_HASH, target: /run/secrets/BASIC_AUTH_HASH}
+    group_add: *secrets-group
+    entrypoint: ["sh", "/usr/local/bin/solace-entrypoint.sh"]
+    command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]   # the image's own
     ports:
       - "127.0.0.1:8088:8088"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./docker/entrypoint.sh:/usr/local/bin/solace-entrypoint.sh:ro
       - caddy_data:/data
       - caddy_config:/config
     networks:
@@ -817,6 +904,76 @@ services:
     restart: unless-stopped
     networks:
       - data
+
+# =============================================================================
+# SECRETS (see the header)
+# =============================================================================
+
+# Public dev-only values: anyone can read them here, so they protect nothing. ProductionGuards refuses the
+# ones every service needs, and strict never reads this block's content (docker-compose.prod.yml).
+# Compose creates no file for an empty content, and the entry script refuses a missing file; so each content
+# ends with one newline, which every reader drops.
+configs:
+  AUTH_SECRET_KEY:
+    content: "${AUTH_SECRET_KEY:-dev-jwt-secret-key-minimum-32-chars}\n"
+  # the PHI codec needs a key and a salt, or no PHI service is ever ready (WS-04.8)
+  ENCRYPTION_MASTER_KEY:
+    content: "${ENCRYPTION_MASTER_KEY:-dev-only-insecure-key-32-bytes!!}\n"
+  ENCRYPTION_SEARCH_HASH_SALT:
+    content: "${ENCRYPTION_SEARCH_HASH_SALT:-dev-only-insecure-search-hash-salt}\n"
+  ENCRYPTION_RETIRED_KEYS_JSON:
+    content: "${ENCRYPTION_RETIRED_KEYS_JSON:-}\n"
+  # the audit trail needs a key of 32 bytes, or no audited service is ever ready (WS-04.10)
+  AUDIT_HMAC_KEY:
+    content: "${AUDIT_HMAC_KEY:-dev-only-insecure-audit-chain-hmac-key}\n"
+  AUDIT_HMAC_RETIRED_KEYS_JSON:
+    content: "${AUDIT_HMAC_RETIRED_KEYS_JSON:-}\n"
+  FERNET_TOKEN_KEY:
+    content: "${FERNET_TOKEN_KEY:-8kTaL3nRf9xQpZmVwYdE7gHjKbNcSuW2A5iO0tP4rXs=}\n"
+  FERNET_FIELD_KEY:
+    content: "${FERNET_FIELD_KEY:-3mBvN7xRtYfW0pLqKjH8dS5gC2eA9iZuO6wTrXnMaQs=}\n"
+  USER_SERVICE_FIELD_ENCRYPTION_KEY:
+    content: "${USER_SERVICE_FIELD_ENCRYPTION_KEY:-dev-encryption-key-32-characters}\n"
+  AUTH_PRIVATE_KEY_PEM:
+    content: "${AUTH_PRIVATE_KEY_PEM:-}\n"
+  GOOGLE_OAUTH_CLIENT_SECRET:
+    content: "${GOOGLE_OAUTH_CLIENT_SECRET:-}\n"
+  POSTGRES_PASSWORD:
+    content: "${POSTGRES_PASSWORD:-solace_app_dev_only}\n"
+  POSTGRES_MIGRATOR_PASSWORD:
+    content: "${POSTGRES_MIGRATOR_PASSWORD:-solace_migrator_dev_only}\n"
+  POSTGRES_SUPERUSER_PASSWORD:
+    content: "${POSTGRES_SUPERUSER_PASSWORD:-solace_superuser_dev_only}\n"
+  REDIS_PASSWORD:
+    content: "${REDIS_PASSWORD:-solace_redis_dev_only}\n"
+  # derived from the passwords above (env-contract.yaml, derive)
+  DATABASE_URL:
+    content: "postgresql+asyncpg://solace_migrator:${POSTGRES_MIGRATOR_PASSWORD:-solace_migrator_dev_only}@postgres:5432/solace\n"
+  SAFETY_REPO_POSTGRES_DSN:
+    content: "postgresql+asyncpg://solace_app:${POSTGRES_PASSWORD:-solace_app_dev_only}@postgres:5432/solace\n"
+  REDIS_URL:
+    content: "redis://:${REDIS_PASSWORD:-solace_redis_dev_only}@redis:6379/0\n"
+  LLM_PORTKEY_API_KEY:
+    content: "${LLM_PORTKEY_API_KEY:-}\n"
+  LLM_ANTHROPIC_API_KEY:
+    content: "${LLM_ANTHROPIC_API_KEY:-}\n"
+  WEAVIATE_API_KEY:
+    content: "${WEAVIATE_API_KEY:-solace-dev-key-change-in-production}\n"
+  EMAIL_SMTP_USERNAME:
+    content: "${EMAIL_SMTP_USERNAME:-}\n"
+  EMAIL_SMTP_PASSWORD:
+    content: "${EMAIL_SMTP_PASSWORD:-}\n"
+  SMS_AUTH_TOKEN:
+    content: "${SMS_AUTH_TOKEN:-}\n"
+  # read by docker-compose.observability.yml; defined here, so both overlays can replace it
+  ALERTMANAGER_SMTP_PASSWORD:
+    content: "${ALERTMANAGER_SMTP_PASSWORD:-}\n"
+  # the bcrypt hash of a random password that was discarded, so no dev password opens the dashboards; every
+  # $ of the default is written $$ (MVP-117)
+  BASIC_AUTH_HASH:
+    content: "${BASIC_AUTH_HASH:-$$2a$$14$$/Jn6FNBQkYv/3QutdDyzjeg3AhRwCVGXSzsk.okBdnbT06rOAApZ6}\n"
+  GRAFANA_ADMIN_PASSWORD:
+    content: "${GRAFANA_ADMIN_PASSWORD:-}\n"
 
 # =============================================================================
 # VOLUMES

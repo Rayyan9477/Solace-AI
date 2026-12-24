@@ -128,7 +128,7 @@ class TestDeadLetterRecord:
         assert record.event_id == event.metadata.event_id
         assert record.event_type == "session.started"
         assert record.dlq_topic == "solace.sessions.dlq"
-        assert record.error_message == "Test error"
+        assert record.error_message == "ValueError: Test error"
         assert record.error_type == "ValueError"
 
     def test_increment_retry_allows_more(self) -> None:

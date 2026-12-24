@@ -314,13 +314,14 @@ async def _boot(runtime):
 
 @pytest.fixture
 def strict_boot(monkeypatch):
-    """A strict composition whose Redis, link base and signing key are all good."""
+    """A strict composition whose Redis, Postgres pool, link base and signing key are all good."""
     monkeypatch.setattr(service_auth, "_service_token_manager", None)
     monkeypatch.setattr(main, "SPEC", dataclasses.replace(main.SPEC, environment="production"))
     monkeypatch.setenv("USER_SERVICE_FRONTEND_URL", "https://app.example.test")
     monkeypatch.setenv("AUTH_SECRET_KEY", "synthetic-signing-key-for-tests-0123456789")
     return lambda: _boot(
-        fake_runtime(redis=fakeredis.aioredis.FakeRedis(decode_responses=True), environment="production"))
+        fake_runtime(redis=fakeredis.aioredis.FakeRedis(decode_responses=True), pg_pool=object(),
+                     environment="production"))
 
 
 @pytest.mark.asyncio

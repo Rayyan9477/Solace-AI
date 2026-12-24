@@ -1,7 +1,7 @@
 """REV-17: memory-service GDPR right-to-erasure wiring.
 
 A user's right to erasure (GDPR Art. 17) spans every store the memory service
-owns: the Postgres ``memory_records`` / ``session_summaries`` / ``user_facts`` /
+owns: the Postgres ``memory_records`` / ``session_summaries`` / ``memory_user_profiles`` /
 ``therapeutic_events`` tables, the Weaviate vector collections, and the Redis
 cache. These tests encode the acceptance criteria:
 
@@ -82,7 +82,7 @@ class _FakePostgres:
 
     async def delete_user_data(self, user_id):  # noqa: ANN001
         self.deleted.append(user_id)
-        return (2, 1, 3, 0)  # records, summaries, facts, events
+        return (2, 1, 3, 0)  # records, summaries, profiles, events
 
 
 class _FakeWeaviate:
@@ -167,10 +167,11 @@ async def test_delete_user_cache_purges_every_user_key_shape_and_spares_others()
 
 
 @pytest.mark.asyncio
-async def test_delete_user_cache_noop_when_uninitialized() -> None:
+async def test_delete_user_cache_raises_when_uninitialized() -> None:
     cache = RedisCache(RedisSettings())
-    # No client attached; guarded path returns 0 without raising.
-    assert await cache.delete_user_cache(uuid4()) == 0
+    # No client attached: a returned 0 would be attested as an erased store.
+    with pytest.raises(RuntimeError):
+        await cache.delete_user_cache(uuid4())
 
 
 # ---------------------------------------------------------------------------
@@ -284,9 +285,9 @@ async def test_domain_delete_user_data_propagates_incomplete_erasure() -> None:
     with pytest.raises(ErasureIncomplete):
         await service.delete_user_data(user_id=uid)
 
-    # A failed durable erase must NOT be reported complete: in-memory caches are
-    # left intact (cleared only AFTER the durable stores are fully purged).
-    assert uid in service._tier_3_session
+    # A failed durable erase must NOT be reported complete, and the process forgets
+    # the user all the same: its copies must not outlive the request to erase them.
+    assert uid not in service._tier_3_session
 
 
 # ---------------------------------------------------------------------------
@@ -314,11 +315,17 @@ class _RaisingWeaviateClient:
 
 
 @pytest.mark.asyncio
-async def test_weaviate_delete_user_data_raises_when_uninitialized() -> None:
+async def test_weaviate_delete_user_data_raises_when_uninitialized(monkeypatch) -> None:
+    import weaviate
+
     from services.memory_service.src.infrastructure.weaviate_repo import (
         WeaviateRepository,
     )
 
+    def _refuse(**kwargs):
+        raise ConnectionError("weaviate refused")
+
+    monkeypatch.setattr(weaviate, "connect_to_local", _refuse)
     repo = WeaviateRepository()  # _initialized is False, no client
     # Registered-but-unreachable unique-vector store must NOT report a silent 0.
     with pytest.raises(RuntimeError):

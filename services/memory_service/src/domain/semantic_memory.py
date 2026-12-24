@@ -237,7 +237,7 @@ class SemanticMemoryManager:
         self._enforce_triple_limit(user_id)
         self._ensure_entity(user_id, subject)
         self._ensure_entity(user_id, object_value)
-        logger.debug("triple_stored", user_id=str(user_id), subject=subject, predicate=predicate)
+        logger.debug("triple_stored", user_id=str(user_id))
         return triple
 
     def query_knowledge_graph(self, query: KnowledgeGraphQuery) -> list[MemoryTriple]:

@@ -25,11 +25,14 @@ from .consumer import (
     _KafkaClientTasks,
 )
 from .errors import EventPlaneConfigError, EventPublishError
-from .metrics import EVENT_PUBLISH_FAILURES
+from .metrics import EVENT_PAYLOAD_REDACTIONS, EVENT_PUBLISH_FAILURES
+from .payload_policy import redact_payload
 from .schemas import BaseEvent, get_topic_for_event
 
 if TYPE_CHECKING:
     import asyncpg
+
+    from .dead_letter import DLQStore
 
 logger = structlog.get_logger(__name__)
 
@@ -180,12 +183,16 @@ class OutboxStore(Protocol):
     """Protocol for outbox persistence."""
 
     async def save(
-        self, record: OutboxRecord, *, conn: asyncpg.Connection | None = None
+        self, record: OutboxRecord, *, conn: asyncpg.Connection | None = None, dead_letter_id: UUID | None = None
     ) -> None:
         """Save outbox record, on ``conn`` when given so it joins the caller's transaction.
 
         A store that cannot write on ``conn`` must raise rather than save outside the
         caller's transaction (MVP-132).
+
+        ``dead_letter_id`` names the dead letter of this service whose event is put back. If it is resolved or gone,
+        because another reaper settled it or an erasure deleted it (MVP-054), nothing is saved and
+        ``DeadLetterGoneError`` is raised.
         """
         ...
 
@@ -274,6 +281,40 @@ class OutboxStore(Protocol):
         """
         ...
 
+    async def delete_for_user(
+        self,
+        user_id: UUID,
+        *,
+        keep_event_types: Collection[str],
+        keep_unsent_event_types: Collection[str],
+    ) -> int:
+        """Delete this service's records about a user, for the user's erasure (MVP-054); returns how many.
+
+        ``keep_event_types`` stay whatever their status, and ``keep_unsent_event_types`` until they are
+        PUBLISHED: a crisis page must still go out. A FAILED one goes once its dead letter is resolved,
+        because the event was then put back as a new record.
+        """
+        ...
+
+    async def count_unsent_for_user(self, user_id: UUID, event_types: Collection[str]) -> int:
+        """How many of this service's records of ``event_types`` about a user are not PUBLISHED."""
+        ...
+
+    async def purge_published(self, older_than: timedelta) -> int:
+        """Delete this service's records that were published longer ago; returns how many."""
+        ...
+
+    async def purge_failed(self, older_than: timedelta) -> int:
+        """Delete this service's FAILED records whose dead letter was resolved longer ago; returns how many.
+
+        Call it before the purge of the dead letters.
+        """
+        ...
+
+    async def count_failed_without_dead_letter(self) -> int:
+        """How many FAILED records of this service have no dead letter: nothing sends or purges them."""
+        ...
+
 
 class IdempotencyStore(Protocol):
     """Consumer-side dedup SEAM for at-least-once delivery (P2-8).
@@ -295,12 +336,16 @@ class IdempotencyStore(Protocol):
         """Whether this (event_id, consumer_group) was already processed."""
         ...
 
+    async def purge(self, groups: Collection[str], older_than: timedelta) -> int:
+        """Forget what ``groups`` processed longer ago; returns how many. A later duplicate runs again."""
+        ...
+
 
 class InMemoryIdempotencyStore:
     """In-memory idempotency store for tests/dev (mirrors the Postgres seam)."""
 
     def __init__(self) -> None:
-        self._seen: set[tuple[str, str]] = set()
+        self._seen: dict[tuple[str, str], datetime] = {}  # with the time it was processed
         self._lock = asyncio.Lock()
 
     async def mark_processed(self, event_id: UUID, consumer_group: str) -> bool:
@@ -308,12 +353,20 @@ class InMemoryIdempotencyStore:
             key = (str(event_id), consumer_group)
             if key in self._seen:
                 return False
-            self._seen.add(key)
+            self._seen[key] = datetime.now(timezone.utc)
             return True
 
     async def was_processed(self, event_id: UUID, consumer_group: str) -> bool:
         async with self._lock:
             return (str(event_id), consumer_group) in self._seen
+
+    async def purge(self, groups: Collection[str], older_than: timedelta) -> int:
+        async with self._lock:
+            before = datetime.now(timezone.utc) - older_than
+            old = [key for key, at in self._seen.items() if key[1] in groups and at < before]
+            for key in old:
+                del self._seen[key]
+            return len(old)
 
     def clear(self) -> None:
         """Clear all records (for testing)."""
@@ -327,10 +380,13 @@ class InMemoryOutboxStore:
     record that has no ``source_service`` with this store's, and ``get_pending`` claims
     only records whose ``source_service`` matches. Transitions are guarded by the claim
     token in the same way (MVP-264).
+
+    ``dead_letters`` is read for the ``dead_letter_id`` of ``save`` alone; without it every such save is refused.
     """
 
-    def __init__(self, source_service: str = "local") -> None:
+    def __init__(self, source_service: str = "local", *, dead_letters: DLQStore | None = None) -> None:
         self._source_service = source_service
+        self._dead_letters = dead_letters
         self._records: dict[UUID, OutboxRecord] = {}
         self._lock = asyncio.Lock()
 
@@ -349,14 +405,21 @@ class InMemoryOutboxStore:
         return len(created), max((datetime.now(timezone.utc) - min(created)).total_seconds(), 0.0)
 
     async def save(
-        self, record: OutboxRecord, *, conn: asyncpg.Connection | None = None
+        self, record: OutboxRecord, *, conn: asyncpg.Connection | None = None, dead_letter_id: UUID | None = None
     ) -> None:
         """Save outbox record, stamping an unset ``source_service`` with this store's.
 
-        Refuses ``conn``: a record kept in memory would survive the caller's rollback.
+        Refuses ``conn``: a record kept in memory would survive the caller's rollback. ``dead_letter_id``: see
+        ``OutboxStore``.
         """
         if conn is not None:
             raise EventPublishError("transactional publish requires the Postgres outbox")
+        if dead_letter_id is not None:
+            from .dead_letter import DeadLetterGoneError
+
+            letter = None if self._dead_letters is None else await self._dead_letters.get(dead_letter_id)
+            if letter is None or letter.resolved or letter.consumer_group != f"outbox:{self._source_service}":
+                raise DeadLetterGoneError("the dead letter is resolved or deleted")
         async with self._lock:
             if record.source_service is None:
                 record.source_service = self._source_service
@@ -483,6 +546,57 @@ class InMemoryOutboxStore:
             record.claim_token = None
             record.next_retry_at = next_retry_at
             return True
+
+    async def delete_for_user(
+        self,
+        user_id: UUID,
+        *,
+        keep_event_types: Collection[str],
+        keep_unsent_event_types: Collection[str],
+    ) -> int:
+        """Delete this service's records about a user (see ``OutboxStore``).
+
+        This does not look at the dead letters, so a FAILED record of ``keep_unsent_event_types`` stays.
+        """
+        return await self._delete_where(
+            lambda r: r.aggregate_id == user_id
+            and r.event_type not in keep_event_types
+            and (r.event_type not in keep_unsent_event_types or r.status == OutboxStatus.PUBLISHED)
+        )
+
+    async def count_unsent_for_user(self, user_id: UUID, event_types: Collection[str]) -> int:
+        """How many records of ``event_types`` about a user are not PUBLISHED (see ``OutboxStore``)."""
+        async with self._lock:
+            return sum(
+                r.source_service == self._source_service and r.aggregate_id == user_id
+                and r.event_type in event_types and r.status != OutboxStatus.PUBLISHED
+                for r in self._records.values()
+            )
+
+    async def purge_published(self, older_than: timedelta) -> int:
+        """Delete the records that were published longer ago (see ``OutboxStore``)."""
+        before = datetime.now(timezone.utc) - older_than
+        return await self._delete_where(
+            lambda r: r.status == OutboxStatus.PUBLISHED
+            and r.published_at is not None and r.published_at < before
+        )
+
+    async def purge_failed(self, older_than: timedelta) -> int:
+        """Nothing: this does not look at the dead letters. Its records end with the process."""
+        return 0
+
+    async def count_failed_without_dead_letter(self) -> int:
+        """0: this does not look at the dead letters."""
+        return 0
+
+    async def _delete_where(self, condition: Callable[[OutboxRecord], bool]) -> int:
+        """Delete this service's records that meet ``condition``; returns how many."""
+        async with self._lock:
+            gone = [r.id for r in self._records.values()
+                    if r.source_service == self._source_service and condition(r)]
+            for record_id in gone:
+                del self._records[record_id]
+            return len(gone)
 
     def clear(self) -> None:
         """Clear all records (for testing)."""
@@ -688,9 +802,8 @@ class EventPublisher:
         # MVP-353. Made here, so that it is scraped at 0 first: an alert on increase() misses the first
         # failure of a series that is born at 1. A store stand-in need not have the attribute.
         service = source_service or getattr(self._outbox_store, "source_service", None)
-        self._publish_failures = EVENT_PUBLISH_FAILURES.labels(
-            service=service if isinstance(service, str) else "unknown"
-        )
+        self._service = service if isinstance(service, str) else "unknown"
+        self._publish_failures = EVENT_PUBLISH_FAILURES.labels(service=self._service)
 
     @property
     def is_connected(self) -> bool:
@@ -796,6 +909,9 @@ class EventPublisher:
         With ``conn`` the outbox row is written on that connection, so it commits or rolls
         back with the caller's transaction (MVP-132), which must already be open.
 
+        Text in the payload is replaced before it is stored or sent (``payload_policy``, MVP-054); the event is
+        published all the same.
+
         Raises:
             EventPublishError: the outbox write failed (the store's error is the cause), the
                 producer is not connected yet (direct mode only), or ``conn`` was given and the event cannot join its transaction (none is open
@@ -824,13 +940,22 @@ class EventPublisher:
             raise EventPublishError("transactional publish requires the outbox (use_outbox=True)")
         return await self._publish_direct(event, resolved_topic)
 
+    def _without_text(self, event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """``payload`` as it may leave the service; counts and logs what had to be taken out (MVP-054)."""
+        payload, paths = redact_payload(event_type, payload)
+        if paths:
+            EVENT_PAYLOAD_REDACTIONS.labels(service=self._service, event_type=event_type).inc()
+            logger.warning("event_payload_redacted", event_type=event_type, fields=paths)
+        return payload
+
     async def _publish_direct(self, event: BaseEvent, topic: str) -> UUID:
         """Publish event directly to Kafka."""
         if not self._connected:
             raise EventPublishError("the Kafka producer is not connected, and there is no outbox")
         partition_key = str(event.user_id)
+        payload = self._without_text(event.event_type, event.to_dict())
         async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
-            await self._producer.send(topic, partition_key, event.to_dict())
+            await self._producer.send(topic, partition_key, payload)
         logger.info(
             "Event published directly",
             event_id=str(event.metadata.event_id),
@@ -844,6 +969,7 @@ class EventPublisher:
     ) -> UUID:
         """Publish event via outbox pattern."""
         record = OutboxRecord.from_event(event, topic)
+        record.event_payload = self._without_text(record.event_type, record.event_payload)
         try:
             await self._outbox_store.save(record, conn=conn)
         except EventPublishError:

@@ -10,11 +10,15 @@ from __future__ import annotations
 import importlib
 import os
 import sys
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
+from typing import Any
+from uuid import UUID, uuid4
 
+import asyncpg
 import pytest
 
 SERVICE_ROOT = Path(__file__).resolve().parents[3] / "services" / "user-service"
@@ -65,3 +69,40 @@ def _user_service_is_src() -> Iterator[None]:
     """The service imports some of its modules, and Pydantic looks some of them up, only when a test runs."""
     with _user_service():
         yield
+
+
+# A value for each type of a ``users`` column that must be given, by ``information_schema.columns.data_type``.
+_MINIMAL_VALUES: dict[str, Callable[[], Any]] = {
+    "uuid": uuid4,
+    "text": lambda: f"t-{uuid4().hex[:12]}",
+    "character varying": lambda: f"t-{uuid4().hex[:12]}",
+    "boolean": lambda: False,
+    "smallint": lambda: 0,
+    "integer": lambda: 0,
+    "bigint": lambda: 0,
+    "timestamp with time zone": lambda: datetime.now(UTC),
+    "jsonb": lambda: "{}",
+}
+
+
+@pytest.fixture
+def insert_minimal_user() -> Callable[[asyncpg.Connection], Awaitable[UUID]]:
+    """``async insert(conn) -> UUID``: a users row with only what the migrated table asks for.
+
+    A fixture and not a function to import: another directory's ``conftest`` module could shadow this one.
+    """
+
+    async def insert(conn: asyncpg.Connection) -> UUID:
+        columns = await conn.fetch("""
+            SELECT column_name, data_type FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'users' AND is_nullable = 'NO'
+              AND column_default IS NULL AND is_generated = 'NEVER' AND is_identity = 'NO'
+        """)
+        row = {column["column_name"]: _MINIMAL_VALUES[column["data_type"]]() for column in columns}
+        row.setdefault("id", uuid4())
+        names, params = ", ".join(row), ", ".join(f"${n}" for n in range(1, len(row) + 1))
+        # The names come from the catalogue; every value is a bound parameter.
+        await conn.execute(f"INSERT INTO users ({names}) VALUES ({params})", *row.values())  # noqa: S608
+        return row["id"]
+
+    return insert

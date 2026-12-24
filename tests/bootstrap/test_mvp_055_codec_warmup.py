@@ -221,10 +221,14 @@ def _compose(name):
 
 def _dev_defaults(service):
     """What the service gets from docker-compose.yml when the operator sets nothing."""
-    env = _compose("docker-compose.yml")["services"][service]["environment"]
-    defaults = {}
+    compose = _compose("docker-compose.yml")
+    env, defaults = compose["services"][service]["environment"], {}
     for name in (KEY, SALT, KEY_ID, RETIRED):
-        match = re.fullmatch(rf"\$\{{{name}:-(.*)\}}", env[name])
+        text = env.get(name)
+        if text is None:   # a secret is a file (WS-03.7); its content is the config of its name
+            assert env[f"{name}_FILE"] == f"/run/secrets/{name}", name
+            text = compose["configs"][name]["content"].removesuffix("\n")
+        match = re.fullmatch(rf"\$\{{{name}:-(.*)\}}", text)
         assert match, name
         defaults[name] = match.group(1)
     return defaults
@@ -259,8 +263,9 @@ def test_strict_refuses_each_dev_default(monkeypatch, strict_secrets, name):
     # Forbidden by value, not only by the master key's strict format.
     assert any(v.startswith(f"{name} ") and "development" in v for v in exc.value.violations), exc.value.violations
     assert value not in str(exc.value)
-    strict_env = _compose("docker-compose.prod.yml")["x-app-strict-environment"]
-    assert strict_env[name].startswith(f"${{{name}:?")
+    # strict replaces the default by a host file and has no fallback for it
+    assert _compose("docker-compose.prod.yml")["configs"][name] == {
+        "file": f"${{SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}}/{name}"}
 
 
 def test_no_default_key_lives_in_the_settings_code(monkeypatch, tmp_path):

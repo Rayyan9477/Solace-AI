@@ -4,24 +4,19 @@ Solace-AI User Service - Domain Layer.
 Public API for the User Service domain layer.
 Exports domain entities, value objects, and services.
 """
+from .consent import ConsentPolicySettings, ConsentStatus, evaluate_consent_status
 from .entities import User, UserPreferences
 from .value_objects import (
-    UserRole,
+    REQUIRED_CONSENTS,
     AccountStatus,
-    ConsentType,
     ConsentRecord,
-    EmailAddress,
+    ConsentType,
     DisplayName,
-    Timezone,
+    EmailAddress,
     Locale,
     PasswordPolicy,
-)
-from .consent import (
-    ConsentService,
-    ConsentRepository,
-    ConsentGrantResult,
-    ConsentRevokeResult,
-    ConsentVerificationResult,
+    Timezone,
+    UserRole,
 )
 
 __all__ = [
@@ -38,11 +33,9 @@ __all__ = [
     "Timezone",
     "Locale",
     "PasswordPolicy",
-    # Domain Services
-    "ConsentService",
-    "ConsentRepository",
-    # Results
-    "ConsentGrantResult",
-    "ConsentRevokeResult",
-    "ConsentVerificationResult",
+    # Consent Policy
+    "REQUIRED_CONSENTS",
+    "ConsentPolicySettings",
+    "ConsentStatus",
+    "evaluate_consent_status",
 ]

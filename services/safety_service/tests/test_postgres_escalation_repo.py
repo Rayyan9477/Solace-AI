@@ -32,6 +32,18 @@ from services.safety_service.src.domain.escalation import (
     NotificationType,
     PostgresEscalationRepository,
 )
+from solace_security.phi_codec import reset_phi_codec
+
+
+@pytest.fixture(autouse=True)
+def _codec(monkeypatch):
+    """``reason`` is encrypted (WS-12.12). Test values only."""
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "ab" * 32)
+    monkeypatch.setenv("ENCRYPTION_KEY_ID", "test-k1")
+    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", "synthetic-search-salt-for-tests")
+    reset_phi_codec()
+    yield
+    reset_phi_codec()
 
 
 class FakeAsyncpgConnection:
@@ -77,6 +89,7 @@ class FakeAsyncpgConnection:
                 "source": args[15],
                 "categories": args[16],
                 "detection_layer": args[17],
+                "encryption_key_id": args[18],
             }
             existing = self._rows.get(args[0])
             if existing:
@@ -148,7 +161,7 @@ def _make_record(**overrides: Any) -> EscalationRecord:
         "assigned_clinician_id": uuid4(),
         "notifications_sent": [NotificationType.EMAIL, NotificationType.SMS],
         "actions_taken": ["HIGH workflow initiated", "Clinician assigned"],
-        "context": {"session_phase": "assessment", "turn": 7},
+        "context": {},  # never stored (WS-12.12)
         "created_at": datetime.now(UTC),
         "acknowledged_at": None,
         "resolved_at": None,
@@ -271,9 +284,7 @@ class TestPostgresEscalationRepository:
         self, pool: FakeAsyncpgPool, repo: PostgresEscalationRepository
     ) -> None:
         """IF-03: the codec of the pool encodes JSONB. ``json.dumps`` here would encode it twice."""
-        record = _make_record(
-            context={"session_phase": "closing", "turn_count": 12}
-        )
+        record = _make_record()
         await repo.save_escalation(record)
         stored_row = pool._rows[record.escalation_id]
         assert stored_row["notifications_sent"] == ["EMAIL", "SMS"]

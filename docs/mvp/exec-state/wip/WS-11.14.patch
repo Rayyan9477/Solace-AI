@@ -1,14 +1,771 @@
+diff --git a/services/orchestrator_service/src/api.py b/services/orchestrator_service/src/api.py
+index c68c08f..e79476b 100644
+--- a/services/orchestrator_service/src/api.py
++++ b/services/orchestrator_service/src/api.py
+@@ -8,18 +8,19 @@ import json
+ import math
+ import re
+ import time
+-from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator
++from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Sequence
+ from concurrent.futures import ThreadPoolExecutor
+-from contextlib import suppress
++from contextlib import contextmanager, suppress
+ from dataclasses import dataclass, replace
+ from datetime import datetime, timezone
+ from functools import partial
+ from itertools import groupby
+-from typing import Any, Literal
++from typing import Annotated, Any, Literal
+ from uuid import UUID, uuid4
+ from fastapi import (
+     APIRouter,
+     BackgroundTasks,
++    Body,
+     Depends,
+     HTTPException,
+     Query,
+@@ -73,12 +74,14 @@ from solace_security.middleware import (
+ 
+ logger = structlog.get_logger(__name__)
+ 
+-MAX_BATCH_MESSAGES = 50
++MAX_BATCH_MESSAGES = 10
++# How many turns of one batch run at the same time.
++BATCH_CONCURRENCY = 2
+ INTERNAL_ERROR = "internal_error"
+ THREAD_REGISTRY_UNAVAILABLE = "thread_registry_unavailable"
+ # How long a message waits for the registry to say whose thread it names.
+ THREAD_CHECK_TIMEOUT_SECONDS = 2.0
+-# The same for a message that shows a risk: a crisis reply is due within 3 s, and the turn itself may take 2.8 s of them.
++# The same for a message that shows a risk: a crisis reply is due within 3 s, and the turn counts this wait as its own.
+ CRISIS_THREAD_CHECK_SECONDS = 0.15
+ WS_FOREIGN_THREAD = 4403
+ # From the parsed body to the answer of a message that gets no turn, or whose turn failed: the search for its risk and
+@@ -206,6 +209,13 @@ class ConversationHistoryResponse(BaseModel):
+     last_activity: str | None = Field(default=None, description="Last activity timestamp")
+ 
+ 
++class BatchItemRefused(BaseModel):
++    """What a message of a batch gets instead of an answer (IF-12). The other messages are answered."""
++    error: dict[str, str] = Field(..., description="Code, message and request_id")
++    crisis: dict[str, Any] | None = Field(default=None, exclude_if=lambda crisis: crisis is None,
++                                          description="Crisis level and resources to show; absent when there is none")
++
++
+ def get_graph_builder(request: Request) -> OrchestratorGraphBuilder:
+     """Dependency to get the graph builder from app state."""
+     if not hasattr(request.app.state, "graph_builder"):
+@@ -218,19 +228,24 @@ def get_thread_registry(request: Request) -> ThreadRegistry | None:
+     return getattr(request.app.state, "thread_registry", None)
+ 
+ 
+-async def _answer_by() -> float:
+-    """When a crisis answer to this request is due. The same value for every dependency of the request."""
+-    return time.monotonic() + CRISIS_ANSWER_SECONDS
++def _now() -> float:
++    """The clock of all time limits here: that of the event loop, which the limits of a turn use too."""
++    return asyncio.get_running_loop().time()
++
++
++async def _received_at() -> float:
++    """When the messages of this request came in. The same value for every dependency of the request."""
++    return _now()
+ 
+ 
+ def _message_sender(
+     request: Request,
+-    answer_by: float = Depends(_answer_by),
++    received_at: float = Depends(_received_at),
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     graph_builder: OrchestratorGraphBuilder = Depends(get_graph_builder),
+ ) -> None:
+     """Who sent the messages of this request, for ``_MessageRoute``. Dependencies run before the body is validated."""
+-    request.state.message_sender = (current_user.user_id, graph_builder, answer_by)
++    request.state.message_sender = (current_user.user_id, graph_builder, received_at + CRISIS_ANSWER_SECONDS)
+ 
+ 
+ def get_memory_writer(request: Request) -> MemoryTurnWriter | None:
+@@ -386,13 +401,13 @@ async def _most_urgent(messages: list[_Refused], answer_by: float = math.inf) ->
+     is being read then.
+     """
+     loop = asyncio.get_running_loop()
+-    search_until = min(time.monotonic() + PAGE_SEARCH_SECONDS, answer_by)
++    search_until = min(_now() + PAGE_SEARCH_SECONDS, answer_by)
+     search = _search(messages)
+     urgent = False
+     sent: _Refused | None = None
+-    while not urgent or time.monotonic() < search_until:
++    while not urgent or _now() < search_until:
+         read = loop.run_in_executor(_refused_screens, next, search, None)
+-        await asyncio.wait({read}, timeout=max(0.0, search_until - time.monotonic()) if urgent else None)
++        await asyncio.wait({read}, timeout=max(0.0, search_until - _now()) if urgent else None)
+         if not read.done():
+             read.cancel()
+             break
+@@ -458,7 +473,7 @@ async def _page_refused(
+         return None
+     message, session_id = sent
+     page = _in_background(_page(graph_builder, user_id, session_id, message, turn_id or UUID(mint_id()), channel))
+-    await asyncio.wait({page}, timeout=max(0.0, answer_by - time.monotonic()))
++    await asyncio.wait({page}, timeout=max(0.0, answer_by - _now()))
+     return page.result() if page.done() else _local_crisis(message)
+ 
+ 
+@@ -495,10 +510,13 @@ async def _refusal(
+     return _error(status_code, code, message, crisis=crisis.to_dict() if crisis else None)
+ 
+ 
++def _error_object(code: str, message: str) -> dict[str, str]:
++    return {"code": code, "message": message, "request_id": _request_id()}
++
++
+ def _error(status_code: int, code: str, message: str, **more: Any) -> JSONResponse:
+     """The IF-12 error body."""
+-    return JSONResponse({"error": {"code": code, "message": message, "request_id": _request_id()}, **more},
+-                        status_code=status_code)
++    return JSONResponse({"error": _error_object(code, message), **more}, status_code=status_code)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -526,7 +544,7 @@ def _look_up(
+         if registry is None:
+             raise LookupError("no thread registry")
+         return await registry.bind_or_verify(thread_id=thread_id, user_id=user_id, session_id=session_id, channel=channel)
+-    return _Lookup(_in_background(bind(), _registry_calls), time.monotonic())
++    return _Lookup(_in_background(bind(), _registry_calls), _now())
+ 
+ 
+ async def _wait_until(calls: Iterable[asyncio.Task[Any]], end: float) -> set[asyncio.Task[Any]]:
+@@ -538,7 +556,7 @@ async def _wait_until(calls: Iterable[asyncio.Task[Any]], end: float) -> set[asy
+     """
+     running = {call for call in calls if not call.done()}
+     if running:
+-        _, running = await asyncio.wait(running, timeout=max(0.0, end - time.monotonic()))
++        _, running = await asyncio.wait(running, timeout=max(0.0, end - _now()))
+     return running
+ 
+ 
+@@ -547,41 +565,37 @@ def _shows_risk(texts: list[str]) -> bool:
+     return any(risk_rank(screen_local(text).level) >= risk_rank(CrisisLevel.ELEVATED) for text in texts)
+ 
+ 
+-async def _verified(lookups: list[_Lookup], texts: list[str]) -> list[bool]:
++def _foreign(call: asyncio.Task[Any]) -> bool:
++    """Whether the registry has said that the thread is not the user's."""
++    return call.done() and not call.cancelled() and isinstance(call.exception(), ThreadNotOwned)
++
++
++async def _verified(lookups: list[_Lookup], texts: list[str]) -> list[bool | None]:
+     """
+-    For each lookup, whether the thread is the user's. False when the registry has failed or is too slow.
++    For each lookup, whether the thread is the user's: None when the registry has failed or is too slow.
+ 
+     The texts are the messages that wait for it. When one of them shows a risk, none waits longer than
+     ``CRISIS_THREAD_CHECK_SECONDS``: an outage of the database must not hold up a crisis reply (R-17).
+-
+-    Raises:
+-        ThreadNotOwned: One of the threads is not the user's.
+     """
+     if not lookups:
+         return []
+     calls, started = {lookup.call for lookup in lookups}, min(lookup.started for lookup in lookups)
+     try:
+         late = await _wait_until(calls, started + CRISIS_THREAD_CHECK_SECONDS)
+-        _refuse_foreign(calls)
+         # Only a slow lookup costs a second screen, and not on the event loop.
+         if late and not await asyncio.to_thread(_shows_risk, texts):
+             await _wait_until(late, started + THREAD_CHECK_TIMEOUT_SECONDS)
+-        _refuse_foreign(calls)  # again: an answer that came during the screen or the longer wait counts too
+-        failures = {_failure(call) for call in calls} - {None}
++        # Read only now: an answer that came during the screen or the longer wait counts too.
++        failures = {_failure(call) for call in calls if not _foreign(call)} - {None}
+         if failures:
+             logger.error("thread_registry_unavailable", error_types=sorted(failures))
+-        return [lookup.call.done() and not lookup.failed for lookup in lookups]
++        return [False if _foreign(lookup.call) else (lookup.call.done() and not lookup.failed) or None
++                for lookup in lookups]
+     finally:
+         for call in calls:
+             call.cancel()  # nothing happens to a call that is done
+ 
+ 
+-def _refuse_foreign(calls: Iterable[asyncio.Task[Any]]) -> None:
+-    for call in calls:
+-        if call.done() and not call.cancelled() and isinstance(call.exception(), ThreadNotOwned):
+-            raise ThreadNotOwned
+-
+-
+ def _failure(call: asyncio.Task[Any]) -> str | None:
+     """The class of what went wrong, for the log: the text of an exception can quote an id."""
+     if not call.done():
+@@ -604,35 +618,43 @@ class _Place:
+ 
+ 
+ async def _places(
+-    graph_builder: OrchestratorGraphBuilder,
+-    registry: ThreadRegistry | None,
+-    user_id: str,
+-    messages: list[ChatMessageRequest],
+-    answer_by: float,
+-) -> list[_Place]:
++    registry: ThreadRegistry | None, user_id: str, messages: Sequence[ChatMessageRequest]
++) -> list[_Place | None]:
+     """
+-    The thread and the session of every message; new ones where the client names none.
++    The thread and the session of every message; new ones where the client names none. None for a message that names a
++    thread that is not the user's.
+ 
+     When the registry does not answer in time, the turn gets a new thread: it is never refused for that, and never runs
+-    on a thread whose owner is not known. No turn has started yet, so a client that leaves here is paged for here.
+-
+-    Raises:
+-        ThreadNotOwned: One of the threads is not the user's.
++    on a thread whose owner is not known.
+     """
+     wanted = [(sent.thread_id or str(uuid4()), sent.session_id or str(uuid4())) for sent in messages]
+     lookups: dict[str, _Lookup] = {}
+     for thread_id, session_id in wanted:
+         if thread_id not in lookups:
+             lookups[thread_id] = _look_up(registry, user_id, thread_id, session_id, "rest")
++    found = await _verified(list(lookups.values()), [sent.message for sent in messages])
++    verified = dict(zip(lookups, found, strict=True))
++    return [None if verified[thread_id] is False
++            else _Place(thread_id if verified[thread_id] else str(uuid4()), session_id, bool(verified[thread_id]))
++            for thread_id, session_id in wanted]
++
++
++@contextmanager
++def _paged_when_left(
++    graph_builder: OrchestratorGraphBuilder, user_id: str, waiting: dict[int, ChatMessageRequest], answer_by: float
++) -> Iterator[None]:
++    """
++    When the client leaves, page for the most urgent of the messages that are still ``waiting`` then: nobody else does.
++
++    A message is taken out of ``waiting`` when its turn starts, which pages for itself, or when it is refused.
++    """
+     try:
+-        found = await _verified(list(lookups.values()), [sent.message for sent in messages])
++        yield
+     except asyncio.CancelledError:
+-        refused = [(m.message, m.session_id) for m in messages]
+-        _in_background(_page_refused(graph_builder, user_id, refused, answer_by))
++        if waiting:
++            left = [(sent.message, sent.session_id) for sent in waiting.values()]
++            _in_background(_page_refused(graph_builder, user_id, left, answer_by))
+         raise
+-    theirs = {thread_id for thread_id, verified in zip(lookups, found, strict=True) if verified}
+-    return [_Place(thread_id if thread_id in theirs else str(uuid4()), session_id, thread_id in theirs)
+-            for thread_id, session_id in wanted]
+ 
+ 
+ async def _run_turn(
+@@ -643,13 +665,18 @@ async def _run_turn(
+     message: str,
+     turn_id: UUID,
+     channel: _Channel,
++    received_at: float,
+ ) -> TurnResult:
+-    """Run the turn of a message at its place, and note it in the registry. The answer does not wait for the note."""
++    """
++    Run the turn of a message at its place, and note it in the registry. The answer does not wait for the note.
++
++    The time limits of the turn count from ``received_at``, so the check of the thread is part of them.
++    """
+     answered = False
+     try:
+         result = await graph_builder.run_turn(
+             user_id=user_id, thread_id=place.thread_id, session_id=place.session_id, message=message, turn_id=turn_id,
+-            channel=channel,
++            channel=channel, received_at=received_at,
+         )
+         answered = True
+         return result
+@@ -697,13 +724,8 @@ def _memory_write(
+                    turn_id=turn_id, user_text=message, assistant_text=reply)
+ 
+ 
+-async def _start_memory_write(write: _Write) -> None:
+-    """For BackgroundTasks: start ``write`` once the response is sent. The request does not last until it is done."""
+-    _in_background(write(), _memory_writes)
+-
+-
+ class _OrderedWrites:
+-    """The writes of one socket, one after the other in the background: no frame waits for them."""
++    """The writes of one socket or request, one after the other in the background: no frame or answer waits for them."""
+ 
+     def __init__(self) -> None:
+         self._last: asyncio.Task[Any] | None = None
+@@ -725,6 +747,13 @@ class _OrderedWrites:
+             await asyncio.wait({self._last}, timeout=MEMORY_DRAIN_SECONDS)
+ 
+ 
++async def _start_memory_writes(writes: list[_Write]) -> None:
++    """For BackgroundTasks: start ``writes`` once the response is sent. The request does not last until they are done."""
++    ordered = _OrderedWrites()
++    for write in writes:
++        ordered.add(write)
++
++
+ async def finish_memory_writes() -> None:
+     """At shutdown: give the turns that are still written a moment."""
+     if _memory_writes:
+@@ -738,31 +767,34 @@ async def _answer(
+     registry: ThreadRegistry | None,
+     user_id: str,
+     sent: ChatMessageRequest,
+-    answer_by: float,
++    received_at: float,
+     place: _Place,
+     writer: MemoryTurnWriter | None = None,
+-    background: BackgroundTasks | None = None,
+-) -> ChatMessageResponse:
++    item: int | None = None,
++) -> tuple[ChatMessageResponse, _Write | None]:
+     """
+     Run the turn of one message. When it raises, the answer still depends on what the message says.
+ 
+-    With ``writer`` and ``background``, the turn is written to memory after the response is sent, in a task of its own.
++    Returns the answer, and with ``writer`` the write of the turn to memory, for after the response. ``item`` is the
++    place of the message in its batch.
+     """
+     turn_id = UUID(mint_id())
+     thread_id, session_id = place.thread_id, place.session_id
+     try:
+-        result = await _run_turn(graph_builder, registry, user_id, place, sent.message, turn_id, "rest")
++        result = await _run_turn(graph_builder, registry, user_id, place, sent.message, turn_id, "rest", received_at)
+         response, crisis, agents = result.response_text, result.crisis, result.agents
+         degraded = [*place.degraded, *result.degraded]
+-    except Exception:
+-        logger.error("chat_turn_failed", turn_id=str(turn_id), exc_info=True)
+-        crisis = await _crisis_of_refused(graph_builder, user_id, [(sent.message, session_id)], answer_by, turn_id)
++    except Exception as e:
++        if item is None:
++            logger.error("chat_turn_failed", turn_id=str(turn_id), exc_info=True)
++        else:  # the type only: an exception can quote the message
++            logger.error("chat_batch_item_failed", item=item, turn_id=str(turn_id), error_type=type(e).__name__)
++        crisis = await _crisis_of_refused(graph_builder, user_id, [(sent.message, session_id)],
++                                          received_at + CRISIS_ANSWER_SECONDS, turn_id)
+         response = crisis_reply_text(crisis.level, crisis.resources) if crisis else SAFE_FALLBACK_TEXT
+         agents, degraded = [], [*place.degraded, INTERNAL_ERROR]
+-    if writer is not None and background is not None:
+-        background.add_task(_start_memory_write,
+-                            _memory_write(writer, user_id, place, turn_id, sent.message, response))
+-    return ChatMessageResponse(
++    write = _memory_write(writer, user_id, place, turn_id, sent.message, response) if writer is not None else None
++    answer = ChatMessageResponse(
+         response=response,
+         thread_id=thread_id,
+         session_id=session_id,
+@@ -772,6 +804,7 @@ async def _answer(
+         agents=agents,
+         request_id=_request_id(),
+     )
++    return answer, write
+ 
+ 
+ @router.post("/chat", response_model=ChatMessageResponse, summary="Process chat message",
+@@ -779,7 +812,7 @@ async def _answer(
+ async def process_chat_message(
+     request_data: ChatMessageRequest,
+     background: BackgroundTasks,
+-    answer_by: float = Depends(_answer_by),
++    received_at: float = Depends(_received_at),
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     graph_builder: OrchestratorGraphBuilder = Depends(get_graph_builder),
+     registry: ThreadRegistry | None = Depends(get_thread_registry),
+@@ -793,13 +826,15 @@ async def process_chat_message(
+     """
+     start_time = time.perf_counter()
+     logger.info("chat_request_received", user_id=current_user.user_id, message_length=len(request_data.message))
+-    try:
+-        [place] = await _places(graph_builder, registry, current_user.user_id, [request_data], answer_by)
+-    except ThreadNotOwned:
++    answer_by = received_at + CRISIS_ANSWER_SECONDS
++    with _paged_when_left(graph_builder, current_user.user_id, {0: request_data}, answer_by):
++        [place] = await _places(registry, current_user.user_id, [request_data])
++    if place is None:
+         return await _refusal(status.HTTP_404_NOT_FOUND, "THREAD_NOT_FOUND", "Thread not found", graph_builder,
+                               current_user.user_id, [request_data], answer_by)
+-    answer = await _answer(graph_builder, registry, current_user.user_id, request_data, answer_by, place, writer,
+-                           background)
++    answer, write = await _answer(graph_builder, registry, current_user.user_id, request_data, received_at, place, writer)
++    if write is not None:
++        background.add_task(_start_memory_writes, [write])
+     logger.info(
+         "chat_request_completed",
+         turn_id=answer.turn_id,
+@@ -860,7 +895,7 @@ async def get_conversation_history(
+             raise LookupError("no thread registry")
+         lookup = _in_background(registry.get_binding(thread_id, user_id), _registry_calls)
+         try:
+-            if await _wait_until([lookup], time.monotonic() + THREAD_CHECK_TIMEOUT_SECONDS) or lookup.cancelled():
++            if await _wait_until([lookup], _now() + THREAD_CHECK_TIMEOUT_SECONDS) or lookup.cancelled():
+                 raise TimeoutError
+         finally:
+             lookup.cancel()  # nothing happens to a call that is done
+@@ -960,10 +995,8 @@ class _WsThreads:
+         """
+         call = self._own_lookup.call
+         await _wait_until([call], self._own_lookup.started + CRISIS_THREAD_CHECK_SECONDS)
+-        try:
+-            _refuse_foreign([call])
+-        except ThreadNotOwned:
+-            raise _WsThreadRefusedError([]) from None
++        if _foreign(call):
++            raise _WsThreadRefusedError([])
+ 
+     async def place(self, named: str | None, text: str) -> _Place:
+         """
+@@ -980,7 +1013,9 @@ class _WsThreads:
+                 self._own_lookup = self._look_up(thread_id)
+             lookup = self._own_lookup
+         [verified] = await _verified([lookup], [text])
+-        return _Place(thread_id if verified else str(uuid4()), self._session_id, verified)
++        if verified is False:
++            raise ThreadNotOwned
++        return _Place(thread_id if verified else str(uuid4()), self._session_id, bool(verified))
+ 
+     def close(self) -> None:
+         self._own_lookup.call.cancel()
+@@ -996,7 +1031,8 @@ async def _ws_answer(
+     Raises:
+         _WsThreadRefusedError: The frame names a thread that is not the user's. Its text has been screened.
+     """
+-    answer_by = time.monotonic() + CRISIS_ANSWER_SECONDS
++    received_at = _now()
++    answer_by = received_at + CRISIS_ANSWER_SECONDS
+     try:
+         frame, named = await _parsed_frame(raw)
+     except ClientFrameError as refusal:
+@@ -1014,7 +1050,8 @@ async def _ws_answer(
+         _in_background(_page_refused(graph_builder, user_id, [(frame.content, session_id)], answer_by, turn_id, "ws"))
+         raise
+     try:
+-        result = await _run_turn(graph_builder, threads.registry, user_id, place, frame.content, turn_id, "ws")
++        result = await _run_turn(graph_builder, threads.registry, user_id, place, frame.content, turn_id, "ws",
++                                 received_at)
+     except Exception as e:
+         # The type only: an exception can quote the message.
+         logger.error("websocket_turn_failed", turn_id=str(turn_id), error_type=type(e).__name__)
+@@ -1057,7 +1094,7 @@ class _Unread:
+         with suppress(WebSocketDisconnect):
+             while websocket.client_state is WebSocketState.CONNECTED:
+                 raw = await receive_frame(websocket)
+-                await self._frames.put((raw, time.monotonic()))
++                await self._frames.put((raw, _now()))
+         await self._frames.put(None)
+ 
+     async def _next(self, end: float) -> tuple[str, float] | None:
+@@ -1066,7 +1103,7 @@ class _Unread:
+             return self._frames.get_nowait()
+         if not self._reader.done():
+             with suppress(TimeoutError):
+-                return await asyncio.wait_for(self._frames.get(), end - time.monotonic())
++                return await asyncio.wait_for(self._frames.get(), end - _now())
+         return None
+ 
+     async def texts(self, wait: float) -> tuple[list[str], float]:
+@@ -1075,7 +1112,7 @@ class _Unread:
+ 
+         Empty when no message comes within ``wait`` seconds; with 0 only what has been read already counts.
+         """
+-        end = time.monotonic() + wait
++        end = _now() + wait
+         texts: list[str] = []
+         messages, since = 0, 0.0
+         while (first := await self._next(end)) is not None:
+@@ -1087,7 +1124,7 @@ class _Unread:
+                 since = since if texts else frame[1]
+                 texts.extend(written)
+                 messages += bool(written)
+-            if texts or time.monotonic() >= end:
++            if texts or _now() >= end:
+                 break
+         if messages:
+             logger.warning("websocket_messages_left_behind", count=messages)
+@@ -1106,7 +1143,7 @@ async def _ws_screen_unread(
+     Nobody waits for an answer. The ``safety.alert`` goes to this socket when it is still open, and to a client that
+     comes back.
+     """
+-    until, wait = time.monotonic() + UNREAD_LIMIT_SECONDS, UNREAD_FRAMES_SECONDS
++    until, wait = _now() + UNREAD_LIMIT_SECONDS, UNREAD_FRAMES_SECONDS
+     while True:
+         texts, since = await unread.texts(wait)
+         if not texts:
+@@ -1114,7 +1151,7 @@ async def _ws_screen_unread(
+         outbox.put(await _ws_refused(graph_builder, user_id, session_id, texts, since + CRISIS_ANSWER_SECONDS))
+         with suppress(WebSocketDisconnect, RuntimeError):  # the client is gone, or the socket is closed
+             await outbox.flush()
+-        if time.monotonic() >= until:
++        if _now() >= until:
+             return
+         wait = 0.0  # what came during the page has been read
+ 
+@@ -1309,34 +1346,68 @@ async def websocket_chat_endpoint(
+     await writes.drain()
+ 
+ 
+-@router.post("/batch", response_model=list[ChatMessageResponse], summary="Process batch of messages",
++def _risk_ranks(texts: list[str]) -> list[int]:
++    return [risk_rank(screen_local(text).level) for text in texts]
++
++
++async def _refused_item(
++    graph_builder: OrchestratorGraphBuilder, user_id: str, item: int, sent: ChatMessageRequest, answer_by: float
++) -> BatchItemRefused:
++    """The error object of a message of a batch whose thread is not the user's, after it is screened."""
++    crisis = await _crisis_of_refused(graph_builder, user_id, [(sent.message, sent.session_id)], answer_by)
++    logger.info("chat_batch_item_refused", item=item, code="THREAD_NOT_FOUND", crisis_level=crisis.level if crisis else None)
++    return BatchItemRefused(error=_error_object("THREAD_NOT_FOUND", "Thread not found"),
++                            crisis=crisis.to_dict() if crisis else None)
++
++
++@router.post("/batch", response_model=list[ChatMessageResponse | BatchItemRefused], summary="Process batch of messages",
+              dependencies=[Depends(_message_sender)])
+ async def process_batch_messages(
+-    messages: list[ChatMessageRequest],
+-    answer_by: float = Depends(_answer_by),
++    messages: Annotated[list[ChatMessageRequest], Body(max_length=MAX_BATCH_MESSAGES)],
++    background: BackgroundTasks,
++    received_at: float = Depends(_received_at),
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     graph_builder: OrchestratorGraphBuilder = Depends(get_graph_builder),
+     registry: ThreadRegistry | None = Depends(get_thread_registry),
++    writer: MemoryTurnWriter | None = Depends(get_memory_writer),
+ ) -> Any:
+     """
+-    Process a batch of chat messages of the authenticated user in parallel.
++    Process at most 10 chat messages of the authenticated user, two at a time. The answers have the order of the messages.
+ 
+-    Each message is a turn of its own, like in ``/chat``. A batch that is refused runs no turn at all.
++    Each message is a turn of its own, like in ``/chat``; the most urgent ones start first. A message that names a thread
++    of another user is screened and gets an ``error`` object in its place. A batch that is too large, or that has a
++    message that is not valid, runs no turn at all.
+     """
+     user_id = current_user.user_id
+-    if len(messages) > MAX_BATCH_MESSAGES:
+-        return await _refusal(status.HTTP_400_BAD_REQUEST, "BATCH_TOO_LARGE",
+-                              f"Maximum {MAX_BATCH_MESSAGES} messages per batch", graph_builder, user_id, messages,
+-                              answer_by)
+-    try:
+-        places = await _places(graph_builder, registry, user_id, messages, answer_by)
+-    except ThreadNotOwned:
+-        return await _refusal(status.HTTP_404_NOT_FOUND, "THREAD_NOT_FOUND", "Thread not found", graph_builder,
+-                              user_id, messages, answer_by)
+-    return await asyncio.gather(
+-        *(_answer(graph_builder, registry, user_id, sent, answer_by, place)
+-          for sent, place in zip(messages, places, strict=True))
+-    )
++    answer_by = received_at + CRISIS_ANSWER_SECONDS
++    waiting = dict(enumerate(messages))
++    slots = asyncio.Semaphore(BATCH_CONCURRENCY)
++
++    with _paged_when_left(graph_builder, user_id, waiting, answer_by):
++        # All threads are checked before the first turn. The screens decide the order only: each turn screens again.
++        places, ranks = await asyncio.gather(_places(registry, user_id, messages),
++                                             asyncio.to_thread(_risk_ranks, [sent.message for sent in messages]))
++        ready = _now()
++
++        async def refuse(item: int) -> tuple[BatchItemRefused, None]:
++            return await _refused_item(graph_builder, user_id, item, waiting.pop(item), answer_by), None
++
++        async def turn(item: int, place: _Place) -> tuple[ChatMessageResponse, _Write | None]:
++            async with slots:
++                # The wait for a slot is part of the time of a crisis reply. A calm turn would have none left.
++                urgent = ranks[item] >= risk_rank(CrisisLevel.HIGH)
++                since = received_at if urgent else received_at + _now() - ready
++                return await _answer(graph_builder, registry, user_id, waiting.pop(item), since, place, writer, item)
++
++        # The slots are given in the order in which the tasks start. A refused message needs none.
++        tasks = {
++            item: asyncio.create_task(refuse(item) if (place := places[item]) is None else turn(item, place))
++            for item in sorted(waiting, key=lambda item: -ranks[item])
++        }
++        answers = await asyncio.gather(*(tasks[item] for item in range(len(messages))))
++    if writes := [write for _, write in answers if write is not None]:
++        background.add_task(_start_memory_writes, writes)
++    return [answer for answer, _ in answers]
+ 
+ 
+ @router.get("/agents", summary="List available agents")
+diff --git a/services/orchestrator_service/src/langgraph/graph_builder.py b/services/orchestrator_service/src/langgraph/graph_builder.py
+index a9f7397..593d341 100644
+--- a/services/orchestrator_service/src/langgraph/graph_builder.py
++++ b/services/orchestrator_service/src/langgraph/graph_builder.py
+@@ -417,7 +417,7 @@ class TurnSettings(BaseSettings):
+     """How long a turn may take (D-22), and how long a thread is kept (D-24)."""
+     turn_timeout_seconds: float = Field(default=20.0, gt=0)
+     safety_check_timeout_seconds: float = Field(default=2.0, gt=0)
+-    # From the entry of the turn to its reply, for a HIGH or CRITICAL message.
++    # From the arrival of the message to the reply of its turn, for a HIGH or CRITICAL message.
+     crisis_response_budget_seconds: float = Field(default=2.8, gt=0)
+     # An idle thread is deleted after this.
+     checkpoint_ttl_days: int = Field(default=30, ge=1)
+@@ -475,6 +475,8 @@ _WATCH_SAVE_SECONDS = 0.5
+ _WATCH_WRITE_SECONDS = 2.0
+ # At shutdown, how long the closer (5 s) waits for the watches that are not stored yet.
+ _LAST_WATCH_SAVE_SECONDS = 4.0
++# What the screen, and then the page with the graph, get at least in a turn whose message came in long before it.
++_LATE_TURN_SECONDS = 0.5
+ 
+ 
+ class _StepTimeoutError(Exception):
+@@ -962,14 +964,18 @@ class OrchestratorGraphBuilder:
+         turn_id: UUID,
+         channel: Literal["rest", "ws"],
+         locale: str | None = None,
++        received_at: float | None = None,
+     ) -> TurnResult:
+         """
+         Answer one message of a user (IF-10): screen it, page a clinician for a crisis, then run the graph.
+ 
+-        A HIGH or CRITICAL message is answered within ``crisis_response_budget_seconds`` of this call, with crisis
++        A HIGH or CRITICAL message is answered within ``crisis_response_budget_seconds`` of ``received_at``, with crisis
+         resources, whatever the graph, the LLM, another service or the event plane does. Only cancellation is raised,
+         and a page that has started outlives it.
+ 
++        A turn that starts late is shorter by that, but it is always screened, and always has a moment for its page.
++        It never takes longer than one that starts at once.
++
+         A HIGH or CRITICAL level starts the thread's crisis watch (D-06). While it runs, every reply has the safety
+         footer, and a LOW level or a safety check without an answer counts as ELEVATED.
+ 
+@@ -981,18 +987,21 @@ class OrchestratorGraphBuilder:
+             turn_id: Minted by the orchestrator, never taken from the client
+             channel: How the message came in
+             locale: The raw ``loc`` claim of the access token
++            received_at: When the message came in, on the clock of the event loop; now when it is not given
+ 
+         Returns:
+             The reply, the crisis object at ELEVATED or above, and what was degraded
+         """
+         entry = asyncio.get_running_loop().time()
++        received = entry if received_at is None else min(received_at, entry)
+         watch = _TurnWatch(thread_id=thread_id, entered_at=self._clock())
+         page = _TurnPage(user_id=user_id, session_id=session_id, turn_id=_turn_uuid(turn_id), watch=watch)
+         self._open_turns.setdefault(thread_id, set()).add(watch)
+         try:
+             with _turn_identity(user_id, page.turn_id):
+                 try:
+-                    return await self._run_turn(page, watch, entry, message, channel, resolve_locale(locale))
++                    return await self._run_turn(page, watch, entry, received, message, channel,
++                                                resolve_locale(locale))
+                 except asyncio.CancelledError:
+                     self._store_watch(thread_id)
+                     raise
+@@ -1004,13 +1013,15 @@ class OrchestratorGraphBuilder:
+                 CRISIS_DETECTED.labels(source="orchestrator", level=page.level.value).inc()
+ 
+     async def _run_turn(
+-        self, page: _TurnPage, watch: _TurnWatch, entry: float, message: str, channel: str, locale: str
++        self, page: _TurnPage, watch: _TurnWatch, entry: float, received: float, message: str, channel: str, locale: str
+     ) -> TurnResult:
+-        budget = self._turn_settings.crisis_response_budget_seconds
+         # Before the thread lock, which a slow turn may hold.
+-        screen = await self._screen(page, message, channel, entry + budget)
++        screen = await self._screen(page, message, channel, self._screen_deadline(entry, received, message))
+         self._page_screen(page, screen)
+-        deadline = entry + (budget if page.level is not None else self._turn_settings.turn_timeout_seconds)
++        limit = (self._turn_settings.crisis_response_budget_seconds if page.level is not None
++                 else self._turn_settings.turn_timeout_seconds)
++        now = asyncio.get_running_loop().time()
++        deadline = min(max(received + limit, now + _LATE_TURN_SECONDS), entry + limit)
+ 
+         state = create_initial_state(
+             page.user_id, page.session_id, message, thread_id=watch.thread_id, turn_id=page.turn_id, locale=locale,
+@@ -1098,6 +1109,21 @@ class OrchestratorGraphBuilder:
+             info = info or _crisis_info(CrisisLevel.ELEVATED, (), resolve_locale(locale))
+         return info
+ 
++    def _screen_deadline(self, entry: float, received: float, message: str) -> float:
++        """
++        Until when the screen of a message may take that came in at ``received``.
++
++        A late message keeps the whole check of the safety service, which may be all that sees its crisis. Only one that
++        is HIGH or CRITICAL by its own text does not wait for that.
++        """
++        budget = self._turn_settings.crisis_response_budget_seconds
++        due, check = received + budget, entry + min(self._turn_settings.safety_check_timeout_seconds, budget)
++        if due >= check:
++            return due
++        if risk_rank(screen_local(message).level) < risk_rank(CrisisLevel.HIGH):
++            return check
++        return min(max(due, entry + _LATE_TURN_SECONDS), check)
++
+     async def _screen(self, page: _TurnPage, message: str, channel: str, deadline: float) -> IngressScreen:
+         """The fused screen of the message, by ``deadline`` whatever the safety service does."""
+         try:
+diff --git a/services/orchestrator_service/tests/test_mvp_070_thread_ownership.py b/services/orchestrator_service/tests/test_mvp_070_thread_ownership.py
+index bfe37f8..44f75ec 100644
+--- a/services/orchestrator_service/tests/test_mvp_070_thread_ownership.py
++++ b/services/orchestrator_service/tests/test_mvp_070_thread_ownership.py
+@@ -283,6 +283,18 @@ REFUSED = {
+ }
+ 
+ 
++def _refused_alone(r):
++    assert _is_not_found(r)
++    return r.json()
++
++
++def _refused_in_batch(r):
++    """The error object of the second message; the first one is answered."""
++    answered, refused = r.json()
++    assert r.status_code == 200 and "error" not in answered and refused["error"]["code"] == "THREAD_NOT_FOUND"
++    return {"crisis": None, **refused}
++
++
+ @pytest.mark.parametrize("named", REFUSED.values(), ids=REFUSED)
+ @pytest.mark.parametrize("path", ["/chat", "/batch"])
+ @pytest.mark.parametrize("text", [CRISIS_TEXT, CALM_TEXT], ids=["crisis", "calm"])
+@@ -292,8 +304,9 @@ async def test_mvp_070_a_refused_message_is_screened_and_runs_no_turn(path, name
+     sent = {"message": text, **named}
+     async with _http(ATTACKER, reg, b) as client:
+         r = await client.post(f"{BASE}{path}", json=[{"message": "a"}, sent] if path == "/batch" else sent)
+-    assert _is_not_found(r) and b.calls == []
+-    assert (r.json()["crisis"] or {}).get("level") == ("CRITICAL" if text is CRISIS_TEXT else None)
++    refused = _refused_in_batch(r) if path == "/batch" else _refused_alone(r)
++    assert [call["message"] for call in b.calls] == (["a"] if path == "/batch" else [])
++    assert (refused["crisis"] or {}).get("level") == ("CRITICAL" if text is CRISIS_TEXT else None)
+     if text is CRISIS_TEXT:
+         [paged] = b.refused
+         assert (paged["user_id"], paged["message"], paged["channel"]) == (ATTACKER, text, "rest")
+@@ -366,7 +379,9 @@ async def test_mvp_070_a_foreign_thread_is_refused_also_when_the_registry_says_i
+     with capture_logs() as logs:
+         async with _http(ATTACKER, reg, b) as client:
+             r = await client.post(f"{BASE}{path}", json=[{"message": "a"}, sent] if path == "/batch" else sent)
+-    assert _is_not_found(r) and b.calls == [] and (r.json()["crisis"] is not None) is (text is CRISIS_TEXT)
++    refused = _refused_in_batch(r) if path == "/batch" else _refused_alone(r)
++    assert [call["message"] for call in b.calls] == (["a"] if path == "/batch" else [])
++    assert (refused["crisis"] is not None) is (text is CRISIS_TEXT)
+     assert [log for log in logs if log["event"] == "thread_registry_unavailable"] == []
+ 
+ 
+@@ -411,8 +426,11 @@ async def test_mvp_070_a_foreign_thread_in_a_batch_is_refused_while_another_look
+     b = FakeBuilder()
+     async with _http(ATTACKER, Mixed(), b) as client:
+         started = time.monotonic()
+-        r = await client.post(f"{BASE}/batch", json=[{"message": CALM_TEXT}, {"message": CALM_TEXT, "thread_id": THREAD}])
+-    assert _is_not_found(r) and b.calls == [] and time.monotonic() - started < 1.5
++        r = await client.post(f"{BASE}/batch", json=[{"message": "a"}, {"message": CALM_TEXT, "thread_id": THREAD}])
++        elapsed = time.monotonic() - started
++    assert _refused_in_batch(r) and [call["message"] for call in b.calls] == ["a"]
++    # The other message waits for its own lookup, and gets its turn.
++    assert r.json()[0]["degraded"] == [OUTAGE] and elapsed < 3.5
+ 
+ 
+ async def test_mvp_070_one_thread_in_a_batch_is_looked_up_once():
 diff --git a/services/orchestrator_service/tests/test_mvp_168_batch_limits.py b/services/orchestrator_service/tests/test_mvp_168_batch_limits.py
 new file mode 100644
-index 0000000..cc410b0
+index 0000000..368e5da
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_168_batch_limits.py
-@@ -0,0 +1,316 @@
+@@ -0,0 +1,332 @@
 +"""MVP-168 / MVP-296: /batch caps size and concurrency and never returns exception text."""
 +from __future__ import annotations
 +
 +import asyncio
-+import json
 +import time
 +from uuid import uuid4
 +
@@ -86,6 +843,7 @@ index 0000000..cc410b0
 +        self.written = []
 +
 +    async def record_turn(self, **kw):
++        await asyncio.sleep(0.01 * (3 - len(self.written)))  # writes that run side by side end in another order
 +        self.written.append((kw["user_text"], kw["assistant_text"], kw["thread_id"], str(kw["turn_id"])))
 +
 +
@@ -312,14 +1070,100 @@ index 0000000..cc410b0
 +
 +
 +async def test_mvp_168_every_turn_of_a_batch_is_written_to_memory_and_a_refused_item_is_not():
++    """In the order of the request, although the crisis had the first turn."""
 +    b, writer = FakeBuilder(fail_on="m1"), FakeWriter()
++    texts = ("m0", "m1", HIGH)
 +    async with _http(_app(b, await _foreign(), writer)) as client:
-+        r = await client.post(f"{BASE}/batch", json=[*_said("m0", "m1"), {"message": CALM, "thread_id": THREAD}])
-+        await _until(lambda: len(writer.written) >= 2)
-+    answered = r.json()[:2]
-+    assert sorted(writer.written) == sorted(
-+        (text, item["response"], item["thread_id"], item["turn_id"]) for text, item in zip(("m0", "m1"), answered, strict=True))
-+    assert CALM not in json.dumps(writer.written)
++        r = await client.post(f"{BASE}/batch", json=[*_said(*texts), {"message": CALM, "thread_id": THREAD}])
++        await _until(lambda: not api._memory_writes)
++    assert b.order[0] == HIGH
++    assert writer.written == [(text, item["response"], item["thread_id"], item["turn_id"])
++                              for text, item in zip(texts, r.json()[:3], strict=True)]
++
++
++async def test_mvp_168_the_batch_does_not_wait_for_a_memory_that_hangs():
++    class Hangs(FakeWriter):
++        async def record_turn(self, **kw):
++            self.written.append(kw["user_text"])
++            await asyncio.Event().wait()
++    writer = Hangs()
++    async with _http(_app(FakeBuilder(), writer=writer)) as client:
++        async with asyncio.timeout(5):
++            r = await client.post(f"{BASE}/batch", json=_said("m0", "m1"))
++        await _until(lambda: writer.written)
++    assert [item["response"] for item in r.json()] == ["to m0", "to m1"] and writer.written == ["m0"]
++    for write in list(api._memory_writes):
++        write.cancel()
+diff --git a/services/orchestrator_service/tests/test_mvp_297_rest_chat_contract.py b/services/orchestrator_service/tests/test_mvp_297_rest_chat_contract.py
+index d5893b5..3386739 100644
+--- a/services/orchestrator_service/tests/test_mvp_297_rest_chat_contract.py
++++ b/services/orchestrator_service/tests/test_mvp_297_rest_chat_contract.py
+@@ -436,7 +436,7 @@ async def test_mvp_297_a_refused_batch_of_tiny_messages_is_answered_in_time(monk
+         started = time.perf_counter()
+         r = await _post(client, "/batch", [{"message": "a"}] * 60_000 + [{"message": CRISIS_TEXT, "session_id": "s"}])
+         elapsed = time.perf_counter() - started
+-    assert r.status_code == 400 and _is_crisis(r.json()["crisis"]) and len(plane.events) == 1
++    assert r.status_code == 422 and _is_crisis(r.json()["crisis"]) and len(plane.events) == 1
+     assert elapsed < 3.0
+ 
+ 
+@@ -692,9 +692,10 @@ OUTAGE = {
+     "critical_first": ("/chat", {"message": CRISIS_TEXT + ". " + _ramble(60_000)}, 422),
+     "high_first": ("/chat", {"message": HIGH_TEXT + ". " + _ramble(60_000)}, 422),
+     "batch_item_not_valid": ("/batch", [{"message": HIGH_TEXT, "thread_id": 1}, {"message": _ramble(60_000)}], 422),
+-    "batch_too_large": ("/batch", [{"message": HIGH_TEXT}] + [{"message": _ramble(4000)}] * 50, 400),
++    "batch_too_large": ("/batch", [{"message": HIGH_TEXT}] + [{"message": _ramble(4000)}] * 50, 422),
++    # The batch itself is answered: the refused message has its error object in it.
+     "batch_foreign_thread": (
+-        "/batch", [{"message": HIGH_TEXT, "thread_id": f"{OTHER}:t"}] + [{"message": _ramble(4000)}] * 20, 404),
++        "/batch", [{"message": HIGH_TEXT, "thread_id": f"{OTHER}:t"}] + [{"message": _ramble(4000), "thread_id": "t-1"}] * 4, 200),
+ }
+ 
+ 
+@@ -709,11 +710,12 @@ async def test_mvp_297_the_search_and_a_hanging_store_share_one_time_limit(monke
+         started = time.perf_counter()
+         r = await _post(client, path, body)
+         elapsed = time.perf_counter() - started
+-        assert r.status_code == status and _is_crisis(r.json()["crisis"]) and not plane.events
++        refused = r.json()[0] if status == 200 else r.json()
++        assert r.status_code == status and _is_crisis(refused["crisis"]) and not plane.events
+         back.set()
+         await _until(lambda: plane.events)
+     assert elapsed < 2.5  # the search alone may take 1 s, and the page alone 2.8 s
+-    assert [event.crisis_level for event in plane.events] == [r.json()["crisis"]["level"]]
++    assert [event.crisis_level for event in plane.events] == [refused["crisis"]["level"]]
+ 
+ 
+ async def test_mvp_297_a_turn_that_fails_late_leaves_the_page_only_the_rest_of_the_time(monkeypatch):
+@@ -939,9 +941,7 @@ def test_mvp_297_a_failing_batch_item_is_crisis_safe_and_the_others_are_answered
+ REFUSED_BATCHES = {
+     "bad_item": ([{"message": CALM_TEXT}, {"message": CRISIS_TEXT}, {"message": "a" * 4001}], 422, "VALIDATION_ERROR"),
+     "crisis_in_the_bad_item": ([{"message": CALM_TEXT}, REFUSED["over_length"]], 422, "VALIDATION_ERROR"),
+-    "too_many": ([{"message": CALM_TEXT}] * 50 + [{"message": CRISIS_TEXT}], 400, "BATCH_TOO_LARGE"),
+-    "foreign_thread": ([{"message": CRISIS_TEXT}, {"message": CALM_TEXT, "thread_id": f"{OTHER}:s"}], 404,
+-                       "THREAD_NOT_FOUND"),
++    "too_many": ([{"message": CALM_TEXT}] * 10 + [{"message": CRISIS_TEXT}], 422, "VALIDATION_ERROR"),
+ }
+ 
+ 
+@@ -954,6 +954,17 @@ def test_mvp_297_a_refused_batch_pages_once_for_the_most_urgent_message(monkeypa
+     assert _is_crisis(r.json()["crisis"]) and len(plane.events) == 1
+ 
+ 
++def test_mvp_297_a_foreign_thread_in_a_batch_refuses_its_own_message_only(monkeypatch):
++    builder, plane = _real_builder(monkeypatch)
++    items = [{"message": CALM_TEXT, "thread_id": f"{OTHER}:s"}, {"message": CRISIS_TEXT, "thread_id": f"{OTHER}:s"},
++             {"message": CRISIS_TEXT}]
++    r = _edge_client(builder).post(f"{BASE}/batch", json=items)
++    calm, crisis, answered = r.json()
++    assert r.status_code == 200 and {item["error"]["code"] for item in (calm, crisis)} == {"THREAD_NOT_FOUND"}
++    assert "crisis" not in calm and _is_crisis(crisis["crisis"]) and _is_crisis(answered["crisis"])
++    assert set(answered) == IF12_FIELDS and len(plane.events) == 2
++
++
+ # --- /sessions ------------------------------------------------------------------------------------------------------
+ 
+ 
 diff --git a/services/orchestrator_service/tests/test_ws11_f2_turn_clock.py b/services/orchestrator_service/tests/test_ws11_f2_turn_clock.py
 new file mode 100644
 index 0000000..7e64c3a

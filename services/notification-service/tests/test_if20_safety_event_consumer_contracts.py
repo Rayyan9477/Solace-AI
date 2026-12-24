@@ -32,7 +32,9 @@ FREE_TEXT = "synthetic free text"
 
 
 def _contracts() -> list[EventContract]:
-    return [c for c in load_event_contracts(CONTRACTS) if c.consumer == "notification-service"]
+    # user.deleted goes to the erasure consumer, another group (test_mvp_029_notification_erasure_wiring.py).
+    return [c for c in load_event_contracts(CONTRACTS)
+            if c.consumer == "notification-service" and c.event_type != "user.deleted"]
 
 
 def _name(contract: EventContract) -> str:

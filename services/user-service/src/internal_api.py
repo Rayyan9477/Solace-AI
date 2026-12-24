@@ -9,11 +9,17 @@ from __future__ import annotations
 from dataclasses import asdict
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, BackgroundTasks, Depends, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from solace_security.middleware import require_service_permission
+from solace_security import audit_runtime
+from solace_security.audit import AuditEventType, AuditOutcome
+from solace_security.middleware import (
+    AuthenticatedService,
+    get_current_service,
+    require_service_permission,
+)
 from solace_security.service_auth import ServicePermission
 
 from .api_deps import get_user_service
@@ -63,10 +69,25 @@ async def get_on_call_roster(user_service: UserService = Depends(get_user_servic
     responses={404: {"description": 'Unknown or deleted user: ``{"code": "USER_NOT_FOUND"}``'}},
 )
 async def get_care_team(
-    user_id: UUID, user_service: UserService = Depends(get_user_service),
+    user_id: UUID,
+    background_tasks: BackgroundTasks,
+    service: AuthenticatedService = Depends(get_current_service),
+    user_service: UserService = Depends(get_user_service),
 ) -> CareTeamResponse | JSONResponse:
     """A patient's care team. A failed read of the clinicians is a 5xx, never an empty list."""
     team = await user_service.get_care_team(user_id)
+    # Written after the answer was sent: the pager gives up after 3 s, and must never wait for the audit trail.
+    background_tasks.add_task(
+        audit_runtime.audit,
+        AuditEventType.PHI_READ,
+        actor_id=service.service_name,
+        actor_type="service",
+        action="GET /api/v1/internal/users/{user_id}/care-team",
+        outcome=AuditOutcome.DENIED if team is None else AuditOutcome.SUCCESS,
+        resource_type="care_team",
+        subject_user_id=str(user_id),
+        details={"status_code": status.HTTP_404_NOT_FOUND if team is None else status.HTTP_200_OK},
+    )
     if team is None:
         # Not an HTTPException: that would nest the code under "detail", and the pager's contract has it at the
         # top level, where a missing route's 404 cannot be mistaken for it.

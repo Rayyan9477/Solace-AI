@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
 import pytest
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 SRC = Path(__file__).parent.parent / "src"
@@ -130,7 +130,7 @@ def test_mvp_235_bad_value_is_refused_and_not_logged(
     assert response.status_code == 200
     assert response.json() == {"accepted": False, "event_id": None, "message": "Event processing failed"}
     assert log.error.call_args.args == ("event_processing_failed",)
-    assert set(log.error.call_args.kwargs) == {"event_type", "error_type"}
+    assert set(log.error.call_args.kwargs) == {"event_type", "event_id", "error_type"}
     assert log.error.call_args.kwargs["event_type"] == event_type
     assert "SENTINEL" not in str(log.mock_calls)
 
@@ -311,19 +311,11 @@ def test_mvp_235_event_type_is_a_dotted_name(
 
 
 def test_mvp_235_without_solace_security_the_guard_still_refuses(monkeypatch) -> None:
+    """There is no stub auth (WS-18.14): without the library the routes cannot be loaded at all."""
     monkeypatch.setitem(sys.modules, "solace_security.middleware", None)
     spec = importlib.util.spec_from_file_location("api_without_security", SRC / "api.py")
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
-    with pytest.warns(UserWarning, match="stub auth"):
+    with pytest.raises(ImportError, match="solace_security"):
         spec.loader.exec_module(module)
-
-    app = FastAPI()
-    app.include_router(module.router)
-    module.set_dependencies(None, None, MagicMock())
-    response = TestClient(app, raise_server_exceptions=False).post(URL, json={**CRISIS, "user_id": str(uuid4())})
-
-    assert response.status_code >= 400
-    guard = module.require_service_permission(module.ServicePermission.WRITE_ANALYTICS.value)
-    with pytest.raises((NotImplementedError, HTTPException)):
-        guard().send(None)  # no event loop: asyncio.run here would unset the loop other tests use
+    assert not hasattr(module, "router")

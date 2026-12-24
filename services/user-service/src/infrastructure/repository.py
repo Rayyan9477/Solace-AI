@@ -10,9 +10,9 @@ Principles: Repository Pattern, Dependency Inversion, Interface Segregation
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Collection
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
-from typing import Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
 from pydantic import Field
@@ -20,7 +20,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
 
 from ..domain.entities import User, UserPreferences
+from ..domain.erasure import ErasureRepeat, ErasureStatus
 from ..domain.value_objects import ClinicianContact, ConsentRecord, ConsentType, UserRole
+
+if TYPE_CHECKING:
+    import asyncpg
 
 logger = structlog.get_logger(__name__)
 
@@ -252,12 +256,16 @@ class UserRepository(ABC):
         pass
 
     @abstractmethod
-    async def anonymize(self, user_id: UUID) -> bool:
+    async def anonymize(self, user_id: UUID, *, conn: asyncpg.Connection | None = None) -> bool:
         """
         Scrub the user's personal data and mark the row deleted, as ``User.soft_delete`` defines it (GDPR erasure).
 
         Whatever is stored is scrubbed, also on a row that is deleted already; that row keeps its deletion and
         update times.
+
+        Args:
+            user_id: User identifier
+            conn: Joins the open transaction of the caller, who then handles a database error
 
         Returns:
             True if the row exists
@@ -338,7 +346,12 @@ class UserRepository(ABC):
     async def assign_patient_to_clinician(
         self, clinician_id: UUID, patient_id: UUID,
     ) -> bool:
-        """Assign a patient to a clinician."""
+        """
+        Assign a patient to a clinician.
+
+        Returns:
+            True if they are assigned now, False if one of the accounts does not exist or is deleted
+        """
         pass
 
     @abstractmethod
@@ -426,6 +439,9 @@ class UserPreferencesRepository(ABC):
 
         Returns:
             Saved preferences
+
+        Raises:
+            EntityNotFoundError: If the user does not exist or is deleted
         """
         pass
 
@@ -487,6 +503,9 @@ class ConsentRepository(ABC):
 
         Returns:
             Saved consent record
+
+        Raises:
+            EntityNotFoundError: If the user does not exist or is deleted
         """
         pass
 
@@ -548,6 +567,9 @@ class AccountTokenRepository(ABC):
 
         Returns:
             The raw token. It is not stored and cannot be read back.
+
+        Raises:
+            EntityNotFoundError: If the user does not exist or is deleted
         """
         pass
 
@@ -641,6 +663,113 @@ class AccountTokenRepository(ABC):
 
         Returns:
             Number of rows deleted
+        """
+        pass
+
+
+class ErasureRequestRepository(ABC):
+    """
+    Abstract repository for erasure requests and what each service reported (MVP-029).
+
+    The rows outlive the user and are kept like audit rows (D-24): ids, a reason code, service and store names,
+    counts and times, never free text.
+    """
+
+    @abstractmethod
+    async def finalize(
+        self,
+        user_id: UUID,
+        *,
+        request_id: UUID,
+        reason: str,
+        local_stores: Mapping[str, int],
+        expected_services: Sequence[str],
+        publish: Callable[[Any], Awaitable[None]],
+        user_repository: UserRepository,
+    ) -> bool:
+        """
+        The last step of an erasure: anonymise the user, store the request and publish ``user.deleted``, all or none.
+
+        A database implementation locks the account first, and erases once more what a request that was still running
+        stored after the store erase; ``local_stores`` then counts those rows too. Without expected services the
+        request is complete at once.
+
+        Args:
+            user_id: The user
+            request_id: Id of the new request
+            reason: A reason code of at most 32 characters
+            local_stores: Rows that this service erased, per store
+            expected_services: The services that must report
+            publish: Captures the event on the connection it gets; its error undoes everything
+            user_repository: Store of the account
+
+        Returns:
+            False if the user does not exist or is deleted; nothing is written or published then
+
+        Raises:
+            RepositoryError: The database refused a statement. The text quotes nothing.
+        """
+        pass
+
+    @abstractmethod
+    async def record_completion(
+        self, request_id: UUID, service_name: str, stores: Mapping[str, int], completed_at: datetime,
+    ) -> ErasureStatus | None:
+        """
+        Store that a service erased the user, and mark the request complete with the last expected one.
+
+        The first report of a service is kept. One of a service that the request does not expect is not stored.
+
+        Returns:
+            The status after this report, or None for an unknown request
+
+        Raises:
+            RepositoryError: The database refused a statement. The text quotes nothing.
+        """
+        pass
+
+    @abstractmethod
+    async def get_status(self, request_id: UUID) -> ErasureStatus | None:
+        """The status of a request, or None if it is unknown. The caller checks who may see it."""
+        pass
+
+    @abstractmethod
+    async def due_repeats(self, delays: Sequence[timedelta], *, finished_since: datetime) -> list[ErasureRepeat]:
+        """
+        The requests whose next repeat is due, oldest first (WS-14.F3).
+
+        One whose last ``user.deleted`` is still to be sent, or was sent less than the first delay ago, is not due: the
+        repeats are for what the other services stored after they erased.
+
+        Args:
+            delays: When the first, second, ... repeat is due, counted from the request; no further one follows
+            finished_since: Leaves out the requests that were complete before this time
+
+        Raises:
+            RepositoryError: The database refused a statement. The text quotes nothing.
+        """
+        pass
+
+    @abstractmethod
+    async def record_repeat(
+        self, repeat: ErasureRepeat, *, gap: timedelta, publish: Callable[[Any], Awaitable[None]],
+    ) -> bool:
+        """
+        Count the repeat and publish it, both or neither.
+
+        Of two callers with the same repeat the second waits, and publishes only if the first failed.
+
+        Args:
+            repeat: One of ``due_repeats``
+            gap: The least time since the last ``user.deleted`` was sent
+            publish: Captures the event on the connection it gets; its error undoes the count
+
+        Returns:
+            False if this repeat was counted before, or the last event is not sent for that long; nothing is
+            published then
+
+        Raises:
+            RepositoryError: The database refused a statement. The text quotes nothing.
         """
         pass
 

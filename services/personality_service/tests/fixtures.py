@@ -13,6 +13,9 @@ import structlog
 from services.personality_service.src.domain.entities import (
     PersonalityProfile, TraitAssessment, ProfileSnapshot,
 )
+from services.personality_service.src.domain.errors import (
+    ProfileErasedError, ProfileVersionConflictError,
+)
 from services.personality_service.src.infrastructure.repository import PersonalityRepositoryPort
 from services.personality_service.src.schemas import (
     PersonalityTrait, AssessmentSource, CommunicationStyleType,
@@ -28,6 +31,7 @@ class InMemoryPersonalityRepository(PersonalityRepositoryPort):
             raise RuntimeError("In-memory repositories are not allowed in production.")
         self._profiles: dict[UUID, PersonalityProfile] = {}
         self._user_profiles: dict[UUID, UUID] = {}
+        self._tombstones: set[UUID] = set()
         self._assessments: dict[UUID, TraitAssessment] = {}
         self._user_assessments: dict[UUID, list[UUID]] = {}
         self._snapshots: dict[UUID, ProfileSnapshot] = {}
@@ -35,6 +39,11 @@ class InMemoryPersonalityRepository(PersonalityRepositoryPort):
         self._stats = {"profiles_saved": 0, "assessments_saved": 0, "snapshots_saved": 0, "queries": 0, "deletes": 0}
 
     async def save_profile(self, profile: PersonalityProfile) -> None:
+        if profile.user_id in self._tombstones:
+            raise ProfileErasedError("the user's data has been erased")
+        stored_id = self._user_profiles.get(profile.user_id)
+        if stored_id is not None and self._profiles[stored_id].version != profile.version - 1:
+            raise ProfileVersionConflictError("the stored profile has another version")
         profile.touch()
         self._profiles[profile.profile_id] = profile
         self._user_profiles[profile.user_id] = profile.profile_id
@@ -115,6 +124,7 @@ class InMemoryPersonalityRepository(PersonalityRepositoryPort):
             if aid in self._assessments:
                 del self._assessments[aid]
                 deleted_count += 1
+        self._tombstones.add(user_id)
         self._stats["deletes"] += deleted_count
         logger.info("user_data_deleted", user_id=str(user_id), deleted_count=deleted_count)
         return deleted_count

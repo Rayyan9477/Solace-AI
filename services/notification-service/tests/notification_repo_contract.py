@@ -510,6 +510,108 @@ async def check_owed_updates_are_listed_until_one_is_sent(episodes, deliveries, 
     assert set(await owed()) == {early.alert_id, late.alert_id}
 
 
+async def check_a_subject_is_erased_from_the_delivery_records(episodes, deliveries, clock) -> None:
+    """MVP-029 (D-24): the records about one user go, with their attempts, and those about another user stay."""
+    mine, theirs = await open_episode(episodes, clock), await open_episode(episodes, clock)
+    page = dict(KEY, alert_id=mine.alert_id, page_seq=1, subject_user_id=mine.user_id)
+    others = dict(KEY, alert_id=theirs.alert_id, page_seq=1, subject_user_id=theirs.user_id)
+    mail = dict(kind="api_email", channel="email", template_id="email_verification", subject_user_id=mine.user_id)
+    in_flight = await deliveries.claim(**page, now=clock())
+    await deliveries.record_attempt(in_flight, delivered=False, error_code="TimeoutError", duration_ms=5, now=clock())
+    await deliveries.claim(**mail, now=clock())
+    kept = await deliveries.claim(**others, now=clock())
+    assert await deliveries.erase_subject(mine.user_id) == 2
+    assert await deliveries.page_status(alert_id=mine.alert_id, page_seq=1) == {}
+    assert (await deliveries.claim(**others, now=clock())).notification_id == kept.notification_id
+    with pytest.raises(LookupError):  # a mail in hand cannot bring its record back
+        await deliveries.record_attempt(in_flight, delivered=True, error_code=None, duration_ms=5, now=clock())
+    assert await deliveries.erase_subject(mine.user_id) == 0
+
+
+async def check_a_risk_window_is_deleted_for_one_user(episodes, deliveries, clock) -> None:
+    user, other = uuid4(), uuid4()
+    for someone in (user, other):
+        await episodes.record_risk(user_id=someone, level="ELEVATED", categories=[], now=clock())
+    assert [await episodes.delete_risk_window(user), await episodes.delete_risk_window(user)] == [1, 0]
+    due = {w.user_id for w in await episodes.due_risk_windows(now=clock(), window_seconds=0, limit=EVERYTHING)}
+    assert user not in due and other in due
+
+
+async def check_a_risk_window_is_found_until_it_is_deleted_or_replaced(episodes, deliveries, clock) -> None:
+    """The digest asks this before each mail, because its list can be minutes old (D-24)."""
+    user = uuid4()
+    window = await episodes.record_risk(user_id=user, level="ELEVATED", categories=[], now=clock())
+    async def there() -> bool:
+        return await episodes.has_risk_window(user, started_at=window.window_started_at)
+    assert await there() is True
+    assert await episodes.has_risk_window(uuid4(), started_at=window.window_started_at) is False
+    clock.advance(1)
+    await episodes.record_risk(user_id=user, level="HIGH", categories=[], now=clock())
+    assert await there() is True                                                   # one more assessment in the same window
+    await episodes.delete_risk_window(user)
+    assert await there() is False
+    await episodes.record_risk(user_id=user, level="ELEVATED", categories=[], now=clock())
+    assert await there() is False                                                  # a late assessment opened another one
+
+
+async def check_pseudonymized_episodes_change_only_their_user(episodes, deliveries, clock) -> None:
+    user, pseudonym = uuid4(), uuid4()
+    first = await open_episode(episodes, clock, user=user, level="HIGH")
+    clock.advance(3600)
+    second, theirs = await open_episode(episodes, clock, user=user), await open_episode(episodes, clock)
+    await acknowledged(episodes, clock, first)
+    before = [await episodes.get(ep.alert_id) for ep in (first, second, theirs)]
+    clock.advance(60)
+    assert await episodes.pseudonymize_user(user, pseudonym=pseudonym, now=clock()) == 2
+    after = [await episodes.get(ep.alert_id) for ep in (first, second, theirs)]
+    assert after == [replace(before[0], user_id=pseudonym), replace(before[1], user_id=pseudonym), before[2]]
+    async with episodes.transaction() as tx:
+        assert await episodes.latest_for_user(tx, user) is None
+        assert (await episodes.latest_for_user(tx, pseudonym)).alert_id == second.alert_id
+    assert await episodes.pseudonymize_user(user, pseudonym=pseudonym, now=clock()) == 0
+
+
+async def check_only_the_links_that_can_still_be_needed_survive_a_pseudonym(episodes, deliveries, clock) -> None:
+    """The clinician who was just paged keeps the button. A used link stays as the trace of the acknowledgement."""
+    user = uuid4()
+    still_open, taken, closed = [await open_episode(episodes, clock, user=user) for _ in range(3)]
+    async def link(ep: CrisisEpisode, ttl_seconds: int = 86_400) -> str:
+        return await episodes.issue_ack_token(ep.alert_id, recipient_hash="b" * 64, now=clock(), ttl_seconds=ttl_seconds)
+    async def answer(raw: str) -> AckOutcome:
+        return (await episodes.acknowledge_with_token(raw, now=clock())).outcome
+    needed, expired, unused = await link(still_open), await link(still_open, ttl_seconds=60), await link(taken)
+    of_closed, foreign = await link(closed), await link(await open_episode(episodes, clock), ttl_seconds=60)
+    used = await acknowledged(episodes, clock, taken)
+    await episodes.resolve(closed.alert_id, clinician_id=uuid4(), now=clock())
+    clock.advance(60)
+    await episodes.pseudonymize_user(user, pseudonym=uuid4(), now=clock())
+    assert [await answer(raw) for raw in (expired, unused, of_closed)] == [AckOutcome.INVALID] * 3
+    assert await answer(foreign) == AckOutcome.EXPIRED                             # another user's link is not touched
+    assert (await answer(used), await answer(needed)) == (AckOutcome.ALREADY_ACKNOWLEDGED, AckOutcome.ACKNOWLEDGED)
+
+
+async def check_a_pseudonym_waits_for_the_decision_in_hand(episodes, deliveries, clock) -> None:
+    """An episode that is being opened while its user is erased is found too."""
+    user, pseudonym = uuid4(), uuid4()
+    ep = CrisisEpisode(alert_id=uuid4(), user_id=user, opened_at=clock(), last_event_at=clock(), max_level="HIGH")
+    async with episodes.transaction() as tx:
+        await episodes.lock_user(tx, user)
+        erasure = asyncio.create_task(episodes.pseudonymize_user(user, pseudonym=pseudonym, now=clock()))
+        await asyncio.sleep(0.2)
+        assert not erasure.done()
+        await episodes.insert(tx, ep)
+    assert await erasure == 1 and (await episodes.get(ep.alert_id)).user_id == pseudonym
+
+
+async def check_two_erasures_at_once_count_every_row_once(episodes, deliveries, clock) -> None:
+    ep, pseudonym = await open_episode(episodes, clock), uuid4()
+    await deliveries.claim(**dict(KEY, alert_id=ep.alert_id, page_seq=1, subject_user_id=ep.user_id), now=clock())
+    await episodes.record_risk(user_id=ep.user_id, level="ELEVATED", categories=[], now=clock())
+    for erase in (lambda: deliveries.erase_subject(ep.user_id), lambda: episodes.delete_risk_window(ep.user_id),
+                  lambda: episodes.pseudonymize_user(ep.user_id, pseudonym=pseudonym, now=clock())):
+        assert sorted(await asyncio.gather(erase(), erase())) == [0, 1]
+
+
 CHECKS = [check_claim_is_idempotent_per_recipient_and_page, check_concurrent_claims_share_one_record,
           check_ack_token_is_one_time, check_expired_and_unknown_tokens_change_nothing, check_claim_repage_wins_once,
           check_ack_before_claim_blocks_the_repage, check_due_for_repage_respects_interval_and_budget,
@@ -537,4 +639,11 @@ CHECKS = [check_claim_is_idempotent_per_recipient_and_page, check_concurrent_cla
           check_updates_and_digests_are_never_taken_for_duplicates,
           check_a_failed_risk_digest_is_retried_until_the_budget_ends,
           check_a_risk_recorded_while_the_digest_is_sent_is_kept,
-          check_concurrent_risks_are_all_counted, check_owed_updates_are_listed_until_one_is_sent]
+          check_concurrent_risks_are_all_counted, check_owed_updates_are_listed_until_one_is_sent,
+          check_a_subject_is_erased_from_the_delivery_records,
+          check_a_risk_window_is_deleted_for_one_user,
+          check_a_risk_window_is_found_until_it_is_deleted_or_replaced,
+          check_pseudonymized_episodes_change_only_their_user,
+          check_only_the_links_that_can_still_be_needed_survive_a_pseudonym,
+          check_a_pseudonym_waits_for_the_decision_in_hand,
+          check_two_erasures_at_once_count_every_row_once]

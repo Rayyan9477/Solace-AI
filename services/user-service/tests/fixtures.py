@@ -9,7 +9,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import secrets
-from collections.abc import Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID
@@ -17,6 +18,7 @@ from uuid import UUID
 import structlog
 
 from src.domain.entities import User, UserPreferences
+from src.domain.erasure import ErasureRepeat, ErasureStatus, ServiceCompletion
 from src.domain.value_objects import (
     UserRole,
     AccountStatus,
@@ -31,6 +33,7 @@ from src.infrastructure.repository import (
     ConsentRepository,
     DuplicateEntityError,
     EntityNotFoundError,
+    ErasureRequestRepository,
 )
 
 logger = structlog.get_logger(__name__)
@@ -179,7 +182,7 @@ class InMemoryUserRepository(UserRepository):
             user.last_login = user.updated_at = _now()
             return True
 
-    async def anonymize(self, user_id: UUID) -> bool:
+    async def anonymize(self, user_id: UUID, *, conn: Any = None) -> bool:
         """Scrub the user's personal data; a row that is deleted already keeps its times."""
         async with self._lock:
             user = self._users.get(user_id)
@@ -624,3 +627,90 @@ class InMemoryAccountTokenRepository(AccountTokenRepository):
     def rows(self) -> dict[str, dict[str, Any]]:
         """The stored rows by token hash."""
         return dict(self._rows)
+
+
+class InMemoryErasureRequestRepository(ErasureRequestRepository):
+    """
+    In-memory erasure request repository for testing.
+
+    NOT suitable for production - data is lost on restart.
+    """
+
+    def __init__(self) -> None:
+        self.last_conn: object | None = None  # what the last ``publish`` got as its connection
+        self.reasons: dict[UUID, str] = {}
+        self.local_stores: dict[UUID, dict[str, int]] = {}
+        self.now: Callable[[], datetime] = _now
+        self._requests: dict[UUID, ErasureStatus] = {}
+        self.sent_at: dict[UUID, datetime] = {}  # the last ``user.deleted`` of each request
+        self._repeats: dict[UUID, int] = {}
+        self._repeat_lock = asyncio.Lock()
+
+    async def finalize(
+        self,
+        user_id: UUID,
+        *,
+        request_id: UUID,
+        reason: str,
+        local_stores: Mapping[str, int],
+        expected_services: Sequence[str],
+        publish: Callable[[Any], Awaitable[None]],
+        user_repository: InMemoryUserRepository,
+    ) -> bool:
+        """Anonymise the user and store the request, but only once ``publish`` has succeeded."""
+        if user_repository._live(user_id) is None:
+            return False
+        self.last_conn = object()
+        await publish(self.last_conn)
+        await user_repository.anonymize(user_id, conn=self.last_conn)
+        now = self.now()
+        self.reasons[request_id], self.local_stores[request_id] = reason, dict(local_stores)
+        self.sent_at[request_id] = now
+        self._requests[request_id] = ErasureStatus(
+            request_id=request_id, user_id=user_id, status="fanout" if expected_services else "complete",
+            requested_at=now, completed_at=None if expected_services else now,
+            services=dict.fromkeys(expected_services))
+        return True
+
+    async def record_completion(
+        self, request_id: UUID, service_name: str, stores: Mapping[str, int], completed_at: datetime,
+    ) -> ErasureStatus | None:
+        """Keep the first report of an expected service; the last one completes the request."""
+        request = self._requests.get(request_id)
+        if request is None or request.services.get(service_name, request) is not None:
+            return request  # unknown, unexpected, or reported before
+        services = request.services | {service_name: ServiceCompletion(service_name, completed_at, dict(stores))}
+        done = all(services.values())
+        self._requests[request_id] = replace(
+            request, services=services, status="complete" if done else "fanout",
+            completed_at=self.now() if done else None)
+        return self._requests[request_id]
+
+    async def get_status(self, request_id: UUID) -> ErasureStatus | None:
+        """The status of a request."""
+        return self._requests.get(request_id)
+
+    async def due_repeats(self, delays: Sequence[timedelta], *, finished_since: datetime) -> list[ErasureRepeat]:
+        """The requests whose next repeat is due."""
+        due = []
+        for request_id, request in self._requests.items():
+            count = self._repeats.get(request_id, 0)
+            finished_early = request.completed_at is not None and request.completed_at < finished_since
+            if (count < len(delays) and self.now() - request.requested_at >= delays[count] and not finished_early
+                    and self.now() - self.sent_at[request_id] >= delays[0]):
+                due.append(ErasureRepeat(request_id, request.user_id, self.reasons[request_id], count))
+        return due
+
+    async def record_repeat(
+        self, repeat: ErasureRepeat, *, gap: timedelta, publish: Callable[[Any], Awaitable[None]],
+    ) -> bool:
+        """Count the repeat, but only once ``publish`` has succeeded."""
+        async with self._repeat_lock:
+            if (self._repeats.get(repeat.request_id, 0) != repeat.repeat_count
+                    or self.now() - self.sent_at[repeat.request_id] < gap):
+                return False
+            self.last_conn = object()
+            await publish(self.last_conn)
+            self._repeats[repeat.request_id] = repeat.repeat_count + 1
+            self.sent_at[repeat.request_id] = self.now()
+            return True

@@ -20,7 +20,7 @@ from solace_common.request_context import get_current_user_id
 from solace_infrastructure.database.connection_manager import ConnectionPoolManager
 from solace_security import middleware as security_middleware
 from src.api import router
-from src.api_deps import get_current_user, get_user_service
+from src.api_deps import get_current_user, get_session_revoker, get_user_service
 from src.domain.entities import User, UserPreferences
 from src.domain.service import ConsentResult, UpdatePreferencesResult, UpdateUserResult, UserService
 from src.domain.value_objects import ConsentType
@@ -123,8 +123,9 @@ class _RecordingPrefs(InMemoryUserPreferencesRepository):
 @pytest.mark.asyncio
 async def test_mvp_327_update_preferences_reads_and_writes_as_the_owner() -> None:
     """SPE-1: the existence check, the default create and the update all run under the owner's RLS context."""
-    prefs, owner = _RecordingPrefs(), uuid4()
-    svc = UserService(user_repository=InMemoryUserRepository(), preferences_repository=prefs)
+    prefs, users = _RecordingPrefs(), InMemoryUserRepository()
+    owner = (await users.save(User(email="owner@example.com", password_hash="h", display_name="Owner"))).user_id
+    svc = UserService(user_repository=users, preferences_repository=prefs)
     assert (await svc.update_preferences(owner, theme="dark")).success is True
     assert (await svc.update_preferences(owner, theme="light")).success is True
     assert prefs.contexts == [(call, str(owner)) for call in ("get", "save", "update", "get", "update")]
@@ -186,10 +187,9 @@ async def test_mvp_327_other_service_paths_never_echo_exception_text(monkeypatch
         assert await svc.resend_verification_email(uuid4()) == (None, "Verification email could not be sent")
         await svc.record_login_attempt(uuid4(), success=False)
         assert await svc.get_on_call_clinicians() == []
-        assert await svc._fetch_therapy_progress(uuid4()) == {}
     failures = {entry["event"]: entry["error_type"] for entry in logs if "error_type" in entry}
     assert failures == dict.fromkeys(("verification_resend_failed", "login_attempt_record_failed",
-                                      "get_on_call_clinicians_failed", "therapy_progress_fetch_failed"), "RuntimeError")
+                                      "get_on_call_clinicians_failed"), "RuntimeError")
     assert not [entry for entry in logs if "hunter2" in repr(entry) or "db-internal" in repr(entry)]
 
 
@@ -278,6 +278,7 @@ def test_mvp_327_routes_answer_with_a_code_and_a_fixed_message(method, path, bod
     app.include_router(router)
     app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(user_id=uid, role="clinician")
     app.dependency_overrides[get_user_service] = lambda: svc
+    app.dependency_overrides[get_session_revoker] = lambda: None  # a failed change ends no session (WS-14.17)
     app.dependency_overrides[security_middleware.get_current_user] = lambda: security_middleware.AuthenticatedUser(
         user_id=str(uid), token_type="access", roles=["admin"])  # the on-call route is admin-only (WS-14.8)
     with TestClient(app) as client:

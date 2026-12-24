@@ -23,14 +23,14 @@ import contextlib
 import json
 from collections.abc import AsyncIterator, Collection, Iterable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
 import structlog
 
 from .consumer import _cancel_requested
-from .dead_letter import DeadLetterRecord
+from .dead_letter import DeadLetterGoneError, DeadLetterRecord
 from .errors import EventPublishError, EventStoreSchemaError, OutboxOwnershipError
 from .publisher import DEFAULT_CLAIM_STALE_SECONDS, OutboxRecord, OutboxStatus, claim_order
 
@@ -107,6 +107,9 @@ _LAST_OPENING_SECONDS = 5.0
 # So for this long after a young one, the pool cancels an opening only for its age. That covers the 13 s of the new one,
 # and it is over before the last chance of the second call after that, which may find a hung young one again.
 _YOUNG_ONES_KEPT_SECONDS = 16.0
+
+# MVP-054: a purge or an erasure deletes so many rows per statement, so that a backlog does not run into the limit of one.
+PURGE_BATCH_ROWS = 1000
 
 # Acquires and releases that nobody waits for any more: the event loop itself keeps only weak references.
 _background: set[asyncio.Future[Any]] = set()
@@ -338,6 +341,17 @@ def _affected_rows(command_tag: Any) -> int:
         return 0
 
 
+async def _delete_in_batches(pool: Any, sql: str, *args: Any) -> int:
+    """Run a DELETE, whose ``$1`` is the most rows it takes, until it finds fewer; returns the rows deleted."""
+    deleted = 0
+    while True:
+        async with _connection(pool) as conn:
+            batch = _affected_rows(await conn.execute(sql, PURGE_BATCH_ROWS, *args))
+        deleted += batch
+        if batch < PURGE_BATCH_ROWS:
+            return deleted
+
+
 def _checked_source_service(source_service: Any) -> str:
     if not isinstance(source_service, str):
         raise TypeError("source_service must be the owning service's name (a str)")
@@ -376,7 +390,7 @@ class PostgresOutboxStore:
         logger.info("outbox_table_verified", source_service=self._source_service)
 
     async def save(
-        self, record: OutboxRecord, *, conn: asyncpg.Connection | None = None
+        self, record: OutboxRecord, *, conn: asyncpg.Connection | None = None, dead_letter_id: UUID | None = None
     ) -> None:
         """Save outbox record to PostgreSQL, always as this store's service (MVP-133).
 
@@ -389,6 +403,9 @@ class PostgresOutboxStore:
         same ownership: a record without one is stamped with this store's service, and a
         record owned by another service, or by a blank or whitespace-padded owner, raises
         ``OutboxOwnershipError`` and nothing is written. This is the store's only insert path.
+
+        ``dead_letter_id`` is checked in the same statement, which locks the dead letter: an erasure that runs at the
+        same time either deletes it first, and nothing is written, or waits, and then finds this row in the outbox.
         """
         if record.source_service is not None and record.source_service != self._source_service:
             logger.error(
@@ -404,14 +421,23 @@ class PostgresOutboxStore:
                  (id, source_service, event_id, event_type, event_payload, aggregate_id,
                   topic, partition_key, created_at, published_at, status,
                   retry_count, last_error, next_retry_at)
-                 VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-                 ON CONFLICT (id) DO NOTHING"""
-        args = (
+                 """
+        args: tuple[Any, ...] = (
             record.id, self._source_service, record.event_id, record.event_type,
             record.event_payload, record.aggregate_id, record.topic, record.partition_key,
             record.created_at, record.published_at, record.status.value,
             record.retry_count, record.last_error, record.next_retry_at,
         )
+        if dead_letter_id is None:
+            sql += """VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                 ON CONFLICT (id) DO NOTHING"""
+        else:
+            sql += """SELECT $1::uuid, $2::text, $3::uuid, $4::text, $5::jsonb, $6::uuid, $7::text, $8::text,
+                        $9::timestamptz, $10::timestamptz, $11::text, $12::int, $13::text, $14::timestamptz
+                 FROM event_dead_letter
+                 WHERE id = $15 AND NOT resolved AND consumer_group = 'outbox:' || $2::text
+                 FOR UPDATE"""
+            args = (*args, dead_letter_id)
         if conn is not None:
             if not conn.is_in_transaction():
                 raise EventPublishError(
@@ -419,10 +445,12 @@ class PostgresOutboxStore:
                 )
             # A timeout breaks the transaction like any other error; ending it, and the connection, is the caller's.
             async with asyncio.timeout(STORE_QUERY_TIMEOUT_SECONDS):
-                await conn.execute(sql, *args)
+                result = await conn.execute(sql, *args)
         else:
             async with _connection(self._pool) as pool_conn:
-                await pool_conn.execute(sql, *args)
+                result = await pool_conn.execute(sql, *args)
+        if dead_letter_id is not None and not _affected_rows(result):
+            raise DeadLetterGoneError("the dead letter is resolved or deleted")
         logger.debug("outbox_record_saved", record_id=str(record.id))
 
     async def get_pending(
@@ -599,6 +627,82 @@ class PostgresOutboxStore:
             )
             return row["retry_count"] if row else None
 
+    async def delete_for_user(
+        self,
+        user_id: UUID,
+        *,
+        keep_event_types: Collection[str],
+        keep_unsent_event_types: Collection[str],
+    ) -> int:
+        """Delete this service's rows about a user, and return how many (see ``OutboxStore``)."""
+        return await _delete_in_batches(
+            self._pool,
+            """DELETE FROM event_outbox WHERE id IN (
+                   SELECT id FROM event_outbox AS stored
+                   WHERE source_service = $2 AND aggregate_id = $3 AND event_type <> ALL($4::text[])
+                     AND (event_type <> ALL($5::text[]) OR status = 'PUBLISHED'
+                          OR (status = 'FAILED' AND EXISTS (
+                              SELECT 1 FROM event_dead_letter AS letter
+                              WHERE letter.user_id = stored.aggregate_id AND letter.event_id = stored.event_id
+                                AND letter.consumer_group = 'outbox:' || stored.source_service
+                                AND letter.resolved)))
+                   LIMIT $1)""",
+            self._source_service, user_id, list(keep_event_types), list(keep_unsent_event_types),
+        )
+
+    async def count_unsent_for_user(self, user_id: UUID, event_types: Collection[str]) -> int:
+        """How many rows of ``event_types`` about a user are not PUBLISHED (see ``OutboxStore``)."""
+        async with _connection(self._pool) as conn:
+            row = await conn.fetchrow(
+                """SELECT COUNT(*) AS cnt FROM event_outbox
+                   WHERE source_service = $1 AND aggregate_id = $2 AND event_type = ANY($3::text[])
+                     AND status <> 'PUBLISHED'""",
+                self._source_service, user_id, list(event_types),
+            )
+        return int(row["cnt"])
+
+    async def purge_published(self, older_than: timedelta) -> int:
+        """Delete this service's rows that were published longer ago (see ``OutboxStore``).
+
+        ``SKIP LOCKED``, here and in the other purges: the replicas of a service purge at the same time.
+        """
+        return await _delete_in_batches(
+            self._pool,
+            """DELETE FROM event_outbox WHERE id IN (
+                   SELECT id FROM event_outbox
+                   WHERE source_service = $2 AND status = 'PUBLISHED' AND published_at < now() - $3::interval
+                   LIMIT $1 FOR UPDATE SKIP LOCKED)""",
+            self._source_service, older_than,
+        )
+
+    async def purge_failed(self, older_than: timedelta) -> int:
+        """Delete this service's FAILED rows whose dead letter was resolved longer ago (see ``OutboxStore``)."""
+        return await _delete_in_batches(
+            self._pool,
+            """DELETE FROM event_outbox WHERE id IN (
+                   SELECT failed.id FROM event_outbox AS failed
+                   WHERE failed.source_service = $2 AND failed.status = 'FAILED' AND EXISTS (
+                       SELECT 1 FROM event_dead_letter AS letter
+                       WHERE letter.user_id = failed.aggregate_id AND letter.event_id = failed.event_id
+                         AND letter.consumer_group = 'outbox:' || failed.source_service
+                         AND letter.resolved AND letter.resolved_at < now() - $3::interval)
+                   LIMIT $1 FOR UPDATE OF failed SKIP LOCKED)""",
+            self._source_service, older_than,
+        )
+
+    async def count_failed_without_dead_letter(self) -> int:
+        """How many FAILED rows of this service have no dead letter (see ``OutboxStore``)."""
+        async with _connection(self._pool) as conn:
+            row = await conn.fetchrow(
+                """SELECT COUNT(*) AS cnt FROM event_outbox AS failed
+                   WHERE failed.source_service = $1 AND failed.status = 'FAILED' AND NOT EXISTS (
+                       SELECT 1 FROM event_dead_letter AS letter
+                       WHERE letter.user_id = failed.aggregate_id AND letter.event_id = failed.event_id
+                         AND letter.consumer_group = 'outbox:' || failed.source_service)""",
+                self._source_service,
+            )
+        return int(row["cnt"])
+
     @staticmethod
     def _row_to_record(row: Any) -> OutboxRecord:
         """Convert database row to OutboxRecord."""
@@ -669,6 +773,17 @@ class PostgresIdempotencyStore:
                 event_id, consumer_group,
             )
             return row is not None
+
+    async def purge(self, groups: Collection[str], older_than: timedelta) -> int:
+        """Forget what ``groups`` processed longer ago (see ``IdempotencyStore``)."""
+        return await _delete_in_batches(
+            self._pool,
+            """DELETE FROM processed_events WHERE (event_id, consumer_group) IN (
+                   SELECT event_id, consumer_group FROM processed_events
+                   WHERE consumer_group = ANY($2::text[]) AND processed_at < now() - $3::interval
+                   LIMIT $1 FOR UPDATE SKIP LOCKED)""",
+            list(groups), older_than,
+        )
 
 
 class PostgresDLQStore:
@@ -900,6 +1015,67 @@ class PostgresDLQStore:
             )
         return dict.fromkeys(groups, 0) | {row["consumer_group"]: row["cnt"] for row in rows}
 
+    async def delete_for_user(
+        self,
+        user_id: UUID,
+        groups: Sequence[str],
+        *,
+        keep_event_types: Collection[str],
+        keep_unresolved_event_types: Collection[str],
+    ) -> int:
+        """Delete the records of ``groups`` about a user, and return how many (see ``DLQStore``).
+
+        A resolved record of ``keep_unresolved_event_types`` waits for its FAILED outbox row: without the
+        record, ``PostgresOutboxStore.delete_for_user`` would keep that row for good. So call them in turn, twice.
+        """
+        return await _delete_in_batches(
+            self._pool,
+            """DELETE FROM event_dead_letter WHERE id IN (
+                   SELECT id FROM event_dead_letter AS letter
+                   WHERE user_id = $2 AND consumer_group = ANY($3::text[])
+                     AND (event_type IS NULL OR event_type <> ALL($4::text[]))
+                     AND (event_type IS NULL OR event_type <> ALL($5::text[]) OR (resolved AND NOT EXISTS (
+                         SELECT 1 FROM event_outbox AS failed
+                         WHERE failed.aggregate_id = letter.user_id AND failed.event_id = letter.event_id
+                           AND letter.consumer_group = 'outbox:' || failed.source_service
+                           AND failed.status = 'FAILED')))
+                   LIMIT $1)""",
+            user_id, list(groups), list(keep_event_types), list(keep_unresolved_event_types),
+        )
+
+    async def count_unresolved_for_user(
+        self, user_id: UUID, groups: Sequence[str], event_types: Collection[str]
+    ) -> int:
+        """How many records of ``groups`` and ``event_types`` about a user are unresolved."""
+        async with _connection(self._pool) as conn:
+            row = await conn.fetchrow(
+                """SELECT COUNT(*) AS cnt FROM event_dead_letter
+                   WHERE user_id = $1 AND consumer_group = ANY($2::text[]) AND event_type = ANY($3::text[])
+                     AND NOT resolved""",
+                user_id, list(groups), list(event_types),
+            )
+        return int(row["cnt"])
+
+    async def purge_resolved(self, groups: Sequence[str], older_than: timedelta) -> int:
+        """Delete the records of ``groups`` that were resolved longer ago (see ``DLQStore``).
+
+        One whose FAILED outbox row is still there waits for ``PostgresOutboxStore.purge_failed``, which
+        finds the row by this record.
+        """
+        return await _delete_in_batches(
+            self._pool,
+            """DELETE FROM event_dead_letter WHERE id IN (
+                   SELECT letter.id FROM event_dead_letter AS letter
+                   WHERE letter.consumer_group = ANY($2::text[]) AND letter.resolved
+                     AND letter.resolved_at < now() - $3::interval AND NOT EXISTS (
+                         SELECT 1 FROM event_outbox AS failed
+                         WHERE failed.aggregate_id = letter.user_id AND failed.event_id = letter.event_id
+                           AND letter.consumer_group = 'outbox:' || failed.source_service
+                           AND failed.status = 'FAILED')
+                   LIMIT $1 FOR UPDATE OF letter SKIP LOCKED)""",
+            list(groups), older_than,
+        )
+
     @staticmethod
     def _row_to_record(row: Any) -> DeadLetterRecord:
         """Convert database row to DeadLetterRecord."""
@@ -925,3 +1101,27 @@ class PostgresDLQStore:
             resolved_at=row["resolved_at"],
             resolution_notes=row["resolution_notes"],
         )
+
+
+# A condition for a query of user-service (WS-14.F3), kept here because only this package reads the event tables: its FROM
+# has a table with a ``user_id`` under the name ``request``.
+# No ``user.deleted`` of the user is still to be sent, or was sent less than $1 ago. One that the broker refuses is FAILED
+# after some minutes, and the reaper sends it again from its dead letter for as long as that is unresolved.
+# The service writes published_at and next_retry_at by its own clock. A time that is too far ahead of the database's comes
+# from a clock that was wrong, and holds nothing up: 5 minutes of difference are allowed, and a dead letter also waits
+# for up to an hour between two tries.
+LAST_EVENT_SENT_SQL = """
+    NOT EXISTS (
+        SELECT 1 FROM public.event_outbox AS event
+        WHERE event.aggregate_id = request.user_id AND event.event_type = 'user.deleted'
+          AND event.source_service = 'user-service'
+          AND (event.status = 'PUBLISHING'
+               OR (event.status = 'PENDING' AND COALESCE(event.next_retry_at, now()) <= now() + interval '5 minutes')
+               OR (event.published_at > now() - $1::interval
+                   AND event.published_at <= now() + interval '5 minutes')))
+    AND NOT EXISTS (
+        SELECT 1 FROM public.event_dead_letter AS letter
+        WHERE letter.user_id = request.user_id AND letter.event_type = 'user.deleted'
+          AND letter.consumer_group = 'outbox:user-service' AND NOT letter.resolved
+          AND COALESCE(letter.next_retry_at, now()) <= now() + interval '65 minutes')
+"""

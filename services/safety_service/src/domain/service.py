@@ -356,8 +356,12 @@ def _ids(decision: _CrisisDecision) -> dict[str, str]:
 
 
 def _crisis_events(decision: _CrisisDecision, record: EscalationRecord) -> tuple[SafetyEvent, ...]:
-    """The events of a recorded decision, the page first. They carry the correlation id and the codes of the record."""
-    ids: dict[str, Any] = {"user_id": record.user_id, "session_id": decision.session_id,
+    """The events of a recorded decision, the page first. They carry the ids and the codes of the record.
+
+    Never an id of the decision: the record of an erased user has the pseudonym and no session, and one event with the
+    pseudonym and the real session would undo that.
+    """
+    ids: dict[str, Any] = {"user_id": record.user_id, "session_id": record.session_id,
                            "correlation_id": record.correlation_id}
     return (
         CrisisDetectedEvent(
@@ -715,6 +719,55 @@ class SafetyService(ServiceBase):
         if recorded and self._pending_records.get(key) is entry:  # a higher level may have replaced it meanwhile
             del self._pending_records[key]
         return recorded
+
+    # ------------------------------------------------------------------ the erasure of a user (WS-12.12)
+
+    async def purge_user(self, user_id: UUID) -> None:
+        """``purge_user_count`` as the last step of the erasure, after the escalations and the event rows.
+
+        A check that still ran, or an open record that is stored only now, can have left a crisis record with the real
+        id since. It gets the pseudonym here, but its events are still there, so the erasure must be tried again.
+
+        Raises:
+            EscalationNotRecordedError: see ``purge_user_count``.
+            RuntimeError: there was such a record. The next attempt does not find it again.
+        """
+        await self.purge_user_count(user_id)
+        if late := await self._escalation_manager.pseudonymize_user(user_id):
+            logger.warning("safety_erasure_found_late_records", records=late)
+            raise RuntimeError("a crisis record of the user was stored during the erasure")
+
+    async def purge_user_count(self, user_id: UUID | str) -> int:
+        """Drop what this process holds about ``user_id``: the messages, the risk history, the turns, the cache.
+
+        A crisis record of the user that is not stored yet is tried once more now, whatever its backoff says, and is
+        never dropped. Returns the number of dropped entries. Safe to repeat.
+
+        Raises:
+            EscalationNotRecordedError: such a record is still open. The erasure must be tried again: the record
+                would be stored after it with the real id, and dropping it would lose a page.
+        """
+        uid = UUID(str(user_id))
+        # First, because the records wait for the database, and the erasure cuts off a store that hangs.
+        dropped = sum(state.pop(uid, None) is not None for state in (
+            self._conversation_history, self._recent_turns, self._user_risk_history, self._assessment_cache))
+        for key in [key for key in self._turn_readings if key[1] == uid]:
+            del self._turn_readings[key]
+            dropped += 1
+        attempts = []
+        for entry in self._open_records_of(uid):
+            if not entry.attempting:
+                entry.attempting = True
+                attempts.append(self._keep(asyncio.create_task(self._attempt(entry))))
+        if attempts:
+            await asyncio.wait(attempts)
+        if still_open := len(self._open_records_of(uid)):
+            logger.warning("safety_erasure_waits_for_records", records=still_open)
+            raise EscalationNotRecordedError("a crisis record of the user is not stored yet")
+        return dropped
+
+    def _open_records_of(self, user_id: UUID) -> list[_PendingRecord]:
+        return [entry for (_, owner), entry in self._pending_records.items() if owner == user_id]
 
     async def _flush_pending_records(self) -> None:
         """The last attempts, whatever the backoff says and without slots. Names every decision that is still open.

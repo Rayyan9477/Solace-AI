@@ -4,10 +4,16 @@
 #   entrypoint: ["sh", "/usr/local/bin/solace-pg-entrypoint.sh"]
 #   command:    ["postgres"]
 #
-# Environment (neither is a secret):
+# Environment (no value here is a secret):
 #   SOLACE_PG_TLS      optional (default) or required
 #   SOLACE_PG_TLS_DIR  the directory holding server.crt and server.key (default /run/secrets), as written by
 #                      scripts/db/gen_certs.py; it may be read-only, because the files are copied
+#
+#   POSTGRES_PASSWORD_FILE, SOLACE_APP_PASSWORD_FILE, SOLACE_MIGRATOR_PASSWORD_FILE
+#                      optional (IF-22): the files with the three role passwords. An empty or unreadable one stops
+#                      the container. The image reads the first itself. The other two are for
+#                      infrastructure/init-db/01-roles.sh, which runs as the postgres user and could not read a
+#                      root-only file, so they are exported here, still as root, and their _FILE names cleared.
 #
 # When the directory holds server.crt and server.key, both are copied to /var/lib/postgresql/tls (outside PGDATA,
 # so initdb still finds an empty data directory), the copies and the directory are given to the postgres user
@@ -22,7 +28,7 @@
 # With SOLACE_PG_TLS=optional and neither file, the server starts exactly as the plain image would.
 #
 # Every setting is appended after the caller's arguments, so it wins over any earlier -c of the same name. Nothing
-# here prints certificate or key material. Plain POSIX sh: the image's /bin/sh is busybox ash.
+# here prints certificate or key material or a password. Plain POSIX sh: the image's /bin/sh is busybox ash.
 
 _solace_fail() {
     printf >&2 'solace-pg-entrypoint: error: %s\n' "$1"
@@ -47,6 +53,19 @@ esac
 if [ "${1:-}" != postgres ]; then
     exec docker-entrypoint.sh "$@"
 fi
+
+for _solace_name in POSTGRES_PASSWORD SOLACE_APP_PASSWORD SOLACE_MIGRATOR_PASSWORD; do
+    eval "_solace_file=\${${_solace_name}_FILE:-} _solace_plain=\${${_solace_name}:+set}"
+    [ -n "$_solace_file" ] || continue
+    [ -z "$_solace_plain" ] || _solace_fail "${_solace_name} and ${_solace_name}_FILE are both set; set only one"
+    _solace_value=$(cat "$_solace_file" 2>/dev/null) || _solace_fail "${_solace_name}_FILE does not name a readable file"
+    [ -n "$_solace_value" ] || _solace_fail "${_solace_name}_FILE names an empty file"
+    if [ "$_solace_name" != POSTGRES_PASSWORD ]; then
+        eval "export ${_solace_name}=\"\$_solace_value\""
+        unset "${_solace_name}_FILE"
+    fi
+done
+unset _solace_file _solace_plain _solace_value
 
 _solace_have=
 _solace_missing=

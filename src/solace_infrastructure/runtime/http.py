@@ -64,6 +64,7 @@ from solace_infrastructure.runtime.logging import _is_strict as spec_is_strict
 # log lines (the logging module owns it, so the logging chain applies the same rule).
 from solace_infrastructure.runtime.logging import (
     _find_validation_error,
+    _load_uuid_blanker,
     _masked_field_path,
     _raise_site,
     _validation_error_fields,
@@ -195,14 +196,17 @@ def _load_phi_patterns() -> tuple[re.Pattern[str], ...]:
 # sanitizer untouched: a masked id no longer correlates, and with the current sanitizer a
 # flagged context value makes every log call of the request recurse until RecursionError.
 _PHI_PATTERNS = _load_phi_patterns()
+# The sanitizer leaves a UUID alone, so its digits are no reason to replace an id (WS-09.14).
+_blank_uuids = _load_uuid_blanker()
 
 
 def _looks_like_phi(value: str) -> bool:
-    return any(pattern.search(value) for pattern in _PHI_PATTERNS)
+    searched = _blank_uuids(value)
+    return any(pattern.search(searched) for pattern in _PHI_PATTERNS)
 
 
 def mint_id() -> str:
-    """A fresh ``uuid4`` string the PHI log sanitizer does not flag (about 1 in 60 is).
+    """A fresh ``uuid4`` string the PHI log sanitizer does not flag (it flags no UUID by itself).
 
     An id that is sent in one of the three id headers must come from here: the runtime of the
     next service replaces a flagged id, and the two services then log different ids.

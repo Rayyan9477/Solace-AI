@@ -220,10 +220,8 @@ def to_kafka_event(event: DomainEvent) -> Any:
     base: dict[str, Any] = {"user_id": event.aggregate_id, "session_id": None, "metadata": meta}
 
     if isinstance(event, UserCreatedEvent):
-        return UserCreatedKafkaEvent(
-            **base, email=event.email,
-            display_name=event.display_name, role=event.role,
-        )
+        # No contact details: no consumer needs them, and an event outlives the account's erasure (WS-06.12).
+        return UserCreatedKafkaEvent(**base, email="", display_name="", role=event.role)
 
     if isinstance(event, UserDeletedEvent):
         return UserDeletedKafkaEvent(**base, reason=event.reason)

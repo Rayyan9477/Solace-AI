@@ -8,6 +8,7 @@ import pytest
 from solace_common.request_context import get_current_user_id
 from solace_infrastructure.database.connection_manager import ConnectionPoolManager
 import src.infrastructure.postgres_repository as pg_repo
+from src.domain.entities import User
 from src.domain.service import UserService
 from fixtures import InMemoryUserPreferencesRepository, InMemoryUserRepository
 
@@ -51,8 +52,6 @@ async def test_mvp_034_registration_saves_preferences_as_the_new_user() -> None:
 @pytest.mark.asyncio
 async def test_mvp_034_default_preferences_are_created_as_their_owner() -> None:
     """The default-create branch of update_preferences writes the new row as its owner, then restores."""
-    from uuid import uuid4
-
     class _RecordingPrefs(InMemoryUserPreferencesRepository):
         def __init__(self) -> None:
             super().__init__()
@@ -62,8 +61,9 @@ async def test_mvp_034_default_preferences_are_created_as_their_owner() -> None:
             self.contexts.append(get_current_user_id())
             return await super().save(preferences)
 
-    prefs, owner = _RecordingPrefs(), uuid4()
-    svc = UserService(user_repository=InMemoryUserRepository(), preferences_repository=prefs)
+    prefs, users = _RecordingPrefs(), InMemoryUserRepository()
+    owner = (await users.save(User(email="owner@example.com", password_hash="h", display_name="Owner"))).user_id
+    svc = UserService(user_repository=users, preferences_repository=prefs)
     result = await svc.update_preferences(owner, theme="dark")
     assert result.success is True and result.preferences.theme == "dark"
     assert prefs.contexts == [str(owner)]

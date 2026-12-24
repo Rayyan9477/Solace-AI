@@ -145,12 +145,29 @@ class CrisisAlertRepository(Protocol):
 
     async def due_risk_windows(self, *, now: datetime, window_seconds: int, limit: int = 50) -> list[RiskWindow]: ...
 
+    async def has_risk_window(self, user_id: UUID, *, started_at: datetime) -> bool:
+        """False when the window that started then was deleted, or replaced by a later one."""
+        ...
+
     async def mark_risk_sent(self, user_id: UUID, *, now: datetime, assessment_count: int | None = None) -> None:
         """Close the window. Pass the count that was reported: when more arrived meanwhile, the window stays pending."""
         ...
 
     async def mark_risk_failed_attempt(self, user_id: UUID, *, max_attempts: int) -> RiskWindow:
         """Count one failed attempt; the window is ``failed`` at ``max_attempts``. ``LookupError`` without a window."""
+        ...
+
+    async def delete_risk_window(self, user_id: UUID) -> int:
+        """Delete the user's window (D-24); return how many there were."""
+        ...
+
+    async def pseudonymize_user(self, user_id: UUID, *, pseudonym: UUID, now: datetime) -> int:
+        """Replace the user of all their episodes by ``pseudonym`` (D-24); return how many episodes changed.
+
+        It waits for a decision about the user that is in hand, and changes nothing else of an episode. The links of
+        these episodes go when they have expired, or when they are unused and the episode is no longer open. An open
+        episode keeps its valid ones: a clinician was just paged with them.
+        """
         ...
 
 
@@ -349,6 +366,11 @@ class PostgresCrisisAlertRepository:
                 now - timedelta(seconds=window_seconds), limit)
         return [RiskWindow(**dict(row)) for row in rows]
 
+    async def has_risk_window(self, user_id: UUID, *, started_at: datetime) -> bool:
+        async with self._pool.acquire() as conn:
+            return await conn.fetchval("SELECT EXISTS (SELECT 1 FROM risk_alert_windows WHERE user_id = $1 "
+                                       "AND window_started_at = $2)", user_id, started_at)
+
     async def mark_risk_sent(self, user_id: UUID, *, now: datetime, assessment_count: int | None = None) -> None:
         async with self._pool.acquire() as conn:
             await conn.execute("UPDATE risk_alert_windows SET status = 'sent', sent_at = $2 WHERE user_id = $1 "
@@ -364,6 +386,22 @@ class PostgresCrisisAlertRepository:
         if row is None:
             raise LookupError("no risk window for this user")
         return RiskWindow(**dict(row))
+
+    async def delete_risk_window(self, user_id: UUID) -> int:
+        async with self._pool.acquire() as conn:
+            deleted = await conn.execute("DELETE FROM risk_alert_windows WHERE user_id = $1", user_id)
+        return int(deleted.split()[-1])
+
+    async def pseudonymize_user(self, user_id: UUID, *, pseudonym: UUID, now: datetime) -> int:
+        async with self.transaction() as tx:
+            await self.lock_user(tx, user_id)
+            changed = await tx.fetch("UPDATE crisis_alerts SET user_id = $2, pseudonymized_at = $3 WHERE user_id = $1 "
+                                     "RETURNING alert_id, status", user_id, pseudonym, now)
+            await tx.execute("DELETE FROM crisis_alert_ack_tokens WHERE alert_id = ANY($1::uuid[]) "
+                             "AND (expires_at <= $3 OR (used_at IS NULL AND alert_id <> ALL($2::uuid[])))",
+                             [row["alert_id"] for row in changed],
+                             [row["alert_id"] for row in changed if row["status"] == "open"], now)
+        return len(changed)
 
 
 @dataclass
@@ -398,6 +436,7 @@ class InMemoryCrisisAlertRepository:
         self._episodes: dict[UUID, CrisisEpisode] = {}
         self._tokens: dict[str, _Token] = {}
         self._windows: dict[UUID, RiskWindow] = {}
+        self.pseudonymized_at: dict[UUID, datetime] = {}  # per episode (test inspection); not a field of the record
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[Any]:
@@ -541,6 +580,18 @@ class InMemoryCrisisAlertRepository:
     async def count_open(self) -> int:
         return sum(e.status == "open" for e in self._episodes.values())
 
+    async def pseudonymize_user(self, user_id: UUID, *, pseudonym: UUID, now: datetime) -> int:
+        async with self._lock:
+            changed = {e.alert_id: e for e in self._episodes.values() if e.user_id == user_id}
+            for alert_id, episode in changed.items():
+                self._episodes[alert_id] = replace(episode, user_id=pseudonym)
+                self.pseudonymized_at[alert_id] = now
+            self._tokens = {
+                token_hash: token for token_hash, token in self._tokens.items()
+                if (episode := changed.get(token.alert_id)) is None
+                or (token.expires_at > now and (token.used_at is not None or episode.status == "open"))}
+        return len(changed)
+
     # Risk windows: no method below yields, so each one is atomic without the lock.
     async def record_risk(self, *, user_id: UUID, level: str, categories: Sequence[str], now: datetime) -> RiskWindow:
         level_rank(level)
@@ -559,6 +610,10 @@ class InMemoryCrisisAlertRepository:
         found = [w for w in self._windows.values() if w.status == "pending" and w.window_started_at <= before]
         return [replace(w, categories=list(w.categories)) for w in sorted(found, key=lambda w: w.window_started_at)[:limit]]
 
+    async def has_risk_window(self, user_id: UUID, *, started_at: datetime) -> bool:
+        window = self._windows.get(user_id)
+        return window is not None and window.window_started_at == started_at
+
     async def mark_risk_sent(self, user_id: UUID, *, now: datetime, assessment_count: int | None = None) -> None:
         window = self._windows.get(user_id)
         if window is not None and window.status == "pending" and assessment_count in (None, window.assessment_count):
@@ -572,3 +627,6 @@ class InMemoryCrisisAlertRepository:
         failed = window.status == "pending" and attempts >= max_attempts
         self._windows[user_id] = window = replace(window, attempts=attempts, status="failed" if failed else window.status)
         return replace(window, categories=list(window.categories))
+
+    async def delete_risk_window(self, user_id: UUID) -> int:
+        return 0 if self._windows.pop(user_id, None) is None else 1

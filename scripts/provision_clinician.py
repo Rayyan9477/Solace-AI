@@ -20,7 +20,7 @@ import contextlib
 import re
 import sys
 from collections.abc import Awaitable, Callable, Sequence
-from typing import NoReturn
+from typing import Any, NoReturn
 from urllib.parse import urlencode
 from uuid import UUID
 
@@ -30,6 +30,8 @@ from solace_infrastructure.database import ConnectionPoolManager
 from solace_infrastructure.postgres import DatabaseConfigError
 from solace_infrastructure.runtime import ServiceRuntimeSpec, StartupDependencyError
 from solace_infrastructure.runtime.logging import configure_service_logging
+from solace_security import audit_runtime
+from solace_security.audit import AuditEventType, AuditOutcome
 from solace_security.phi_codec import PHIConfigError, get_phi_codec
 from solace_security.production_guards import (
     ProductionGuards,
@@ -55,7 +57,7 @@ ServiceFactory = Callable[[], Awaitable[tuple[UserService, Callable[[], Awaitabl
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_EXISTS = 0, 1, 2, 3
 SERVICE_NAME = "user-service"
 # Every secret this command reads. The guard compares only the names it is given with the public development values.
-_REQUIRED_SECRETS = ("POSTGRES_PASSWORD", "ENCRYPTION_MASTER_KEY", "ENCRYPTION_SEARCH_HASH_SALT")
+_REQUIRED_SECRETS = ("POSTGRES_PASSWORD", "ENCRYPTION_MASTER_KEY", "ENCRYPTION_SEARCH_HASH_SALT", "AUDIT_HMAC_KEY")
 _E164 = re.compile(r"\+[1-9][0-9]{7,14}")
 
 # What each flag accepts. argparse's own messages quote the rejected value, so they are never printed.
@@ -70,7 +72,8 @@ _HINTS = {
 }
 
 # Errors whose text names settings only, never their values.
-_SAFE_ERRORS = (DatabaseConfigError, PHIConfigError, ProductionSecurityError, StartupDependencyError)
+_SAFE_ERRORS = (DatabaseConfigError, PHIConfigError, ProductionSecurityError, StartupDependencyError,
+                audit_runtime.AuditConfigError)
 
 
 class ProvisionCliError(Exception):
@@ -153,6 +156,19 @@ def _left_behind(user_id: UUID | None) -> str:
     return f"account {user_id} may have been left behind without a link"
 
 
+async def _audit(event_type: AuditEventType, **fields: Any) -> bool:
+    """Write one audit row, which takes 5 s at most, and wait for it also when interrupted; False when it was."""
+    write = asyncio.ensure_future(audit_runtime.audit(
+        event_type, actor_id="provision_clinician_cli", actor_type="system", action="provision_clinician",
+        outcome=AuditOutcome.SUCCESS, **fields))
+    try:
+        await asyncio.shield(write)
+    except asyncio.CancelledError:
+        await asyncio.wait({write})
+        return False
+    return True
+
+
 async def provision(args: argparse.Namespace, service: UserService, *, frontend_url: str) -> tuple[UUID, str]:
     """Create the account; its id and one-time set-password URL.
 
@@ -179,18 +195,24 @@ async def provision(args: argparse.Namespace, service: UserService, *, frontend_
 
     url = f"{frontend_url.rstrip('/')}/set-password?{urlencode({'token': result.setup_token})}"
     created = (result.user_id, url)
+    uninterrupted = await _audit(
+        AuditEventType.ADMIN_CLINICIAN_PROVISIONED, resource_type="user_account", resource_id=str(result.user_id),
+        subject_user_id=str(result.user_id),
+        details={"role": args.role.value, "on_call": args.on_call, "backup": args.backup})
     if args.assign is not None:
+        assigned = False
         try:
             # The operator has no user id of their own; "system" is the role for work outside a request.
-            assigned = (await service.assign_patient(
+            assigned = uninterrupted and (await service.assign_patient(
                 result.user_id, args.assign, requesting_user_id=result.user_id, requesting_role="system")).success
         except (Exception, asyncio.CancelledError) as exc:  # interrupted or not, the link must still be printed
             logger.error("provision_assignment_failed", user_id=str(result.user_id), error_type=type(exc).__name__)
-            assigned = False
         if not assigned:
             raise ProvisionCliError(
                 EXIT_ERROR, "the account was created, but the patient was not assigned; use POST /api/v1/admin/assignments",
                 created=created)
+        await _audit(AuditEventType.ADMIN_ASSIGNMENT_CHANGED, resource_type="clinician",
+                     resource_id=str(result.user_id), subject_user_id=str(args.assign), details={"role": "clinician"})
     return created
 
 
@@ -201,8 +223,16 @@ async def default_service_factory() -> tuple[UserService, Callable[[], Awaitable
     ProductionGuards.assert_startup(environment, service_name=SERVICE_NAME, required_vars=_REQUIRED_SECRETS)
     # The account's PII is encrypted: a bad key stops the run here, before anything is written. The codec reads the
     # bare ENVIRONMENT itself, so it is strict when either environment is.
-    get_phi_codec(strict=is_strict_environment(environment))
-    await ConnectionPoolManager.get_pool("default")
+    strict = is_strict_environment(environment)
+    get_phi_codec(strict=strict)
+    pool = await ConnectionPoolManager.get_pool("default")
+    try:
+        await audit_runtime.configure_service_audit(SERVICE_NAME, pool, strict=strict)
+    except audit_runtime.AuditConfigError as exc:
+        if strict or is_strict_environment():
+            await ConnectionPoolManager.close_all_pools()
+            raise
+        logger.warning("provision_audit_not_configured", reason=str(exc))
     service = UserService(
         user_repository=PostgresUserRepository(),
         preferences_repository=PostgresUserPreferencesRepository(),

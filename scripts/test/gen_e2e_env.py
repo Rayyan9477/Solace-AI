@@ -14,16 +14,20 @@ Writes, for docker-compose.test.yml and the e2e_stack fixture (src/solace_testin
   - ``ALERTMANAGER_EMAIL_TO``, ``ALERTMANAGER_EMAIL_FROM`` and ``ALERTMANAGER_SMTP_SMARTHOST`` (mailpit), which
     docker-compose.observability.yml needs in both profiles, and in dev ``ALERTMANAGER_SMTP_REQUIRE_TLS=false``,
     because only the strict mailpit has TLS;
-  - a fresh value for every source the registry marks ``secret`` (``source``, or ``name`` when a row has no
-    source), by the format rules below, plus ``E2E_BASIC_AUTH_PASSWORD`` (the plaintext of ``BASIC_AUTH_HASH``,
-    for harness use) and ``REDIS_URL`` (derived from ``REDIS_PASSWORD``);
+  - in dev, a fresh value for every source the registry marks ``secret`` (``source``, or ``name`` when a row has no
+    source), by the format rules below; docker-compose.yml interpolates them into the files the containers read;
+  - in strict, ``<NAME>_FILE=/run/secrets/<NAME>`` instead of each of those values (IF-22): where the container finds
+    the secret. The strict compose files read no secret from an env file;
+  - ``E2E_BASIC_AUTH_PASSWORD``, the plaintext of ``BASIC_AUTH_HASH``, for harness use;
   - in strict, the registry ``example`` of every non-secret source that is required in strict and has no
     ``strict_default`` (for example ``DOMAIN``), so the strict render's ``${SOURCE:?...}`` checks pass.
 * ``DIR/secrets/``: ``e2e-ca.crt``, ``mailpit.crt`` and ``mailpit.key`` (a fresh CA and the certificate for host
   ``mailpit``; written in both profiles because the one overlay mounts the CA on every app service and mailpit's
   pair on mailpit in both, but only strict uses them) and, in strict, the IF-22 Postgres TLS files
   ``postgres-ca.crt``, ``server.crt`` and
-  ``server.key`` (SAN ``postgres``). Both sets come from ``python -m scripts.db.gen_certs`` (``--certs-cmd``
+  ``server.key`` (SAN ``postgres``), and one file per secret of the strict profile, named by its source, as
+  deploy/render_secrets.py writes them on a real host (WS-03.8). Every one of them is written, an unset one empty,
+  because compose cannot mount a file that does not exist. Both certificate sets come from ``python -m scripts.db.gen_certs`` (``--certs-cmd``
   replaces that command in tests: it is run as ``CMD --out D --san NAME`` and must write the three gen_certs
   file names into D).
 
@@ -35,14 +39,15 @@ Format rules (a registry secret without one stops the run with ``no format rule 
                USER_SERVICE_FIELD_ENCRYPTION_KEY, EMAIL_SMTP_USERNAME                    secrets.token_urlsafe(32)
     fernet     FERNET_TOKEN_KEY, FERNET_FIELD_KEY                                        32 random bytes, urlsafe b64
     bcrypt     BASIC_AUTH_HASH                                                           bcrypt of a fresh password
-    derived    REDIS_URL from REDIS_PASSWORD                                             redis://:<pw>@redis:6379/0
+    derived    every source whose registry row has a ``derive`` template                 the template, filled in
     literal    ENCRYPTION_KEY_ID="e2e-k1", ENCRYPTION_RETIRED_KEYS_JSON="{}"
     unset      LLM_ANTHROPIC_API_KEY, LLM_PORTKEY_API_KEY (D-04: no stack calls a real provider; the dev LLM is
                fake-llm as Bedrock, without a key, and the strict LLM is off),
                AUTH_PRIVATE_KEY_PEM (unused while AUTH_ALGORITHM=HS256; the W4 RS256 cut-over adds a rule),
-               SMS_AUTH_TOKEN (the overlay turns SMS off, so nothing reaches a provider)
+               SMS_AUTH_TOKEN (the overlay turns SMS off, so nothing reaches a provider),
+               AUDIT_HMAC_RETIRED_KEYS_JSON (no retired audit key in a fresh stack)
 
-EMAIL_SMTP_USERNAME and EMAIL_SMTP_PASSWORD are written in strict only: the client logs in when it has a username,
+EMAIL_SMTP_USERNAME and EMAIL_SMTP_PASSWORD get a value in strict only: the client logs in when it has a username,
 and only the strict mailpit offers AUTH (over STARTTLS, any credentials).
 
 DIR must be new, empty, or an earlier run: the generator writes ``DIR/.solace-e2e-run`` (RUN_MARKER) and refuses a
@@ -56,6 +61,8 @@ Access: DIR is restricted to the current user before anything is written into it
   - ``e2e-ca.crt``, ``mailpit.crt``, ``postgres-ca.crt`` and ``server.crt`` 0644 (public material). Compose file
     secrets are bind mounts that keep the host owner and mode, and their readers include non-root users: the app
     services and migrate run as appuser (uid 1000) and read the CAs;
+  - the secret files 0644 as well: uid 1000, grafana (472) and alertmanager (65534) read them, and the generating
+    user may not be able to give each one away. The 0700 directories keep every other user of the host out;
   - ``mailpit.key`` and ``server.key`` 0600. Their readers run as root: mailpit (the image sets no USER) and
     postgres, whose TLS wrapper copies the key, as root, to a postgres-owned 0600 file before stepping down. A
     rootless or user-namespaced Docker would need another arrangement.
@@ -84,6 +91,8 @@ from typing import Any, Final
 
 import yaml
 
+from deploy.env.registry import RegistryError, template_sources
+
 ROOT: Final = Path(__file__).resolve().parents[2]
 DEFAULT_REGISTRY: Final = ROOT / "deploy" / "env" / "env-contract.yaml"
 ENV_FILE: Final = "e2e.env"
@@ -99,6 +108,7 @@ POSTGRES_FILES: Final = ("postgres-ca.crt", "server.crt", "server.key")
 FILE_MODES: Final = {E2E_CA_FILE: 0o644, "mailpit.crt": 0o644, "postgres-ca.crt": 0o644, "server.crt": 0o644,
                      "mailpit.key": 0o600, "server.key": 0o600}
 PRIVATE_MODE: Final = 0o600
+SECRET_MODE: Final = 0o644
 
 HEX32: Final = frozenset({"ENCRYPTION_MASTER_KEY", "ENCRYPTION_SEARCH_HASH_SALT", "AUDIT_HMAC_KEY"})
 URLSAFE32: Final = frozenset({
@@ -108,9 +118,9 @@ URLSAFE32: Final = frozenset({
 })
 FERNET: Final = frozenset({"FERNET_TOKEN_KEY", "FERNET_FIELD_KEY"})
 BCRYPT: Final = frozenset({"BASIC_AUTH_HASH"})
-DERIVED: Final = {"REDIS_URL": ("REDIS_PASSWORD", "redis://:{}@redis:6379/0")}
 LITERALS: Final = {"ENCRYPTION_KEY_ID": "e2e-k1", "ENCRYPTION_RETIRED_KEYS_JSON": "{}"}
-UNSET: Final = frozenset({"LLM_ANTHROPIC_API_KEY", "LLM_PORTKEY_API_KEY", "AUTH_PRIVATE_KEY_PEM", "SMS_AUTH_TOKEN"})
+UNSET: Final = frozenset({"LLM_ANTHROPIC_API_KEY", "LLM_PORTKEY_API_KEY", "AUTH_PRIVATE_KEY_PEM", "SMS_AUTH_TOKEN",
+                          "AUDIT_HMAC_RETIRED_KEYS_JSON"})
 STRICT_ONLY: Final = frozenset({"EMAIL_SMTP_USERNAME", "EMAIL_SMTP_PASSWORD"})  # the dev mailpit offers no AUTH
 # Alert mails go to mailpit. ops-* is on its recipient allow-list (docker-compose.test.yml).
 ALERT_MAIL: Final = {"ALERTMANAGER_EMAIL_TO": "ops-alerts@test.invalid", "ALERTMANAGER_EMAIL_FROM": "alerts@test.invalid",
@@ -146,8 +156,6 @@ def rule_for(name: str) -> str | None:
         return "literal"
     if name in UNSET:
         return "unset"
-    if name in DERIVED:
-        return "derived"
     if name in URLSAFE32 or name.endswith("_PASSWORD"):
         return "urlsafe32"
     return None
@@ -165,9 +173,6 @@ def _generate(rule: str, name: str, values: dict[str, str]) -> str | None:
 
         password = values.setdefault(BASIC_AUTH_PASSWORD, secrets.token_urlsafe(24))
         return bcrypt.hashpw(password.encode("ascii"), bcrypt.gensalt(rounds=BCRYPT_ROUNDS)).decode("ascii")
-    if rule == "derived":
-        source, template = DERIVED[name]
-        return template.format(values.setdefault(source, secrets.token_urlsafe(32)))
     if rule == "literal":
         return LITERALS[name]
     return None  # unset
@@ -188,13 +193,30 @@ def _rows(path: Path) -> list[dict[str, Any]]:
     return [r for r in rows if not r.get("retired")]
 
 
-def _secret_sources(rows: list[dict[str, Any]]) -> list[str]:
-    """Every secret source, once, in registry order (a row without a source is its own source)."""
+def _secret_sources(rows: list[dict[str, Any]], profile: str | None = None) -> list[str]:
+    """Every secret source (of ``profile``, when given), once, in registry order (a row without a source is its own)."""
     seen: dict[str, None] = {}
     for row in rows:
-        if row.get("secret"):
+        if row.get("secret") and (profile is None or profile in row.get("profiles", PROFILES)):
             seen.setdefault(row.get("source") or row["name"], None)
     return list(seen)
+
+
+def _templates(rows: list[dict[str, Any]], sources: list[str]) -> dict[str, str]:
+    """``{source: derive template}``; a template may name only generated sources."""
+    out = {row.get("source") or row["name"]: str(row["derive"]) for row in rows if row.get("derive")}
+    problems = []
+    for source, template in out.items():
+        try:
+            needed = template_sources(source, template)
+        except RegistryError as exc:
+            problems.append(str(exc))
+            continue
+        problems += [f"{source} is derived from {name}, which has no value" for name in needed
+                     if name not in sources or name in out or rule_for(name) in (None, "unset")]
+    if problems:
+        raise _Exit(2, "\n".join(problems))
+    return out
 
 
 def _strict_operator_values(rows: list[dict[str, Any]], values: dict[str, str]) -> dict[str, str]:
@@ -346,7 +368,8 @@ def _run(args: argparse.Namespace) -> int:
     strict = args.profile == "strict"
     rows = _rows(args.registry)
     sources = _secret_sources(rows)
-    missing = [name for name in sources if rule_for(name) is None]
+    templates = _templates(rows, sources)
+    missing = [name for name in sources if name not in templates and rule_for(name) is None]
     if missing:
         raise _Exit(2, "\n".join(f"no format rule for {name} (add one to scripts/test/gen_e2e_env.py)"
                                  for name in missing))
@@ -392,14 +415,20 @@ def _run(args: argparse.Namespace) -> int:
     files = _write_certs(command, secrets_dir, strict=strict)
 
     for name in sources:
-        if name in values or (name in STRICT_ONLY and not strict):
+        if name in values or name in templates or (name in STRICT_ONLY and not strict):
             continue
         value = _generate(rule_for(name) or "unset", name, values)
         if value is not None:
             values[name] = value
-    if "REDIS_PASSWORD" in values:
-        values.setdefault("REDIS_URL", DERIVED["REDIS_URL"][1].format(values["REDIS_PASSWORD"]))
+    values.update({name: template.format(**values) for name, template in templates.items()})
     values.update(operator)
+    if strict:
+        for name in _secret_sources(rows, "strict"):
+            path = secrets_dir / name
+            path.write_text(values.pop(name, ""), encoding="utf-8")
+            _set_mode(path, SECRET_MODE)
+            values[f"{name}_FILE"] = f"{CONTAINER_SECRETS}/{name}"
+            files.append(name)
 
     _write_env(env_path, values)
     print(f"gen_e2e_env: wrote {ENV_FILE} ({len(values)} variables): {', '.join(sorted(values))}", flush=True)

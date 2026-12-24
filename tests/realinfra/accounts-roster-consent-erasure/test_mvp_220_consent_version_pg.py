@@ -58,7 +58,7 @@ async def test_mvp_220_an_over_long_version_is_refused_and_nothing_is_stored(us,
     svc = us.mod("domain.service").UserService(
         user_repository=repo.PostgresUserRepository(), preferences_repository=repo.PostgresUserPreferencesRepository(),
         consent_repository=repo.PostgresConsentRepository())
-    owner = await seed_user()
+    owner = await seed_user(role="user", status="active", locale="en-US")
     longest, too_long = "1." + "1" * 18, "1." + "1" * 19
     with acting_as_user(owner):
         refused = await svc.record_consent(owner, vo.ConsentType.CRISIS_CONTACT, True, too_long)

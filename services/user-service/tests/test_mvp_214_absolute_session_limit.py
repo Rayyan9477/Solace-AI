@@ -16,7 +16,7 @@ from identity_testkit import (
     claims,
     client_for,
     enable_google_oauth,
-    google_round_trip,
+    google_sign_in,
     login,
     seed_user,
 )
@@ -181,11 +181,12 @@ async def test_a_refresh_before_the_limit_gives_no_expiry_past_it(make_manager, 
 @pytest.mark.parametrize("how", ["password", "google"])
 async def test_the_tokens_of_a_sign_in_end_with_the_session(how):
     app, state = build_identity_app(session_manager=SessionManager(_config(session_max_age_days=2)))
-    await seed_user(state)
+    user = await seed_user(state)
+    await state.oauth_account_repository.link(user.user_id, "google", "g-1")
     enable_google_oauth(state, identity=GoogleIdentity(provider_user_id="g-1", email="alice@example.com",
                                                        email_verified=True))
     async with client_for(app) as c:
-        tokens = await login(c) if how == "password" else (await google_round_trip(c)).json()
+        tokens = await login(c) if how == "password" else (await google_sign_in(c)).json()
     session = state.session_manager._sessions[_sid(tokens)]
     assert claims(tokens["refresh_token"])["exp"] == int((session.created_at + timedelta(days=2)).timestamp())
 

@@ -18,14 +18,18 @@ sanitizer cannot recognise names or free text (WS-04.F1).
 
 ``redact_credentials`` first turns every value into JSON-native data: tuples and sets become
 lists, an exception linked to a validation error becomes its error type and validation errors,
-any other object becomes the text JSONRenderer would print for it, dict keys become strings
-and a PHI-shaped key becomes ``[key]``. Any string that quotes validation input (the event text
-included, for example asyncio's "Task exception was never retrieved" with the task's repr) is
-cut to its first line, or to a fixed text. So both scrubbers see everything that will be
-rendered. It runs in every environment. In strict environments the PHI sanitizer is mandatory
-and must pass a self-test; otherwise ``StartupDependencyError("logging", ...)`` is raised and
-nothing is reconfigured. Outside strict environments a missing sanitizer is left out and one
-warning says so.
+any other exception ``"<Type>: [REDACTED]"`` (its message can quote a patient), an id, a date, a
+Decimal or an Enum its plain text, any other object the text JSONRenderer would print for it,
+dict keys become strings and a PHI-shaped key becomes ``[key]``. Any string that quotes
+validation input (the event text included, for example asyncio's "Task exception was never
+retrieved" with the task's repr) is cut to its first line, or to a fixed text. So both scrubbers
+see everything that will be rendered. It runs in every environment.
+
+``phi_sanitizer_processor`` then applies the log policy per key: free text, the messages of
+exceptions in tracebacks and quoted database values leave the line (WS-09.13). In strict
+environments the PHI sanitizer is mandatory and must pass a self-test; otherwise
+``StartupDependencyError("logging", ...)`` is raised and nothing is reconfigured. Outside strict
+environments a missing sanitizer is left out and one warning says so.
 
 ``warnings.warn`` output is captured (``logging.captureWarnings``) and goes through the same
 chain on the ``py.warnings`` logger instead of raw text on stderr; a warning that quotes pydantic
@@ -40,7 +44,12 @@ import logging
 import re
 import sys
 import traceback
+from collections.abc import Callable
+from datetime import date, time
+from decimal import Decimal
+from enum import Enum
 from typing import Any
+from uuid import UUID
 
 import structlog
 from structlog.typing import EventDict, Processor
@@ -141,8 +150,13 @@ _MAX_VALIDATION_ERRORS = 50
 # with this. The patterns are set by configure_service_logging; without a sanitizer, none.
 _MASKED_KEY = "[key]"
 _phi_key_patterns: tuple[re.Pattern[str], ...] = ()
+# The sanitizer's blank_uuids, so that a UUID key is not read as PHI (WS-09.14).
+_blank_uuids: Callable[[str], str] = str
 # Values JSONRenderer serialises itself; anything else it would print with repr().
 _JSON_NATIVE = (str, int, float, dict, list, tuple, set, frozenset)
+# Containers nested deeper than this are not rendered, so a value that holds itself cannot make a
+# log call raise. The PHI sanitizer has the same limit (its MAX_DEPTH).
+_MAX_VALUE_DEPTH = 8
 
 _HANDLER_NAME = "solace-runtime-stdout"
 _DEFAULT_LEVEL = logging.INFO
@@ -528,7 +542,7 @@ def configure_service_logging(spec: ServiceRuntimeSpec) -> None:
             any environment, when the sanitizer is importable but its ``PHI_*`` settings are
             invalid (for example ``PHI_PARTIAL_MASK_VISIBLE=5``).
     """
-    global _phi_key_patterns
+    global _phi_key_patterns, _blank_uuids
     strict = _is_strict(spec)
     sanitizer, sanitizer_error = _load_phi_sanitizer(strict)
     level, level_known = _resolve_level(spec.log_level)
@@ -537,6 +551,7 @@ def configure_service_logging(spec: ServiceRuntimeSpec) -> None:
         scrubbers.append(sanitizer)
     # Dict keys are checked against the sanitizer's own patterns (none without a sanitizer).
     _phi_key_patterns = _load_phi_key_patterns() if sanitizer is not None else ()
+    _blank_uuids = _load_uuid_blanker() if sanitizer is not None else str
 
     renderer: Processor
     if spec.debug and not strict:
@@ -591,14 +606,16 @@ def redact_credentials(logger: Any, method_name: str, event_dict: EventDict) -> 
     """structlog processor: normalise every value to JSON-native data, then rewrite credentials.
 
     Normalising first means the PHI sanitizer that follows (which reads strings, dicts and
-    lists only) sees everything JSONRenderer will print (PHI-3): tuples, sets and frozensets
-    become lists; any other non-JSON value (bytes, an arbitrary object) becomes the text
-    JSONRenderer would print for it (``__structlog__()`` or ``repr``); dict keys become strings,
-    and a key that matches one of the PHI sanitizer's patterns becomes ``[key]``.
+    lists) sees everything JSONRenderer will print (PHI-3): tuples, sets and frozensets
+    become lists; a UUID, a date or time, a Decimal and an Enum become their plain text; bytes
+    become their length; any other non-JSON value becomes the text JSONRenderer would print for it
+    (``__structlog__()`` or ``repr``); dict keys become strings, and a key that matches one of the
+    PHI sanitizer's patterns becomes ``[key]``.
 
     Validation input never reaches a rendered string (WS-04.F1 fix rounds 1 and 2). An
     exception value that is, or is linked to, a validation error becomes ``{"error_type",
-    "validation_errors"}`` instead of its repr (any other exception keeps its repr). An error
+    "validation_errors"}`` instead of its repr, and any other exception ``"<Type>: [REDACTED]"``,
+    because a message can quote a patient or a database row (WS-09.13). An error
     dict of pydantic's or FastAPI's ``errors()`` (``type`` and ``loc`` plus ``input``, ``ctx``,
     ``url`` or ``msg``), at any depth, becomes ``{"type", "field"}`` with the field masked. A
     string that quotes validation input (``input_value=``, ``'input':``, ``"input":``, with the
@@ -612,7 +629,7 @@ def redact_credentials(logger: Any, method_name: str, event_dict: EventDict) -> 
     return _redact_mapping(event_dict)
 
 
-def _redact(value: Any) -> Any:
+def _redact(value: Any, depth: int = 0) -> Any:
     if isinstance(value, str):
         value = _withhold_validation_input(value)
         for pattern, replacement in _CREDENTIAL_PATTERNS:
@@ -620,12 +637,14 @@ def _redact(value: Any) -> Any:
         return value
     if value is None or isinstance(value, int | float):
         return value
+    if isinstance(value, dict | list | tuple | set | frozenset) and depth >= _MAX_VALUE_DEPTH:
+        return "[REDACTED:depth]"
     if isinstance(value, dict):
         if _is_validation_error_dict(value):
             return _reduced_error_dict(value)
-        return _redact_mapping(value)
+        return _redact_mapping(value, depth + 1)
     if isinstance(value, list | tuple | set | frozenset):
-        return [_redact(item) for item in value]
+        return [_redact(item, depth + 1) for item in value]
     if isinstance(value, BaseException):
         validation = _find_validation_error(value)
         if validation is not None:
@@ -633,7 +652,10 @@ def _redact(value: Any) -> Any:
                 "error_type": type(value).__name__,
                 "validation_errors": _validation_error_fields(validation),
             }
-    return _redact(_renderable(value))
+        return f"{type(value).__name__}: [REDACTED]"
+    if isinstance(value, bytes | bytearray):
+        return f"[REDACTED:bytes len={len(value)}]"
+    return _redact(_renderable(value), depth)
 
 
 def _is_validation_error_dict(value: dict[Any, Any]) -> bool:
@@ -651,16 +673,19 @@ def _reduced_error_dict(error: dict[Any, Any]) -> dict[str, Any]:
     return {"type": _redact(str(error.get("type", ""))), "field": _masked_field_path(error)}
 
 
-def _redact_mapping(mapping: Any) -> dict[str, Any]:
+def _redact_mapping(mapping: Any, depth: int = 0) -> dict[str, Any]:
     result: dict[str, Any] = {}
+    # Per name, where to go on counting: from 2 for every key, a large mapping takes seconds.
+    next_suffix: dict[str, int] = {}
     for key, item in mapping.items():
         name = _safe_key(key)
         if name in result:  # two keys that render alike (1 and "1", or two masked keys)
-            suffix = 2
+            suffix = next_suffix.get(name, 2)
             while f"{name}#{suffix}" in result:
                 suffix += 1
+            next_suffix[name] = suffix + 1
             name = f"{name}#{suffix}"
-        result[name] = _redact(item)
+        result[name] = _redact(item, depth)
     return result
 
 
@@ -674,13 +699,23 @@ def _safe_key(key: Any) -> str:
         rendered = _renderable(key)
         text = rendered if isinstance(rendered, str) else repr(rendered)
     text = _redact(text)
-    if any(pattern.search(text) for pattern in _phi_key_patterns):
+    searched = _blank_uuids(text)
+    if any(pattern.search(searched) for pattern in _phi_key_patterns):
         return _MASKED_KEY
     return text
 
 
 def _renderable(value: Any) -> Any:
-    """What JSONRenderer prints for a value it cannot serialise: ``__structlog__()``, else repr."""
+    """A value JSONRenderer cannot serialise: its plain text, ``__structlog__()``, else repr.
+
+    The repr of an id or a date (``UUID('...')``) reads like quoted text to the PHI sanitizer.
+    """
+    if isinstance(value, Enum):
+        return value.value if isinstance(value.value, str | int | float) else value.name
+    if isinstance(value, date | time):
+        return value.isoformat()
+    if isinstance(value, UUID | Decimal):
+        return str(value)
     method = getattr(type(value), "__structlog__", None)
     if method is not None:
         with contextlib.suppress(Exception):
@@ -701,6 +736,15 @@ def _load_phi_key_patterns() -> tuple[re.Pattern[str], ...]:
     except ImportError:
         return ()
     return tuple(re.compile(p.pattern, re.IGNORECASE) for p in DEFAULT_PATTERNS)
+
+
+def _load_uuid_blanker() -> Callable[[str], str]:
+    """The PHI log sanitizer's ``blank_uuids``; without the sanitizer, the text as it is."""
+    try:
+        from solace_security.phi_protection import blank_uuids
+    except ImportError:
+        return str
+    return blank_uuids
 
 
 def _is_strict(spec: ServiceRuntimeSpec) -> bool:

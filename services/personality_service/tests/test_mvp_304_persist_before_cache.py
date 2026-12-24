@@ -10,7 +10,10 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from services.personality_service.src.api import router
-from services.personality_service.src.domain.errors import ProfilePersistenceError
+from services.personality_service.src.domain.errors import (
+    ProfileErasedError,
+    ProfilePersistenceError,
+)
 from services.personality_service.src.domain.service import (
     PersonalityOrchestrator,
     PersonalityServiceSettings,
@@ -303,7 +306,7 @@ async def test_mvp_304_no_lock_stays_behind_when_no_call_uses_it() -> None:
     await orch.delete_user_data(user_id)
     repo.failures = 1
     with pytest.raises(ProfilePersistenceError):
-        await _update(orch, user_id)
+        await _update(orch, uuid4())
     assert len(orch._profile_store._locks) == 0
 
 
@@ -352,8 +355,9 @@ async def test_mvp_304_a_write_does_not_bring_back_history_that_another_process_
     await _update(one, user_id)
     await _update(one, user_id)
     await two.delete_user_data(user_id)
-    await _update(one, user_id)
-    assert await _stored_count(repo, user_id) == 1
+    with pytest.raises(ProfileErasedError):  # not even a fresh profile (MVP-172)
+        await _update(one, user_id)
+    assert await _stored_count(repo, user_id) is None
 
 
 async def test_mvp_304_style_completes_a_copy_of_the_cached_profile() -> None:

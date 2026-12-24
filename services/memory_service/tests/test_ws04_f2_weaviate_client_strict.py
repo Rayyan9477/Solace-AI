@@ -4,11 +4,13 @@ ENVIRONMENT with 'production' alone. The refusal reaches the boot through Memory
 from __future__ import annotations
 
 import sys
+from uuid import uuid4
 
 import pytest
 
 from services.memory_service.src.domain.service import MemoryService
 from services.memory_service.src.infrastructure.weaviate_repo import WeaviateRepository, WeaviateSettings
+from solace_infrastructure.gdpr import ErasureIncomplete
 
 
 def _repo(monkeypatch, *, bare: str, own: str | None) -> WeaviateRepository:
@@ -47,6 +49,10 @@ class _FailingRepo:
 
     async def initialize(self) -> None:
         raise RuntimeError("weaviate unusable")
+
+    async def delete_user_data(self, user_id) -> int:
+        await self.initialize()
+        return 0
 
 
 def _env(monkeypatch, *, bare: str, own: str | None) -> None:
@@ -87,4 +93,7 @@ async def test_a_weaviate_error_degrades_to_keyword_search_outside_strict(monkey
     service = MemoryService(weaviate_repo=_FailingRepo())
     await service.initialize()
     assert service._initialized is True
-    assert service._weaviate_repo is None
+    assert service._weaviate_repo is not None  # it may hold vectors of an earlier run (WS-17.11)
+    with pytest.raises(ErasureIncomplete) as exc_info:
+        await service.delete_user_data(uuid4())
+    assert set(exc_info.value.failed) == {"memory_weaviate"}

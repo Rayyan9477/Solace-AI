@@ -34,7 +34,7 @@ def test_internal_paths_are_blocked_and_no_access_log():
 def test_caddy_runs_in_both_profiles_with_minimal_env(render):
     dev, strict = render("dev"), render("strict")
     assert "caddy" in dev.services and all(p["host_ip"] == "127.0.0.1" for p in dev.services["caddy"]["ports"])
-    assert set(strict.services["caddy"]["environment"]) <= {"DOMAIN", "CADDY_ADMIN_EMAIL", "BASIC_AUTH_HASH", "CADDY_API_SITE", "CADDY_AUTH_SITE"}
+    assert set(strict.services["caddy"]["environment"]) <= {"DOMAIN", "CADDY_ADMIN_EMAIL", "BASIC_AUTH_HASH_FILE", "CADDY_API_SITE", "CADDY_AUTH_SITE"}
     assert strict.services["caddy"]["environment"]["CADDY_API_SITE"] == f"api.{strict.env['DOMAIN']}"
 
 @pytest.mark.integration
@@ -112,7 +112,7 @@ def test_dev_edge_listens_on_loopback_8088_with_http_sites(render):
 
 def test_dev_basic_auth_hash_is_a_real_bcrypt_hash_intact_through_compose(render, registry):
     import bcrypt
-    value = render("dev").services["caddy"]["environment"]["BASIC_AUTH_HASH"]
+    value = render("dev").container_env("caddy")["BASIC_AUTH_HASH"]
     row = next(v for v in registry if v.name == "BASIC_AUTH_HASH")
     assert value == row.dev_default and re.fullmatch(r"\$2[aby]\$\d\d\$[./A-Za-z0-9]{53}", value)
     # the hash of a discarded random password: no guessable dev password opens the dashboards
@@ -136,6 +136,9 @@ def test_strict_site_addresses_ignore_an_env_override(render):
 @pytest.mark.parametrize("source", ["DOMAIN", "BASIC_AUTH_HASH", "CADDY_ADMIN_EMAIL"])
 def test_strict_render_requires_edge_sources(render, source):
     from deploy.env.compose_render import ComposeRenderError
+    if source == "BASIC_AUTH_HASH":   # a file (MVP-349): nothing stands in for an absent one
+        assert render("strict", drop=[source]).missing_secret_files() == [source]
+        return
     with pytest.raises(ComposeRenderError, match=source):
         render("strict", drop=[source])
 

@@ -5,8 +5,9 @@ from tests.deploy.conftest import REPO
 HASH = "$2a$14$Zkx19XLiW6VYouLHR5NmfOFU0z2GTNmpkT/5qqR7hx4IjWJPDhjvG"
 
 def test_single_quoted_hash_reaches_caddy_intact(render):
-    r = render("strict", overrides={"BASIC_AUTH_HASH": HASH})
-    assert r.services["caddy"]["environment"]["BASIC_AUTH_HASH"] == HASH
+    for profile in ("dev", "strict"):   # dev: from the env file, single-quoted; strict: the file's content, as it is
+        r = render(profile, overrides={"BASIC_AUTH_HASH": HASH})
+        assert r.container_env("caddy")["BASIC_AUTH_HASH"] == HASH, profile
 
 def test_env_example_single_quotes_the_hash():
     line = next(l for l in (REPO / ".env.example").read_text(encoding="utf-8").splitlines() if l.startswith("BASIC_AUTH_HASH="))
@@ -24,10 +25,9 @@ def test_registry_marks_the_hash_bcrypt_secret_in_both_profiles(registry):
 
 def test_dev_file_escapes_every_dollar_of_the_default_hash():
     # an unescaped $2a in the base file would be interpolated away (MVP-117)
-    line = next((text for text in (REPO / "docker-compose.yml").read_text(encoding="utf-8").splitlines()
-                 if text.strip().startswith("BASIC_AUTH_HASH:")), "")
-    assert line, "docker-compose.yml sets no BASIC_AUTH_HASH"
-    default = re.search(r"\$\{BASIC_AUTH_HASH:-(.*)\}", line).group(1)
+    import yaml
+    configs = yaml.safe_load((REPO / "docker-compose.yml").read_text(encoding="utf-8"))["configs"]
+    default = re.fullmatch(r"\$\{BASIC_AUTH_HASH:-(.*)\}\n", configs["BASIC_AUTH_HASH"]["content"]).group(1)
     assert default.startswith("$$2") and default.count("$$") == 3 and "$" not in default.replace("$$", "")
 
 def test_runbook_explains_why_the_hash_is_single_quoted():
@@ -35,3 +35,9 @@ def test_runbook_explains_why_the_hash_is_single_quoted():
     line = next(row for row in text.splitlines() if row.startswith("BASIC_AUTH_HASH="))
     assert line.startswith("BASIC_AUTH_HASH='") and line.rstrip().endswith("'")
     assert "single quote" in text.lower() or "single-quote" in text.lower()
+
+
+def test_caddyfile_header_names_the_hash_file():
+    header = (REPO / "Caddyfile").read_text(encoding="utf-8").split("\n{", 1)[0]
+    text = " ".join(header.replace("#", " ").split())
+    assert "loaded from /run/secrets/BASIC_AUTH_HASH" in text and "only in a dev .env" in text

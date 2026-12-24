@@ -2,16 +2,19 @@ import contextlib, json, os, secrets, shutil, socket, subprocess, sys, tempfile,
 from dataclasses import dataclass
 from pathlib import Path
 import pytest
+import yaml
 
 # portkey-ai (runtime lock) installs a top-level ``tests`` package into site-packages, which
 # shadows this repository's ``tests`` namespace package; register this conftest under its repo
 # module path so test modules can ``from tests.deploy.conftest import REPO``.
 sys.modules.setdefault("tests.deploy.conftest", sys.modules[__name__])
-from deploy.env.registry import load_registry, synthetic_values, write_synthetic_env
-from deploy.env.compose_render import PASSTHROUGH_ENV, format_env_file, render_compose_config
+from deploy.env.registry import load_registry, secret_values_for_render, synthetic_values, write_synthetic_env
+from deploy.env.compose_render import (PASSTHROUGH_ENV, container_environment, format_env_file, render_compose_config,
+                                       secret_mounts)
 
 REPO = Path(__file__).resolve().parents[2]
 PROFILES = {"dev": ["docker-compose.yml"], "strict": ["docker-compose.yml", "docker-compose.prod.yml"]}
+DEV_SECRETS_FILE = "docker-compose.secrets.yml"   # dev on generated files instead of the dev-only defaults
 # interpolation names the pre-change files still use, so the RED run renders today's compose (removed in WS-03.15)
 LEGACY_RENDER_SOURCES = ("JWT_SECRET_KEY", "FIELD_ENCRYPTION_KEY")
 _HERE = Path(__file__).resolve().parent
@@ -38,10 +41,19 @@ def pytest_runtest_setup(item):
 @dataclass
 class Rendered:
     config: dict
-    env: dict
+    env: dict            # what the caller supplied: the env file plus the values of the secret files
+    secret_files: dict   # {source: value} of the files in the rendered SOLACE_SECRETS_DIR ({} in plain dev)
     @property
     def services(self) -> dict:
         return self.config["services"]
+    def secret_mounts(self, service) -> dict:
+        return secret_mounts(self.config, service)
+    def missing_secret_files(self) -> list:
+        """The secrets whose file does not exist: compose cannot start a container that mounts one (bind source
+        path does not exist; test_mvp_349_dev_secrets.py::test_a_missing_secret_file_stops_compose)."""
+        return sorted(n for n, d in self.config["configs"].items() if "file" in d and not Path(d["file"]).is_file())
+    def container_env(self, service) -> dict:
+        return container_environment(self.config, service)
     def __repr__(self) -> str:  # keep generated values out of assertion reports
         return f"Rendered(services={sorted(self.config.get('services', {}))})"
 
@@ -52,18 +64,49 @@ def registry():
 @pytest.fixture(scope="session")
 def render(registry, tmp_path_factory):
     cache, base = {}, {}
-    def _render(profile, *, environment="production", overrides=None, drop=(), fragments=(), profiles=()):
-        key = (profile, environment, tuple(sorted((overrides or {}).items())), tuple(drop), tuple(fragments), tuple(profiles))
+    def _render(profile, *, environment="production", overrides=None, drop=(), fragments=(), profiles=(), env_only=None):
+        """``overrides`` of a secret go into its file wherever the stack reads files; ``env_only`` always into the env file."""
+        key = (profile, environment, tuple(sorted((overrides or {}).items())), tuple(drop), tuple(fragments), tuple(profiles),
+               tuple(sorted((env_only or {}).items())))
         if key not in cache:
             env = dict(base.setdefault((profile, environment), synthetic_values(
                 registry, profile=profile, environment=environment, extra_sources=LEGACY_RENDER_SOURCES)))
             env.update(overrides or {})
             for k in drop:
                 env.pop(k, None)
+            files = {}
+            if profile == "strict" or DEV_SECRETS_FILE in fragments:
+                files = {k: v for k, v in secret_values_for_render(registry, profile, values=env).items() if k not in drop or not v}
+            env_file = {k: v for k, v in env.items() if k not in files} | (env_only or {})
             workdir = Path(tempfile.mkdtemp(dir=tmp_path_factory.getbasetemp()))
-            cache[key] = Rendered(render_compose_config(PROFILES[profile] + list(fragments), env, profiles=profiles, workdir=workdir), env)
+            config = render_compose_config(PROFILES[profile] + [f for f in fragments if f == DEV_SECRETS_FILE]
+                                           + [f for f in fragments if f != DEV_SECRETS_FILE], env_file, profiles=profiles,
+                                           workdir=workdir, secret_files=None if "SOLACE_SECRETS_DIR" in {*drop, *(overrides or {})} else files)
+            cache[key] = Rendered(config, env | files, files)
         return cache[key]
     return _render
+
+# --- cfn_template: the staging CloudFormation template as plain data (WS-03.20) ---------------------
+
+class _CfnLoader(yaml.SafeLoader):
+    """SafeLoader that turns CloudFormation short tags into their long form; the shared SafeLoader stays untouched."""
+
+def _cfn_tag(loader, suffix, node):
+    if isinstance(node, yaml.ScalarNode):
+        value = loader.construct_scalar(node)
+    elif isinstance(node, yaml.SequenceNode):
+        value = loader.construct_sequence(node, deep=True)
+    else:
+        value = loader.construct_mapping(node, deep=True)
+    return {suffix if suffix in ("Ref", "Condition") else f"Fn::{suffix}": value}
+
+_CfnLoader.add_multi_constructor("!", _cfn_tag)
+
+@pytest.fixture(scope="session")
+def cfn_template() -> dict:
+    """``infrastructure/aws-staging/solace-staging.yaml``: ``!Ref X`` is ``{"Ref": "X"}``, ``!Tag v`` is ``{"Fn::Tag": v}``."""
+    text = (REPO / "infrastructure/aws-staging/solace-staging.yaml").read_text(encoding="utf-8")
+    return yaml.load(text, Loader=_CfnLoader)  # noqa: S506  a SafeLoader subclass
 
 # --- compose_project: one throwaway dev-profile stack per test (real infra, WS-03.2) ---------------
 
@@ -111,8 +154,9 @@ class ComposeProject:
     drives the same project, so it reuses that project's volumes.
     """
 
-    def __init__(self, name: str, env_file: Path, files=None):
+    def __init__(self, name: str, env_file: Path, files=None, secrets_dir=None):
         self.name, self.env_file = name, Path(env_file)
+        self.secrets_dir = secrets_dir   # the generated files this project mounts; None: the dev defaults
         self.files = list(files or PROFILES["dev"])
         self._docker = shutil.which("docker")
         # compose profiles brought up so far; down() must name them, or it leaves those services behind
@@ -238,6 +282,25 @@ class ComposeProject:
                               text=True, encoding="utf-8", errors="replace", timeout=60, check=False)
         return proc.stdout.split()
 
+    def inspect_env(self, service: str) -> str:
+        """The configured environment of the service's container, as ``docker inspect`` shows it (JSON text)."""
+        ids = self._labelled(["ps", "-a"], f"label=com.docker.compose.service={service}")
+        proc = subprocess.run([self._docker or "docker", "inspect", "--format", "{{json .Config.Env}}", *ids],  # noqa: S603
+                              env=_scrubbed_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=60, check=False)
+        return self._check(f"docker inspect {service}", proc).stdout
+
+    def secret(self, source: str) -> str:
+        """The value of one secret of this project: its generated file, or the dev default without a directory."""
+        if self.secrets_dir is not None:
+            return (self.secrets_dir / source).read_text(encoding="utf-8")
+        return next(v.dev_default or "" for v in load_registry() if v.secret and v.source == source)
+
+    def secret_values(self) -> list:
+        """Every secret value of this project long enough to search for (never print them)."""
+        names = {v.source for v in load_registry() if v.secret and v.source and "dev" in v.profiles and not v.retired}
+        return [value for value in map(self.secret, sorted(names)) if len(value) >= 8]
+
     def leftovers(self) -> dict:
         """The containers, volumes and networks still labelled with this project (names only)."""
         found = {kind: self._labelled(listing) for kind, listing in
@@ -258,14 +321,34 @@ class ComposeProject:
             raise ComposeProjectError(f"docker compose down left {sorted(left) or 'an error'} "
                                       f"(exit {proc.returncode}):\n{_tail(proc.stderr)}")
 
+def _dev_env_file(tmp_path, **settings) -> Path:
+    env_file = tmp_path / "compose.env"
+    if os.environ.get("SOLACE_IMAGE_TAG"):   # a lane that builds under its own tag, as the e2e harness allows
+        settings["SOLACE_IMAGE_TAG"] = os.environ["SOLACE_IMAGE_TAG"]
+    write_synthetic_env(env_file, profile="dev", environment="development")
+    with env_file.open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(format_env_file({name: str(_free_port()) for name in HOST_PORT_SOURCES} | settings))
+    return env_file
+
 @pytest.fixture
 def compose_project(tmp_path):
     """A fresh ``solace-deploytest-<8 hex>`` project on the dev profile; torn down with its volumes."""
-    env_file = tmp_path / "compose.env"
-    write_synthetic_env(env_file, profile="dev", environment="development")
-    with env_file.open("a", encoding="utf-8", newline="\n") as handle:
-        handle.write(format_env_file({name: str(_free_port()) for name in HOST_PORT_SOURCES}))
-    project = ComposeProject(f"solace-deploytest-{secrets.token_hex(4)}", env_file)
+    project = ComposeProject(f"solace-deploytest-{secrets.token_hex(4)}", _dev_env_file(tmp_path))
+    try:
+        yield project
+    finally:
+        project.down()
+
+@pytest.fixture
+def generated_project(tmp_path):
+    """As ``compose_project``, on secrets from ``deploy.env.generate_dev_env`` (docker-compose.secrets.yml)."""
+    from deploy.env.generate_dev_env import generate
+    secrets_dir = tmp_path / "secrets"
+    generate(secrets_dir, with_tls=False)
+    gid = next(p.stat().st_gid for p in secrets_dir.iterdir() if p.name == "REDIS_PASSWORD")
+    env_file = _dev_env_file(tmp_path, SOLACE_SECRETS_DIR=secrets_dir.as_posix(), SOLACE_SECRETS_GID=str(gid))
+    project = ComposeProject(f"solace-deploytest-{secrets.token_hex(4)}", env_file,
+                             files=[*PROFILES["dev"], DEV_SECRETS_FILE], secrets_dir=secrets_dir)
     try:
         yield project
     finally:
@@ -298,20 +381,55 @@ def caddy_adapt():
         return json.loads(proc.stdout)
     return _adapt
 
-def strict_env_file(path: Path) -> dict:
-    """Write a synthetic strict (production) env file for a ComposeProject over PROFILES["strict"].
+# --- sops_tools: the pinned sops and age in the solace/sops-tools image (real infra, WS-03.8) --------
 
-    Returns the values so a test can compare them in-process; they are written, never printed.
-    SOLACE_SECRETS_DIR points at an empty directory next to the file: only services that mount a
-    file secret need its files.
+SOPS_TOOLS_IMAGE = "solace/sops-tools:test"
+
+@pytest.fixture(scope="session")
+def _sops_tools_image():
+    docker = shutil.which("docker") or "docker"
+    # S603: docker argv lists (no shell) built from the test code's own arguments
+    build = subprocess.run([docker, "build", "-f", "deploy/sops/Dockerfile", "-t", SOPS_TOOLS_IMAGE, "."], cwd=REPO,  # noqa: S603
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=COMPOSE_TIMEOUT_SECONDS, check=False)
+    if build.returncode != 0:
+        raise RuntimeError(f"building {SOPS_TOOLS_IMAGE} failed (exit {build.returncode}):\n{_tail(build.stderr)}")
+    yield SOPS_TOOLS_IMAGE
+    subprocess.run([docker, "rmi", SOPS_TOOLS_IMAGE], capture_output=True, timeout=120, check=False)  # noqa: S603
+
+@pytest.fixture
+def sops_tools(_sops_tools_image):
+    """``sops_tools(script, *, work) -> CompletedProcess``: ``sh -c script`` in the tools image, as root and without a
+    network. The repo is read-only at /src (working directory and PYTHONPATH), ``work`` is /work, and /run/secrets is a
+    tmpfs, as on a strict host. Keep every key and value synthetic and under ``work``.
     """
-    from deploy.env.registry import load_registry
+    docker = shutil.which("docker") or "docker"
+
+    def _run(script: str, *, work: Path) -> subprocess.CompletedProcess:
+        cmd = [docker, "run", "--rm", "--network", "none", "--user", "0", "-v", f"{REPO.as_posix()}:/src:ro", "-w", "/src",
+               "-e", "PYTHONPATH=/src", "-v", f"{Path(work).as_posix()}:/work", "--tmpfs", "/run/secrets:rw,mode=0700",
+               _sops_tools_image, "sh", "-c", script]
+        return subprocess.run(cmd, env=_scrubbed_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True,  # noqa: S603
+                              encoding="utf-8", errors="replace", timeout=300, check=False)
+    return _run
+
+def strict_env_file(path: Path) -> dict:
+    """Write a synthetic strict (production) env file for a ComposeProject over PROFILES["strict"], and its secrets
+    directory next to it (one file per secret; no TLS files, which only database clients and postgres mount).
+
+    Returns every value, of the settings and of the files, so a test can compare them in-process; they are written,
+    never printed. The files are 0644 inside a private directory, so that every container user can read its own.
+    """
+    registry = load_registry()
+    settings = synthetic_values(registry, profile="strict", environment="production", extra_sources=LEGACY_RENDER_SOURCES)
+    files = secret_values_for_render(registry, "strict", values=settings)
     secrets_dir = Path(path).parent / "secrets"
-    secrets_dir.mkdir(parents=True, exist_ok=True)
-    values = synthetic_values(load_registry(), profile="strict", environment="production",
-                              extra_sources=LEGACY_RENDER_SOURCES)
-    values["SOLACE_SECRETS_DIR"] = secrets_dir.as_posix()
+    secrets_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for name, value in files.items():
+        (secrets_dir / name).write_text(value, encoding="utf-8")
+        (secrets_dir / name).chmod(0o644)
+    settings["SOLACE_SECRETS_DIR"] = secrets_dir.as_posix()
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write(format_env_file(values))
-    return values
+        handle.write(format_env_file({k: v for k, v in settings.items() if k not in files}))
+    return settings | files

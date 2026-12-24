@@ -12,12 +12,12 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import secrets
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode, urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 import structlog
@@ -25,24 +25,33 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from solace_common.request_context import acting_as_user
+from solace_events.errors import NonRetryableEventError
+from solace_events.schemas import (
+    BaseEvent,
+    ConsentChangedKafkaEvent,
+    EventMetadata,
+    UserDeletedKafkaEvent,
+    UserErasureCompletedKafkaEvent,
+)
 from solace_infrastructure.runtime import is_strict_environment
+from solace_security import audit_runtime
+from solace_security.audit import AuditEventType, AuditOutcome
 from solace_security.phi_codec import PHIConfigError, PHIDecryptError
+from solace_security.service_auth import service_auth_headers
 
+from .consent import ConsentPolicySettings, ConsentStatus, evaluate_consent_status
 from .entities import User, UserPreferences
+from .erasure import EXPECTED_ERASURE_SERVICES, ErasureStatus, build_user_data_erasure, repeat_due_erasures
 from .value_objects import AccountStatus, CareTeam, ClinicianContact, ConsentRecord, ConsentType, UserRole
 
-try:
-    from solace_security.service_auth import ServiceTokenManager, ServiceIdentity, service_auth_headers
-    _SERVICE_AUTH_AVAILABLE = True
-except ImportError:
-    _SERVICE_AUTH_AVAILABLE = False
-
 if TYPE_CHECKING:
+    from solace_events.service_plane import ServiceEventPlane
     from solace_infrastructure.gdpr.erasure import UserDataErasure
 
     from ..infrastructure.repository import (
         AccountTokenRepository,
         ConsentRepository,
+        ErasureRequestRepository,
         UserPreferencesRepository,
         UserRepository,
     )
@@ -63,6 +72,7 @@ PROVISIONING_FAILED = "The account could not be created"
 ACCOUNT_SETUP_FAILED = "Account setup failed"
 PREFERENCES_UPDATE_FAILED = "Preferences update failed"
 CONSENT_RECORD_FAILED = "Consent could not be recorded"
+CONSENT_VERSION_MISMATCH = "This is not the current version of the document"
 ON_CALL_UPDATE_FAILED = "On-call update failed"
 CLINICIAN_NOT_ACTIVE = "The clinician's account is not active"
 
@@ -73,6 +83,9 @@ ACCOUNT_SETUP_TTL = timedelta(hours=72)
 # The crisis pager gives up on a care-team lookup after 3 s. A consent read that stalls gets this share of it,
 # so the clinicians, already read by then, still arrive.
 CONSENT_READ_TIMEOUT_SECONDS = 1.0
+
+# Why an account was erased, as it is stored, published and logged. The user's own words never are.
+ERASURE_REASONS = frozenset({"user_request", "admin_request"})
 
 
 def _is_reachable_host(url: str) -> bool:
@@ -104,10 +117,6 @@ def _is_encrypted_or_unroutable(url: str) -> bool:
 class ServiceIntegrationSettings(BaseSettings):
     """Configuration for inter-service communication."""
 
-    therapy_service_url: str = Field(
-        default="http://localhost:8004",
-        description="URL of the Therapy Service for progress data",
-    )
     notification_service_url: str = Field(
         default="http://notification-service:8003",
         validation_alias="SERVICE_NOTIFICATION_SERVICE_URL",
@@ -194,10 +203,11 @@ class UpdateUserResult:
 
 @dataclass
 class DeleteUserResult:
-    """Result of user deletion operation."""
+    """Result of user deletion operation. ``erasure_request_id`` names the erasure in the other services."""
     success: bool = False
     error: str | None = None
     error_code: str | None = None
+    erasure_request_id: UUID | None = None
 
 
 @dataclass
@@ -232,19 +242,7 @@ class ConsentResult:
     consent: ConsentRecord | None = None
     error: str | None = None
     error_code: str | None = None
-
-
-@dataclass
-class UserProgress:
-    """User progress summary."""
-    user_id: UUID
-    total_sessions: int = 0
-    completed_assessments: int = 0
-    streak_days: int = 0
-    total_minutes: int = 0
-    last_session: datetime | None = None
-    mood_trend: str = "stable"
-    engagement_score: float = 0.0
+    current_version: str | None = None  # of the document, when the grant was for another one
 
 
 # --- Domain Service ---
@@ -281,6 +279,12 @@ class UserService:
         verification_token_expiry_hours: int = 24,
         account_token_repository: AccountTokenRepository | None = None,
         http_client_factory: Callable[[], httpx.AsyncClient] | None = None,
+        erasure_request_repository: ErasureRequestRepository | None = None,
+        event_plane: ServiceEventPlane | None = None,
+        erase_events: Callable[[UUID], Awaitable[int]] | None = None,
+        oauth_account_repository: Any = None,
+        strict: bool = False,
+        consent_policy: ConsentPolicySettings | None = None,
     ) -> None:
         """
         Initialize user service.
@@ -297,6 +301,13 @@ class UserService:
             verification_token_expiry_hours: Email verification token expiry
             account_token_repository: One-time tokens; without it no verification link can be issued
             http_client_factory: Builds the client that sends verification emails
+            erasure_request_repository: Erasure requests and what each service reported (MVP-029)
+            event_plane: Publishes ``user.deleted`` in the transaction of the erasure request, and
+                ``user.consent_changed``
+            erase_events: Deletes this service's event rows about a user
+            oauth_account_repository: The links to external accounts, erased with the user
+            strict: Refuse an erasure that the other services would not hear of
+            consent_policy: The document version that the required consents must have
         """
         self._user_repo = user_repository
         self._prefs_repo = preferences_repository
@@ -309,17 +320,15 @@ class UserService:
         self._verification_token_expiry_hours = verification_token_expiry_hours
         self._account_tokens = account_token_repository
         self._http_client_factory = http_client_factory
+        self._erasure_requests = erasure_request_repository
+        self._event_plane = event_plane
+        self._erase_events = erase_events
+        self._oauth_accounts = oauth_account_repository
+        self._strict = strict
+        self._consent_policy = consent_policy or ConsentPolicySettings()
 
         # GDPR right-to-erasure orchestrator (REV-17), built lazily on first use.
         self._user_data_erasure: UserDataErasure | None = None
-
-        # Service auth for inter-service calls
-        self._token_manager: ServiceTokenManager | None = None
-        if _SERVICE_AUTH_AVAILABLE:
-            try:
-                self._token_manager = ServiceTokenManager()
-            except Exception:
-                logger.warning("service_token_manager_init_failed", hint="inter-service calls will be unauthenticated")
 
         # Statistics tracking
         self._stats = {
@@ -329,22 +338,6 @@ class UserService:
             "password_changes": 0,
             "email_verifications": 0,
         }
-
-    def _get_service_auth_headers(self, target_service: str) -> dict[str, str]:
-        """Get auth headers for inter-service HTTP calls."""
-        if self._token_manager is None:
-            return {}
-        try:
-            creds = self._token_manager.get_or_create_token(
-                ServiceIdentity.USER.value, target_service,
-            )
-            return {
-                "Authorization": f"Bearer {creds.token}",
-                "X-Service-Name": ServiceIdentity.USER.value,
-            }
-        except Exception:
-            logger.warning("service_auth_header_failed", target=target_service)
-            return {}
 
     # --- User CRUD Operations ---
 
@@ -645,18 +638,31 @@ class UserService:
     def _get_user_data_erasure(self) -> "UserDataErasure":
         """Lazily build the service's GDPR right-to-erasure orchestrator (REV-17).
 
-        The orchestrator registers this service's PHI stores (``user_profile``
-        soft-delete/anonymize + ``user_preferences`` hard delete) once and is
-        reused across calls; each :meth:`UserDataErasure.erase` run is stateless.
+        The orchestrator registers this service's PHI stores once and is reused
+        across calls; each :meth:`UserDataErasure.erase` run is stateless. The
+        users row is not one of them: :meth:`delete_user` anonymises it last.
         """
         if self._user_data_erasure is None:
-            from .erasure import build_user_data_erasure
-
             self._user_data_erasure = build_user_data_erasure(
                 self._user_repo,
                 self._prefs_repo,
+                account_token_repository=self._account_tokens,
+                erase_events=self._erase_events,
+                oauth_account_repository=self._oauth_accounts,
             )
         return self._user_data_erasure
+
+    async def _account_exists(self, user_id: UUID) -> bool:
+        """Whether there is a live account. One whose PII cannot be decrypted counts.
+
+        The users row outlives the account, and an access token can too, so no foreign key and no token stops a
+        write for an erased user. No later deletion removes it: ``delete_user`` then answers USER_NOT_FOUND.
+        """
+        try:
+            return await self._user_repo.get_by_id(user_id) is not None
+        except PHIDecryptError:
+            logger.warning("account_unreadable", user_id=str(user_id))
+            return True
 
     async def delete_user(
         self,
@@ -669,48 +675,69 @@ class UserService:
         Business Rules:
         - Drives ALL of the user's PHI stores through the shared
           ``UserDataErasure`` orchestrator (fail-loud: a partial erasure is
-          NEVER reported as success).
-        - The users row is soft-deleted/anonymized (RETAINED for FK integrity +
-          legal/audit retention); ``user_preferences`` is hard-deleted.
+          NEVER reported as success). The stores are hard-deleted.
+        - The users row is anonymized last, and only after every store succeeded
+          (RETAINED for FK integrity + legal/audit retention). After a failure the
+          account is therefore still live, and the same call again finishes the job.
+        - That last step, the erasure request and ``user.deleted``, which tells the
+          other services to erase, commit together or not at all (MVP-029).
+        - Without a request repository or an event plane no other service would hear
+          of it: refused in strict, before anything is erased; local only elsewhere.
+        - An account whose PII cannot be decrypted is erased like any other.
         - All sessions should be revoked by caller.
 
         Args:
             user_id: User identifier
-            reason: Optional deletion reason for audit
+            reason: ``user_request`` or ``admin_request``; anything else counts as ``user_request``
 
         Returns:
-            DeleteUserResult indicating success or error
+            DeleteUserResult with the id of the erasure request, or an error
         """
+        # Callers can pass the user's own words, which must not be stored, published or logged.
+        reason = reason if reason in ERASURE_REASONS else "user_request"
         try:
             # Preserve the existing 404/not-found contract before erasing.
-            user = await self._user_repo.get_by_id(user_id)
-            if not user:
+            if not await self._account_exists(user_id):
                 return DeleteUserResult(
                     error="User not found",
                     error_code="USER_NOT_FOUND",
                 )
 
-            def _audit_emit(report: Any) -> None:
-                logger.info(
-                    "gdpr_erasure_audit",
-                    user_id=str(user_id),
-                    reason=reason,
-                    stores=report.deleted,
-                    total_deleted=report.total_deleted,
+            fanout = self._erasure_requests is not None and self._event_plane is not None
+            if not fanout and self._strict:
+                logger.error("erasure_fanout_unavailable", user_id=str(user_id))
+                return DeleteUserResult(error=ACCOUNT_DELETION_FAILED, error_code="DELETE_FAILED")
+
+            # Drive every registered PHI store, as the user: under RLS a delete without that
+            # context removes nothing and reports success. On partial failure the shared
+            # contract raises ErasureIncomplete (caught below) and the users row stays as it is.
+            with acting_as_user(user_id):
+                report = await self._get_user_data_erasure().erase(str(user_id))
+
+            request_id = uuid4() if fanout else None
+            if request_id is not None:
+                erased = await self._finalize_erasure(user_id, request_id, reason, report.deleted)
+            else:
+                logger.warning("erasure_fanout_unavailable", user_id=str(user_id))
+                erased = await self._user_repo.anonymize(user_id)
+            if not erased:
+                return DeleteUserResult(
+                    error="User not found",
+                    error_code="USER_NOT_FOUND",
                 )
 
-            # Drive every registered PHI store. On partial failure the shared
-            # contract raises ErasureIncomplete (caught below) so we never
-            # report a partial erasure as a successful deletion.
-            erasure = self._get_user_data_erasure()
-            await erasure.erase(str(user_id), audit_emit=_audit_emit)
+            # The audit record attests the whole erasure, so it comes after the users row.
+            logger.info(
+                "gdpr_erasure_audit",
+                user_id=str(user_id),
+                request_id=str(request_id) if request_id else None,
+                reason=reason,
+                stores={**report.deleted, "user_profile": 1},
+                total_deleted=report.total_deleted + 1,
+            )
 
             # Update statistics
             self._stats["users_deleted"] += 1
-
-            # Publish domain event
-            if self._event_publisher:
-                await self._event_publisher.publish_user_deleted(user_id, reason)
 
             logger.info(
                 "user_deleted",
@@ -718,14 +745,88 @@ class UserService:
                 reason=reason,
             )
 
-            return DeleteUserResult(success=True)
-
         except Exception as e:
             logger.error("user_deletion_failed", user_id=str(user_id), error_type=type(e).__name__)
             return DeleteUserResult(
                 error=ACCOUNT_DELETION_FAILED,
                 error_code="DELETE_FAILED",
             )
+
+        # The row of the users table is not in "stores": it is anonymised, not erased.
+        details: dict[str, str | int] = {"stores": ",".join(sorted(report.deleted)), "count": report.total_deleted}
+        if request_id is not None:
+            details["erasure_request_id"] = str(request_id)
+        by_user = reason == "user_request"
+        # A second at most: the caller still has to end the user's sessions.
+        await audit_runtime.bounded(audit_runtime.audit(
+            AuditEventType.ACCOUNT_DELETED, actor_id=str(user_id) if by_user else "user-service",
+            actor_type="user" if by_user else "system", action="delete_user", outcome=AuditOutcome.SUCCESS,
+            resource_type="user_account", resource_id=str(user_id), subject_user_id=str(user_id), details=details,
+        ))
+        return DeleteUserResult(success=True, erasure_request_id=request_id)
+
+    async def _finalize_erasure(
+        self, user_id: UUID, request_id: UUID, reason: str, local_stores: dict[str, int],
+    ) -> bool:
+        """Anonymise the user, store the request and publish ``user.deleted`` together; False if the user is gone."""
+        event = UserDeletedKafkaEvent(
+            user_id=user_id,
+            reason=reason,
+            metadata=EventMetadata(correlation_id=request_id, source_service="user-service"),
+        )
+
+        async def _publish(conn: Any) -> None:
+            await self._event_plane.publish(event, conn=conn)
+
+        return await self._erasure_requests.finalize(
+            user_id,
+            request_id=request_id,
+            reason=reason,
+            local_stores=local_stores,
+            expected_services=EXPECTED_ERASURE_SERVICES,
+            publish=_publish,
+            user_repository=self._user_repo,
+        )
+
+    async def handle_erasure_completed(self, event: BaseEvent) -> None:
+        """
+        Record that a service erased a deleted user's data (``user.erasure.completed``, MVP-029).
+
+        An event of another type, or of a service that the request does not wait for, changes nothing. A database
+        error propagates, so that the consumer tries again.
+
+        Raises:
+            NonRetryableEventError: there is no such request, or it is about another user
+        """
+        if not isinstance(event, UserErasureCompletedKafkaEvent):
+            return
+        requests, request_id, service = self._erasure_requests, event.erasure_request_id, event.service_name
+        request = await requests.get_status(request_id) if requests is not None else None
+        if requests is None or request is None:
+            raise NonRetryableEventError(f"no erasure request {request_id}")
+        if request.user_id != event.user_id:
+            raise NonRetryableEventError(f"erasure request {request_id} is about another user")
+        if service not in request.services:
+            logger.warning("erasure_completion_unexpected_service", request_id=str(request_id), service=service)
+            return
+        status = await requests.record_completion(request_id, service, event.stores, event.completed_at)
+        logger.info(
+            "erasure_completion_recorded",
+            request_id=str(request_id),
+            service=service,
+            status=status.status if status else None,
+        )
+
+    async def get_erasure_status(self, request_id: UUID) -> ErasureStatus | None:
+        """The status of an erasure request, or None if it is unknown. The caller must be an admin."""
+        return await self._erasure_requests.get_status(request_id) if self._erasure_requests is not None else None
+
+    async def repeat_due_erasures(self, delays: Sequence[timedelta]) -> int:
+        """Repeat the erasures that are due, for data stored after them; returns the number of repeats published."""
+        if self._erasure_requests is None or self._event_plane is None:
+            return 0  # ``delete_user`` made no request either
+        return await repeat_due_erasures(
+            self._erasure_requests, self._event_plane, self._get_user_data_erasure(), delays)
 
     # --- Password Management ---
 
@@ -1158,6 +1259,8 @@ class UserService:
         """
         Update user preferences.
 
+        Refused for an account that is deleted or does not exist: see :meth:`_account_exists`.
+
         Args:
             user_id: User identifier
             **updates: Preference field updates
@@ -1165,7 +1268,13 @@ class UserService:
         Returns:
             UpdatePreferencesResult with updated preferences or error
         """
+        # Imported here: infrastructure.repository imports this package.
+        from ..infrastructure.repository import EntityNotFoundError
+
         try:
+            if not await self._account_exists(user_id):
+                return UpdatePreferencesResult(error="User not found", error_code="USER_NOT_FOUND")
+
             # Every step runs as the preferences' owner (per-user RLS, MVP-034). Read as anyone else, an
             # existing row is hidden, and the default create below would reset the user's stored choices.
             with acting_as_user(user_id):
@@ -1191,6 +1300,9 @@ class UserService:
 
             return UpdatePreferencesResult(success=True, preferences=updated_prefs)
 
+        except EntityNotFoundError:
+            # Erased since the check above; the row was not written.
+            return UpdatePreferencesResult(error="User not found", error_code="USER_NOT_FOUND")
         except ValueError as e:
             logger.warning("preferences_update_rejected", user_id=str(user_id), error_type=type(e).__name__)
             return UpdatePreferencesResult(error=PREFERENCES_UPDATE_FAILED, error_code="VALIDATION_ERROR")
@@ -1217,6 +1329,24 @@ class UserService:
             return []
         return await self._consent_repo.get_by_user_id(user_id)
 
+    async def get_consent_status(self, user_id: UUID) -> ConsentStatus:
+        """
+        Whether the user gave every consent that chat needs, at the current document version (MVP-100).
+
+        The records are read as the user: at login and refresh no user is set, and row level security would then
+        show none. Without a consent store nothing was given; a failed read raises.
+        """
+        records: list[ConsentRecord] = []
+        if self._consent_repo:
+            with acting_as_user(user_id):
+                records = await self._consent_repo.get_by_user_id(user_id)
+        return evaluate_consent_status(records, document_version=self._consent_policy.document_version)
+
+    async def get_consent_claim(self, user_id: UUID) -> dict[str, object]:
+        """The ``cns`` claim of the user's access tokens (IF-08): see :meth:`get_consent_status`."""
+        status = await self.get_consent_status(user_id)
+        return {"ok": status.ok, "version": status.version}
+
     async def record_consent(
         self,
         user_id: UUID,
@@ -1233,6 +1363,9 @@ class UserService:
         - Creates immutable consent record
         - Supports both grant and revoke
         - Includes audit metadata
+        - A required consent is granted at the current document version only; a revocation takes any version
+        - A stored change is published as ``user.consent_changed``; if that fails, the record stays
+        - Refused for an account that is deleted or does not exist: see :meth:`_account_exists`
 
         Args:
             user_id: User identifier
@@ -1251,8 +1384,16 @@ class UserService:
                 error_code="SERVICE_UNAVAILABLE",
             )
 
+        # Imported here: infrastructure.repository imports this package.
+        from ..infrastructure.repository import EntityNotFoundError
+
         try:
-            from uuid import uuid4
+            if not await self._account_exists(user_id):
+                return ConsentResult(error="User not found", error_code="USER_NOT_FOUND")
+
+            if granted and consent_type.is_required() and version != self._consent_policy.document_version:
+                return ConsentResult(error=CONSENT_VERSION_MISMATCH, error_code="CONSENT_VERSION_MISMATCH",
+                                     current_version=self._consent_policy.document_version)
 
             consent = ConsentRecord(
                 consent_id=uuid4(),
@@ -1272,15 +1413,34 @@ class UserService:
                 consent_type=consent_type.value,
                 granted=granted,
             )
+            await self._publish_consent_changed(saved_consent)
 
             return ConsentResult(success=True, consent=saved_consent)
 
+        except EntityNotFoundError:
+            # Erased since the check above; the record was not written.
+            return ConsentResult(error="User not found", error_code="USER_NOT_FOUND")
         except Exception as e:
             logger.error("consent_record_failed", user_id=str(user_id), error_type=type(e).__name__)
             return ConsentResult(
                 error=CONSENT_RECORD_FAILED,
                 error_code="RECORD_FAILED",
             )
+
+    async def _publish_consent_changed(self, consent: ConsentRecord) -> None:
+        """Tell the other services about a stored record. A failure is logged and nothing else."""
+        if self._event_plane is None:
+            return
+        try:
+            await self._event_plane.publish(ConsentChangedKafkaEvent(
+                user_id=consent.user_id,
+                consent_type=consent.consent_type.value,
+                action="granted" if consent.granted else "revoked",
+                metadata=EventMetadata(source_service="user-service"),
+            ))
+        except Exception as e:
+            logger.error("consent_event_publish_failed", user_id=str(consent.user_id),
+                         consent_id=str(consent.consent_id), error_type=type(e).__name__)
 
     async def check_consent(
         self,
@@ -1483,7 +1643,9 @@ class UserService:
         if not patient:
             return UpdateUserResult(error="Patient not found", error_code="NOT_FOUND")
 
-        await self._user_repo.assign_patient_to_clinician(clinician_id, patient_id)
+        if not await self._user_repo.assign_patient_to_clinician(clinician_id, patient_id):
+            # One of them was erased since the reads above.
+            return UpdateUserResult(error="Clinician or patient not found", error_code="NOT_FOUND")
         logger.info("patient_assigned", clinician_id=str(clinician_id), patient_id=str(patient_id))
         return UpdateUserResult(success=True)
 
@@ -1517,92 +1679,6 @@ class UserService:
     async def get_clinician_patients(self, clinician_id: UUID) -> list[UUID]:
         """Get all patient IDs assigned to a clinician."""
         return await self._user_repo.get_assigned_patients(clinician_id)
-
-    # --- Progress Tracking ---
-
-    async def get_progress(self, user_id: UUID) -> UserProgress | None:
-        """
-        Get user progress summary by fetching data from therapy service.
-
-        Args:
-            user_id: User identifier
-
-        Returns:
-            UserProgress summary or None if user not found
-        """
-        user = await self._user_repo.get_by_id(user_id)
-        if not user:
-            return None
-
-        # Fetch actual progress from therapy service
-        therapy_progress = await self._fetch_therapy_progress(user_id)
-
-        return UserProgress(
-            user_id=user_id,
-            total_sessions=therapy_progress.get("total_sessions", 0),
-            completed_assessments=therapy_progress.get("assessments_completed", 0),
-            streak_days=therapy_progress.get("streak_days", 0),
-            total_minutes=therapy_progress.get("total_minutes", 0),
-            mood_trend=therapy_progress.get("mood_trend", "stable"),
-            engagement_score=therapy_progress.get("engagement_score", 0.5),
-        )
-
-    async def _fetch_therapy_progress(self, user_id: UUID) -> dict[str, Any]:
-        """
-        Fetch therapy progress data from the therapy service.
-
-        Args:
-            user_id: User identifier
-
-        Returns:
-            Dictionary with therapy progress data, or empty dict on failure
-        """
-        url = f"{self._integration_settings.therapy_service_url}/api/v1/users/{user_id}/progress"
-        timeout = httpx.Timeout(self._integration_settings.request_timeout)
-
-        try:
-            headers = self._get_service_auth_headers(ServiceIdentity.THERAPY.value)
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                response = await client.get(url, headers=headers)
-
-                if response.status_code == 404:
-                    logger.debug(
-                        "no_therapy_progress_found",
-                        user_id=str(user_id),
-                    )
-                    return {}
-
-                response.raise_for_status()
-                data = response.json()
-
-                logger.debug(
-                    "therapy_progress_fetched",
-                    user_id=str(user_id),
-                    total_sessions=data.get("total_sessions", 0),
-                )
-                return data
-
-        except httpx.TimeoutException:
-            logger.warning(
-                "therapy_service_timeout",
-                user_id=str(user_id),
-                url=url,
-            )
-            return {}
-        except httpx.HTTPStatusError as e:
-            logger.warning(
-                "therapy_service_http_error",
-                user_id=str(user_id),
-                status_code=e.response.status_code,
-            )
-            return {}
-        except Exception as e:
-            logger.error(
-                "therapy_progress_fetch_failed",
-                user_id=str(user_id),
-                error_type=type(e).__name__,
-            )
-            return {}
 
     # --- Statistics ---
 

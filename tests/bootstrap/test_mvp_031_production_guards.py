@@ -16,6 +16,8 @@ def strict_ok(monkeypatch):
               "POSTGRES_USER": "solace_app", "POSTGRES_SSL_MODE": "verify-full"}
     for k, v in values.items():
         monkeypatch.setenv(k, v)
+    for name in (*READ_NAMES, "REDIS_URL"):   # a strict secret comes from a file (WS-04.11)
+        monkeypatch.setenv(f"{name}_FILE", f"/run/secrets/{name}")
     return values
 
 @pytest.mark.parametrize("env", ["staging", "production", "Staging", " PRODUCTION "])

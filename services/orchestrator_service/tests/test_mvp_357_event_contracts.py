@@ -24,7 +24,7 @@ def _event():
 @pytest.mark.contract
 def test_mvp_357_orchestrator_crisis_event_matches_the_notification_contract():
     contracts = [c for c in load_event_contracts(REPO / "tests/contracts/events")
-                 if c.producer.removesuffix("-service") == "orchestrator"]
+                 if c.producer.removesuffix("-service") == "orchestrator" and c.consumer == "notification-service"]
     assert PAIR_DIR.is_dir() and [c.event_type for c in contracts] == ["safety.crisis.detected"]
     assert verify_event_producer(contracts[0], _event()) == []
 

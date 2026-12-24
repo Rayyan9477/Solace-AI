@@ -565,7 +565,10 @@ def test_generated_values_with_leading_zeros_read_as_before(kind):
     """14 kinds of 1,500 values: 21,000 in all."""
     rng = random.Random(f"ws-09.f3-00-{kind}")  # noqa: S311
     values = [_zero_value(rng, kind) for _ in range(1500)]
-    changed = [(v, m) for v in values if (m := _mask(v)) != _old_mask(v)]
+    # A UUID is never masked, whatever the old patterns did with it (WS-09.14).
+    changed = [
+        (v, m) for v in values if (m := _mask(v)) != (v if kind == "uuid" else _old_mask(v))
+    ]
     assert changed[:5] == []
 
 
@@ -577,7 +580,10 @@ def test_operational_values_read_exactly_as_before(kind):
     """The 30 kinds of WS-09.F2, 1,000 values each with another seed: 30,000 in all."""
     rng = random.Random(f"ws-09.f3-{kind}")  # noqa: S311
     values = [_log_value(rng, kind) for _ in range(1000)]
-    changed = [(v, m) for v in values if (m := _mask(v)) != _old_mask(v)]
+    # A UUID is never masked, whatever the old patterns did with it (WS-09.14).
+    changed = [
+        (v, m) for v in values if (m := _mask(v)) != (v if kind == "uuid" else _old_mask(v))
+    ]
     assert changed[:5] == []
 
 

@@ -146,10 +146,10 @@ class RedisCache:
                     import asyncio
                     delay = min(2 ** attempt, 30.0)
                     logger.warning("redis_connect_retry", attempt=attempt + 1,
-                                   max_retries=max_retries, delay_seconds=delay, error=str(e))
+                                   max_retries=max_retries, delay_seconds=delay, error_type=type(e).__name__)
                     await asyncio.sleep(delay)
                 else:
-                    logger.error("redis_init_failed", error=str(e), attempts=max_retries + 1)
+                    logger.error("redis_init_failed", error_type=type(e).__name__, attempts=max_retries + 1)
 
     async def close(self) -> None:
         """Close Redis connection."""
@@ -233,7 +233,7 @@ class RedisCache:
             await self._client.delete(self._key("working", str(user_id), str(session_id)))
             return True
         except Exception as e:
-            logger.error("working_memory_delete_failed", error=str(e))
+            logger.error("working_memory_delete_failed", error_type=type(e).__name__)
             return False
 
     async def set_session_state(self, state: CachedSessionState) -> bool:
@@ -300,7 +300,7 @@ class RedisCache:
             await self._client.delete(self._key("session", str(session_id)), self._key("user_session", str(user_id)))
             return True
         except Exception as e:
-            logger.error("session_state_delete_failed", error=str(e))
+            logger.error("session_state_delete_failed", error_type=type(e).__name__)
             return False
 
     async def cache_context(self, user_id: UUID, context_key: str, context: str, ttl: int | None = None) -> bool:
@@ -346,7 +346,7 @@ class RedisCache:
             await self._client.setex(self._key("embedding", content_hash), ttl, json.dumps(embedding))
             return True
         except Exception as e:
-            logger.error("embedding_cache_failed", error=str(e))
+            logger.error("embedding_cache_failed", error_type=type(e).__name__)
             return False
 
     async def get_cached_embedding(self, content_hash: str) -> list[float] | None:
@@ -361,7 +361,7 @@ class RedisCache:
             self._stats["misses"] += 1
             return None
         except Exception as e:
-            logger.error("embedding_get_failed", error=str(e))
+            logger.error("embedding_get_failed", error_type=type(e).__name__)
             return None
 
     async def increment_session_message_count(self, session_id: UUID) -> int:
@@ -407,7 +407,7 @@ class RedisCache:
             count = await self._client.get(self._key("session_count", str(user_id)))
             return int(count) if count else 0
         except Exception as e:
-            logger.error("session_count_get_failed", error=str(e))
+            logger.error("session_count_get_failed", error_type=type(e).__name__)
             return 0
 
     async def increment_user_session_count(self, user_id: UUID) -> int:
@@ -417,7 +417,7 @@ class RedisCache:
         try:
             return await self._client.incr(self._key("session_count", str(user_id)))
         except Exception as e:
-            logger.error("session_count_incr_failed", error=str(e))
+            logger.error("session_count_incr_failed", error_type=type(e).__name__)
             return 0
 
     async def _scan_all(self, pattern: str) -> list[str]:
@@ -450,9 +450,13 @@ class RedisCache:
         The content-addressed ``embedding:{hash}`` cache is keyed by content hash
         (shared across users), not by user, so it is intentionally left untouched
         — deleting it would over-reach into other users' cached embeddings.
+
+        Raises ``RuntimeError`` without a client, and whatever Redis raises: this deleter is
+        registered with the GDPR erasure orchestrator, which takes a returned count for a
+        success. An entry that cannot be read fails the erasure too, as it may be the user's.
         """
-        if not self._initialized:
-            return 0
+        if self._client is None:
+            raise RuntimeError("no Redis client is attached; cannot erase the user's cache")
         self._stats["deletes"] += 1
         uid = str(user_id)
         to_delete: set[str] = set()
@@ -465,17 +469,11 @@ class RedisCache:
             # 2. session:{sid} blobs (no uid in the key). Resolve the current
             #    session from the user_session pointer, then confirm ownership of
             #    every session blob via its embedded user_id (catches orphans).
-            try:
-                pointer = await self._client.get(self._key("user_session", uid))
-            except Exception:
-                pointer = None
+            pointer = await self._client.get(self._key("user_session", uid))
             if pointer:
                 to_delete.add(self._key("session", str(pointer)))
             for skey in await self._scan_all(self._key("session", "*")):
-                try:
-                    raw = await self._client.get(skey)
-                except Exception:
-                    continue
+                raw = await self._client.get(skey)
                 if not raw:
                     continue
                 try:
@@ -494,13 +492,7 @@ class RedisCache:
             logger.info("user_cache_deleted", user_id=uid, deleted=deleted)
             return deleted
         except Exception as e:
-            # Fail-loud: this deleter is registered with the GDPR erasure
-            # orchestrator, so an operational Redis failure mid-purge must RAISE
-            # (recorded as a failed store -> ErasureIncomplete), never be swallowed
-            # into a false "0 keys, complete" attestation. (A wholly-absent Redis is
-            # handled by the not-initialized guard above, since the cache tier's PHI
-            # is also durably erased from Postgres.)
-            logger.error("user_cache_delete_failed", error=str(e))
+            logger.error("user_cache_delete_failed", error_type=type(e).__name__)
             raise
 
     async def health_check(self) -> bool:
@@ -511,7 +503,7 @@ class RedisCache:
             await self._client.ping()
             return True
         except Exception as e:
-            logger.warning("redis_health_check_failed", error=str(e))
+            logger.warning("redis_health_check_failed", error_type=type(e).__name__)
             return False
 
     def is_initialized(self) -> bool:

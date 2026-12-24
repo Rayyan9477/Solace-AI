@@ -8,6 +8,7 @@ Principles: REST, Input Validation, Structured Responses
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Annotated, Any, Literal, Optional
@@ -20,6 +21,8 @@ from pydantic import AfterValidator, BaseModel, Field
 import structlog
 
 try:
+    from solace_security.audit import AuditEventType, AuditOutcome
+    from solace_security.audit_runtime import audit, bounded
     from solace_security.middleware import (
         AuthenticatedUser,
         AuthenticatedService,
@@ -82,6 +85,18 @@ except ImportError:
     def require_service_permission(*perms):
         return get_current_service  # raises, so every send is refused
 
+    class AuditEventType(str, Enum):
+        CRISIS_ALERT_ACKNOWLEDGED = "crisis_alert_acknowledged"
+
+    class AuditOutcome(str, Enum):
+        SUCCESS = "success"
+
+    async def audit(event_type, **fields):
+        logger.error("audit_not_installed", event_type=event_type.value)
+
+    async def bounded(awaitable, *, seconds=1.0):
+        await awaitable
+
 from .domain import (
     NotificationService,
     NotificationRequest,
@@ -106,6 +121,8 @@ crisis_router = APIRouter(prefix="/api/v1/notifications/crisis-alerts", tags=["c
 
 # Far above any real number of open crises: the list is newest first, so a low limit would hide the oldest ones.
 CRISIS_ALERT_LIST_LIMIT = 1000
+# Half of the second a response waits for its audit row, so a slow lookup leaves time for the row.
+AUDIT_LOOKUP_TIMEOUT_SECONDS = 0.5
 
 # Singleton registry to avoid per-request instantiation
 _template_registry = None
@@ -532,6 +549,28 @@ def _log_acknowledged(alert_id: UUID, via: Literal["link", "api"]) -> None:
     logger.info("crisis_alert_acknowledged", alert_ref=str(alert_id)[:8], via=via)
 
 
+async def _audit_change(action: Literal["acknowledge", "resolve"], alert_id: UUID, *, actor_id: str,
+                        actor_type: Literal["user", "system"], subject: UUID | None) -> None:
+    """One audit row (IF-14) for a change that was made. Ids only: the link itself is never written."""
+    await audit(
+        AuditEventType.CRISIS_ALERT_ACKNOWLEDGED, actor_id=actor_id, actor_type=actor_type, action=action,
+        outcome=AuditOutcome.SUCCESS, resource_type="crisis_alert", resource_id=str(alert_id),
+        subject_user_id=None if subject is None else str(subject))
+
+
+async def _audit_clinician_change(action: Literal["acknowledge", "resolve"], alert_id: UUID, *, clinician_id: UUID,
+                                  alerts: CrisisAlertRepository) -> None:
+    """As ``_audit_change``, for a route that knows only the alert. Without an answer the row names no patient."""
+    subject = None
+    try:
+        async with asyncio.timeout(AUDIT_LOOKUP_TIMEOUT_SECONDS):
+            episode = await alerts.get(alert_id)
+        subject = episode.user_id if episode is not None else None
+    except Exception as exc:
+        logger.warning("crisis_alert_audit_subject_unknown", alert_ref=str(alert_id)[:8], error_type=type(exc).__name__)
+    await _audit_change(action, alert_id, actor_id=str(clinician_id), actor_type="user", subject=subject)
+
+
 def _link_response(page: str, status_code: int = status.HTTP_200_OK) -> HTMLResponse:
     return HTMLResponse(page, status_code=status_code, headers=ACK_RESPONSE_HEADERS)
 
@@ -597,6 +636,8 @@ async def acknowledge_by_link(token: str, request: Request) -> HTMLResponse:
         return _link_unavailable(exc)
     if result.outcome is AckOutcome.ACKNOWLEDGED:
         _log_acknowledged(episode.alert_id, "link")
+        await bounded(_audit_change("acknowledge", episode.alert_id, actor_id="ack_link", actor_type="system",
+                                    subject=episode.user_id))
     return _link_response(render_result_page(result.outcome))
 
 
@@ -626,6 +667,7 @@ async def acknowledge_crisis_alert(
         raise HTTPException(status.HTTP_409_CONFLICT, "ALERT_RESOLVED")
     if result.outcome is AckOutcome.ACKNOWLEDGED:
         _log_acknowledged(alert_id, "api")
+        await bounded(_audit_clinician_change("acknowledge", alert_id, clinician_id=clinician_id, alerts=alerts))
     return {"alert_id": alert_id, "status": "acknowledged", "acknowledged_at": result.at}
 
 
@@ -640,4 +682,6 @@ async def resolve_crisis_alert(
     result = await alerts.resolve(alert_id, clinician_id=clinician_id, now=now)
     if result.outcome is AckOutcome.NOT_FOUND:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "ALERT_NOT_FOUND")
+    if result.outcome is AckOutcome.RESOLVED:
+        await bounded(_audit_clinician_change("resolve", alert_id, clinician_id=clinician_id, alerts=alerts))
     return {"alert_id": alert_id, "status": "resolved", "resolved_at": result.at}

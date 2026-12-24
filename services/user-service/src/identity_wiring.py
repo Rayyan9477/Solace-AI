@@ -3,8 +3,8 @@ Solace-AI User Service - identity composition.
 
 Builds the identity half of the user service on the IF-01 runtime: the JWT key manager and
 token blacklist, the password service, the session manager, the refresh rotation store, the
-authentication service and the Google OAuth state store. Every Redis-backed store uses the
-runtime's one Redis client
+step-up guard, the authentication service, the links to external accounts (on the runtime's Postgres pool),
+the Google OAuth state and code stores and the cache of Google's signing keys. Every Redis-backed store uses the runtime's one Redis client
 (``runtime.redis``). Split verbatim out of ``main.build_user_service_state`` (WS-14.3).
 
 ``start_identity`` fills ``app.state.service`` (the ``ServiceState`` that ``main`` created) and
@@ -14,7 +14,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import timedelta
+import functools
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI
 import structlog
@@ -23,16 +25,21 @@ from solace_infrastructure.runtime import StartupDependencyError, is_strict_envi
 from solace_security.middleware import build_token_blacklist
 
 from .infrastructure.jwt_service import InMemoryTokenBlacklist, JWTConfig, JWTService, TokenBlacklist
+from .infrastructure.oauth_account_repository import InMemoryOAuthAccountRepository, PostgresOAuthAccountRepository
 from .infrastructure.password_service import PasswordService, PasswordConfig
 from .auth import (
     AuthenticationService,
+    FailureCounter,
+    InMemoryFailureCounter,
     InMemoryRefreshRotationStore,
+    RedisFailureCounter,
     RedisRefreshRotationStore,
     RedisSessionManager,
     RefreshRotationStore,
     SessionConfig,
     SessionManager,
     SessionRevoker,
+    StepUpGuard,
 )
 
 logger = structlog.get_logger(__name__)
@@ -45,12 +52,14 @@ def _is_strict(environment: str | None) -> bool:
 
 @dataclass(frozen=True)
 class SessionSecurity:
-    """The stores that decide whether a token is still good, and the revoker that ends sessions in both."""
+    """The stores that decide whether a token is still good, the revoker that ends sessions in both, and the guard that
+    ends one after too many wrong passwords."""
 
     blacklist: TokenBlacklist
     session_manager: SessionManager | RedisSessionManager
     session_revoker: SessionRevoker
     rotation_store: RefreshRotationStore
+    step_up_guard: StepUpGuard
 
 
 def build_session_security(
@@ -60,11 +69,12 @@ def build_session_security(
     access_token_ttl: timedelta,
     session_config: SessionConfig,
 ) -> SessionSecurity:
-    """Build the revocation store, the session manager, the revoker and the refresh rotation on one Redis client.
+    """Build the revocation store, the session manager, the revoker, the refresh rotation and the step-up guard on one
+    Redis client.
 
-    MVP-107: these never silently fall back to process memory in strict: a revoked token, a session or a used refresh
-    token must hold across every instance. Without a client, dev and test log one ``identity_redis_unavailable``
-    warning and use in-memory stores.
+    MVP-107: these never silently fall back to process memory in strict: a revoked token, a session, a used refresh
+    token or a wrong password must count across every instance. Without a client, dev and test log one
+    ``identity_redis_unavailable`` warning and use in-memory stores.
 
     Raises:
         StartupDependencyError: in strict without a client.
@@ -73,37 +83,43 @@ def build_session_security(
     blacklist: TokenBlacklist
     session_manager: SessionManager | RedisSessionManager
     rotation_store: RefreshRotationStore
+    failure_counter: FailureCounter
     if redis_client is not None:
         blacklist = build_token_blacklist(redis_client, strict=strict)
         session_manager = RedisSessionManager(redis_client, session_config)
         rotation_store = RedisRefreshRotationStore(redis_client)
+        failure_counter = RedisFailureCounter(redis_client)
     elif strict:
         raise StartupDependencyError("redis", "user-service identity stores require REDIS_URL")
     else:
         logger.warning(
             "identity_redis_unavailable",
-            hint="Using in-memory token blacklist, sessions, refresh rotation and OAuth state (dev/test only)",
+            hint="Using in-memory token blacklist, sessions, refresh rotation, step-up failures and OAuth state and codes (dev/test only)",
         )
         blacklist = InMemoryTokenBlacklist()
         session_manager = SessionManager(session_config)
         rotation_store = InMemoryRefreshRotationStore()
+        failure_counter = InMemoryFailureCounter()
+    session_revoker = SessionRevoker(session_manager, blacklist, access_token_ttl=access_token_ttl)
     return SessionSecurity(
         blacklist=blacklist,
         session_manager=session_manager,
-        session_revoker=SessionRevoker(session_manager, blacklist, access_token_ttl=access_token_ttl),
+        session_revoker=session_revoker,
         rotation_store=rotation_store,
+        step_up_guard=StepUpGuard(failure_counter, session_revoker),
     )
 
 
 async def start_identity(runtime: Any, app: FastAPI) -> None:
     """Compose the identity stores and services onto ``app.state.service``.
 
-    The token blacklist, the session manager, the refresh rotation and the OAuth state store all share
-    the runtime's one Redis client. Without it (no ``REDIS_URL``), a strict environment refuses to start; dev
-    and test log one ``identity_redis_unavailable`` warning and use in-memory stores.
+    The token blacklist, the session manager, the refresh rotation, the step-up failures and the OAuth state and code
+    stores all share the runtime's one Redis client. Without it (no ``REDIS_URL``), a strict environment refuses to
+    start; dev and test log one ``identity_redis_unavailable`` warning and use in-memory stores.
 
     Raises:
-        StartupDependencyError: in a strict environment when ``runtime.redis`` is None.
+        StartupDependencyError: in a strict environment when ``runtime.redis`` or ``runtime.pg_pool`` is None; when
+            Google sign-in is on and its redirect settings are wrong, or missing in a strict environment.
     """
     state = app.state.service
     settings = state.settings
@@ -194,27 +210,71 @@ async def start_identity(runtime: Any, app: FastAPI) -> None:
     state.session_manager = security.session_manager
     state.session_revoker = security.session_revoker
     state.rotation_store = security.rotation_store
+    state.step_up_guard = security.step_up_guard
     state.auth_service = auth_service
+
+    # Which account a Google identity signs in to (MVP-102). Also with Google sign-in off: the links that an earlier
+    # configuration stored are erased with their account.
+    strict = _is_strict(runtime.spec.environment)
+    if runtime.pg_pool is not None:
+        state.oauth_account_repository = PostgresOAuthAccountRepository()
+    elif strict:
+        raise StartupDependencyError("postgres", "user-service account links require the Postgres pool")
+    else:
+        logger.warning("oauth_account_store_in_memory", hint="Links to Google accounts are lost on restart (dev/test only)")
+        state.oauth_account_repository = InMemoryOAuthAccountRepository()
 
     # OAuth (REV-22, config-gated). Feature is OFF unless GOOGLE_OAUTH_CLIENT_ID +
     # GOOGLE_OAUTH_CLIENT_SECRET are set — otherwise oauth_settings stays None and the
-    # /auth/oauth/google/* routes 404. The state store uses the runtime's Redis client
-    # (multi-instance callbacks land on any worker); in-memory only outside strict.
+    # /auth/oauth/google/* routes 404. The state and code stores use the runtime's Redis client
+    # (multi-instance callbacks land on any worker); in-memory only outside strict, where a missing
+    # client has already stopped the start (build_session_security).
     from .oauth import (
+        allowed_redirect_origins_from_env,
         google_oauth_settings_from_env,
         default_httpx_client_factory,
         InMemoryOAuthStateStore,
+        InMemoryOneTimeCodeStore,
+        OAuthConfigError,
         RedisOAuthStateStore,
+        RedisOneTimeCodeStore,
     )
-    from .infrastructure.oauth_google import verify_id_token as _verify_google_id_token
+    from .infrastructure.oauth_google import JWKSCache, verify_id_token_async
 
-    state.oauth_settings = google_oauth_settings_from_env()
+    try:
+        state.oauth_settings = google_oauth_settings_from_env(strict=strict)
+        if state.oauth_settings is not None:
+            state.oauth_allowed_origins = allowed_redirect_origins_from_env()
+    except OAuthConfigError as exc:
+        raise StartupDependencyError("google_oauth", str(exc)) from None
     if state.oauth_settings is not None:
         state.oauth_state_store = (
             RedisOAuthStateStore(redis_client) if redis_client is not None else InMemoryOAuthStateStore()
         )
+        state.oauth_code_store = (
+            RedisOneTimeCodeStore(redis_client) if redis_client is not None else InMemoryOneTimeCodeStore()
+        )
         state.oauth_http_client_factory = default_httpx_client_factory
-        state.oauth_id_token_verifier = _verify_google_id_token
+        # One key cache per process; a caller passes (id_token, settings, expected_nonce=...).
+        state.oauth_jwks_cache = JWKSCache(
+            state.oauth_settings.jwks_url, client_factory=default_httpx_client_factory
+        )
+        state.oauth_id_token_verifier = functools.partial(verify_id_token_async, jwks=state.oauth_jwks_cache)
+        # Said, not refused: the strict E2E stack signs in at a stub IdP over plain http (MVP-039).
+        not_https = [
+            name
+            for name, url in (
+                ("GOOGLE_OAUTH_AUTHORIZE_URL", state.oauth_settings.authorize_url),
+                ("GOOGLE_OAUTH_TOKEN_URL", state.oauth_settings.token_url),
+                ("GOOGLE_OAUTH_JWKS_URL", state.oauth_settings.jwks_url),
+                ("GOOGLE_OAUTH_REDIRECT_URI", state.oauth_settings.redirect_uri),  # the state cookie is then not Secure
+            )
+            if urlsplit(url).scheme != "https"
+        ]
+        if any(scheme != "https" for scheme, _ in state.oauth_allowed_origins):
+            not_https.append("OAUTH_ALLOWED_REDIRECT_ORIGINS")
+        if not_https and strict:
+            logger.warning("google_oauth_endpoint_not_https", settings=not_https)
         logger.info("google_oauth_enabled")
 
 

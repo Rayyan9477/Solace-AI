@@ -12,7 +12,9 @@ import time
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from functools import partial
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 import structlog
@@ -26,7 +28,7 @@ from .consumer import (
     _cancel_requested,
     create_consumer,
 )
-from .dead_letter import DeadLetterStore, DLQStore
+from .dead_letter import DeadLetterRecord, DeadLetterStore, DLQStore
 from .errors import (
     EventPlaneConfigError,
     EventPlaneNotStartedError,
@@ -52,6 +54,7 @@ from .publisher import (
     create_publisher,
 )
 from .reaper import OUTBOX_GROUP_PREFIX, DLQReaper, outbox_requeuer
+from .retention import CRISIS_PAGE_EVENT_TYPES, PROTOCOL_EVENT_TYPES, RetentionPurger
 from .schemas import EVENT_REGISTRY, BaseEvent
 from .topics import ensure_topics
 
@@ -151,6 +154,21 @@ class _RedriveHandlers(dict[str, EventHandler]):
 
     def get(self, key: str, default: Any = None) -> Any:
         return super().get(key, _not_subscribed)
+
+
+def _requeue_while_open(outbox: OutboxStore) -> Callable[[DeadLetterRecord], Awaitable[None]]:
+    """``outbox_requeuer``, but an event goes back into ``outbox`` only while its dead letter is still open (MVP-054).
+
+    The reaper claims several dead letters at once and can hold the last one for minutes. If the user is erased
+    meanwhile, it must not write the event back. It logs that as a ``dlq_redrive_failed`` with ``DeadLetterGoneError``.
+    """
+
+    async def requeue(record: DeadLetterRecord) -> None:
+        # All that ``outbox_requeuer`` uses of a store is ``save(row)``.
+        checked = SimpleNamespace(save=partial(outbox.save, dead_letter_id=record.id))
+        await outbox_requeuer(cast(OutboxStore, checked))(record)
+
+    return requeue
 
 
 class _ConsumerGroup:
@@ -282,7 +300,7 @@ class ServiceEventPlane:
     """What a service needs to publish and consume events, started and stopped as one.
 
     It owns the outbox publisher with its connector and poller, one consumer per subscribed group, and the DLQ reaper
-    for those groups and the service's own outbox. It creates the topics that the broker does not have. ``start()``
+    and the retention purge for those groups and the service's own outbox. It creates the topics that the broker does not have. ``start()``
     fails only on a database without the event tables; a broker that is down is retried in the background, and
     ``readiness()`` says so.
 
@@ -331,8 +349,8 @@ class ServiceEventPlane:
         self._idempotency_store: IdempotencyStore
         self._in_memory = pool is None or not self._enabled
         if self._in_memory:
-            self._outbox_store = InMemoryOutboxStore(source_service=service_name)
             self._dlq_store = DeadLetterStore()
+            self._outbox_store = InMemoryOutboxStore(source_service=service_name, dead_letters=self._dlq_store)
             self._idempotency_store = InMemoryIdempotencyStore()
             logger.warning("event_plane_in_memory", service=service_name, events_enabled=self._enabled,
                            hint="events are lost on restart; allowed in development and test only")
@@ -353,11 +371,12 @@ class ServiceEventPlane:
         self._reaper = DLQReaper(
             self._dlq_store,
             handlers=self._redrive_handlers,
-            outbox_requeue=outbox_requeuer(self._outbox_store),
+            outbox_requeue=_requeue_while_open(self._outbox_store),
             outbox_group=f"{OUTBOX_GROUP_PREFIX}{service_name}",
             idempotency_store=self._idempotency_store,
             interval_seconds=reaper_interval_seconds,
         )
+        self._retention = RetentionPurger(self)
         self._poller: OutboxPoller | None = None
         self._topics_task: asyncio.Task[None] | None = None
         self._topics_ensured = False
@@ -395,6 +414,7 @@ class ServiceEventPlane:
                     self._poller = OutboxPoller(self._publisher, stop_timeout_seconds=_POLLER_STOP_TIMEOUT_SECONDS)
                     await self._poller.start()
                     await self._reaper.start()
+                    await self._retention.start()
                     self._sampler = asyncio.create_task(self._sample_metrics())
                     for group in self._groups.values():
                         group.start()
@@ -416,14 +436,14 @@ class ServiceEventPlane:
         logger.info("event_plane_stopped", service=self.service_name)
 
     async def _stop_parts(self) -> None:
-        """Consumers, reaper, sampler and topics, then poller, then connector and producer: each step feeds the next."""
+        """Consumers, reaper, purge, sampler and topics, then poller, then connector and producer: each step feeds the next."""
         began = time.monotonic()
         poller = self._poller
         try:
             handlers = [(f"consumer:{name}", group.stop) for name, group in self._groups.items()]
             await _finish_by(began + _STOP_HANDLERS_BY_SECONDS, [
-                *handlers, ("dlq_reaper", self._reaper.stop), ("metrics_sampler", self._stop_sampler),
-                ("topics", self._stop_topics)])
+                *handlers, ("dlq_reaper", self._reaper.stop), ("retention_purger", self._retention.stop),
+                ("metrics_sampler", self._stop_sampler), ("topics", self._stop_topics)])
             if poller is not None:
                 await _finish_by(began + _STOP_POLLER_BY_SECONDS, [("outbox_poller", poller.stop)])
         finally:
@@ -604,10 +624,13 @@ class ServiceEventPlane:
         OUTBOX_PENDING.labels(service=self.service_name).set(pending)
         OUTBOX_OLDEST_PENDING_SECONDS.labels(service=self.service_name).set(oldest_seconds)
 
+    def _dead_letter_groups(self) -> list[str]:
+        """The plane's groups and the one of its outbox: a service that only publishes has that alone."""
+        return [*self._groups, f"{OUTBOX_GROUP_PREFIX}{self.service_name}"]
+
     async def _sample_dead_letters(self) -> None:
-        """The dead letters of the plane's groups and of its outbox: a service that only publishes has those alone."""
-        groups = [*self._groups, f"{OUTBOX_GROUP_PREFIX}{self.service_name}"]
-        for group_id, unresolved in (await self._dlq_store.count_unresolved_by_group(groups)).items():
+        counts = await self._dlq_store.count_unresolved_by_group(self._dead_letter_groups())
+        for group_id, unresolved in counts.items():
             DLQ_UNRESOLVED.labels(group=group_id).set(unresolved)
 
     async def _sample_lag(self) -> None:
@@ -668,7 +691,7 @@ class ServiceEventPlane:
         if self._poller is None:
             return {}
         tasks = {"outbox_poller": self._poller._task, "dlq_reaper": self._reaper._task,
-                 "metrics_sampler": self._sampler,
+                 "retention_purger": self._retention._task, "metrics_sampler": self._sampler,
                  **{f"consumer:{name}": group.task for name, group in self._groups.items()}}
         return {name: task for name, task in tasks.items() if task is not None}
 
@@ -832,6 +855,42 @@ def get_service_event_plane(service_name: str | None = None) -> ServiceEventPlan
         raise EventPlaneNotStartedError(f"no event plane is registered for {service_name!r}")
     raise EventPlaneNotStartedError(f"{len(planes)} event planes are registered, name one" if planes
                                     else "no event plane is registered")
+
+
+async def erase_user_events(user_id: UUID) -> int:
+    """Delete the event rows this service holds about ``user_id``, and return how many (IF-05, IF-16, MVP-054).
+
+    That is its own outbox rows, and the dead letters of its consumer groups and of its outbox. Two kinds stay: the
+    events of the erasure itself (``PROTOCOL_EVENT_TYPES``), and a crisis page that no clinician got yet
+    (``CRISIS_PAGE_EVENT_TYPES``). Its outbox row goes with the next call after it was sent, or with the retention
+    purge. Its unresolved dead letter stays, payload included, until the reaper sends it or, once it is parked, a person
+    resolves it; then it goes in the same two ways, together with the FAILED outbox row of that event. A FAILED row
+    without a dead letter stays for good.
+    Safe to repeat; an error can leave a part undone, so repeat it then.
+
+    Repeat it later in any case. A consumer, the reaper or the poller can be working on an event of the user at this
+    moment: a handler of the service still runs with it, and if that or the send fails, its dead letter is stored after
+    this call. The reaper does not write a deleted dead letter back into the outbox.
+
+    Raises:
+        EventPlaneNotStartedError: this process has no plane, or several.
+    """
+    plane = get_service_event_plane()
+    outbox, dlq, groups = plane._outbox_store, plane._dlq_store, plane._dead_letter_groups()
+    deleted = 0
+    # Twice: the poller can dead-letter an outbox row in between, and the dead letter of a page can wait for its outbox
+    # row. In this order: an event that the reaper put back before its dead letter was deleted is in the outbox by then.
+    for _ in range(2):
+        deleted += await dlq.delete_for_user(user_id, groups, keep_event_types=PROTOCOL_EVENT_TYPES,
+                                             keep_unresolved_event_types=CRISIS_PAGE_EVENT_TYPES)
+        deleted += await outbox.delete_for_user(user_id, keep_event_types=PROTOCOL_EVENT_TYPES,
+                                                keep_unsent_event_types=CRISIS_PAGE_EVENT_TYPES)
+    kept = (await outbox.count_unsent_for_user(user_id, CRISIS_PAGE_EVENT_TYPES)
+            + await dlq.count_unresolved_for_user(user_id, groups, CRISIS_PAGE_EVENT_TYPES))
+    logger.info("user_event_rows_erased", service=plane.service_name, rows=deleted)
+    if kept:
+        logger.warning("erasure_kept_unsent_crisis_rows", service=plane.service_name, rows=kept)
+    return deleted
 
 
 async def shutdown_service_event_plane(service_name: str | None = None) -> None:

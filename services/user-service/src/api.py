@@ -10,18 +10,26 @@ Principles: Clean API Design, Dependency Injection, DTOs
 """
 from __future__ import annotations
 
+import unicodedata
 from datetime import datetime
+from typing import Literal
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 import structlog
 
-from solace_security.middleware import AuthenticatedUser, require_roles
+from solace_security import audit_runtime
+from solace_security.audit import AuditEventType, AuditOutcome
+from solace_security.authorization import SubjectAccessChecker
+from solace_security.middleware import AuthenticatedUser, authorize_subject, require_roles
+from solace_security.middleware import get_current_user as get_principal
 
-from .domain.entities import UserPreferences
+from .domain.entities import UserPreferences, normalize_locale
 from .domain.value_objects import ConsentType, PasswordPolicy
 from .domain.service import CLINICIAN_NOT_ACTIVE, UpdateUserResult, UserService
+from .auth import SessionRevoker
 from .infrastructure.jwt_service import TokenPayload
 from .infrastructure.password_service import PasswordService
 # Re-exported for importers of ``src.api`` (``oauth.py`` line 36 imports TokenResponse from here
@@ -33,8 +41,10 @@ from .api_deps import (  # noqa: F401
     get_jwt_service,
     get_password_service,
     get_session_manager,
+    get_session_revoker,
     get_user_repository,
     get_user_service,
+    request_ip,
     user_to_response,
 )
 
@@ -52,6 +62,44 @@ class UpdateProfileRequest(BaseModel):
     locale: str | None = Field(default=None)
     avatar_url: str | None = Field(default=None, max_length=500)
     bio: str | None = Field(default=None, max_length=500)
+
+    # D-29: canonical ll or ll-CC, the form that chooses the crisis resources. None leaves the profile alone.
+    @field_validator("locale")
+    @classmethod
+    def _canonical_locale(cls, value: str | None) -> str | None:
+        return None if value is None else normalize_locale(value)
+
+    # These rules are for new input only. The User entity is built from every stored row, so it must
+    # not refuse a value that was stored before them. No message quotes the value.
+    @field_validator("avatar_url")
+    @classmethod
+    def _plain_https_url(cls, value: str | None) -> str | None:
+        # "" removes the picture: None means "leave unchanged".
+        if value and not _is_plain_https_url(value):
+            raise ValueError("avatar_url must be an absolute https URL without credentials, spaces or markup")
+        return value
+
+    @field_validator("bio")
+    @classmethod
+    def _plain_text_bio(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.replace("\r\n", "\n")
+        if any(c in "<>" or (c not in "\n\t" and unicodedata.category(c) == "Cc") for c in value):
+            raise ValueError("bio must be plain text without '<', '>' or control characters")
+        return value
+
+
+def _is_plain_https_url(value: str) -> bool:
+    # Checked on the raw text first: urlsplit silently drops tabs, newlines and leading spaces.
+    if any(c in '\\<>"' or c.isspace() or unicodedata.category(c) == "Cc" for c in value):
+        return False
+    try:
+        parts = urlsplit(value)
+        _ = parts.port  # raises for a port that is not a number in range
+    except ValueError:
+        return False
+    return parts.scheme == "https" and bool(parts.hostname) and "@" not in parts.netloc
 
 
 class PreferencesResponse(BaseModel):
@@ -113,6 +161,24 @@ class ConsentResponse(BaseModel):
     ip_address: str | None = Field(default=None, description="IP address")
 
 
+class ServiceErasureResponse(BaseModel):
+    """What one service reported about an erasure."""
+    service_name: str = Field(..., description="Service name")
+    status: Literal["complete", "pending"] = Field(..., description="Whether the service has reported")
+    completed_at: datetime | None = Field(default=None, description="When the service finished")
+    stores: dict[str, int] = Field(default_factory=dict, description="Erased rows per store")
+
+
+class ErasureStatusResponse(BaseModel):
+    """Status of an erasure request."""
+    request_id: UUID = Field(..., description="Erasure request ID")
+    user_id: UUID = Field(..., description="ID of the erased user")
+    status: Literal["fanout", "complete"] = Field(..., description="complete once every service has reported")
+    requested_at: datetime = Field(..., description="When the account was deleted")
+    completed_at: datetime | None = Field(default=None, description="When the last service reported")
+    services: list[ServiceErasureResponse] = Field(..., description="Every service that must report")
+
+
 # --- Helper Functions ---
 
 # Messages for the service error codes a client can act on; any other code gets the route's own fixed text.
@@ -134,6 +200,24 @@ def _error_detail(error_code: str | None, message: str) -> dict[str, str]:
         "code": error_code or "UNKNOWN_ERROR",
         "message": _ERROR_MESSAGES.get(error_code or "", message),
     }
+
+
+async def _audit_change(
+    event_type: AuditEventType,
+    action: str,
+    *,
+    actor_id: str,
+    resource_type: str,
+    resource_id: UUID,
+    subject_user_id: UUID,
+    details: dict[str, str | bool],
+) -> None:
+    """Write the audit row of a stored change that a user made. A slow trail holds the answer back a second at most."""
+    await audit_runtime.bounded(audit_runtime.audit(
+        event_type, actor_id=actor_id, actor_type="user", action=action, outcome=AuditOutcome.SUCCESS,
+        resource_type=resource_type, resource_id=str(resource_id), subject_user_id=str(subject_user_id),
+        details=details,
+    ))
 
 
 def preferences_to_response(prefs: UserPreferences) -> PreferencesResponse:
@@ -163,6 +247,7 @@ def preferences_to_response(prefs: UserPreferences) -> PreferencesResponse:
     "/users/me",
     response_model=UserResponse,
     tags=["Users"],
+    dependencies=[Depends(audit_runtime.audit_phi_access("user_profile"))],
 )
 async def get_current_user_profile(
     current_user: TokenPayload = Depends(get_current_user),
@@ -245,6 +330,7 @@ async def complete_account_setup(
     "/users/me/preferences",
     response_model=PreferencesResponse,
     tags=["Preferences"],
+    dependencies=[Depends(audit_runtime.audit_phi_access("user_preferences"))],
 )
 async def get_preferences(
     current_user: TokenPayload = Depends(get_current_user),
@@ -299,6 +385,7 @@ async def update_preferences(
     "/users/me/consent",
     response_model=list[ConsentResponse],
     tags=["Consent"],
+    dependencies=[Depends(audit_runtime.audit_phi_access("consent_record"))],
 )
 async def get_consent_records(
     current_user: TokenPayload = Depends(get_current_user),
@@ -331,8 +418,9 @@ async def record_consent(
     request: Request,
     current_user: TokenPayload = Depends(get_current_user),
     user_service: UserService = Depends(get_user_service),
+    session_revoker: SessionRevoker = Depends(get_session_revoker),
 ) -> ConsentResponse:
-    """Record a consent decision."""
+    """Record a consent decision. Revoking a required consent ends every session of the user, this one too (MVP-100)."""
     # Parse and validate consent type
     try:
         consent_type = ConsentType(request_data.consent_type)
@@ -347,14 +435,19 @@ async def record_consent(
         consent_type=consent_type,
         granted=request_data.granted,
         version=request_data.version,
-        ip_address=request.client.host if request.client else None,
+        ip_address=request_ip(request),
         user_agent=request.headers.get("user-agent"),
     )
 
     if not result.success or not result.consent:
+        message = "Consent could not be recorded"
+        if result.current_version:
+            # In the message, because the error envelope of an edge service drops every other key.
+            message = ("This is not the current version of the document. The current version is "
+                       f"{result.current_version}. Read that version and accept it")
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=_error_detail(result.error_code, "Consent could not be recorded"),
+            detail=_error_detail(result.error_code, message),
         )
 
     logger.info(
@@ -363,6 +456,28 @@ async def record_consent(
         consent_type=request_data.consent_type,
         granted=request_data.granted,
     )
+    # Before the sessions are ended: the change is stored, also when that fails.
+    await _audit_change(
+        AuditEventType.CONSENT_CHANGED, "POST /api/v1/users/me/consent", actor_id=str(current_user.user_id),
+        resource_type="consent_record", resource_id=result.consent.consent_id, subject_user_id=current_user.user_id,
+        details={"consent_type": result.consent.consent_type.value, "granted": result.consent.granted,
+                 "consent_version": result.consent.version},
+    )
+
+    if consent_type.is_required() and not result.consent.granted:
+        try:
+            await session_revoker.revoke_all(
+                current_user.user_id, reason="consent_revoked", caller=current_user.session_id)
+        except Exception as e:
+            # A 201 would claim that chat is closed, while the tokens that are out still say otherwise.
+            logger.error("consent_session_revocation_failed", user_id=str(current_user.user_id),
+                         error_type=type(e).__name__)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=_error_detail(
+                    "SESSION_REVOCATION_FAILED",
+                    "Your choice was saved, but your sessions could not be ended. Send the same request again"),
+            ) from None
 
     return ConsentResponse(
         consent_id=result.consent.consent_id,
@@ -375,7 +490,12 @@ async def record_consent(
     )
 
 
-# --- Admin Endpoints (Protected) ---
+# --- User Lookup by ID (Protected) ---
+
+
+def get_subject_checker(request: Request) -> SubjectAccessChecker | None:
+    """The clinician access checker from app state; None means the shared PostgreSQL one."""
+    return getattr(request.app.state.service, "subject_checker", None)
 
 
 @router.get(
@@ -383,20 +503,22 @@ async def record_consent(
     # sibling routes like /users/on-call-clinicians are not shadowed (REV-03).
     "/users/{user_id:uuid}",
     response_model=UserResponse,
-    tags=["Admin"],
+    tags=["Users"],
+    dependencies=[Depends(audit_runtime.audit_phi_access(
+        "user_profile", subject=lambda request: str(request.path_params["user_id"])))],
 )
 async def get_user_by_id(
     user_id: UUID,
-    current_user: TokenPayload = Depends(get_current_user),
+    principal: AuthenticatedUser = Depends(get_principal),
+    checker: SubjectAccessChecker | None = Depends(get_subject_checker),
     user_service: UserService = Depends(get_user_service),
 ) -> UserResponse:
-    """Get user by ID (admin only)."""
-    # Check if admin or clinician
-    if current_user.role not in ["admin", "clinician", "system"]:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Insufficient permissions",
-        )
+    """
+    Get a user by ID: the user themself, or a clinician who is assigned to them or acknowledged a crisis
+    episode of theirs in the last 72 hours (D-21, MVP-120). Everyone else gets 403, admins included, and
+    the same 403 for an ID that does not exist.
+    """
+    await authorize_subject(principal, user_id, checker=checker)
 
     user = await user_service.get_user(user_id)
     if not user:
@@ -408,7 +530,7 @@ async def get_user_by_id(
     return user_to_response(user)
 
 
-# --- On-Call Clinician Endpoints ---
+# --- On-Call Clinician and Admin Endpoints ---
 
 
 class OnCallClinicianResponse(BaseModel):
@@ -512,6 +634,11 @@ async def set_on_call_status(
         is_on_call=request.is_on_call,
         admin_id=admin.user_id,
     )
+    await _audit_change(
+        AuditEventType.ADMIN_ONCALL_CHANGED, "PUT /api/v1/users/{user_id}/on-call", actor_id=admin.user_id,
+        resource_type="clinician", resource_id=user_id, subject_user_id=user_id,
+        details={"on_call": request.is_on_call, "backup": False},
+    )
 
 
 @router.put(
@@ -533,6 +660,11 @@ async def set_clinician_on_call(
         is_on_call=request.on_call,
         backup=request.on_call and request.backup,
         admin_id=admin.user_id,
+    )
+    await _audit_change(
+        AuditEventType.ADMIN_ONCALL_CHANGED, "PUT /api/v1/admin/clinicians/{user_id}/on-call", actor_id=admin.user_id,
+        resource_type="clinician", resource_id=user_id, subject_user_id=user_id,
+        details={"on_call": request.on_call, "backup": request.on_call and request.backup},
     )
 
 
@@ -557,4 +689,42 @@ async def create_assignment(
             status_code=codes.get(result.error_code or "", status.HTTP_500_INTERNAL_SERVER_ERROR),
             detail=_error_detail(result.error_code, "Assignment failed"),
         )
+    await _audit_change(
+        AuditEventType.ADMIN_ASSIGNMENT_CHANGED, "POST /api/v1/admin/assignments", actor_id=admin.user_id,
+        resource_type="clinician", resource_id=request.clinician_id, subject_user_id=request.user_id,
+        details={"role": "clinician"},
+    )
     return AssignmentResponse(clinician_id=request.clinician_id, user_id=request.user_id)
+
+
+@router.get(
+    "/admin/erasure-requests/{request_id}",
+    response_model=ErasureStatusResponse,
+    tags=["Admin"],
+)
+async def get_erasure_request(
+    request_id: UUID,
+    _admin: AuthenticatedUser = Depends(require_roles("admin")),
+    user_service: UserService = Depends(get_user_service),
+) -> ErasureStatusResponse:
+    """Which services have erased a deleted user's data, and which have not yet (admin only, MVP-029)."""
+    erasure = await user_service.get_erasure_status(request_id)
+    if erasure is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=_error_detail("ERASURE_REQUEST_NOT_FOUND", "Erasure request not found"),
+        )
+    return ErasureStatusResponse(
+        request_id=erasure.request_id,
+        user_id=erasure.user_id,
+        status=erasure.status,
+        requested_at=erasure.requested_at,
+        completed_at=erasure.completed_at,
+        services=[
+            ServiceErasureResponse(service_name=name, status="pending")
+            if done is None
+            else ServiceErasureResponse(
+                service_name=name, status="complete", completed_at=done.completed_at, stores=done.stores)
+            for name, done in erasure.services.items()
+        ],
+    )

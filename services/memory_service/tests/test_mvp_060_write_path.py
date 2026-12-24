@@ -19,6 +19,7 @@ from services.memory_service.src.domain.models import MemoryRecord, MemoryServic
 from services.memory_service.src.domain.service import MemoryService
 from services.memory_service.src.infrastructure import postgres_repo
 from services.memory_service.src.infrastructure.postgres_repo import PostgresRepository
+from solace_common.request_context import acting_as_user
 from solace_infrastructure.gdpr import ErasureIncomplete
 from solace_infrastructure.runtime import StartupDependencyError
 
@@ -135,6 +136,9 @@ class _GatedStores:
             await self._store("set_working_memory", working_memory.user_id)
 
     async def set_session_state(self, state) -> None: ...
+
+    def is_initialized(self) -> bool:
+        return True
 
     async def store_vector(self, record) -> None:
         await self._store("store_vector", record.user_id)
@@ -592,7 +596,8 @@ async def test_mvp_060_erasure_covers_the_tables_that_exist(recording_cpm, fake_
         return next(statuses)
 
     monkeypatch.setattr(recording_cpm.connection, "execute", _execute)
-    counts = await PostgresRepository(codec=fake_codec).delete_user_data(user_id)
+    with acting_as_user(user_id):  # refused otherwise (WS-17.11)
+        counts = await PostgresRepository(codec=fake_codec).delete_user_data(user_id)
     executed = recording_cpm.connection.executed
     assert [sql.split(" WHERE ")[0].strip() for sql, _ in executed] == [
         "DELETE FROM memory_records", "DELETE FROM session_summaries",

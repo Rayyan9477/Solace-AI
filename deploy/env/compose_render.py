@@ -14,7 +14,8 @@ variables can leak into the render. The rendered configuration is returned, neve
 Two normalizations of compose's output are undone so the result says what a container gets:
 
 - compose writes a literal ``$`` in a value as ``$$``; ``environment`` values are returned
-  unescaped (a bcrypt hash renders as itself). Other fields keep compose's escaping.
+  unescaped (a bcrypt hash renders as itself). Other fields keep compose's escaping, the
+  ``content`` of a config included.
 - compose inlines ``env_file`` contents into ``environment`` and drops the ``env_file`` key, so
   the placeholder holds a single probe variable: every service whose environment received it
   is reported with ``env_file: [".env.prod"]`` and the probe is removed. Any other
@@ -42,6 +43,7 @@ PASSTHROUGH_ENV = (
     "ProgramData", "ProgramFiles", "DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT",
 )
 
+SECRETS_TARGET = "/run/secrets/"
 ENV_FILE_PLACEHOLDER = ".env.prod"
 ENV_FILE_PROBE = "SOLACE_RENDER_ENV_FILE_PROBE"
 
@@ -72,6 +74,32 @@ def format_env_file(values: Mapping[str, str]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def secret_mounts(config: Mapping, service: str) -> dict[str, str]:
+    """``{source: container path}`` of everything a rendered ``service`` mounts under ``/run/secrets``."""
+    spec = config["services"][service]
+    mounts = [(m["source"], m.get("target") or m["source"]) for kind in ("configs", "secrets") for m in spec.get(kind) or []]
+    paths = {source: target if target.startswith("/") else SECRETS_TARGET + target for source, target in mounts}
+    return {source: path for source, path in paths.items() if path.startswith(SECRETS_TARGET)}
+
+
+def container_environment(config: Mapping, service: str) -> dict[str, str]:
+    """The environment the process of a rendered ``service`` sees: every ``NAME_FILE`` of a mounted secret (IF-22)
+    replaced by ``NAME`` with the file's content, less its one trailing newline. Compare it, never print it."""
+    sources = {path: source for source, path in secret_mounts(config, service).items()}
+    out: dict[str, str] = {}
+    for name, value in (config["services"][service].get("environment") or {}).items():
+        if not name.endswith("_FILE") or name == "SSL_CERT_FILE" or not str(value).startswith(SECRETS_TARGET):
+            out[name] = value
+            continue
+        if value not in sources:
+            raise ComposeRenderError(f"{service}: {name} names a file that the service does not mount")
+        definition = config["configs"][sources[value]]
+        text = definition.get("content")
+        text = Path(definition["file"]).read_text(encoding="utf-8") if text is None else text.replace("$$", "$")
+        out[name.removesuffix("_FILE").removesuffix("_")] = text.removesuffix("\n")
+    return out
+
+
 def _scrubbed_env() -> dict[str, str]:
     allowed = {name.upper() for name in PASSTHROUGH_ENV}
     return {k: v for k, v in os.environ.items() if k.upper() in allowed}
@@ -88,10 +116,13 @@ def render_compose_config(
     *,
     profiles: Sequence[str] = (),
     workdir: Path,
+    secret_files: Mapping[str, str] | None = None,
 ) -> dict:
     """Render the merged compose configuration of ``files`` under ``env`` and return it as a dict.
 
-    ``files`` are repository-relative (or absolute) compose file paths, merged in order.
+    ``files`` are repository-relative (or absolute) compose file paths, merged in order. With
+    ``secret_files`` (``{source: value}``) each value is written to ``<workdir>/secrets/<source>`` and
+    ``SOLACE_SECRETS_DIR`` names that directory; without it ``env`` decides.
     Raises ``ComposeRenderError`` when the docker CLI is missing or compose exits non-zero
     (for example when a ``${VAR:?message}`` variable is unset).
     """
@@ -111,6 +142,13 @@ def render_compose_config(
             raise ValueError(f"two compose files share the name {source.name}")
         shutil.copyfile(source, target)
         copied.append(target)
+
+    if secret_files is not None:
+        secrets_dir = workdir / "secrets"
+        secrets_dir.mkdir(mode=0o700, exist_ok=True)
+        for name, value in secret_files.items():
+            (secrets_dir / name).write_text(value, encoding="utf-8")
+        env = {**env, "SOLACE_SECRETS_DIR": secrets_dir.as_posix()}
 
     env_file = workdir / "render.env"
     env_file.write_text(format_env_file(env), encoding="utf-8")

@@ -34,7 +34,7 @@ def test_strict_db_clients_verify_tls(render):
 
 def test_migrate_runs_as_solace_migrator(render):
     m = render("dev").services["migrate"]
-    assert m["environment"]["DATABASE_URL"].startswith("postgresql+asyncpg://solace_migrator:")
+    assert render("dev").container_env("migrate")["DATABASE_URL"].startswith("postgresql+asyncpg://solace_migrator:")
     assert m["command"] == ["python", "-m", "scripts.db.migrate", "upgrade", "head"] and m["restart"] == "no"
 
 def test_built_services_are_tagged_for_ci():
@@ -53,9 +53,9 @@ def test_built_services_are_tagged_for_ci():
 
 def test_app_password_is_not_the_superuser_password(render):
     r = render("strict")
-    su = r.services["postgres"]["environment"]["POSTGRES_PASSWORD"]
+    su = r.container_env("postgres")["POSTGRES_PASSWORD"]
     assert su == r.env["POSTGRES_SUPERUSER_PASSWORD"]
-    assert all(r.services[s]["environment"]["POSTGRES_PASSWORD"] != su for s in APP_SERVICES)
+    assert all(r.container_env(s)["POSTGRES_PASSWORD"] != su for s in APP_SERVICES)
 
 @pytest.mark.integration
 @pytest.mark.e2e
@@ -79,11 +79,11 @@ LEGACY_DB_PASSWORDS = {"user-service": "USER_DB_PASSWORD", "diagnosis-service": 
 def _password_mismatches(r):
     """Names (never values) of every role password that differs from the one init-db creates the role with."""
     from urllib.parse import unquote, urlsplit
-    pg = r.services["postgres"]["environment"]
+    pg = r.container_env("postgres")
     app_pw, migrator_pw = pg["SOLACE_APP_PASSWORD"], pg["SOLACE_MIGRATOR_PASSWORD"]
     bad = []
     for svc in APP_SERVICES:
-        env = r.services[svc]["environment"]
+        env = r.container_env(svc)
         if env.get("POSTGRES_PASSWORD") != app_pw:
             bad.append(f"{svc}:POSTGRES_PASSWORD")
         alias = LEGACY_DB_PASSWORDS.get(svc)
@@ -91,7 +91,7 @@ def _password_mismatches(r):
             bad.append(f"{svc}:{alias}")
     for svc, name, user, expected in (("safety-service", "SAFETY_REPO_POSTGRES_DSN", "solace_app", app_pw),
                                       ("migrate", "DATABASE_URL", "solace_migrator", migrator_pw)):
-        url = urlsplit(r.services[svc]["environment"][name])
+        url = urlsplit(r.container_env(svc)[name])
         if url.username != user or url.password is None or unquote(url.password) != expected:
             bad.append(f"{svc}:{name}")
     return bad

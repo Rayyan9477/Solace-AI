@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 from fastapi.testclient import TestClient
 from fixtures import InMemoryUserPreferencesRepository, InMemoryUserRepository
-from test_oauth_endpoints import _build_oauth_app, _stub_verifier_for
+from test_oauth_endpoints import HTTPS, START, _build_oauth_app, _stub_verifier_for
 
 from src.domain.entities import User
 from src.domain.service import UserService
@@ -151,13 +151,14 @@ async def test_mvp_215_store_failures_during_an_active_lock_do_not_extend_it(use
 async def test_mvp_219_google_callback_refuses_a_locked_pending_account():
     email = "locked-pending@example.com"
     app = _build_oauth_app(store=InMemoryOAuthStateStore(), verifier=_stub_verifier_for(email))
-    with TestClient(app) as client:
+    with TestClient(app, base_url=HTTPS) as client:
         # Verified but not yet active, so the callback does not activate the account.
-        await app.state.service.user_repository.save(_user(
+        user = await app.state.service.user_repository.save(_user(
             email=email, status=AccountStatus.PENDING_VERIFICATION, login_attempts=5, locked_until=_future()))
-        start = client.get("/api/v1/auth/oauth/google/start", follow_redirects=False)
+        await app.state.service.oauth_account_repository.link(user.user_id, "google", "google-sub-123")
+        start = client.get(START, follow_redirects=False)
         state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
         response = client.get("/api/v1/auth/oauth/google/callback", params={"code": "c-1", "state": state},
                               follow_redirects=False)
-    assert response.status_code == 403, response.text
-    assert "access_token" not in response.json()
+    assert response.status_code == 302, response.text
+    assert response.headers["location"] == "https://app.example/auth/done?error=account_unavailable"

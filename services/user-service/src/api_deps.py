@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 import structlog
 
 from solace_infrastructure.runtime import is_strict_environment
+from solace_security.rate_limit import client_ip
 
 from .domain.entities import User
 from .domain.service import UserService
@@ -36,7 +37,7 @@ from .infrastructure.jwt_service import (
 )
 from .infrastructure.password_service import PasswordService
 from .infrastructure.repository import UserRepository
-from .auth import RefreshRotationStore, SessionManager, SessionRevoker
+from .auth import RefreshRotationStore, SessionManager, SessionRevoker, StepUpGuard
 
 logger = structlog.get_logger(__name__)
 
@@ -68,6 +69,20 @@ class UserResponse(BaseModel):
 def in_strict_environment() -> bool:
     """Strict when the service's own ``USER_SERVICE_ENV`` OR the bare ``ENVIRONMENT`` is staging or production (D-14)."""
     return is_strict_environment(os.environ.get("USER_SERVICE_ENV") or "") or is_strict_environment()
+
+
+# The width of the ``ip_address`` columns: the longest text of an IPv6 address.
+_MAX_IP_LENGTH = 45
+
+
+def request_ip(request: Request) -> str | None:
+    """The caller's address for a session or a consent record, or None when it is not known (MVP-326).
+
+    Behind Caddy it is the address that Caddy saw (``TRUSTED_PROXY_HOPS``), not Caddy's own. A record must not hold a
+    word that looks like an address, and an address too long to be one must not refuse a consent.
+    """
+    address = client_ip(request)
+    return None if address == "unknown" or len(address) > _MAX_IP_LENGTH else address
 
 
 def token_error_message(error: JWTError) -> str:
@@ -173,6 +188,17 @@ def get_rotation_store(request: Request) -> RefreshRotationStore:
             detail="Refresh rotation store not available",
         )
     return state.rotation_store
+
+
+def get_step_up_guard(request: Request) -> StepUpGuard:
+    """Get step-up guard from app state. Without one nobody would count the wrong passwords."""
+    state = request.app.state.service
+    if not state.step_up_guard:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": "IDENTITY_BACKEND_UNAVAILABLE", "message": "Sign-in service is unavailable, try again later"},
+        )
+    return state.step_up_guard
 
 
 async def get_current_user(

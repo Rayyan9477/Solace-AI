@@ -13,6 +13,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
+from .production_guards import is_strict_environment
 
 logger = structlog.get_logger(__name__)
 
@@ -34,6 +35,30 @@ class AuditEventType(str, Enum):
     SYSTEM_EVENT = "system_event"
     USER_ACTION = "user_action"
     ADMIN_ACTION = "admin_action"
+    # IF-14: the event types written by solace_security.audit_runtime.
+    AUTH_LOGIN_SUCCEEDED = "auth_login_succeeded"
+    AUTH_LOGIN_FAILED = "auth_login_failed"
+    AUTH_LOCKOUT = "auth_lockout"
+    AUTH_LOGOUT = "auth_logout"
+    AUTH_TOKEN_REFRESHED = "auth_token_refreshed"  # noqa: S105 - event name
+    AUTH_TOKEN_REVOKED = "auth_token_revoked"  # noqa: S105 - event name
+    AUTH_PASSWORD_CHANGED = "auth_password_changed"  # noqa: S105 - event name
+    AUTH_PASSWORD_RESET = "auth_password_reset"  # noqa: S105 - event name
+    AUTH_MFA_ENROLLED = "auth_mfa_enrolled"
+    AUTH_MFA_FAILED = "auth_mfa_failed"
+    AUTH_OAUTH_LOGIN = "auth_oauth_login"
+    ACCOUNT_DELETED = "account_deleted"
+    ACCOUNT_ERASED_IN_SERVICE = "account_erased_in_service"
+    PHI_READ = "phi_read"
+    PHI_WRITE = "phi_write"
+    PHI_DELETE = "phi_delete"
+    CRISIS_ALERT_SENT = "crisis_alert_sent"
+    CRISIS_ALERT_FAILED = "crisis_alert_failed"
+    CRISIS_ALERT_ACKNOWLEDGED = "crisis_alert_acknowledged"
+    ADMIN_CLINICIAN_PROVISIONED = "admin_clinician_provisioned"
+    ADMIN_ONCALL_CHANGED = "admin_oncall_changed"
+    ADMIN_ASSIGNMENT_CHANGED = "admin_assignment_changed"
+    CONSENT_CHANGED = "consent_changed"
 
 
 class AuditOutcome(str, Enum):
@@ -64,32 +89,37 @@ class AuditSettings(BaseSettings):
     async_logging: bool = Field(default=False)
     hmac_key: str = Field(
         default="",
+        repr=False,
         description="HMAC key for audit chain integrity. Set via AUDIT_HMAC_KEY env var.",
+    )
+    hmac_retired_keys_json: str = Field(
+        default="[]",
+        repr=False,
+        description="JSON array of earlier HMAC keys, which only verify. Set via AUDIT_HMAC_RETIRED_KEYS_JSON.",
     )
     model_config = SettingsConfigDict(env_prefix="AUDIT_", env_file=".env", extra="ignore")
 
     def validate_hmac_key_for_environment(self) -> None:
         """Validate HMAC key configuration based on the deployment environment.
 
-        In production, an empty HMAC key compromises audit chain integrity
-        (HIPAA compliance). Raises RuntimeError in production, logs a warning
-        in other environments.
+        An empty or blank HMAC key compromises audit chain integrity (HIPAA
+        compliance). Raises RuntimeError in strict environments (staging and
+        production), logs a critical message in the others.
         """
-        if self.hmac_key:
+        if self.hmac_key.strip():
             return
-        environment = os.getenv("ENVIRONMENT", "development").lower()
-        if environment == "production":
+        if is_strict_environment():
             raise RuntimeError(
-                "AUDIT_HMAC_KEY must be set in production. An empty HMAC key "
+                "AUDIT_HMAC_KEY must be set in staging and production. An empty HMAC key "
                 "disables tamper-resistant audit chain verification, violating "
                 "HIPAA audit log integrity requirements."
             )
         logger.critical(
             "audit_hmac_key_empty",
-            environment=environment,
+            environment=os.getenv("ENVIRONMENT", "development").lower(),
             message="AUDIT_HMAC_KEY is empty. Audit chain integrity uses plain "
                     "hashes instead of HMAC. Set AUDIT_HMAC_KEY before deploying "
-                    "to production.",
+                    "to staging or production.",
         )
 
 
@@ -134,25 +164,34 @@ class AuditEvent(BaseModel):
     def compute_hash(self, algorithm: str = "sha256", hmac_key: str = "") -> str:
         """Compute hash of event for integrity verification.
 
+        Covers every field except ``event_hash`` itself, so a changed owner, role,
+        address or detail shows. Raises ValueError (or TypeError) when the event
+        holds a value that JSON cannot represent.
+
         Uses HMAC when hmac_key is provided for tamper-resistant chain integrity.
         Falls back to plain hash when no key is available (testing only).
         """
-        data = {
-            "event_id": self.event_id,
-            "timestamp": self.timestamp.isoformat(),
-            "event_type": self.event_type.value,
-            "action": self.action,
-            "outcome": self.outcome.value,
-            "actor_id": self.actor.actor_id,
-            "resource_id": self.resource.resource_id if self.resource else None,
-            "previous_hash": self.previous_hash,
-        }
-        canonical = json.dumps(data, sort_keys=True, separators=(",", ":"))
+        # warnings=False: pydantic's warnings quote the field value.
+        data = self.model_dump(mode="json", exclude={"event_hash"}, warnings=False)
+        data["actor"]["roles"] = sorted(data["actor"]["roles"])
+        canonical = json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)
         if hmac_key:
             return hmac_mod.new(
                 hmac_key.encode(), canonical.encode(), algorithm,
             ).hexdigest()
         return hashlib.new(algorithm, canonical.encode()).hexdigest()
+
+    def sealed(self, algorithm: str, hmac_key: str) -> AuditEvent:
+        """Return a detached copy in its stored (JSON) form, with its ``event_hash``.
+
+        The copy shares nothing with this event, so a later change to the caller's
+        actor or details cannot look like tampering. ``log`` gives the store a copy of
+        its own as well, so the event it returns is safe to change too.
+        """
+        detached = AuditEvent.model_validate(
+            self.model_dump(mode="json", exclude={"event_hash"}, warnings=False),
+        )
+        return detached.model_copy(update={"event_hash": detached.compute_hash(algorithm, hmac_key)})
 
     def to_log_dict(self) -> dict[str, Any]:
         """Convert to dictionary for logging."""
@@ -174,6 +213,25 @@ class AuditEvent(BaseModel):
             "duration_ms": self.duration_ms,
             "event_hash": self.event_hash,
         }
+
+
+def _is_intact(events: list[AuditEvent], start_id: str, end_id: str,
+               settings: AuditSettings) -> bool:
+    """Recompute every hash of ``events`` and check that they link from start to end."""
+    if not events or events[0].event_id != start_id or events[-1].event_id != end_id:
+        return False
+    previous: AuditEvent | None = None
+    for event in events:
+        try:
+            expected = event.compute_hash(settings.hash_algorithm, settings.hmac_key)
+        except (TypeError, ValueError):  # log() never stores such an event
+            return False
+        if event.event_hash != expected:
+            return False
+        if previous is not None and event.previous_hash != previous.event_hash:
+            return False
+        previous = event
+    return True
 
 
 class AuditStore(ABC):
@@ -200,26 +258,46 @@ class AuditStore(ABC):
         """Verify integrity of audit chain."""
         pass
 
+    def iter_range(self, start_id: str, end_id: str) -> list[AuditEvent]:
+        """Return the events from start to end, both included, in chain order.
+
+        Empty when an id is unknown or the range is reversed. Not abstract: a store
+        without it still works, but ``AuditLogger.verify_integrity`` returns False.
+        """
+        raise NotImplementedError
+
     def get_latest_hash(self) -> str | None:
         """Return the most recent event's ``event_hash`` (the chain tip), or None.
 
         REV-14: an AuditLogger rehydrates ``_last_hash`` from this on startup so
         the tamper-evident chain continues across process restarts instead of
-        forking with ``previous_hash=None``. The default returns None (no
-        rehydration); durable stores override it.
+        forking with ``previous_hash=None``, and reads it again for every event.
+        The default returns None (the logger then keeps its own tip); durable
+        stores override it.
         """
         return None
 
 
 class InMemoryAuditStore(AuditStore):
-    """In-memory audit store for testing and development."""
+    """In-memory audit store for testing and development.
+
+    Takes and returns copies: ``frozen`` does not protect an event's details, actor
+    and resource, so a shared one could change the stored record.
+    """
 
     def __init__(self) -> None:
         self._events: list[AuditEvent] = []
         self._index: dict[str, int] = {}
         self._lock = threading.Lock()
+        # Held by every AuditLogger on this store from reading the tip to the append.
+        self.chain_lock = threading.RLock()
+
+    @staticmethod
+    def _copies(events: list[AuditEvent]) -> list[AuditEvent]:
+        return [event.model_copy(deep=True) for event in events]
 
     def store(self, event: AuditEvent) -> None:
+        event = event.model_copy(deep=True)
         with self._lock:
             self._index[event.event_id] = len(self._events)
             self._events.append(event)
@@ -240,12 +318,12 @@ class InMemoryAuditStore(AuditStore):
                 results = [e for e in results if e.timestamp >= filters["start_time"]]
             if "end_time" in filters:
                 results = [e for e in results if e.timestamp <= filters["end_time"]]
-            return results[offset:offset + limit]
+            return self._copies(results[offset:offset + limit])
 
     def get_by_id(self, event_id: str) -> AuditEvent | None:
         with self._lock:
             idx = self._index.get(event_id)
-            return self._events[idx] if idx is not None else None
+            return self._events[idx].model_copy(deep=True) if idx is not None else None
 
     def verify_chain(self, start_id: str, end_id: str) -> bool:
         with self._lock:
@@ -260,9 +338,17 @@ class InMemoryAuditStore(AuditStore):
                     return False
             return True
 
+    def iter_range(self, start_id: str, end_id: str) -> list[AuditEvent]:
+        with self._lock:
+            start_idx = self._index.get(start_id)
+            end_idx = self._index.get(end_id)
+            if start_idx is None or end_idx is None or start_idx > end_idx:
+                return []
+            return self._copies(self._events[start_idx:end_idx + 1])
+
     def get_all(self) -> list[AuditEvent]:
         with self._lock:
-            return list(self._events)
+            return self._copies(self._events)
 
     def get_latest_hash(self) -> str | None:
         with self._lock:
@@ -308,6 +394,10 @@ class AsyncAuditStore(ABC):
         """Close store connections."""
         pass
 
+    async def iter_range(self, start_id: str, end_id: str) -> list[AuditEvent]:
+        """Async counterpart of ``AuditStore.iter_range``."""
+        raise NotImplementedError
+
     async def get_latest_hash(self) -> str | None:
         """Return the most recent event's ``event_hash`` (the chain tip), or None.
 
@@ -318,68 +408,12 @@ class AsyncAuditStore(ABC):
 
 
 class PostgresAuditStore(AsyncAuditStore):
-    """PostgreSQL-backed audit store for production use.
+    """Retired PostgreSQL store: ``initialize()`` refuses.
 
-    Stores audit events in an append-only PostgreSQL table with
-    HMAC-based chain integrity verification.
+    The authoritative trail is the ``audit_events`` table of migration slot 011,
+    written by ``solace_security.audit_runtime`` (D-10). This class described a
+    different table of the same name.
     """
-
-    CREATE_TABLE_SQL = """
-    CREATE TABLE IF NOT EXISTS audit_events (
-        event_id VARCHAR(36) PRIMARY KEY,
-        timestamp TIMESTAMPTZ NOT NULL,
-        event_type VARCHAR(50) NOT NULL,
-        action VARCHAR(200) NOT NULL,
-        outcome VARCHAR(20) NOT NULL,
-        severity VARCHAR(20) NOT NULL DEFAULT 'info',
-        actor_id VARCHAR(200) NOT NULL,
-        actor_type VARCHAR(20) NOT NULL DEFAULT 'user',
-        ip_address VARCHAR(45),
-        user_agent TEXT,
-        session_id VARCHAR(200),
-        actor_roles JSONB NOT NULL DEFAULT '[]',
-        resource_type VARCHAR(100),
-        resource_id VARCHAR(200),
-        resource_name VARCHAR(300),
-        resource_owner_id VARCHAR(200),
-        contains_phi BOOLEAN NOT NULL DEFAULT FALSE,
-        details JSONB NOT NULL DEFAULT '{}',
-        request_id VARCHAR(200),
-        correlation_id VARCHAR(200),
-        duration_ms DOUBLE PRECISION,
-        error_message TEXT,
-        previous_hash VARCHAR(128),
-        event_hash VARCHAR(128),
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    )
-    """
-
-    CREATE_INDEXES_SQL = [
-        "CREATE INDEX IF NOT EXISTS idx_audit_event_type ON audit_events(event_type)",
-        "CREATE INDEX IF NOT EXISTS idx_audit_actor_id ON audit_events(actor_id)",
-        "CREATE INDEX IF NOT EXISTS idx_audit_resource_id ON audit_events(resource_id)",
-        "CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_events(timestamp)",
-        "CREATE INDEX IF NOT EXISTS idx_audit_contains_phi ON audit_events(contains_phi) WHERE contains_phi = TRUE",
-    ]
-
-    IMMUTABILITY_RULES_SQL = [
-        """DO $$ BEGIN
-            IF NOT EXISTS (
-                SELECT 1 FROM pg_rules
-                WHERE rulename = 'prevent_audit_update' AND tablename = 'audit_events'
-            ) THEN
-                CREATE RULE prevent_audit_update AS ON UPDATE TO audit_events DO INSTEAD NOTHING;
-            END IF;
-        END $$""",
-        """DO $$ BEGIN
-            IF NOT EXISTS (
-                SELECT 1 FROM pg_rules
-                WHERE rulename = 'prevent_audit_delete' AND tablename = 'audit_events'
-            ) THEN
-                CREATE RULE prevent_audit_delete AS ON DELETE TO audit_events DO INSTEAD NOTHING;
-            END IF;
-        END $$""",
-    ]
 
     INSERT_SQL = """
     INSERT INTO audit_events (
@@ -404,24 +438,11 @@ class PostgresAuditStore(AsyncAuditStore):
         self._pool: Any = None
 
     async def initialize(self) -> None:
-        """Create connection pool and ensure table exists."""
-        try:
-            import asyncpg
-        except ImportError:
-            raise ImportError("asyncpg is required for PostgresAuditStore")
-
-        self._pool = await asyncpg.create_pool(
-            self._dsn,
-            min_size=self._min_size,
-            max_size=self._max_size,
+        """Refuse: this store is retired."""
+        raise RuntimeError(
+            "PostgresAuditStore is retired. Write audit events with "
+            "solace_security.audit_runtime."
         )
-        async with self._pool.acquire() as conn:
-            await conn.execute(self.CREATE_TABLE_SQL)
-            for idx_sql in self.CREATE_INDEXES_SQL:
-                await conn.execute(idx_sql)
-            for rule_sql in self.IMMUTABILITY_RULES_SQL:
-                await conn.execute(rule_sql)
-        logger.info("postgres_audit_store_initialized", immutable=True)
 
     async def store(self, event: AuditEvent) -> None:
         """Store audit event in PostgreSQL."""
@@ -606,17 +627,23 @@ class AuditLogger:
         self._settings.validate_hmac_key_for_environment()
         # REV-14: rehydrate the chain tip so a restart continues the tamper-evident
         # chain instead of forking it with previous_hash=None.
-        self._last_hash: str | None = self._rehydrate_last_hash()
-        self._lock = threading.Lock()
+        self._last_hash: str | None = None
+        self._last_hash = self._read_tip(reason="rehydrate_failed")
+        # Loggers that share a store must share its lock, or two of them can read
+        # the same tip and fork the chain.
+        shared_lock = getattr(store, "chain_lock", None)
+        self._lock = shared_lock if shared_lock is not None else threading.Lock()
 
-    def _rehydrate_last_hash(self) -> str | None:
+    def _read_tip(self, reason: str) -> str | None:
+        """Return the store's chain tip, or the last known hash when it has none to give."""
         try:
-            return self._store.get_latest_hash()
-        except Exception as exc:  # durable store unreachable — start fresh, don't crash startup
-            # Elevated: this begins a NEW chain segment (previous_hash=None), a
-            # continuity gap a later verify_chain will flag. Alert on it.
-            logger.error("audit_chain_continuity_at_risk", reason="rehydrate_failed", error=str(exc))
-            return None
+            tip = self._store.get_latest_hash()
+        except Exception as exc:  # durable store unreachable — don't crash startup or lose the event
+            # Elevated: the chain continues from the last known hash (None at startup), a
+            # possible continuity gap a later verify_integrity will flag. Alert on it.
+            logger.error("audit_chain_continuity_at_risk", reason=reason, error_type=type(exc).__name__)
+            return self._last_hash
+        return tip if tip is not None else self._last_hash
 
     def log(self, event_type: AuditEventType, action: str, outcome: AuditOutcome,
             actor: AuditActor, resource: AuditResource | None = None,
@@ -625,19 +652,13 @@ class AuditLogger:
         if not self._settings.enabled:
             return self._create_event(event_type, action, outcome, actor, resource, severity, **kwargs)
         with self._lock:
+            self._last_hash = self._read_tip(reason="tip_read_failed")
             event = self._create_event(event_type, action, outcome, actor, resource, severity,
                                        previous_hash=self._last_hash, **kwargs)
-            event_hash = event.compute_hash(self._settings.hash_algorithm, self._settings.hmac_key)
-            event = AuditEvent(
-                event_id=event.event_id, timestamp=event.timestamp, event_type=event.event_type,
-                action=event.action, outcome=event.outcome, severity=event.severity,
-                actor=event.actor, resource=event.resource, details=event.details,
-                request_id=event.request_id, correlation_id=event.correlation_id,
-                duration_ms=event.duration_ms, error_message=event.error_message,
-                previous_hash=event.previous_hash, event_hash=event_hash,
-            )
-            self._store.store(event)
-            self._last_hash = event_hash
+            # Raises before the store is touched when the event cannot be hashed.
+            event = event.sealed(self._settings.hash_algorithm, self._settings.hmac_key)
+            self._store.store(event.model_copy(deep=True))
+            self._last_hash = event.event_hash
             logger.info("audit_event", **event.to_log_dict())
             return event
 
@@ -698,11 +719,21 @@ class AuditLogger:
         return self._store.get_by_id(event_id)
 
     def verify_integrity(self, start_id: str, end_id: str) -> bool:
-        return self._store.verify_chain(start_id, end_id)
+        """Recompute every hash from start to end and check the links.
+
+        False when an event was changed or removed, when an id is unknown, when the
+        range is reversed and when the store cannot return the events.
+        """
+        try:
+            events = self._store.iter_range(start_id, end_id)
+        except NotImplementedError:
+            logger.error("audit_chain_not_verifiable", store=type(self._store).__name__)
+            return False
+        return _is_intact(events, start_id, end_id, self._settings)
 
 
 class AsyncAuditLogger:
-    """Async audit logging interface for production use with PostgresAuditStore."""
+    """Async counterpart of AuditLogger. Production writes go through solace_security.audit_runtime."""
 
     def __init__(self, store: AsyncAuditStore,
                  settings: AuditSettings | None = None) -> None:
@@ -720,7 +751,7 @@ class AsyncAuditLogger:
             self._last_hash = await self._store.get_latest_hash()
         except Exception as exc:  # durable store unreachable — start fresh, don't crash startup
             # Elevated: begins a NEW chain segment (previous_hash=None) — alert on it.
-            logger.error("audit_chain_continuity_at_risk", reason="rehydrate_failed", error=str(exc))
+            logger.error("audit_chain_continuity_at_risk", reason="rehydrate_failed", error_type=type(exc).__name__)
 
     async def close(self) -> None:
         """Close the underlying store."""
@@ -735,17 +766,10 @@ class AsyncAuditLogger:
         async with self._lock:
             event = self._create_event(event_type, action, outcome, actor, resource, severity,
                                        previous_hash=self._last_hash, **kwargs)
-            event_hash = event.compute_hash(self._settings.hash_algorithm, self._settings.hmac_key)
-            event = AuditEvent(
-                event_id=event.event_id, timestamp=event.timestamp, event_type=event.event_type,
-                action=event.action, outcome=event.outcome, severity=event.severity,
-                actor=event.actor, resource=event.resource, details=event.details,
-                request_id=event.request_id, correlation_id=event.correlation_id,
-                duration_ms=event.duration_ms, error_message=event.error_message,
-                previous_hash=event.previous_hash, event_hash=event_hash,
-            )
-            await self._store.store(event)
-            self._last_hash = event_hash
+            # Raises before the store is touched when the event cannot be hashed.
+            event = event.sealed(self._settings.hash_algorithm, self._settings.hmac_key)
+            await self._store.store(event.model_copy(deep=True))
+            self._last_hash = event.event_hash
             logger.info("audit_event", **event.to_log_dict())
             return event
 
@@ -784,7 +808,17 @@ class AsyncAuditLogger:
         return await self._store.get_by_id(event_id)
 
     async def verify_integrity(self, start_id: str, end_id: str) -> bool:
-        return await self._store.verify_chain(start_id, end_id)
+        """Recompute every hash from start to end and check the links.
+
+        False when an event was changed or removed, when an id is unknown, when the
+        range is reversed and when the store cannot return the events.
+        """
+        try:
+            events = await self._store.iter_range(start_id, end_id)
+        except NotImplementedError:
+            logger.error("audit_chain_not_verifiable", store=type(self._store).__name__)
+            return False
+        return _is_intact(events, start_id, end_id, self._settings)
 
 
 _audit_logger: AuditLogger | None = None

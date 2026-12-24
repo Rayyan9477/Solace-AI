@@ -134,10 +134,9 @@ async def _verify_by_link_only(env) -> str:
 
 
 async def _google(env) -> str:
-    state = SimpleNamespace(user_repository=env.users, user_service=env.svc, password_service=env.passwords)
-    identity = env.us.mod("infrastructure.oauth_google").GoogleIdentity("google-1", env.email, True)
+    state = SimpleNamespace(user_repository=env.users)
     try:
-        user = await env.us.mod("oauth")._link_or_create_user(state, identity)
+        user = await env.us.mod("oauth")._mark_email_verified(state, await env.users.get_by_email(env.email))
     except HTTPException as error:
         return str(error.status_code)
     return "ok" if user.can_login()[0] else "blocked"
@@ -165,8 +164,7 @@ async def _login(env) -> str:
 
 
 async def _erasure(env) -> str:
-    report = await env.us.mod("domain.erasure").build_user_data_erasure(env.users, env.prefs).erase(str(env.uid))
-    return str(report.deleted["user_profile"])
+    return str(int(await env.users.anonymize(env.uid)))
 
 
 ATTEMPT = {"login_attempts", "locked_until", "last_login", "updated_at"}
@@ -396,3 +394,18 @@ async def test_ws14_f2_the_token_stores_exception_quotes_neither_the_token_nor_t
     shown = "".join(traceback.format_exception(raised.value)) + repr(raised.value)
     for private in (env.link, OLD, env.email, PHONE, "synthetic bio"):
         assert private not in shown
+
+
+async def test_d29_a_profile_update_stores_the_canonical_locale(env) -> None:
+    result = await env.svc.update_user(env.uid, locale="fr_fr")
+
+    assert result.success is True
+    assert (result.user.locale, (await env.row())["locale"]) == ("fr-FR", "fr-FR")
+
+
+async def test_mvp_329_an_empty_avatar_url_clears_the_column(env) -> None:
+    assert (await env.svc.update_user(env.uid, avatar_url="https://cdn.example.test/me.png")).success is True
+    result = await env.svc.update_user(env.uid, avatar_url="")
+
+    assert result.success is True
+    assert (result.user.avatar_url, (await env.row())["avatar_url"]) == ("", "")

@@ -17,7 +17,7 @@ from identity_testkit import (
     build_identity_state,
     client_for,
     enable_google_oauth,
-    google_round_trip,
+    google_sign_in,
     login,
     seed_user,
     ticks_during,
@@ -107,7 +107,7 @@ async def test_mvp_210_google_signup_hash_does_not_block_the_event_loop():
     enable_google_oauth(state, identity=GoogleIdentity(provider_user_id="g-new", email="new@example.com",
                                                        email_verified=True))
     async with client_for(app) as c:
-        response, ticks = await ticks_during(google_round_trip(c))
+        response, ticks = await ticks_during(google_sign_in(c))
     assert response.status_code == 200, response.text
     assert ticks >= 8
     assert _off_loop(passwords) == ["hash"]

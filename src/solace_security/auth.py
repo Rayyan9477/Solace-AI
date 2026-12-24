@@ -142,6 +142,7 @@ class TokenPayload(BaseModel):
     amr: list[str] = Field(default_factory=list, description="Authentication methods")
     mfa: bool = Field(default=False, description="MFA completed")
     cns: dict[str, Any] | None = Field(default=None, description="Consent claim")
+    loc: str | None = Field(default=None, description="User locale claim, unchecked (D-29)")
     metadata: dict[str, Any] = Field(
         default_factory=dict, description="Additional claims"
     )

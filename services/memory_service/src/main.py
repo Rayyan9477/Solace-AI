@@ -5,18 +5,21 @@ Solace-AI Memory Service - FastAPI Application Entry Point.
 The app is built by the IF-01 runtime (``create_service_app``): logging, exception handlers,
 middleware, ``/live`` ``/ready`` ``/health`` ``/metrics``, PHI-encryption guards and the
 Postgres and Redis clients come from ``solace_infrastructure.runtime``. This module composes the
-memory service on top of them. Weaviate is opt-in (D-04, ``WEAVIATE_ENABLED=true``); without it
-retrieval is keyword/BM25 only.
+memory service on top of them. Retrieval is keyword/BM25 only: no embedding vendor is approved (D-04).
+Weaviate is opt-in outside strict environments (``WEAVIATE_ENABLED=true``), and refused in them.
 """
 from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Literal
 
 import structlog
 from fastapi import FastAPI
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from solace_events.service_plane import ServiceEventPlane
+from solace_infrastructure.gdpr import consumer as erasure_consumer
 from solace_infrastructure.runtime import (
     ServiceRuntime,
     ServiceRuntimeSpec,
@@ -48,6 +51,7 @@ class MemoryServiceAppSettings(BaseSettings):
     enable_tracing: bool = Field(default=True)
     context_assembly_timeout_ms: int = Field(default=100)
     consolidation_enabled: bool = Field(default=True)
+    embeddings_provider: Literal["none"] = Field(default="none")  # D-04: any other value fails the start
     model_config = SettingsConfigDict(env_prefix="MEMORY_", env_file=".env", extra="ignore")
 
     @property
@@ -80,26 +84,27 @@ def build_memory_service(runtime: ServiceRuntime, settings: MemoryServiceAppSett
     """Compose the memory service from the runtime's clients (the only composition seam).
 
     Redis comes from ``runtime.redis`` (the runtime closes it). Weaviate is built only when
-    ``WEAVIATE_ENABLED=true`` (D-04). Postgres persistence needs both the runtime's pool and its PHI
+    ``WEAVIATE_ENABLED=true``, and a strict service then refuses to start (D-04): it would hold the
+    text in clear, and nothing reads it. Postgres persistence needs both the runtime's pool and its PHI
     codec: without them a strict service refuses to start, and any other keeps memory in process.
+    Every erasure then fails for the store that is missing: it can hold data of an earlier run.
     """
     unavailable = [name for name, part in (("postgres", runtime.pg_pool), ("phi_codec", runtime.phi_codec))
                    if part is None]
-    if unavailable and (is_strict_environment(settings.environment) or is_strict_environment()):
+    strict = is_strict_environment(settings.environment) or is_strict_environment()
+    if unavailable and strict:
         raise StartupDependencyError(unavailable[0], "memory-service requires Postgres and the PHI codec")
 
     from .domain.consolidation import ConsolidationPipeline, ConsolidationSettings
     from .domain.context_assembler import ContextAssembler, ContextAssemblerSettings
     from .domain.decay_manager import DecayManager
+    from .domain.erasure import MEMORY_POSTGRES_STORE, MEMORY_REDIS_STORE
     from .domain.service import MemoryServiceSettings
-    from .infrastructure.hybrid_search import HybridSearchEngine, HybridSearchSettings
 
     # Shared DecayManager instance for consistent decay across service and consolidation
     decay_manager = DecayManager()
     context_assembler = ContextAssembler(ContextAssemblerSettings())
     consolidation_pipeline = ConsolidationPipeline(ConsolidationSettings(), decay_manager=decay_manager)
-    # Hybrid BM25 + semantic search engine for memory retrieval
-    search_engine = HybridSearchEngine(HybridSearchSettings())
 
     redis_cache = None
     if runtime.redis is not None:
@@ -110,6 +115,8 @@ def build_memory_service(runtime: ServiceRuntime, settings: MemoryServiceAppSett
     from .infrastructure.weaviate_repo import WeaviateRepository, WeaviateSettings
     weaviate_settings = WeaviateSettings()
     if weaviate_settings.enabled:
+        if strict:
+            raise StartupDependencyError("weaviate", "Weaviate writes are off (D-04): set WEAVIATE_ENABLED=false")
         weaviate_repo = WeaviateRepository(weaviate_settings)
         logger.info("weaviate_repository_created")
     else:
@@ -128,10 +135,19 @@ def build_memory_service(runtime: ServiceRuntime, settings: MemoryServiceAppSett
         context_assembler=context_assembler,
         consolidation_pipeline=consolidation_pipeline,
         postgres_repo=postgres_repo,
-        search_engine=search_engine,
         weaviate_repo=weaviate_repo,
         redis_cache=redis_cache,
         decay_manager=decay_manager,
+        stores_not_started=tuple(name for name, store in ((MEMORY_POSTGRES_STORE, postgres_repo),
+                                                          (MEMORY_REDIS_STORE, redis_cache)) if store is None),
+    )
+
+
+def register_memory_erasure(plane: ServiceEventPlane, memory_service: MemoryService) -> None:
+    """Erase the memory of every user whose account is deleted (``user.deleted``)."""
+    erasure_consumer.register_user_erasure_consumer(
+        plane, service_name=SPEC.service_name, erasure=memory_service.build_erasure(),
+        purge_caches=memory_service.purge_user_state,
     )
 
 
@@ -152,12 +168,23 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
         runtime.register_shutdown("memory_service", memory_service.shutdown)
         runtime.register_readiness_check("memory_service", _service_ready)
+        if (vectors := memory_service._weaviate_repo) is not None:
+            async def _weaviate_ready() -> tuple[bool, str]:
+                ready = await vectors.health_check()
+                return ready, "ok" if ready else "unavailable"
+
+            # Critical: while it is down no user's vectors can be erased.
+            runtime.register_readiness_check("weaviate", _weaviate_ready, critical=True)
+        if runtime.event_plane is not None:  # a strict start without one was refused by the runtime
+            register_memory_erasure(runtime.event_plane, memory_service)
+            erasure_consumer.watch_late_consumer(runtime, erasure_consumer.erasure_group_id(SPEC.service_name))
         app.state.settings = SETTINGS
         app.state.memory_service = memory_service
         app.state.context_assembler = memory_service._context_assembler
         app.state.consolidation_pipeline = memory_service._consolidation_pipeline
         logger.info("memory_service_started", environment=SETTINGS.environment,
                     tiers_active=5, consolidation_enabled=SETTINGS.consolidation_enabled)
+        logger.info("memory_semantic_retrieval_disabled", embeddings_provider=SETTINGS.embeddings_provider)
         yield
 
 

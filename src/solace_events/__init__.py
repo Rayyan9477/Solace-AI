@@ -128,12 +128,14 @@ from .schemas import (
     TreatmentResponseEvent,
     UserCreatedKafkaEvent,
     UserDeletedKafkaEvent,
+    UserErasureCompletedKafkaEvent,
     deserialize_event,
     get_topic_for_event,
 )
 from .service_plane import (
     CRISIS_LAG_WATCH,
     ServiceEventPlane,
+    erase_user_events,
     get_or_create_service_event_plane,
     get_service_event_plane,
     record_publish_failure,
@@ -198,6 +200,7 @@ __all__ = [
     # Service event plane
     "CRISIS_LAG_WATCH",
     "ServiceEventPlane",
+    "erase_user_events",
     "get_or_create_service_event_plane",
     "get_service_event_plane",
     "record_publish_failure",
@@ -278,6 +281,7 @@ __all__ = [
     # Schemas - User
     "UserCreatedKafkaEvent",
     "UserDeletedKafkaEvent",
+    "UserErasureCompletedKafkaEvent",
     "ConsentChangedKafkaEvent",
     # Schemas - System
     "SystemHealthEvent",

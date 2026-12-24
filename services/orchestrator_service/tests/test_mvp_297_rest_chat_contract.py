@@ -232,7 +232,8 @@ def test_mvp_297_a_request_id_is_made_without_the_runtime():
 def test_mvp_297_the_turn_id_is_one_that_the_next_hop_accepts(monkeypatch):
     """The runtime of the next service replaces an id that looks like PHI, so such an id is not minted."""
     phi_like = re.compile("^[0-7]")                             # half of all UUIDs
-    monkeypatch.setattr(runtime_http, "_PHI_PATTERNS", (phi_like,))
+    # The check itself is replaced: it searches no UUID's own digits any more (WS-09.14).
+    monkeypatch.setattr(runtime_http, "_looks_like_phi", lambda value: bool(phi_like.search(value)))
     b = FakeBuilder()
     client = _client(b)
     for _ in range(24):

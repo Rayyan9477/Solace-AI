@@ -156,7 +156,7 @@ class TripleExtractor:
                                                  source_session_id=session_id, confidence=Decimal("0.7"))
                         triples.append(triple)
                 except Exception as e:
-                    logger.debug("triple_extraction_error", pattern=pattern, error=str(e))
+                    logger.debug("triple_extraction_error", pattern=pattern, error_type=type(e).__name__)
         triples.extend(self._extract_emotions(text, session_id))
         triples.extend(self._extract_conditions(text, session_id))
         self._stats["triples_extracted"] += len(triples)
@@ -218,7 +218,7 @@ class KnowledgeGraph:
         self._object_index[obj_key].add(triple.triple_id)
         self._ensure_entity(triple.subject, triple.subject_type)
         self._ensure_entity(triple.object, triple.object_type)
-        logger.debug("triple_added", triple_id=str(triple.triple_id), subject=triple.subject, predicate=triple.predicate.value)
+        logger.debug("triple_added", triple_id=str(triple.triple_id), predicate=triple.predicate.value)
         return triple.triple_id
 
     def _ensure_entity(self, name: str, entity_type: EntityType) -> None:

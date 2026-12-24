@@ -49,21 +49,25 @@ sequenceDiagram
     participant U as User-Service
     participant G as Google
 
-    F->>U: GET /api/v1/auth/oauth/google/start
-    U-->>F: 302 Location: accounts.google.com/... (state + PKCE stashed)
+    F->>U: GET /api/v1/auth/oauth/google/start?redirect_uri=...
+    U-->>F: 302 Location: accounts.google.com/... (state + PKCE stashed, state cookie set)
     F->>G: User consents on Google
     G->>U: 302 /api/v1/auth/oauth/google/callback?code=...&state=...
     U->>G: POST /token  (code + code_verifier)
     G-->>U: { id_token, access_token }
-    U->>U: verify id_token, link-or-create local user, issue JWT
-    U-->>F: 302 {frontend_redirect_uri}?access_token=...
+    U->>U: verify id_token, link-or-create local user
+    U-->>F: 302 {redirect_uri}?code=... (one-time code) or ?error=...
+    F->>U: POST /api/v1/auth/oauth/google/exchange {code}
+    U-->>F: 200 { access_token, refresh_token }
 ```
 
 - **Redirect URI** (register with Google Cloud Console):
   `https://auth.{domain}/api/v1/auth/oauth/google/callback`
-- **State nonce** + **PKCE code_verifier** are retained in a signed
-  short-lived cookie on the user-service; the frontend does not need
-  to manage them.
+- **State**, **nonce** and **PKCE code_verifier** are kept on the server; a
+  short-lived cookie ties them to the browser that started. The frontend
+  does not need to manage them.
+- The rules for `redirect_uri`, the error values and the check that the
+  frontend has to make are in [`docs/api/auth.md`](api/auth.md).
 - **Apple Sign In**: deferred post-MVP (per product decision to avoid
   the $99/yr Apple Developer enrollment for the demo).
 

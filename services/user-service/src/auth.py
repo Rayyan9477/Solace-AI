@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import math
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 from typing import Any, Literal, Protocol
@@ -26,9 +26,10 @@ import structlog
 
 from solace_security.production_guards import is_strict_environment
 
-from .domain.entities import User
+from .domain.entities import User, normalize_locale
+from .domain.service import UserService
 from .domain.value_objects import UserRole
-from .infrastructure.jwt_service import TokenBlacklist, TokenExpiredError, identity_backend
+from .infrastructure.jwt_service import JWTService, TokenBlacklist, TokenExpiredError, TokenPair, identity_backend
 
 logger = structlog.get_logger(__name__)
 
@@ -193,7 +194,37 @@ class SessionValidationResult:
 # --- Session Manager ---
 
 
-class SessionManager:
+class _AccessTokenRevocation:
+    """What both session managers do for the access tokens of a session that they end (R-14-9).
+
+    With a revocation store attached, ending a session also writes its ``sid`` key there, and every service refuses its
+    access tokens. The record goes first: the key is short-lived, so a key without the deletion would only suspend the
+    refresh token. A key that cannot be written raises ``IdentityBackendUnavailable``; the same call, repeated, writes it.
+    """
+
+    _blacklist: TokenBlacklist | None = None
+    _revoked_for = timedelta()
+
+    def attach_revocation_blacklist(self, blacklist: TokenBlacklist, *, access_token_ttl: timedelta) -> None:
+        """Write the end of every session to ``blacklist`` from now on; ``access_token_ttl`` is the configured lifetime."""
+        self._blacklist = blacklist
+        # The extra minute covers an access token that a refresh under way mints just after the revocation.
+        self._revoked_for = access_token_ttl + timedelta(seconds=60)
+
+    async def _stop_access_tokens(self, session_ids: Iterable[UUID]) -> None:
+        if self._blacklist is None:
+            return
+        until = datetime.now(timezone.utc) + self._revoked_for
+        with identity_backend("session_revocation"):
+            for session_id in session_ids:
+                await self._blacklist.revoke_session(str(session_id), until)
+
+
+def _caller_last(sessions: list[UserSession], caller: UUID | None) -> list[UUID]:
+    return sorted((session.session_id for session in sessions), key=lambda session_id: session_id == caller)
+
+
+class SessionManager(_AccessTokenRevocation):
     """
     Manages user sessions with support for multiple concurrent sessions.
 
@@ -374,6 +405,8 @@ class SessionManager:
         """
         Revoke a specific session.
 
+        Its access tokens are stopped too, also when an earlier call has ended the session and then failed.
+
         Args:
             session_id: Session identifier
 
@@ -381,7 +414,9 @@ class SessionManager:
             True if session was revoked
         """
         async with self._lock:
-            return await self._revoke_session_internal(session_id)
+            revoked = await self._revoke_session_internal(session_id)
+        await self._stop_access_tokens([session_id])
+        return revoked
 
     async def _revoke_session_internal(self, session_id: UUID) -> bool:
         """
@@ -414,17 +449,21 @@ class SessionManager:
 
         return True
 
-    async def revoke_all_user_sessions(self, user_id: UUID) -> int:
+    async def revoke_all_user_sessions(self, user_id: UUID, *, caller: UUID | None = None) -> int:
         """
         Revoke all sessions for a user.
 
+        The access tokens of sessions that ended before are stopped too: the last of them may still be alive.
+
         Args:
             user_id: User identifier
+            caller: The session whose access tokens are stopped last
 
         Returns:
             Number of sessions revoked
         """
         async with self._lock:
+            sessions = await self.get_user_sessions(user_id, active_only=False)
             session_ids = self._user_sessions.get(user_id, [])[:]
             revoked = 0
             for sid in session_ids:
@@ -437,7 +476,8 @@ class SessionManager:
                 count=revoked,
             )
 
-            return revoked
+        await self._stop_access_tokens(_caller_last(sessions, caller))
+        return revoked
 
     async def cleanup_expired_sessions(self) -> int:
         """
@@ -473,7 +513,7 @@ class SessionManager:
         }
 
 
-class RedisSessionManager:
+class RedisSessionManager(_AccessTokenRevocation):
     """
     Redis-backed session manager for production use.
 
@@ -627,24 +667,28 @@ class RedisSessionManager:
         return sessions
 
     async def revoke_session(self, session_id: UUID) -> bool:
+        """End one session. Its access tokens are stopped too, also when its record is already gone."""
         session = await self._read_record(session_id)  # also one that is past its limit
-        if session is None:
-            return False
-        async with self._redis.pipeline(transaction=True) as pipe:
-            self._queue_end(pipe, session.user_id, [session_id], now=datetime.now(timezone.utc).timestamp())
-            deleted, *_ = await pipe.execute()
+        deleted = 0
+        if session is not None:
+            async with self._redis.pipeline(transaction=True) as pipe:
+                self._queue_end(pipe, session.user_id, [session_id], now=datetime.now(timezone.utc).timestamp())
+                deleted, *_ = await pipe.execute()
         if deleted:
             self._stats["sessions_revoked"] += 1
+        await self._stop_access_tokens([session_id])
         return bool(deleted)
 
-    async def revoke_all_user_sessions(self, user_id: UUID) -> int:
-        listed = await self._listed_sessions(self._user_key(user_id))
-        if not listed:
+    async def revoke_all_user_sessions(self, user_id: UUID, *, caller: UUID | None = None) -> int:
+        """End every session of the user; returns how many were still live. ``caller``: see ``SessionManager``."""
+        sessions = await self.get_user_sessions(user_id, active_only=False)
+        if not sessions:
             return 0
         # The index stays until it expires: if writing the revocations fails afterwards, a retry finds the ids there.
-        revoked = await self._redis.delete(*(self._session_key(sid) for sid, _ in listed))
+        revoked = await self._redis.delete(*(self._session_key(session.session_id) for session in sessions))
         self._stats["sessions_revoked"] += revoked
         logger.info("all_user_sessions_revoked", user_id=str(user_id), count=revoked)
+        await self._stop_access_tokens(_caller_last(sessions, caller))
         return revoked
 
     async def cleanup_expired_sessions(self) -> int:
@@ -662,8 +706,8 @@ class SessionRevoker:
     """Ends sessions in this service and in every other one (MVP-212).
 
     Deleting the session record stops every refresh for good. The ``sid`` key in the shared revocation store stops the
-    access tokens that are already out, in every service, until the last of them has expired. The record goes first:
-    the key is short-lived, so a key without the deletion would only suspend the refresh token.
+    access tokens that are already out, in every service, until the last of them has expired. The session manager does
+    both, so that whoever calls it directly ends the access tokens as well (R-14-9).
 
     Every method raises ``IdentityBackendUnavailable`` when a store fails; calling it again finishes the work.
     """
@@ -677,14 +721,12 @@ class SessionRevoker:
     ) -> None:
         self._session_manager = session_manager
         self._blacklist = blacklist
-        # The extra minute covers an access token that a refresh under way mints just after the revocation.
-        self._revoked_for = access_token_ttl + timedelta(seconds=60)
+        session_manager.attach_revocation_blacklist(blacklist, access_token_ttl=access_token_ttl)
 
     async def revoke_session(self, session_id: UUID, *, reason: str) -> None:
         """End one session."""
         with identity_backend("session_revocation"):
             await self._session_manager.revoke_session(session_id)
-            await self._blacklist.revoke_session(str(session_id), self._until())
         logger.info("session_tokens_revoked", session_id=str(session_id), reason=reason)
 
     async def revoke_all(self, user_id: UUID, *, reason: str, caller: UUID | None = None) -> int:
@@ -694,11 +736,7 @@ class SessionRevoker:
         request is still let in and can finish the work.
         """
         with identity_backend("session_revocation"):
-            sessions = await self._session_manager.get_user_sessions(user_id, active_only=False)
-            count = await self._session_manager.revoke_all_user_sessions(user_id)
-            until = self._until()
-            for session in sorted(sessions, key=lambda session: session.session_id == caller):
-                await self._blacklist.revoke_session(str(session.session_id), until)
+            count = await self._session_manager.revoke_all_user_sessions(user_id, caller=caller)
         logger.info("user_session_tokens_revoked", user_id=str(user_id), reason=reason, count=count)
         return count
 
@@ -707,8 +745,91 @@ class SessionRevoker:
         with identity_backend("session_revocation_check"):
             return await self._blacklist.is_session_revoked(str(session_id))
 
-    def _until(self) -> datetime:
-        return datetime.now(timezone.utc) + self._revoked_for
+
+# --- Token Issuance ---
+
+
+# A login must not wait for the consents. Without an answer in time the token says that there is no consent.
+CONSENT_READ_TIMEOUT_SECONDS = 1.0
+_abandoned_reads: set[asyncio.Task[Any]] = set()  # the event loop alone would not keep them alive
+
+
+def _forget_read(read: asyncio.Task[Any]) -> None:
+    _abandoned_reads.discard(read)
+    if not read.cancelled():
+        read.exception()  # nobody else will look at it
+
+
+async def consent_claim_for(user_service: UserService, user_id: UUID) -> dict[str, Any]:
+    """The ``cns`` claim: whether the user gave every consent that chat needs (IF-08, D-23). Never raises.
+
+    Read it once the session exists: a consent that is revoked after the read then ends that session. Without a clear
+    answer in time the claim is ``ok: False``, ``version: "unknown"``: the login works, and chat stays closed until a
+    refresh reads the consents again.
+    """
+
+    async def ask() -> dict[str, Any]:
+        return await user_service.get_consent_claim(user_id)
+
+    read = asyncio.create_task(ask())
+    try:
+        # Not asyncio.timeout: it waits until the cancelled read has ended, and a driver may need long for that.
+        await asyncio.wait({read}, timeout=CONSENT_READ_TIMEOUT_SECONDS)
+        if not read.done() or read.cancelled():
+            raise TimeoutError
+        claim = read.result()
+        return {"ok": claim["ok"] is True, "version": str(claim["version"])}
+    except Exception as e:
+        logger.warning("consent_claim_unavailable", user_id=str(user_id), error_type=type(e).__name__)
+        return {"ok": False, "version": "unknown"}
+    finally:
+        if not read.done():
+            _abandoned_reads.add(read)
+            read.add_done_callback(_forget_read)
+            read.cancel()
+
+
+def locale_claim_for(user: User) -> str:
+    """The ``loc`` claim: which crisis resources the user is shown, without a lookup at that moment (D-29). Never raises.
+
+    ``und`` for a stored value that is no locale: the resolver then serves the generic resources and guesses no country.
+    """
+    try:
+        if user.locale is None or not user.locale.strip():
+            return "en-US"
+        return normalize_locale(user.locale)
+    except Exception as e:
+        logger.warning("token_locale_claim_invalid", error_type=type(e).__name__)
+        return "und"
+
+
+async def issue_token_pair(
+    jwt_service: JWTService,
+    user_service: UserService,
+    user: User,
+    *,
+    session_id: UUID,
+    not_after: datetime,
+    amr: tuple[str, ...],
+    mfa: bool = False,
+    refresh_jti: str | None = None,
+) -> TokenPair:
+    """The tokens of a session. Every route that signs a user in or refreshes mints here, so none can forget a claim.
+
+    Call it after the session was created or checked: see :func:`consent_claim_for`.
+    """
+    return jwt_service.generate_token_pair(
+        user_id=user.user_id,
+        email=user.email,
+        role=user.role.value,
+        session_id=session_id,
+        amr=amr,
+        mfa=mfa,
+        refresh_jti=refresh_jti,
+        not_after=not_after,
+        cns=await consent_claim_for(user_service, user.user_id),
+        loc=locale_claim_for(user),
+    )
 
 
 # --- Refresh Rotation ---
@@ -807,6 +928,91 @@ class RedisRefreshRotationStore:
         if kind not in ("rotate", "grace", "reuse"):
             raise ValueError("Unknown answer of the rotation script")
         return RotationOutcome(kind, child)
+
+
+# --- Step-Up Failures ---
+
+
+class FailureCounter(Protocol):
+    """Counts failures per key within a window that starts with the first one (MVP-229)."""
+
+    async def incr(self, key: str, window_seconds: int) -> int:
+        """Count one more, atomically; returns the count of the window."""
+        ...
+
+    async def clear(self, key: str) -> None:
+        """Forget the key."""
+        ...
+
+
+class InMemoryFailureCounter:
+    """One process only: development and tests."""
+
+    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._entries: dict[str, tuple[int, float]] = {}  # key: count, end of its window
+
+    async def incr(self, key: str, window_seconds: int) -> int:
+        now = self._clock()
+        self._entries = {name: entry for name, entry in self._entries.items() if entry[1] > now}
+        count, end = self._entries.get(key, (0, now + window_seconds))
+        self._entries[key] = (count + 1, end)
+        return count + 1
+
+    async def clear(self, key: str) -> None:
+        self._entries.pop(key, None)
+
+
+class RedisFailureCounter:
+    """All instances. The key itself holds the count and ends with its window."""
+
+    def __init__(self, redis_client: Any) -> None:
+        self._redis = redis_client
+
+    async def incr(self, key: str, window_seconds: int) -> int:
+        # EXPIRE goes with every INCR and acts only on a key without an end, so no count can stay for ever.
+        async with self._redis.pipeline(transaction=True) as pipe:
+            pipe.incr(key)
+            pipe.expire(key, window_seconds, nx=True)
+            count, _ = await pipe.execute()
+        return int(count)
+
+    async def clear(self, key: str) -> None:
+        await self._redis.delete(key)
+
+
+class StepUpGuard:
+    """Ends a session in which the user's password was guessed wrong too often (MVP-229).
+
+    It counts per session, not per account: whoever holds a stolen access token loses that session, and cannot lock the
+    owner out. Both methods raise ``IdentityBackendUnavailable`` when a store fails.
+    """
+
+    def __init__(
+        self, counter: FailureCounter, revoker: SessionRevoker, *, max_failures: int = 5, window_seconds: int = 900,
+    ) -> None:
+        self._counter = counter
+        self._revoker = revoker
+        self._max_failures = max_failures
+        self._window_seconds = window_seconds
+
+    @staticmethod
+    def _key(session_id: UUID) -> str:
+        return f"stepup_fail:{session_id}"
+
+    async def record_failure(self, session_id: UUID) -> bool:
+        """Count one failure. True once the session was revoked for it; if that fails, the next failure tries again."""
+        with identity_backend("step_up_counter"):
+            count = await self._counter.incr(self._key(session_id), self._window_seconds)
+        if count < self._max_failures:
+            return False
+        await self._revoker.revoke_session(session_id, reason="stepup_failures")
+        return True
+
+    async def clear(self, session_id: UUID) -> None:
+        """Forget the failures of a session, after the right password."""
+        with identity_backend("step_up_counter"):
+            await self._counter.clear(self._key(session_id))
 
 
 # --- Authentication Service ---

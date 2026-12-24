@@ -35,7 +35,7 @@ CRISIS = "safety.crisis.detected"
 
 def _crisis() -> CrisisDetectedEvent:
     return CrisisDetectedEvent(user_id=uuid4(), session_id=uuid4(), crisis_level=CrisisLevel.CRITICAL,
-                               trigger_indicators=["synthetic_indicator"], detection_layer=1,
+                               trigger_indicators=["suicidal_ideation"], detection_layer=1,
                                confidence=Decimal("0.9"), escalation_action="page_on_call")
 
 

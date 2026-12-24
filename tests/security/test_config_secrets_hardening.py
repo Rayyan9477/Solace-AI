@@ -81,8 +81,17 @@ def test_p1_8_global_environment_guarded_in_prod():
     assert "ENVIRONMENT: ${ENVIRONMENT:?" in PROD
 
 
+def _strict_secret_is_a_file_without_a_fallback(source: str) -> None:
+    """MVP-349: strict replaces the dev content of a secret by a host file, so a missing one fails the deploy:
+    compose cannot start a container whose file does not exist, and no line of an env file stands in for it."""
+    config = yaml.load(PROD, Loader=_ComposeLoader)["configs"][source]  # noqa: S506 (a SafeLoader)
+    assert config == {"file": f"${{SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}}/{source}"}
+    assert f"  {source}: !override" in PROD and f"${{{source}" not in PROD
+
+
 def test_p1_8_audit_hmac_key_guarded_in_prod():
-    assert "AUDIT_HMAC_KEY: ${AUDIT_HMAC_KEY:?" in PROD
+    assert "AUDIT_HMAC_KEY_FILE: /run/secrets/AUDIT_HMAC_KEY" in BASE
+    _strict_secret_is_a_file_without_a_fallback("AUDIT_HMAC_KEY")
 
 
 # ---------------------------------------------------------------------------
@@ -99,7 +108,10 @@ def test_p2_12_trusted_proxy_hops_set_in_prod():
 # ---------------------------------------------------------------------------
 
 def test_p2_16_weaviate_api_key_guarded_in_prod():
-    assert "WEAVIATE_API_KEY: ${WEAVIATE_API_KEY:?" in PROD
+    # one file for the server's allowed key and the client's
+    assert "AUTHENTICATION_APIKEY_ALLOWED_KEYS_FILE: /run/secrets/WEAVIATE_API_KEY" in BASE
+    assert "WEAVIATE_API_KEY_FILE: /run/secrets/WEAVIATE_API_KEY" in BASE
+    _strict_secret_is_a_file_without_a_fallback("WEAVIATE_API_KEY")
 
 
 # ---------------------------------------------------------------------------

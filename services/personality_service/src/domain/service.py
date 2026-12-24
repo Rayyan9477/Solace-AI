@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, TYPE_CHECKING
@@ -18,6 +19,7 @@ import structlog
 from decimal import Decimal
 from services.shared import ServiceBase
 
+from solace_common.request_context import acting_as_user
 from solace_infrastructure.gdpr import ErasureReport, UserDataErasure
 
 if TYPE_CHECKING:
@@ -31,11 +33,17 @@ from ..schemas import (
     GetStyleRequest, GetStyleResponse,
     AdaptResponseRequest, AdaptResponseResponse,
 )
-from .errors import ProfilePersistenceError
+from .errors import ProfileErasedError, ProfilePersistenceError, ProfileVersionConflictError
 from .trait_detector import TraitDetector, TraitDetectorSettings
 from .style_adapter import StyleAdapter, StyleAdapterSettings
 
 logger = structlog.get_logger(__name__)
+
+_ERASURE_STORE = "personality_postgres"
+# A write loses an attempt only when another process stored the same user's profile in between.
+_MAX_WRITE_ATTEMPTS = 5
+# A timer of the event loop may fire a millisecond early (uvloop counts in whole ones).
+_EXPIRY_TIMER_MARGIN_SECONDS = 1.0
 
 
 class PersonalityServiceSettings(BaseSettings):
@@ -69,11 +77,17 @@ class ProfileStore:
 
     ``save`` and ``delete`` do not lock: the caller holds ``user_lock`` around the whole
     read, change, persist and cache sequence. The lock is not reentrant and covers this process only.
+
+    An entry older than ``ttl_seconds`` is dropped: by the next ``get`` or ``save`` of any user, or by a timer
+    about a second later if there is none. An erasure reaches only one process, and nobody asks for that user
+    again, so the copy of another one must not live on. None is for a store that holds the only copy.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, ttl_seconds: float | None = None, clock: Callable[[], float] = time.monotonic) -> None:
+        self._ttl_seconds = ttl_seconds
+        self._clock = clock
         self._profiles: dict[UUID, PersonalityProfile] = {}
-        self._cache_timestamps: dict[UUID, float] = {}
+        self._cache_timestamps: dict[UUID, float] = {}  # the oldest first
         # Weak: a lock lives only while a call holds it or waits for it.
         self._locks: WeakValueDictionary[UUID, asyncio.Lock] = WeakValueDictionary()
 
@@ -85,13 +99,19 @@ class ProfileStore:
         return lock
 
     def get(self, user_id: UUID) -> PersonalityProfile | None:
-        """Get profile by user ID."""
+        """Get profile by user ID, or None if there is none or it has expired."""
+        self._drop_expired()
         return self._profiles.get(user_id)
 
     async def save(self, profile: PersonalityProfile) -> PersonalityProfile:
         """Save profile. The caller holds the user's lock."""
+        self._drop(profile.user_id)  # so that its new timestamp comes last
         self._profiles[profile.user_id] = profile
-        self._cache_timestamps[profile.user_id] = time.time()
+        self._cache_timestamps[profile.user_id] = self._clock()
+        self._drop_expired()
+        if self._ttl_seconds is not None:
+            asyncio.get_running_loop().call_later(
+                self._ttl_seconds + _EXPIRY_TIMER_MARGIN_SECONDS, self._drop_expired)
         return profile
 
     def exists(self, user_id: UUID) -> bool:
@@ -100,11 +120,21 @@ class ProfileStore:
 
     async def delete(self, user_id: UUID) -> bool:
         """Delete profile. The caller holds the user's lock."""
-        if user_id in self._profiles:
-            del self._profiles[user_id]
-            self._cache_timestamps.pop(user_id, None)
-            return True
-        return False
+        return self._drop(user_id)
+
+    def _drop_expired(self) -> None:
+        if self._ttl_seconds is None:
+            return
+        now = self._clock()
+        while self._cache_timestamps:
+            user_id, saved_at = next(iter(self._cache_timestamps.items()))
+            if now - saved_at < self._ttl_seconds:
+                return
+            self._drop(user_id)
+
+    def _drop(self, user_id: UUID) -> bool:
+        self._cache_timestamps.pop(user_id, None)
+        return self._profiles.pop(user_id, None) is not None
 
     def count(self) -> int:
         """Count total profiles."""
@@ -122,8 +152,8 @@ def build_user_data_erasure(repository: "PersonalityRepositoryPort") -> UserData
     failures, raise ``ErasureIncomplete`` on any failure — never report a partial
     erasure as complete).
 
-    The in-memory ``ProfileStore`` cache is purged directly by the orchestrator
-    (it holds no independent source of truth), so it is not registered here.
+    The in-memory ``ProfileStore`` cache is not covered. The service itself erases with
+    ``PersonalityOrchestrator.build_erasure``, which also purges it.
     """
 
     async def _delete_postgres(user_id: str) -> int:
@@ -131,7 +161,7 @@ def build_user_data_erasure(repository: "PersonalityRepositoryPort") -> UserData
         return await repository.delete_user_data(UUID(user_id))
 
     erasure = UserDataErasure()
-    erasure.register("personality_postgres", _delete_postgres)
+    erasure.register(_ERASURE_STORE, _delete_postgres)
     return erasure
 
 
@@ -154,8 +184,11 @@ class PersonalityOrchestrator(ServiceBase):
         )
         self._style_adapter = style_adapter or StyleAdapter()
         self._moel_generator = moel_generator  # MoEL empathy (ml/empathy.py), optional for MVP
-        self._profile_store = ProfileStore()
+        self._profile_store = ProfileStore(
+            ttl_seconds=self._settings.profile_cache_ttl_seconds if repository is not None else None)
         self._repository = repository
+        # The users whose erasure this process has seen. The store's tombstone is what lasts.
+        self._erased: set[UUID] = set()
         self._initialized = False
         self._request_count = 0
         self._detection_count = 0
@@ -172,7 +205,10 @@ class PersonalityOrchestrator(ServiceBase):
         )
 
     async def _get_cached_profile(self, user_id: UUID) -> PersonalityProfile | None:
-        """Get profile from cache, falling back to repository if available. Do not change the result."""
+        """Get profile from cache, falling back to repository if available. Do not change the result.
+
+        None for an erased user, also when the erasure comes while the profile is being loaded.
+        """
         profile = self._profile_store.get(user_id)
         if profile is not None or self._repository is None:
             return profile
@@ -182,9 +218,14 @@ class PersonalityOrchestrator(ServiceBase):
             if profile is None:
                 profile = await self._read_stored_profile(user_id)
                 if profile is not None:
-                    await self._profile_store.save(profile)
+                    await self._cache_profile(profile)
                     logger.info("profile_loaded_from_repo", user_id=str(user_id))
-            return profile
+            return None if user_id in self._erased else profile
+
+    async def _cache_profile(self, profile: PersonalityProfile) -> None:
+        """Cache the profile, unless its user was erased meanwhile. The caller holds the user's lock."""
+        if profile.user_id not in self._erased:
+            await self._profile_store.save(profile)
 
     async def _read_stored_profile(self, user_id: UUID) -> PersonalityProfile | None:
         """The profile as the repository holds it now, or None if there is none.
@@ -201,7 +242,8 @@ class PersonalityOrchestrator(ServiceBase):
     async def _persist_profile(self, profile: PersonalityProfile) -> None:
         """Persist profile to repository if available. A failure raises in every environment.
 
-        Scores that the domain objects refuse raise their ValueError: the store did not fail.
+        Scores that the domain objects refuse raise their ValueError: the store did not fail. Nor did it when
+        it refuses an erased user (``ProfileErasedError``) or an outdated profile (``ProfileVersionConflictError``).
         The caller holds the user's lock.
         """
         if self._repository is None:
@@ -213,7 +255,9 @@ class PersonalityOrchestrator(ServiceBase):
             # A write that failed or was cancelled may still be stored, so the cached profile can be
             # behind the database. The next read loads what is really there.
             await self._profile_store.delete(profile.user_id)
-            if not isinstance(e, Exception):
+            if isinstance(e, ProfileErasedError):  # another process erased the user
+                self._erased.add(profile.user_id)
+            if not isinstance(e, Exception) or isinstance(e, ProfileErasedError | ProfileVersionConflictError):
                 raise
             logger.error("profile_persist_failed", user_id=str(profile.user_id), error_type=type(e).__name__)
             raise ProfilePersistenceError("the personality profile could not be stored") from e
@@ -288,7 +332,12 @@ class PersonalityOrchestrator(ServiceBase):
         )
 
     async def detect_personality(self, request: DetectPersonalityRequest) -> DetectPersonalityResponse:
-        """Detect personality traits from text."""
+        """Detect personality traits from text.
+
+        Raises:
+            ProfileErasedError: the user's data has been erased, before or during the detection.
+        """
+        self._refuse_erased(request.user_id)
         start_time = time.perf_counter()
         self._request_count += 1
         self._detection_count += 1
@@ -325,6 +374,9 @@ class PersonalityOrchestrator(ServiceBase):
         detection on a sub-min-length placeholder text, dragging every trait toward
         neutral 0.5. This aggregates the provided assessment into the profile exactly
         like a real detection result (same EMA path + history append).
+
+        Raises:
+            ProfileErasedError: the user's data has been erased.
         """
         self._request_count += 1
         await self._apply_assessment(user_id, scores)
@@ -332,13 +384,17 @@ class PersonalityOrchestrator(ServiceBase):
         return await self.get_profile(user_id)
 
     async def get_style(self, request: GetStyleRequest) -> GetStyleResponse:
-        """Get communication style parameters for user."""
+        """Get communication style parameters for user.
+
+        ``custom_params["confidence"]`` repeats ``profile_confidence``: the orchestrator keeps the style of a
+        thread and reads there whether it may use it again (WS-18.8). Only the answer has it, not the profile.
+        """
         self._request_count += 1
         profile = await self._get_cached_profile(request.user_id)
         if not profile or not profile.ocean_scores:
             return GetStyleResponse(
                 user_id=request.user_id,
-                style_parameters=StyleParametersDTO(),
+                style_parameters=StyleParametersDTO(custom_params={"confidence": 0.0}),
                 recommendations=["Insufficient personality data - using default style"],
                 profile_confidence=0.0,
             )
@@ -347,13 +403,14 @@ class PersonalityOrchestrator(ServiceBase):
         if profile.style_parameters is None:
             async with self._profile_store.user_lock(request.user_id):
                 if self._profile_store.get(request.user_id) is profile:
-                    await self._profile_store.save(replace(profile, style_parameters=style))
-        logger.info("style_retrieved", user_id=str(request.user_id), style_type=style.style_type.value)
+                    await self._cache_profile(replace(profile, style_parameters=style))
+        logger.info("style_retrieved", user_id=str(request.user_id))
+        confidence = profile.ocean_scores.overall_confidence
         return GetStyleResponse(
             user_id=request.user_id,
-            style_parameters=style,
+            style_parameters=style.model_copy(update={"custom_params": {**style.custom_params, "confidence": confidence}}),
             recommendations=recommendations,
-            profile_confidence=profile.ocean_scores.overall_confidence,
+            profile_confidence=confidence,
         )
 
     async def adapt_response(self, request: AdaptResponseRequest) -> AdaptResponseResponse:
@@ -405,52 +462,58 @@ class PersonalityOrchestrator(ServiceBase):
         *,
         audit_emit: Any | None = None,
     ) -> ErasureReport | None:
-        """REV-17 GDPR right-to-erasure: purge ALL of a user's personality data.
+        """REV-17 GDPR right-to-erasure: purge ALL of a user's personality data, for good (MVP-172).
 
-        Two stores hold the user's PHI:
-          - the in-memory ``ProfileStore`` cache (purged directly here), and
-          - the persistent Postgres tables (driven through the shared
-            ``UserDataErasure`` orchestrator via :func:`build_user_data_erasure`).
+        The cache of this process goes first and unconditionally: it holds PHI. If a repository is
+        configured, its rows are then erased as the TARGET user (C.2 RLS: an admin's own id would hide
+        them) under the fail-loud contract: a failing deleter raises :class:`ErasureIncomplete`, so a
+        partial erasure is never reported as complete. Returns the :class:`ErasureReport`, or ``None``
+        for the in-memory-only fallback.
 
-        The cache is cleared first and unconditionally (it holds PHI and has no
-        independent source of truth). If a repository is configured, the Postgres
-        store is then erased under the fail-loud contract: a failing deleter raises
-        :class:`ErasureIncomplete` (propagated to the caller) so a partial erasure
-        is never reported as complete. Returns the :class:`ErasureReport` when a
-        persistent store was erased, or ``None`` for the in-memory-only fallback.
+        No profile can be stored for the user again: every later write raises ``ProfileErasedError``,
+        here at once, also if the erase failed, and everywhere once the store holds the tombstone.
         """
-        # A running write or load for this user finishes first; otherwise it would store or cache
-        # the profile again after the erase.
-        async with self._profile_store.user_lock(user_id):
-            # Clear the in-memory cache first, regardless of the persistent-store
-            # outcome — leaving cached PHI behind after an erasure request is unsafe.
-            await self._profile_store.delete(user_id)
+        if self._repository is None:
+            await self.purge_user_state(user_id)
+            logger.info("user_data_erased_memory_only", user_id=str(user_id))
+            return None
+        with acting_as_user(user_id):
+            report = await self.build_erasure().erase(str(user_id), audit_emit=audit_emit)
+        logger.info(
+            "user_data_erased",
+            user_id=str(user_id),
+            total_deleted=report.total_deleted,
+        )
+        return report
 
+    def build_erasure(self) -> UserDataErasure:
+        """The erasure of everything this service stores about a user; ``erase`` must run as that user.
+
+        It is safe to repeat, and beside a second run of itself.
+        """
+
+        async def _erase_profile(user_id: str) -> int:
+            target = UUID(user_id)
+            await self.purge_user_state(target)
             if self._repository is None:
-                logger.info("user_data_erased_memory_only", user_id=str(user_id))
-                return None
+                # Rows of an earlier start can still be there, so this must not pass for an erasure.
+                raise RuntimeError("no profile database is configured")
+            # A write that already runs for this user finishes first, and is then deleted too.
+            async with self._profile_store.user_lock(target):
+                return await self._repository.delete_user_data(target)
 
-            erasure = build_user_data_erasure(self._repository)
-            # C.2 RLS: run the DELETEs with the GUC scoped to the TARGET user. The erase
-            # endpoint authenticates via get_current_user, so the request GUC is the
-            # CALLER's id — for an admin erasing another user that would RLS-filter the
-            # DELETE to the admin's own rows and silently erase nothing. Set it to the
-            # target for the duration of the erase, then restore the caller's context.
-            from solace_common.request_context import (
-                reset_current_user_id,
-                set_current_user_id,
-            )
-            token = set_current_user_id(str(user_id))
-            try:
-                report = await erasure.erase(str(user_id), audit_emit=audit_emit)
-            finally:
-                reset_current_user_id(token)
-            logger.info(
-                "user_data_erased",
-                user_id=str(user_id),
-                total_deleted=report.total_deleted,
-            )
-            return report
+        erasure = UserDataErasure()
+        erasure.register(_ERASURE_STORE, _erase_profile)
+        return erasure
+
+    async def purge_user_state(self, user_id: UUID) -> None:
+        """Forget the user in this process, and refuse them from now on. Safe to repeat.
+
+        It does not wait for the user's lock: a running call cannot cache the profile again
+        (see ``_cache_profile``).
+        """
+        self._erased.add(user_id)
+        await self._profile_store.delete(user_id)
 
     async def _get_or_create_profile(self, user_id: UUID) -> PersonalityProfile:
         """A profile the caller may change: the stored one, or a new one. The caller holds the user's lock.
@@ -472,12 +535,27 @@ class PersonalityOrchestrator(ServiceBase):
 
         The cache never holds an assessment that is not stored. After a failed write it holds no profile
         for the user (see ``_persist_profile``), and a retry starts from the stored one.
+
+        If another process stored the user's profile after this one read it, the assessment is applied again
+        to the newer profile.
         """
         async with self._profile_store.user_lock(user_id):
-            profile = await self._get_or_create_profile(user_id)
-            profile = self._update_profile_with_assessment(profile, scores)
-            await self._persist_profile(profile)
-            await self._profile_store.save(profile)
+            for _ in range(_MAX_WRITE_ATTEMPTS):
+                self._refuse_erased(user_id)
+                profile = await self._get_or_create_profile(user_id)
+                profile = self._update_profile_with_assessment(profile, scores)
+                try:
+                    await self._persist_profile(profile)
+                except ProfileVersionConflictError:
+                    continue
+                await self._cache_profile(profile)
+                return
+        logger.error("profile_write_conflicts", user_id=str(user_id), attempts=_MAX_WRITE_ATTEMPTS)
+        raise ProfilePersistenceError("the stored personality profile kept changing")
+
+    def _refuse_erased(self, user_id: UUID) -> None:
+        if user_id in self._erased:
+            raise ProfileErasedError("the user's personality data has been erased")
 
     def _update_profile_with_assessment(self, profile: PersonalityProfile, scores: OceanScoresDTO) -> PersonalityProfile:
         """Update profile with new assessment."""

@@ -11,6 +11,15 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-24 (21:35 UTC): W3 landing step 1 on the working tree; usage-limit stop and resume; estimate for W1 to W3
+- At 21:35 UTC (tracker 21:29): 230 of 334 tasks done (W0 65, W1 69 of 70 with WS-12.3 open, W2 55 of 77, W3 41 of 64); 17 held in `exec-state/pending/` (130 files); 12 in progress; 75 not started. The controller's 219 counts without the F tasks.
+- W3 landing step 1 (41 tracker tasks plus WS-14.F3 and WS-18.F1) is on the working tree; the commit follows at about 22:05 UTC.
+- Urgent save `91cc373` (21:03 UTC): new agents were refused by the weekly usage limit from about 20:57 to 21:05 UTC. They work again. The limit resets 2026-12-29 02:00 UTC and can come back. `wip/full/` holds self-contained patches of every running lane.
+- Held: WS-11.8 and WS-11.12 (W2); WS-18.15, WS-18.18 and WS-18.19 (W5). In hold checks: WS-05.11, WS-17.17 with WS-17.18, WS-08.14.
+- Lesson recorded: three tests of the real chat start (`test_mvp_160_ready_and_refused_chat.py`) had been called "red from load" since W1; the cause was a missing audit key in the test environment. Fixed.
+- Estimate given to the owner: W1 on 25 December (evening, Pakistan time), W2 on 26 December, W3 on 27 December; about 31 December if the usage limit blocks until its reset.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-24 (20:45 UTC): commits e32c13b, 351c556 and dc654d7 pushed; WS-12.3 final round; W3 joint run in progress
 - At 20:45 UTC: 189 of 334 tasks done (W1 69 of 70 rows, WS-12.3 open; W2 54 of 77; W3 1 of 64). 55 held in `exec-state/pending/` (127 files); 11 in progress; 79 not started.
 - Pushed: `e32c13b` (18:21), `351c556` (19:22), `dc654d7` (20:23). `dc654d7` adds the corrected `docs/CLINICAL-VALIDATION.md`, which the two earlier commits lacked. `hourly.sh` now adds every changed tracked file.

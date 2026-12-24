@@ -71,6 +71,7 @@ def _probe_env() -> dict:
         "FERNET_FIELD_KEY": Fernet.generate_key().decode(),
         "ENCRYPTION_MASTER_KEY": secrets.token_hex(32),
         "ENCRYPTION_SEARCH_HASH_SALT": secrets.token_urlsafe(32),
+        "AUDIT_HMAC_KEY": secrets.token_hex(32),
         "PERSONALITY_REDIS_PASSWORD": secrets.token_urlsafe(24),
     }
 

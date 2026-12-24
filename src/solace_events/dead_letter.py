@@ -6,7 +6,7 @@ import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Any, Awaitable, Callable, Protocol, Sequence
+from typing import Any, Awaitable, Callable, Collection, Protocol, Sequence
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -14,7 +14,8 @@ import structlog
 
 from ._env import is_strict_env
 from .config import SolaceTopic
-from .errors import EventPlaneConfigError, safe_error_message
+from .errors import EventPlaneConfigError, EventPlaneError, safe_error_message
+from .payload_policy import redact_payload
 from .schemas import BaseEvent, deserialize_event
 
 logger = structlog.get_logger(__name__)
@@ -72,6 +73,10 @@ def _as_uuid(value: Any) -> UUID | None:
         except ValueError:
             return None
     return None
+
+
+class DeadLetterGoneError(EventPlaneError):
+    """A dead letter was resolved or deleted since the caller claimed it, so its event is not sent again."""
 
 
 class RetryStrategy(str, Enum):
@@ -216,20 +221,19 @@ class DeadLetterRecord(BaseModel):
         error: Exception,
         retry_count: int = 0,
     ) -> DeadLetterRecord:
-        """Create DLQ record from failed event."""
-        import traceback
+        """Create DLQ record from failed event, without text in the event or the error (MVP-054)."""
         dlq_topic = f"{original_topic}.dlq"
         return cls(
             original_topic=original_topic,
             dlq_topic=dlq_topic,
-            original_event=event.to_dict(),
+            original_event=redact_payload(event.event_type, event.to_dict())[0],
             event_type=event.event_type,
             event_id=event.metadata.event_id,
             user_id=event.user_id,
             consumer_group=consumer_group,
-            error_message=str(error),
+            error_message=safe_error_message(error),
             error_type=type(error).__name__,
-            stack_trace=traceback.format_exc(),
+            stack_trace=None,
             retry_count=retry_count,
         )
 
@@ -237,7 +241,7 @@ class DeadLetterRecord(BaseModel):
         """Increment retry count. Returns True if more retries allowed."""
         self.retry_count += 1
         self.last_failure_at = datetime.now(timezone.utc)
-        self.error_message = str(error)
+        self.error_message = safe_error_message(error)
         if self.retry_count >= policy.max_retries:
             self.is_retriable = False
             self.next_retry_at = None
@@ -303,6 +307,31 @@ class DLQStore(Protocol):
 
     async def count_unresolved_by_group(self, groups: Sequence[str]) -> dict[str, int]:
         """Unresolved records (parked ones included) per group; 0 for a group without any."""
+        ...
+
+    async def delete_for_user(
+        self,
+        user_id: UUID,
+        groups: Sequence[str],
+        *,
+        keep_event_types: Collection[str],
+        keep_unresolved_event_types: Collection[str],
+    ) -> int:
+        """Delete the records of ``groups`` about a user, for the user's erasure (MVP-054); returns how many.
+
+        ``keep_event_types`` stay, and ``keep_unresolved_event_types`` until they are resolved: a crisis
+        page that nobody got yet is still redriven. A record without an event type goes.
+        """
+        ...
+
+    async def count_unresolved_for_user(
+        self, user_id: UUID, groups: Sequence[str], event_types: Collection[str]
+    ) -> int:
+        """How many records of ``groups`` and ``event_types`` about a user are unresolved."""
+        ...
+
+    async def purge_resolved(self, groups: Sequence[str], older_than: timedelta) -> int:
+        """Delete the records of ``groups`` that were resolved longer ago; returns how many."""
         ...
 
 
@@ -441,6 +470,47 @@ class DeadLetterStore:
             open_groups = [r.consumer_group for r in self._records.values() if not r.resolved]
             return {group: open_groups.count(group) for group in groups}
 
+    async def delete_for_user(
+        self,
+        user_id: UUID,
+        groups: Sequence[str],
+        *,
+        keep_event_types: Collection[str],
+        keep_unresolved_event_types: Collection[str],
+    ) -> int:
+        """Delete the records of ``groups`` about a user (see ``DLQStore``)."""
+        return await self._delete_where(
+            lambda r: r.user_id == user_id and r.consumer_group in groups
+            and r.event_type not in keep_event_types
+            and (r.resolved or r.event_type not in keep_unresolved_event_types)
+        )
+
+    async def count_unresolved_for_user(
+        self, user_id: UUID, groups: Sequence[str], event_types: Collection[str]
+    ) -> int:
+        """How many records of ``groups`` and ``event_types`` about a user are unresolved."""
+        async with self._lock:
+            return sum(r.user_id == user_id and r.consumer_group in groups and r.event_type in event_types
+                       and not r.resolved for r in self._records.values())
+
+    async def purge_resolved(self, groups: Sequence[str], older_than: timedelta) -> int:
+        """Delete the records of ``groups`` that were resolved longer ago (see ``DLQStore``)."""
+        before = datetime.now(timezone.utc) - older_than
+        return await self._delete_where(
+            lambda r: r.consumer_group in groups and r.resolved
+            and r.resolved_at is not None and r.resolved_at < before
+        )
+
+    async def _delete_where(self, condition: Callable[[DeadLetterRecord], bool]) -> int:
+        """Delete the records that meet ``condition``; returns how many."""
+        async with self._lock:
+            gone = {record.id for record in self._records.values() if condition(record)}
+            for record_id in gone:
+                del self._records[record_id]
+            for topic, ids in self._by_topic.items():
+                self._by_topic[topic] = [record_id for record_id in ids if record_id not in gone]
+            return len(gone)
+
     def clear(self) -> None:
         """Clear all records (for testing)."""
         self._records.clear()
@@ -516,7 +586,7 @@ class DeadLetterHandler:
         except Exception as e:
             can_retry = record.increment_retry(e, self._retry_policy)
             await self._store.save(record)
-            logger.error("DLQ retry failed", record_id=str(record.id), error=str(e))
+            logger.error("DLQ retry failed", record_id=str(record.id), error=safe_error_message(e))
             return can_retry
 
     async def process_retriable(self, topic: str | None = None, limit: int = 10) -> int:

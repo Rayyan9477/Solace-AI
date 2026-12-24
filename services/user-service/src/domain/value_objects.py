@@ -110,6 +110,7 @@ class ConsentType(str, Enum):
     - MARKETING_COMMUNICATIONS: Marketing email consent
     - ANALYTICS_TRACKING: Analytics and telemetry consent
     - CRISIS_CONTACT: The care team may see the user's name and contact details in a crisis (optional)
+    - AI_COMPANION_DISCLOSURE: The user knows that the companion is an AI and not a clinician
 
     Immutable: Consent types are predefined and immutable.
     """
@@ -122,14 +123,11 @@ class ConsentType(str, Enum):
     MARKETING_COMMUNICATIONS = "marketing_communications"
     ANALYTICS_TRACKING = "analytics_tracking"
     CRISIS_CONTACT = "crisis_contact"
+    AI_COMPANION_DISCLOSURE = "ai_companion_disclosure"
 
     def is_required(self) -> bool:
-        """Check if consent is required for platform usage."""
-        return self in {
-            ConsentType.TERMS_OF_SERVICE,
-            ConsentType.PRIVACY_POLICY,
-            ConsentType.DATA_PROCESSING,
-        }
+        """Check if chat needs this consent (``REQUIRED_CONSENTS``)."""
+        return self in REQUIRED_CONSENTS
 
     def is_hipaa_protected(self) -> bool:
         """Check if consent involves HIPAA-protected health data."""
@@ -137,6 +135,15 @@ class ConsentType(str, Enum):
             ConsentType.CLINICAL_DATA_SHARING,
             ConsentType.RESEARCH_PARTICIPATION,
         }
+
+
+# Chat needs each of these at the current document version (D-23). A user can revoke them; that ends their sessions.
+REQUIRED_CONSENTS: tuple[ConsentType, ...] = (
+    ConsentType.TERMS_OF_SERVICE,
+    ConsentType.PRIVACY_POLICY,
+    ConsentType.DATA_PROCESSING,
+    ConsentType.AI_COMPANION_DISCLOSURE,
+)
 
 
 class ConsentRecord(BaseModel):

@@ -22,19 +22,30 @@ from __future__ import annotations
 import hashlib
 import json
 import secrets
-from collections.abc import AsyncIterator, Callable, Collection, Iterable, Mapping
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, TypeVar
 from uuid import UUID, uuid4
 
 import asyncpg
 import structlog
 
+from solace_common.request_context import acting_as_user
+from solace_events.postgres_stores import LAST_EVENT_SENT_SQL
 from solace_infrastructure.database import ConnectionPoolManager
 from solace_security.phi_codec import PHICodec, PHIDecryptError, get_phi_codec
 
 from ..domain.entities import User, UserPreferences
+from ..domain.erasure import ErasureRepeat, ErasureStatus, ServiceCompletion
 from ..domain.value_objects import (
     AccountStatus,
     ClinicianContact,
@@ -48,6 +59,7 @@ from .repository import (
     ConsentRepository,
     DuplicateEntityError,
     EntityNotFoundError,
+    ErasureRequestRepository,
     RepositoryError,
     UserPreferencesRepository,
     UserRepository,
@@ -137,6 +149,10 @@ MARK_EMAIL_VERIFIED_SQL = """
 # A login or a password change needs one of these; a status that is not listed is refused.
 USABLE_STATUSES = [AccountStatus.ACTIVE.value, AccountStatus.PENDING_VERIFICATION.value]
 
+# Every insert of a user's row below reads the live account in the same statement and share-locks it. The foreign key
+# alone does not wait for an erasure (its KEY SHARE lock is compatible with the update that anonymises), and that row
+# stays, so the insert would succeed and leave the erased user a row that nothing deletes. With the lock it is either
+# finished before the erasure, which then finds the row, or it waits, sees the deletion and inserts nothing (MVP-029).
 PREFERENCES_INSERT_SQL = """
     INSERT INTO {schema}.user_preferences (
         id, user_id, notification_email, notification_sms, notification_push,
@@ -144,9 +160,10 @@ PREFERENCES_INSERT_SQL = """
         marketing_emails, data_sharing_research, data_sharing_improvement,
         theme, language, accessibility_high_contrast, accessibility_large_text,
         accessibility_screen_reader, created_at, updated_at
-    ) VALUES (
-        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18
     )
+    SELECT $1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18
+    FROM {schema}.users WHERE id = $2 AND deleted_at IS NULL
+    FOR SHARE
     ON CONFLICT (user_id) DO UPDATE SET
         notification_email = EXCLUDED.notification_email,
         notification_sms = EXCLUDED.notification_sms,
@@ -392,7 +409,7 @@ class PostgresUserRepository(UserRepository):
         """
         return await self._change(query, user_id, USABLE_STATUSES) is not None
 
-    async def anonymize(self, user_id: UUID) -> bool:
+    async def anonymize(self, user_id: UUID, *, conn: asyncpg.Connection | None = None) -> bool:
         """Scrub the user's personal data in PostgreSQL. The values are those of ``User.soft_delete``.
 
         The old ``email_hash`` goes too: it would keep the erased address linkable and stop it from registering.
@@ -420,7 +437,8 @@ class PostgresUserRepository(UserRepository):
             WHERE id = $1
             RETURNING id
         """
-        return await self._change(
+        change = self._change if conn is None else conn.fetchrow
+        return await change(
             query, user_id, AccountStatus.INACTIVE.value, scrubbed["email"], scrubbed["email_hash"],
             scrubbed["display_name"], codec.active_key_id) is not None
 
@@ -508,14 +526,20 @@ class PostgresUserRepository(UserRepository):
     ) -> bool:
         """Assign a patient to a clinician in PostgreSQL."""
         query = f"""
-            INSERT INTO {self._schema}.clinician_patient_assignments
-                (id, clinician_id, patient_id, assigned_at)
-            VALUES ($1, $2, $3, NOW())
-            ON CONFLICT (clinician_id, patient_id) DO NOTHING
+            WITH live AS (
+                SELECT c.id AS clinician_id, p.id AS patient_id FROM {self._table} c, {self._table} p
+                WHERE c.id = $2 AND c.deleted_at IS NULL AND p.id = $3 AND p.deleted_at IS NULL
+                FOR SHARE
+            ), assigned AS (
+                INSERT INTO {self._schema}.clinician_patient_assignments
+                    (id, clinician_id, patient_id, assigned_at)
+                SELECT $1, clinician_id, patient_id, NOW() FROM live
+                ON CONFLICT (clinician_id, patient_id) DO NOTHING
+            )
+            SELECT EXISTS (SELECT 1 FROM live)
         """
         async with self._acquire() as conn:
-            await conn.execute(query, uuid4(), clinician_id, patient_id)
-            return True
+            return await conn.fetchval(query, uuid4(), clinician_id, patient_id)
 
     async def unassign_patient_from_clinician(
         self, clinician_id: UUID, patient_id: UUID,
@@ -679,10 +703,12 @@ class PostgresUserPreferencesRepository(UserPreferencesRepository):
     async def save(self, preferences: UserPreferences) -> UserPreferences:
         """Save user preferences to PostgreSQL."""
         async with self._acquire() as conn:
-            await conn.fetchrow(
+            row = await conn.fetchrow(
                 PREFERENCES_INSERT_SQL.format(schema=self._schema),
                 *_preferences_insert_args(preferences),
             )
+            if row is None:
+                raise EntityNotFoundError("User", preferences.user_id)
             logger.debug("preferences_saved_postgres", user_id=str(preferences.user_id))
             return preferences
 
@@ -807,13 +833,14 @@ class PostgresConsentRepository(ConsentRepository):
             INSERT INTO {self._table} (
                 id, user_id, consent_type, granted, granted_at,
                 ip_address, user_agent, created_at, updated_at, document_version, expires_at
-            ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
             )
+            SELECT $1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11
+            FROM {self._schema}.users WHERE id = $2 AND deleted_at IS NULL
+            FOR SHARE
             RETURNING *
         """
         async with self._acquire() as conn:
-            await conn.fetchrow(
+            row = await conn.fetchrow(
                 query,
                 consent.consent_id,
                 consent.user_id,
@@ -827,6 +854,8 @@ class PostgresConsentRepository(ConsentRepository):
                 consent.version,
                 consent.expires_at,
             )
+            if row is None:
+                raise EntityNotFoundError("User", consent.user_id)
             logger.debug(
                 "consent_saved_postgres",
                 user_id=str(consent.user_id),
@@ -906,10 +935,13 @@ class PostgresAccountTokenRepository(AccountTokenRepository):
         token = secrets.token_urlsafe(32)
         query = """
             INSERT INTO public.account_tokens (token_hash, user_id, purpose, created_at, expires_at)
-            VALUES ($1, $2, $3, now(), now() + $4::interval)
+            SELECT $1, $2::uuid, $3, now(), now() + $4::interval
+            FROM public.users WHERE id = $2 AND deleted_at IS NULL
+            FOR SHARE
         """
         async with self._acquire() as conn:
-            await conn.execute(query, self._hash(token), user_id, purpose, ttl)
+            if await conn.execute(query, self._hash(token), user_id, purpose, ttl) == "INSERT 0 0":
+                raise EntityNotFoundError("User", user_id)
         logger.debug("account_token_issued_postgres", user_id=str(user_id), purpose=purpose)
         return token
 
@@ -1020,3 +1052,150 @@ class PostgresAccountTokenRepository(AccountTokenRepository):
         async with self._acquire() as conn:
             result = await conn.execute("DELETE FROM public.account_tokens WHERE user_id = $1", user_id)
         return int(result.split()[-1])
+
+
+# What a request still running can have stored since the store erase, by store name. A new table of the user's rows that
+# has an insert like the ones above belongs here too.
+LATE_ROWS_SQL = {
+    "user_preferences": "DELETE FROM public.user_preferences WHERE user_id = $1",
+    "clinician_assignments": "DELETE FROM public.clinician_patient_assignments WHERE patient_id = $1 OR clinician_id = $1",
+    "account_tokens": "DELETE FROM public.account_tokens WHERE user_id = $1",
+    "oauth_accounts": "DELETE FROM public.oauth_accounts WHERE user_id = $1",
+}
+
+
+class PostgresErasureRequestRepository(ErasureRequestRepository):
+    """PostgreSQL implementation of the erasure request repository.
+
+    ``erasure_requests`` and ``erasure_service_completions`` have no row level security (slot 012): they are written
+    after the user is gone and read by an admin. ``solace_app`` cannot delete from them.
+    """
+
+    def __init__(self, *, pool_name: str = "default") -> None:
+        self._pool_name = pool_name
+
+    @asynccontextmanager
+    async def _transaction(self) -> AsyncIterator[asyncpg.Connection]:
+        """A transaction on the service's default pool; a database error becomes a ``RepositoryError``."""
+        try:
+            async with ConnectionPoolManager.transaction(self._pool_name) as conn:
+                yield conn
+        except (asyncpg.PostgresError, asyncpg.InterfaceError) as e:
+            logger.error("erasure_request_failed_postgres", error_type=type(e).__name__)
+            # ``from None``: asyncpg's text can quote the whole row.
+            raise RepositoryError("The erasure request could not be stored or read") from None
+
+    async def finalize(
+        self,
+        user_id: UUID,
+        *,
+        request_id: UUID,
+        reason: str,
+        local_stores: Mapping[str, int],
+        expected_services: Sequence[str],
+        publish: Callable[[Any], Awaitable[None]],
+        user_repository: UserRepository,
+    ) -> bool:
+        """Anonymise the user, store the request and publish on one connection, in one transaction."""
+        lock_sql = "SELECT id FROM public.users WHERE id = $1 AND deleted_at IS NULL FOR NO KEY UPDATE"
+        request_sql = """
+            INSERT INTO public.erasure_requests
+                (id, user_id, reason, expected_services, local_stores, status, completed_at)
+            SELECT $1, $2, $3, $4, $5, CASE WHEN done THEN 'complete' ELSE 'fanout' END, CASE WHEN done THEN now() END
+            FROM (SELECT cardinality($4::text[]) = 0 AS done) AS request
+        """
+        stores = dict(local_stores)
+        # As the user: user_preferences is under row level security, and a delete as anyone else removes nothing.
+        with acting_as_user(user_id):
+            async with self._transaction() as conn:
+                # First, so that the deletes below see every row whose insert held the account's lock.
+                if await conn.fetchval(lock_sql, user_id) is None:
+                    return False
+                for store, delete_sql in LATE_ROWS_SQL.items():
+                    if late := int((await conn.execute(delete_sql, user_id)).split()[-1]):
+                        stores[store] = stores.get(store, 0) + late
+                if not await user_repository.anonymize(user_id, conn=conn):
+                    raise EntityNotFoundError("User", user_id)  # cannot happen under the lock; rolls back
+                await conn.execute(request_sql, request_id, user_id, reason, list(expected_services), stores)
+                await publish(conn)
+        return True
+
+    async def record_completion(
+        self, request_id: UUID, service_name: str, stores: Mapping[str, int], completed_at: datetime,
+    ) -> ErasureStatus | None:
+        """Store a service's report; reports of one request run one after the other, so the last one closes it."""
+        lock_sql = "SELECT expected_services FROM public.erasure_requests WHERE id = $1 FOR UPDATE"
+        completion_sql = """
+            INSERT INTO public.erasure_service_completions (request_id, service_name, stores, completed_at)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (request_id, service_name) DO NOTHING
+        """
+        close_sql = """
+            UPDATE public.erasure_requests SET status = 'complete', completed_at = now()
+            WHERE id = $1 AND status = 'fanout' AND expected_services <@ ARRAY(
+                SELECT service_name FROM public.erasure_service_completions WHERE request_id = $1)
+        """
+        async with self._transaction() as conn:
+            expected = await conn.fetchval(lock_sql, request_id)
+            if expected is None:
+                return None
+            if service_name in expected:
+                await conn.execute(completion_sql, request_id, service_name, dict(stores), completed_at)
+                await conn.execute(close_sql, request_id)
+            return await self._read(conn, request_id)
+
+    async def get_status(self, request_id: UUID) -> ErasureStatus | None:
+        """The status of a request, read in one statement."""
+        async with self._transaction() as conn:
+            return await self._read(conn, request_id)
+
+    async def due_repeats(self, delays: Sequence[timedelta], *, finished_since: datetime) -> list[ErasureRepeat]:
+        """The requests whose next repeat is due by the clock of the database, which set ``requested_at`` as well."""
+        query = f"""
+            SELECT id, user_id, reason, repeat_count FROM public.erasure_requests AS request
+            WHERE requested_at <= now() - ($2::interval[])[repeat_count + 1]  -- NULL, so false, after the last delay
+              AND (status = 'fanout' OR completed_at >= $3)
+              AND {LAST_EVENT_SENT_SQL}
+            ORDER BY requested_at
+        """
+        async with self._transaction() as conn:
+            rows = await conn.fetch(query, delays[0], list(delays), finished_since)
+        return [ErasureRepeat(row["id"], row["user_id"], row["reason"], row["repeat_count"]) for row in rows]
+
+    async def record_repeat(
+        self, repeat: ErasureRepeat, *, gap: timedelta, publish: Callable[[Any], Awaitable[None]],
+    ) -> bool:
+        """Count the repeat and publish it on one connection, in one transaction."""
+        # The update locks the row; a second worker then waits here and finds the new count, or the old one after a
+        # rollback.
+        count_sql = f"""
+            UPDATE public.erasure_requests AS request SET repeat_count = repeat_count + 1
+            WHERE id = $2 AND repeat_count = $3 AND {LAST_EVENT_SENT_SQL} RETURNING id
+        """
+        async with self._transaction() as conn:
+            if await conn.fetchval(count_sql, gap, repeat.request_id, repeat.repeat_count) is None:
+                return False
+            await publish(conn)
+        return True
+
+    @staticmethod
+    async def _read(conn: asyncpg.Connection, request_id: UUID) -> ErasureStatus | None:
+        rows = await conn.fetch("""
+            SELECT r.user_id, r.status, r.requested_at, r.completed_at, r.expected_services,
+                   c.service_name, c.stores, c.completed_at AS service_completed_at
+            FROM public.erasure_requests r
+            LEFT JOIN public.erasure_service_completions c ON c.request_id = r.id
+            WHERE r.id = $1
+        """, request_id)
+        if not rows:
+            return None
+        request = rows[0]
+        reported = {
+            row["service_name"]: ServiceCompletion(row["service_name"], row["service_completed_at"], row["stores"])
+            for row in rows if row["service_name"] is not None
+        }
+        return ErasureStatus(
+            request_id=request_id, user_id=request["user_id"], status=request["status"],
+            requested_at=request["requested_at"], completed_at=request["completed_at"],
+            services={name: reported.get(name) for name in request["expected_services"]},
+        )

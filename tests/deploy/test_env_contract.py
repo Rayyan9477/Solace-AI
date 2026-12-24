@@ -4,7 +4,7 @@ from pathlib import Path
 import shutil
 import pytest
 import yaml
-from deploy.env.registry import APP_SERVICES, DENIED_NAMES, FORMATS
+from deploy.env.registry import APP_SERVICES, DENIED_NAMES, FORMATS, file_variable
 from deploy.env.render_env_example import render_env_example
 from deploy.env.env_readers import collect_env_readers
 from deploy.env.compose_render import ComposeRenderError
@@ -15,7 +15,8 @@ def _index(registry, profile):
     for v in registry:
         if not v.retired and profile in v.profiles:
             for s in v.services:
-                idx.setdefault(s, set()).add(v.name)
+                # IF-22: a container never gets a secret's value, only the name of its file
+                idx.setdefault(s, set()).add(file_variable(v) if v.secret and v.source else v.name)
     return idx
 
 # WS-04.7's fragment holds alertmanager; the strict renders also run with it once the file exists (WS-03.6)
@@ -99,7 +100,7 @@ def test_no_dev_default_survives_in_strict(render, registry):
         r = render("strict", fragments=fragments)
         leaks = sorted((s, v.name) for v in registry if v.dev_default is not None and v.strict_default is None
                        and not v.retired and "strict" in v.profiles for s in v.services
-                       if s in r.services and r.services[s]["environment"].get(v.name) == v.dev_default)
+                       if s in r.services and r.container_env(s).get(v.name) == v.dev_default)
         assert not leaks, fragments
 
 def test_strict_with_only_required_sources_keeps_no_dev_default(render, registry):
@@ -112,7 +113,7 @@ def test_strict_with_only_required_sources_keeps_no_dev_default(render, registry
         leaks = sorted((s, v.name) for v in registry
                        if "strict" in v.profiles and not v.retired and not v.required_in_strict and v.source not in required
                        for s in v.services if s in r.services
-                       and r.services[s]["environment"].get(v.name) not in (v.strict_default, ""))
+                       and r.container_env(s).get(v.name) not in (v.strict_default, ""))
         assert not leaks, fragments
 
 def test_docker_gate_fails_when_the_cli_is_missing(monkeypatch):
@@ -143,6 +144,7 @@ def test_required_strict_sources_fail_fast(render, registry):
     fragments = STRICT_FRAGMENTS[-1]   # every strict file, so every required source has a consumer
     rendered = {*render("strict", fragments=fragments).services, "compose"}
     sources = sorted({v.source for v in rows if rendered & set(v.services)})
+    secret = sorted({v.source for v in rows if v.secret})
     # only alertmanager's sources may wait for a consumer, and only until WS-04.7 adds the fragment
     waiting = {"ALERTMANAGER_EMAIL_TO", "ALERTMANAGER_SMTP_SMARTHOST"} if not fragments else set()
     assert {v.source for v in rows} - set(sources) == waiting
@@ -153,8 +155,10 @@ def test_required_strict_sources_fail_fast(render, registry):
             return None if src in str(exc) else src
         return src
     with ThreadPoolExecutor(max_workers=8) as pool:
-        offenders = [s for s in pool.map(silently_rendered, sources) if s]
+        offenders = [s for s in pool.map(silently_rendered, sorted(set(sources) - set(secret))) if s]
     assert offenders == []
+    # a secret is a file (MVP-349): nothing stands in for an absent one, so compose cannot start its readers
+    assert len(secret) >= 15 and render("strict", drop=secret, fragments=fragments).missing_secret_files() == secret
 
 def test_no_code_reads_a_retired_name(registry):
     readers = collect_env_readers([REPO / "src", REPO / "services"])

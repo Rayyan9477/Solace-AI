@@ -14,7 +14,10 @@ Rotation is by key id (MVP-351): set a new ``ENCRYPTION_MASTER_KEY`` with a new 
 and move the old pair into ``ENCRYPTION_RETIRED_KEYS_JSON`` (``{key_id: master_key}``). Retired keys only
 decrypt; a pair may be removed only when no stored row carries its id. One master key under two ids is
 refused, so an id cannot be renamed without a new key. ``ENCRYPTION_SEARCH_HASH_SALT`` does not rotate:
-a new salt breaks every stored search hash.
+a new salt breaks every stored search hash and crisis pseudonym.
+
+``crisis_pseudonym(user_id)`` replaces the user id in the crisis records kept after an erasure (D-24).
+It needs the search salt only, so it works in a service that holds no master key.
 
 No exception raised here carries a plaintext, key, salt or ciphertext value, in its text or in its
 exception chain. A ``PHIDecryptError`` means the row could not be read; callers must let it surface
@@ -38,6 +41,8 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from pydantic import SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from solace_security.encryption import (
     KEY_SIZE,
@@ -55,6 +60,7 @@ _PREFIX = "enc:v1:"
 _KEY_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,32}")
 _ENVELOPE_PATTERN = re.compile(r"enc:v1:([A-Za-z0-9_-]{1,32}):([A-Za-z0-9_-]+)")
 _PURPOSE_SEPARATOR = "\x1f"
+_CRISIS_PSEUDONYM_PURPOSE = "crisis_pseudonym"
 
 
 class PHIConfigError(Exception):
@@ -162,6 +168,20 @@ def _associated_data(field: str, owner_id: str | UUID) -> bytes:
     return _utf8(f"{field}:{owner}", "field or owner_id")
 
 
+def _require_search_salt(salt: bytes) -> None:
+    """The strict rule for the search salt; surrounding whitespace does not count towards its length."""
+    if len(salt.strip()) < MIN_SEARCH_SALT_SIZE:
+        raise PHIConfigError(
+            f"ENCRYPTION_SEARCH_HASH_SALT must be at least {MIN_SEARCH_SALT_SIZE} bytes in staging and production"
+        )
+
+
+def _purpose_hash(salt: bytes, value: str, purpose: str) -> str:
+    """HMAC-SHA256 of ``purpose`` and ``value``: the one formula of search hashes and pseudonyms."""
+    message = _utf8(purpose + _PURPOSE_SEPARATOR + value, "search_hash value")
+    return hmac.new(salt, message, hashlib.sha256).hexdigest()
+
+
 def _require_text(value: object, what: str) -> None:
     if not isinstance(value, str):
         raise TypeError(f"{what} must be str or None, not {type(value).__name__}")
@@ -192,10 +212,8 @@ class PHICodec:
             ciphers[key_id] = AESGCM(_derive_data_key(master, key_id))
         if active_key_id not in ciphers:
             raise PHIConfigError("the active PHI key id has no key")
-        if not allow_plaintext and len(search_salt.strip()) < MIN_SEARCH_SALT_SIZE:
-            raise PHIConfigError(
-                f"ENCRYPTION_SEARCH_HASH_SALT must be at least {MIN_SEARCH_SALT_SIZE} bytes in staging and production"
-            )
+        if not allow_plaintext:
+            _require_search_salt(search_salt)
         self._active_key_id = active_key_id
         self._ciphers = ciphers
         self._search_salt = search_salt
@@ -297,8 +315,7 @@ class PHICodec:
             raise TypeError("search_hash value and purpose must be str")
         if not purpose.strip() or _PURPOSE_SEPARATOR in purpose:
             raise ValueError("search_hash purpose must be a non-blank name")
-        message = _utf8(purpose + _PURPOSE_SEPARATOR + value, "search_hash value")
-        return hmac.new(self._search_salt, message, hashlib.sha256).hexdigest()
+        return _purpose_hash(self._search_salt, value, purpose)
 
     def encrypt_fields(
         self, row: Mapping[str, Any], fields: Iterable[str], *, owner_id: str | UUID
@@ -323,9 +340,31 @@ class PHICodec:
         return result
 
 
+class _SearchSaltSettings(BaseSettings):
+    """The search salt alone: ``EncryptionSettings`` cannot be built without a master key."""
+
+    search_hash_salt: SecretStr = SecretStr("")
+    model_config = SettingsConfigDict(
+        env_prefix="ENCRYPTION_", env_file=".env", extra="ignore", hide_input_in_errors=True
+    )
+
+
 _codec: PHICodec | None = None
+_search_salt: bytes | None = None  # of crisis_pseudonym; the codec keeps its own
 _codec_strict = False  # sticky: once a caller asked for strict, no later caller gets a lax codec
 _codec_lock = threading.Lock()
+
+
+def _apply_strictness(strict: bool | None) -> None:
+    """Turn the process strict when asked for; the codec and salt read before that are dropped.
+
+    The caller holds ``_codec_lock``.
+    """
+    global _codec, _search_salt, _codec_strict
+    if not _codec_strict and (strict or is_strict_environment()):
+        _codec_strict = True
+        _codec = None
+        _search_salt = None
 
 
 def get_phi_codec(*, strict: bool | None = None) -> PHICodec:
@@ -335,21 +374,20 @@ def get_phi_codec(*, strict: bool | None = None) -> PHICodec:
     ``ENVIRONMENT`` is strict; a lax codec is then replaced, and never the other way round.
     Raises ``PHIConfigError`` on any settings or key error; a failure is not cached.
     """
-    global _codec, _codec_strict
+    global _codec
     with _codec_lock:
-        if not _codec_strict and (strict or is_strict_environment()):
-            _codec_strict = True
-            _codec = None
+        _apply_strictness(strict)
         if _codec is None:
             _codec = PHICodec.from_settings(_load_settings(), strict=_codec_strict)
         return _codec
 
 
 def reset_phi_codec() -> None:
-    """Forget the process-wide codec and its strictness (tests only)."""
-    global _codec, _codec_strict
+    """Forget the process-wide codec, search salt and strictness (tests only)."""
+    global _codec, _search_salt, _codec_strict
     with _codec_lock:
         _codec = None
+        _search_salt = None
         _codec_strict = False
 
 
@@ -361,6 +399,41 @@ def _load_settings() -> EncryptionSettings:
         # Only the plain ValueError of EncryptionSettings.__init__ is known to hold no value.
         failure = str(exc) if type(exc) is ValueError else type(exc).__name__
     raise PHIConfigError(f"invalid ENCRYPTION_* settings: {failure}")
+
+
+def _load_search_salt() -> bytes:
+    """Read the search salt; raised outside the ``except`` block so no input is chained."""
+    try:
+        return _SearchSaltSettings().search_hash_salt.get_secret_value().encode("utf-8")
+    except Exception as exc:
+        failure = type(exc).__name__  # the text of a UnicodeEncodeError can hold the salt
+    raise PHIConfigError(f"ENCRYPTION_SEARCH_HASH_SALT cannot be read: {failure}")
+
+
+def crisis_pseudonym(user_id: UUID | str, *, strict: bool | None = None) -> UUID:
+    """Return the stable pseudonym of ``user_id`` for crisis records kept after an erasure (D-24).
+
+    For a ``UUID`` it equals ``UUID(hex=codec.search_hash(str(user_id), purpose="crisis_pseudonym")[:32])``
+    but reads ``ENCRYPTION_SEARCH_HASH_SALT`` only; every text form of one UUID gives one pseudonym.
+    Strictness is that of ``get_phi_codec``; strict raises ``PHIConfigError`` for a missing or short
+    salt, and a failure is not cached. An id that is not a UUID raises ``ValueError`` without the value.
+    """
+    global _search_salt
+    try:
+        canonical = str(UUID(str(user_id)))
+    except ValueError:
+        canonical = None  # UUID quotes a 32-character value in its error, so it is not chained
+    if canonical is None:
+        raise ValueError("user_id must be a UUID")
+    with _codec_lock:
+        _apply_strictness(strict)
+        if _search_salt is None:
+            salt = _load_search_salt()
+            if _codec_strict:
+                _require_search_salt(salt)
+            _search_salt = salt
+        salt = _search_salt
+    return UUID(hex=_purpose_hash(salt, canonical, _CRISIS_PSEUDONYM_PURPOSE)[:32])
 
 
 def encrypt_fields(

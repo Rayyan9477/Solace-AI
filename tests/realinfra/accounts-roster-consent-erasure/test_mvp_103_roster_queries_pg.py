@@ -94,9 +94,9 @@ async def test_mvp_103_care_team_lists_only_active_undeleted_clinicians(us, cpm_
     active = await _account(seed_user, role="clinician")
     suspended = await _account(seed_user, role="clinician", status="suspended")
     gone, demoted = await _account(seed_user, role="clinician"), await _account(seed_user)
-    await superuser_conn.execute("UPDATE users SET deleted_at = now() WHERE id = $1", gone)
     for clinician in (backup, active, suspended, gone, demoted):
         await svc._user_repo.assign_patient_to_clinician(clinician, patient)
+    await superuser_conn.execute("UPDATE users SET deleted_at = now() WHERE id = $1", gone)
     team = await svc.get_care_team(patient)
     assert [(c.user_id, c.is_backup, c.role) for c in team.clinicians] == [
         (active, False, "clinician"), (backup, True, "clinician")]

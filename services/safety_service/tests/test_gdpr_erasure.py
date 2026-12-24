@@ -8,16 +8,18 @@ Covers three layers:
    asserting the SQL/params CONSTRUCTED and the parsed count.
 2. The in-memory fakes' ``delete_user_data`` removes ALL of one user's rows and
    NONE of another user's.
-3. ``build_user_data_erasure`` registers all four safety stores, and
-   ``erase_user_data`` fans out through the shared orchestrator: full success
-   reports complete + emits audit; any store raising fails loud with
-   ErasureIncomplete AFTER still attempting the healthy stores.
+3. ``build_user_data_erasure`` registers the six safety stores and fans out
+   through the shared orchestrator: full success reports complete + emits
+   audit; any store raising fails loud with ErasureIncomplete AFTER still
+   attempting the healthy stores. Escalations get a pseudonym, not a delete
+   (WS-12.12, D-24).
 4. WS-12.F1 (MVP-041): the safety tables are under FORCE RLS, where a DELETE without the
    owner's context removes nothing and reports no error. The erase and the owner-keyed
    writes therefore act as the data owner, and give the caller's context back.
 """
 from __future__ import annotations
 
+import contextlib
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -41,13 +43,14 @@ from services.safety_service.src.domain.escalation import (
     InMemoryEscalationRepository,
 )
 from services.safety_service.src.infrastructure.gdpr import (
+    STORE_CONTRAINDICATION_CHECKS,
     STORE_ESCALATIONS,
+    STORE_IN_MEMORY_STATE,
     STORE_SAFETY_ASSESSMENTS,
-    STORE_SAFETY_INCIDENTS,
+    STORE_SAFETY_EVENTS,
     STORE_SAFETY_PLANS,
-    STORE_USER_RISK_PROFILES,
+    SafetyClinicalTablesEraser,
     build_user_data_erasure,
-    erase_user_data,
 )
 from services.safety_service.tests.fixtures import (
     InMemorySafetyAssessmentRepository,
@@ -56,7 +59,8 @@ from services.safety_service.tests.fixtures import (
     InMemoryUserRiskProfileRepository,
 )
 from solace_common.request_context import acting_as_user, get_current_user_id
-from solace_infrastructure.gdpr import ErasureIncomplete
+from solace_infrastructure.gdpr import ErasureIncomplete, UserDataErasure
+from solace_security.phi_codec import crisis_pseudonym
 
 
 # ---------------------------------------------------------------------------
@@ -236,20 +240,40 @@ async def test_inmemory_delete_absent_user_returns_zero() -> None:
 # ---------------------------------------------------------------------------
 # Factory registration + orchestrated erase entry point
 # ---------------------------------------------------------------------------
-def _fresh_repos() -> tuple[
-    InMemorySafetyAssessmentRepository,
-    InMemorySafetyIncidentRepository,
-    InMemoryUserRiskProfileRepository,
-    InMemorySafetyPlanRepository,
-    InMemoryEscalationRepository,
-]:
-    return (
-        InMemorySafetyAssessmentRepository(),
-        InMemorySafetyIncidentRepository(),
-        InMemoryUserRiskProfileRepository(),
-        InMemorySafetyPlanRepository(),
-        InMemoryEscalationRepository(),
-    )
+class _Tables:
+    """The clinical tables as in-memory repositories. ``events`` and ``checks`` are only counted."""
+
+    def __init__(self) -> None:
+        self.assessments = InMemorySafetyAssessmentRepository()
+        self.plans = InMemorySafetyPlanRepository()
+        self.events: list[UUID] = []
+        self.checks: list[UUID] = []
+
+    async def delete_assessments(self, user_id: str) -> int:
+        return await self.assessments.delete_user_data(UUID(user_id))
+
+    async def delete_plans(self, user_id: str) -> int:
+        return await self.plans.delete_user_data(UUID(user_id))
+
+    async def delete_events(self, user_id: str) -> int:
+        return self._drop(self.events, user_id)
+
+    async def delete_contraindication_checks(self, user_id: str) -> int:
+        return self._drop(self.checks, user_id)
+
+    @staticmethod
+    def _drop(rows: list[UUID], user_id: str) -> int:
+        before = len(rows)
+        rows[:] = [owner for owner in rows if str(owner) != user_id]
+        return before - len(rows)
+
+
+async def _purge_one(user_id: str) -> int:
+    return 1
+
+
+def _build(tables: Any, escalations: InMemoryEscalationRepository) -> UserDataErasure:
+    return build_user_data_erasure(escalation_repo=escalations, clinical_tables=tables, purge_in_memory=_purge_one)
 
 
 @pytest.mark.asyncio
@@ -267,77 +291,67 @@ async def test_inmemory_escalation_delete_scoped_to_user() -> None:
     assert len(await repo.get_active_escalations(ub)) == 1
 
 
-def test_build_user_data_erasure_registers_all_five_stores() -> None:
-    a, i, p, pl, e = _fresh_repos()
-    erasure = build_user_data_erasure(
-        assessment_repo=a, incident_repo=i, profile_repo=p, plan_repo=pl,
-        escalation_repo=e,
-    )
+def test_build_user_data_erasure_registers_the_six_stores() -> None:
+    erasure = _build(_Tables(), InMemoryEscalationRepository())
     assert set(erasure.store_names) == {
+        STORE_IN_MEMORY_STATE,
         STORE_SAFETY_ASSESSMENTS,
-        STORE_SAFETY_INCIDENTS,
-        STORE_USER_RISK_PROFILES,
         STORE_SAFETY_PLANS,
+        STORE_SAFETY_EVENTS,
+        STORE_CONTRAINDICATION_CHECKS,
         STORE_ESCALATIONS,
     }
-    assert len(erasure.store_names) == 5
+    assert len(erasure.store_names) == 6
 
 
 @pytest.mark.asyncio
-async def test_erase_user_data_fans_out_across_all_stores() -> None:
-    a, i, p, pl, e = _fresh_repos()
+async def test_erasure_fans_out_across_all_stores() -> None:
+    t, e = _Tables(), InMemoryEscalationRepository()
     ua, ub = uuid4(), uuid4()
     # user A rows across every store
-    await a.save(SafetyAssessment(user_id=ua, content_assessed="x"))
-    await a.save(SafetyAssessment(user_id=ua, content_assessed="y"))
-    await i.save(SafetyIncident(
-        user_id=ua, severity=IncidentSeverity.HIGH, crisis_level="HIGH", description="d"
-    ))
-    await p.save(UserRiskProfile(user_id=ua))
-    await pl.save(SafetyPlan(user_id=ua))
+    await t.assessments.save(SafetyAssessment(user_id=ua, content_assessed="x"))
+    await t.assessments.save(SafetyAssessment(user_id=ua, content_assessed="y"))
+    await t.plans.save(SafetyPlan(user_id=ua))
+    t.events += [ua, ub]
+    t.checks += [ua, ub]
     await e.save_escalation(EscalationRecord(user_id=ua, crisis_level="HIGH", reason="crisis"))
     # user B must survive
-    await a.save(SafetyAssessment(user_id=ub, content_assessed="z"))
-    await p.save(UserRiskProfile(user_id=ub))
+    await t.assessments.save(SafetyAssessment(user_id=ub, content_assessed="z"))
+    await t.plans.save(SafetyPlan(user_id=ub))
     await e.save_escalation(EscalationRecord(user_id=ub, crisis_level="HIGH", reason="keep"))
 
-    report = await erase_user_data(
-        ua, assessment_repo=a, incident_repo=i, profile_repo=p, plan_repo=pl,
-        escalation_repo=e,
-    )
+    report = await _build(t, e).erase(str(ua))
 
     assert report.complete is True
-    assert report.total_deleted == 6
+    assert report.total_deleted == 7
     assert report.deleted == {
+        STORE_IN_MEMORY_STATE: 1,
         STORE_SAFETY_ASSESSMENTS: 2,
-        STORE_SAFETY_INCIDENTS: 1,
-        STORE_USER_RISK_PROFILES: 1,
         STORE_SAFETY_PLANS: 1,
+        STORE_SAFETY_EVENTS: 1,
+        STORE_CONTRAINDICATION_CHECKS: 1,
         STORE_ESCALATIONS: 1,
     }
     # user B untouched
-    assert len(await a.get_by_user(ub)) == 1
-    assert await p.get_by_user(ub) is not None
+    assert len(await t.assessments.get_by_user(ub)) == 1
+    assert len(await t.plans.get_by_user(ub)) == 1
+    assert (t.events, t.checks) == ([ub], [ub])
     assert len(await e.get_active_escalations(ub)) == 1
-    # user A gone everywhere
-    assert await a.get_by_user(ua) == []
-    assert await i.get_by_user(ua) == []
-    assert await pl.get_by_user(ua) == []
-    assert await p.get_by_user(ua) is None
+    # user A gone everywhere, and the crisis record kept under the pseudonym
+    assert await t.assessments.get_by_user(ua) == []
+    assert await t.plans.get_by_user(ua) == []
     assert await e.get_active_escalations(ua) == []
+    assert len(await e.get_active_escalations(crisis_pseudonym(ua))) == 1
 
 
 @pytest.mark.asyncio
-async def test_erase_user_data_emits_audit_only_on_full_success() -> None:
-    a, i, p, pl, e = _fresh_repos()
+async def test_erasure_emits_audit_only_on_full_success() -> None:
+    t = _Tables()
     ua = uuid4()
-    await a.save(SafetyAssessment(user_id=ua, content_assessed="x"))
+    await t.assessments.save(SafetyAssessment(user_id=ua, content_assessed="x"))
     events: list[Any] = []
 
-    report = await erase_user_data(
-        ua, assessment_repo=a, incident_repo=i, profile_repo=p, plan_repo=pl,
-        escalation_repo=e, audit_emit=lambda r: events.append(r),
-    )
+    report = await _build(t, InMemoryEscalationRepository()).erase(str(ua), audit_emit=lambda r: events.append(r))
 
     assert report.complete is True
     assert report.audit_emitted is True
@@ -345,34 +359,32 @@ async def test_erase_user_data_emits_audit_only_on_full_success() -> None:
 
 
 @pytest.mark.asyncio
-async def test_erase_user_data_fails_loud_but_still_erases_healthy_stores() -> None:
-    a, i, _p, pl, e = _fresh_repos()
+async def test_erasure_fails_loud_but_still_erases_healthy_stores() -> None:
+    class _BoomTables(_Tables):
+        async def delete_events(self, user_id: str) -> int:
+            raise RuntimeError("event store down")
+
+    t, e = _BoomTables(), InMemoryEscalationRepository()
     ua = uuid4()
-    await a.save(SafetyAssessment(user_id=ua, content_assessed="x"))
-    await pl.save(SafetyPlan(user_id=ua))
-
-    class _BoomProfileRepo(InMemoryUserRiskProfileRepository):
-        async def delete_user_data(self, user_id: UUID) -> int:
-            raise RuntimeError("profile store down")
-
-    boom_profile = _BoomProfileRepo()
+    await t.assessments.save(SafetyAssessment(user_id=ua, content_assessed="x"))
+    await t.plans.save(SafetyPlan(user_id=ua))
+    await e.save_escalation(EscalationRecord(user_id=ua, crisis_level="HIGH", reason="crisis"))
     audit_calls: list[Any] = []
 
     with pytest.raises(ErasureIncomplete) as excinfo:
-        await erase_user_data(
-            ua, assessment_repo=a, incident_repo=i, profile_repo=boom_profile,
-            plan_repo=pl, escalation_repo=e, audit_emit=lambda r: audit_calls.append(r),
-        )
+        await _build(t, e).erase(str(ua), audit_emit=lambda r: audit_calls.append(r))
 
     report = excinfo.value.report
     assert report.complete is False
-    assert STORE_USER_RISK_PROFILES in report.failed
+    assert set(report.failed) == {STORE_SAFETY_EVENTS}
     # Fail-loud, NOT fail-fast: the healthy stores were still attempted...
     assert report.deleted.get(STORE_SAFETY_ASSESSMENTS) == 1
     assert report.deleted.get(STORE_SAFETY_PLANS) == 1
+    assert report.deleted.get(STORE_ESCALATIONS) == 1
     # ...and their rows really are gone.
-    assert await a.get_by_user(ua) == []
-    assert await pl.get_by_user(ua) == []
+    assert await t.assessments.get_by_user(ua) == []
+    assert await t.plans.get_by_user(ua) == []
+    assert await e.get_active_escalations(ua) == []
     # No completion audit on a partial erasure.
     assert audit_calls == []
 
@@ -453,39 +465,35 @@ async def test_mvp_041_id_only_methods_keep_the_callers_context(legacy_client_pa
     assert pool.acquired_as == [str(caller)] * 3
 
 
-class _ContextRepo:
-    """A store that records the RLS user its deleter runs under, and may fail."""
+def _context_tables(seen: list[str | None], error: Exception | None = None) -> SafetyClinicalTablesEraser:
+    """The real eraser on connections that record the RLS user and may fail."""
 
-    def __init__(self, seen: list[str | None], error: Exception | None = None) -> None:
-        self._seen, self._error = seen, error
+    class _Conn:
+        async def execute(self, sql: str, *args: Any) -> str:
+            seen.append(get_current_user_id())
+            if error is not None and "safety_plans" in sql:
+                raise error
+            return "DELETE 1"
 
-    async def delete_user_data(self, user_id: UUID) -> int:
-        self._seen.append(get_current_user_id())
-        if self._error is not None:
-            raise self._error
-        return 1
+    @contextlib.asynccontextmanager
+    async def acquire():
+        yield _Conn()
 
-
-def _context_repos(seen: list[str | None], error: Exception | None = None) -> dict[str, Any]:
-    return {
-        "assessment_repo": _ContextRepo(seen), "incident_repo": _ContextRepo(seen),
-        "profile_repo": _ContextRepo(seen, error), "plan_repo": _ContextRepo(seen),
-        "escalation_repo": _ContextRepo(seen),
-    }
+    return SafetyClinicalTablesEraser(acquire=acquire)
 
 
 @pytest.mark.parametrize("caller", [None, UUID("11111111-1111-4111-8111-111111111111")])
 @pytest.mark.asyncio
-async def test_mvp_041_erase_runs_every_store_as_the_target_user(caller) -> None:
+async def test_mvp_041_erase_runs_every_table_as_the_target_user(caller) -> None:
     target = uuid4()
     seen: list[str | None] = []
 
     with acting_as_user(caller):
-        report = await erase_user_data(target, **_context_repos(seen))
+        report = await _build(_context_tables(seen), InMemoryEscalationRepository()).erase(str(target))
         assert get_current_user_id() == (str(caller) if caller else None)
 
     assert report.complete is True
-    assert seen == [str(target)] * 5
+    assert seen == [str(target)] * 4
 
 
 @pytest.mark.asyncio
@@ -495,10 +503,11 @@ async def test_mvp_041_erase_restores_the_callers_context_when_a_store_fails() -
 
     with acting_as_user(caller):
         with pytest.raises(ErasureIncomplete):
-            await erase_user_data(target, **_context_repos(seen, RuntimeError("store down")))
+            await _build(_context_tables(seen, RuntimeError("store down")),
+                         InMemoryEscalationRepository()).erase(str(target))
         assert get_current_user_id() == str(caller)
 
-    assert seen == [str(target)] * 5
+    assert seen == [str(target)] * 4
 
 
 @pytest.mark.parametrize("bad_id", ["", "not-a-uuid", None])
@@ -506,6 +515,6 @@ async def test_mvp_041_erase_restores_the_callers_context_when_a_store_fails() -
 async def test_mvp_041_erase_refuses_an_id_that_is_not_a_uuid(bad_id) -> None:
     """No RLS user means every DELETE matches nothing, which would read as a completed erasure."""
     seen: list[str | None] = []
-    with pytest.raises(ValueError):
-        await erase_user_data(bad_id, **_context_repos(seen))
+    with pytest.raises((ValueError, ErasureIncomplete)):
+        await _build(_context_tables(seen), InMemoryEscalationRepository()).erase(bad_id)
     assert seen == []

@@ -2,13 +2,14 @@
 
 The prior helper decoded the id_token payload without verifying the signature, and no
 caller verified it separately — so a forged/tampered id_token would be trusted. This
-covers the new verify_id_token: RS256 signature (via injectable JWKS resolver) + audience
+covers verify_id_token_async: RS256 signature (keys from a JWKSCache) + audience
 + issuer + expiry + verified-email. Full OAuth start/callback endpoints remain deferred
 (need live Google), but the security-critical verification is implemented + tested now.
 """
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 import time
 from pathlib import Path
@@ -16,8 +17,10 @@ from pathlib import Path
 _ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_ROOT / "src"))
 
+import httpx
 import jwt
 import pytest
+from cryptography.hazmat.primitives.serialization import load_pem_public_key
 
 from solace_security.keys import generate_rsa_keypair
 
@@ -50,55 +53,62 @@ def _id_token(priv: str, kid: str, **overrides) -> str:
     return jwt.encode(claims, priv, algorithm="RS256", headers={"kid": kid})
 
 
-def test_valid_id_token_returns_identity():
+def _jwks(pub: str, kid: str):
+    """A cache on a key endpoint that serves this one public key."""
+    jwk = {**json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(load_pem_public_key(pub.encode()))), "kid": kid}
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"keys": [jwk]}))
+    return oauth.JWKSCache(SETTINGS.jwks_url, client_factory=lambda: httpx.AsyncClient(transport=transport))
+
+
+async def test_valid_id_token_returns_identity():
     priv, pub, kid = generate_rsa_keypair("g1")
     token = _id_token(priv, kid)
-    identity = oauth.verify_id_token(token, SETTINGS, signing_key_resolver=lambda t: pub)
+    identity = await oauth.verify_id_token_async(token, SETTINGS, jwks=_jwks(pub, kid))
     assert identity.provider_user_id == "google-123"
     assert identity.email == "user@example.com"
     assert identity.email_verified is True
 
 
-def test_tampered_signature_rejected():
-    # signed with a DIFFERENT key than the resolver returns -> signature fails
+async def test_tampered_signature_rejected():
+    # signed with a DIFFERENT key than the endpoint serves -> signature fails
     priv_attacker, _pub_a, kid = generate_rsa_keypair("g1")
     _priv_real, pub_real, _ = generate_rsa_keypair("g1")
     token = _id_token(priv_attacker, kid)
     with pytest.raises(jwt.InvalidSignatureError):
-        oauth.verify_id_token(token, SETTINGS, signing_key_resolver=lambda t: pub_real)
+        await oauth.verify_id_token_async(token, SETTINGS, jwks=_jwks(pub_real, kid))
 
 
-def test_wrong_audience_rejected():
+async def test_wrong_audience_rejected():
     priv, pub, kid = generate_rsa_keypair("g1")
     token = _id_token(priv, kid, aud="some-other-client")
     with pytest.raises(jwt.InvalidAudienceError):
-        oauth.verify_id_token(token, SETTINGS, signing_key_resolver=lambda t: pub)
+        await oauth.verify_id_token_async(token, SETTINGS, jwks=_jwks(pub, kid))
 
 
-def test_wrong_issuer_rejected():
+async def test_wrong_issuer_rejected():
     priv, pub, kid = generate_rsa_keypair("g1")
     token = _id_token(priv, kid, iss="https://evil.example")
     with pytest.raises(ValueError):
-        oauth.verify_id_token(token, SETTINGS, signing_key_resolver=lambda t: pub)
+        await oauth.verify_id_token_async(token, SETTINGS, jwks=_jwks(pub, kid))
 
 
-def test_expired_token_rejected():
+async def test_expired_token_rejected():
     priv, pub, kid = generate_rsa_keypair("g1")
     now = int(time.time())
     token = _id_token(priv, kid, exp=now - 100, iat=now - 200)
     with pytest.raises(jwt.ExpiredSignatureError):
-        oauth.verify_id_token(token, SETTINGS, signing_key_resolver=lambda t: pub)
+        await oauth.verify_id_token_async(token, SETTINGS, jwks=_jwks(pub, kid))
 
 
-def test_unverified_email_rejected():
+async def test_unverified_email_rejected():
     priv, pub, kid = generate_rsa_keypair("g1")
     token = _id_token(priv, kid, email_verified=False)
     with pytest.raises(ValueError):
-        oauth.verify_id_token(token, SETTINGS, signing_key_resolver=lambda t: pub)
+        await oauth.verify_id_token_async(token, SETTINGS, jwks=_jwks(pub, kid))
 
 
-def test_bare_host_issuer_accepted():
+async def test_bare_host_issuer_accepted():
     priv, pub, kid = generate_rsa_keypair("g1")
     token = _id_token(priv, kid, iss="accounts.google.com")
-    identity = oauth.verify_id_token(token, SETTINGS, signing_key_resolver=lambda t: pub)
+    identity = await oauth.verify_id_token_async(token, SETTINGS, jwks=_jwks(pub, kid))
     assert identity.provider_user_id == "google-123"

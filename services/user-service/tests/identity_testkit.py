@@ -22,20 +22,35 @@ from fixtures import (
 from solace_infrastructure.runtime import ServiceRuntimeSpec, create_service_app
 from src.api_auth import auth_router
 from src.auth import (
+    InMemoryFailureCounter,
     InMemoryRefreshRotationStore,
     RedisRefreshRotationStore,  # noqa: F401 - for tests/realinfra, which take service names from here
     RedisSessionManager,
     SessionConfig,
     SessionManager,
     SessionRevoker,
+    StepUpGuard,
 )
 from src.domain.entities import User
 from src.domain.service import UserService
 from src.domain.value_objects import AccountStatus, UserRole
 from src.infrastructure.jwt_service import InMemoryTokenBlacklist, JWTConfig, JWTService
+from src.infrastructure.oauth_account_repository import (
+    InMemoryOAuthAccountRepository,
+    LinksErasedWithAccount,
+    OAuthSubjectAlreadyLinked,  # noqa: F401 - for tests/realinfra, like the Postgres repositories below
+    PostgresOAuthAccountRepository,  # noqa: F401
+)
 from src.infrastructure.oauth_google import GoogleIdentity, GoogleOAuthSettings
 from src.infrastructure.password_service import PasswordConfig, PasswordService
-from src.oauth import InMemoryOAuthStateStore
+from src.infrastructure.postgres_repository import (  # noqa: F401
+    PostgresAccountTokenRepository,
+    PostgresErasureRequestRepository,
+    PostgresUserPreferencesRepository,
+    PostgresUserRepository,
+)
+from src.infrastructure.repository import EntityNotFoundError  # noqa: F401
+from src.oauth import InMemoryOAuthStateStore, InMemoryOneTimeCodeStore, parse_allowed_origins
 
 SECRET = "test_secret_key_for_pytest_only_not_for_production_use_minimum_32_chars"  # noqa: S105 - synthetic
 PASSWORD = "Correct-Horse-9"  # noqa: S105 - synthetic
@@ -66,8 +81,10 @@ def build_identity_state(**overrides: Any) -> IdentityTestState:
     blacklist = overrides.pop("token_blacklist", None) or InMemoryTokenBlacklist()
     passwords = overrides.pop("password_service", None) or PasswordService(FAST_PASSWORDS)
     users, prefs, consents = InMemoryUserRepository(), InMemoryUserPreferencesRepository(), InMemoryConsentRepository()
-    account_tokens = InMemoryAccountTokenRepository()
+    account_tokens, oauth_accounts = InMemoryAccountTokenRepository(), InMemoryOAuthAccountRepository()
     sessions = overrides.pop("session_manager", None) or SessionManager(SessionConfig(secret_key=SECRET))
+    revoker = SessionRevoker(sessions, blacklist, access_token_ttl=timedelta(minutes=15))
+    failure_counter = overrides.pop("failure_counter", None) or InMemoryFailureCounter()
     state = IdentityTestState(
         stats={}, initialized=True, settings=None, token_blacklist=blacklist, password_service=passwords,
         jwt_service=JWTService(JWTConfig(secret_key=SECRET), blacklist=blacklist),
@@ -75,11 +92,14 @@ def build_identity_state(**overrides: Any) -> IdentityTestState:
         account_token_repository=account_tokens,
         user_service=UserService(user_repository=users, preferences_repository=prefs,
                                  consent_repository=consents, password_service=passwords,
-                                 account_token_repository=account_tokens),
+                                 account_token_repository=account_tokens, oauth_account_repository=LinksErasedWithAccount()),
         session_manager=sessions,
-        session_revoker=SessionRevoker(sessions, blacklist, access_token_ttl=timedelta(minutes=15)),
+        session_revoker=revoker,
         rotation_store=InMemoryRefreshRotationStore(),
+        failure_counter=failure_counter, step_up_guard=StepUpGuard(failure_counter, revoker),
         oauth_settings=None, oauth_state_store=None, oauth_http_client_factory=None, oauth_id_token_verifier=None,
+        oauth_jwks_cache=None, oauth_code_store=None, oauth_allowed_origins=None,
+        oauth_account_repository=oauth_accounts,
     )
     for name, value in overrides.items():
         setattr(state, name, value)
@@ -121,6 +141,15 @@ async def login(client: httpx.AsyncClient, *, email: str = "alice@example.com", 
     return response.json()
 
 
+async def reauth_headers(client: httpx.AsyncClient, tokens: dict[str, Any], *, password: str = PASSWORD,
+                         purpose: str = "account_delete") -> dict[str, str]:
+    """Re-authenticate with the password; returns the headers of a request that needs it."""
+    headers = bearer(tokens["access_token"])
+    response = await client.post("/api/v1/auth/reauth", json={"password": password, "purpose": purpose}, headers=headers)
+    assert response.status_code == 200, response.text
+    return {**headers, "X-Reauth-Token": response.json()["reauth_token"]}
+
+
 def claims(token: str) -> dict[str, Any]:
     return jwt.decode(token, options={"verify_signature": False})
 
@@ -137,22 +166,35 @@ class _FakeGoogleHttpClient:
 
 
 def enable_google_oauth(state: IdentityTestState, *, identity: GoogleIdentity,
-                        settings: GoogleOAuthSettings | None = None) -> None:
+                        settings: GoogleOAuthSettings | None = None,
+                        allowed_origins: tuple[str, ...] = ("https://app.example",)) -> None:
     """Turn Google sign-in on; every id_token verifies as ``identity``."""
     state.oauth_settings = settings or GoogleOAuthSettings(
         client_id="test-google-client-id", client_secret="test-google-client-secret",  # noqa: S106 - synthetic
         redirect_uri=f"{BASE_URL}/api/v1/auth/oauth/google/callback",
     )
     state.oauth_state_store = InMemoryOAuthStateStore()
+    state.oauth_code_store = InMemoryOneTimeCodeStore()
+    state.oauth_allowed_origins = parse_allowed_origins(",".join(allowed_origins))
     state.oauth_http_client_factory = _FakeGoogleHttpClient
-    state.oauth_id_token_verifier = lambda id_token, oauth_settings: identity
+    state.oauth_id_token_verifier = lambda id_token, oauth_settings, *, expected_nonce: identity
 
 
-async def google_round_trip(client: httpx.AsyncClient) -> httpx.Response:
-    start = await client.get("/api/v1/auth/oauth/google/start")
+async def google_round_trip(client: httpx.AsyncClient, *,
+                            redirect_uri: str = "https://app.example/auth/done") -> httpx.Response:
+    """From /start to the callback's answer: a redirect to the app with a one-time code or an error."""
+    start = await client.get("/api/v1/auth/oauth/google/start", params={"redirect_uri": redirect_uri})
     assert start.status_code == 302, start.text
     state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
     return await client.get("/api/v1/auth/oauth/google/callback", params={"code": "synthetic-code", "state": state})
+
+
+async def google_sign_in(client: httpx.AsyncClient) -> httpx.Response:
+    """The round trip and the exchange of its code; the answer holds the tokens."""
+    callback = await google_round_trip(client)
+    assert callback.status_code == 302, callback.text
+    code = parse_qs(urlparse(callback.headers["location"]).query)["code"][0]
+    return await client.post("/api/v1/auth/oauth/google/exchange", json={"code": code})
 
 
 async def ticks_during(awaitable: Awaitable[Any]) -> tuple[Any, int]:

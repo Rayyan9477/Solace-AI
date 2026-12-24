@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from decimal import Decimal
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -12,6 +13,7 @@ import pytest
 from services.personality_service.src import main as personality_main
 from services.personality_service.src.domain.entities import PersonalityProfile as EntityProfile
 from services.personality_service.src.domain.entities import TraitAssessment
+from services.personality_service.src.domain.errors import ProfileVersionConflictError
 from services.personality_service.src.domain.value_objects import CommunicationStyle, OceanScores
 from services.personality_service.src.infrastructure.postgres_repository import (
     PostgresPersonalityRepository,
@@ -50,7 +52,8 @@ async def test_mvp_080_profile_round_trips_as_ciphertext(cpm_default, seed_users
     repo = PostgresPersonalityRepository(codec=phi_codec)
     with acting_as_user(str(user_id)):
         await repo.save_profile(EntityProfile(user_id=user_id, ocean_scores=OceanScores.neutral(), assessment_count=1))
-        await repo.save_profile(EntityProfile(user_id=user_id, ocean_scores=OceanScores.neutral(), assessment_count=2))
+        await repo.save_profile(EntityProfile(user_id=user_id, ocean_scores=OceanScores.neutral(), assessment_count=2,
+                                              version=2))
         loaded = await repo.get_profile_by_user(user_id)
     assert loaded is not None and loaded.assessment_count == 2
     assert loaded.ocean_scores.openness == OceanScores.neutral().openness
@@ -66,7 +69,8 @@ async def test_mvp_080_every_field_survives_the_database_and_the_first_id_stays(
         cpm_default, seed_users, phi_codec) -> None:
     (user_id,) = await seed_users(1)
     repo = PostgresPersonalityRepository(codec=phi_codec)
-    first, second = _full_profile(user_id), _full_profile(user_id)
+    first = _full_profile(user_id)
+    second = replace(_full_profile(user_id), version=first.version + 1)
     with acting_as_user(user_id):
         await repo.save_profile(first)
         assert await repo.get_profile_by_user(user_id) == first
@@ -85,10 +89,20 @@ async def test_mvp_080_parallel_first_saves_of_one_profile_all_succeed(
     user_ids = await seed_users(300)
     repo = PostgresPersonalityRepository(codec=phi_codec)
 
+    async def _save(profile: EntityProfile) -> None:
+        """As the service does: a save that comes second starts again from the stored version (MVP-172)."""
+        for _ in range(4):
+            try:
+                return await repo.save_profile(profile)
+            except ProfileVersionConflictError:
+                stored = await repo.get_profile_by_user(profile.user_id)
+                profile = replace(profile, version=stored.version + 1)
+        return await repo.save_profile(profile)  # the fifth and last attempt: its refusal is the outcome
+
     async def _save_in_parallel(user_id: UUID) -> list[BaseException | None]:
         profile = EntityProfile(user_id=user_id, ocean_scores=OceanScores.neutral(), assessment_count=1)
         with acting_as_user(user_id):
-            return await asyncio.gather(*(repo.save_profile(profile) for _ in range(4)), return_exceptions=True)
+            return await asyncio.gather(*(_save(profile) for _ in range(4)), return_exceptions=True)
 
     outcomes = [outcome for user_id in user_ids for outcome in await _save_in_parallel(user_id)]
     assert len(outcomes) == 1200
@@ -145,7 +159,8 @@ async def test_mvp_080_erase_removes_the_profile_and_leaves_the_other_user(
     with acting_as_user(erased):
         assert await repo.delete_user_data(erased) == 1
         assert await repo.get_profile_by_user(erased) is None
-        assert await repo.delete_user_data(other) == 0
+        with pytest.raises(PermissionError):  # "0 deleted" would look like a finished erasure (MVP-172)
+            await repo.delete_user_data(other)
     assert await superuser_conn.fetchval(COUNT, erased) == 0
     assert await superuser_conn.fetchrow("SELECT * FROM personality_profiles WHERE user_id = $1", other) == kept
 

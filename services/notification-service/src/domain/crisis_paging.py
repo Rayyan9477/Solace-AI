@@ -8,9 +8,11 @@ clinician never holds up the event consumer. An update about an acknowledged epi
 owed until a clinician has it. A page that nobody acknowledged goes to the backups and the fallback mailbox again
 (``repage_due``, a few times); a re-page that reached nobody waits for the sweep too, which then sends it to them and
 to the clinicians of an ordinary page. The worst case of ``handle_detection`` is one roster lookup and two
-tiers, about 20 s; the consumer cancels a handler after 30 s.
+tiers, about 20 s, or 22 s when the audit trail hangs; the consumer cancels a handler after 30 s.
 
-Logs name the alert reference, the recipient role and error types; never an address, a user id or event text.
+Logs name the alert reference, the recipient role and error types; never an address, a user id or event text. Every
+attempt to deliver a page leaves one audit row (IF-14), which also names the alert and the patient by id. An audit
+that fails or hangs never stops a page, and all the waits for it share one small budget.
 
 Architecture Layer: Domain
 """
@@ -18,7 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Coroutine, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Protocol
@@ -28,6 +30,8 @@ import structlog
 
 from solace_clinical import CATEGORIES, level_rank, parse_escalation_reason
 from solace_common.enums import CrisisLevel
+from solace_security.audit import AuditEventType, AuditOutcome
+from solace_security.audit_runtime import audit, bounded
 
 from .alert_metrics import CRISIS_ALERT_DELIVERY_TOTAL, CRISIS_ALERT_LATENCY_SECONDS, CRISIS_ALERTS_UNACKNOWLEDGED
 from .alert_settings import AlertSettings
@@ -57,6 +61,10 @@ FAST_RETRY_PERIOD_SECONDS = 300
 SLOW_RETRY_INTERVAL_SECONDS = 180
 MAX_CONCURRENT_RETRIES = 4
 COUNT_TIMEOUT_SECONDS = 5.0
+# All waits for audit rows together may hold up the pages for one second in every fifteen. A limit for each page alone
+# would add up over a sweep or a burst of detections. After that a row is written by its own task and nobody waits.
+AUDIT_WAIT_SECONDS = 1.0
+AUDIT_WAIT_WINDOW_SECONDS = 15.0
 _MAX_LISTED = 10_000
 ACK_TOKEN_TTL_SECONDS = 86_400
 ACK_PATH = "/api/v1/notifications/crisis-alerts/ack/"
@@ -221,6 +229,8 @@ class CrisisPager:
         self._in_flight: set[tuple[UUID, int]] = set()
         self._last_tried: dict[tuple[UUID, int], datetime] = {}
         self._updated: dict[UUID, dict[str, datetime]] = {}  # per episode, when each recipient hash got an update
+        self._audit_window_start = float("-inf")  # monotonic
+        self._audit_waited = 0.0  # seconds in this window, by every sweep and detection together
 
     @property
     def settings(self) -> AlertSettings:
@@ -580,37 +590,60 @@ class CrisisPager:
         template = TemplateType.CRISIS_ALERT if is_page else TemplateType.CRISIS_UPDATE
         if not is_page and self._covered(episode, self._updated.get(episode.alert_id, {}).get(recipient.hash)):
             return True
+        attempted, delivered, may_wait = True, False, True
         try:
-            claim = await self._deliveries.claim(
-                kind=kind, channel=_CHANNEL.value, template_id=template.value, alert_id=episode.alert_id,
-                page_seq=mail.page_seq, recipient_hash=recipient.hash, recipient_role=recipient.role,
-                subject_user_id=episode.user_id, now=self._clock())
-            if claim.already_delivered:
-                return True
-            variables = dict(mail.variables)
-            if is_page:
-                variables["ack_url"] = await self._ack_url(episode, recipient)
-                if recipient.role in ("backup", "fallback"):
-                    variables["page_note"] = mail.page_note
-            rendered = self._notifier.render(template, variables)
-            started = time.monotonic()
-            result = await self._notifier.deliver_one(
-                _CHANNEL, recipient.address, rendered, timeout_seconds=CRISIS_DELIVERY_TIMEOUT_SECONDS)
-        except Exception:
-            _count_failed()
+            try:
+                claim = await self._deliveries.claim(
+                    kind=kind, channel=_CHANNEL.value, template_id=template.value, alert_id=episode.alert_id,
+                    page_seq=mail.page_seq, recipient_hash=recipient.hash, recipient_role=recipient.role,
+                    subject_user_id=episode.user_id, now=self._clock())
+                if claim.already_delivered:
+                    attempted = False
+                    return True
+                variables = dict(mail.variables)
+                if is_page:
+                    variables["ack_url"] = await self._ack_url(episode, recipient)
+                    if recipient.role in ("backup", "fallback"):
+                        variables["page_note"] = mail.page_note
+                rendered = self._notifier.render(template, variables)
+                started = time.monotonic()
+                result = await self._notifier.deliver_one(
+                    _CHANNEL, recipient.address, rendered, timeout_seconds=CRISIS_DELIVERY_TIMEOUT_SECONDS)
+            except Exception:
+                _count_failed()
+                raise
+            delivered = result.success
+            duration_ms = int((time.monotonic() - started) * 1000)
+            reached = "fallback_delivered" if recipient.role == "fallback" else "delivered"
+            outcome = reached if delivered else "failed"
+            CRISIS_ALERT_DELIVERY_TOTAL.labels(outcome=outcome, channel=_CHANNEL.value).inc()
+            logger.info(f"{kind}_attempt", alert_ref=episode.ref, page_seq=mail.page_seq, recipient_role=recipient.role,
+                        outcome=outcome, error_type=result.error_message)
+            if delivered and not is_page:
+                self._updated.setdefault(episode.alert_id, {})[recipient.hash] = self._clock()
+            await self._deliveries.record_attempt(
+                claim, delivered=delivered, error_code=result.error_message, duration_ms=duration_ms,
+                now=self._clock(), external_message_id=result.message_id)
+            return delivered
+        except asyncio.CancelledError:
+            may_wait = False  # the consumer or a shutdown is waiting; the row is written by its own task
             raise
-        duration_ms = int((time.monotonic() - started) * 1000)
-        reached = "fallback_delivered" if recipient.role == "fallback" else "delivered"
-        outcome = reached if result.success else "failed"
-        CRISIS_ALERT_DELIVERY_TOTAL.labels(outcome=outcome, channel=_CHANNEL.value).inc()
-        logger.info(f"{kind}_attempt", alert_ref=episode.ref, page_seq=mail.page_seq, recipient_role=recipient.role,
-                    outcome=outcome, error_type=result.error_message)
-        if result.success and not is_page:
-            self._updated.setdefault(episode.alert_id, {})[recipient.hash] = self._clock()
-        await self._deliveries.record_attempt(
-            claim, delivered=result.success, error_code=result.error_message, duration_ms=duration_ms,
-            now=self._clock(), external_message_id=result.message_id)
-        return result.success
+        finally:
+            # After the record, which keeps a retry from sending the page twice.
+            if mail.page_seq is not None and attempted:
+                row = _audit_page(episode, mail.page_seq, recipient, delivered=delivered)
+                await self._write_audit_row(row, may_wait=may_wait)
+
+    async def _write_audit_row(self, row: Coroutine[Any, Any, None], *, may_wait: bool) -> None:
+        """Start ``row`` and wait for it as long as the shared budget of this window allows."""
+        started = time.monotonic()
+        if started - self._audit_window_start >= AUDIT_WAIT_WINDOW_SECONDS:
+            self._audit_window_start, self._audit_waited = started, 0.0
+        left = max(0.0, AUDIT_WAIT_SECONDS - self._audit_waited)
+        try:
+            await bounded(row, seconds=left if may_wait else 0.0)
+        finally:
+            self._audit_waited += time.monotonic() - started
 
     async def _ack_url(self, episode: CrisisEpisode, recipient: AlertRecipient) -> str:
         token = await self._episodes.issue_ack_token(
@@ -626,6 +659,16 @@ def _clinician_had_the_page(episode: CrisisEpisode) -> bool:
 def _taken_over(episode: CrisisEpisode) -> bool:
     """True when it is acknowledged and only a re-page can still be pending: there is nobody left to wake up."""
     return episode.status == "acknowledged" and _clinician_had_the_page(episode)
+
+
+async def _audit_page(episode: CrisisEpisode, page_seq: int, recipient: AlertRecipient, *, delivered: bool) -> None:
+    """One row per attempt, ids and codes only: never the address, its hash or the link."""
+    await audit(
+        AuditEventType.CRISIS_ALERT_SENT if delivered else AuditEventType.CRISIS_ALERT_FAILED,
+        actor_id="notification-service", actor_type="service", action="page",
+        outcome=AuditOutcome.SUCCESS if delivered else AuditOutcome.FAILURE,
+        resource_type="crisis_alert", resource_id=str(episode.alert_id), subject_user_id=str(episode.user_id),
+        details={"channel": _CHANNEL.value, "role": recipient.role, "level": episode.max_level, "attempt": page_seq})
 
 
 def _count_failed() -> None:

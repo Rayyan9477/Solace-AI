@@ -79,9 +79,12 @@ async def test_mvp_177_on_conflict_infers_the_auto_decision_index(pg_migrated) -
         assert await conn.fetchval("SELECT escalation_id FROM escalations WHERE correlation_id = $1", turn) == first
 
 
-async def test_mvp_088_todays_writer_still_saves_every_escalation(pg_migrated) -> None:
+async def test_mvp_088_todays_writer_still_saves_every_escalation(pg_migrated, monkeypatch) -> None:
     """The current repository names none of the new columns. Its rows must never collide or be refused:
     EscalationManager.escalate swallows a failed save, so the crisis record would be lost."""
+    # Without a PHI key, whatever the environment has: also then no row is lost, and no key id is claimed (WS-12.12).
+    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "")
+    monkeypatch.setattr("solace_security.phi_codec._codec", None)
     repo, user = PostgresEscalationRepository(pg_migrated.app_pool), uuid.uuid4()
     records = [EscalationRecord(user_id=user, crisis_level="CRITICAL", reason="synthetic") for _ in range(2)]
     for record in records:

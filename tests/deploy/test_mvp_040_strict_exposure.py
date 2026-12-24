@@ -1,17 +1,15 @@
 # tests/deploy/test_mvp_040_strict_exposure.py
 """MVP-040: in strict only Caddy publishes host ports; Grafana never boots on admin/admin; dev ports bind loopback."""
 import pytest
-from deploy.env.compose_render import ComposeRenderError
 
 def test_only_caddy_publishes_host_ports_in_strict(render):
     published = {name for name, svc in render("strict").services.items() if svc.get("ports")}
     assert published == {"caddy"}
 
 def test_grafana_admin_password_is_required_in_strict(render):
-    with pytest.raises(ComposeRenderError, match="GRAFANA_ADMIN_PASSWORD"):
-        render("strict", drop=["GRAFANA_ADMIN_PASSWORD"])
+    assert render("strict", drop=["GRAFANA_ADMIN_PASSWORD"]).missing_secret_files() == ["GRAFANA_ADMIN_PASSWORD"]
     r = render("strict")
-    assert r.services["grafana"]["environment"]["GF_SECURITY_ADMIN_PASSWORD"] == r.env["GRAFANA_ADMIN_PASSWORD"] != "admin"
+    assert r.container_env("grafana")["GF_SECURITY_ADMIN_PASSWORD"] == r.env["GRAFANA_ADMIN_PASSWORD"] != "admin"
 
 def test_dev_ports_bind_loopback(render):
     for name, svc in render("dev").services.items():
@@ -50,12 +48,28 @@ def test_strict_grafana_resets_the_admin_password_on_every_start(render):
     entrypoint = render("strict").services["grafana"].get("entrypoint") or []
     assert entrypoint[:2] == ["sh", "-c"], entrypoint[:2]
     script = entrypoint[2]
+    refusal, _, script = script.partition("fi; ")
+    assert "[ ! -s " in refusal and "exit 1" in refusal                   # an empty password file stops it first
     feed, _, rest = script.partition("|")
     assert "GF_SECURITY_ADMIN_PASSWORD" in feed and "printf" in feed      # the value reaches the CLI on stdin
     assert "admin reset-admin-password --password-from-stdin" in rest     # never as an argv value
     assert "|| {" in rest and "exit 1" in rest                            # a failed reset stops the container
     assert script.rstrip().endswith("exec /run.sh")
     assert render("dev").services["grafana"].get("entrypoint") is None   # dev keeps the image's /run.sh
+
+@pytest.mark.integration
+@pytest.mark.e2e
+def test_strict_grafana_does_not_start_on_an_empty_password_file(tmp_path):
+    import secrets
+    from tests.deploy.conftest import PROFILES, ComposeProject, strict_env_file
+    strict_env_file(tmp_path / "strict.env")
+    (tmp_path / "secrets" / "GRAFANA_ADMIN_PASSWORD").write_text("", encoding="utf-8")
+    strict = ComposeProject(f"solace-deploytest-{secrets.token_hex(4)}", tmp_path / "strict.env", files=PROFILES["strict"])
+    try:
+        proc = strict.run("grafana", timeout=90)
+        assert proc.returncode != 0 and "names no password" in proc.stdout + proc.stderr
+    finally:
+        strict.down()
 
 @pytest.mark.integration
 @pytest.mark.e2e

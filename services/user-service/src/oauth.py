@@ -2,21 +2,30 @@
 
 This is the *flow* layer on top of the already-landed C.3b primitives in
 ``src/infrastructure/oauth_google.py`` (authorization-URL builder, PKCE, token
-exchange, and the RS256 id_token SIGNATURE verifier). It exposes two routes:
+exchange, and the RS256 id_token SIGNATURE verifier on a cached JWKS). It exposes four routes:
 
-    GET /api/v1/auth/oauth/google/start
-        Generate a CSRF ``state`` + PKCE verifier/challenge (S256), persist them
-        server-side under a short TTL via an injectable store seam, then redirect
-        the browser to Google's consent screen.
+    GET /api/v1/auth/oauth/google/start?redirect_uri=
+        Check ``redirect_uri`` against the allow-list, generate a CSRF ``state``, a nonce and a
+        PKCE verifier/challenge (S256), persist them server-side under a short TTL, bind them to
+        the browser by a cookie, then redirect the browser to Google's consent screen.
 
     GET /api/v1/auth/oauth/google/callback
-        Validate ``state`` (reject on mismatch/expiry / single-use), exchange the
-        authorization ``code`` for tokens at Google's token endpoint (injectable
-        HTTP client), VERIFY the id_token signature via the existing verifier, then
-        LINK-OR-CREATE the local user and mint the normal Solace access + refresh
-        tokens — exactly as password login does.
+        Validate ``state`` and the cookie (single-use), exchange the authorization ``code`` at
+        Google's token endpoint (injectable HTTP client), VERIFY the id_token via the existing
+        verifier, then find the account of the Google SUBJECT, or create one for a new address, and
+        redirect the browser to the app's ``redirect_uri`` with a one-time ``code``, or with an
+        ``error`` (MVP-104, MVP-223). An account that only has the same address is left as it is:
+        the answer is ``account_link_required`` with a ``link_code`` (MVP-102).
 
-CONFIG-GATE: both routes are inert (HTTP 404) unless Google OAuth is configured
+    POST /api/v1/auth/oauth/google/exchange
+        Take the one-time code and mint the normal Solace access + refresh tokens. Tokens are
+        only ever in this answer: no URL, history entry or proxy log holds them.
+
+    POST /api/v1/auth/oauth/google/link
+        Take the ``link_code`` and the account's password, link the Google subject to the account
+        and mint the same tokens.
+
+CONFIG-GATE: all routes are inert (HTTP 404) unless Google OAuth is configured
 (``GOOGLE_OAUTH_CLIENT_ID`` + ``GOOGLE_OAUTH_CLIENT_SECRET``). The routes are
 always *registered* but resolve ``oauth_settings`` from app state at request
 time; when that is ``None`` they 404, so existing suites and the frontend
@@ -24,25 +33,43 @@ time; when that is ``None`` they 404, so existing suites and the frontend
 """
 from __future__ import annotations
 
+import functools
+import hashlib
+import hmac
+import inspect
+import json
 import os
+import re
 import secrets
 import time
-from typing import Any, Callable
+from dataclasses import asdict, dataclass
+from typing import Any, Callable, Literal
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import UUID
 
 import structlog
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import RedirectResponse
+from pydantic import BaseModel, Field
 
 from .api import TokenResponse
-from .api_deps import identity_backend_or_503
+from .api_deps import identity_backend_or_503, in_strict_environment, request_ip
+from .auth import issue_token_pair
+from .domain.entities import normalize_email
+from .domain.value_objects import AccountStatus
 from .infrastructure.jwt_service import identity_backend
+from .infrastructure.oauth_account_repository import OAuthSubjectAlreadyLinked
 from .infrastructure.oauth_google import (
+    GOOGLE_AUTH_URL,
+    GOOGLE_ISSUER,
+    GOOGLE_JWKS_URL,
+    GOOGLE_TOKEN_URL,
+    EmailNotVerified,
     GoogleIdentity,
     GoogleOAuthSettings,
     build_authorization_url,
     exchange_code_for_tokens,
-    verify_id_token,
+    verify_id_token_async,
 )
 from .infrastructure.repository import EntityNotFoundError
 
@@ -52,16 +79,52 @@ logger = structlog.get_logger(__name__)
 # callback must be received. Short by design: the round trip is interactive.
 OAUTH_STATE_TTL_SECONDS = 600
 
+# How long the app has to exchange the one-time code. It sits in a URL, so it is short.
+OAUTH_CODE_TTL_SECONDS = 60
+
+# How long the user has to type the password that proves an account before it is linked.
+OAUTH_LINK_CODE_TTL_SECONDS = 300
+
+# The cookie that binds a pending authorization to the browser that started it (MVP-223).
+OAUTH_STATE_COOKIE = "solace_oauth_state"
+_COOKIE_PATH = "/api/v1/auth/oauth/google"
+
+# The query parameters in which the callback answers. A caller's own of these names are dropped.
+_ANSWER_PARAMETERS = frozenset({"code", "error", "link_code"})
+
+# The flow of a code: /exchange turns only the first into tokens, and /link takes only the second.
+_LOGIN_FLOW = "login"
+_LINK_FLOW = "link"
+
+_GOOGLE = "google"  # ``oauth_accounts.provider``
+
+_DEV_REDIRECT_URI = "http://localhost:8001/api/v1/auth/oauth/google/callback"
+_DEV_REDIRECT_ORIGINS = "http://localhost:3000"
+
 oauth_router = APIRouter()
 
 
 # --------------------------------------------------------------------------- #
 # State + PKCE store seam                                                      #
 # --------------------------------------------------------------------------- #
-# The ``state`` -> ``code_verifier`` binding created at /start must survive to
-# /callback. It is deliberately behind a tiny async seam so a single process
-# uses the in-memory default while a multi-instance deployment injects a
-# Redis-backed implementation (the browser can hit any instance on callback).
+# What /start knows must survive to /callback. It is deliberately behind a tiny
+# async seam so a single process uses the in-memory default while a
+# multi-instance deployment injects a Redis-backed implementation (the browser
+# can hit any instance on callback).
+
+
+@dataclass(frozen=True)
+class PendingAuthorization:
+    """What /start remembers under ``state`` until the callback.
+
+    ``binding_hash`` is the sha256 of the browser's cookie, so reading the store is not enough to
+    finish somebody's sign-in.
+    """
+
+    code_verifier: str
+    redirect_uri: str
+    nonce: str
+    binding_hash: str
 
 
 class InMemoryOAuthStateStore:
@@ -74,21 +137,23 @@ class InMemoryOAuthStateStore:
 
     def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
-        # state -> (code_verifier, expires_at_monotonic)
-        self._entries: dict[str, tuple[str, float]] = {}
+        # state -> (pending, expires_at_monotonic)
+        self._entries: dict[str, tuple[PendingAuthorization, float]] = {}
 
-    async def put(self, state: str, code_verifier: str, *, ttl_seconds: int = OAUTH_STATE_TTL_SECONDS) -> None:
-        self._entries[state] = (code_verifier, self._clock() + ttl_seconds)
+    async def put(
+        self, state: str, pending: PendingAuthorization, *, ttl_seconds: int = OAUTH_STATE_TTL_SECONDS,
+    ) -> None:
+        self._entries[state] = (pending, self._clock() + ttl_seconds)
 
-    async def pop(self, state: str) -> str | None:
-        """Single-use: remove and return the verifier, or ``None`` if missing/expired."""
+    async def pop(self, state: str) -> PendingAuthorization | None:
+        """Single-use: remove and return the entry, or ``None`` if missing/expired."""
         entry = self._entries.pop(state, None)
         if entry is None:
             return None
-        code_verifier, expires_at = entry
-        if self._clock() > expires_at:
+        pending, expires_at = entry
+        if self._clock() >= expires_at:
             return None
-        return code_verifier
+        return pending
 
     def __len__(self) -> int:  # test/introspection convenience
         return len(self._entries)
@@ -97,9 +162,8 @@ class InMemoryOAuthStateStore:
 class RedisOAuthStateStore:
     """Redis-backed pending-authorization store (multi-instance safe).
 
-    ``redis_client`` is anything implementing async ``set(key, value, ex=...)``,
-    ``get(key)`` and ``delete(key)`` (e.g. ``redis.asyncio.Redis``). TTL is
-    enforced by Redis key expiry; ``pop`` deletes on read for single use.
+    TTL is enforced by Redis key expiry; ``pop`` is one GETDEL, so of two callbacks
+    with the same state only one gets the entry.
     """
 
     _PREFIX = "oauth:google:state:"
@@ -107,19 +171,127 @@ class RedisOAuthStateStore:
     def __init__(self, redis_client: Any) -> None:
         self._redis = redis_client
 
-    async def put(self, state: str, code_verifier: str, *, ttl_seconds: int = OAUTH_STATE_TTL_SECONDS) -> None:
-        await self._redis.set(self._PREFIX + state, code_verifier, ex=ttl_seconds)
+    async def put(
+        self, state: str, pending: PendingAuthorization, *, ttl_seconds: int = OAUTH_STATE_TTL_SECONDS,
+    ) -> None:
+        await self._redis.set(self._PREFIX + state, json.dumps(asdict(pending)), ex=ttl_seconds)
 
-    async def pop(self, state: str) -> str | None:
-        key = self._PREFIX + state
-        code_verifier = await self._redis.get(key)
-        if code_verifier is None:
+    async def pop(self, state: str) -> PendingAuthorization | None:
+        stored = await self._redis.getdel(self._PREFIX + state)
+        if stored is None:
             return None
         try:
-            await self._redis.delete(key)
-        except Exception:  # best-effort single-use; expiry still bounds reuse
-            logger.warning("oauth_state_delete_failed", state_present=True)
-        return code_verifier
+            return PendingAuthorization(**json.loads(stored))
+        except (TypeError, ValueError):  # written by a version with another format: start again
+            logger.warning("oauth_state_unreadable")
+            return None
+
+
+# --------------------------------------------------------------------------- #
+# One-time codes                                                               #
+# --------------------------------------------------------------------------- #
+# The callback hands the browser a code in the URL, and the app exchanges it by
+# POST. The stores keep only the code's hash: a dump of them gives no usable code.
+# The payload names its ``flow``; whoever takes a code must check it.
+
+
+def _code_hash(code: str) -> str:
+    # surrogatepass: JSON can hold a lone surrogate, and a code that nobody issued is unknown, not an error.
+    return hashlib.sha256(code.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+class InMemoryOneTimeCodeStore:
+    """One process only: development and tests."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        # sha256 of the code -> (payload, expires_at_monotonic)
+        self._entries: dict[str, tuple[dict[str, Any], float]] = {}
+
+    async def put(self, code: str, payload: dict[str, Any], *, ttl_seconds: int = OAUTH_CODE_TTL_SECONDS) -> None:
+        now = self._clock()
+        self._entries = {key: entry for key, entry in self._entries.items() if entry[1] > now}
+        self._entries[_code_hash(code)] = (payload, now + ttl_seconds)
+
+    async def take(self, code: str) -> dict[str, Any] | None:
+        """Single-use: remove and return the payload, or ``None`` if unknown, used or expired."""
+        payload, expires_at = self._entries.pop(_code_hash(code), (None, 0.0))
+        return payload if self._clock() < expires_at else None
+
+
+class RedisOneTimeCodeStore:
+    """All instances. ``take`` is one GETDEL, so a code sent twice at once is still used once."""
+
+    _PREFIX = "oauth:google:code:"
+
+    def __init__(self, redis: Any) -> None:
+        self._redis = redis
+
+    async def put(self, code: str, payload: dict[str, Any], *, ttl_seconds: int = OAUTH_CODE_TTL_SECONDS) -> None:
+        await self._redis.set(self._PREFIX + _code_hash(code), json.dumps(payload), ex=ttl_seconds)
+
+    async def take(self, code: str) -> dict[str, Any] | None:
+        stored = await self._redis.getdel(self._PREFIX + _code_hash(code))
+        return None if stored is None else json.loads(stored)
+
+
+# --------------------------------------------------------------------------- #
+# Where the browser may be sent                                                #
+# --------------------------------------------------------------------------- #
+
+
+class OAuthConfigError(RuntimeError):
+    """The Google sign-in settings are unsafe or incomplete. The text names variables, never their values."""
+
+
+# Python and a browser read a URL with one of these differently, so the check would not be about the browser's target.
+_UNSAFE_IN_URL = re.compile(r"[\x00-\x20\x7f\\*#]")
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _origin(url: str) -> tuple[str, str] | None:
+    """The (scheme, host[:port]) of an absolute http(s) URL in lower case without a default port; else None."""
+    if _UNSAFE_IN_URL.search(url):
+        return None
+    try:
+        parts = urlsplit(url)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return None
+    if parts.scheme not in _DEFAULT_PORTS or not host or "@" in parts.netloc:
+        return None
+    if ":" in host:
+        host = f"[{host}]"  # IPv6
+    if port is None or port == _DEFAULT_PORTS[parts.scheme]:
+        return parts.scheme, host
+    return parts.scheme, f"{host}:{port}"
+
+
+def parse_allowed_origins(raw: str) -> frozenset[tuple[str, str]]:
+    """The comma-separated origins of ``OAUTH_ALLOWED_REDIRECT_ORIGINS`` as (scheme, host[:port]).
+
+    Raises:
+        OAuthConfigError: an entry is not a plain http(s) origin. A path is refused, because it would not be checked.
+    """
+    origins = set()
+    for entry in filter(None, (part.strip() for part in raw.split(","))):
+        origin = _origin(entry)
+        if origin is None or "?" in entry or urlsplit(entry).path not in ("", "/"):
+            raise OAuthConfigError("OAUTH_ALLOWED_REDIRECT_ORIGINS must list only http(s) origins (scheme://host[:port])")
+        origins.add(origin)
+    return frozenset(origins)
+
+
+def redirect_allowed(uri: str, allowed: frozenset[tuple[str, str]]) -> bool:
+    """Whether the browser may be sent to ``uri`` with a code: its origin is listed. The path is the app's own."""
+    return _origin(uri) in allowed
+
+
+def _answer_url(redirect_uri: str, **answer: str) -> str:
+    """``redirect_uri`` with the answer added. The caller's own query stays, except for the names of an answer."""
+    parts = urlsplit(redirect_uri)
+    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k not in _ANSWER_PARAMETERS]
+    return urlunsplit(parts._replace(query=urlencode([*query, *answer.items()])))
 
 
 # --------------------------------------------------------------------------- #
@@ -127,33 +299,53 @@ class RedisOAuthStateStore:
 # --------------------------------------------------------------------------- #
 
 
-def google_oauth_settings_from_env() -> GoogleOAuthSettings | None:
+def google_oauth_settings_from_env(*, strict: bool | None = None) -> GoogleOAuthSettings | None:
     """Build ``GoogleOAuthSettings`` from the environment, or ``None`` if disabled.
 
     The feature is OFF unless BOTH ``GOOGLE_OAUTH_CLIENT_ID`` and
-    ``GOOGLE_OAUTH_CLIENT_SECRET`` are present. ``GOOGLE_OAUTH_REDIRECT_URI``
-    defaults to the local callback path for dev but should be set explicitly in
-    any real deployment.
+    ``GOOGLE_OAUTH_CLIENT_SECRET`` are present. ``GOOGLE_OAUTH_REDIRECT_URI`` and
+    ``OAUTH_ALLOWED_REDIRECT_ORIGINS`` have a localhost default in development and test
+    only. The endpoints and the issuer are Google's unless
+    ``GOOGLE_OAUTH_AUTHORIZE_URL``, ``_TOKEN_URL``, ``_JWKS_URL`` or ``_ISSUER``
+    names another; a blank value means Google's.
+
+    Args:
+        strict: whether the environment is strict; read from the environment when None.
+
+    Raises:
+        OAuthConfigError: in strict, when one of the two redirect settings is missing or blank.
     """
     client_id = os.getenv("GOOGLE_OAUTH_CLIENT_ID", "").strip()
     client_secret = os.getenv("GOOGLE_OAUTH_CLIENT_SECRET", "").strip()
     if not client_id or not client_secret:
         return None
-    redirect_uri = os.getenv(
-        "GOOGLE_OAUTH_REDIRECT_URI",
-        "http://localhost:8001/api/v1/auth/oauth/google/callback",
-    ).strip()
+    redirect_uri = os.getenv("GOOGLE_OAUTH_REDIRECT_URI", "").strip()
+    if in_strict_environment() if strict is None else strict:
+        missing = [] if redirect_uri else ["GOOGLE_OAUTH_REDIRECT_URI"]
+        if not parse_allowed_origins(os.getenv("OAUTH_ALLOWED_REDIRECT_ORIGINS", "")):
+            missing.append("OAUTH_ALLOWED_REDIRECT_ORIGINS")
+        if missing:
+            raise OAuthConfigError(f"Google sign-in is on, so staging and production need {' and '.join(missing)}")
     scope = os.getenv("GOOGLE_OAUTH_SCOPE", "openid email profile").strip()
     return GoogleOAuthSettings(
         client_id=client_id,
         client_secret=client_secret,
-        redirect_uri=redirect_uri,
+        redirect_uri=redirect_uri or _DEV_REDIRECT_URI,
         scope=scope,
+        authorize_url=os.getenv("GOOGLE_OAUTH_AUTHORIZE_URL", "").strip() or GOOGLE_AUTH_URL,
+        token_url=os.getenv("GOOGLE_OAUTH_TOKEN_URL", "").strip() or GOOGLE_TOKEN_URL,
+        jwks_url=os.getenv("GOOGLE_OAUTH_JWKS_URL", "").strip() or GOOGLE_JWKS_URL,
+        issuer=os.getenv("GOOGLE_OAUTH_ISSUER", "").strip() or GOOGLE_ISSUER,
     )
 
 
+def allowed_redirect_origins_from_env() -> frozenset[tuple[str, str]]:
+    """The allow-list. Call it after ``google_oauth_settings_from_env``, which refuses a missing one in strict."""
+    return parse_allowed_origins(os.getenv("OAUTH_ALLOWED_REDIRECT_ORIGINS", "").strip() or _DEV_REDIRECT_ORIGINS)
+
+
 def default_httpx_client_factory() -> Any:
-    """Create a real ``httpx.AsyncClient`` for the production token exchange."""
+    """Create a real ``httpx.AsyncClient`` for the production token exchange and the JWKS fetch."""
     import httpx
 
     return httpx.AsyncClient(timeout=10.0)
@@ -170,12 +362,53 @@ def _require_oauth_settings(request: Request) -> GoogleOAuthSettings:
     return settings
 
 
-def _state_store(request: Request) -> Any:
-    store = getattr(request.app.state.service, "oauth_state_store", None)
+def _backend_unavailable() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail={"code": "IDENTITY_BACKEND_UNAVAILABLE", "message": "Sign-in service is unavailable, try again later"},
+    )
+
+
+def _store(svc: Any, name: str) -> Any:
+    """The wired store, or 503: a store made here would not be shared with the other instances."""
+    store = getattr(svc, name, None)
     if store is None:
-        store = InMemoryOAuthStateStore()
-        request.app.state.service.oauth_state_store = store
+        logger.error("google_oauth_store_missing", store=name)
+        raise _backend_unavailable()
     return store
+
+
+def _id_token_verifier(svc: Any) -> Callable[..., Any]:
+    """The wired verifier, or the default one on the state's key cache; 503 when there is neither."""
+    verifier = getattr(svc, "oauth_id_token_verifier", None)
+    if verifier is not None:
+        return verifier
+    jwks = getattr(svc, "oauth_jwks_cache", None)
+    if jwks is None:
+        logger.error("google_oauth_key_cache_missing")
+        raise _backend_unavailable()
+    return functools.partial(verify_id_token_async, jwks=jwks)
+
+
+def no_store(response: Response) -> None:
+    """Route dependency for an answer that carries a token: no cache may keep it."""
+    response.headers["Cache-Control"] = "no-store"
+
+
+class OAuthExchangeRequest(BaseModel):
+    """The one-time code of a Google sign-in."""
+
+    code: str = Field(..., description="The code from the redirect_uri's query")
+
+
+class OAuthLinkRequest(BaseModel):
+    """The code of a Google sign-in that met an account with a password, and that password.
+
+    The lengths also refuse a lone surrogate, which the password hasher cannot take, before the code is used up.
+    """
+
+    link_code: str = Field(..., description="The link_code from the redirect_uri's query")
+    password: str = Field(..., min_length=1, max_length=1024, description="The account's password")
 
 
 # --------------------------------------------------------------------------- #
@@ -183,55 +416,117 @@ def _state_store(request: Request) -> Any:
 # --------------------------------------------------------------------------- #
 
 
-@oauth_router.get("/auth/oauth/google/start", tags=["OAuth"])
-async def google_oauth_start(request: Request) -> RedirectResponse:
-    """Begin Google sign-in: persist state + PKCE, redirect to the consent screen."""
+@oauth_router.get(
+    "/auth/oauth/google/start",
+    status_code=status.HTTP_302_FOUND,
+    response_class=RedirectResponse,
+    tags=["OAuth"],
+)
+async def google_oauth_start(request: Request, redirect_uri: str = "") -> RedirectResponse:
+    """Begin Google sign-in: persist state + PKCE + nonce, bind them to this browser, redirect to the consent screen."""
     settings = _require_oauth_settings(request)
-    store = _state_store(request)
+    svc = request.app.state.service
+    if not redirect_allowed(redirect_uri, getattr(svc, "oauth_allowed_origins", None) or frozenset()):
+        logger.warning("google_oauth_redirect_refused")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "REDIRECT_URI_NOT_ALLOWED", "message": "This redirect_uri is not allowed"},
+        )
+    store = _store(svc, "oauth_state_store")
 
-    auth_req = build_authorization_url(settings)
-    await store.put(auth_req.state, auth_req.code_verifier, ttl_seconds=OAUTH_STATE_TTL_SECONDS)
+    nonce, binding = secrets.token_urlsafe(24), secrets.token_urlsafe(32)
+    auth_req = build_authorization_url(settings, nonce=nonce)
+    pending = PendingAuthorization(
+        code_verifier=auth_req.code_verifier,
+        redirect_uri=redirect_uri,
+        nonce=nonce,
+        binding_hash=hashlib.sha256(binding.encode()).hexdigest(),
+    )
+    with identity_backend_or_503("google_start"), identity_backend("oauth_state_put"):
+        await store.put(auth_req.state, pending, ttl_seconds=OAUTH_STATE_TTL_SECONDS)
 
     logger.info("google_oauth_start")
-    return RedirectResponse(url=auth_req.url, status_code=status.HTTP_302_FOUND)
+    response = _redirect(auth_req.url)
+    response.set_cookie(
+        OAUTH_STATE_COOKIE, binding, max_age=OAUTH_STATE_TTL_SECONDS, path=_COOKIE_PATH,
+        secure=_cookie_is_secure(settings), httponly=True, samesite="lax",
+    )
+    return response
 
 
 @oauth_router.get(
     "/auth/oauth/google/callback",
-    response_model=TokenResponse,
+    status_code=status.HTTP_302_FOUND,
+    response_class=RedirectResponse,
     tags=["OAuth"],
 )
-async def google_oauth_callback(request: Request, code: str, state: str) -> TokenResponse:
-    """Complete Google sign-in: validate state, exchange code, verify id_token, link-or-create.
+async def google_oauth_callback(
+    request: Request, state: str = "", code: str = "", error: str = "",
+) -> RedirectResponse:
+    """Complete Google sign-in: validate state + cookie, exchange code, verify id_token, find or create the account.
 
-    Returns the standard Solace access + refresh token pair, identical to
-    password login, so the frontend can treat the result the same way.
+    Sends the browser back to the app with a one-time code for ``/exchange``, or with an ``error``. Until the state and
+    the cookie match there is no redirect: the request may be somebody else's (login CSRF).
     """
     settings = _require_oauth_settings(request)
     svc = request.app.state.service
-    store = _state_store(request)
+    state_store = _store(svc, "oauth_state_store")
+    code_store = _store(svc, "oauth_code_store")
+    _store(svc, "oauth_account_repository")
+    verifier = _id_token_verifier(svc)
 
-    # 1. Validate + consume state (CSRF + single-use + expiry).
-    code_verifier = await store.pop(state)
-    if not code_verifier:
+    # Consume the state first: a callback in the wrong browser uses it up as well.
+    with identity_backend_or_503("google_callback"), identity_backend("oauth_state_pop"):
+        pending = await state_store.pop(state)
+    binding = request.cookies.get(OAUTH_STATE_COOKIE, "")
+    if pending is None or not hmac.compare_digest(
+        hashlib.sha256(binding.encode()).hexdigest(), pending.binding_hash
+    ):
+        # The cookie stays: it can belong to a sign-in that this browser really started.
+        logger.warning("google_oauth_state_mismatch", known_state=pending is not None, has_cookie=bool(binding))
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid or expired OAuth state",
+            detail={"code": "OAUTH_STATE_MISMATCH", "message": "This sign-in was not started here or has expired. Start again."},
         )
 
-    # 2. Exchange the authorization code for tokens (injectable HTTP client).
+    if error or not code:
+        # The user pressed Cancel, or Google refused. Its text is the caller's to choose, so it is not logged.
+        logger.info("google_oauth_not_granted")
+        answer = {"error": "oauth_failed"}
+    else:
+        try:
+            answer = await _finish_callback(svc, settings, verifier, code_store, code=code, pending=pending)
+        except HTTPException as exc:
+            blocked = exc.status_code == status.HTTP_403_FORBIDDEN
+            logger.warning("google_oauth_callback_refused", status=exc.status_code)
+            answer = {"error": "account_unavailable" if blocked else "oauth_failed"}
+        except Exception as exc:  # the browser is in the middle of a sign-in: a JSON 500 would strand it
+            logger.error("google_oauth_callback_failed", error_type=type(exc).__name__)
+            answer = {"error": "oauth_failed"}
+
+    response = _redirect(_answer_url(pending.redirect_uri, **answer))
+    response.delete_cookie(
+        OAUTH_STATE_COOKIE, path=_COOKIE_PATH, secure=_cookie_is_secure(settings), httponly=True, samesite="lax",
+    )
+    return response
+
+
+async def _finish_callback(
+    svc: Any, settings: GoogleOAuthSettings, verifier: Callable[..., Any], code_store: Any, *, code: str,
+    pending: PendingAuthorization,
+) -> dict[str, str]:
+    """Google's ``code`` turned into one of ours: the answer for the app's URL. No session exists yet."""
+    # 1. Exchange the authorization code for tokens (injectable HTTP client).
     client_factory = getattr(svc, "oauth_http_client_factory", None) or default_httpx_client_factory
     http_client = client_factory()
     try:
         tokens = await exchange_code_for_tokens(
-            settings, code=code, code_verifier=code_verifier, http_client=http_client,
+            settings, code=code, code_verifier=pending.code_verifier, http_client=http_client,
         )
+        id_token = tokens.get("id_token")
     except Exception as exc:
-        logger.warning("google_oauth_token_exchange_failed", error=str(exc))
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Google token exchange failed",
-        )
+        logger.warning("google_oauth_token_exchange_failed", error_type=type(exc).__name__)
+        return {"error": "oauth_failed"}
     finally:
         aclose = getattr(http_client, "aclose", None)
         if aclose is not None:
@@ -239,68 +534,202 @@ async def google_oauth_callback(request: Request, code: str, state: str) -> Toke
                 await aclose()
             except Exception:  # noqa: BLE001 - closing a client must not mask the flow
                 pass
-
-    id_token = tokens.get("id_token")
     if not id_token:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Google token response missing id_token",
-        )
+        logger.warning("google_oauth_id_token_missing")
+        return {"error": "oauth_failed"}
 
-    # 3. VERIFY the id_token signature via the existing verifier (injectable for tests).
-    verifier = getattr(svc, "oauth_id_token_verifier", None) or verify_id_token
+    # 2. VERIFY the id_token via the existing verifier (injectable for tests). The nonce binds it to this sign-in.
     try:
-        identity: GoogleIdentity = verifier(id_token, settings)
+        verified = verifier(id_token, settings, expected_nonce=pending.nonce)
+        identity: GoogleIdentity = await verified if inspect.isawaitable(verified) else verified
+    except EmailNotVerified:
+        logger.warning("google_oauth_email_not_verified")
+        return {"error": "email_not_verified"}
     except Exception as exc:
-        logger.warning("google_oauth_id_token_invalid", error=str(exc))
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Google id_token verification failed",
+        logger.warning("google_oauth_id_token_invalid", error_type=type(exc).__name__)
+        return {"error": "oauth_failed"}
+
+    # 3. Find the account of the Google subject, or create one.
+    resolution = await resolve_google_user(svc, identity)
+    if resolution.kind == "unverified":
+        logger.warning("google_oauth_email_not_verified")
+        return {"error": "email_not_verified"}
+    if resolution.kind == "link_required":
+        # Nothing is said about the state of an account that this person has not proven to be theirs.
+        link_code = secrets.token_urlsafe(32)
+        await code_store.put(
+            link_code,
+            {"user_id": str(resolution.user_id), "subject": identity.provider_user_id, "flow": _LINK_FLOW},
+            ttl_seconds=OAUTH_LINK_CODE_TTL_SECONDS,
         )
+        logger.info("google_oauth_link_required", user_id=str(resolution.user_id))
+        return {"error": "account_link_required", "link_code": link_code}
+    user = resolution.user
+    if user is None:  # linked, but the account has ended: never a second account for the same subject
+        logger.warning("google_oauth_login_blocked", user_id=str(resolution.user_id), reason="Account not found")
+        return {"error": "account_unavailable"}
 
-    # 4. Link-or-create the local account.
-    user = await _link_or_create_user(svc, identity)
+    # 4. An account that may not sign in gets no code. /exchange asks again.
+    if not _sign_in_allowed(user, user.user_id):
+        return {"error": "account_unavailable"}
 
-    # 4b. Enforce the SAME account-status gate as password login: a SUSPENDED /
+    # 5. Hand the browser a one-time code. The flow keeps it apart from other codes in the same store.
+    one_time_code = secrets.token_urlsafe(32)
+    await code_store.put(
+        one_time_code, {"user_id": str(user.user_id), "amr": ["google"], "flow": _LOGIN_FLOW},
+        ttl_seconds=OAUTH_CODE_TTL_SECONDS,
+    )
+    logger.info("google_oauth_callback_succeeded", user_id=str(user.user_id))
+    return {"code": one_time_code}
+
+
+@oauth_router.post(
+    "/auth/oauth/google/exchange",
+    response_model=TokenResponse,
+    dependencies=[Depends(no_store)],
+    tags=["OAuth"],
+)
+async def google_oauth_exchange(request_data: OAuthExchangeRequest, request: Request) -> TokenResponse:
+    """Exchange the one-time code of the callback for the standard token pair, identical to password login.
+
+    The code works once, whatever the answer. The account is read again: it can have ended since the callback.
+    """
+    _require_oauth_settings(request)
+    svc = request.app.state.service
+    code_store = _store(svc, "oauth_code_store")
+
+    payload = await _take_code(code_store, request_data.code, flow=_LOGIN_FLOW, operation="google_exchange")
+    user_id = UUID(payload["user_id"])
+
+    # Enforce the SAME account-status gate as password login: a SUSPENDED /
     # INACTIVE / locked account MUST NOT obtain tokens via the Google flow (authz
     # bypass caught in Wave-5 adversarial verify). A Google-verified email already
     # satisfies email-verification, so a residual "Email verification required" does
     # not block here; suspension and lockout DO.
-    _require_sign_in_allowed(user)
+    with identity_backend_or_503("google_exchange", user_id=user_id), identity_backend("account_read"):
+        user = await svc.user_repository.get_by_id(user_id)
+    if not _sign_in_allowed(user, user_id):
+        raise _account_unavailable()
+    return await _sign_in(
+        svc, request, user, amr=tuple(payload["amr"]), operation="google_exchange", refused=_account_unavailable,
+    )
 
-    # 5. Issue the normal Solace tokens (mirror the password-login path).
-    with identity_backend_or_503("google_login", user_id=user.user_id), identity_backend("session_create"):
+
+@oauth_router.post(
+    "/auth/oauth/google/link",
+    response_model=TokenResponse,
+    dependencies=[Depends(no_store)],
+    tags=["OAuth"],
+)
+async def google_oauth_link(request_data: OAuthLinkRequest, request: Request) -> TokenResponse:
+    """Link the Google identity of a callback to the account with its address, once the password proves the account.
+
+    Google proved the address and the password proves the account, so a pending account becomes active. The code works
+    once, whatever the answer. As at login, a blocked account and a wrong password have the same answer, and a wrong
+    password counts towards the lock.
+    """
+    # Imported here: api_auth imports this module.
+    from .api_auth import _constant_time_dummy_verify, _hash_of_password_now, _invalid_credentials
+
+    _require_oauth_settings(request)
+    svc = request.app.state.service
+    code_store = _store(svc, "oauth_code_store")
+    accounts = _store(svc, "oauth_account_repository")
+
+    payload = await _take_code(code_store, request_data.link_code, flow=_LINK_FLOW, operation="google_link")
+    user_id = UUID(payload["user_id"])
+    with identity_backend_or_503("google_link", user_id=user_id), identity_backend("account_read"):
+        user = await svc.user_repository.get_by_id(user_id)
+    if not _sign_in_allowed(user, user_id):
+        await _constant_time_dummy_verify(svc.password_service, request_data.password)
+        raise _invalid_credentials()
+
+    result = await svc.password_service.verify_password_async(request_data.password, user.password_hash)
+    if not result.is_valid:
+        await svc.user_service.record_login_attempt(user_id, success=False)
+        raise _invalid_credentials()
+    # The password may have changed while the verify waited for its thread.
+    password_hash = await _hash_of_password_now(
+        svc.user_repository, svc.password_service, user_id, request_data.password, user.password_hash,
+    )
+    if password_hash is None or not await svc.user_service.record_login_attempt(user_id, success=True):
+        raise _invalid_credentials()
+
+    refused = None
+    with identity_backend_or_503("google_link", user_id=user_id), identity_backend("account_link"):
+        try:
+            await accounts.link(user_id, _GOOGLE, payload["subject"], password_hash=password_hash)
+            if _is_unverified(user):
+                # If this fails, the next Google sign-in repairs it: the subject is linked now.
+                await svc.user_repository.mark_email_verified(user_id)
+        except OAuthSubjectAlreadyLinked:
+            refused = HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "OAUTH_SUBJECT_LINKED", "message": "This Google account is linked to another account"},
+            )
+        except EntityNotFoundError:  # deleted, or its password changed, since the check above
+            refused = _invalid_credentials()
+    if refused is not None:
+        logger.warning("google_oauth_link_refused", user_id=str(user_id), status=refused.status_code)
+        raise refused
+    logger.info("google_oauth_account_linked", user_id=str(user_id))
+    return await _sign_in(
+        svc, request, user, amr=(_GOOGLE,), operation="google_link", refused=_invalid_credentials,
+        password_hash=password_hash,
+    )
+
+
+async def _take_code(code_store: Any, code: str, *, flow: str, operation: str) -> dict[str, Any]:
+    """The payload of a one-time code of this ``flow``; 400 for every other code, which is then used up too."""
+    with identity_backend_or_503(operation), identity_backend("oauth_code_take"):
+        payload = await code_store.take(code)
+    if payload is None or payload.get("flow") != flow:
+        logger.warning("google_oauth_code_refused", known_code=payload is not None)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "INVALID_CODE", "message": "This code is invalid, used or expired. Sign in again."},
+        )
+    return payload
+
+
+async def _sign_in(
+    svc: Any, request: Request, user: Any, *, amr: tuple[str, ...], operation: str,
+    refused: Callable[[], HTTPException], password_hash: str | None = None,
+) -> TokenResponse:
+    """Start a Google session and issue the normal Solace tokens (mirror the password-login path).
+
+    ``password_hash`` is given when a password was proven: a change of it since then refuses the sign-in as well.
+    """
+    user_id = user.user_id
+    with identity_backend_or_503(operation, user_id=user_id), identity_backend("session_create"):
         session = await svc.session_manager.create_session(
             user=user,
-            ip_address=request.client.host if request.client else None,
+            ip_address=request_ip(request),
             user_agent=request.headers.get("user-agent"),
         )
 
     # As in password login: a deletion or a suspension that was stored before this session existed is seen here, and a
     # deletion that is stored after this read ends this session too.
     try:
-        with identity_backend_or_503("google_login", user_id=user.user_id), identity_backend("account_recheck"):
-            current = await svc.user_repository.get_by_id(user.user_id)
-        if current is None:
-            raise _account_deleted(user.user_id)
-        _require_sign_in_allowed(current)
+        with identity_backend_or_503(operation, user_id=user_id), identity_backend("account_recheck"):
+            current = await svc.user_repository.get_by_id(user_id)
+        if not _sign_in_allowed(current, user_id) or password_hash not in (None, current.password_hash):
+            raise refused()
     except HTTPException:
         try:
             await svc.session_manager.revoke_session(session.session_id)  # no token names it yet
         except Exception as exc:
-            logger.error("login_session_revoke_failed", user_id=str(user.user_id), error_type=type(exc).__name__)
+            logger.error("login_session_revoke_failed", user_id=str(user_id), error_type=type(exc).__name__)
         raise
 
-    token_pair = svc.jwt_service.generate_token_pair(
-        user_id=user.user_id,
-        email=user.email,
-        role=user.role.value,
+    token_pair = await issue_token_pair(
+        svc.jwt_service, svc.user_service, user,
         session_id=session.session_id,
-        amr=("google",),
+        amr=amr,
         not_after=svc.session_manager.ends_at(session),
     )
     try:
-        request.app.state.service.increment_stat("logins")
+        svc.increment_stat("logins")
     except Exception:  # stat counter is best-effort
         pass
 
@@ -313,72 +742,157 @@ async def google_oauth_callback(request: Request, code: str, state: str) -> Toke
     )
 
 
-def _not_permitted() -> HTTPException:
+def _redirect(url: str) -> RedirectResponse:
+    """A 302 whose URL holds a state or a code, so no cache may keep it."""
+    return RedirectResponse(url=url, status_code=status.HTTP_302_FOUND, headers={"Cache-Control": "no-store"})
+
+
+def _cookie_is_secure(settings: GoogleOAuthSettings) -> bool:
+    """A browser never sends a Secure cookie to a plain http callback (development, the E2E stack)."""
+    return urlsplit(settings.redirect_uri).scheme == "https"
+
+
+def _account_unavailable() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail={"code": "ACCOUNT_UNAVAILABLE", "message": "This account cannot be used at the moment"},
+    )
+
+
+def _account_deleted(user_id: UUID) -> HTTPException:
+    logger.warning("google_oauth_login_blocked", user_id=str(user_id), reason="Account has been deleted")
     return HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
         detail="Account is not permitted to sign in",
     )
 
 
-def _account_deleted(user_id: UUID) -> HTTPException:
-    logger.warning("google_oauth_login_blocked", user_id=str(user_id), reason="Account has been deleted")
-    return _not_permitted()
+def _sign_in_allowed(user: Any | None, user_id: UUID) -> bool:
+    """False for an account that is gone, suspended, inactive or locked."""
+    can_login, login_error = user.can_login() if user is not None else (False, "Account not found")
+    if can_login or login_error == "Email verification required":
+        return True
+    logger.warning("google_oauth_login_blocked", user_id=str(user_id), reason=login_error)
+    return False
 
 
-def _require_sign_in_allowed(user: Any) -> None:
-    """403 for an account that is suspended, inactive or locked."""
-    can_login, login_error = user.can_login()
-    if not can_login and login_error != "Email verification required":
-        logger.warning(
-            "google_oauth_login_blocked",
-            user_id=str(user.user_id),
-            reason=login_error,
-        )
-        raise _not_permitted()
+@dataclass(frozen=True)
+class GoogleResolution:
+    """Which account a Google identity signs in to.
 
-
-async def _link_or_create_user(svc: Any, identity: GoogleIdentity) -> Any:
-    """Find the local user by (verified) Google email, or create + activate a new one.
-
-    A Google-verified email is authoritative for account matching here. New
-    accounts get a random, unusable password hash (login is via Google) and are
-    marked email-verified + ACTIVE so token issuance and can_login checks pass.
+    ``user``: this one; ``user`` is None when the subject is linked to an account that has ended. ``link_required``: the
+    account ``user_id`` has the same address, and only its password can link the subject to it. ``unverified``: Google
+    did not verify the address.
     """
-    email = identity.email.lower().strip()
-    user = await svc.user_repository.get_by_email(email)
-    if user is not None:
-        # Consistency with the create branch: a Google-verified email satisfies the
-        # local email-verification requirement, so promote a still-unverified /
-        # PENDING_VERIFICATION local account to verified + ACTIVE. Account-status
-        # enforcement (suspension / lockout) is NOT done here — the callback does it
-        # via can_login() before issuing tokens.
-        if identity.email_verified and not user.email_verified:
-            user = await _mark_email_verified(svc, user)
-        return user
 
-    random_secret = secrets.token_urlsafe(32)
-    password_hash = await svc.password_service.hash_password_async(random_secret)
-    display_name = identity.name or email.split("@", 1)[0]
+    kind: Literal["user", "link_required", "unverified"]
+    user: Any | None = None
+    user_id: UUID | None = None
 
-    result = await svc.user_service.create_user(
-        email=email,
-        password_hash=password_hash,
-        display_name=display_name,
-    )
-    if not result.success or not result.user:
-        # An EMAIL_EXISTS race means a concurrent request created it — re-read.
-        existing = await svc.user_repository.get_by_email(email)
-        if existing is not None:
-            return existing
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=result.error or "Failed to create user from Google identity",
-        )
 
-    user = result.user
-    if not user.email_verified:
+async def resolve_google_user(svc: Any, identity: GoogleIdentity) -> GoogleResolution:
+    """Find the account of the Google subject, or create one when neither the subject nor the address is known.
+
+    The subject alone decides (MVP-102). Whoever registered an address first need not be its owner, so an account that
+    only has the same address is neither changed nor returned as the user.
+    """
+    if not identity.email_verified:
+        return GoogleResolution("unverified")
+    address = _google_address(identity)
+    linked = await _linked_account(svc, identity, address)
+    if linked is not None:
+        return linked
+    existing = await svc.user_repository.get_by_email(address)
+    if existing is None:
+        user = await _create_google_user(svc, identity, address)
+        if user is not None:
+            return GoogleResolution("user", user, user.user_id)
+        # Perhaps the address was taken since the read above, even by another sign-in of the same person.
+        linked = await _linked_account(svc, identity, address)
+        if linked is not None:
+            return linked
+        existing = await svc.user_repository.get_by_email(address)
+        if existing is None:
+            raise _account_not_created()
+    return GoogleResolution("link_required", user_id=existing.user_id)
+
+
+def _google_address(identity: GoogleIdentity) -> str:
+    """The spelling under which registration stores the address, so that an account with it is found."""
+    try:
+        return normalize_email(identity.email.strip())
+    except ValueError:  # a provisioned account can have an address that registration refuses
+        return identity.email.lower().strip()
+
+
+def _is_unverified(user: Any) -> bool:
+    """Whether the address or the account still waits for verification: strict refuses the password of either."""
+    return not user.email_verified or user.status == AccountStatus.PENDING_VERIFICATION
+
+
+async def _linked_account(svc: Any, identity: GoogleIdentity, address: str) -> GoogleResolution | None:
+    """The account that the subject is linked to, or None. Its state is not checked here; an ended one has no user."""
+    user_id = await svc.oauth_account_repository.get_user_id(_GOOGLE, identity.provider_user_id)
+    if user_id is None:
+        return None
+    user = await svc.user_repository.get_by_id(user_id)
+    if user is not None and _is_unverified(user) and user.email == address:
+        # The last step of the sign-in that linked it failed.
         user = await _mark_email_verified(svc, user)
+    return GoogleResolution("user", user, user_id)
+
+
+async def _create_google_user(svc: Any, identity: GoogleIdentity, address: str) -> Any | None:
+    """A new verified and ACTIVE account, linked to the subject; None if it was refused, for example for a taken address.
+
+    It gets a random password that nobody knows: login is via Google.
+    """
+    password_hash = await svc.password_service.hash_password_async(secrets.token_urlsafe(32))
+    result = await svc.user_service.create_user(
+        email=address,
+        password_hash=password_hash,
+        display_name=identity.name or address.split("@", 1)[0],
+        send_verification_email=False,  # Google has proved the address
+    )
+    user = result.user if result.success else await _unconfirmed_new_account(svc, address, password_hash)
+    if user is None:
+        return None
+
+    user_id = user.user_id
+    try:
+        await svc.oauth_account_repository.link(user_id, _GOOGLE, identity.provider_user_id)
+    except Exception as exc:
+        # Without the link nobody can use the account, and it would keep the address from its owner.
+        logger.error("google_oauth_new_account_not_linked", user_id=str(user_id), error_type=type(exc).__name__)
+        try:
+            await svc.user_repository.delete(user_id)
+        except Exception as cleanup:
+            logger.error("google_oauth_new_account_not_removed", user_id=str(user_id), error_type=type(cleanup).__name__)
+        raise _account_not_created() from None
+    return await _mark_email_verified(svc, user)
+
+
+async def _unconfirmed_new_account(svc: Any, address: str, password_hash: str) -> Any | None:
+    """The account that a refused ``create_user`` stored after all, or None: a lost reply can follow the commit.
+
+    Only this sign-in knows the salted hash of its random password, so an account that has it is its own and nobody
+    else's. Left behind, it would keep the address from its owner.
+    """
+    try:
+        user = await svc.user_repository.get_by_email(address)
+    except Exception as exc:
+        logger.error("google_oauth_new_account_state_unknown", error_type=type(exc).__name__)
+        raise _account_not_created() from None
+    if user is None or user.password_hash != password_hash:
+        return None
+    logger.warning("google_oauth_new_account_recovered", user_id=str(user.user_id))
     return user
+
+
+def _account_not_created() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST, detail="Failed to create user from Google identity",
+    )
 
 
 async def _mark_email_verified(svc: Any, user: Any) -> Any:

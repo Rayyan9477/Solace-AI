@@ -24,6 +24,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from solace_infrastructure.runtime import (
     ServiceRuntime,
     ServiceRuntimeSpec,
+    StartupDependencyError,
     create_service_app,
     is_strict_environment,
     service_runtime,
@@ -34,6 +35,7 @@ from .api import router
 if TYPE_CHECKING:  # pragma: no cover - static typing only
     from services.shared.infrastructure import UnifiedLLMClient
 
+    from .domain.escalation import EscalationRepository
     from .domain.service import SafetyService
     from .ml.llm_assessor import LLMAssessor
 
@@ -110,6 +112,32 @@ def _wire_llm(runtime: ServiceRuntime, llm_client: UnifiedLLMClient) -> LLMAsses
     return LLMAssessor(unified_llm_client=llm_client)
 
 
+def _register_erasure(
+    runtime: ServiceRuntime, escalation_repo: EscalationRepository, safety_service: SafetyService, *, strict: bool
+) -> None:
+    """Erase the safety data of every user whose account is deleted (IF-16, MVP-089)."""
+    from solace_infrastructure.gdpr import consumer
+
+    from .infrastructure.gdpr import SafetyClinicalTablesEraser, build_user_data_erasure
+
+    if runtime.event_plane is None:
+        if strict:
+            raise StartupDependencyError("event_plane", "the erasure of a deleted user needs a running event plane")
+        logger.warning("user_erasure_unavailable", hint="no event plane; allowed in development and test only")
+        return
+    consumer.register_user_erasure_consumer(
+        runtime.event_plane,
+        service_name=SPEC.service_name,
+        erasure=build_user_data_erasure(
+            escalation_repo=escalation_repo,
+            clinical_tables=SafetyClinicalTablesEraser(),
+            purge_in_memory=safety_service.purge_user_count,
+        ),
+        purge_caches=safety_service.purge_user,
+    )
+    consumer.watch_late_consumer(runtime, consumer.erasure_group_id(SPEC.service_name))
+
+
 async def _retry_records_forever(safety_service: SafetyService) -> None:
     """Retry the open crisis records every second, without waiting for the attempts before: one may hang for 10 s.
 
@@ -168,6 +196,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             escalation_manager=escalation_manager,
             event_publisher=event_publisher,
         )
+        # Before the closers below: with them the erasure consumer registers a stop of the event plane, which must run
+        # after the service has written its open crisis records (closers run in reverse order).
+        _register_erasure(runtime, escalation_repo, safety_service, strict=strict)
         # Closers run in reverse registration order: the bridge (registered below) stops first. It leaves the
         # runtime's event plane running, so the service can still write the open crisis records. Then the retry
         # task is cancelled, and the LLM client stops.
@@ -176,20 +207,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         runtime.register_shutdown("safety_service", safety_service.shutdown)
         runtime.register_shutdown("event_publisher", event_publisher.stop)
         await safety_service.initialize()
-
-        # Activate PHI encryption for ClinicalBase entities
-        try:
-            from solace_infrastructure.database.base_models import configure_phi_encryption
-            from solace_security.encryption import EncryptionSettings, Encryptor, FieldEncryptor
-            encryption_settings = EncryptionSettings()
-            encryptor = Encryptor(encryption_settings)
-            field_encryptor = FieldEncryptor(encryptor, encryption_settings)
-            configure_phi_encryption(field_encryptor)
-            logger.info("phi_encryption_activated")
-        except Exception as e:
-            if strict:
-                raise RuntimeError(f"PHI encryption is required in production: {e}") from e
-            logger.warning("phi_encryption_not_configured", error=str(e))
 
         app.state.settings = settings
         app.state.safety_service = safety_service

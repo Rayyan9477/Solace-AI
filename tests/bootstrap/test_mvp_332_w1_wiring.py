@@ -200,7 +200,7 @@ async def test_two_lifespans_in_one_process_each_get_a_running_real_plane(fakes,
         rt = await start_service_runtime(FastAPI(), _spec("development", uses_postgres=False))
         planes.append(rt.event_plane)
         assert get_service_event_plane("notification-service") is rt.event_plane
-        assert set(rt.event_plane.long_running_tasks()) == {"outbox_poller", "dlq_reaper", "metrics_sampler"}
+        assert set(rt.event_plane.long_running_tasks()) == {"outbox_poller", "dlq_reaper", "metrics_sampler", "retention_purger"}
         assert rt.dead_background_task() is None
         assert (await rt.evaluate_readiness()).checks["event_plane"].detail.startswith("in-memory outbox")
         await stop_service_runtime(rt)

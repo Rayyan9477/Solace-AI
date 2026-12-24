@@ -173,7 +173,7 @@ class MemoryEventPublisher:
             return True
         except Exception as e:
             self._stats["failed"] += 1
-            logger.error("event_publish_failed", event_type=event.event_type, error=str(e))
+            logger.error("event_publish_failed", event_type=event.event_type, error_type=type(e).__name__)
             return False
 
     async def publish_memory_stored(self, user_id: UUID, session_id: UUID | None, record_id: UUID, tier: str,
@@ -233,7 +233,7 @@ class MemoryEventConsumer:
             return True
         except Exception as e:
             self._stats["failed"] += 1
-            logger.error("event_processing_failed", event_type=event_type, error=str(e))
+            logger.error("event_processing_failed", event_type=event_type, error_type=type(e).__name__)
             return False
 
     def _deserialize_event(self, data: dict[str, Any]) -> BaseEvent:

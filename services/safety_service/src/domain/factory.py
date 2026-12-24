@@ -45,19 +45,20 @@ def build_escalation_repository(
         environment: The service's resolved environment.
 
     Returns:
-        ``PostgresEscalationRepository(pg_pool)`` whenever a pool exists, otherwise
+        ``PostgresEscalationRepository`` on ``pg_pool`` whenever a pool exists, otherwise
         ``InMemoryEscalationRepository()`` (development and test only).
 
     Raises:
         StartupDependencyError: no pool in a strict environment, that is when ``environment``
             or the bare ``ENVIRONMENT`` is staging or production.
     """
-    if pg_pool is not None:
-        logger.info("escalation_repository_postgres")
-        return PostgresEscalationRepository(pg_pool)
     # The runtime's strictness rule: the service's environment OR the bare ENVIRONMENT
     # (WS121F1-CLO-1), so a blank service environment under a strict deploy stays strict.
-    if is_strict_environment(environment or "") or is_strict_environment():
+    strict = is_strict_environment(environment or "") or is_strict_environment()
+    if pg_pool is not None:
+        logger.info("escalation_repository_postgres")
+        return PostgresEscalationRepository(pg_pool, strict=strict)
+    if strict:
         raise StartupDependencyError(
             ESCALATION_STORE_DEPENDENCY,
             "escalation records require Postgres in strict environments",

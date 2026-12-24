@@ -1,7 +1,6 @@
 # tests/deploy/test_mvp_118_redis_auth.py
 """MVP-118: Redis always requires a password, every client gets it, and the healthcheck fails on NOAUTH."""
 import pytest
-from deploy.env.compose_render import ComposeRenderError
 from deploy.env.registry import APP_SERVICES
 
 LEGACY = {"user-service": {"USER_REDIS_HOST": "redis", "USER_REDIS_PASSWORD": None},
@@ -12,31 +11,32 @@ LEGACY = {"user-service": {"USER_REDIS_HOST": "redis", "USER_REDIS_PASSWORD": No
 @pytest.mark.parametrize("profile", ["dev", "strict"])
 def test_redis_requires_a_password(render, profile):
     redis = render(profile).services["redis"]
-    assert "requirepass" in " ".join(redis["command"]) and redis["environment"]["REDIS_PASSWORD"]
+    assert "requirepass" in " ".join(redis["command"]) and render(profile).container_env("redis")["REDIS_PASSWORD"]
     hc = " ".join(redis["healthcheck"]["test"])
     assert "PONG" in hc and "REDISCLI_AUTH" in hc
 
 @pytest.mark.parametrize("profile", ["dev", "strict"])
 def test_every_redis_client_gets_the_password(render, profile):
     r = render(profile)
-    pw = r.services["redis"]["environment"]["REDIS_PASSWORD"]
+    pw = r.container_env("redis")["REDIS_PASSWORD"]
     for svc in APP_SERVICES:
-        assert r.services[svc]["environment"]["REDIS_URL"] == f"redis://:{pw}@redis:6379/0", svc
+        assert r.container_env(svc)["REDIS_URL"] == f"redis://:{pw}@redis:6379/0", svc
     for svc, expected in LEGACY.items():
-        env = r.services[svc]["environment"]
+        env = r.container_env(svc)
         for name, value in expected.items():
             assert env[name] == (pw if value is None else value), f"{svc}:{name}"
 
 def test_strict_render_requires_REDIS_PASSWORD(render):
-    with pytest.raises(ComposeRenderError, match="REDIS_PASSWORD"):
-        render("strict", drop=["REDIS_PASSWORD"])
+    # a secret is a file (MVP-349): nothing stands in for an absent one, so compose cannot start redis
+    assert render("strict", drop=["REDIS_PASSWORD"]).missing_secret_files() == ["REDIS_PASSWORD"]
 
 @pytest.mark.integration
 @pytest.mark.e2e
 def test_healthcheck_needs_auth_and_noauth_is_rejected(compose_project):
     compose_project.up(["redis"])
     assert "NOAUTH" in compose_project.exec("redis", "redis-cli", "ping")
-    assert compose_project.exec("redis", "sh", "-c", 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli ping').strip() == "PONG"
+    login = 'REDISCLI_AUTH="$(cat "$REDIS_PASSWORD_FILE")" redis-cli ping'   # exec skips the entry script
+    assert compose_project.exec("redis", "sh", "-c", login).strip() == "PONG"
 
 # --- WS-03.3 additions ------------------------------------------------------------------------------
 
@@ -51,16 +51,16 @@ LEGACY_ALL = {
 
 def _redis_mismatches(r):
     """Names (never values) of every Redis client setting that differs from the redis container's."""
-    pw = r.services["redis"]["environment"]["REDIS_PASSWORD"]
+    pw = r.container_env("redis")["REDIS_PASSWORD"]
     url = f"redis://:{pw}@redis:6379/0"
-    bad = [f"{svc}:REDIS_URL" for svc in APP_SERVICES if r.services[svc]["environment"].get("REDIS_URL") != url]
+    bad = [f"{svc}:REDIS_URL" for svc in APP_SERVICES if r.container_env(svc).get("REDIS_URL") != url]
     for svc, prefixes in LEGACY_ALL.items():
-        env = r.services[svc]["environment"]
+        env = r.container_env(svc)
         for prefix in prefixes:
             for suffix, expected in (("HOST", "redis"), ("PORT", "6379"), ("PASSWORD", pw)):
                 if env.get(f"{prefix}_{suffix}") != expected:
                     bad.append(f"{svc}:{prefix}_{suffix}")
-    if r.services["safety-service"]["environment"].get("SAFETY_REPO_REDIS_URL") != url:
+    if r.container_env("safety-service").get("SAFETY_REPO_REDIS_URL") != url:
         bad.append("safety-service:SAFETY_REPO_REDIS_URL")
     return bad
 
@@ -74,8 +74,8 @@ def test_every_legacy_redis_name_follows_the_one_source(render, profile):
 def test_redis_runs_unprivileged_with_the_password_off_argv(compose_project):
     # the image's entrypoint steps down to the redis user only when it is handed redis-server itself
     compose_project.up(["redis"])
-    pw = compose_project.exec("redis", "sh", "-c", 'printf %s "$REDIS_PASSWORD"')
-    assert pw, "the redis container must see REDIS_PASSWORD"
+    pw = compose_project.exec("redis", "sh", "-c", 'cat "$REDIS_PASSWORD_FILE"').strip()
+    assert pw == compose_project.secret("REDIS_PASSWORD") != "", "the redis container must see REDIS_PASSWORD"
     uid = compose_project.exec("redis", "sh", "-c", "awk '/^Uid:/{print $2}' /proc/1/status").strip()
     assert uid not in ("", "0"), "redis-server must not run as root"
     argv = compose_project.exec("redis", "sh", "-c", "tr '\\0' ' ' < /proc/1/cmdline")

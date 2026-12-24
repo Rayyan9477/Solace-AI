@@ -24,7 +24,7 @@ pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
 
 def _crisis() -> CrisisDetectedEvent:
     return CrisisDetectedEvent(user_id=uuid4(), session_id=uuid4(), crisis_level=CrisisLevel.CRITICAL,
-                               trigger_indicators=["synthetic_indicator"], detection_layer=1,
+                               trigger_indicators=["suicidal_ideation"], detection_layer=1,
                                confidence=Decimal("0.9"), escalation_action="page_on_call")
 
 
@@ -90,7 +90,7 @@ async def test_mvp_132_failed_outbox_write_aborts_the_domain_write(pg_migrated, 
     """The other direction: a domain row never commits without its event."""
     pub = await _started_publisher(pg_migrated, "svc-132")
     rid, ev = uuid4(), _crisis()
-    ev = ev.model_copy(update={"trigger_indicators": ["nul\x00byte"]})  # valid JSON that JSONB refuses
+    ev = ev.model_copy(update={"escalation_action": "nul\x00byte"})  # valid JSON that JSONB refuses
     async with pg_migrated.app_pool.acquire() as conn:
         with pytest.raises(EventPublishError) as exc:
             async with conn.transaction():

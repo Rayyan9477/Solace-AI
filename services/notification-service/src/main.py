@@ -10,7 +10,7 @@ responses and the request middleware. This module composes the notification doma
 and registers every service-owned stop with ``runtime.register_shutdown`` (WS-13.2, MVP-155,
 MVP-287). Crisis pages start from the event plane: ``_start_crisis_consumer`` subscribes the
 pager, and three sweeps retry the pages nobody got, re-page the alerts nobody acknowledged and mail the monitoring
-digests (WS-13.8, WS-13.10).
+digests (WS-13.8, WS-13.10). ``_start_erasure_consumer`` erases the users whose account is deleted (WS-13.14).
 
 Architecture Layer: Infrastructure
 Principles: 12-Factor App, Dependency Injection, Configuration Externalization
@@ -24,6 +24,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
+from uuid import UUID
 
 from fastapi import FastAPI
 from pydantic import Field
@@ -367,6 +368,41 @@ def _start_crisis_consumer(runtime: "ServiceRuntime", *, pager: "CrisisPager", d
     runtime.register_readiness_check(SAFETY_CONSUMER_CHECK, _ready, critical=True)
 
 
+def _require_pseudonym_salt() -> None:
+    """Make one pseudonym, so that a missing or short search salt stops a strict start and not the first erasure.
+
+    Raises:
+        PHIConfigError: names ``ENCRYPTION_SEARCH_HASH_SALT``. In strict every later pseudonym is held to the same rule.
+    """
+    from solace_security.phi_codec import crisis_pseudonym
+
+    crisis_pseudonym(UUID(int=0), strict=_is_strict(SETTINGS))
+
+
+def _start_erasure_consumer(runtime: ServiceRuntime, *, episodes: CrisisAlertRepository,
+                            deliveries: DeliveryRepository) -> None:
+    """Erase here every user whose account is deleted (IF-16, D-24). Call it after ``_start_crisis_consumer``.
+
+    It is a consumer group of its own, so neither of the two holds up the other. In strict the runtime does not start
+    without an event plane.
+    """
+    from solace_infrastructure.gdpr.consumer import (
+        erasure_group_id,
+        register_user_erasure_consumer,
+        watch_late_consumer,
+    )
+    from solace_security.phi_codec import crisis_pseudonym
+
+    from .domain.erasure import build_notification_erasure
+
+    if runtime.event_plane is None:
+        logger.warning("user_erasure_not_consumed", hint="no event plane; development and test only")
+        return
+    erasure = build_notification_erasure(deliveries=deliveries, episodes=episodes, pseudonym=crisis_pseudonym)
+    register_user_erasure_consumer(runtime.event_plane, service_name=SPEC.service_name, erasure=erasure)
+    watch_late_consumer(runtime, erasure_group_id(SPEC.service_name))
+
+
 def _start_sweeps(runtime: "ServiceRuntime", alerting: Alerting) -> dict[str, "asyncio.Task[None]"]:
     """Start the retry of undelivered pages, the re-pager and the monitoring digest; ``/live`` fails when one ends.
 
@@ -423,6 +459,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
         alert_settings = AlertSettings()
         alert_settings.validate_for(SPEC.environment)
+        _require_pseudonym_salt()
         episodes, deliveries = build_stores(runtime)
         notification_service = _create_notification_service(
             SETTINGS, environment=SETTINGS.service.env, deliveries=deliveries)
@@ -449,6 +486,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # Before the first scrape: the gauge starts at 0, which would say that no alert waits for an acknowledgement.
         await alerting.pager.count_unacknowledged()
         _start_crisis_consumer(runtime, pager=alerting.pager, digest=alerting.digest)
+        _start_erasure_consumer(runtime, episodes=episodes, deliveries=deliveries)
         app.state.background_tasks = _start_sweeps(runtime, alerting)
         logger.info("notification_service_ready")
         yield

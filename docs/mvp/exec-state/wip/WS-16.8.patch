@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-16.8-report.md b/docs/mvp/exec-state/reports/WS-16.8-report.md
 new file mode 100644
-index 0000000..af7e96b
+index 0000000..01a05f0
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-16.8-report.md
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,86 @@
 +# WS-16.8 report: session row, record and `diagnosis.completed` event in one transaction, encrypted, under RLS
 +
 +Covers MVP-128, MVP-253. Status: DONE_WITH_CONCERNS. **Held patch** (W2). Base tree `8cd8f73e9ec2c411d90db7f70f84889b9fd4c19b`, boundary to
@@ -43,7 +43,19 @@ index 0000000..af7e96b
 +
 +## GREEN and regression (final tree, with WS-16.9)
 +
-+@@REG@@
++| Suite | Result |
++|---|---|
++| `tests/realinfra/diagnosis-service` (real Postgres; 20 cases are new) | 26 passed |
++| `services/diagnosis_service/tests` | 3222 passed |
++| `tests/integration` | 429 passed |
++| `tests/migrations` (real infra) | 142 passed |
++| `tests/contracts` | 91 passed, 6 xfailed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| `tests/solace_infrastructure/database` | 175 passed |
++| `tests/build` (lint gate and import roots are green) | 283 passed, 1 skipped, 11 failed |
++
++The 11 failures of `tests/build` come from this machine and not from the change: 10 image builds stop at `uv pip sync` (step before any service code), and one needs
++a real `.venv` folder where a lane worktree has a link. `ruff` has no finding that the old files did not have.
 +
 +Mutants on a copy (`cp -r`, checked, controls green): 59 of 59 are caught by the final tests. One survived at first (the event published outside the
 +transaction) and led to the case `fails-after-the-capture`.

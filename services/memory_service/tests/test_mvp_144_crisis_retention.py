@@ -190,6 +190,9 @@ class _RecordingVectors:
     def __init__(self) -> None:
         self.stored: list = []
 
+    def is_initialized(self) -> bool:
+        return True
+
     async def store_vector(self, record) -> None:
         self.stored.append(record)
 

@@ -19,6 +19,7 @@ from services.personality_service.src.infrastructure.postgres_repository import 
     PostgresPersonalityRepository,
 )
 from services.personality_service.src.infrastructure.repository import RepositoryFactory
+from solace_common.request_context import acting_as_user
 from solace_infrastructure.runtime import StartupDependencyError
 
 PHI_COLUMNS = ("ocean_scores", "communication_style", "assessment_history")
@@ -149,7 +150,8 @@ async def test_mvp_080_writes_use_one_transaction_and_reads_do_not(recording_cpm
     recording_cpm.connection.status = "DELETE 1"
     assert await _modes(repo.save_profile(_profile())) == ["transaction"]
     assert await _modes(repo.delete_profile(uuid4())) == ["transaction"]
-    assert await _modes(repo.delete_user_data(user_id)) == ["transaction"]
+    with acting_as_user(user_id):
+        assert await _modes(repo.delete_user_data(user_id)) == ["transaction"]
     for read in (repo.get_profile(uuid4()), repo.get_profile_by_user(user_id), repo.list_profiles(),
                  repo.get_assessment(uuid4()), repo.list_user_assessments(user_id), repo.get_snapshot(uuid4()),
                  repo.list_snapshots(uuid4()), repo.get_statistics()):
@@ -164,7 +166,8 @@ async def test_mvp_080_nothing_clinical_is_logged(recording_cpm, fake_codec) -> 
         recording_cpm.connection.rows = [await _saved_row(recording_cpm, repo, profile)]
         await repo.get_profile_by_user(profile.user_id)
         recording_cpm.connection.status = "DELETE 1"
-        await repo.delete_user_data(profile.user_id)
+        with acting_as_user(profile.user_id):
+            await repo.delete_user_data(profile.user_id)
     assert logs
     allowed = {"event", "log_level", "profile_id", "user_id", "deleted_count"}
     assert set().union(*logs) <= allowed

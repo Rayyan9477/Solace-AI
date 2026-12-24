@@ -138,9 +138,9 @@ class ConsolidationPipeline:
                 output.memories_deleted = deleted
             output.phase = ConsolidationPhase.COMPLETED
         except Exception as e:
-            logger.error("consolidation_failed", session_id=str(session_id), error=str(e))
+            logger.error("consolidation_failed", session_id=str(session_id), error_type=type(e).__name__)
             output.phase = ConsolidationPhase.FAILED
-            output.error = str(e)
+            output.error = type(e).__name__
         output.consolidation_time_ms = int((time.perf_counter() - start_time) * 1000)
         logger.info("consolidation_completed", session_id=str(session_id),
                     facts=output.facts_extracted, phase=output.phase.value,

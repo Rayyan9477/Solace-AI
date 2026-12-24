@@ -455,6 +455,15 @@ class UserDeletedKafkaEvent(BaseEvent):
     reason: str | None = None
 
 
+class UserErasureCompletedKafkaEvent(BaseEvent):
+    """Emitted by each service that holds user data once it erased a deleted user's rows (GDPR, IF-20)."""
+    event_type: Literal["user.erasure.completed"] = "user.erasure.completed"
+    service_name: str
+    erasure_request_id: UUID
+    stores: dict[str, int]  # erased rows or keys per store
+    completed_at: datetime
+
+
 class ConsentChangedKafkaEvent(BaseEvent):
     """Emitted when user consent is granted or revoked."""
     event_type: Literal["user.consent_changed"] = "user.consent_changed"
@@ -534,7 +543,7 @@ EVENT_REGISTRY: dict[str, type[BaseEvent]] = {
     "notification.failed": NotificationFailedKafkaEvent,
     # User events
     "user.created": UserCreatedKafkaEvent, "user.deleted": UserDeletedKafkaEvent,
-    "user.consent_changed": ConsentChangedKafkaEvent,
+    "user.erasure.completed": UserErasureCompletedKafkaEvent, "user.consent_changed": ConsentChangedKafkaEvent,
     # System events
     "system.health": SystemHealthEvent, "system.error": ErrorOccurredEvent,
     # Homework & treatment events

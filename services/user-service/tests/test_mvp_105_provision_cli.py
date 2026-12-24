@@ -372,7 +372,7 @@ from scripts import provision_clinician as cli
 EMAIL, PHONE = sys.argv[1], "555-555-0100"
 
 async def factory():
-    structlog.get_logger("app").error("structlog_event", detail=f"no route to {EMAIL} {PHONE}")
+    structlog.get_logger("app").error("structlog_event", hint=f"no route to {EMAIL} {PHONE}")
     logging.getLogger("asyncpg").error("stdlib_event no route to %s %s", EMAIL, PHONE)
     raise RuntimeError(EMAIL)
 
