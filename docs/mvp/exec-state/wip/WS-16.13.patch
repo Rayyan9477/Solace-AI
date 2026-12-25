@@ -152,10 +152,10 @@ index 6011e34..572304d 100644
          session_id=result.session_id,
          user_id=request.user_id,
 diff --git a/services/diagnosis_service/src/domain/erasure.py b/services/diagnosis_service/src/domain/erasure.py
-index 02dab4a..e2aaf34 100644
+index 02dab4a..c2b28e2 100644
 --- a/services/diagnosis_service/src/domain/erasure.py
 +++ b/services/diagnosis_service/src/domain/erasure.py
-@@ -1,17 +1,22 @@
+@@ -1,18 +1,27 @@
  """REV-17: diagnosis-service GDPR right-to-erasure wiring.
  
 -The diagnosis service owns one durable store for a user's PHI: the Postgres
@@ -175,15 +175,21 @@ index 02dab4a..e2aaf34 100644
 +of any worker asks for it: Redis in the transaction of the write (``try_save_session``),
 +Postgres under a lock that the delete takes too (``save_completed_session``). A write that
 +comes before the marker is deleted, one that comes after it is refused.
++
++A copy in the memory of another worker can outlive the marker. The store therefore also keeps
++the time of the erasure, for much longer: whatever began before it is dropped when it is used.
  """
  from __future__ import annotations
  
+-from typing import TYPE_CHECKING, Any
 +from collections.abc import Callable
 +from contextlib import AbstractAsyncContextManager, nullcontext
- from typing import TYPE_CHECKING, Any
++from datetime import datetime
++from typing import TYPE_CHECKING, Any, NamedTuple
  from uuid import UUID
  
-@@ -20,9 +25,12 @@ from solace_infrastructure.gdpr import UserDataErasure
+ from solace_infrastructure.gdpr import UserDataErasure
+@@ -20,9 +29,22 @@ from solace_infrastructure.gdpr import UserDataErasure
  if TYPE_CHECKING:
      from ..infrastructure.repository import DiagnosisRepositoryPort
  
@@ -193,13 +199,23 @@ index 02dab4a..e2aaf34 100644
 +# So long is an erased user refused. It outlives an access token and every turn under way. It ends, because the direct
 +# delete route leaves the account alive.
 +ERASED_MARKER_TTL_SECONDS = 7200
++# So long does the store know when a user was erased, which refuses nobody. A worker can hold a copy that it has not
++# used since then.
++ERASURE_TIME_TTL_SECONDS = 30 * 86400
++
++
++class Erasure(NamedTuple):
++    """What the store knows of the last erasure of a user."""
++    refused_for: float  # the seconds for which the marker still refuses the user; 0 if it has expired
++    before: datetime  # a session that started before this is one from before the erasure
++
 +
 +# Registered store name for the diagnosis Postgres tables. All of them are
 +# removed by one repository call, so they are erased as a single named store.
  DIAGNOSIS_POSTGRES_STORE = "diagnosis_postgres"
  # The durable live-session Redis store (REV-16 / B2) holds special-category PHI
  # (symptoms, differential, safety_flags) and must be erased too.
-@@ -30,33 +38,40 @@ DIAGNOSIS_SESSION_STORE = "diagnosis_redis_session"
+@@ -30,33 +52,40 @@ DIAGNOSIS_SESSION_STORE = "diagnosis_redis_session"
  
  
  def build_user_data_erasure(
@@ -253,25 +269,27 @@ index 02dab4a..e2aaf34 100644
 -
      return erasure
 diff --git a/services/diagnosis_service/src/domain/models.py b/services/diagnosis_service/src/domain/models.py
-index 27f896b..1f21d86 100644
+index 27f896b..ce50142 100644
 --- a/services/diagnosis_service/src/domain/models.py
 +++ b/services/diagnosis_service/src/domain/models.py
-@@ -40,6 +40,13 @@ class SessionEndSuperseded(RuntimeError):
+@@ -40,6 +40,15 @@ class SessionEndSuperseded(RuntimeError):
          super().__init__(f"a later end of the diagnosis session is stored: {session_id}")
  
  
 +class SessionErased(RuntimeError):
-+    """The user of the session has been erased. Nothing was saved, and nothing of the user may be."""
++    """The user of the session has been erased. Nothing was saved, and nothing of the user may be, for ``refused_for``
++    seconds more, if the store has said so."""
 +
-+    def __init__(self, session_id: UUID) -> None:
++    def __init__(self, session_id: UUID, refused_for: float = 0) -> None:
 +        super().__init__(f"the user of the diagnosis session was erased: {session_id}")
++        self.refused_for = refused_for
 +
 +
  @dataclass
  class SessionState:
      """Active diagnosis session state."""
 diff --git a/services/diagnosis_service/src/domain/service.py b/services/diagnosis_service/src/domain/service.py
-index 44f82e8..1d2ea86 100644
+index 44f82e8..3726eac 100644
 --- a/services/diagnosis_service/src/domain/service.py
 +++ b/services/diagnosis_service/src/domain/service.py
 @@ -5,7 +5,7 @@ AMIE-inspired diagnostic reasoning with anti-sycophancy mechanisms.
@@ -307,16 +325,19 @@ index 44f82e8..1d2ea86 100644
  
  logger = structlog.get_logger(__name__)
  
-@@ -68,6 +68,8 @@ STOP_WAIT_SECONDS = 4.0
+@@ -68,6 +68,11 @@ STOP_WAIT_SECONDS = 4.0
  MAX_END_SAVES = 5
  # So many crises of sessions that could not be read are kept until they can be (``_keep_unread_crisis``).
  MAX_UNREAD_CRISES = 1000
 +# So many erased users are remembered in this process (``_erased_here``). The marker in Redis has no such limit.
 +MAX_ERASED_USERS = 10_000
++
++# With this for ``before``, ``_forget_user`` forgets everything.
++_EVER = datetime.max.replace(tzinfo=timezone.utc)
  
  # What ``degraded`` says about a page that nobody may rely on (one vocabulary with therapy and the orchestrator).
  CRISIS_EVENT_PUBLISH_FAILED = "crisis_event_publish_failed"
-@@ -153,6 +155,8 @@ class DiagnosisService(ServiceBase):
+@@ -153,6 +158,8 @@ class DiagnosisService(ServiceBase):
          self._unread_crises: dict[tuple[UUID, UUID], SessionState] = {}
          self._user_session_counts: dict[UUID, int] = {}
          self._user_history: dict[UUID, list[dict[str, Any]]] = {}
@@ -325,28 +346,36 @@ index 44f82e8..1d2ea86 100644
          # Every session of this process shares the lock, and a crisis turn takes it: never await a store under it.
          self._session_lock = asyncio.Lock()
          # Both for ``_load_session``: the sessions and users whose stored copies are being deleted, and the number of
-@@ -215,6 +219,8 @@ class DiagnosisService(ServiceBase):
+@@ -215,6 +222,9 @@ class DiagnosisService(ServiceBase):
          A copy in memory whose session another worker has ended is dropped (``_has_ended``). If the session is only
          gone from the store, the copy goes on: it has expired, or Redis has lost it.
  
 +        A session whose user was erased, here or on another worker, is unknown: its copies are dropped (``_is_erased``).
++        So is one from before an erasure that is long over.
 +
          A crisis that came while the session could not be read is brought into it (``_settle_unread_crisis``)."""
          while True:
              # The copy that this returns has what was stored when the store was asked, not when its answer came.
-@@ -222,6 +228,11 @@ class DiagnosisService(ServiceBase):
+@@ -222,11 +232,17 @@ class DiagnosisService(ServiceBase):
              deletions, before = self._deletions, self._write_id_in_memory(session_id)
              durable = None if self._session_store is None else await self._session_store.get_session(session_id)
              held = self._active_sessions.get(session_id)
 +            known = durable or held
-+            if known is not None and await self._is_erased(known.user_id):
++            if known is not None and await self._is_erased(known.user_id, known.started_at):
 +                async with self._session_lock:
 +                    self._settle_unread_crisis(session_id, None)
 +                return None
              ended = (durable is None and self._session_store is not None and held is not None
                       and (await self._session_store.has_ended(session_id) or await self._has_ended(held)))
              async with self._session_lock:
-@@ -303,11 +314,57 @@ class DiagnosisService(ServiceBase):
+                 if (deletions != self._deletions or before != self._write_id_in_memory(session_id)
+-                        or held is not self._active_sessions.get(session_id)):
++                        or held is not self._active_sessions.get(session_id)
++                        or (known is not None and self._erased_here(known.user_id))):
+                     continue
+                 if ended:
+                     self._drop_ended(session_id)
+@@ -303,11 +319,77 @@ class DiagnosisService(ServiceBase):
          request put into memory meanwhile is taken out at the end."""
          self._deleting[owner] += 1
          try:
@@ -361,34 +390,54 @@ index 44f82e8..1d2ea86 100644
 +    async def purge_user_caches(self, user_id: UUID) -> None:
 +        """Forget an erased user: everything that this process holds of them. For ``ERASED_MARKER_TTL_SECONDS`` it also
 +        takes nothing new of them. Safe to repeat. A crisis page that is under way goes on: a clinician must get it."""
-+        self._erased_users[user_id] = time.monotonic() + ERASED_MARKER_TTL_SECONDS
++        self._refuse_user(user_id, ERASED_MARKER_TTL_SECONDS)
++        await self._forget_user(user_id)
++
++    def _refuse_user(self, user_id: UUID, seconds: float) -> None:
++        """Take nothing of the user for so long. The caller then forgets what there is (``_forget_user``): in this
++        order, what is still under way leaves nothing either."""
++        if seconds <= 0:
++            return
++        self._erased_users[user_id] = max(self._erased_users.get(user_id, 0.0), time.monotonic() + seconds)
 +        self._erased_users.move_to_end(user_id)
 +        while len(self._erased_users) > MAX_ERASED_USERS:
 +            self._erased_users.popitem(last=False)
-+        await self._forget_user(user_id)
 +
-+    async def _forget_user(self, user_id: UUID) -> None:
-+        await self._forget_in_memory(user_id)
++    async def _forget_user(self, user_id: UUID, before: datetime = _EVER) -> None:
++        """Forget the user, or only what is from ``before``."""
++        await self._forget_in_memory(user_id, before)
 +        if self._event_dispatcher is not None:
-+            self._event_dispatcher.purge_user(user_id)
++            self._event_dispatcher.purge_user(user_id, before)
 +
 +    def _erased_here(self, user_id: UUID | None) -> bool:
-+        """Whether this process has erased the user, or is doing so."""
++        """Whether this process refuses the user: it has erased them, or it has met the marker of a worker that has."""
 +        return self._erased_users.get(user_id, 0.0) > time.monotonic()
++
++    async def _erased_before(self, user_id: UUID) -> datetime | None:
++        """What of the user is erased, by any worker: everything while the user is refused (``_erased_here``), later on
++        what is from before this time. None if nothing is. Raises the error of a store that does not answer."""
++        if not self._erased_here(user_id) and self._session_store is not None:
++            erasure = await self._within(self._session_store.get_erasure(user_id), STORE_WAIT_SECONDS)
++            if erasure is None:
++                return None
++            self._refuse_user(user_id, erasure.refused_for)
++            if not self._erased_here(user_id):
++                return erasure.before
++        return _EVER if self._erased_here(user_id) else None
 +
 +    async def _marked_erased(self, user_id: UUID) -> bool:
 +        """Whether any worker has erased the user, or is doing so. Raises the error of a store that does not answer."""
-+        if self._erased_here(user_id) or self._session_store is None:
-+            return self._erased_here(user_id)
-+        return await self._within(self._session_store.is_erased(user_id), STORE_WAIT_SECONDS)
++        return await self._erased_before(user_id) == _EVER
 +
-+    async def _is_erased(self, user_id: UUID) -> bool:
-+        """As ``_marked_erased``, and this process forgets an erased user: the event of the erasure reaches one worker
-+        only. Not under the session lock, which it takes."""
-+        if not await self._marked_erased(user_id):
++    async def _is_erased(self, user_id: UUID, started_at: datetime = _EVER) -> bool:
++        """Whether the user is refused, or a session of theirs that began at ``started_at`` was erased. This process
++        forgets what was erased: the event of the erasure reaches one worker only. Not under the session lock, which
++        it takes."""
++        before = await self._erased_before(user_id)
++        if before is None:
 +            return False
-+        await self._forget_user(user_id)
-+        return True
++        await self._forget_user(user_id, before)
++        return before == _EVER or started_at < before
 +
 +    async def _is_known_erased(self, user_id: UUID) -> bool:
 +        """As ``_is_erased`` for a call that stores nothing: it goes on if nobody can say."""
@@ -406,7 +455,44 @@ index 44f82e8..1d2ea86 100644
  
      def _deletion_ended(self, owner: UUID) -> None:
          self._deleting[owner] -= 1
-@@ -335,6 +392,9 @@ class DiagnosisService(ServiceBase):
+@@ -315,26 +397,39 @@ class DiagnosisService(ServiceBase):
+             del self._deleting[owner]
+         self._deletions += 1
+ 
+-    async def _forget_in_memory(self, owner: UUID) -> None:
++    async def _forget_in_memory(self, owner: UUID, before: datetime = _EVER) -> None:
+         """Drop the session with this id, or the sessions, the history and the session count of this user, and the
+-        unread crises of either."""
+-        self._user_history.pop(owner, None)
+-        self._user_session_counts.pop(owner, None)
++        unread crises of either: only what began ``before``, and the count then goes on from the sessions that stay."""
++        history = [entry for entry in self._user_history.pop(owner, [])
++                   if datetime.fromisoformat(entry["date"]) >= before]
++        if history:
++            self._user_history[owner] = history
+         async with self._session_lock:
+             for sid, session in list(self._active_sessions.items()):
+-                if owner in (sid, session.user_id):
++                if owner in (sid, session.user_id) and session.started_at < before:
+                     session.removed = True  # a turn that still holds it does not bring the stored copy back
+                     self._active_sessions.pop(sid, None)
+-            for sid in [s for s, session in self._ending.items() if session.user_id == owner]:
++            for sid in [s for s, session in self._ending.items()
++                        if session.user_id == owner and session.started_at < before]:
+                 self._ending.pop(sid).removed = True  # erased: the end does not put it back
+-            for key in [k for k in self._unread_crises if owner in k]:
++            for key in [k for k, kept in self._unread_crises.items() if owner in k and kept.started_at < before]:
+                 del self._unread_crises[key]
++            if owner in self._user_session_counts:
++                held = [*self._active_sessions.values(), *self._ending.values()]
++                stay = {str(s.session_id) for s in held if s.user_id == owner}
++                stay |= {entry["session_id"] for entry in self._user_history.get(owner, [])}
++                count = min(self._user_session_counts.pop(owner), len(stay))
++                if count:
++                    self._user_session_counts[owner] = count
+ 
+     async def _persist_session(self, session: SessionState | None, *, turn_id: UUID | None = None,
+                                crisis: bool = False, seconds: float | None = None) -> bool:
          """Durable write-through with CAS-merge (REV-16), within ``seconds`` (``STORE_WAIT_SECONDS`` by default).
          True without a store or a session.
  
@@ -416,18 +502,19 @@ index 44f82e8..1d2ea86 100644
          Never raises: a write that fails is logged and returns False, and the caller says so in ``degraded``. That
          holds for a crisis turn too (it reverses P2-9): its page is in the outbox already, and an error would make the
          caller send the message, and page, again. The copy in memory keeps the turn, and the next one stores it, also
-@@ -347,6 +407,10 @@ class DiagnosisService(ServiceBase):
+@@ -347,6 +442,11 @@ class DiagnosisService(ServiceBase):
              await self._within(self._session_store.save_session_cas_merge(session, has_ended=self._has_ended),
                                 STORE_WAIT_SECONDS if seconds is None else seconds)
              return True
-+        except SessionErased:
++        except SessionErased as e:
 +            logger.info("diagnosis_session_of_an_erased_user_not_stored", session_id=str(session.session_id))
++            self._refuse_user(session.user_id, e.refused_for)
 +            await self._forget_user(session.user_id)
 +            return False
          except Exception as e:
              # Only the type is logged: the error's text may quote the session.
              logger.error("diagnosis_session_persist_failed", session_id=str(session.session_id), crisis=crisis,
-@@ -373,7 +437,8 @@ class DiagnosisService(ServiceBase):
+@@ -373,7 +473,8 @@ class DiagnosisService(ServiceBase):
          (L-06) that keeps the risk of the turn and says ``reasoning_timeout`` in ``degraded``.
          The turn ends after ``TURN_LIMIT_SECONDS`` also while the page is still being captured.
          Raises ``DiagnosisSessionNotFound`` or ``DiagnosisSessionForbidden`` for a session that does not exist or that
@@ -437,7 +524,7 @@ index 44f82e8..1d2ea86 100644
  
          ``current_phase`` is what the client claims, and it is ignored: the phase is that of the session. After a
          crisis the session stays in CRISIS for the crisis watch, and each turn asks the safety question. The watch
-@@ -385,6 +450,8 @@ class DiagnosisService(ServiceBase):
+@@ -385,6 +486,8 @@ class DiagnosisService(ServiceBase):
          # Nothing below can drop the page of the screen. Step 1 adds what the extractor finds to ``raised``, so that a
          # failure of the rest of the chain does not lose that either.
          raised = await self._screen_and_raise(message, user_id, session_id, turn_id)
@@ -446,7 +533,44 @@ index 44f82e8..1d2ea86 100644
          # REV-16 read-through: recover the session from the durable store if it was
          # created on another worker (or before a restart), so the IDOR check and
          # _update_session operate on the real session instead of dropping the turn.
-@@ -763,7 +830,7 @@ class DiagnosisService(ServiceBase):
+@@ -413,6 +516,8 @@ class DiagnosisService(ServiceBase):
+             # the next turn that can read the store merges this one.
+             logger.error("diagnosis_session_persist_skipped", session_id=str(session_id), turn_id=str(turn_id))
+             result.degraded += ["session_store_unavailable", "session_persist_failed"]
++            # Neither a read nor a write has met the marker of an erased user, and this turn is in memory now.
++            await self._is_known_erased(user_id)
+         result.degraded += await self._page_outcome(
+             raised.page, TURN_LIMIT_SECONDS - (time.perf_counter() - start_time))
+         logger.debug("assessment_completed", user_id=str(user_id), turn_id=str(turn_id),
+@@ -421,8 +526,9 @@ class DiagnosisService(ServiceBase):
+ 
+     async def _refuse_turn(self, session_id: UUID, user_id: UUID, raised: _RaisedRisk, start_time: float) -> NoReturn:
+         """End a turn whose session is not one of the user (REV-07). Its page, if it has one, was sent for the user and
+-        is awaited as in any other turn, so that the error can say if it was lost."""
+-        foreign = self._is_foreign(session_id, user_id)
++        is awaited as in any other turn, so that the error can say if it was lost. An erased user has no session, and
++        learns nothing of the one of somebody else."""
++        foreign = self._is_foreign(session_id, user_id) and not self._erased_here(user_id)
+         degraded = await self._page_outcome(raised.page, TURN_LIMIT_SECONDS - (time.perf_counter() - start_time))
+         if foreign:
+             logger.warning("assess_owner_mismatch", session_id=str(session_id), user_id=str(user_id))
+@@ -497,10 +603,11 @@ class DiagnosisService(ServiceBase):
+         """Whether the session in memory belongs to somebody else."""
+         return session_id in self._active_sessions and self._own_session(session_id, user_id) is None
+ 
+-    @staticmethod
+-    def _checked(session: SessionState | None, session_id: UUID, user_id: UUID | None, action: str) -> SessionState:
+-        """The session, if it exists and belongs to the user (IDOR guard, REV-07). ``user_id`` None checks no owner."""
+-        if session is None:
++    def _checked(self, session: SessionState | None, session_id: UUID, user_id: UUID | None,
++                 action: str) -> SessionState:
++        """The session, if it exists and belongs to the user (IDOR guard, REV-07). ``user_id`` None checks no owner.
++        An erased user has none."""
++        if session is None or self._erased_here(user_id):
+             raise DiagnosisSessionNotFound(session_id)
+         if user_id is not None and str(session.user_id) != str(user_id):
+             logger.warning(f"{action}_owner_mismatch", session_id=str(session_id))
+@@ -763,7 +870,7 @@ class DiagnosisService(ServiceBase):
          # Dispatch symptom extraction events
          if self._event_dispatcher and result["symptoms"]:
              for s in result["symptoms"]:
@@ -455,7 +579,7 @@ index 44f82e8..1d2ea86 100644
                      user_id=user_id, session_id=session_id,
                      symptom_id=s.symptom_id, symptom_name=s.name,
                      severity=s.severity, confidence=s.confidence,
-@@ -840,7 +907,7 @@ class DiagnosisService(ServiceBase):
+@@ -840,7 +947,7 @@ class DiagnosisService(ServiceBase):
                         category_count=len(screen.categories))
          reasons = await self._capture_crisis_event(user_id, session_id, screen, turn_id)
          if self._event_dispatcher is not None:
@@ -464,7 +588,7 @@ index 44f82e8..1d2ea86 100644
                  user_id, session_id, screen.level.value, tuple(sorted(screen.categories)), screen.detection_layer,
                  turn_id))
          return reasons
-@@ -893,7 +960,7 @@ class DiagnosisService(ServiceBase):
+@@ -893,7 +1000,7 @@ class DiagnosisService(ServiceBase):
          # Dispatch hypothesis generated events
          if self._event_dispatcher and result["hypotheses"]:
              for h in result["hypotheses"]:
@@ -473,7 +597,7 @@ index 44f82e8..1d2ea86 100644
                      user_id=user_id, session_id=session_id,
                      hypothesis_id=h.hypothesis_id, hypothesis_name=h.name,
                      confidence=h.confidence, dsm5_code=h.dsm5_code,
-@@ -1065,7 +1132,7 @@ class DiagnosisService(ServiceBase):
+@@ -1065,7 +1172,7 @@ class DiagnosisService(ServiceBase):
          its crisis is kept for it."""
          async with self._session_lock:
              session = self._active_sessions.get(session_id)
@@ -482,7 +606,7 @@ index 44f82e8..1d2ea86 100644
                  self._keep_unread_crisis(session_id, user_id, result.safety_flags)
                  return None
              if session is None:
-@@ -1120,11 +1187,14 @@ class DiagnosisService(ServiceBase):
+@@ -1120,11 +1227,14 @@ class DiagnosisService(ServiceBase):
                                 turn_id: UUID | None = None) -> ExtractionResult:
          """Extract symptoms without full assessment. The crisis screen and its page come first, as in ``assess``: at
          most one page, and a crisis message never reaches the LLM. The extraction ends at the limit of the turn;
@@ -498,13 +622,14 @@ index 44f82e8..1d2ea86 100644
          before, indicators = raised.screen, []
          extraction = None
          if self._symptom_extractor is not None:
-@@ -1179,16 +1249,20 @@ class DiagnosisService(ServiceBase):
+@@ -1179,16 +1289,21 @@ class DiagnosisService(ServiceBase):
  
      async def start_session(self, user_id: UUID, session_type: str, initial_context: dict[str, Any],
                              previous_session_id: UUID | None) -> SessionStartResult:
 -        """Start a new diagnosis session."""
 +        """Start a new diagnosis session. Raises ``DiagnosisSessionNotFound`` for an erased user, who gets none."""
          self._stats["sessions_started"] += 1
++        await self._is_known_erased(user_id)  # what is left of a user who was erased elsewhere is not counted
 +        session = SessionState(user_id=user_id)
          async with self._session_lock:
 -            session_number = self._user_session_counts.get(user_id, 0) + 1
@@ -522,7 +647,7 @@ index 44f82e8..1d2ea86 100644
          greeting = self._generate_greeting(session_number, previous_session_id is not None)
          logger.info("session_started", user_id=str(user_id), session_id=str(session.session_id))
          return SessionStartResult(session_id=session.session_id, session_number=session_number,
-@@ -1217,7 +1291,10 @@ class DiagnosisService(ServiceBase):
+@@ -1217,7 +1332,10 @@ class DiagnosisService(ServiceBase):
          A later end that is stored already, also by another worker, is never replaced by an older one. The later one has
          everything that the older one has: what only this process has (a turn that could not be stored, a crisis that
          was kept) goes to the store before the session is saved, so that every later read finds it. If the store does
@@ -534,7 +659,7 @@ index 44f82e8..1d2ea86 100644
          self._stats["sessions_ended"] += 1
          from ..infrastructure.redis_session_repository import SessionPersistConflict, has_unstored
          for _ in range(MAX_END_SAVES):
-@@ -1239,6 +1316,12 @@ class DiagnosisService(ServiceBase):
+@@ -1239,6 +1357,12 @@ class DiagnosisService(ServiceBase):
              except SessionEndSuperseded:
                  logger.warning("session_end_superseded", session_id=str(session_id))
                  continue  # the next read finds no session any more, or what came after the other end
@@ -547,7 +672,7 @@ index 44f82e8..1d2ea86 100644
              self._store_session_history(user_id, session)
              if await self._remove_ended(session):
                  break
-@@ -1248,7 +1331,7 @@ class DiagnosisService(ServiceBase):
+@@ -1248,7 +1372,7 @@ class DiagnosisService(ServiceBase):
              raise SessionPersistConflict(session_id)
          # Dispatch diagnosis recorded event (C-14), inside this process only
          if self._event_dispatcher and event is not None:
@@ -556,7 +681,7 @@ index 44f82e8..1d2ea86 100644
          logger.info("session_ended", user_id=str(user_id), session_id=str(session_id))
          return SessionEndResult(duration_minutes=int((ended_at - session.started_at).total_seconds() / 60),
                                 messages_exchanged=session.messages_total, final_differential=session.differential,
-@@ -1312,8 +1395,9 @@ class DiagnosisService(ServiceBase):
+@@ -1312,8 +1436,9 @@ class DiagnosisService(ServiceBase):
              with acting_as_user(session.user_id):
                  await self._repository.save_completed_session(
                      self._completed_session(session, summary, ended_at), record,
@@ -568,16 +693,21 @@ index 44f82e8..1d2ea86 100644
              raise
          except Exception as e:
              # Only the type is logged: the error's text may quote the session.
-@@ -1394,7 +1478,7 @@ class DiagnosisService(ServiceBase):
+@@ -1393,9 +1518,10 @@ class DiagnosisService(ServiceBase):
+ 
      async def get_history(self, user_id: UUID, limit: int, include_symptoms: bool, include_differentials: bool) -> HistoryResult:
          """Get user diagnosis history."""
-         in_memory = self._user_history.get(user_id, [])
+-        in_memory = self._user_history.get(user_id, [])
 -        if in_memory:
-+        if in_memory and not await self._is_known_erased(user_id):
-             return HistoryResult(sessions=in_memory[-limit:])
+-            return HistoryResult(sessions=in_memory[-limit:])
++        if user_id in self._user_history:
++            await self._is_known_erased(user_id)
++            if user_id in self._user_history:  # what was erased is forgotten now
++                return HistoryResult(sessions=self._user_history[user_id][-limit:])
          # Fall back to repository
          if self._repository:
-@@ -1459,48 +1543,24 @@ class DiagnosisService(ServiceBase):
+             try:
+@@ -1459,48 +1585,24 @@ class DiagnosisService(ServiceBase):
          logger.info("gdpr_erasure_completed", **report.to_dict())
  
      async def delete_user_data(self, user_id: UUID) -> None:
@@ -643,7 +773,7 @@ index 44f82e8..1d2ea86 100644
      async def get_status(self) -> dict[str, Any]:
          """Get service status."""
 diff --git a/services/diagnosis_service/src/events.py b/services/diagnosis_service/src/events.py
-index 92c1c3d..e14e58f 100644
+index 92c1c3d..c8ff32d 100644
 --- a/services/diagnosis_service/src/events.py
 +++ b/services/diagnosis_service/src/events.py
 @@ -3,6 +3,7 @@ Solace-AI Diagnosis Service - Domain Events.
@@ -674,13 +804,14 @@ index 92c1c3d..e14e58f 100644
          logger.debug("event_dispatched", event_type=event.event_type, event_id=str(event.event_id))
          handlers = self._handlers.get(event.event_type, []) + self._global_handlers
          for handler in handlers:
-@@ -289,6 +287,14 @@ class EventDispatcher:
+@@ -289,6 +287,15 @@ class EventDispatcher:
              filtered = list(self._event_log)
          return filtered[-limit:]
  
-+    def purge_user(self, user_id: UUID) -> int:
-+        """Drop the logged events of an erased user (GDPR): they name symptoms and hypotheses. Returns how many."""
-+        kept = [e for e in self._event_log if e.user_id != user_id]
++    def purge_user(self, user_id: UUID, before: datetime | None = None) -> int:
++        """Drop the logged events of an erased user (GDPR), all or those from ``before``: they name symptoms and
++        hypotheses. Returns how many."""
++        kept = [e for e in self._event_log if e.user_id != user_id or (before is not None and e.timestamp >= before)]
 +        purged = len(self._event_log) - len(kept)
 +        if purged:
 +            self._event_log = deque(kept, maxlen=self._event_log.maxlen)
@@ -753,7 +884,7 @@ index 3c93ff2..5401a39 100644
                  deleted_count += int(result.split()[-1])
  
 diff --git a/services/diagnosis_service/src/infrastructure/redis_session_repository.py b/services/diagnosis_service/src/infrastructure/redis_session_repository.py
-index 5c01688..359c4d3 100644
+index 5c01688..cf817a6 100644
 --- a/services/diagnosis_service/src/infrastructure/redis_session_repository.py
 +++ b/services/diagnosis_service/src/infrastructure/redis_session_repository.py
 @@ -17,7 +17,7 @@ therapy service's REV-16 store:
@@ -765,17 +896,26 @@ index 5c01688..359c4d3 100644
    * encryption at rest (MVP-252): with the IF-13 codec the stored value is the envelope
      ``{"user_id", "version", "write_id", "enc"}``. The session itself is in ``enc``, bound to its user. What stays
      readable is what the CAS and the deletions need. A strict environment has no store without the codec;
+@@ -33,7 +33,7 @@ import hashlib
+ import json
+ from collections.abc import Awaitable, Callable
+ from dataclasses import fields
+-from datetime import datetime, timezone
++from datetime import datetime, timedelta, timezone
+ from typing import Any, NamedTuple
+ from uuid import UUID, uuid4
+ 
 @@ -44,7 +44,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
  from solace_infrastructure.runtime import is_strict_environment
  from solace_security.phi_codec import PHICodec, PHIDecryptError
  
 -from ..domain.models import SessionState
-+from ..domain.erasure import ERASED_MARKER_TTL_SECONDS
++from ..domain.erasure import ERASED_MARKER_TTL_SECONDS, ERASURE_TIME_TTL_SECONDS, Erasure
 +from ..domain.models import SessionErased, SessionState
  from ..domain.service import DiagnosisService
  from ..domain.symptom_extractor import restate
  from ..schemas import DiagnosisPhase, DifferentialDTO, ReasoningStep, ReasoningStepResultDTO, SymptomDTO
-@@ -382,10 +383,15 @@ class DiagnosisSessionStore:
+@@ -382,10 +383,20 @@ class DiagnosisSessionStore:
          return f"{self._settings.key_prefix}session:{session_id}"
  
      def _ended_key(self, session_id: UUID) -> str:
@@ -792,10 +932,15 @@ index 5c01688..359c4d3 100644
 +    def _erased_key(user_id: UUID) -> str:
 +        """The marker of an erased user. It is no data of the user: it has neither their id nor the prefix of the store."""
 +        return f"solace:erasure-marker:diagnosis:{hashlib.sha256(str(user_id).encode()).hexdigest()}"
++
++    @staticmethod
++    def _erasure_time_key(user_id: UUID) -> str:
++        """When the user was erased. It outlives the marker, and it shows no more than the marker does."""
++        return f"solace:erasure-time:diagnosis:{hashlib.sha256(str(user_id).encode()).hexdigest()}"
  
      def _user_index_key(self, user_id: UUID) -> str:
          return f"{self._settings.key_prefix}user_sessions:{user_id}"
-@@ -426,20 +432,25 @@ class DiagnosisSessionStore:
+@@ -426,20 +437,25 @@ class DiagnosisSessionStore:
          on a concurrent-modification conflict. Until the commit ``session`` keeps the
          two that it had: another turn must not take the new ones for stored. Raises
          :class:`SessionPersistConflict` if there is no durable copy because a worker
@@ -820,11 +965,11 @@ index 5c01688..359c4d3 100644
 +                await pipe.watch(key, ended_key, erased_key)
 +                existing, erased = await pipe.mget(key, erased_key)
 +                if erased is not None:
-+                    raise SessionErased(session.session_id)
++                    raise SessionErased(session.session_id, await pipe.pttl(erased_key) / 1000)
                  if existing is None and (session.removed or await pipe.exists(ended_key)):
                      raise SessionPersistConflict(session.session_id)
                  committed = {} if existing is None else json.loads(existing)
-@@ -472,7 +483,8 @@ class DiagnosisSessionStore:
+@@ -472,7 +488,8 @@ class DiagnosisSessionStore:
          (:func:`merge_concurrent_turns`), rebase onto the committed version, and retry. A
          durable copy that is gone (expired, or lost by Redis) is created again, unless
          ``has_ended`` says that the session has ended: the mark of the end can be gone too. Raises
@@ -834,20 +979,27 @@ index 5c01688..359c4d3 100644
          held = session.version, session.write_id
          for _ in range(max_retries):
              try:
-@@ -506,6 +518,12 @@ class DiagnosisSessionStore:
+@@ -506,6 +523,19 @@ class DiagnosisSessionStore:
              return False
          return bool(await self._client.exists(self._ended_key(session_id)))
  
-+    async def is_erased(self, user_id: UUID) -> bool:
-+        """Whether a worker has erased the user lately, or is doing so."""
++    async def get_erasure(self, user_id: UUID) -> Erasure | None:
++        """The last erasure of the user by any worker, also one that is under way. None if there was none lately."""
 +        if not self._initialized or self._client is None:
-+            return False
-+        return bool(await self._client.exists(self._erased_key(user_id)))
++            return None
++        refused_for = max(await self._client.pttl(self._erased_key(user_id)), 0) / 1000
++        erased_at = await self._client.get(self._erasure_time_key(user_id))
++        if erased_at is None:  # the marker is set first
++            return Erasure(refused_for, datetime.now(timezone.utc)) if refused_for else None
++        # No session starts while the marker is there. Half of its time is far from every start on both sides, also when
++        # the clock of the worker that erased is not that of the worker with the session.
++        return Erasure(refused_for,
++                       datetime.fromisoformat(erased_at) + timedelta(seconds=ERASED_MARKER_TTL_SECONDS / 2))
 +
      async def delete_session(self, session_id: UUID, saved: SessionState | None = None) -> bool:
          """Evict a session (and its user-index entry) from the store.
  
-@@ -560,19 +578,23 @@ class DiagnosisSessionStore:
+@@ -560,19 +590,26 @@ class DiagnosisSessionStore:
          """GDPR right-to-erasure (REV-17): purge ALL of a user's live-session PHI.
  
          The live-session blobs hold special-category PHI (symptoms, differential,
@@ -855,7 +1007,8 @@ index 5c01688..359c4d3 100644
 -        index, deletes every referenced session blob, then deletes the index set and
 -        the per-user session counter. Fail-loud: an operational Redis error RAISES
 +        safety_flags), so a GDPR erasure MUST remove them. Sets the marker of the user first
-+        (``is_erased``), so that no worker stores a session after this has looked. Then reads
++        (``get_erasure``), so that no worker stores a session after this has looked, and the time of the erasure,
++        which stays for copies that outlive the marker. Then reads
 +        the user's session index, marks every session in it as ended and deletes its blob, the
 +        index set and the per-user session counter. Safe to repeat. Fail-loud: an operational Redis error RAISES
          (never a silent 0 that would let the orchestrator attest a complete erasure
@@ -865,6 +1018,8 @@ index 5c01688..359c4d3 100644
              raise RuntimeError("diagnosis session redis not initialized; cannot erase")
          uid = user_id if isinstance(user_id, UUID) else UUID(str(user_id))
 +        await self._client.set(self._erased_key(uid), "1", ex=ERASED_MARKER_TTL_SECONDS)
++        await self._client.set(self._erasure_time_key(uid), datetime.now(timezone.utc).isoformat(),
++                               ex=ERASURE_TIME_TTL_SECONDS)
          index_key = self._user_index_key(uid)
          session_ids = await self._client.smembers(index_key)
          deleted = 0
@@ -998,7 +1153,7 @@ index d16350c..0fffe5a 100644
          session_ids = self._user_sessions.pop(user_id, [])
          for sid in session_ids:
 diff --git a/services/diagnosis_service/tests/runtime_fakes.py b/services/diagnosis_service/tests/runtime_fakes.py
-index 225707e..2c9a9c6 100644
+index 225707e..6e63fb3 100644
 --- a/services/diagnosis_service/tests/runtime_fakes.py
 +++ b/services/diagnosis_service/tests/runtime_fakes.py
 @@ -7,7 +7,8 @@ from uuid import UUID
@@ -1028,7 +1183,7 @@ index 225707e..2c9a9c6 100644
      async def dispatch(self, event: Any) -> None:
          self.events.append(event)
  
-+    def purge_user(self, user_id: UUID) -> int:
++    def purge_user(self, user_id: UUID, before: Any = None) -> int:
 +        """Forgets nothing: a test asks what was dispatched."""
 +        return 0
 +
@@ -1110,15 +1265,16 @@ index 3d152ff..a2fc426 100644
  
 diff --git a/services/diagnosis_service/tests/test_mvp_029_erasure_marker.py b/services/diagnosis_service/tests/test_mvp_029_erasure_marker.py
 new file mode 100644
-index 0000000..35df65c
+index 0000000..edcb7d0
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_029_erasure_marker.py
-@@ -0,0 +1,472 @@
+@@ -0,0 +1,732 @@
 +"""MVP-121: the erasure marker in Redis. ``user.deleted`` reaches one worker; the marker stops the writes of all of them."""
 +from __future__ import annotations
 +
 +import asyncio
 +import random
++from datetime import datetime, timedelta, timezone
 +from hashlib import sha256
 +from uuid import uuid4
 +
@@ -1156,6 +1312,16 @@ index 0000000..35df65c
 +
 +def _marker(uid) -> str:
 +    return f"solace:erasure-marker:diagnosis:{sha256(str(uid).encode()).hexdigest()}"
++
++
++def _time(uid) -> str:
++    return f"solace:erasure-time:diagnosis:{sha256(str(uid).encode()).hexdigest()}"
++
++
++async def _refused(store, uid) -> bool:
++    """Whether the store has the marker of the user."""
++    erasure = await store.get_erasure(uid)
++    return erasure is not None and erasure.refused_for > 0
 +
 +
 +def _store(server) -> DiagnosisSessionStore:
@@ -1217,9 +1383,16 @@ index 0000000..35df65c
 +            svc._event_dispatcher.get_event_log()) == ({}, {}, {}, {}, {}, [])
 +
 +
++def _knows_nothing_of(svc, uid) -> bool:
++    return (uid not in {s.user_id for s in [*svc._active_sessions.values(), *svc._ending.values()]}
++            and uid not in svc._user_history and uid not in svc._user_session_counts
++            and not [key for key in svc._unread_crises if uid in key]
++            and not [e for e in svc._event_dispatcher.get_event_log(limit=1000) if e.user_id == uid])
++
++
 +async def _nothing_is_stored(svc, repo, uid) -> bool:
 +    keys = await svc._session_store._client.keys("*")
-+    return ([k for k in keys if not k.startswith(("solace:erasure-marker:", "solace:diagnosis:ended:"))] == []
++    return ([k for k in keys if not k.startswith(("solace:erasure-marker:", "solace:erasure-time:", "solace:diagnosis:ended:"))] == []
 +            and await repo.list_user_sessions(uid) == await repo.list_user_records(uid) == [])
 +
 +
@@ -1233,10 +1406,12 @@ index 0000000..35df65c
 +    for session in (live, ended):
 +        await store.save_session_cas_merge(session)
 +    await store.delete_session(ended.session_id, ended)  # leaves the mark of an end
-+    assert await store.is_erased(uid) is False
++    assert await store.get_erasure(uid) is None
 +    assert await store.delete_user_data(uid) == 1
-+    assert await store.is_erased(uid) is True and await store.is_erased(uuid4()) is False
++    assert 7190 <= (await store.get_erasure(uid)).refused_for <= 7200 and await store.get_erasure(uuid4()) is None
 +    assert 7190 <= await store._client.ttl(_marker(uid)) <= 7200
++    # The time stays longer: for as long as a worker may hold a copy that it has not used.
++    assert 30 * 86400 - 10 <= await store._client.ttl(_time(uid)) <= 30 * 86400
 +    for key in await store._client.keys("*"):  # nothing leads to the user or to a session of theirs
 +        for name in (uid, live.session_id, ended.session_id):
 +            assert str(name) not in key and str(name) not in str(await store._client.get(key))
@@ -1250,12 +1425,27 @@ index 0000000..35df65c
 +    delete, erased = store._client.delete, []
 +
 +    async def _delete(*keys):
-+        erased.append(await store.is_erased(session.user_id))
++        erased.append(await _refused(store, session.user_id))
 +        return await delete(*keys)
 +
 +    store._client.delete = _delete
 +    await store.delete_user_data(session.user_id)
 +    assert erased and all(erased)
++
++
++async def test_mvp_121_the_time_of_the_erasure_parts_the_sessions_before_it_from_those_after_the_marker(monkeypatch) -> None:
++    """The clocks of two workers differ. No session starts while the marker is there, so a difference does not matter."""
++    store, uid = _store(fakeredis.FakeServer()), uuid4()
++    began = datetime.now(timezone.utc)
++    await store.delete_user_data(uid)
++    before = (await store.get_erasure(uid)).before
++    assert timedelta(minutes=59) < before - began < timedelta(minutes=61)
++    await store._client.delete(_marker(uid))
++    assert await store.get_erasure(uid) == (0, before)
++    # Between the two writes of the erasure there is only the marker.
++    await store._client.delete(_time(uid))
++    await store._client.set(_marker(uid), "1", ex=7200)
++    assert await _refused(store, uid)
 +
 +
 +@pytest.mark.parametrize("stored", [True, False], ids=["stored", "new"])
@@ -1360,15 +1550,67 @@ index 0000000..35df65c
 +        await _assess(here, uid, sid, CALM)
 +
 +
-+async def _no_answer(*args):
++@pytest.mark.parametrize("found_by", ["screen", "extractor"])
++async def test_mvp_121_a_crisis_turn_keeps_its_reply_when_its_user_is_erased_meanwhile(found_by) -> None:
++    """The person gets the safety question once more. The turn leaves nothing."""
++    here, there, repo, publisher, uid, sid = await _workers()
++    save, extract = here._session_store.try_save_session, here._symptom_extractor.extract
++
++    async def _erase_first(session):
++        await there.delete_user_data(uid)
++        return await save(session)
++
++    async def _crisis(*args, **kwargs):
++        found = await extract(*args, **kwargs)
++        found.risk_level = CrisisLevel.HIGH
++        return found
++
++    here._session_store.try_save_session = _erase_first
++    if found_by == "extractor":
++        here._symptom_extractor.extract = _crisis
++    result = await _assess(here, uid, sid, CRISIS_TEXT if found_by == "screen" else CALM)
++    assert result.next_question == service_module.CRISIS_SAFETY_QUESTION and result.degraded == [NOT_STORED]
++    assert _holds_nothing(here) and await _nothing_is_stored(here, repo, uid) and len(publisher.events) == 1
++
++
++async def _no_answer(*args, **kwargs):
 +    raise redis.exceptions.ConnectionError("synthetic")
++
++
++@pytest.mark.parametrize("marker", ["there", "expired"])
++@pytest.mark.parametrize("message", [CALM, CRISIS_TEXT], ids=["ordinary", "crisis"])
++async def test_mvp_121_a_turn_that_could_not_read_its_session_does_not_keep_it_for_an_erased_user(message, marker) -> None:
++    """Such a turn writes nothing, so no write meets the marker."""
++    here, there, repo, publisher, uid, sid = await _workers()
++    await there.delete_user_data(uid)
++    if marker == "expired":
++        await here._session_store._client.delete(_marker(uid))
++    here._session_store.get_session = _no_answer
++    assert (await _assess(here, uid, sid, message)).degraded == ["session_store_unavailable", NOT_STORED]
++    assert here._active_sessions == here._unread_crises == {} and await _nothing_is_stored(here, repo, uid)
++    assert not [e for e in here._event_dispatcher.get_event_log() if e.event_type != "safety_flag_raised"]
++    assert len(publisher.events) == (message == CRISIS_TEXT)
++
++
++@pytest.mark.parametrize("message", [CALM, CRISIS_TEXT], ids=["ordinary", "crisis"])
++async def test_mvp_121_a_silent_store_does_not_make_the_turn_longer_than_its_limit(monkeypatch, message) -> None:
++    here, _, _, _, uid, sid = await _workers()
++
++    async def _silent(*args, **kwargs):
++        await asyncio.sleep(60)
++
++    here._session_store.get_session = here._session_store.get_erasure = _silent
++    here._symptom_extractor.extract = _silent
++    began = asyncio.get_running_loop().time()
++    assert (await _assess(here, uid, sid, message)).degraded[-1] == NOT_STORED
++    assert asyncio.get_running_loop().time() - began < service_module.TURN_LIMIT_SECONDS + 0.5
 +
 +
 +@pytest.mark.parametrize("message", [CALM, CRISIS_TEXT], ids=["ordinary", "crisis"])
 +async def test_mvp_121_the_worker_that_erased_refuses_the_user_also_without_the_store(message) -> None:
 +    here, _, _, publisher, uid, sid = await _workers()
 +    await here.delete_user_data(uid)
-+    here._session_store.get_session = here._session_store.is_erased = _no_answer
++    here._session_store.get_session = here._session_store.get_erasure = _no_answer
 +    with pytest.raises(DiagnosisSessionNotFound):
 +        await _assess(here, uid, sid, message)
 +    assert _holds_nothing(here) and len(publisher.events) == (message == CRISIS_TEXT)
@@ -1425,11 +1667,181 @@ index 0000000..35df65c
 +    here, there, repo, publisher, uid, sid = await _workers()
 +    await there.delete_user_data(uid)
 +    await asyncio.sleep(1.1)
-+    assert await here._session_store.is_erased(uid) is False and sid in here._active_sessions
++    assert await _refused(here._session_store, uid) is False and sid in here._active_sessions
 +    for message in (CRISIS_TEXT, CALM):
 +        with pytest.raises(DiagnosisSessionNotFound):
 +            await _assess(here, uid, sid, message)
 +    assert here._active_sessions == {} and await _nothing_is_stored(here, repo, uid) and len(publisher.events) == 1
++
++
++async def _meets_the_marker(here, there, uid, sid) -> None:
++    """``there`` erases the user, and another request finds the marker on ``here``."""
++    await there.delete_user_data(uid)
++    with pytest.raises(DiagnosisSessionNotFound):
++        await here.get_session_state(sid, uid)
++    assert _holds_nothing(here)
++
++
++async def test_mvp_121_a_turn_leaves_nothing_on_a_worker_that_has_met_the_marker_before_its_end() -> None:
++    here, there, repo, _, uid, sid = await _workers()
++    here._symptom_extractor.meanwhile = [lambda: _meets_the_marker(here, there, uid, sid)]
++    assert (await _assess(here, uid, sid, SYMPTOMS)).degraded == [NOT_STORED]
++    assert _holds_nothing(here) and await _nothing_is_stored(here, repo, uid)
++
++
++async def test_mvp_121_an_end_leaves_nothing_on_a_worker_that_has_met_the_marker_before_its_answer() -> None:
++    here, there, repo, _, uid, sid = await _workers()
++    save = repo.save_completed_session
++
++    async def _slow_answer(*args, **kwargs):
++        await save(*args, **kwargs)
++        await _meets_the_marker(here, there, uid, sid)
++
++    repo.save_completed_session = _slow_answer
++    with pytest.raises(DiagnosisSessionNotFound):
++        await here.end_session(uid, sid, True)
++    assert _holds_nothing(here) and await _nothing_is_stored(here, repo, uid)
++
++
++async def test_mvp_121_a_read_from_before_the_erasure_fills_no_worker_that_has_met_the_marker_since() -> None:
++    here, there, repo, _, uid, sid = await _workers()
++    await here._forget_user(uid)  # as on a worker that has not seen the session yet
++    ask = here._session_store.get_erasure
++
++    async def _slow_answer(user_id):
++        answer, here._session_store.get_erasure = await ask(user_id), ask
++        await there.delete_user_data(uid)
++        with pytest.raises(DiagnosisSessionNotFound):
++            await here.start_session(uid, "assessment", {}, None)
++        return answer
++
++    here._session_store.get_erasure = _slow_answer
++    with pytest.raises(DiagnosisSessionNotFound):
++        await here.get_session_state(sid, uid)
++    assert _holds_nothing(here)
++
++
++@pytest.mark.parametrize("met_by", ["read", "write", "end"])
++async def test_mvp_121_a_worker_that_met_the_marker_refuses_the_user_no_longer_than_the_marker_does(monkeypatch, met_by) -> None:
++    """The direct delete route leaves the account alive."""
++    monkeypatch.setattr(store_module, "ERASED_MARKER_TTL_SECONDS", 1)  # not the 2 h of this process itself
++    here, there, repo, _, uid, sid = await _workers()
++    save = here._session_store.try_save_session
++
++    async def _erase_first(session):
++        await there.delete_user_data(uid)
++        return await save(session)
++
++    if met_by == "read":
++        await there.delete_user_data(uid)
++    elif met_by == "write":
++        here._session_store.try_save_session = _erase_first
++    else:
++        repo.meanwhile = [lambda: there.delete_user_data(uid)]
++    if met_by == "write":
++        assert (await _assess(here, uid, sid, CALM)).degraded == [NOT_STORED]
++    else:
++        with pytest.raises(DiagnosisSessionNotFound):
++            await (here.end_session(uid, sid, True) if met_by == "end" else _assess(here, uid, sid, CALM))
++    here._session_store.try_save_session = save
++    assert here._erased_here(uid)
++    await asyncio.sleep(1.1)
++    start = await here.start_session(uid, "assessment", {}, None)
++    assert start.session_number == 1 and (await _assess(here, uid, start.session_id, CALM)).degraded == []
++
++
++async def test_mvp_121_an_answer_about_an_older_erasure_does_not_shorten_the_refusal() -> None:
++    svc, uid = _svc(None, fakeredis.FakeServer()), uuid4()
++    await svc.purge_user_caches(uid)
++    svc._refuse_user(uid, 0.05)
++    await asyncio.sleep(0.1)
++    assert svc._erased_here(uid)
++
++
++async def _unstored_session(svc, uid):
++    """A session with one turn that only the memory of ``svc`` has: the store took no write."""
++    save, svc._session_store.save_session_cas_merge = svc._session_store.save_session_cas_merge, _no_answer
++    sid = (await svc.start_session(uid, "assessment", {}, None)).session_id
++    assert (await _assess(svc, uid, sid)).degraded == [NOT_STORED]
++    svc._session_store.save_session_cas_merge = save
++    return sid
++
++
++@pytest.mark.parametrize("call", ["turn", "end", "state"])
++async def test_mvp_121_a_session_that_was_never_stored_does_not_outlive_the_marker(call) -> None:
++    """The erasure did not know of it, so it has no mark of its own. The time of the erasure tells."""
++    here, there, repo, publisher, uid, _ = await _workers()
++    sid = await _unstored_session(here, uid)
++    await there.delete_user_data(uid)
++    await here._session_store._client.delete(_marker(uid))
++    with pytest.raises(DiagnosisSessionNotFound):
++        await {"turn": lambda: _assess(here, uid, sid, CALM), "end": lambda: here.end_session(uid, sid, True),
++               "state": lambda: here.get_session_state(sid, uid)}[call]()
++    assert _holds_nothing(here) and await _nothing_is_stored(here, repo, uid) and publisher.events == []
++
++
++@pytest.mark.parametrize("call", ["history", "start", "extract"])
++async def test_mvp_121_no_copy_on_another_worker_outlives_the_marker(call) -> None:
++    here, there, repo, _, uid, sid = await _workers()
++    await here.end_session(uid, sid, True)
++    await _unstored_session(here, uid)
++    await there.delete_user_data(uid)
++    await here._session_store._client.delete(_marker(uid))
++    if call == "history":
++        assert (await here.get_history(uid, 10, True, True)).sessions == []
++    elif call == "extract":
++        await here.extract_symptoms(uid, sid, CALM, [], [])
++    else:  # the account is alive: it starts from nothing
++        start = await here.start_session(uid, "assessment", {}, None)
++        assert start.session_number == 1 and list(here._active_sessions) == [start.session_id]
++        await here._forget_user(uid)
++    assert _holds_nothing(here)
++
++
++async def test_mvp_121_a_stored_copy_from_before_the_erasure_that_redis_brings_back_is_not_used() -> None:
++    """After a restart from an older snapshot Redis can have the session again."""
++    here, there, _, _, uid, sid = await _workers()
++    redis_client, key = here._session_store._client, here._session_store._session_key(sid)
++    blob = await redis_client.get(key)
++    await there.delete_user_data(uid)
++    await redis_client.delete(_marker(uid), here._session_store._ended_key(sid))
++    await redis_client.set(key, blob)
++    for svc in (here, there):
++        with pytest.raises(DiagnosisSessionNotFound):
++            await svc.get_session_state(sid, uid)
++        assert _holds_nothing(svc)
++
++
++async def test_mvp_121_what_came_after_the_marker_stays_when_the_older_copies_go() -> None:
++    here, there, _, _, uid, sid = await _workers()
++    await here.end_session(uid, sid, True)
++    old = await _unstored_session(here, uid)
++    ask, here._session_store.get_erasure = here._session_store.get_erasure, _no_answer  # the older copies stay so far
++    await there.delete_user_data(uid)
++    await here._session_store._client.delete(_marker(uid))
++    # An hour is the least that lies between the erasure and a session after the marker.
++    erased = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
++    await here._session_store._client.set(_time(uid), erased, ex=1000)
++    past = datetime.now(timezone.utc) - timedelta(hours=4)
++    here._active_sessions[old].started_at = past
++    here._user_history[uid][0]["date"] = past.isoformat()
++    for event in here._event_dispatcher.get_event_log(limit=1000):
++        event.timestamp = past
++    ended = (await here.start_session(uid, "assessment", {}, None)).session_id
++    await _assess(here, uid, ended)
++    kept = [e.event_id for e in here._event_dispatcher.get_event_log(limit=1000) if e.timestamp != past]
++    live = (await here.start_session(uid, "assessment", {}, None)).session_id
++    unread, ending = SessionState(user_id=uid), SessionState(user_id=uid)  # of other requests that are under way
++    here._unread_crises[unread.session_id, uid], here._ending[ending.session_id] = unread, ending
++    here._session_store.get_erasure = ask
++    await here.end_session(uid, ended, True)
++    assert list(here._active_sessions) == [live] and here._user_session_counts == {uid: 3}
++    assert [e["session_id"] for e in (await here.get_history(uid, 10, True, True)).sessions] == [str(ended)]
++    assert [e["session_id"] for e in here._user_history[uid]] == [str(ended)]  # that was not the answer of the rows
++    assert list(here._unread_crises) == [(unread.session_id, uid)] and list(here._ending) == [ending.session_id]
++    assert not ending.removed
++    assert [e.event_id for e in here._event_dispatcher.get_event_log(limit=1000)][:len(kept)] == kept != []
++    assert (await _assess(here, uid, live, CALM)).degraded == []
 +
 +
 +# --- 3. an end that waits for its transaction -----------------------------------------------------------------
@@ -1479,7 +1891,7 @@ index 0000000..35df65c
 +    monkeypatch.setattr(service_module, "STORE_WAIT_SECONDS", 0.2)
 +    here, _, repo, publisher, uid, sid = await _workers()
 +    store = here._session_store
-+    ask = store.is_erased
++    ask = store.get_erasure
 +
 +    async def _broken(user_id):
 +        if fault == "hangs":
@@ -1487,7 +1899,7 @@ index 0000000..35df65c
 +        raise redis.exceptions.ConnectionError("synthetic")
 +
 +    async def _break() -> None:
-+        store.is_erased = _broken
++        store.get_erasure = _broken
 +
 +    repo.meanwhile = [_break]
 +    async with asyncio.timeout(10) as guard:
@@ -1495,7 +1907,7 @@ index 0000000..35df65c
 +            await here.end_session(uid, sid, True)
 +    assert not guard.expired()  # the end gives up by itself: the erasure waits for its transaction
 +    assert await repo.list_user_sessions(uid) == [] and publisher.events == [] and sid in here._active_sessions
-+    store.is_erased = ask
++    store.get_erasure = ask
 +    await here.end_session(uid, sid, True)
 +    assert len(await repo.list_user_sessions(uid)) == len(await repo.list_user_records(uid)) == 1
 +
@@ -1507,7 +1919,7 @@ index 0000000..35df65c
 +    async def _broken(user_id):
 +        raise redis.exceptions.ConnectionError(f"synthetic {user_id}")
 +
-+    here._session_store.is_erased = _broken
++    here._session_store.get_erasure = _broken
 +    with capture_logs() as logs:
 +        result = await here.extract_symptoms(uid, sid, CRISIS_TEXT, [], [])
 +        assert (await here.get_history(uid, 10, True, True)).sessions == []
@@ -1573,6 +1985,11 @@ index 0000000..35df65c
 +
 +    done = await asyncio.wait_for(asyncio.gather(*(_run(call) for call in calls), return_exceptions=True), 60)
 +    monkeypatch.undo()
++    for svc in (here, there):
++        await svc.finish_crisis_pages()
++        if svc._erased_here(uid):  # it has erased the user, or has met the marker: whatever ended later left nothing
++            assert _knows_nothing_of(svc, uid)
++    assert here._erased_here(uid)
 +    unexpected = [e for e in done if isinstance(e, BaseException)
 +                  and not isinstance(e, (DiagnosisSessionNotFound, store_module.SessionPersistConflict))]
 +    assert unexpected == []
@@ -1582,16 +1999,14 @@ index 0000000..35df65c
 +    for svc in (here, there):
 +        with pytest.raises(DiagnosisSessionNotFound):
 +            await svc.start_session(uid, "assessment", {}, None)
-+        assert uid not in {s.user_id for s in svc._active_sessions.values()} | set(svc._user_history)
-+        assert uid not in svc._user_session_counts
-+    assert not [e for e in here._event_dispatcher.get_event_log() if e.user_id == uid]  # the worker that erased
++        assert _knows_nothing_of(svc, uid)
 +    assert (await _assess(there, other, kept, CALM)).degraded == []
 diff --git a/services/diagnosis_service/tests/test_mvp_029_erasure_purges_process_state.py b/services/diagnosis_service/tests/test_mvp_029_erasure_purges_process_state.py
 new file mode 100644
-index 0000000..9aa271c
+index 0000000..1f4fd88
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_029_erasure_purges_process_state.py
-@@ -0,0 +1,362 @@
+@@ -0,0 +1,370 @@
 +"""MVP-121 / MVP-029 (diagnosis part): erasure removes the user's in-process copies, and the consumer is registered."""
 +from __future__ import annotations
 +
@@ -1839,20 +2254,28 @@ index 0000000..9aa271c
 +
 +
 +@pytest.mark.asyncio
++@pytest.mark.parametrize("session", ["unknown", "of-another-user"])
++@pytest.mark.parametrize("message", [SAD, CRISIS_TEXT], ids=["ordinary", "crisis"])
 +@pytest.mark.parametrize("path", ["session/start", "extract-symptoms", "assess", "session/end"])
-+async def test_mvp_029_the_routes_answer_404_for_an_erased_user(path) -> None:
-+    """A 500 would make the orchestrator send the message, and page, again."""
-+    svc, uid = await _svc(), uuid4()
++async def test_mvp_029_the_routes_answer_404_for_an_erased_user(path, message, session) -> None:
++    """A 500 would make the orchestrator send the message, and page, again. And an erased user learns nothing of the
++    session of somebody else."""
++    publisher = CapturingPublisher()
++    svc, uid, sid = await _svc(event_publisher=publisher.publish), uuid4(), uuid4()
++    if session == "of-another-user":
++        sid = (await svc.start_session(uuid4(), "assessment", {}, None)).session_id
 +    app = diagnosis_main.create_application()
 +    app.state.diagnosis_service = svc
 +    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
 +        user_id=str(uid), token_type=TokenType.ACCESS, roles=["user"])
-+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
++    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
++    async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
 +        deleted = await client.delete(f"/api/v1/diagnosis/user/{uid}")
 +        assert (deleted.status_code, deleted.content) == (204, b"")
 +        answer = await client.post(f"/api/v1/diagnosis/{path}", json={
-+            "user_id": str(uid), "session_id": str(uuid4()), "session_type": "assessment", "message": SAD})
++            "user_id": str(uid), "session_id": str(sid), "session_type": "assessment", "message": message})
 +    assert answer.status_code == 404 and "SESSION_NOT_FOUND" in answer.text and str(uid) not in answer.text
++    assert len(publisher.events) == (message == CRISIS_TEXT and path in ("extract-symptoms", "assess"))
 +
 +
 +# --- 4. the consumer ----------------------------------------------------------------------------------------
@@ -2007,7 +2430,7 @@ index 34de765..48921a0 100644
  
  
 diff --git a/services/diagnosis_service/tests/test_mvp_123_sticky_crisis_phase.py b/services/diagnosis_service/tests/test_mvp_123_sticky_crisis_phase.py
-index 9a525f4..0bb0105 100644
+index 9a525f4..8e2df02 100644
 --- a/services/diagnosis_service/tests/test_mvp_123_sticky_crisis_phase.py
 +++ b/services/diagnosis_service/tests/test_mvp_123_sticky_crisis_phase.py
 @@ -628,9 +628,15 @@ async def test_mvp_123_an_unread_crisis_of_another_user_neither_enters_the_sessi
@@ -2021,7 +2444,7 @@ index 9a525f4..0bb0105 100644
 -    await svc.delete_user_data(uid)  # without a repository the stored copy stays
 +    await svc.delete_user_data(uid)
 +    # The marks of the erasure have expired, and there is such a session again (WS-16.13).
-+    await store._client.delete(store._erased_key(uid), store._ended_key(sid))
++    await store._client.delete(store._erased_key(uid), store._erasure_time_key(uid), store._ended_key(sid))
 +    svc._erased_users.clear()
 +    stored.version, stored.write_id = 0, ""
 +    await two.save_session_cas_merge(stored)
@@ -2064,17 +2487,18 @@ index 4df38c4..b5d6401 100644
      assert await _nothing_left(here, sid) and await repo.get_session(sid) is None
      assert await repo.list_user_records(uid) == [] and here._user_history == {}
 diff --git a/services/diagnosis_service/tests/test_mvp_252_session_blob_encrypted.py b/services/diagnosis_service/tests/test_mvp_252_session_blob_encrypted.py
-index 91086fc..ad8c614 100644
+index 91086fc..aabc3a6 100644
 --- a/services/diagnosis_service/tests/test_mvp_252_session_blob_encrypted.py
 +++ b/services/diagnosis_service/tests/test_mvp_252_session_blob_encrypted.py
-@@ -211,7 +211,9 @@ async def test_mvp_252_the_end_and_the_erasure_find_the_encrypted_sessions(phi_c
+@@ -211,7 +211,10 @@ async def test_mvp_252_the_end_and_the_erasure_find_the_encrypted_sessions(phi_c
      await store.save_session_cas_merge(second)
      await store.delete_session(first.session_id)
      assert await client.smembers(f"solace:diagnosis:user_sessions:{first.user_id}") == {str(second.session_id)}
 -    assert await store.delete_user_data(first.user_id) == 1 and await client.keys("*") == []
 +    assert await store.delete_user_data(first.user_id) == 1
 +    # WS-16.13: the marks of the erasure and of its session, which name nobody and hold nothing
-+    assert set(await client.keys("*")) == {store._erased_key(first.user_id), store._ended_key(second.session_id)}
++    assert set(await client.keys("*")) == {store._erased_key(first.user_id), store._erasure_time_key(first.user_id),
++                                           store._ended_key(second.session_id)}
  
  
  # --- 2. the service on an encrypted store -------------------------------------------------------------------
@@ -2115,10 +2539,10 @@ index d4b7723..f34299c 100644
 -    reason: "MVP-357: WS-16.13 erases on user.deleted, verifies its user.erasure.completed and its store names in the diagnosis suite and removes the entry"
 diff --git a/tests/realinfra/diagnosis-service/test_mvp_029_diagnosis_erasure_all_stores.py b/tests/realinfra/diagnosis-service/test_mvp_029_diagnosis_erasure_all_stores.py
 new file mode 100644
-index 0000000..483fc50
+index 0000000..e96c5b2
 --- /dev/null
 +++ b/tests/realinfra/diagnosis-service/test_mvp_029_diagnosis_erasure_all_stores.py
-@@ -0,0 +1,273 @@
+@@ -0,0 +1,291 @@
 +"""MVP-029 / MVP-121 (diagnosis part) on the real Postgres and Redis: an erasure empties every store of one user, and an
 +end that is under way brings nothing back."""
 +from __future__ import annotations
@@ -2392,3 +2816,21 @@ index 0000000..483fc50
 +    assert first["stores"] == {"diagnosis_redis_session": 1, "diagnosis_postgres": 2, "event_tables": 1}
 +    assert set(second["stores"].values()) == {0} and await client.keys(f"*{gone}*") == []
 +    assert {s.user_id for s in svc._active_sessions.values()} == {other}
++
++
++async def test_mvp_121_a_real_redis_tells_the_other_worker_what_was_erased(client, phi_codec) -> None:
++    """It refuses the user for as long as the marker does, and knows a session from before the erasure later on too."""
++    erases = DiagnosisSessionStore(client=client, codec=phi_codec)
++    here, gone, old = _svc(None, client, phi_codec), uuid4(), SessionState(user_id=uuid4())
++    for user in (gone, old.user_id):
++        await erases.delete_user_data(user)
++    await client.delete(erases._erased_key(old.user_id))
++    here._active_sessions[old.session_id] = old  # it was never stored: no mark of its own
++    await client.pexpire(erases._erased_key(gone), 5000)
++    with pytest.raises(DiagnosisSessionNotFound):
++        await here.start_session(gone, "assessment", {}, None)
++    assert here._erased_here(gone) and 0 < (await erases.get_erasure(gone)).refused_for <= 5
++    with pytest.raises(DiagnosisSessionNotFound):
++        await here.get_session_state(old.session_id, old.user_id)
++    assert here._active_sessions == {} and not here._erased_here(old.user_id)
++    assert await client.keys("*session*") == []

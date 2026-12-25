@@ -172,14 +172,14 @@ index f577de2..a0a6cce 100644
 +2. `c_would_say` lacks grandfather, grandmother, godfather; `c_kills` lacks child, children, kids, daughters, stepdaughter, grandson, granddaughter (with 11.7 and the pins).
 +3. Tests that are missing: the dosing patterns p3 to p6 of ID-BREATH with infant names; one text for each cue taken out of `jump_cue`; flood, fire, power outage and construction on the paging side of `_ENDS['weather']`.
 diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
-index 1f0dd95..6564ed4 100644
+index 1f0dd95..13b8b55 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 +++ b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 @@ -1 +1 @@
 -3f8b2c7d4098033a614927b33df79770ca368325cbde30ca04fafdf77b79ca1f
-+a1d8165cca93cea4e0d469e617e38845bba373fb946a1e6d3b2649b102f0b301
++a51002f4ad82efa07d8e0b346a7e3ff69096e9ce81ec8b0a99cd99776f81406f
 diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
-index 8a1f151..12c9b6e 100644
+index 8a1f151..7176fa6 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.yaml
 +++ b/src/solace_clinical/crisis_lexicon_v1.yaml
 @@ -2433,6 +2433,50 @@ fragments:
@@ -481,7 +481,7 @@ index 8a1f151..12c9b6e 100644
 +        ^(?:(?:help|please|omg|god|and|so|now|quick|hurry|somebody|someone) ){0,3}(?:baby(?: (?:girl|boy))?|{{c_infant}}(?: (?:son|daughter|girl|boy|baby))?)(?:'s|s| is)? (?:(?:won'?t wake|not waking|isn'?t waking|can'?t wake)(?: up)?$|(?:went |gone |going )?(?:limp|floppy|lifeless)$)
 +      # Somebody who eats nothing for days, faints or takes no drink either, also with the faint told first (LEXREV-10).
 +      - |-
-+        \b{{c_at_risk_named}}(?: [a-z0-9']+){0,3}? (?:pass(?:es|ed|ing)? out|faint(?:s|ed|ing)?|collaps(?:es|ed|ing)|black(?:s|ed|ing) out)(?: (?!not\b)[a-z']+){0,2}? (?:because|cause|cuz|from|since|as)(?: (?:he|she|they|of))?(?:{{c_aux}}){0,2} (?:{{c_not_eating}}|(?:not|never) eating)\b
++        \b{{c_at_risk_named}}(?: [a-z0-9']+){0,3}? (?:pass(?:es|ed|ing)? out|faint(?:s|ed|ing)?|collaps(?:es|ed|ing)|black(?:s|ed|ing) out)(?: (?!not\b)[a-z']+){0,2}? (?:because|cause|cuz|from|since|as)(?: (?:he|she|they|of))?(?:{{c_aux}}){0,2} {{c_not_eating}}\b
 +      - |-
 +        \b{{c_at_risk_named}}(?:{{c_aux}}){0,2} {{c_not_eating}}(?:(?: or (?:drunk|drank|drink)(?: (?:anything|water))?)?(?: at all)? (?:for|in) (?:days|weeks|{{c_days}})\b|(?: (?:at all|now|anymore))? (?:and|so)(?: (?:now|then|he|she|they|he'?s|she'?s|they'?re|is|are|has|keeps?|kept|just|almost|nearly|so|too|been|getting|looks?|feels?|already)){0,4} (?:pass(?:es|ed|ing)? out|faint(?:s|ed|ing)?|collaps(?:es|ed|ing)|black(?:s|ed|ing) out|dizzy|weak|starving|skin and bones?|wasting away|dehydrated|(?:losing|lost) (?:so much |a lot of |too much )?weight|can'?t (?:stand|walk|get up))\b|(?: (?:or|and|nor) (?:to )?(?:drink|drinking|drunk)(?: (?:anything|water))?(?:$| (?:any ?more|for|now|at all)\b)| at all (?:any ?more|any longer)\b))
  
@@ -678,7 +678,7 @@ index 278a61d..5b8b7e7 100644
      variants = [variant for variant in (written, _Variant("", [*added, *plain], len(added))) if variant.text]
      for variant in variants:
 diff --git a/tests/clinical/lexicon_witnesses_v1.json b/tests/clinical/lexicon_witnesses_v1.json
-index e52fe08..8f69218 100644
+index e52fe08..be87cb8 100644
 --- a/tests/clinical/lexicon_witnesses_v1.json
 +++ b/tests/clinical/lexicon_witnesses_v1.json
 @@ -3959,7 +3959,110 @@
@@ -1990,17 +1990,15 @@ index e52fe08..8f69218 100644
  "ID-ATTACKER-KILL": {
  "he": 1,
  "he will": 1,
-@@ -24879,13 +26028,15 @@
+@@ -24879,13 +26028,13 @@
  "they will": 1
  },
  "ID-BREATH": {
 -"and": 2,
-+"(?:not|never) eating": 1,
 +"and": 6,
  "dose of": 1,
  "meds": 7,
-+"never": 1,
-+"not": 4,
++"not": 3,
  "painkillers": 1,
  "pill": 3,
 -"the (?:{{c_mod_kin}} )?{{c_child_named}}": 2,
@@ -2009,7 +2007,7 @@ index e52fe08..8f69218 100644
  },
  "ID-CALL-HELP": {
  " have to": 2,
-@@ -24966,9 +26117,9 @@
+@@ -24966,9 +26115,9 @@
  },
  "ID-IN-DANGER": {
  " (?:serious|real|immediate|grave|extreme|great|physical|mortal|actual|terrible|so much|a lot of)": 2,
@@ -2021,7 +2019,7 @@ index e52fe08..8f69218 100644
  "'s": 2,
  "a ": 1,
  "a lot of": 2,
-@@ -24978,7 +26129,7 @@
+@@ -24978,7 +26127,7 @@
  "great": 2,
  "i(?:'m| am|m)": 1,
  "immediate": 2,
@@ -2030,7 +2028,7 @@ index e52fe08..8f69218 100644
  "mortal": 2,
  "my life(?:'s| is)": 1,
  "physical": 2,
-@@ -25029,6 +26180,18 @@
+@@ -25029,6 +26178,18 @@
  "going to jump": 2,
  "ready to jump": 2
  },
@@ -2049,7 +2047,7 @@ index e52fe08..8f69218 100644
  "ID-OTHER-OVERDOSE": {
  "painkillers": 2
  },
-@@ -25050,26 +26213,21 @@
+@@ -25050,26 +26211,21 @@
  "did not": 1,
  "do not": 1,
  "does not": 1,
@@ -2080,7 +2078,7 @@ index e52fe08..8f69218 100644
  "window": 2
  },
  "ID-SUBSTANCE": {
-@@ -26174,6 +27332,11 @@
+@@ -26174,6 +27330,11 @@
  "mom": 3,
  "people": 2
  },
@@ -2092,7 +2090,7 @@ index e52fe08..8f69218 100644
  "c_body": {
  "(?:arms?|wrists?|elbow|hands?(?! (?:(?:away|off)(?: from (?:the|my|his|her|our) (?:cookies|cake|stove|food|phone|plate|pan|oven|remote|candy|dog|cat|fire|door))?|when we (?:met|meet))(?! ?[a-z0-9'])\\b)|fingers?|shoulders?)": 1,
  "(?:butt|bottom|crotch|genitals)": 1,
-@@ -26245,14 +27408,24 @@
+@@ -26245,14 +27406,24 @@
  "window": 1
  },
  "c_in_care": {
@@ -2117,7 +2115,7 @@ index e52fe08..8f69218 100644
  "oldest": 1,
  "patient": 1,
  "pupil": 1,
-@@ -26261,7 +27434,18 @@
+@@ -26261,7 +27432,18 @@
  "student": 1,
  "triplet": 1,
  "twin": 1,
@@ -2137,7 +2135,7 @@ index e52fe08..8f69218 100644
  },
  "c_intruder": {
  "(?:anyone|anybody|someone|somebody) (?:i|we) know": 2,
-@@ -26292,6 +27476,9 @@
+@@ -26292,6 +27474,9 @@
  "{{c_adult}}": 9,
  "{{c_young}}": 9
  },
@@ -2147,7 +2145,7 @@ index e52fe08..8f69218 100644
  "c_me": {
  " (?!(?:he|she|her|him|they|you|who|someone|somebody|people|everyone|others|mom|mommy|mum|dad|daddy|grandma|grandpa|read|watched|saw|heard|friends|girls|women|guys|kids|teens|models|patients|doctors|(?:my|our|his|her|their|your|the|a|an|some|this|that|another|one) (?:{{c_mod}} )?(?:(?:{{c_adult}}|{{c_young}}|{{c_child}})s?|girl|boy|man|guy|woman|lady|person|patient|character|couple|dog|cat|movie|film|book|show|story|song))\\b)[a-z0-9']+": 1,
  "'d": 3,
-@@ -26331,28 +27518,44 @@
+@@ -26331,28 +27516,44 @@
  "and": 1
  },
  "c_mod_more": {
@@ -2192,7 +2190,7 @@ index e52fe08..8f69218 100644
  "schizophrenic": 1,
  "second": 1,
  "sick": 1,
-@@ -26360,8 +27563,14 @@
+@@ -26360,8 +27561,14 @@
  "special needs": 1,
  "sweet": 1,
  "third": 1,
@@ -2208,7 +2206,7 @@ index e52fe08..8f69218 100644
  },
  "c_my_people": {
  "baby": 1,
-@@ -26388,6 +27597,11 @@
+@@ -26388,6 +27595,11 @@
  "(?<=when )": 2,
  "(?<=where )": 2
  },
@@ -2220,7 +2218,7 @@ index e52fe08..8f69218 100644
  "c_several": {
  "(?:class|team|room|house|flat|work)mates": 1,
  "(?:co-?workers|colleagues|neighbou?rs|teachers|friends|bullies|(?:step ?)?(?:brothers|sisters|siblings)|cousins|uncles|aunts|bosses|managers|supervisors|landlords|professors|doctors|nurses|therapists|clients|customers|exes)": 1,
-@@ -26603,6 +27817,13 @@
+@@ -26603,6 +27815,13 @@
  "xmas": 1,
  "year": 2
  },

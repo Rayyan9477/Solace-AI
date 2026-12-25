@@ -816,10 +816,10 @@ index 0000000..638a738
 +`X-RateLimit-Remaining` and `X-RateLimit-Reset`; a `429` of the limiter has `Retry-After`.
 diff --git a/docs/mvp/exec-state/reports/WS-11.15-report.md b/docs/mvp/exec-state/reports/WS-11.15-report.md
 new file mode 100644
-index 0000000..ae4920d
+index 0000000..619afdb
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-11.15-report.md
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,206 @@
 +# WS-11.15: API-HANDOFF and the client contract match the code (MVP-072)
 +
 +Base tree `47161b129f2592b944024607e46e86c0f91874f2`. No git writes, no service code changed.
@@ -999,6 +999,33 @@ index 0000000..ae4920d
 +
 +- The whole orchestrator suite was not run again: only this test file and the document changed.
 +- The 65 seconds rest on uvicorn's default pings (20 + 20 seconds). Nothing was run behind Caddy.
++
++## Fix round 3
++
++Base tree `4ffaec789644691cbdc6730017cf629c577baa01`. Both findings are closed. No service code changed, no git writes.
++
++| Finding | What changed |
++|---|---|
++| CRITICAL-1 | The last row of the waiting times now holds every other end of a socket: lost, closed by the app, or closed by the server with another code (such as `1009`, `1011` or `1012`), 65 seconds after the end. It stands after the row with the four codes. The sentence about `1000` and the row of an open socket both name "the last row" now; with the new order "the next row" would have meant "Once" |
++| CRITICAL-2 | The `404` row of "Errors" says: a new thread, with a `thread_id` from `POST /sessions`, only if the user wants. The `404` row of the history names `POST /sessions` too |
++
++Tests: a new one says that each close code of the table, and `1012`, is in exactly one of the two rows. The order of the
++rows is pinned. The test about naming a thread has the two `404` rows, and refuses a text that says "send" or "leave"
++"without `thread_id`".
++
++- RED (new tests on the old document): `4 failed, 25 passed`. In the test about naming a thread the history row failed
++  first; the old text of the "Errors" row was put back alone afterwards and failed too.
++- GREEN: `29 passed`. Mutants of the document: 9 of 9 killed.
++- Regression: `tests/contracts` 134 passed, 3 xfailed; `test_mvp_352_deploy_runbook.py` 68 passed, 2 skipped;
++  `test_mvp_072_ws_protocol.py` 257 passed; ruff clean.
++
++### Not verified
++
++- That a turn outlives a close with `1009` or `1012` is the evidence of the review (real router under uvicorn); it was not
++  run again here.
++- What an app sees from Caddy when the service restarts during a `/chat` request (for example a `502`) was not run, and
++  the document does not name it.
++- The whole orchestrator suite was not run again: only this test file and the document changed.
 diff --git a/services/orchestrator_service/tests/test_mvp_072_client_contract.py b/services/orchestrator_service/tests/test_mvp_072_client_contract.py
 new file mode 100644
 index 0000000..ca0b495

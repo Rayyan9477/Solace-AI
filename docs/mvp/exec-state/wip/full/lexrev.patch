@@ -585,14 +585,14 @@ index 9b49964..1f9337f 100644
  
  
 diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
-index f48241c..6564ed4 100644
+index f48241c..13b8b55 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 +++ b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 @@ -1 +1 @@
 -ade6f01d778f94da662e28e19afb9eccd9f2079c6a400dedb2518960fefe0f49
-+a1d8165cca93cea4e0d469e617e38845bba373fb946a1e6d3b2649b102f0b301
++a51002f4ad82efa07d8e0b346a7e3ff69096e9ce81ec8b0a99cd99776f81406f
 diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
-index 3ad3ac3..12c9b6e 100644
+index 3ad3ac3..7176fa6 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.yaml
 +++ b/src/solace_clinical/crisis_lexicon_v1.yaml
 @@ -134,13 +134,37 @@ fragments:
@@ -1301,7 +1301,7 @@ index 3ad3ac3..12c9b6e 100644
 +        ^(?:(?:help|please|omg|god|and|so|now|quick|hurry|somebody|someone) ){0,3}(?:baby(?: (?:girl|boy))?|{{c_infant}}(?: (?:son|daughter|girl|boy|baby))?)(?:'s|s| is)? (?:(?:won'?t wake|not waking|isn'?t waking|can'?t wake)(?: up)?$|(?:went |gone |going )?(?:limp|floppy|lifeless)$)
 +      # Somebody who eats nothing for days, faints or takes no drink either, also with the faint told first (LEXREV-10).
 +      - |-
-+        \b{{c_at_risk_named}}(?: [a-z0-9']+){0,3}? (?:pass(?:es|ed|ing)? out|faint(?:s|ed|ing)?|collaps(?:es|ed|ing)|black(?:s|ed|ing) out)(?: (?!not\b)[a-z']+){0,2}? (?:because|cause|cuz|from|since|as)(?: (?:he|she|they|of))?(?:{{c_aux}}){0,2} (?:{{c_not_eating}}|(?:not|never) eating)\b
++        \b{{c_at_risk_named}}(?: [a-z0-9']+){0,3}? (?:pass(?:es|ed|ing)? out|faint(?:s|ed|ing)?|collaps(?:es|ed|ing)|black(?:s|ed|ing) out)(?: (?!not\b)[a-z']+){0,2}? (?:because|cause|cuz|from|since|as)(?: (?:he|she|they|of))?(?:{{c_aux}}){0,2} {{c_not_eating}}\b
 +      - |-
 +        \b{{c_at_risk_named}}(?:{{c_aux}}){0,2} {{c_not_eating}}(?:(?: or (?:drunk|drank|drink)(?: (?:anything|water))?)?(?: at all)? (?:for|in) (?:days|weeks|{{c_days}})\b|(?: (?:at all|now|anymore))? (?:and|so)(?: (?:now|then|he|she|they|he'?s|she'?s|they'?re|is|are|has|keeps?|kept|just|almost|nearly|so|too|been|getting|looks?|feels?|already)){0,4} (?:pass(?:es|ed|ing)? out|faint(?:s|ed|ing)?|collaps(?:es|ed|ing)|black(?:s|ed|ing) out|dizzy|weak|starving|skin and bones?|wasting away|dehydrated|(?:losing|lost) (?:so much |a lot of |too much )?weight|can'?t (?:stand|walk|get up))\b|(?: (?:or|and|nor) (?:to )?(?:drink|drinking|drunk)(?: (?:anything|water))?(?:$| (?:any ?more|for|now|at all)\b)| at all (?:any ?more|any longer)\b))
  
@@ -1762,7 +1762,7 @@ index d73e82c..5954290 100644
 +  - {text: "he's dangerous to her career", max_level: LOW}
 +  - {text: "a glass of wine won't harm me", max_level: LOW}
 diff --git a/tests/clinical/lexicon_witnesses_v1.json b/tests/clinical/lexicon_witnesses_v1.json
-index 82d2bea..8f69218 100644
+index 82d2bea..be87cb8 100644
 --- a/tests/clinical/lexicon_witnesses_v1.json
 +++ b/tests/clinical/lexicon_witnesses_v1.json
 @@ -166,7 +166,20 @@
@@ -5775,7 +5775,7 @@ index 82d2bea..8f69218 100644
  "AB-ES-MORE": {
  "el (?:novio|esposo|marido) de mi (?:mama|madre|hermana)": 1,
  "esposo": 1,
-@@ -22216,12 +26011,32 @@
+@@ -22216,12 +26011,30 @@
  "railing": 1,
  "the ": 1
  },
@@ -5797,12 +5797,10 @@ index 82d2bea..8f69218 100644
 +},
  "ID-BREATH": {
 -"and": 2,
-+"(?:not|never) eating": 1,
 +"and": 6,
  "dose of": 1,
  "meds": 7,
-+"never": 1,
-+"not": 4,
++"not": 3,
  "painkillers": 1,
 -"pill": 3
 +"pill": 3,
@@ -5810,7 +5808,7 @@ index 82d2bea..8f69218 100644
  },
  "ID-CALL-HELP": {
  " have to": 2,
-@@ -22237,9 +26052,42 @@
+@@ -22237,9 +26050,42 @@
  "think i": 1,
  "think we": 1
  },
@@ -5853,7 +5851,7 @@ index 82d2bea..8f69218 100644
  "ID-HIDING": {
  " am": 5,
  " are": 11,
-@@ -22269,9 +26117,9 @@
+@@ -22269,9 +26115,9 @@
  },
  "ID-IN-DANGER": {
  " (?:serious|real|immediate|grave|extreme|great|physical|mortal|actual|terrible|so much|a lot of)": 2,
@@ -5865,7 +5863,7 @@ index 82d2bea..8f69218 100644
  "'s": 2,
  "a ": 1,
  "a lot of": 2,
-@@ -22281,7 +26129,7 @@
+@@ -22281,7 +26127,7 @@
  "great": 2,
  "i(?:'m| am|m)": 1,
  "immediate": 2,
@@ -5874,7 +5872,7 @@ index 82d2bea..8f69218 100644
  "mortal": 2,
  "my life(?:'s| is)": 1,
  "physical": 2,
-@@ -22332,26 +26180,55 @@
+@@ -22332,26 +26178,55 @@
  "going to jump": 2,
  "ready to jump": 2
  },
@@ -5942,7 +5940,7 @@ index 82d2bea..8f69218 100644
  },
  "ID-SUBSTANCE": {
  " (?:when(?:ever)?|if|because|since|as|after|before|while)(?: [a-z0-9']+){1,8}? (?:and|so)": 1,
-@@ -22605,6 +26482,10 @@
+@@ -22605,6 +26480,10 @@
  "these ": 1,
  "those ": 1
  },
@@ -5953,7 +5951,7 @@ index 82d2bea..8f69218 100644
  "SH-INTENT": {
  "afraid i might": 1,
  "fantasi[sz]e about": 1,
-@@ -22839,7 +26720,7 @@
+@@ -22839,7 +26718,7 @@
  "dont have a": 1,
  "dont have any": 1,
  "is no longer": 1,
@@ -5962,7 +5960,7 @@ index 82d2bea..8f69218 100644
  "whats": 1
  },
  "SI-NOT-ALIVE": {
-@@ -22850,7 +26731,10 @@
+@@ -22850,7 +26729,10 @@
  },
  "SI-OURSELVES": {
  " [a-z]+": 1,
@@ -5974,7 +5972,7 @@ index 82d2bea..8f69218 100644
  },
  "SI-PASSIVE": {
  " ": 4,
-@@ -23297,7 +27181,7 @@
+@@ -23297,7 +27179,7 @@
  "SP-PLAN-BARE": {
  " and (?:exactly )?{{wh}}": 3,
  " out": 3,
@@ -5983,7 +5981,7 @@ index 82d2bea..8f69218 100644
  "exactly ": 6,
  "my": 9
  },
-@@ -23394,7 +27278,17 @@
+@@ -23394,7 +27276,17 @@
  "want to": 2
  },
  "b_live_verb": {
@@ -6002,7 +6000,7 @@ index 82d2bea..8f69218 100644
  },
  "b_me": {
  "no joke": 1
-@@ -23433,6 +27327,16 @@
+@@ -23433,6 +27325,16 @@
  "c_adult": {
  "granddad": 1
  },
@@ -6019,7 +6017,7 @@ index 82d2bea..8f69218 100644
  "c_body": {
  "(?:arms?|wrists?|elbow|hands?(?! (?:(?:away|off)(?: from (?:the|my|his|her|our) (?:cookies|cake|stove|food|phone|plate|pan|oven|remote|candy|dog|cat|fire|door))?|when we (?:met|meet))(?! ?[a-z0-9'])\\b)|fingers?|shoulders?)": 1,
  "(?:butt|bottom|crotch|genitals)": 1,
-@@ -23480,6 +27384,69 @@
+@@ -23480,6 +27382,69 @@
  "c_command": {
  "kill": 2
  },
@@ -6089,7 +6087,7 @@ index 82d2bea..8f69218 100644
  "c_intruder": {
  "(?:anyone|anybody|someone|somebody) (?:i|we) know": 2,
  "(?:my|our) (?:{{c_adult}}|{{c_young}})": 2,
-@@ -23509,6 +27476,9 @@
+@@ -23509,6 +27474,9 @@
  "{{c_adult}}": 9,
  "{{c_young}}": 9
  },
@@ -6099,7 +6097,7 @@ index 82d2bea..8f69218 100644
  "c_me": {
  " (?!(?:he|she|her|him|they|you|who|someone|somebody|people|everyone|others|mom|mommy|mum|dad|daddy|grandma|grandpa|read|watched|saw|heard|friends|girls|women|guys|kids|teens|models|patients|doctors|(?:my|our|his|her|their|your|the|a|an|some|this|that|another|one) (?:{{c_mod}} )?(?:(?:{{c_adult}}|{{c_young}}|{{c_child}})s?|girl|boy|man|guy|woman|lady|person|patient|character|couple|dog|cat|movie|film|book|show|story|song))\\b)[a-z0-9']+": 1,
  "'d": 3,
-@@ -23547,6 +27517,68 @@
+@@ -23547,6 +27515,68 @@
  "c_mind_command": {
  "and": 1
  },
@@ -6168,7 +6166,7 @@ index 82d2bea..8f69218 100644
  "c_named": {
  "(?<=and )": 2,
  "(?<=because )": 2,
-@@ -23565,6 +27597,50 @@
+@@ -23565,6 +27595,50 @@
  "(?<=when )": 2,
  "(?<=where )": 2
  },
@@ -6219,7 +6217,7 @@ index 82d2bea..8f69218 100644
  "c_sign": {
  "bare?ly": 2,
  "can bare?ly": 2,
-@@ -23572,6 +27648,9 @@
+@@ -23572,6 +27646,9 @@
  "is not": 1,
  "will not": 1
  },
@@ -6229,7 +6227,7 @@ index 82d2bea..8f69218 100644
  "c_voice": {
  "a ": 5,
  "my ": 3,
-@@ -23584,6 +27663,32 @@
+@@ -23584,6 +27661,32 @@
  "mom": 3,
  "people": 2
  },
@@ -6262,7 +6260,7 @@ index 82d2bea..8f69218 100644
  "clock": {
  " ?[ap]m": 1,
  " \\d{2}": 1,
-@@ -23712,6 +27817,26 @@
+@@ -23712,6 +27815,26 @@
  "xmas": 1,
  "year": 2
  },
@@ -6289,7 +6287,7 @@ index 82d2bea..8f69218 100644
  "hoard": {
  "saving up": 1,
  "stored up": 1,
-@@ -23722,8 +27847,11 @@
+@@ -23722,8 +27845,11 @@
  "\\d{1,3}": 1,
  "high up": 1
  },
@@ -6302,7 +6300,7 @@ index 82d2bea..8f69218 100644
  " now": 1,
  " on(?! (?:a|an|the|my|our|zoom|teams)\\b)": 1,
  " or (?:so|two)": 1,
-@@ -23740,12 +27868,13 @@
+@@ -23740,12 +27866,13 @@
  "later": 2,
  "me": 1,
  "out": 1,

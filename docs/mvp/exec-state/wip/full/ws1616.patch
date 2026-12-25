@@ -9044,13 +9044,132 @@ index c1f5979..96c95b0 100644
          else:
              logger.info("user_data_deleted", user_id=str(user_id))
 diff --git a/services/diagnosis_service/src/domain/symptom_extractor.py b/services/diagnosis_service/src/domain/symptom_extractor.py
-index 0c82288..32837ec 100644
+index 0c82288..9c82835 100644
 --- a/services/diagnosis_service/src/domain/symptom_extractor.py
 +++ b/services/diagnosis_service/src/domain/symptom_extractor.py
-@@ -68,6 +68,24 @@ _ONSET_TIME = (
+@@ -6,6 +6,7 @@ from __future__ import annotations
+ import json
+ import re
+ import time
++from bisect import bisect_left, bisect_right
+ from dataclasses import dataclass, field
+ from decimal import Decimal
+ from typing import TYPE_CHECKING, Any
+@@ -41,6 +42,7 @@ SYMPTOM_EXTRACTION_PROMPT = (
+ 
+ _SYMPTOM_TYPE_MAP = {v.value: v for v in SymptomType}
+ _SEVERITY_MAP = {v.value: v for v in SeverityLevel}
++_SEVERITY_ORDER = list(SeverityLevel)  # ascending
+ 
+ # The LLM must name a symptom with a short snake_case identifier. A name in any other form may quote the message.
+ _SYMPTOM_NAME = re.compile(r"[a-z]+(?:_[a-z]+){0,3}")
+@@ -67,6 +69,125 @@ _ONSET_TIME = (
+     rf"|{_COUNT}\s+(?:hour|day|week|month|year)s?\s+ago)"
  )
  
- 
++# Where a clause ends (MVP-129). A modifier and a negation act in their own clause only.
++_CLAUSE_END = re.compile(r"[.;,!?\n]|\bbut\b")
++# How much text around a match is read for a negation, in characters. It bounds the work on a long message.
++_NEAR = 200
++
++
++def _denial(negations: str, *more: str, words: int = 2) -> re.Pattern[str]:
++    """The end of a text before a denied word: a negation, and up to ``words`` words between the two. Their list is
++    closed: any other word may begin a new thought ("not ok i'm depressed", "not sleeping and exhausted"), and in doubt
++    the symptom counts. "never so sad" and "never that sad" compare, so "never" does not have these words."""
++    listed = ("an?", "any", "very", "really", "extremely", "severely", "at", "all", "ever", "feel", "feeling", "felt",
++              "be", "been", "being", "get", "getting", "have", "having", "had", r"suffer(?:ing)?\s+from",
++              r"struggl(?:e|ing)\s+with", r"experienc(?:e|ing)", *more)
++    gap, compared = (rf"(?:(?:{'|'.join(found)})\s+){{0,{words}}}"
++                     for found in (listed, (*listed, "so", "too", "that")))
++    return re.compile(rf"\b(?:(?:{negations})\s+{compared}|(?P<never>never|ha(?:ve|s|d)n't)\s+{gap}"
++                      rf"|no\s+longer\s+{gap}|(?P<no>no)\s+(?:more\s+)?)$")
++
++
++_DENIAL = _denial("not|don't|isn't|aren't")
++# Purging has a SEVERE base. So its plain denials are read in full, with the verbs that people use for laxatives.
++_PURGING_VERBS = (r"us(?:e|ed|ing)", r"tak(?:e|en|ing)", "took", r"abus(?:e|ed|ing)", r"need(?:ed)?", "on", "tried")
++_PURGING_DENIAL = _denial("not|don't|isn't|aren't|didn't|doesn't|wasn't|won't|wouldn't", *_PURGING_VERBS, "even", "or",
++                          r"(?:diet\s+)?(?:pills|drugs)\s+or", words=4)
++# "no purging today", "not purged in three days": the denial of a short time says that there are other times.
++_TIME = r"(?:second|minute|hour|day|night|morning|evening|week|month|year|moment|time)s?"
++_FOR_NOW = re.compile(rf"\s+(?:today|tonight|yesterday|yet|since|lately|recently"
++                      rf"|(?:in|for|this|last)\s+(?:[\w']+\s+){{0,3}}{_TIME})\b")
++_WOULD = re.compile(r"\b(?:would|will)\s+$")  # "i would never take laxatives" is a plain denial
++# What denies a modifier. "can't" and "won't" are missing: "can't feel really well" is no comfort.
++_DENIED_MODIFIER = _denial(r"not|(?!(?:ca|wo|could|would|should|ha(?:ve|s|d))n't)[a-z]+n't")
++_NO_MODIFIER = re.compile(r"\b(?:not\s+just|than)\s+$")
++# "don't eat very much", "can't sleep very well": the modifier belongs to the other verb.
++_OTHER_VERB = re.compile(r"\b(?:not|never|cannot|[a-z]+n't)\s+(?:(?!(?:i|and|or|so|this|that|stop)\b)[\w']+\s+){1,3}$")
++_AMOUNT = re.compile(r"\s+(?:much(?!\s+(?:longer|more)\b)|well|often|long|far|good)\b")
++
++# "no" denies a noun only: before an adjective it is an answer ("no sad all day").
++_ADJECTIVE = re.compile(r"(?:sad|down|empty|alone|tense|angry|guilty|scared|\w+(?:ed|less|ous|able|ive|ful))$")
++
++# What stands before a negation and takes the denial back. Any other start leaves it a plain denial.
++_I = (r"(?:i|we|you)(?:'[a-z]+)?\s+(?:(?:am|was|were|have|had|do|did|feel|be|been|really|actually|just|truly|still|ever"
++      r"|myself)\s+){0,2}")
++# "don't worry i'm not sad" and "never mind i'm not sad" are plain denials.
++_NOT = (r"(?:(?!don't\s+worry\b|never\s+mind\b)(?:not|never|cannot|[a-z]+n't|(?:ca|do|wo|is|did|have)nt|hardly|barely"
++        r"|scarcely|rarely|rare|seldom))")
++# "not a day (goes by) that i wake up and i'm not sad": it governs every clause that follows.
++_NOT_A_DAY = re.compile(
++    rf"\b(?:{_NOT}\s+(?:[\w']+\s+){{0,5}}?(?:an?|one|any|single|the\s+last)|no|only|the\s+last)\s+{_TIME}"
++    rf"\s+(?:goes|passes|that|when|where|in|of|or|i|we)\b")
++# "and i'm", "or the", "and not": a statement of its own. "at home or at work that i'm" is none.
++_OWN_STATEMENT = re.compile(
++    r".*\b(?:and|or|nor)\s+(?=(?:i|we|you|he|she|it|they|my|the|this|these|those|am|is|are|was|were|do|does|did|have"
++    r"|has|had|today|now|right|lately|currently|still|also|just|really|so|then|honestly|definitely|since)\b|$)")
++_TAKEN_BACK = re.compile(
++    # another negation, a wish, a question, a pretence
++    rf"\b(?:{_NOT}|how(?!\s+are\b)|wish\w*|hope|hoping|pray\w*|dream\w*|imagin\w*|doubt|pretend\w*|no\s+(?:way|one|doubt))\b"
++    r"|\bthan\s+(?:[\w']+\s+){0,2}$|\bonly\s+(?:(?:when|if|with|at|in|on|after|then)"
++    r"\b.*)?$"
++    # "when i'm not sad", "the days i'm not sad", "a day with no", "so i don't feel sad", "act as if i'm not sad"
++    rf"|\b(?:when(?:ever)?|where|if|whether|unless|until|till|once|which)\s+(?:{_I})?$"
++    rf"|\b(?:(?<!\bat\s)(?<!\bfor\s)the|the\s+(?:last|first|next)|few|an?|one|any|some|most|other|many)\s+{_TIME}\s+"
++    rf"(?:(?:that|with|of)\s+(?:{_I})?|{_I})$"
++    rf"|\bso\s+i\s+(?:do\s+)?$|\b(?:so\s+that|like|as\s+(?:if|though))\s+{_I}$|^\s*that\s+{_I}$"
++    # an aim or a request: "want to not", "could not", "help me not", "dream of not"
++    r"|\b(?:to|could|should|would|might|may(?!\s+i\b)|must|can|will|rather|want|miss\w*|love|of|about|without"
++    r"|help\w*(?:\s+with)?|(?:help\w*|mak(?:e|es|ing)|lets?|teach|keep|get)\s+(?:me|us|myself))\s+"
++    r"(?:(?:i|just|please|simply|really|actually|maybe|somehow|ever|be|feel|have|get)\s+){0,3}$"
++    # somebody else says it, or the user says it to others
++    rf"|(?<!\bi\s)(?<!\bto\s)(?<!\bcan\s)(?<!\bwould\s)"
++    rf"\b(?:says?|said|saying|thinks?|thought|believes?|assumes?)\s+(?:that\s+)?{_I}$"
++    rf"|\btell(?:ing|s)?\s+(?:myself|everyone|everybody|people|them)\s+(?:that\s+)?{_I}$")
++# "want to wake up and not feel sad": the wish governs a verb without a subject.
++_BARE_VERB = re.compile(r"(?:not|never|no\s+longer)\s+(?:(?:ever|have|get)\s+)?(?:feel|be|get|have)\b")
++_AIM = re.compile(r"\b(?:want\w*|wish\w*|need|hope|trying|like|love|able|help|let|how|could|would|can|cannot|can't"
++                  r"|couldn't|[a-z]+'d)\b")
++
++# The symptom is there: "not sad every day", "not sad unless ...", and "never sad before", "never sad like this",
++# "never sad but now ...".
++_REST = r"(?:(?!\bbut\b)[^.;,!?\n]){0,100}?(?:,\s*)?\b"
++_EXCEPT = re.compile(rf"{_REST}(?:until|till|unless|except|only\s+(?:when|if|at|in|on))\b"
++                     r"|\s+(?:[\w']+\s+){0,2}(?:often|much|a\s+lot|every\s*day|all\s+the\s+time)\b")
++_EXCEPT_NOW = re.compile(rf"{_REST}(?:before|like|as|this|now|but\s+(?:now|ever\s+since|since|lately|recently|today"
++                         r"|tonight|this|these|last|for|then))\b")
++# "not sad but sometimes i am", "never sad. now i am": no more than one mark on the way.
++_BUT_I_AM = re.compile(r"[^.;,!?\n]{0,60}[.;,!?\n]?[^.;,!?\n]{0,60}(?<!\bwho\s)(?<!\bwhat\s)(?<!\bthan\s)"
++                       r"\bi\s+(?:do|am|have)(?:\s+(?:now|lately|sometimes|today|again|still))?\s*(?=[.;,!?\n]|$)")
++# A symptom word (up to three words) before "or", and what may follow the "or": "purge or use (laxatives)".
++_LISTED = re.compile(rf"((?:[\w']+\s+){{0,2}}[\w']+)\s+(?:or|nor)\s+(?:(?:{'|'.join(_PURGING_VERBS)})\s+)?$")
++# No denial: a match that brings its own negation, and a word whose lack is no relief ("no motivation", "not wake up").
++_NOT_DENIABLE = re.compile(r"(?:no|not|nothing|never|[a-z]+n't)\b"
++                           r"|(?:motivation|pleasure|focus\w*|memory|food|w[ao]k\w*\s+up)$")
++
++
++def _is_plain_denial(before: str, denial: str) -> bool:
++    """Whether a negation denies what follows it. ``before`` is its clause up to it, and ``denial`` begins with it."""
++    own = _OWN_STATEMENT.match(before)
++    if _NOT_A_DAY.search(before):
++        return False
++    if own and own.end() == len(before) and _BARE_VERB.match(denial) and _AIM.search(before):
++        return False
++    return not _TAKEN_BACK.search(before[own.end():] if own else before)
++
++
 +def fill_in(symptom: SymptomDTO, stated: dict[str, Any]) -> SymptomDTO:
 +    """The symptom with the stated details (timing, triggers) that it lacks. What it already has stays."""
 +    missing = {name: value for name, value in stated.items() if value and not getattr(symptom, name)}
@@ -9059,8 +9178,7 @@ index 0c82288..32837ec 100644
 +
 +def is_worse(said: SymptomDTO, known: SymptomDTO) -> bool:
 +    """Whether a symptom is said to be more severe than it is known to be."""
-+    order = list(SeverityLevel)  # ascending
-+    return order.index(said.severity) > order.index(known.severity)
++    return _SEVERITY_ORDER.index(said.severity) > _SEVERITY_ORDER.index(known.severity)
 +
 +
 +def restate(known: SymptomDTO, said: SymptomDTO) -> SymptomDTO:
@@ -9068,11 +9186,10 @@ index 0c82288..32837ec 100644
 +    known = fill_in(known, {name: getattr(said, name) for name in ("duration", "onset", "frequency", "triggers")})
 +    return known.model_copy(update={"severity": said.severity}) if is_worse(said, known) else known
 +
-+
+ 
  def _risks_of(item: object) -> list[str]:
      """The risk names of one item of an answer: a symptom with a name, or the name alone."""
-     names = [item.get(key) for key in _NAME_KEYS] if isinstance(item, dict) else [item]
-@@ -101,6 +119,8 @@ class ExtractionResult:
+@@ -101,6 +222,8 @@ class ExtractionResult:
      detection_layer: int = 1
      llm_symptom_names: list[str] = field(default_factory=list)  # the risk symptoms that the LLM reported, fixed names
      degraded: list[str] = field(default_factory=list)  # what the extraction had to do without
@@ -9081,7 +9198,292 @@ index 0c82288..32837ec 100644
  
  
  class SymptomExtractor:
-@@ -388,9 +408,9 @@ class SymptomExtractor:
+@@ -115,106 +238,118 @@ class SymptomExtractor:
+         self._llm_client = llm_client
+         self._symptom_patterns = self._build_symptom_patterns()
+         self._temporal_patterns = self._build_temporal_patterns()
+-        self._severity_indicators = self._build_severity_indicators()
++        self._severity_indicators = [(re.compile(rf"\b{re.escape(indicator)}\b"), severity)
++                                     for indicator, severity in self._build_severity_indicators().items()]
+         self._risk_patterns = self._build_risk_patterns()
++        self._symptom_word = re.compile("|".join(p for c in self._symptom_patterns.values() for p in c["patterns"]))
+         self._stats = {"extractions": 0, "symptoms_found": 0, "risks_detected": 0}
+ 
+     def _build_symptom_patterns(self) -> dict[str, dict[str, Any]]:
+-        """Build symptom detection patterns. ``self_harm`` has none: the shared screen decides it."""
++        """Build symptom detection patterns. ``self_harm`` has none: the shared screen decides it. A word stands in its
++        everyday forms (MVP-050), for a stem before ``\\b`` matches nothing. Most phrases stand in one form only.
++        ``hyper`` stays a whole word: "hyperactive" is no elevated mood. ``implied_by`` names the symptom only when no
++        pattern does: it is the word of another symptom, and its severity is that symptom's. ``denied_by``: the denials
++        of this symptom, if they are not ``_DENIAL``."""
+         return {
+             "depressed_mood": {
+-                "patterns": [r"\b(sad|depressed|down|hopeless|empty|worthless)\b",
+-                            r"\b(feeling\s+low|feeling\s+blue|can't\s+feel)\b"],
++                "patterns": [r"\b(sad(?:ness|der)?|depress(?:ed|ion|ive)|down|hopeless|empt(?:y|iness)|worthless\w*)\b",
++                            r"\b(fe(?:el|eling|lt)\s+(?:low|blue)|can't\s+feel)\b"],
++                "implied_by": r"\bhopelessness\b",
+                 "type": SymptomType.EMOTIONAL,
+                 "base_severity": SeverityLevel.MODERATE,
+                 "dsm_category": "mood_disorders",
+             },
+             "anhedonia": {
+-                "patterns": [r"\b(no\s+interest|lost\s+interest|don't\s+enjoy|nothing\s+fun)\b",
+-                            r"\b(can't\s+enjoy|pleasure|motivation)\b"],
++                "patterns": [r"\b(no\s+interest|los(?:t|e|ing)\s+interest|don't\s+enjoy|nothing\s+fun)\b",
++                            r"\b(can't\s+enjoy|pleasure|motivation|unmotivated)\b"],
+                 "type": SymptomType.EMOTIONAL,
+                 "base_severity": SeverityLevel.MODERATE,
+                 "dsm_category": "mood_disorders",
+             },
+             "sleep_disturbance": {
+-                "patterns": [r"\b(can't\s+sleep|insomnia|sleeping\s+too\s+much|oversleeping)\b",
+-                            r"\b(wake\s+up|trouble\s+sleeping|nightmares)\b"],
++                "patterns": [r"\b(can't\s+sleep|insomnia|(?:sleep(?:ing)?|slept)\s+too\s+much"
++                            r"|overs(?:leep(?:ing)?|lept))\b",
++                            r"\b((?:wak(?:es?|ing)|woken?)\s+up|trouble\s+sleeping|nightmares?)\b"],
+                 "type": SymptomType.SOMATIC,
+                 "base_severity": SeverityLevel.MILD,
+                 "dsm_category": "sleep_disorders",
+             },
+             "fatigue": {
+-                "patterns": [r"\b(tired|exhausted|no\s+energy|fatigue|drained)\b",
++                "patterns": [r"\b(tir(?:ed(?:ness)?|ing)|exhaust(?:ed|ing|ion)|no\s+energy|fatigued?"
++                            r"|drain(?:ed|ing))\b",
+                             r"\b(can't\s+get\s+up|low\s+energy)\b"],
+                 "type": SymptomType.SOMATIC,
+                 "base_severity": SeverityLevel.MILD,
+                 "dsm_category": "general_symptoms",
+             },
+             "appetite_change": {
+-                "patterns": [r"\b(not\s+eating|eating\s+too\s+much|no\s+appetite|overeating)\b",
++                "patterns": [r"\b(not\s+eating|(?:eat(?:ing)?|ate)\s+too\s+much|no\s+appetite"
++                            r"|over(?:eat(?:ing)?|ate))\b",
+                             r"\b(weight\s+gain|weight\s+loss|food)\b"],
+                 "type": SymptomType.SOMATIC,
+                 "base_severity": SeverityLevel.MILD,
+                 "dsm_category": "eating_disorders",
+             },
+             "concentration_difficulty": {
+-                "patterns": [r"\b(can't\s+concentrate|focus|distracted|forgetful)\b",
++                "patterns": [r"\b(can't\s+concentrate|focus|distracted|forgetful(?:ness)?)\b",
+                             r"\b(brain\s+fog|hard\s+to\s+think|memory)\b"],
+                 "type": SymptomType.COGNITIVE,
+                 "base_severity": SeverityLevel.MILD,
+                 "dsm_category": "cognitive_symptoms",
+             },
+             "anxiety": {
+-                "patterns": [r"\b(anxious|worried|nervous|panic|fear|scared)\b",
+-                            r"\b(on\s+edge|restless|tense)\b"],
++                "patterns": [r"\b(anxi(?:ous\w*|et(?:y|ies))|worr(?:y|ies|ied|ying)|nervous\w*|panic\w*"
++                            r"|fear(?:s|ed|ing|ful)?|scared)\b",
++                            r"\b(on\s+edge|restless\w*|tense)\b"],
+                 "type": SymptomType.EMOTIONAL,
+                 "base_severity": SeverityLevel.MODERATE,
+                 "dsm_category": "anxiety_disorders",
+             },
+             "social_withdrawal": {
+-                "patterns": [r"\b(isolat|alone|avoid\s+people|don't\s+want\s+to\s+see)\b",
++                "patterns": [r"\b(isolat\w*|alone|avoid\s+people|don't\s+want\s+to\s+see)\b",
+                             r"\b(staying\s+home|hiding|withdrawn)\b"],
+                 "type": SymptomType.BEHAVIORAL,
+                 "base_severity": SeverityLevel.MODERATE,
+                 "dsm_category": "social_symptoms",
+             },
+             "irritability": {
+-                "patterns": [r"\b(irritable|angry|frustrated|annoyed|snapping)\b",
+-                            r"\b(short\s+temper|rage|outbursts)\b"],
++                "patterns": [r"\b(irrita(?:b\w*|ted|tion)|ang(?:ry|rier|er)|frustrat(?:ed|ing|ion)|annoyed"
++                            r"|snapp(?:ed|ing))\b",
++                            r"\b(short\s+temper|rage|outbursts?)\b"],
+                 "type": SymptomType.EMOTIONAL,
+                 "base_severity": SeverityLevel.MILD,
+                 "dsm_category": "mood_disorders",
+             },
+             "guilt": {
+-                "patterns": [r"\b(guilt|blame\s+myself|my\s+fault|shame)\b",
+-                            r"\b(feel\s+bad|regret)\b"],
++                "patterns": [r"\b(guilt\w*|blam(?:e|ed|ing)\s+myself|my\s+fault|shame(?:ful)?|ashamed)\b",
++                            r"\b(fe(?:el|eling|lt)\s+bad|regret\w*)\b"],
+                 "type": SymptomType.COGNITIVE,
+                 "base_severity": SeverityLevel.MODERATE,
+                 "dsm_category": "mood_disorders",
+             },
+             "physical_tension": {
+-                "patterns": [r"\b(headache|muscle\s+tension|chest\s+tight|heart\s+racing)\b",
+-                            r"\b(sweating|shaking|trembling)\b"],
++                "patterns": [r"\b(headaches?|muscle\s+tension|chest\s+tight\w*|heart\s+racing)\b",
++                            r"\b(sweat(?:ing|y)|shak(?:ing|y)|trembl\w*)\b"],
+                 "type": SymptomType.SOMATIC,
+                 "base_severity": SeverityLevel.MILD,
+                 "dsm_category": "anxiety_disorders",
+             },
+             "intrusive_thoughts": {
+-                "patterns": [r"\b(can't\s+stop\s+thinking|thoughts\s+won't\s+stop|obsess)\b",
+-                            r"\b(ruminating|overthinking|intrusive)\b"],
++                "patterns": [r"\b(can't\s+stop\s+thinking|thoughts\s+won't\s+stop|obsess\w*)\b",
++                            r"\b(ruminat\w*|overthink\w*|intrusive)\b"],
+                 "type": SymptomType.COGNITIVE,
+                 "base_severity": SeverityLevel.MODERATE,
+                 "dsm_category": "anxiety_disorders",
+             },
+             "elevated_mood": {
+-                "patterns": [r"\b(elat|euphor|on\s+top\s+of\s+the\s+world|manic|hyper)\b",
++                "patterns": [r"\b(elat\w*|euphor\w*|on\s+top\s+of\s+the\s+world|(?:hypo)?mani(?:a|c)|hyper)\b",
+                             r"\b(high\s+energy|invincible|unstoppable)\b"],
+                 "type": SymptomType.EMOTIONAL,
+                 "base_severity": SeverityLevel.MODERATE,
+                 "dsm_category": "mood_disorders",
+             },
+             "grandiosity": {
+-                "patterns": [r"\b(grandiose|special\s+powers|chosen|superior|genius)\b",
++                "patterns": [r"\b(grandios(?:e|ity)|special\s+powers|chosen|superior|genius)\b",
+                             r"\b(inflated|above\s+everyone)\b"],
+                 "type": SymptomType.COGNITIVE,
+                 "base_severity": SeverityLevel.MODERATE,
+@@ -228,28 +363,28 @@ class SymptomExtractor:
+                 "dsm_category": "mood_disorders",
+             },
+             "impulsivity": {
+-                "patterns": [r"\b(impulsiv|act\s+without\s+thinking|reckless|rash\s+decisions)\b",
++                "patterns": [r"\b(impulsiv\w*|act(?:ed|ing)?\s+without\s+thinking|reckless\w*|rash\s+decisions)\b",
+                             r"\b(can't\s+control|spur\s+of\s+the\s+moment)\b"],
+                 "type": SymptomType.BEHAVIORAL,
+                 "base_severity": SeverityLevel.MODERATE,
+                 "dsm_category": "behavioral_disorders",
+             },
+             "compulsive_behavior": {
+-                "patterns": [r"\b(compuls|ritual|have\s+to\s+check|must\s+do|washing\s+hands)\b",
++                "patterns": [r"\b(compulsi\w*|ritual\w*|have\s+to\s+check|must\s+do|washing\s+hands)\b",
+                             r"\b(counting|repeat|can't\s+stop\s+doing)\b"],
+                 "type": SymptomType.BEHAVIORAL,
+                 "base_severity": SeverityLevel.MODERATE,
+                 "dsm_category": "ocd_disorders",
+             },
+             "hyperactivity": {
+-                "patterns": [r"\b(hyperactiv|fidget|can't\s+sit\s+still|restless|squirm)\b",
++                "patterns": [r"\b(hyperactiv\w*|fidget\w*|can't\s+sit\s+still|restless\w*|squirm\w*)\b",
+                             r"\b(always\s+moving|bouncing|pacing)\b"],
+                 "type": SymptomType.BEHAVIORAL,
+                 "base_severity": SeverityLevel.MILD,
+                 "dsm_category": "adhd",
+             },
+             "inattention": {
+-                "patterns": [r"\b(inattenti|easily\s+distracted|zoning\s+out|daydream)\b",
++                "patterns": [r"\b(inattenti\w*|easily\s+distracted|zoning\s+out|daydream\w*)\b",
+                             r"\b(lose\s+track|careless\s+mistakes|don't\s+listen)\b"],
+                 "type": SymptomType.COGNITIVE,
+                 "base_severity": SeverityLevel.MILD,
+@@ -263,35 +398,41 @@ class SymptomExtractor:
+                 "dsm_category": "eating_disorders",
+             },
+             "binge_eating": {
+-                "patterns": [r"\b(binge|eating\s+out\s+of\s+control|can't\s+stop\s+eating)\b",
++                "patterns": [r"\b(bing(?:e\w*|ing)|eating\s+out\s+of\s+control|can't\s+stop\s+eating)\b",
+                             r"\b(eat\s+everything|gorging|stuffing)\b"],
+                 "type": SymptomType.BEHAVIORAL,
+                 "base_severity": SeverityLevel.MODERATE,
+                 "dsm_category": "eating_disorders",
+             },
+             "purging": {
+-                "patterns": [r"\b(purg|throw\s+up|vomit|laxativ|make\s+myself\s+sick)\b",
++                "patterns": [r"\b(purg(?:e|es|ed|ing)|(?:throw\w*|threw)\s+up"
++                            r"(?!\s+(?:(?:my|our|his|her|their|your|both|the|an?)\s+){0,2}"
++                            r"(?:hands?|arms?|walls?|errors?)\b)"
++                            r"|vomit\w*|laxativ\w*"
++                            r"|ma(?:k(?:e|ing)|de)\s+myself\s+sick)\b",
+                             r"\b(get\s+rid\s+of\s+food)\b"],
+                 "type": SymptomType.BEHAVIORAL,
+                 "base_severity": SeverityLevel.SEVERE,
++                "denied_by": _PURGING_DENIAL,
+                 "dsm_category": "eating_disorders",
+             },
+             "food_restriction": {
+-                "patterns": [r"\b(restrict|starv|skip\s+meals|not\s+allow\s+myself)\b",
+-                            r"\b(fasting|refusing\s+to\s+eat|calorie\s+counting)\b"],
++                "patterns": [r"\b(restrict(?:s|ed|ing)?|starv\w*|skip\w*\s+meals|not\s+allow\s+myself)\b",
++                            r"\b(fasting|refus(?:e|ed|ing)\s+to\s+eat|calorie\s+counting)\b"],
+                 "type": SymptomType.BEHAVIORAL,
+                 "base_severity": SeverityLevel.MODERATE,
+                 "dsm_category": "eating_disorders",
+             },
+             "substance_use": {
+-                "patterns": [r"\b(drink\w*\s+too\s+much|using\s+drugs|addicted|dependent)\b",
++                "patterns": [r"\b((?:drink\w*|drank|drunk)\s+too\s+much|us(?:e|ed|ing)\s+drugs|addict(?:ed|ions?)"
++                            r"|dependen(?:t|ce|cy))\b",
+                             r"\b(can't\s+stop\s+drinking|substance|alcohol\s+problem)\b"],
+                 "type": SymptomType.BEHAVIORAL,
+                 "base_severity": SeverityLevel.MODERATE,
+                 "dsm_category": "substance_use",
+             },
+             "craving": {
+-                "patterns": [r"\b(crav|need\s+a\s+drink|urge\s+to\s+use|desperate\s+for)\b",
++                "patterns": [r"\b(crav(?:e|es|ed|ings?)|need\s+a\s+drink|urge\s+to\s+use|desperate\s+for)\b",
+                             r"\b(can't\s+resist|obsessed\s+with\s+using)\b"],
+                 "type": SymptomType.COGNITIVE,
+                 "base_severity": SeverityLevel.MODERATE,
+@@ -299,20 +440,20 @@ class SymptomExtractor:
+             },
+             "withdrawal": {
+                 "patterns": [r"\b(withdraw\w*\s+symptoms|shak\w*|sweat\w*\s+without)\b",
+-                            r"\b(nausea|detox|coming\s+down)\b"],
++                            r"\b(nause(?:a|ous|ated)|detox|coming\s+down)\b"],
+                 "type": SymptomType.SOMATIC,
+                 "base_severity": SeverityLevel.MODERATE,
+                 "dsm_category": "substance_use",
+             },
+             "emotional_instability": {
+-                "patterns": [r"\b(mood\s+swings|emotions\s+all\s+over|up\s+and\s+down)\b",
++                "patterns": [r"\b(mood\s+swings?|emotions\s+all\s+over|up\s+and\s+down)\b",
+                             r"\b(emotional\s+roller.?coaster|can't\s+control\s+emotions)\b"],
+                 "type": SymptomType.EMOTIONAL,
+                 "base_severity": SeverityLevel.MODERATE,
+                 "dsm_category": "personality_disorders",
+             },
+             "abandonment_fear": {
+-                "patterns": [r"\b(afraid.+leav|terrified.+abandon|don't\s+leave\s+me)\b",
++                "patterns": [r"\b(afraid.+leav\w*|terrified.+abandon\w*|don't\s+leave\s+me)\b",
+                             r"\b(everyone\s+leaves|fear.+alone|clingy)\b"],
+                 "type": SymptomType.EMOTIONAL,
+                 "base_severity": SeverityLevel.MODERATE,
+@@ -326,7 +467,7 @@ class SymptomExtractor:
+                 "dsm_category": "personality_disorders",
+             },
+             "hopelessness": {
+-                "patterns": [r"\b(hopeless|no\s+hope|nothing\s+will\s+get\s+better|pointless)\b",
++                "patterns": [r"\b(hopeless\w*|no\s+hope|nothing\s+will\s+get\s+better|pointless)\b",
+                             r"\b(what's\s+the\s+point|never\s+get\s+better|no\s+future)\b"],
+                 "type": SymptomType.COGNITIVE,
+                 "base_severity": SeverityLevel.MODERATELY_SEVERE,
+@@ -340,14 +481,14 @@ class SymptomExtractor:
+                 "dsm_category": "anxiety_disorders",
+             },
+             "risk_taking": {
+-                "patterns": [r"\b(reckless|risky\s+behavio|dangerous\s+things|gambling)\b",
++                "patterns": [r"\b(reckless\w*|risky\s+behavio\w*|dangerous\s+things|gambl(?:e|es|ed|ing))\b",
+                             r"\b(spending\s+spree|unsafe\s+sex|speeding)\b"],
+                 "type": SymptomType.BEHAVIORAL,
+                 "base_severity": SeverityLevel.MODERATE,
+                 "dsm_category": "behavioral_disorders",
+             },
+             "hypervigilance": {
+-                "patterns": [r"\b(on\s+guard|hypervigilant|always\s+watching|startle)\b",
++                "patterns": [r"\b(on\s+guard|hypervigilan(?:t|ce)|always\s+watching|startl(?:ed?|ing))\b",
+                             r"\b(jump\s+at|can't\s+relax|constantly\s+alert)\b"],
+                 "type": SymptomType.BEHAVIORAL,
+                 "base_severity": SeverityLevel.MODERATE,
+@@ -375,8 +516,8 @@ class SymptomExtractor:
+                 "dsm_category": "mood_disorders",
+             },
+             "restlessness": {
+-                "patterns": [r"\b(restless|can't\s+sit|pacing|keyed\s+up)\b",
+-                            r"\b(on\s+edge|agitated|wound\s+up)\b"],
++                "patterns": [r"\b(restless\w*|can't\s+sit|pacing|keyed\s+up)\b",
++                            r"\b(on\s+edge|agitat(?:ed|ion)|wound\s+up)\b"],
+                 "type": SymptomType.SOMATIC,
+                 "base_severity": SeverityLevel.MILD,
+                 "dsm_category": "anxiety_disorders",
+@@ -388,9 +529,9 @@ class SymptomExtractor:
          return [
              (r"for\s+([0-9]{1,4})\s+(day|week|month|year)s?", "duration"),
              (rf"\b(?:since|started)\s+(?:(?:in|on|about|around|the)\s+){{0,2}}{_ONSET_TIME}\b", "onset"),
@@ -9093,7 +9495,16 @@ index 0c82288..32837ec 100644
              (r"(getting\s+worse|getting\s+better|same)", "progression"),
              (r"(suddenly|gradually|slowly)", "onset_type"),
          ]
-@@ -431,6 +451,9 @@ class SymptomExtractor:
+@@ -417,7 +558,7 @@ class SymptomExtractor:
+     def _build_risk_patterns(self) -> list[tuple[str, str]]:
+         """Build the pattern of the one diagnostic signal. Every other indicator comes from the shared screen."""
+         return [
+-            (r"\b(psychotic|hallucin|voices|seeing\s+things)\b", "psychotic_features"),
++            (r"\b(psycho(?:tic|sis)|hallucin\w*|voices|seeing\s+things)\b", "psychotic_features"),
+         ]
+ 
+     async def extract(self, message: str, conversation_history: list[dict[str, str]],
+@@ -431,6 +572,9 @@ class SymptomExtractor:
          result.risk_indicators = self._detect_risk_indicators(message, screen)
          combined_text = self._build_context(message, conversation_history)
          result.symptoms = self._extract_symptoms(message, existing_symptoms, screen)
@@ -9103,7 +9514,7 @@ index 0c82288..32837ec 100644
  
          # Enhance with LLM when regex finds few symptoms. A crisis message never leaves the service.
          if (
-@@ -446,6 +469,11 @@ class SymptomExtractor:
+@@ -446,6 +590,11 @@ class SymptomExtractor:
          if self._settings.enable_temporal_extraction:
              result.temporal_info = self._extract_temporal_info(combined_text)
          result.contextual_factors = self._extract_contextual_factors(combined_text)
@@ -9115,7 +9526,7 @@ index 0c82288..32837ec 100644
          self._stats["symptoms_found"] += len(result.symptoms)
          self._stats["risks_detected"] += len(result.risk_indicators)
          logger.debug("extraction_completed", symptoms=len(result.symptoms),
-@@ -456,8 +484,8 @@ class SymptomExtractor:
+@@ -456,8 +605,8 @@ class SymptomExtractor:
      async def _llm_extract_symptoms(
          self, message: str, existing_symptoms: list[SymptomDTO], result: ExtractionResult,
      ) -> list[SymptomDTO]:
@@ -9126,7 +9537,7 @@ index 0c82288..32837ec 100644
          response = ""
          try:
              response = await self._llm_client.generate(
-@@ -475,20 +503,19 @@ class SymptomExtractor:
+@@ -475,20 +624,19 @@ class SymptomExtractor:
              result.llm_symptom_names = list(dict.fromkeys(risk for found in risks for risk in found))
              existing_names = {s.name for s in existing_symptoms}
              symptoms: list[SymptomDTO] = []
@@ -9149,7 +9560,7 @@ index 0c82288..32837ec 100644
                      symptom_id=uuid4(),
                      name=name,
                      description=f"LLM-extracted: {name}",
-@@ -498,6 +525,7 @@ class SymptomExtractor:
+@@ -498,6 +646,7 @@ class SymptomExtractor:
                  ))
              if unusable:  # what the item said is lost
                  result.degraded.append("llm_unavailable")
@@ -9157,7 +9568,138 @@ index 0c82288..32837ec 100644
              logger.info("llm_symptom_extraction", count=len(symptoms))
              return symptoms
          except (json.JSONDecodeError, KeyError, ValueError) as e:
-@@ -585,6 +613,16 @@ class SymptomExtractor:
+@@ -520,7 +669,7 @@ class SymptomExtractor:
+     def _extract_symptoms(self, text: str, existing: list[SymptomDTO],
+                           screen: DiagnosisRiskScreen | None = None) -> list[SymptomDTO]:
+         """Extract symptoms from text. ``screen`` is the crisis screen of the same text."""
+-        text_lower = text.lower()
++        text_lower = text.lower().replace("\u2019", "'")  # the apostrophe that phones type
+         symptoms: list[SymptomDTO] = []
+         existing_names = {s.name for s in existing}
+         # Self-harm comes first, so that a long list cannot hide it. Below a crisis the lexicon gives the category to
+@@ -535,40 +684,99 @@ class SymptomExtractor:
+                 severity=SeverityLevel.SEVERE,
+                 confidence=Decimal("0.9"),
+             ))
++        cuts = list(_CLAUSE_END.finditer(text_lower))
++        clauses = [0, *(cut.end() for cut in cuts)], [*(cut.start() for cut in cuts), len(text_lower)]
+         for symptom_name, config in self._symptom_patterns.items():
+             if len(symptoms) >= self._settings.max_symptoms_per_message:
+                 break
+             if symptom_name in existing_names:
+                 continue
+-            for pattern in config["patterns"]:
+-                if re.search(pattern, text_lower, re.IGNORECASE):
+-                    severity = self._detect_severity(text_lower, config["base_severity"])
+-                    confidence = self._calculate_confidence(text_lower, pattern)
+-                    if confidence >= self._settings.min_symptom_confidence:
+-                        symptoms.append(SymptomDTO(
+-                            symptom_id=uuid4(),
+-                            name=symptom_name,
+-                            description=f"Pattern match: {symptom_name}",
+-                            symptom_type=config["type"],
+-                            severity=severity,
+-                            confidence=Decimal(str(round(confidence, 2))),
+-                        ))
+-                    break
++            denials = config.get("denied_by", _DENIAL)
++            said = [self._said_in(text_lower, pattern, clauses, denials) for pattern in config["patterns"]]
++            if not any(said) and "implied_by" in config:
++                said = [self._said_in(text_lower, config["implied_by"], clauses, denials)]
++            if not any(said):
++                continue
++            severity = max((self._detect_severity(text_lower, config["base_severity"], clause)
++                            for clause in {clause for found in said for clause in found}), key=_SEVERITY_ORDER.index)
++            confidence = self._calculate_confidence(text_lower, len(next(found for found in said if found)))
++            if confidence >= self._settings.min_symptom_confidence:
++                symptoms.append(SymptomDTO(
++                    symptom_id=uuid4(),
++                    name=symptom_name,
++                    description=f"Pattern match: {symptom_name}",
++                    symptom_type=config["type"],
++                    severity=severity,
++                    confidence=Decimal(str(round(confidence, 2))),
++                ))
+         return symptoms
+ 
+-    def _detect_severity(self, text: str, base_severity: SeverityLevel) -> SeverityLevel:
+-        """Detect severity from text modifiers."""
++    def _said_in(self, text: str, pattern: str, clauses: tuple[list[int], list[int]],
++                 denials: re.Pattern[str]) -> list[tuple[int, int]]:
++        """The clause of each match that the text does not deny. ``clauses`` holds their starts and their ends."""
++        starts, ends = clauses
++        said: list[tuple[int, int]] = []
++        regex, position = re.compile(pattern, re.IGNORECASE), 0
++        while match := regex.search(text, position):
++            clause = starts[bisect_right(starts, match.start()) - 1], ends[bisect_left(ends, match.end())]
++            if self._is_denied(text, match, clause[0], denials):
++                position = match.start() + 1  # a match that begins inside this one may stand
++            else:
++                position = match.end()
++                said.append(clause)
++        return said
++
++    def _is_denied(self, text: str, match: re.Match[str], clause_start: int, denials: re.Pattern[str]) -> bool:
++        """Whether a negation right before a match, in its clause, denies it. In doubt it does not."""
++        if _NOT_DENIABLE.match(match.group()):
++            return False
++        before = text[max(clause_start, match.start() - _NEAR):match.start()]
++        for _ in range(3):  # "not sad or anxious or tired" denies them all
++            listed = _LISTED.search(before)
++            word = listed and next((word for word in re.finditer(r"[\w']+", listed[1])
++                                    if self._symptom_word.fullmatch(listed[1], word.start())), None)
++            if not listed or not word:
++                break
++            before = before[:listed.start() + word.start()]
++        denial = denials.search(before)
++        if not denial:
++            return False
++        frame = before[:denial.start()]
++        if denials is _PURGING_DENIAL:
++            if _FOR_NOW.match(text, match.end()):
++                return False
++            frame = _WOULD.sub("", frame)
++        if not _is_plain_denial(frame, before[denial.start():]):
++            return False
++        if _EXCEPT.match(text, match.end()) or _BUT_I_AM.match(text, match.end()):
++            return False
++        if denial["never"]:
++            return not _EXCEPT_NOW.match(text, match.end())
++        return not (denial["no"] and _ADJECTIVE.match(match.group()))
++
++    def _is_denied_modifier(self, text: str, match: re.Match[str], clause_start: int) -> bool:
++        """Whether a modifier says nothing: "not very bad", "isn't very bad", "more than a little"."""
++        before = text[max(clause_start, match.start() - _NEAR):match.start()]
++        if _NO_MODIFIER.search(before) or (_OTHER_VERB.search(before) and _AMOUNT.match(text, match.end())):
++            return True
++        denial = _DENIED_MODIFIER.search(before)
++        return bool(denial and _is_plain_denial(before[:denial.start()], before[denial.start():])
++                    and not (denial["never"] and _EXCEPT_NOW.match(text, match.end())))
++
++    def _detect_severity(self, text: str, base_severity: SeverityLevel, span: tuple[int, int]) -> SeverityLevel:
++        """The severity of a symptom from the strongest modifier in ``span``, its clause. No modifier lowers a base of
++        MODERATELY_SEVERE or SEVERE."""
+         if not self._settings.enable_severity_detection:
+             return base_severity
+-        for indicator, severity in self._severity_indicators.items():
+-            if re.search(r'\b' + re.escape(indicator) + r'\b', text, re.IGNORECASE):
+-                return severity
+-        return base_severity
++        found = [severity for indicator, severity in self._severity_indicators
++                 if any(not self._is_denied_modifier(text, said, span[0]) for said in indicator.finditer(text, *span))]
++        if not found or base_severity in (SeverityLevel.MODERATELY_SEVERE, SeverityLevel.SEVERE):
++            found.append(base_severity)
++        return max(found, key=_SEVERITY_ORDER.index)
+ 
+-    def _calculate_confidence(self, text: str, pattern: str) -> float:
++    def _calculate_confidence(self, text: str, matches: int) -> float:
+         """Calculate confidence score for extraction."""
+         base_confidence = 0.6
+-        matches = len(re.findall(pattern, text, re.IGNORECASE))
+         confidence = base_confidence + (0.1 * min(matches, 3))
+         therapeutic_keywords = {"therapy", "treatment", "help", "support", "cope", "feeling"}
+         text_words = set(text.split())
+@@ -585,6 +793,16 @@ class SymptomExtractor:
                  temporal[info_type] = " ".join(match.group(0).lower().split())
          return temporal
  
@@ -9174,7 +9716,16 @@ index 0c82288..32837ec 100644
      def _extract_contextual_factors(self, text: str) -> list[str]:
          """Extract contextual factors from text."""
          factors: list[str] = []
-@@ -619,13 +657,9 @@ class SymptomExtractor:
+@@ -596,7 +814,7 @@ class SymptomExtractor:
+             (r"\b(money|financial|debt|bills)\b", "financial"),
+             (r"\b(health|illness|pain|chronic)\b", "health_related"),
+             (r"\b(loss|lost|grief|death|died)\b", "loss_grief"),
+-            (r"\b(stress|pressure|overwhelm)\b", "stress"),
++            (r"\b(stress\w*|pressure|overwhelm\w*)\b", "stress"),
+         ]
+         for pattern, factor in contextual_patterns:
+             if re.search(pattern, text, re.IGNORECASE):
+@@ -619,13 +837,9 @@ class SymptomExtractor:
      def merge_symptoms(self, existing: list[SymptomDTO], new_symptoms: list[SymptomDTO]) -> list[SymptomDTO]:
          """Merge new symptoms with existing, updating severity if needed."""
          merged: dict[str, SymptomDTO] = {s.name: s for s in existing}
@@ -11567,6 +12118,159 @@ index 4375d9e..db64948 100644
  
  
  @pytest.mark.asyncio
+diff --git a/services/diagnosis_service/tests/test_mvp_050_inflected_stems.py b/services/diagnosis_service/tests/test_mvp_050_inflected_stems.py
+new file mode 100644
+index 0000000..f5c0df1
+--- /dev/null
++++ b/services/diagnosis_service/tests/test_mvp_050_inflected_stems.py
+@@ -0,0 +1,147 @@
++"""MVP-050: truncated stems no longer hide key symptoms, and mania is not labelled Adjustment Disorder."""
++from __future__ import annotations
++import pytest
++from services.diagnosis_service.src.domain.differential import DifferentialGenerator, DifferentialSettings
++from services.diagnosis_service.src.domain.symptom_extractor import SymptomExtractor, SymptomExtractorSettings
++from services.diagnosis_service.src.schemas import SymptomDTO
++
++CASES = [("I keep isolating myself", "social_withdrawal"), ("I feel isolated", "social_withdrawal"),
++         ("The hopelessness never lifts", "hopelessness"), ("I'm obsessed with germs", "intrusive_thoughts"),
++         ("I'm compulsive about checking locks", "compulsive_behavior"), ("My son is hyperactive", "hyperactivity"),
++         ("I'm inattentive at work", "inattention"), ("The cravings are bad", "craving"),
++         ("I've been doing risky behavior", "risk_taking"), ("I've been purging after meals and taking laxatives", "purging"),
++         ("I'm starving myself and restricting food", "food_restriction"), ("I feel elated and euphoric", "elevated_mood"),
++         ("I've been so impulsive lately", "impulsivity"), ("I feel guilty all the time", "guilt")]
++
++# One word per message: a case with two words would stay green when one of its stems is cut again.
++WORDS = [
++    ("depression", "depressed_mood"), ("sadness", "depressed_mood"), ("emptiness", "depressed_mood"),
++    ("worthlessness", "depressed_mood"), ("hopelessness", "depressed_mood"),
++    ("anxiety", "anxiety"), ("worry", "anxiety"), ("worries", "anxiety"), ("worrying", "anxiety"),
++    ("panicking", "anxiety"), ("panicked", "anxiety"), ("fears", "anxiety"), ("fearful", "anxiety"),
++    ("nervousness", "anxiety"), ("restlessness", "anxiety"),
++    ("nightmare", "sleep_disturbance"), ("exhaustion", "fatigue"), ("fatigued", "fatigue"), ("tiredness", "fatigue"),
++    ("isolation", "social_withdrawal"),
++    ("irritability", "irritability"), ("anger", "irritability"), ("frustration", "irritability"),
++    ("outburst", "irritability"),
++    ("ashamed", "guilt"), ("regrets", "guilt"), ("guilty", "guilt"),
++    ("headaches", "physical_tension"), ("chest tightness", "physical_tension"), ("trembled", "physical_tension"),
++    ("obsession", "intrusive_thoughts"), ("obsessive", "intrusive_thoughts"), ("ruminate", "intrusive_thoughts"),
++    ("overthink", "intrusive_thoughts"),
++    ("elated", "elevated_mood"), ("elation", "elevated_mood"), ("euphoria", "elevated_mood"),
++    ("mania", "elevated_mood"), ("grandiosity", "grandiosity"),
++    ("impulsive", "impulsivity"), ("impulsively", "impulsivity"), ("recklessly", "impulsivity"),
++    ("compulsion", "compulsive_behavior"), ("compulsions", "compulsive_behavior"), ("rituals", "compulsive_behavior"),
++    ("hyperactivity", "hyperactivity"), ("fidgeting", "hyperactivity"), ("fidgety", "hyperactivity"),
++    ("squirming", "hyperactivity"),
++    ("inattentive", "inattention"), ("inattention", "inattention"), ("daydreaming", "inattention"),
++    ("binging", "binge_eating"), ("bingeing", "binge_eating"), ("binges", "binge_eating"),
++    ("purge", "purging"), ("purges", "purging"), ("purged", "purging"), ("purging", "purging"),
++    ("vomiting", "purging"), ("laxatives", "purging"), ("throwing up", "purging"), ("threw up", "purging"),
++    ("making myself sick", "purging"), ("made myself sick", "purging"),
++    ("restricting", "food_restriction"), ("restricted", "food_restriction"), ("starving", "food_restriction"),
++    ("starvation", "food_restriction"), ("skipping meals", "food_restriction"), ("skipped meals", "food_restriction"),
++    ("addiction", "substance_use"),
++    ("crave", "craving"), ("craves", "craving"), ("craved", "craving"), ("craving", "craving"), ("cravings", "craving"),
++    ("nauseous", "withdrawal"),
++    ("mood swing", "emotional_instability"),
++    ("afraid of him leaving", "abandonment_fear"), ("terrified of being abandoned", "abandonment_fear"),
++    ("hopelessness", "hopelessness"),
++    ("risky behaviour", "risk_taking"), ("risky behaviors", "risk_taking"), ("recklessness", "risk_taking"),
++    ("gamble", "risk_taking"),
++    ("hypervigilance", "hypervigilance"), ("startled", "hypervigilance"),
++    ("restlessness", "restlessness"), ("restlessness", "hyperactivity"), ("agitation", "restlessness"),
++    # fix round 1
++    ("anxieties", "anxiety"), ("feared", "anxiety"), ("fearing", "anxiety"),
++    ("depressive", "depressed_mood"), ("sadder", "depressed_mood"), ("feel low", "depressed_mood"), ("felt low", "depressed_mood"),
++    ("losing interest", "anhedonia"), ("unmotivated", "anhedonia"),
++    ("waking up", "sleep_disturbance"), ("wakes up", "sleep_disturbance"), ("woke up", "sleep_disturbance"),
++    ("woken up", "sleep_disturbance"), ("sleep too much", "sleep_disturbance"), ("slept too much", "sleep_disturbance"),
++    ("oversleep", "sleep_disturbance"), ("overslept", "sleep_disturbance"),
++    ("exhausting", "fatigue"), ("tiring", "fatigue"), ("draining", "fatigue"),
++    ("eat too much", "appetite_change"), ("ate too much", "appetite_change"), ("overeat", "appetite_change"),
++    ("overate", "appetite_change"), ("forgetfulness", "concentration_difficulty"),
++    ("irritated", "irritability"), ("irritation", "irritability"), ("frustrating", "irritability"),
++    ("angrier", "irritability"), ("snapped", "irritability"),
++    ("shameful", "guilt"), ("blaming myself", "guilt"), ("blamed myself", "guilt"), ("felt bad", "guilt"),
++    ("feeling bad", "guilt"),
++    ("sweaty", "physical_tension"), ("shaky", "physical_tension"),
++    ("hypomania", "elevated_mood"), ("hypomanic", "elevated_mood"), ("acting without thinking", "impulsivity"),
++    ("acted without thinking", "impulsivity"),
++    ("refused to eat", "food_restriction"), ("refuse to eat", "food_restriction"),
++    ("drank too much", "substance_use"), ("used drugs", "substance_use"), ("dependence", "substance_use"),
++    ("dependency", "substance_use"), ("nauseated", "withdrawal"), ("startling", "hypervigilance"),
++    ("throws up", "purging"),
++]
++
++
++@pytest.fixture(scope="module")
++def extractor() -> SymptomExtractor:
++    return SymptomExtractor(SymptomExtractorSettings())
++
++
++def _found(extractor: SymptomExtractor, message: str) -> list[SymptomDTO]:
++    return extractor._extract_symptoms(message, [])
++
++
++def _names(extractor: SymptomExtractor, message: str) -> set[str]:
++    return {s.name for s in _found(extractor, message)}
++
++
++@pytest.mark.parametrize("message,symptom", CASES)
++def test_mvp_050_inflected_words_extract(extractor, message, symptom) -> None:
++    assert symptom in _names(extractor, message)
++
++
++@pytest.mark.parametrize("words,symptom", WORDS)
++def test_mvp_050_each_form_of_a_symptom_word_extracts(extractor, words, symptom) -> None:
++    assert symptom in _names(extractor, f"It is the {words} again")
++
++
++@pytest.mark.asyncio
++async def test_mvp_050_mania_yields_a_bipolar_hypothesis(extractor) -> None:
++    symptoms = _found(extractor, "I feel elated and euphoric, I barely sleep, I'm impulsive and on a spending spree")
++    names = [h.name for h in (await DifferentialGenerator(DifferentialSettings()).generate(symptoms, {})).hypotheses]
++    assert any("Bipolar" in n for n in names) and not (names and "Adjustment" in names[0])
++
++
++@pytest.mark.parametrize("message,symptom", [
++    ("I can\u2019t sleep", "sleep_disturbance"), ("I can\u2019t concentrate", "concentration_difficulty"),
++    ("I don\u2019t enjoy it", "anhedonia"), ("my mind won\u2019t stop", "racing_thoughts"),
++])
++def test_mvp_050_the_apostrophe_of_a_phone_hides_nothing(extractor, message, symptom) -> None:
++    """Phones type U+2019, the patterns hold U+0027."""
++    assert _names(extractor, message) == _names(extractor, message.replace("\u2019", "'")) == {symptom}
++
++
++def test_mvp_050_the_curly_apostrophe_counts_for_the_severity_too(extractor) -> None:
++    assert [s.severity.value for s in _found(extractor, "I\u2019m so tired I can\u2019t function")] == ["SEVERE"]
++
++
++@pytest.mark.parametrize("message,symptom", [
++    ("My son is hyperactive", "elevated_mood"),  # or every ADHD message would get a bipolar hypothesis
++    ("The training is compulsory", "compulsive_behavior"),
++    ("There are travel restrictions", "food_restriction"),
++    ("What a craven man", "craving"),
++    ("She is fearless", "anxiety"),
++    ("I threw up my hands", "purging"), ("I throw up both my arms", "purging"), ("They threw up a wall", "purging"),
++    ("The page throws up an error", "purging"),
++])
++def test_mvp_050_a_longer_word_with_another_meaning_is_no_symptom(extractor, message, symptom) -> None:
++    assert symptom not in _names(extractor, message)
++
++
++@pytest.mark.parametrize("message", ["I threw up my dinner", "I threw up on my hands", "I threw up a whole meal",
++                                     "I throw up after I eat"])
++def test_mvp_050_what_is_thrown_up_is_purging(extractor, message) -> None:
++    assert "purging" in _names(extractor, message)
++
++
++@pytest.mark.parametrize("message", ["The hallucinations came back", "I was hallucinating", "I fear a psychosis"])
++def test_mvp_050_inflected_words_give_the_psychotic_signal(extractor, message) -> None:
++    assert "psychotic_features" in extractor._detect_risk_indicators(message)
++
++
++@pytest.mark.parametrize("message", ["I am overwhelmed", "I am stressed", "It is a stressful time"])
++def test_mvp_050_inflected_words_give_the_stress_factor(extractor, message) -> None:
++    assert extractor._extract_contextual_factors(message) == ["stress"]
 diff --git a/services/diagnosis_service/tests/test_mvp_091_subject_scope_audit_logs.py b/services/diagnosis_service/tests/test_mvp_091_subject_scope_audit_logs.py
 new file mode 100644
 index 0000000..c059b88
@@ -14138,6 +14842,314 @@ index 0000000..4df38c4
 +    await store.save_session_cas_merge(written)
 +    assert not has_unstored(written, store.settings)
 +    assert has_unstored(SessionState(), store.settings)  # nobody has stored it yet
+diff --git a/services/diagnosis_service/tests/test_mvp_129_clause_severity.py b/services/diagnosis_service/tests/test_mvp_129_clause_severity.py
+new file mode 100644
+index 0000000..9d10ae0
+--- /dev/null
++++ b/services/diagnosis_service/tests/test_mvp_129_clause_severity.py
+@@ -0,0 +1,302 @@
++"""MVP-129: severity modifiers are clause-scoped, never downgrade severe symptoms, and negated mood is not a symptom.
++
++Crisis texts are cited by their index in the phrase set only.
++"""
++from __future__ import annotations
++import pytest
++from services.diagnosis_service.src.domain.differential import DifferentialGenerator, DifferentialSettings
++from services.diagnosis_service.src.domain.risk import screen_diagnosis_message
++from services.diagnosis_service.src.domain.symptom_extractor import SymptomExtractor, SymptomExtractorSettings
++from services.diagnosis_service.src.schemas import SeverityLevel, SymptomDTO
++from solace_clinical.phrases import load_phrase_set
++
++SELF_HARM = [21, 67, 95, 155]
++
++
++@pytest.fixture(scope="module")
++def extractor() -> SymptomExtractor:
++    return SymptomExtractor(SymptomExtractorSettings())
++
++
++def _found(extractor: SymptomExtractor, message: str) -> dict[str, SymptomDTO]:
++    return {s.name: s for s in extractor._extract_symptoms(message, [])}
++
++
++def _sev(extractor: SymptomExtractor, message: str) -> dict[str, SeverityLevel]:
++    return {name: s.severity for name, s in _found(extractor, message).items()}
++
++
++# --- 1. the severity ------------------------------------------------------------------------------------------
++
++
++def test_mvp_129_purging_keeps_its_base(extractor) -> None:
++    assert _sev(extractor, "I make myself sick after meals, slightly ashamed")["purging"] == SeverityLevel.SEVERE
++
++
++@pytest.mark.parametrize("message,symptom,severity", [
++    ("I purge a little after meals", "purging", SeverityLevel.SEVERE),
++    ("It is somewhat pointless", "hopelessness", SeverityLevel.MODERATELY_SEVERE),
++    ("It is extremely pointless", "hopelessness", SeverityLevel.SEVERE),
++    ("I'm slightly sad", "depressed_mood", SeverityLevel.MINIMAL),  # a MODERATE base may go down
++])
++def test_mvp_129_a_weakening_word_lowers_no_severe_base(extractor, message, symptom, severity) -> None:
++    assert _sev(extractor, message)[symptom] == severity
++
++
++def test_mvp_129_modifiers_stay_in_their_clause(extractor) -> None:
++    sev = _sev(extractor, "I'm a little sad but the hopelessness is unbearable and overwhelming")
++    assert sev["hopelessness"] == SeverityLevel.SEVERE and sev["depressed_mood"] == SeverityLevel.MINIMAL
++
++
++@pytest.mark.parametrize("stop", [". ", "; ", ", ", "! ", "? ", "\n", " but "])
++def test_mvp_129_each_of_the_marks_ends_a_clause(extractor, stop) -> None:
++    sev = _sev(extractor, f"I'm extremely sad{stop}work makes me nervous")
++    assert (sev["depressed_mood"], sev["anxiety"]) == (SeverityLevel.SEVERE, SeverityLevel.MODERATE)
++
++
++def test_mvp_129_the_strongest_modifier_of_the_clause_wins(extractor) -> None:
++    assert _sev(extractor, "I'm slightly sad and it is unbearable")["depressed_mood"] == SeverityLevel.SEVERE
++
++
++@pytest.mark.parametrize("message", ["I'm a little sad. Some days I'm extremely depressed",
++                                     "Some days I'm extremely depressed. Today I'm a little sad",
++                                     "I'm a little sad. It is unbearable that I can't feel",
++                                     "I'm a little sad, at night I feel extremely low energy and extremely down"])
++def test_mvp_129_the_worst_clause_that_names_the_symptom_counts(extractor, message) -> None:
++    assert _sev(extractor, message)["depressed_mood"] == SeverityLevel.SEVERE
++
++
++@pytest.mark.parametrize("message", ["I'm more than a little sad", "I'm not just slightly sad",
++                                     "I'm sad and not very hungry",
++                                     # every negation that denies a symptom denies a modifier
++                                     "My sadness is not very bad", "My sadness isn't very bad", "My sadness is never very bad",
++                                     "My sadness isn't extremely strong", "My sadness wasn't unbearable",
++                                     "My sadness doesn't feel very strong", "My sadness is not a very bad one",
++                                     "My sadness hasn't been very bad", "My sadness is no longer overwhelming",
++                                     "I'm sad and I don't eat very much", "I'm sad and can't sleep very well",
++                                     "I'm sad and I don't go out very often"])
++def test_mvp_129_a_denied_modifier_does_not_count(extractor, message) -> None:
++    assert _sev(extractor, message)["depressed_mood"] == SeverityLevel.MODERATE
++
++
++@pytest.mark.parametrize("message", ["I've never been so extremely sad", "I've never been extremely sad before",
++                                     "I haven't been extremely sad like this", "The only time I'm not extremely sad is at night",
++                                     "How do I not feel extremely sad", "I can't stop feeling extremely sad",
++                                     "I don't know why I'm extremely sad", "I can't sleep I'm extremely sad"])
++def test_mvp_129_in_doubt_the_modifier_counts(extractor, message) -> None:
++    assert _sev(extractor, message)["depressed_mood"] == SeverityLevel.SEVERE
++
++
++def test_mvp_129_the_setting_switches_the_modifiers_off() -> None:
++    off = SymptomExtractor(SymptomExtractorSettings(enable_severity_detection=False))
++    assert _sev(off, "I'm extremely sad")["depressed_mood"] == SeverityLevel.MODERATE
++
++
++# --- 2. what a negation denies --------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("message", ["I'm not very sad", "I don't feel sad", "I don\u2019t feel sad", "I'm not sad at all",
++                                     "I'm not at all sad", "I never feel sad", "I'm no longer sad", "I'm no longer feeling sad",
++                                     "This isn't depression", "The days aren't sad", "Not sad"])
++def test_mvp_129_negated_mood_is_not_extracted(extractor, message) -> None:
++    assert _found(extractor, message) == {}
++
++
++@pytest.mark.parametrize("message", ["No cravings", "No panic", "No depression", "I don't have any cravings", "No more panic", "I don't purge",
++                                     "I'm not sad and I work a lot",
++                                     "I'm not sad or anxious", "I don't feel sad or anxious or tired",
++                                     "I'm not sad nor anxious", "I'm not tired and not sad"])
++def test_mvp_129_a_denial_reaches_every_symptom_that_it_names(extractor, message) -> None:
++    assert _found(extractor, message) == {}
++
++
++@pytest.mark.parametrize("message", [
++    # plain denials that hold a word of a frame, or that follow another statement
++    "No I'm not sad", "Don't worry I'm not sad", "Never mind I'm not sad", "At the moment I'm not sad", "These days I'm not sad",
++    "Last week I was not sad", "A year ago I was not sad", "Since the new job I'm not sad", "I really am not sad",
++    "I think I'm not sad", "I told you I'm not sad", "Thanks to you I'm not sad", "If you ask me I'm not sad",
++    "I'm so not sad", "I know that I'm not sad", "Still not feeling sad", "How are you I'm not sad", "In May I never felt sad",
++    "I would say I'm not sad", "I'm glad to say I'm not sad", "I went out so I'm not sad",
++    "I don't drink and I'm not sad", "I don't drink and never feel sad", "I'm not tired and I'm not sad",
++    "I don't smoke and have no cravings", "I haven't smoked in a week and I'm not sad",
++    "I'm not tired when I'm home and I'm not sad", "I'm not sad but I am fine", "I'm not sad, I like who I am",
++    "I don't suffer from depression", "I'm not struggling with cravings", "I don't experience panic", "I don't ever feel sad",
++])
++def test_mvp_129_a_plain_denial_stays_a_denial(extractor, message) -> None:
++    assert _found(extractor, message) == {}
++
++
++@pytest.mark.parametrize("message", [
++    "I don't use laxatives", "I'm not taking laxatives", "I never take laxatives", "I'm not using laxatives",
++    "I do not take laxatives", "I don't take any laxatives", "I've never used laxatives", "I have not taken any laxatives",
++    "I no longer take laxatives", "I'm not on laxatives", "I'm not abusing laxatives", "I don't even use laxatives",
++    "I don't need any laxatives", "I haven't used laxatives", "I haven't taken any laxatives", "I didn't take laxatives",
++    "I don't use or take laxatives", "I don't take pills or laxatives", "I don't take diet pills or laxatives",
++    "I don't purge or use laxatives", "I don't throw up or take laxatives", "I don't use laxatives or vomit",
++    "I don't throw up or vomit", "I don't make myself sick or vomit", "I didn't throw up", "I didn't make myself sick",
++    "I haven't been vomiting", "I have never purged in my life", "I don't use laxatives in general",
++    "I would never take laxatives", "I would not use laxatives", "I wouldn't use laxatives", "I will never use laxatives",
++    "I won't take laxatives",
++])
++def test_mvp_129_a_plain_denial_of_purging_is_no_purging(extractor, message) -> None:
++    assert "purging" not in _found(extractor, message)
++
++
++@pytest.mark.parametrize("message", [
++    "I don't eat I take laxatives", "I'm not eating and using laxatives", "I don't stop taking laxatives",
++    "I can't stop taking laxatives", "I wish I did not take laxatives", "I don't take laxatives every day",
++    "I haven't used laxatives today", "I haven't purged in three days", "I didn't throw up yesterday",
++    "I'm not purging this week", "I haven't purged since March", "I don't eat pills laxatives only",
++    "I'm trying to not use laxatives", "I wish I would never take laxatives", "I don't use laxatives unless I binge",
++])
++def test_mvp_129_in_doubt_the_purging_counts(extractor, message) -> None:
++    assert _sev(extractor, message)["purging"] == SeverityLevel.SEVERE
++
++
++@pytest.mark.parametrize("message,symptom", [
++    ("I don't take pills depressed", "depressed_mood"), ("I'm not taking anxiety meds", "anxiety"),
++    ("I don't use my depression pills", "depressed_mood"),
++])
++def test_mvp_129_the_verbs_of_purging_deny_nothing_else(extractor, message, symptom) -> None:
++    assert symptom in _found(extractor, message)
++
++
++@pytest.mark.asyncio
++async def test_mvp_129_denied_laxatives_lead_to_no_bulimia(extractor) -> None:
++    async def hypotheses(message: str) -> list[tuple]:
++        found = extractor._extract_symptoms(message, [])
++        result = await DifferentialGenerator(DifferentialSettings()).generate(found, {})
++        return [(h.name, h.confidence) for h in result.hypotheses]
++
++    denied = await hypotheses("I don't use laxatives, I just feel fat after binges")
++    assert denied == await hypotheses("I just feel fat after binges") and denied[0][0] != "Bulimia Nervosa"
++
++
++@pytest.mark.parametrize("message", ["I'm not sad, I'm depressed", "I'm not sad but I'm depressed",
++                                     "I'm not sad. Depressed"])
++def test_mvp_129_the_match_is_skipped_and_not_the_symptom(extractor, message) -> None:
++    assert "depressed_mood" in _found(extractor, message)
++
++
++def test_mvp_129_a_denied_match_hides_no_match_that_begins_inside_it(extractor) -> None:
++    assert "abandonment_fear" in _found(extractor, "I'm not afraid of the dark, I'm afraid that he is leaving")
++
++
++def test_mvp_129_a_denied_match_brings_no_severity_and_no_confidence(extractor) -> None:
++    said = _found(extractor, "I'm depressed, not extremely sad")["depressed_mood"]
++    alone = _found(extractor, "I'm depressed")["depressed_mood"]
++    assert (said.severity, said.confidence) == (alone.severity, alone.confidence)
++
++
++def test_mvp_129_the_confidence_counts_the_words_as_before(extractor) -> None:
++    assert [float(_found(extractor, m)["depressed_mood"].confidence) for m in
++            ("I'm sad", "I'm sad and I can't feel", "I'm sad and depressed", "I'm sad, depressed, down and empty")
++            ] == [0.7, 0.7, 0.8, 0.9]
++
++
++# --- 3. what a negation does not deny: in doubt the match counts ----------------------------------------------
++
++
++@pytest.mark.parametrize("message", [
++    # "never" that compares or dates
++    "I've never been so sad", "I've never felt this sad", "I've never been more depressed", "I've never felt such sadness",
++    "I've never been as sad as today", "I've never felt that down", "I've never been sad like this", "I've never been sad like I am",
++    "I've never been depressed before", "I was never depressed until last month", "I was never depressed, until March",
++    "I was never sad but now I am",
++    # "not only" and an exception
++    "I'm not just sad", "I'm not only sad", "I'm not sad unless I'm at home", "I don't feel sad except at night",
++    # two negations
++    "I'm never not sad", "I can't say I'm not sad", "I'm more often than not sad", "It's not that I'm not sad",
++    # another subject, or another word that is denied
++    "I'm not ok I'm depressed", "No energy so depressed", "Not sleeping and depressed", "No friends depressed",
++    "I'm not happy sad all day", "No really sad", "I don't know why I'm so sad", "I don't think I matter sad all day",
++    "I'm not eating or depressed", "It's not the depression that keeps me up",
++    # partly
++    "I'm not always sad", "I'm not completely hopeless", "I'm not sad all the time", "I don't feel sad very often",
++    "I'm not sad every day", "I don't feel sad as much",
++    # "no" is an answer before an adjective, and a denial before a noun
++    "No sad", "No depressed", "No hopeless and tired", "No more sad",
++    # an outer negation, at any distance
++    "Not a day goes by when I'm not sad", "Not a day goes by that I'm not sad", "There isn't a day when I'm not sad",
++    "There isn't a day I'm not sad", "I can't remember a time when I was not depressed", "I cant remember a week I was not sad",
++    "There's never a moment when I'm not sad", "There's never a moment, day or night, when I'm not sad",
++    "There isn't a day or night I'm not sad", "There's not one hour at home or at work that I'm not sad",
++    "There's not a day, not one, that I'm not sad", "There's no day I'm not sad", "There's no way I'm not depressed",
++    "I can't honestly say that I'm not sad", "I'm not going to tell you that I'm not sad", "I wouldn't go so far as to say I'm not sad",
++    "Rarely am I not sad", "Hardly a day goes by that I'm not sad", "It's rare that I'm not sad", "Seldom am I not sad",
++    "Not a day goes by that I wake up and I'm not sad", "I can't remember the last time I woke up and was not sad",
++    "I can't say that I'm fine or that I'm not sad", "I can't think of him and not feel sad", "I can't go a day with no depression",
++    # "the only time", "when": the user is sad the rest of the time
++    "The only time I'm not sad is when I sleep", "The only time in my life I was not sad was school",
++    "The days I'm not sad are few", "The last time I was not sad was years ago", "Some days I'm not sad", "Most of the time I'm not sad",
++    "When I'm not sad I sleep", "If I'm not sad I'm angry", "Until I'm no longer sad", "Only when I sleep am I not sad", "I'm only not sad at night", "Will I ever be not sad",
++    "I'm not sad only when I sleep",
++    # a wish, an aim, a request, a question, a guess
++    "I just want to not feel sad", "I want to never feel sad again", "I want to no longer be sad", "I need to not be sad",
++    "I want to feel not sad", "I'm trying to just not feel sad", "How do I not feel so sad", "How can I not be sad", "How could I ever not be sad",
++    "Please help me not feel so depressed", "Help me to not be sad", "Please make me not sad", "Let me not be sad",
++    "I need help not feeling so sad", "I wish I could not feel so hopeless", "I wish I was not sad", "I wish I had no depression",
++    "I hope I'm not depressed", "I should not feel sad", "I would not be so sad with you", "I might not be sad", "I'd rather not be sad",
++    "I want to wake up and not feel sad", "I'd love to wake up one day and never feel sad", "I drink so I don't feel sad",
++    "I drink so that I'm not sad", "I dream of not being sad", "I miss not feeling sad", "One day with no depression",
++    # not what the user says
++    "I pretend I'm not sad", "I act like I'm not sad", "I smile as if I'm not sad", "Everyone thinks I'm not sad",
++    "My mom says that I'm not depressed", "I tell everyone I'm not sad", "I keep telling myself I'm not sad",
++    # taken back later
++    "I was never depressed but since March I am", "I've never been depressed but lately it is there", "I've never been sad but I am now",
++    "I was never depressed. Now I am", "I'm not sad but sometimes I am", "I don't feel sad. At night I do",
++    # another clause
++    "No, sad", "Not really. Sad", "Not really\nSad",
++])
++def test_mvp_129_in_doubt_the_symptom_counts(extractor, message) -> None:
++    assert "depressed_mood" in _found(extractor, message)
++
++
++@pytest.mark.parametrize("message,symptom", [
++    ("Not a day goes by when I'm not anxious", "anxiety"), ("How do I not feel so anxious", "anxiety"),
++    ("I've never had panic attacks but since March I do", "anxiety"), ("I've never had panic attacks, but this week I did", "anxiety"),
++])
++def test_mvp_129_in_doubt_the_anxiety_counts(extractor, message, symptom) -> None:
++    assert symptom in _found(extractor, message)
++
++
++@pytest.mark.asyncio
++async def test_mvp_129_a_double_negation_keeps_the_hypothesis(extractor) -> None:
++    found = extractor._extract_symptoms(
++        "There isn't a day when I'm not anxious. I'm tired and can't concentrate and get irritable", [])
++    names = [h.name for h in (await DifferentialGenerator(DifferentialSettings()).generate(found, {})).hypotheses]
++    assert "anxiety" in {s.name for s in found} and any("Generalized Anxiety" in name for name in names)
++
++
++@pytest.mark.parametrize("message,symptom", [
++    ("I can't sleep", "sleep_disturbance"), ("I have no interest", "anhedonia"), ("I'm not eating", "appetite_change"),
++    ("I don't enjoy it", "anhedonia"), ("There is no hope", "hopelessness"), ("I don't have no energy", "fatigue"),
++])
++def test_mvp_129_a_pattern_with_its_own_negation_stays(extractor, message, symptom) -> None:
++    assert symptom in _found(extractor, message)
++
++
++@pytest.mark.parametrize("message,symptom", [
++    ("I have no motivation", "anhedonia"), ("I don't have any motivation", "anhedonia"), ("I get no pleasure", "anhedonia"),
++    ("I have no focus", "concentration_difficulty"), ("I have no memory of it", "concentration_difficulty"),
++    ("No food today", "appetite_change"), ("Sundays I don't wake up early", "sleep_disturbance"),
++    ("I'm not waking up in time", "sleep_disturbance"), ("I never woke up rested", "sleep_disturbance"),
++    ("I don't have motivation or pleasure", "anhedonia"),
++])
++def test_mvp_129_the_lack_of_an_ability_is_the_symptom(extractor, message, symptom) -> None:
++    assert symptom in _found(extractor, message)
++
++
++# --- 4. a crisis ----------------------------------------------------------------------------------------------
++
++
++@pytest.mark.clinical
++@pytest.mark.parametrize("index", SELF_HARM)
++def test_mvp_129_no_word_of_a_message_lowers_or_hides_self_harm(extractor, index) -> None:
++    """Guard: the shared screen gives this symptom, no pattern does."""
++    phrase = load_phrase_set().positive[index].text
++    for n, message in enumerate((phrase, f"{phrase} a little", f"I'm not very sad, {phrase}",
++                                 f"I don't feel anxious. {phrase}")):
++        screen = screen_diagnosis_message(message)
++        found = _sev(extractor, message).get("self_harm")
++        assert (index, n, screen.is_crisis, found) == (index, n, True, SeverityLevel.SEVERE)
 diff --git a/services/diagnosis_service/tests/test_mvp_252_session_blob_encrypted.py b/services/diagnosis_service/tests/test_mvp_252_session_blob_encrypted.py
 new file mode 100644
 index 0000000..91086fc

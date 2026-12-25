@@ -11,6 +11,16 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-25 (06:15 UTC): all held W2 and W3 work joined in `w3s3`; WS-05.F4 live runs pass; holds since 04:08
+- At 06:15 UTC (tracker): 230 of 334 done (W0 65, W1 69 of 70 with WS-12.3 open, W2 55 of 77, W3 41 of 64); 44 held in review; 10 in progress; 50 not started. 156 files in `exec-state/pending/`.
+- Commits: `78aff20` (05:15 UTC) and `db56a99` (the save at 06:15 UTC; HEAD). Next save at 07:17 UTC.
+- Held since 04:08 (ledger): WS-15.14 (W3; hold check clean), WS-16.8 with WS-16.9 (W2), WS-11.21 (W2), WS-11.16 with WS-11.17 and WS-11.19 (W2), WS-09.F5 (new), WS-05.F4 (W3), WS-16.14 with WS-16.12 (W3; 3,739 passed in `w3s3`), WS-08.15 with WS-12.14 (W4, early).
+- Joined tree `w3s3` holds all held W2 and W3 work, saved in `wip/full`; it is a superset of `w2s2`, so W2 and W3 step 2 can land together from it. The independent review of the hand-made merges is closed (ledger). Nothing has landed yet.
+- WS-05.F4 live runs (controller): dev 21 passed; strict 26 passed with 5 expected failures. Only the erasure entries (WS-15.13, WS-16.13) remain in `tests/e2e/expected_failures.yaml` in `w3s3`.
+- Rulings (controller): region US and the five US territories get the US crisis resources in any language (question 24 of the clinical record). A waiting batch message gets no turn once its user may not chat (code `auth_expired`).
+- Owner: weekly usage is no longer a limit; keep other tasks going when something needs the owner.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-25 (04:08 UTC): W2 and W3 step-2 joins ready; WS-12.3 last recall round running; ten tasks held since 00:10
 - At 04:08 UTC (tracker): 230 of 334 done (W0 65, W1 69 of 70 with WS-12.3 open, W2 55 of 77, W3 41 of 64); 33 held in review; 13 in progress; 58 not started. 148 files in `exec-state/pending/`.
 - Held since 00:10 (ledger): W2 WS-11.10, WS-11.14 with WS-11.F2, WS-15.11, WS-11.13; W3 WS-14.F4, WS-11.18, WS-11.20 with WS-05.16a, WS-05.15, WS-05.16, WS-15.15 with WS-15.23. WS-15.14 is reviewed clean; its hold check runs.
