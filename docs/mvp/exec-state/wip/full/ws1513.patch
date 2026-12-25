@@ -45711,7 +45711,7 @@ index dd1b53d..fe37ce6 100644
          """Get tracker statistics."""
          return {
 diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
-index 6caeb2d..547d838 100644
+index 6caeb2d..0f4bd3a 100644
 --- a/services/therapy_service/src/domain/service.py
 +++ b/services/therapy_service/src/domain/service.py
 @@ -5,32 +5,40 @@ Evidence-based hybrid (rules+LLM) therapy with CBT/DBT/ACT/MI/Mindfulness modali
@@ -46553,7 +46553,7 @@ index 6caeb2d..547d838 100644
  
          # Publish session ended event before deleting session
          if self._event_bus:
-@@ -524,72 +1010,165 @@ class TherapyOrchestrator(ServiceBase):
+@@ -524,72 +1010,163 @@ class TherapyOrchestrator(ServiceBase):
              )
              await self._event_bus.publish(event)
  
@@ -46663,8 +46663,6 @@ index 6caeb2d..547d838 100644
 +                raise SessionPersistConflict(session_id)
 +            if not await self._raise_record(session_id, session.current_risk, session.safety_flags):
 +                raise SessionErased(session_id)
-+        except SessionErased:
-+            raise
 +        except (Exception, asyncio.CancelledError):
 +            await self._correct_failed_end(session_id)
 +            raise
@@ -46779,7 +46777,7 @@ index 6caeb2d..547d838 100644
  
      async def _publish_crisis(
          self, user_id: UUID, session_id: UUID, screen: ScreenResult, turn_id: UUID
-@@ -624,11 +1203,12 @@ class TherapyOrchestrator(ServiceBase):
+@@ -624,11 +1201,12 @@ class TherapyOrchestrator(ServiceBase):
      ) -> TherapyMessageResult:
          """Answer a crisis with the resources of ``locale``, whatever the session store does.
  
@@ -46794,7 +46792,7 @@ index 6caeb2d..547d838 100644
          if session is not None:
              self._session_manager.transition_phase(session_id, SessionPhase.CLOSING, trigger="crisis_protocol")
              # REV-16: durably persist the crisis escalation (safety_flags + current_risk
-@@ -653,7 +1233,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -653,7 +1231,7 @@ class TherapyOrchestrator(ServiceBase):
          """True when the session stands at ELEVATED or above. Reads the cached session as well: another request
          may have replaced it, with a higher risk, while this turn waited."""
          cached = self._session_manager.get_session(session.session_id) or session
@@ -46803,7 +46801,7 @@ index 6caeb2d..547d838 100644
  
      async def _generate_response(
          self,
-@@ -662,6 +1242,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -662,6 +1240,7 @@ class TherapyOrchestrator(ServiceBase):
          technique: TechniqueDTO | None,
          treatment_plan: TreatmentPlanDTO,
          conversation_history: list[dict[str, str]],
@@ -46811,7 +46809,7 @@ index 6caeb2d..547d838 100644
          locale: str,
          time_left: Callable[[], float],
      ) -> tuple[str, str | None, bool]:
-@@ -669,7 +1250,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -669,7 +1248,8 @@ class TherapyOrchestrator(ServiceBase):
          Generate therapeutic response using LLM with fallback to templates.
  
          Returns the reply and None, or a fallback and the degraded reason; then whether the reply is the
@@ -46821,7 +46819,7 @@ index 6caeb2d..547d838 100644
          or above is that check-in with the resources of ``locale``, never a phase template (MVP-098).
          """
          error_type = None
-@@ -677,8 +1259,11 @@ class TherapyOrchestrator(ServiceBase):
+@@ -677,8 +1257,11 @@ class TherapyOrchestrator(ServiceBase):
              if self._llm_client is None or not self._llm_client.is_available:
                  raise LLMUnavailableError("not_configured", SERVICE_NAME)
              from ..infrastructure import get_therapy_prompt
@@ -46834,7 +46832,7 @@ index 6caeb2d..547d838 100644
              )
              context = None
              if technique:
-@@ -690,6 +1275,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -690,6 +1273,7 @@ class TherapyOrchestrator(ServiceBase):
                      system_prompt=system_prompt,
                      user_message=message,
                      conversation_history=conversation_history,
@@ -46842,7 +46840,7 @@ index 6caeb2d..547d838 100644
                      context=context,
                      service_name="therapy_service",
                      metadata={
-@@ -760,7 +1346,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -760,7 +1344,7 @@ class TherapyOrchestrator(ServiceBase):
          if target_phase:
              self._session_manager.transition_phase(session_id, target_phase, trigger="automatic")
  
@@ -46851,7 +46849,7 @@ index 6caeb2d..547d838 100644
          """Create homework assignment from technique, using HomeworkManager when available."""
          if not technique.requires_homework:
              return None
-@@ -779,13 +1365,10 @@ class TherapyOrchestrator(ServiceBase):
+@@ -779,13 +1363,10 @@ class TherapyOrchestrator(ServiceBase):
              }
              template_name = template_map.get(technique.name)
              if template_name:
@@ -46867,7 +46865,7 @@ index 6caeb2d..547d838 100644
                      technique_id=technique.technique_id,
                  )
                  if assignment:
-@@ -812,12 +1395,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -812,12 +1393,8 @@ class TherapyOrchestrator(ServiceBase):
              technique_id=technique.technique_id, due_date=None, completed=False,
          )
  
@@ -46882,7 +46880,7 @@ index 6caeb2d..547d838 100644
          return TreatmentPlanDTO(
              plan_id=plan_id,
              user_id=plan.user_id,
-@@ -825,7 +1404,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -825,7 +1402,7 @@ class TherapyOrchestrator(ServiceBase):
              severity=plan.severity,
              primary_modality=plan.primary_modality,
              adjunct_modalities=plan.adjunct_modalities,
@@ -46891,7 +46889,7 @@ index 6caeb2d..547d838 100644
              sessions_completed=plan.total_sessions_completed,
              skills_acquired=plan.skills_acquired,
          )
-@@ -881,7 +1460,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -881,7 +1458,7 @@ class TherapyOrchestrator(ServiceBase):
          if not session:
              return None
  
@@ -46900,7 +46898,7 @@ index 6caeb2d..547d838 100644
  
      async def assign_homework(
          self, session_id: UUID, homework: HomeworkDTO, user_id: UUID | None = None
-@@ -914,11 +1493,34 @@ class TherapyOrchestrator(ServiceBase):
+@@ -914,11 +1491,34 @@ class TherapyOrchestrator(ServiceBase):
          return self._technique_selector.get_techniques_by_modality(modality)
  
      async def delete_session(self, session_id: UUID) -> None:
@@ -46939,7 +46937,7 @@ index 6caeb2d..547d838 100644
  
      async def erase_user_data(
          self, user_id: UUID, *, audit_emit: Any = None
-@@ -926,8 +1528,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -926,8 +1526,8 @@ class TherapyOrchestrator(ServiceBase):
          """GDPR right-to-erasure (REV-17): erase ALL of a user's therapy PHI.
  
          Drives the service's :class:`UserDataErasure` across every registered
@@ -46950,7 +46948,7 @@ index 6caeb2d..547d838 100644
          via the orchestrator's fail-loud contract — ``ErasureIncomplete`` if any
          store fails, so a partial erasure is never reported complete.
          """
-@@ -938,19 +1540,16 @@ class TherapyOrchestrator(ServiceBase):
+@@ -938,19 +1538,16 @@ class TherapyOrchestrator(ServiceBase):
          # therapy_sessions, outcome_measures) are RLS-protected, so an
          # admin-triggered erasure (request GUC = admin) would be RLS-filtered to the
          # admin's own rows and silently delete NOTHING while attesting the erasure
@@ -46980,7 +46978,7 @@ index 6caeb2d..547d838 100644
  
      async def get_user_progress(self, user_id: UUID) -> dict[str, Any]:
          """
-@@ -976,6 +1575,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -976,6 +1573,8 @@ class TherapyOrchestrator(ServiceBase):
              - mood_trend: Overall mood trajectory
              - engagement_score: Average engagement across sessions
          """
@@ -46989,7 +46987,7 @@ index 6caeb2d..547d838 100644
          # Get session history from session manager
          completed_sessions = 0
          total_minutes = 0
-@@ -1002,8 +1603,10 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1002,8 +1601,10 @@ class TherapyOrchestrator(ServiceBase):
                          session_dates.append(ps.started_at)
                          if last_session is None or ps.started_at > last_session:
                              last_session = ps.started_at
@@ -54022,10 +54020,10 @@ index 0000000..2678918
 +    assert response.status_code == 409 and response.json()["detail"]["code"] == "SESSION_BUSY"
 diff --git a/services/therapy_service/tests/test_mvp_198_erasure_across_workers.py b/services/therapy_service/tests/test_mvp_198_erasure_across_workers.py
 new file mode 100644
-index 0000000..bf8c753
+index 0000000..a7eb07a
 --- /dev/null
 +++ b/services/therapy_service/tests/test_mvp_198_erasure_across_workers.py
-@@ -0,0 +1,538 @@
+@@ -0,0 +1,579 @@
 +"""MVP-198 / MVP-097: ``user.deleted`` reaches one worker, while others hold the user's sessions and are in the middle
 +of a turn. A marker of the user in Redis, which every write watches, keeps all of them from bringing anything back."""
 +from __future__ import annotations
@@ -54305,6 +54303,33 @@ index 0000000..bf8c753
 +    assert _held(here, world.uid) == held and held["homework"] == held["count"] == 1
 +
 +
++async def test_mvp_198_a_worker_that_learns_late_of_an_old_erasure_keeps_the_new_session() -> None:
++    """The user has started again after the lock, while Redis could not tell this worker of the erasure."""
++    world = _World()
++    here = world.worker()
++    await world.erase(world.worker())
++    await end_erasure_lock(world.uid, store=world.look)
++    _once(here._session_store, "erased_until", before=_down)
++    sid = (await here.start_session(world.uid, uuid4(), {})).session_id
++    here._erased_users.clear()
++    here._session_manager.put_session(old := SessionState(
++        user_id=world.uid, started_at=datetime.now(UTC) - timedelta(days=1)))
++    here._session_manager._user_session_counts[world.uid] = 5
++    assert (await here.process_message(sid, world.uid, NORMAL, [])).success is True
++    [kept] = here._session_manager.get_user_sessions(world.uid)
++    assert (kept.session_id, kept.messages[-1]["content"]) == (sid, NORMAL) and old.session_id != sid
++    assert here._session_manager.get_user_session_count(world.uid) == 1
++
++
++async def test_mvp_198_a_start_whose_session_is_refused_fails_and_publishes_nothing() -> None:
++    world = _World()
++    here = world.worker()
++    _at_exec(here._session_store, lambda: world.erase(world.worker()))
++    start = await here.start_session(world.uid, uuid4(), {})
++    assert (start.success, start.error_code) == (False, "TREATMENT_PLAN_NOT_FOUND")
++    assert not any(_held(here, world.uid).values()) and await world.left() == []
++
++
 +# ---- A turn that is running ----
 +
 +class _Waiting:
@@ -54412,6 +54437,19 @@ index 0000000..bf8c753
 +    assert await world.look._client.get(marker_key("removal", sid)) == before and await world.left() == []
 +
 +
++async def test_mvp_198_a_late_risk_meets_an_erasure_that_has_not_reached_the_records_yet() -> None:
++    """The marker is there, the record too: it may not be raised, and that is no failure to report."""
++    world = _World()
++    here, there = world.worker(), world.worker()
++    sid = await world.session(here)
++    assert await there.get_session_state(sid) is not None and (await here.end_session(sid, world.uid)).success is True
++    _once(there._unit_of_work.sessions, "get", after=lambda: world.look.delete_user_data(world.uid))
++    result = await there.process_message(sid, world.uid, CRITICAL_TEXT, [])
++    assert result.success is True and result.degraded == []
++    assert (await world.uow.sessions.get(sid)).current_risk == RiskLevel.NONE
++    assert not any(_held(there, world.uid).values())
++
++
 +# ---- An outage ----
 +
 +async def test_mvp_198_a_start_goes_on_when_nobody_can_say_whether_the_user_is_erased() -> None:
@@ -54500,7 +54538,8 @@ index 0000000..bf8c753
 +        elif operation == "delete":
 +            await here.delete_session(sid)
 +        else:
-+            await _contact(here, operation, world.uid, sid)
++            refused = await _contact(here, operation, world.uid, sid)
++            assert refused or operation != "end" or calls["made"] <= pause, pause
 +        if calls["made"] <= pause:
 +            break
 +        assert await world.left() == [], pause
@@ -55722,10 +55761,10 @@ index 0000000..65fb071
 +    assert entries["safety_alerts_triggered"]["alert_count"] == len(response.json()["safety_alerts"]) >= 1
 diff --git a/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py b/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py
 new file mode 100644
-index 0000000..ca9e3ab
+index 0000000..d77279a
 --- /dev/null
 +++ b/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py
-@@ -0,0 +1,403 @@
+@@ -0,0 +1,404 @@
 +"""MVP-320: the Redis session blob holds no plaintext transcript and does not grow without bound."""
 +from __future__ import annotations
 +
@@ -55894,7 +55933,8 @@ index 0000000..ca9e3ab
 +    for call in calls:
 +        with pytest.raises(PHIDecryptError) as failure:  # a ValueError would be a 400, as if the client were wrong
 +            await call
-+        assert MARK not in f"{failure.value!r} {failure.value.__cause__!r} {failure.value.__context__!r}"
++        chained = failure.value.__context__
++        assert MARK not in f"{failure.value!r} {chained!r} {vars(chained) if chained else ''}"  # a JSON error holds the text
 +    assert await client.get(_key(session.session_id)) == before
 +    assert await store.remove_session(session.session_id) is None and await client.get(_key(session.session_id)) is None
 +    assert (await store.raise_removed(session.session_id, RiskLevel.NONE, []))[0] == RiskLevel.HIGH

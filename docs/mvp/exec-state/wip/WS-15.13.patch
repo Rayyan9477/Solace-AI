@@ -93,6 +93,58 @@ index 0000000..433aab2
 +
 +## Not verified
 +No full stack, no strict start, no real Kafka (the consumer ran on the real event plane and the real outbox, with a broker in memory). Two workers were two orchestrators in one process. No deleter that hangs was tested here; the shared consumer has that test.
+diff --git a/docs/mvp/exec-state/reports/WS-15.16-report.md b/docs/mvp/exec-state/reports/WS-15.16-report.md
+new file mode 100644
+index 0000000..55fcf46
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-15.16-report.md
+@@ -0,0 +1,46 @@
++# WS-15.16 report: encrypted, capped therapy session blobs in Redis (MVP-320)
++
++Status: DONE. Base tree `7838bd8d9d1a5779d74c7009b313b82074546ef0` (`WS-15.13:done`); the head tree is `WS-15.16:head` in `snapshots.log`, the same tree as `WS-15.13:head`. No git writes.
++
++## How it works now
++- The stored value is `{"user_id", "version", "enc"}`. The session is in `enc`: IF-13 codec, field `therapy_session_blob`, bound to its user. The shape is that of WS-16.8 without `write_id`; therapy compares the time of the write (`updated_at`) for that, and it stays inside `enc`.
++- Every reader goes through `_open`: `get_session`, `get_active_sessions`, `try_save_session`, `remove_session`. It also checks that the blob is the one of this session.
++- **A blob that cannot be decrypted is never overwritten,** as nobody knows the risk that it holds. The write fails with `PHIDecryptError`.
++
++| Turn on such a session | Answer |
++|---|---|
++| cached on this worker | the reply, with `session_store_unavailable` and `session_persist_failed` |
++| not cached, crisis | the crisis reply with the resources, one page |
++| not cached, other | 404 `SESSION_NOT_FOUND` (with the resources at ELEVATED), so that the orchestrator starts a new session |
++
++- It can be deleted; the marker of the removal then counts it as HIGH. An end or a read of the state still answers 500, as for any stored session that cannot be read.
++- **Limit:** the newest 50 messages are stored (`THERAPY_SESSION_STORE_MAX_MESSAGES`), and the copy in memory is cut to them after a write that succeeded. The smallest allowed value is 11, because a rule of the closing phase asks for more than 10 messages.
++- **Strict** refuses to start without the codec (`StartupDependencyError("phi_codec")`, after the check of Redis), and the store refuses it too. Dev without a codec stores clear text and warns once.
++- The marker of WS-15.13 is asked before the blob is opened, so a wrong key hides no erasure.
++
++## Files
++- `services/therapy_service/src/`: `infrastructure/redis_session_repository.py`, `main.py`, `domain/service.py` (the 404 above; the delete of an unreadable copy).
++- New: `services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py`.
++- Set-up only: `runtime_fakes.py` (`synthetic_codec`), `test_mvp_094_crisis_event.py` and `test_mvp_194_memory_context_contract.py` (their strict cases need a codec), `test_mvp_097_erasure_all_stores.py` (its stores encrypt).
++
++## RED
++37 of 38 failed: `TypeError: ... unexpected keyword argument 'codec'`. With an argument that is accepted and ignored: 30 failed, such as `KeyError: 'enc'`, `300 == 50`, `DID NOT RAISE RuntimeError`. The 8 that passed are guards of what was right already.
++
++## GREEN and regression
++38 passed. The regression ran once for both tasks: see the report of WS-15.13.
++
++## Mutations
++@@MUTE@@
++
++## Rulings (proposed; the two of the readiness file are applied)
++1. A calm message to a session that nobody can decrypt answers 404, not 500 - with an error every message of that session would fail for up to 24 h - cost if wrong: during a wrong key the user gets a new session, without the risk of the old one; what is stored stays.
++2. An end of such a session stays a 500 - it would otherwise succeed without the clinical record - cost if wrong: one `except`.
++3. An unreadable copy that is deleted counts as HIGH - "unknown" is never safe, as for an unknown risk level - cost if wrong: a record that says HIGH for a session that was calm.
++
++## Hand-offs
++- **WS-15.20:** the other half of MVP-320 is open: `session_number` still comes from a counter of the process.
++- **Deploy:** in strict, live sessions from before this change are clear text and count as unreadable (ruling of the readiness file). They end after 24 h.
++- `safety_flags` in the marker of a removed session are category codes in clear (WS-15.9), for 2 h, without an id.
++
++## Not verified
++No full stack and no strict start with real settings. A rotation of the key was tested with a wrong key only; retired keys have their own suite (WS-09).
 diff --git a/services/therapy_service/src/domain/homework.py b/services/therapy_service/src/domain/homework.py
 index d960732..6c272f3 100644
 --- a/services/therapy_service/src/domain/homework.py
@@ -129,7 +181,7 @@ index 7d422ee..fe37ce6 100644
          """Get tracker statistics."""
          return {
 diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
-index 19fa703..547d838 100644
+index 19fa703..0f4bd3a 100644
 --- a/services/therapy_service/src/domain/service.py
 +++ b/services/therapy_service/src/domain/service.py
 @@ -18,6 +18,7 @@ from solace_clinical import (
@@ -497,19 +549,17 @@ index 19fa703..547d838 100644
          from ..infrastructure.redis_session_repository import SessionPersistConflict
          session_id, record = session.session_id, None
          if self._unit_of_work:
-@@ -965,7 +1091,10 @@ class TherapyOrchestrator(ServiceBase):
+@@ -965,7 +1091,8 @@ class TherapyOrchestrator(ServiceBase):
                  session = self._reconcile(self._session_manager.get_session(session_id) or session, stored)
              else:
                  raise SessionPersistConflict(session_id)
 -            await self._raise_record(session_id, session.current_risk, session.safety_flags)
 +            if not await self._raise_record(session_id, session.current_risk, session.safety_flags):
 +                raise SessionErased(session_id)
-+        except SessionErased:
-+            raise
          except (Exception, asyncio.CancelledError):
              await self._correct_failed_end(session_id)
              raise
-@@ -1217,7 +1346,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1217,7 +1344,7 @@ class TherapyOrchestrator(ServiceBase):
          if target_phase:
              self._session_manager.transition_phase(session_id, target_phase, trigger="automatic")
  
@@ -518,7 +568,7 @@ index 19fa703..547d838 100644
          """Create homework assignment from technique, using HomeworkManager when available."""
          if not technique.requires_homework:
              return None
-@@ -1236,13 +1365,10 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1236,13 +1363,10 @@ class TherapyOrchestrator(ServiceBase):
              }
              template_name = template_map.get(technique.name)
              if template_name:
@@ -534,7 +584,7 @@ index 19fa703..547d838 100644
                      technique_id=technique.technique_id,
                  )
                  if assignment:
-@@ -1380,7 +1506,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1380,7 +1504,7 @@ class TherapyOrchestrator(ServiceBase):
          from ..infrastructure.redis_session_repository import SessionPersistConflict
          try:
              stored = await _stored(self._session_store.get_session, session_id)
@@ -543,7 +593,7 @@ index 19fa703..547d838 100644
              await self._session_store.remove_session(session_id)
              return
          for _ in range(MAX_REMOVAL_TRIES):
-@@ -1402,8 +1528,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1402,8 +1526,8 @@ class TherapyOrchestrator(ServiceBase):
          """GDPR right-to-erasure (REV-17): erase ALL of a user's therapy PHI.
  
          Drives the service's :class:`UserDataErasure` across every registered
@@ -554,7 +604,7 @@ index 19fa703..547d838 100644
          via the orchestrator's fail-loud contract — ``ErasureIncomplete`` if any
          store fails, so a partial erasure is never reported complete.
          """
-@@ -1414,33 +1540,16 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1414,33 +1538,16 @@ class TherapyOrchestrator(ServiceBase):
          # therapy_sessions, outcome_measures) are RLS-protected, so an
          # admin-triggered erasure (request GUC = admin) would be RLS-filtered to the
          # admin's own rows and silently delete NOTHING while attesting the erasure
@@ -598,7 +648,7 @@ index 19fa703..547d838 100644
  
      async def get_user_progress(self, user_id: UUID) -> dict[str, Any]:
          """
-@@ -1466,6 +1575,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1466,6 +1573,8 @@ class TherapyOrchestrator(ServiceBase):
              - mood_trend: Overall mood trajectory
              - engagement_score: Average engagement across sessions
          """
@@ -1943,10 +1993,10 @@ index fee62c9..6054a36 100644
  @pytest.mark.parametrize("url", [None, "", "  "], ids=["unset", "empty", "blank"])
 diff --git a/services/therapy_service/tests/test_mvp_198_erasure_across_workers.py b/services/therapy_service/tests/test_mvp_198_erasure_across_workers.py
 new file mode 100644
-index 0000000..bf8c753
+index 0000000..a7eb07a
 --- /dev/null
 +++ b/services/therapy_service/tests/test_mvp_198_erasure_across_workers.py
-@@ -0,0 +1,538 @@
+@@ -0,0 +1,579 @@
 +"""MVP-198 / MVP-097: ``user.deleted`` reaches one worker, while others hold the user's sessions and are in the middle
 +of a turn. A marker of the user in Redis, which every write watches, keeps all of them from bringing anything back."""
 +from __future__ import annotations
@@ -2226,6 +2276,33 @@ index 0000000..bf8c753
 +    assert _held(here, world.uid) == held and held["homework"] == held["count"] == 1
 +
 +
++async def test_mvp_198_a_worker_that_learns_late_of_an_old_erasure_keeps_the_new_session() -> None:
++    """The user has started again after the lock, while Redis could not tell this worker of the erasure."""
++    world = _World()
++    here = world.worker()
++    await world.erase(world.worker())
++    await end_erasure_lock(world.uid, store=world.look)
++    _once(here._session_store, "erased_until", before=_down)
++    sid = (await here.start_session(world.uid, uuid4(), {})).session_id
++    here._erased_users.clear()
++    here._session_manager.put_session(old := SessionState(
++        user_id=world.uid, started_at=datetime.now(UTC) - timedelta(days=1)))
++    here._session_manager._user_session_counts[world.uid] = 5
++    assert (await here.process_message(sid, world.uid, NORMAL, [])).success is True
++    [kept] = here._session_manager.get_user_sessions(world.uid)
++    assert (kept.session_id, kept.messages[-1]["content"]) == (sid, NORMAL) and old.session_id != sid
++    assert here._session_manager.get_user_session_count(world.uid) == 1
++
++
++async def test_mvp_198_a_start_whose_session_is_refused_fails_and_publishes_nothing() -> None:
++    world = _World()
++    here = world.worker()
++    _at_exec(here._session_store, lambda: world.erase(world.worker()))
++    start = await here.start_session(world.uid, uuid4(), {})
++    assert (start.success, start.error_code) == (False, "TREATMENT_PLAN_NOT_FOUND")
++    assert not any(_held(here, world.uid).values()) and await world.left() == []
++
++
 +# ---- A turn that is running ----
 +
 +class _Waiting:
@@ -2333,6 +2410,19 @@ index 0000000..bf8c753
 +    assert await world.look._client.get(marker_key("removal", sid)) == before and await world.left() == []
 +
 +
++async def test_mvp_198_a_late_risk_meets_an_erasure_that_has_not_reached_the_records_yet() -> None:
++    """The marker is there, the record too: it may not be raised, and that is no failure to report."""
++    world = _World()
++    here, there = world.worker(), world.worker()
++    sid = await world.session(here)
++    assert await there.get_session_state(sid) is not None and (await here.end_session(sid, world.uid)).success is True
++    _once(there._unit_of_work.sessions, "get", after=lambda: world.look.delete_user_data(world.uid))
++    result = await there.process_message(sid, world.uid, CRITICAL_TEXT, [])
++    assert result.success is True and result.degraded == []
++    assert (await world.uow.sessions.get(sid)).current_risk == RiskLevel.NONE
++    assert not any(_held(there, world.uid).values())
++
++
 +# ---- An outage ----
 +
 +async def test_mvp_198_a_start_goes_on_when_nobody_can_say_whether_the_user_is_erased() -> None:
@@ -2421,7 +2511,8 @@ index 0000000..bf8c753
 +        elif operation == "delete":
 +            await here.delete_session(sid)
 +        else:
-+            await _contact(here, operation, world.uid, sid)
++            refused = await _contact(here, operation, world.uid, sid)
++            assert refused or operation != "end" or calls["made"] <= pause, pause
 +        if calls["made"] <= pause:
 +            break
 +        assert await world.left() == [], pause
@@ -2874,10 +2965,10 @@ index c8a3247..a448d26 100644
  
 diff --git a/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py b/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py
 new file mode 100644
-index 0000000..ca9e3ab
+index 0000000..d77279a
 --- /dev/null
 +++ b/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py
-@@ -0,0 +1,403 @@
+@@ -0,0 +1,404 @@
 +"""MVP-320: the Redis session blob holds no plaintext transcript and does not grow without bound."""
 +from __future__ import annotations
 +
@@ -3046,7 +3137,8 @@ index 0000000..ca9e3ab
 +    for call in calls:
 +        with pytest.raises(PHIDecryptError) as failure:  # a ValueError would be a 400, as if the client were wrong
 +            await call
-+        assert MARK not in f"{failure.value!r} {failure.value.__cause__!r} {failure.value.__context__!r}"
++        chained = failure.value.__context__
++        assert MARK not in f"{failure.value!r} {chained!r} {vars(chained) if chained else ''}"  # a JSON error holds the text
 +    assert await client.get(_key(session.session_id)) == before
 +    assert await store.remove_session(session.session_id) is None and await client.get(_key(session.session_id)) is None
 +    assert (await store.raise_removed(session.session_id, RiskLevel.NONE, []))[0] == RiskLevel.HIGH

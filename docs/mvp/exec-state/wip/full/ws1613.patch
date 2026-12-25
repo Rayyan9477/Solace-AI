@@ -7651,7 +7651,7 @@ index 4831937..ce50142 100644
      bias_flags: list[str] = field(default_factory=list)
 +    degraded: list[str] = field(default_factory=list)
 diff --git a/services/diagnosis_service/src/domain/service.py b/services/diagnosis_service/src/domain/service.py
-index c1f5979..c3ce2eb 100644
+index c1f5979..3cf7f91 100644
 --- a/services/diagnosis_service/src/domain/service.py
 +++ b/services/diagnosis_service/src/domain/service.py
 @@ -5,39 +5,45 @@ AMIE-inspired diagnostic reasoning with anti-sycophancy mechanisms.
@@ -7938,10 +7938,10 @@ index c1f5979..c3ce2eb 100644
 +        await self._forget_user(user_id, before)
 +        return before == _EVER or started_at < before
 +
-+    async def _is_known_erased(self, user_id: UUID, seconds: float | None = None) -> bool:
-+        """As ``_is_erased`` for a call that stores nothing: it goes on if nobody can say."""
++    async def _is_known_erased(self, user_id: UUID, seconds: float | None = None, started_at: datetime = _EVER) -> bool:
++        """As ``_is_erased`` for a call that goes on if nobody can say: it stores nothing, or its write asks again."""
 +        try:
-+            return await self._is_erased(user_id, seconds=seconds)
++            return await self._is_erased(user_id, started_at, seconds=seconds)
 +        except Exception as e:
 +            logger.warning("diagnosis_erasure_marker_not_read", error_type=type(e).__name__)
 +            return False
@@ -8048,17 +8048,18 @@ index c1f5979..c3ce2eb 100644
  
      async def assess(self, user_id: UUID, session_id: UUID, message: str,
                       conversation_history: list[dict[str, str]],
-@@ -317,6 +474,9 @@ class DiagnosisService(ServiceBase):
+@@ -317,6 +474,10 @@ class DiagnosisService(ServiceBase):
          On any other turn the chain is guarded by ``max_reasoning_time_ms``; a timeout returns a partial result
          (L-06) that keeps the risk of the turn and says ``reasoning_timeout`` in ``degraded``.
          The turn ends after ``TURN_LIMIT_SECONDS`` also while the page is still being captured.
 +        Raises ``DiagnosisSessionNotFound`` or ``DiagnosisSessionForbidden`` for a session that does not exist or that
-+        belongs to another user: after the page, and without a trace in that session. An erased user has no session. If
-+        the user is erased while the turn runs, the turn stores nothing and says ``session_persist_failed``.
++        belongs to another user: after the page, and without a trace in that session. An erased user has no session,
++        also if the erasure comes while the turn reasons. A crisis turn then keeps its reply, stores nothing and says
++        ``session_persist_failed``; so does a turn whose erasure comes later, during its write.
  
          ``current_phase`` is what the client claims, and it is ignored: the phase is that of the session. After a
          crisis the session stays in CRISIS for the crisis watch, and each turn asks the safety question. The watch
-@@ -328,47 +488,66 @@ class DiagnosisService(ServiceBase):
+@@ -328,47 +489,80 @@ class DiagnosisService(ServiceBase):
          # Nothing below can drop the page of the screen. Step 1 adds what the extractor finds to ``raised``, so that a
          # failure of the rest of the chain does not lose that either.
          raised = await self._screen_and_raise(message, user_id, session_id, turn_id)
@@ -8069,17 +8070,27 @@ index c1f5979..c3ce2eb 100644
          # _update_session operate on the real session instead of dropping the turn.
          read = await self._read_session(session_id, turn_id, crisis=raised.screen.is_crisis)
 -        result: AssessmentResult | None = None
-+        session = self._own_session(session_id, user_id)
-         began = _Began()
+-        began = _Began()
 -        if not self._is_foreign(session_id, user_id):
 -            if raised.screen.is_crisis:
 -                result = self._with_risk(
 -                    self._result_without_reasoning(self._own_session(session_id, user_id), start_time), raised.screen)
 -            else:
 -                began = self._begin(self._own_session(session_id, user_id), _now())
--                result = await self._reason(
--                    user_id, session_id, message, conversation_history, existing_symptoms, began.phase,
--                    current_differential, user_context, start_time, raised, turn_id)
++        session = self._own_session(session_id, user_id)
++        began, asking = _Began(), 0.0
++        # Only a store that answered can say that there is no such session.
++        if session is None and (read or self._is_foreign(session_id, user_id)):
++            await self._refuse_turn(session_id, user_id, raised, start_time)
++        if raised.screen.is_crisis:
++            result = self._with_risk(self._result_without_reasoning(session, start_time), raised.screen)
++        else:
++            began = self._begin(session, _now())
++            failure: Exception | None = None
++            try:
+                 result = await self._reason(
+                     user_id, session_id, message, conversation_history, existing_symptoms, began.phase,
+                     current_differential, user_context, start_time, raised, turn_id)
 -            session = await self._update_session(session_id, result, message=message, user_id=user_id, began=began,
 -                                                 crisis=raised.screen.is_crisis, read=read)
 -            if read:
@@ -8102,23 +8113,25 @@ index c1f5979..c3ce2eb 100644
 -            result.degraded = [] if read else ["session_store_unavailable"]
 -        result.degraded += await self._page_outcome(
 -            raised.page, TURN_LIMIT_SECONDS - (time.perf_counter() - start_time))
-+        # Only a store that answered can say that there is no such session.
-+        if session is None and (read or self._is_foreign(session_id, user_id)):
-+            await self._refuse_turn(session_id, user_id, raised, start_time)
-+        if raised.screen.is_crisis:
-+            result = self._with_risk(self._result_without_reasoning(session, start_time), raised.screen)
-+        else:
-+            began = self._begin(session, _now())
-+            result = await self._reason(
-+                user_id, session_id, message, conversation_history, existing_symptoms, began.phase,
-+                current_differential, user_context, start_time, raised, turn_id)
++            except Exception as e:  # never of a crisis turn
++                failure = e
++            if not raised.screen.is_crisis:
++                # The user may have been erased meanwhile. The write asks again, in what is left of the store's time.
++                asked = time.perf_counter()
++                started_at = session.started_at if session is not None else _EVER
++                if await self._is_known_erased(user_id, STORE_WAIT_SECONDS / 2, started_at):
++                    await self._refuse_turn(session_id, user_id, raised, start_time)
++                asking = time.perf_counter() - asked
++            if failure is not None:
++                raise failure
 +        session = await self._update_session(session_id, result, message=message, user_id=user_id, began=began,
 +                                             crisis=raised.screen.is_crisis, read=read)
 +        if self._is_foreign(session_id, user_id):
 +            # It came into memory while the turn ran. Nothing was written to it.
 +            await self._refuse_turn(session_id, user_id, raised, start_time)
 +        if read:
-+            await self._store_turn(session, turn_id, result, crisis=raised.screen.is_crisis)
++            await self._store_turn(session, turn_id, result, crisis=raised.screen.is_crisis,
++                                   seconds=STORE_WAIT_SECONDS - asking)
 +        else:
 +            # Another worker may have stored newer turns than the copy in memory has. A write would replace them;
 +            # the next turn that can read the store merges this one.
@@ -8157,7 +8170,7 @@ index c1f5979..c3ce2eb 100644
      @staticmethod
      def _begin(session: SessionState | None, now: datetime) -> _Began:
          """The phase that an ordinary turn starts from. CRISIS, unless the watch of the session is over: its turns AND
-@@ -411,18 +590,20 @@ class DiagnosisService(ServiceBase):
+@@ -411,18 +605,20 @@ class DiagnosisService(ServiceBase):
              return next_phase
          return DiagnosisPhase.CRISIS
  
@@ -8185,7 +8198,7 @@ index c1f5979..c3ce2eb 100644
          return False
  
      def _own_session(self, session_id: UUID, user_id: UUID) -> SessionState | None:
-@@ -434,6 +615,19 @@ class DiagnosisService(ServiceBase):
+@@ -434,6 +630,19 @@ class DiagnosisService(ServiceBase):
          """Whether the session in memory belongs to somebody else."""
          return session_id in self._active_sessions and self._own_session(session_id, user_id) is None
  
@@ -8205,10 +8218,11 @@ index c1f5979..c3ce2eb 100644
      async def _within(self, call: Coroutine[Any, Any, Any], seconds: float) -> Any:
          """The result of the call, or ``TimeoutError`` after ``seconds``. Unlike ``asyncio.wait_for`` it does not wait
          for the clean-up of a call that it cancels: that can last as long as a silent connection does."""
-@@ -531,31 +725,28 @@ class DiagnosisService(ServiceBase):
+@@ -530,32 +739,30 @@ class DiagnosisService(ServiceBase):
+         return self._with_risk(result, raised.screen)
  
      async def _store_turn(self, session: SessionState | None, turn_id: UUID, result: AssessmentResult, *,
-                           crisis: bool) -> None:
+-                          crisis: bool) -> None:
 -        """Write the session of the turn through to the durable store (REV-16: symptoms, differential, phase and
 -        safety_flags, with CAS-merge so a concurrent write can't clobber it).
 -
@@ -8216,8 +8230,10 @@ index c1f5979..c3ce2eb 100644
 -        A store that is down or does not answer in time does not take the reply: the page goes elsewhere, and an
 -        error would make the caller send the turn, and page, again.
 -        ``session`` is the one that this turn updated; without one there is nothing to store."""
++                          crisis: bool, seconds: float) -> None:
 +        """Write the session of the turn through to the durable store (REV-16: messages, symptoms, differential, phase
-+        and safety_flags, with CAS-merge so a concurrent write can't clobber it). A failure is in ``degraded``.
++        and safety_flags, with CAS-merge so a concurrent write can't clobber it), within ``seconds``. A failure is in
++        ``degraded``.
 +        ``session`` is the one that this turn updated; None if it ended or was erased while the turn ran. The reply
 +        gets the differential that the session holds after the merge."""
          if session is None:
@@ -8238,7 +8254,7 @@ index c1f5979..c3ce2eb 100644
 +            return
 +        began = time.perf_counter()
 +        reply = session.messages[-1] if result.response_text and session.messages else None
-+        stored = await self._persist_session(session, turn_id=turn_id, crisis=crisis)
++        stored = await self._persist_session(session, turn_id=turn_id, crisis=crisis, seconds=seconds)
          if session.phase is DiagnosisPhase.CRISIS and result.phase is not DiagnosisPhase.CRISIS:
 -            # The merge has brought a crisis of another worker, or another turn has found one.
 +            # The merge has brought a crisis of another worker, or another turn has found one. The history gets the
@@ -8248,14 +8264,14 @@ index c1f5979..c3ce2eb 100644
 +                reply["content"] = result.response_text
 +                stored = stored and await self._persist_session(
 +                    session, turn_id=turn_id, crisis=crisis,
-+                    seconds=STORE_WAIT_SECONDS - (time.perf_counter() - began))
++                    seconds=seconds - (time.perf_counter() - began))
 +        self._answer_with_held(session, result)
 +        if not stored:
 +            result.degraded.append("session_persist_failed")
  
      async def _run_assessment_chain(
          self, user_id: UUID, session_id: UUID, message: str,
-@@ -573,22 +764,44 @@ class DiagnosisService(ServiceBase):
+@@ -573,22 +780,44 @@ class DiagnosisService(ServiceBase):
          step1_start = time.perf_counter()
          step1_result = await self._step1_analyze(message, conversation_history, existing_symptoms,
                                                    user_id=user_id, session_id=session_id, raised=raised)
@@ -8305,7 +8321,7 @@ index c1f5979..c3ce2eb 100644
          # Forward missing_info from step 2 so step 4 can use it
          step3_result["missing_info"] = step2_result.get("missing_info", [])
          reasoning_chain.append(ReasoningStepResultDTO(
-@@ -597,33 +810,19 @@ class DiagnosisService(ServiceBase):
+@@ -597,33 +826,19 @@ class DiagnosisService(ServiceBase):
              duration_ms=int((time.perf_counter() - step3_start) * 1000), details=step3_result,
          ))
          step4_start = time.perf_counter()
@@ -8344,7 +8360,7 @@ index c1f5979..c3ce2eb 100644
          result.reasoning_chain = reasoning_chain
          result.next_question = step4_result["next_question"]
          result.response_text = step4_result["response"]
-@@ -631,6 +830,26 @@ class DiagnosisService(ServiceBase):
+@@ -631,6 +846,26 @@ class DiagnosisService(ServiceBase):
          result.processing_time_ms = int((time.perf_counter() - start_time) * 1000)
          return result
  
@@ -8371,7 +8387,7 @@ index c1f5979..c3ce2eb 100644
      async def _step1_analyze(self, message: str, history: list[dict[str, str]],
                               existing: list[SymptomDTO],
                               user_id: UUID | None = None,
-@@ -646,8 +865,15 @@ class DiagnosisService(ServiceBase):
+@@ -646,8 +881,15 @@ class DiagnosisService(ServiceBase):
          if extraction is None:
              result = {"symptoms": existing, "temporal": {}, "contextual": []}
          else:
@@ -8389,7 +8405,7 @@ index c1f5979..c3ce2eb 100644
              # An extractor can add a flag or raise the level, never lower what the screen found.
              raised.screen = self._raised_by(extraction, before)
              raised.degraded += getattr(extraction, "degraded", [])
-@@ -658,7 +884,7 @@ class DiagnosisService(ServiceBase):
+@@ -658,7 +900,7 @@ class DiagnosisService(ServiceBase):
          # Dispatch symptom extraction events
          if self._event_dispatcher and result["symptoms"]:
              for s in result["symptoms"]:
@@ -8398,7 +8414,7 @@ index c1f5979..c3ce2eb 100644
                      user_id=user_id, session_id=session_id,
                      symptom_id=s.symptom_id, symptom_name=s.name,
                      severity=s.severity, confidence=s.confidence,
-@@ -735,7 +961,7 @@ class DiagnosisService(ServiceBase):
+@@ -735,7 +977,7 @@ class DiagnosisService(ServiceBase):
                         category_count=len(screen.categories))
          reasons = await self._capture_crisis_event(user_id, session_id, screen, turn_id)
          if self._event_dispatcher is not None:
@@ -8407,7 +8423,7 @@ index c1f5979..c3ce2eb 100644
                  user_id, session_id, screen.level.value, tuple(sorted(screen.categories)), screen.detection_layer,
                  turn_id))
          return reasons
-@@ -774,11 +1000,13 @@ class DiagnosisService(ServiceBase):
+@@ -774,11 +1016,13 @@ class DiagnosisService(ServiceBase):
  
      async def _step2_hypothesize(self, symptoms: list[SymptomDTO], user_context: dict[str, Any],
                                  user_id: UUID | None = None,
@@ -8424,7 +8440,7 @@ index c1f5979..c3ce2eb 100644
                        "hitop_scores": differential.hitop_scores,
                        "degraded": getattr(differential, "degraded", [])}
          else:
-@@ -786,7 +1014,7 @@ class DiagnosisService(ServiceBase):
+@@ -786,7 +1030,7 @@ class DiagnosisService(ServiceBase):
          # Dispatch hypothesis generated events
          if self._event_dispatcher and result["hypotheses"]:
              for h in result["hypotheses"]:
@@ -8433,7 +8449,7 @@ index c1f5979..c3ce2eb 100644
                      user_id=user_id, session_id=session_id,
                      hypothesis_id=h.hypothesis_id, hypothesis_name=h.name,
                      confidence=h.confidence, dsm5_code=h.dsm5_code,
-@@ -794,6 +1022,40 @@ class DiagnosisService(ServiceBase):
+@@ -794,6 +1038,40 @@ class DiagnosisService(ServiceBase):
                  ))
          return result
  
@@ -8474,7 +8490,7 @@ index c1f5979..c3ce2eb 100644
      async def _step3_challenge(self, hypotheses: list[HypothesisDTO], symptoms: list[SymptomDTO]) -> dict[str, Any]:
          """Step 3: Challenge - Devil's Advocate adversarial review."""
          if not self._settings.enable_anti_sycophancy:
-@@ -822,17 +1084,22 @@ class DiagnosisService(ServiceBase):
+@@ -822,17 +1100,22 @@ class DiagnosisService(ServiceBase):
      async def _step4_synthesize(self, hypotheses: list[HypothesisDTO], challenge_result: dict[str, Any],
                                   phase: DiagnosisPhase, message: str,
                                   session: SessionState | None = None,
@@ -8506,7 +8522,7 @@ index c1f5979..c3ce2eb 100644
          next_question = self._generate_next_question(phase, differential, challenge_result)
          response = self._generate_response(phase, differential, next_question)
          return {"differential": differential, "next_question": next_question,
-@@ -893,8 +1160,9 @@ class DiagnosisService(ServiceBase):
+@@ -893,8 +1176,9 @@ class DiagnosisService(ServiceBase):
          return f"{response} {next_question}" if next_question else response
  
      def _determine_next_phase(self, current: DiagnosisPhase, confidence: float,
@@ -8518,7 +8534,7 @@ index c1f5979..c3ce2eb 100644
          # Safety flags override: escalate to CRISIS immediately. Only a crisis screen gives a turn any.
          if safety_flags:
              return DiagnosisPhase.CRISIS
-@@ -904,7 +1172,7 @@ class DiagnosisService(ServiceBase):
+@@ -904,7 +1188,7 @@ class DiagnosisService(ServiceBase):
          # No confidence leads out of CRISIS: only the crisis watch ends it, and it did so before the turn if it was over.
          if current == DiagnosisPhase.CRISIS:
              return DiagnosisPhase.CRISIS
@@ -8527,7 +8543,7 @@ index c1f5979..c3ce2eb 100644
              return phases[idx + 1]
          return current
  
-@@ -918,7 +1186,7 @@ class DiagnosisService(ServiceBase):
+@@ -918,7 +1202,7 @@ class DiagnosisService(ServiceBase):
          its crisis is kept for it."""
          async with self._session_lock:
              session = self._active_sessions.get(session_id)
@@ -8536,7 +8552,7 @@ index c1f5979..c3ce2eb 100644
                  self._keep_unread_crisis(session_id, user_id, result.safety_flags)
                  return None
              if session is None:
-@@ -950,13 +1218,21 @@ class DiagnosisService(ServiceBase):
+@@ -950,13 +1234,21 @@ class DiagnosisService(ServiceBase):
                  session.messages.append({"role": "user", "content": message})
              if result.response_text:
                  session.messages.append({"role": "assistant", "content": result.response_text})
@@ -8564,7 +8580,7 @@ index c1f5979..c3ce2eb 100644
              return session
  
      async def extract_symptoms(self, user_id: UUID, session_id: UUID, message: str,
-@@ -964,22 +1240,32 @@ class DiagnosisService(ServiceBase):
+@@ -964,22 +1256,32 @@ class DiagnosisService(ServiceBase):
                                 existing_symptoms: list[SymptomDTO], *,
                                 turn_id: UUID | None = None) -> ExtractionResult:
          """Extract symptoms without full assessment. The crisis screen and its page come first, as in ``assess``: at
@@ -8606,7 +8622,7 @@ index c1f5979..c3ce2eb 100644
          if extraction is not None:
              result.extracted_symptoms = extraction.symptoms
              result.updated_symptoms = existing_symptoms + extraction.symptoms
-@@ -1017,16 +1303,21 @@ class DiagnosisService(ServiceBase):
+@@ -1017,16 +1319,21 @@ class DiagnosisService(ServiceBase):
  
      async def start_session(self, user_id: UUID, session_type: str, initial_context: dict[str, Any],
                              previous_session_id: UUID | None) -> SessionStartResult:
@@ -8631,7 +8647,7 @@ index c1f5979..c3ce2eb 100644
          greeting = self._generate_greeting(session_number, previous_session_id is not None)
          logger.info("session_started", user_id=str(user_id), session_id=str(session.session_id))
          return SessionStartResult(session_id=session.session_id, session_number=session_number,
-@@ -1042,64 +1333,182 @@ class DiagnosisService(ServiceBase):
+@@ -1042,64 +1349,182 @@ class DiagnosisService(ServiceBase):
          return f"Welcome to session {session_number}. How have things been for you?"
  
      async def end_session(self, user_id: UUID, session_id: UUID, generate_summary: bool) -> SessionEndResult:
@@ -8867,7 +8883,7 @@ index c1f5979..c3ce2eb 100644
      def _generate_session_summary(self, session: SessionState) -> str:
          """Generate session summary."""
          primary = session.differential.primary.name if session.differential and session.differential.primary else "undetermined"
-@@ -1113,17 +1522,19 @@ class DiagnosisService(ServiceBase):
+@@ -1113,17 +1538,19 @@ class DiagnosisService(ServiceBase):
          return recs
  
      def _store_session_history(self, user_id: UUID, session: SessionState) -> None:
@@ -8892,7 +8908,7 @@ index c1f5979..c3ce2eb 100644
          # Fall back to repository
          if self._repository:
              try:
-@@ -1134,19 +1545,20 @@ class DiagnosisService(ServiceBase):
+@@ -1134,19 +1561,20 @@ class DiagnosisService(ServiceBase):
                      "symptom_count": len(r.symptom_summary),
                  } for r in records]
                  return HistoryResult(sessions=sessions)
@@ -8923,7 +8939,7 @@ index c1f5979..c3ce2eb 100644
  
      async def challenge_hypothesis(
          self, session_id: UUID, hypothesis_id: UUID, user_id: UUID | None = None
-@@ -1160,23 +1572,21 @@ class DiagnosisService(ServiceBase):
+@@ -1160,23 +1588,21 @@ class DiagnosisService(ServiceBase):
          against the session owner (REV-07 IDOR guard).
          """
          self._stats["challenges"] += 1
@@ -8954,7 +8970,7 @@ index c1f5979..c3ce2eb 100644
          )
  
      def _emit_erasure_audit(self, report: "ErasureReport") -> None:
-@@ -1188,48 +1598,24 @@ class DiagnosisService(ServiceBase):
+@@ -1188,48 +1614,24 @@ class DiagnosisService(ServiceBase):
          logger.info("gdpr_erasure_completed", **report.to_dict())
  
      async def delete_user_data(self, user_id: UUID) -> None:
@@ -11281,10 +11297,10 @@ index c103117..a2fc426 100644
 +    assert bridged == [] and [e.event_type for e in runtime.event_plane.events] == ["diagnosis.completed"]
 diff --git a/services/diagnosis_service/tests/test_mvp_029_erasure_marker.py b/services/diagnosis_service/tests/test_mvp_029_erasure_marker.py
 new file mode 100644
-index 0000000..6230f0e
+index 0000000..882ce60
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_029_erasure_marker.py
-@@ -0,0 +1,826 @@
+@@ -0,0 +1,903 @@
 +"""MVP-121: the erasure marker in Redis. ``user.deleted`` reaches one worker; the marker stops the writes of all of them."""
 +from __future__ import annotations
 +
@@ -11559,18 +11575,89 @@ index 0000000..6230f0e
 +async def test_mvp_121_an_erasure_while_a_turn_reasons_leaves_nothing(by) -> None:
 +    here, there, repo, publisher, uid, sid = await _workers()
 +    here._symptom_extractor.meanwhile = [lambda: (there if by == "another-worker" else here).delete_user_data(uid)]
-+    result = await _assess(here, uid, sid, SYMPTOMS)
-+    assert result.response_text and result.degraded == [NOT_STORED]  # as for a session that ends under a turn
++    for message in (SYMPTOMS, CALM):
++        with pytest.raises(DiagnosisSessionNotFound) as refusal:
++            await _assess(here, uid, sid, message)
++        assert refusal.value.degraded == [] and _holds_nothing(here) and await _nothing_is_stored(here, repo, uid)
++
++
++@pytest.mark.parametrize("by", ["another-worker", "this-worker"])
++async def test_mvp_121_an_erasure_while_a_turn_reasons_is_told_also_if_the_reasoning_fails(by) -> None:
++    """A 500 would make the caller send the message again, and nothing else asks for the marker on such a turn."""
++    here, there, repo, _, uid, sid = await _workers()
++
++    async def _erase_and_fail(*args, **kwargs):
++        await (there if by == "another-worker" else here).delete_user_data(uid)
++        raise RuntimeError("synthetic")
++
++    here._differential_generator.generate = _erase_and_fail
++    with pytest.raises(DiagnosisSessionNotFound):
++        await _assess(here, uid, sid, "I feel anxious and I worry all the time")
 +    assert _holds_nothing(here) and await _nothing_is_stored(here, repo, uid)
++
++
++async def test_mvp_121_a_reasoning_that_fails_is_still_an_error_for_everybody_else() -> None:
++    here, _, _, _, uid, sid = await _workers()
++
++    async def _fail(*args, **kwargs):
++        raise RuntimeError("synthetic")
++
++    here._differential_generator.generate = _fail
++    with pytest.raises(RuntimeError, match="synthetic"):
++        await _assess(here, uid, sid, "I feel anxious and I worry all the time")
++    assert sid in here._active_sessions
++
++
++async def test_mvp_121_an_erasure_while_a_turn_reasons_past_its_time_is_told(monkeypatch) -> None:
++    here, there, repo, _, uid, sid = await _workers()
++
++    async def _erase_and_hang():
++        await there.delete_user_data(uid)
++        await asyncio.sleep(60)
++
++    here._symptom_extractor.meanwhile = [_erase_and_hang]
++    monkeypatch.setattr(here._settings, "max_reasoning_time_ms", 300)
 +    with pytest.raises(DiagnosisSessionNotFound):
 +        await _assess(here, uid, sid, CALM)
++    assert _holds_nothing(here) and await _nothing_is_stored(here, repo, uid)
 +
 +
-+@pytest.mark.parametrize("found_by", ["screen", "extractor"])
-+async def test_mvp_121_a_crisis_turn_keeps_its_reply_when_its_user_is_erased_meanwhile(found_by) -> None:
++async def test_mvp_121_the_question_after_the_reasoning_leaves_the_write_its_time(monkeypatch) -> None:
++    """The two share the time of the store: a marker that does not answer neither fails the turn nor its write."""
++    here, _, _, _, uid, sid = await _workers()
++    save, waited = here._session_store.save_session_cas_merge, []
++
++    async def _silent(user_id):
++        await asyncio.sleep(60)
++
++    async def _goes_silent() -> None:
++        here._session_store.get_erasure = _silent
++
++    async def _slow_save(session, **kwargs):
++        await asyncio.sleep(0.2)
++        return await save(session, **kwargs)
++
++    async def _within(call, seconds):
++        waited.append(seconds)
++        return await within(call, seconds)
++
++    within, here._within = here._within, _within
++    monkeypatch.setattr(service_module, "STORE_WAIT_SECONDS", 1.0)
++    here._symptom_extractor.meanwhile = [_goes_silent]
++    here._session_store.save_session_cas_merge = _slow_save
++    assert (await _assess(here, uid, sid, CALM)).degraded == []
++    marker, write = waited[-2:]
++    assert marker == 0.5 and 0.2 < write <= 0.5
++
++
++@pytest.mark.parametrize("found_by, erased", [("screen", "at-the-write"), ("extractor", "at-the-write"),
++                                              ("extractor", "while-it-reasons")])
++async def test_mvp_121_a_crisis_turn_keeps_its_reply_when_its_user_is_erased_meanwhile(found_by, erased) -> None:
 +    """The person gets the safety question once more. The turn leaves nothing."""
 +    here, there, repo, publisher, uid, sid = await _workers()
 +    save, extract = here._session_store.try_save_session, here._symptom_extractor.extract
++    if erased == "while-it-reasons":
++        here._symptom_extractor.meanwhile = [lambda: there.delete_user_data(uid)]
 +
 +    async def _erase_first(session):
 +        await there.delete_user_data(uid)
@@ -11602,7 +11689,11 @@ index 0000000..6230f0e
 +    if marker == "expired":
 +        await here._session_store._client.delete(_marker(uid))
 +    here._session_store.get_session = _no_answer
-+    assert (await _assess(here, uid, sid, message)).degraded == ["session_store_unavailable", NOT_STORED]
++    if message == CRISIS_TEXT:
++        assert (await _assess(here, uid, sid, message)).degraded == ["session_store_unavailable", NOT_STORED]
++    else:
++        with pytest.raises(DiagnosisSessionNotFound):
++            await _assess(here, uid, sid, message)
 +    assert here._active_sessions == here._unread_crises == {} and await _nothing_is_stored(here, repo, uid)
 +    assert not [e for e in here._event_dispatcher.get_event_log() if e.event_type != "safety_flag_raised"]
 +    assert len(publisher.events) == (message == CRISIS_TEXT)
@@ -11718,7 +11809,8 @@ index 0000000..6230f0e
 +    here._symptom_extractor.meanwhile = [_erase]
 +    if case == "write-fails":
 +        here._session_store.try_save_session = _no_answer
-+    assert (await _assess(here, uid, sid, SYMPTOMS)).degraded == [NOT_STORED]
++    with pytest.raises(DiagnosisSessionNotFound):
++        await _assess(here, uid, sid, SYMPTOMS)
 +    assert _holds_nothing(here) and await _nothing_is_stored(here, repo, uid)
 +
 +
@@ -11795,7 +11887,8 @@ index 0000000..6230f0e
 +async def test_mvp_121_a_turn_leaves_nothing_on_a_worker_that_has_met_the_marker_before_its_end() -> None:
 +    here, there, repo, _, uid, sid = await _workers()
 +    here._symptom_extractor.meanwhile = [lambda: _meets_the_marker(here, there, uid, sid)]
-+    assert (await _assess(here, uid, sid, SYMPTOMS)).degraded == [NOT_STORED]
++    with pytest.raises(DiagnosisSessionNotFound):
++        await _assess(here, uid, sid, SYMPTOMS)
 +    assert _holds_nothing(here) and await _nothing_is_stored(here, repo, uid)
 +
 +
@@ -12113,7 +12206,7 @@ index 0000000..6230f0e
 +    assert (await _assess(there, other, kept, CALM)).degraded == []
 diff --git a/services/diagnosis_service/tests/test_mvp_029_erasure_purges_process_state.py b/services/diagnosis_service/tests/test_mvp_029_erasure_purges_process_state.py
 new file mode 100644
-index 0000000..1f4fd88
+index 0000000..212672e
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_029_erasure_purges_process_state.py
 @@ -0,0 +1,370 @@
@@ -12269,8 +12362,8 @@ index 0000000..1f4fd88
 +    await asyncio.wait_for(extractor.reached.wait(), 10)
 +    await svc.delete_user_data(uid)
 +    extractor.go.set()
-+    # As for a session that ends under a turn (WS-16.7): the reply stands and says that nothing was stored.
-+    assert (await turn).degraded == ["session_persist_failed"]
++    with pytest.raises(DiagnosisSessionNotFound):
++        await turn
 +    assert dispatcher.get_event_log() == [] and svc._active_sessions == {} and svc._user_history == {}
 +
 +

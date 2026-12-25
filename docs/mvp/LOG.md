@@ -11,6 +11,15 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-25 (08:20 UTC): all W2 tasks held; W2 and W3 joined in `w3s3`; regression of `w3run` run
+- At 08:20 UTC (tracker): 230 of 334 done (W0 65, W1 69 of 70 with WS-12.3 open, W2 55 of 77, W3 41 of 64); 46 held in review; 10 in progress; 48 not started. 158 files in `exec-state/pending/`. The landed counts have not changed since 06:15.
+- Pushed: `72e9ef7` (07:17 UTC) and `8138c09` (08:19 UTC; HEAD).
+- All W2 tasks are built, reviewed and held. The last two were WS-11.15 and the WS-15.9 redesign (removal marker in Redis; clean after two fix rounds, tree `393da294`). Both are joined in `w3s3` with the held W3 work. A session-store conflict on end or delete answers 409 `SESSION_BUSY` (ledger 07:11).
+- Regression of snapshot `w3run` (controller): 39 suites, about 26,000 tests, 3 reds. Two are known: the therapy `test_danger_to_others_is_flagged` (waits for the lexicon) and `test_mvp_008` `[.venv/x]` (only in worktrees). The third was corrected. The full orchestrator suite must be rerun on `w3s3` before landing.
+- Running: WS-12.3 last recall round (`wf_a9645806-82d`, `lexrev`), WS-16.13 (`wf_19188818-78b`, `ws1613`), WS-15.13 with WS-15.16 (`wf_4d355c7b-b2c`, `ws1513`), and early W4: WS-03.9 with WS-03.16, WS-08.16 with WS-08.17 and WS-05.18a, WS-16.16 with WS-16.17.
+- Order after this: lexicon lane, W1 landing step 2, live runs (dev, strict, phrase recall, staging smoke), W1 barrier; then W2 and W3 land together from `w3s3`; then W4 and W5.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-25 (06:15 UTC): all held W2 and W3 work joined in `w3s3`; WS-05.F4 live runs pass; holds since 04:08
 - At 06:15 UTC (tracker): 230 of 334 done (W0 65, W1 69 of 70 with WS-12.3 open, W2 55 of 77, W3 41 of 64); 44 held in review; 10 in progress; 50 not started. 156 files in `exec-state/pending/`.
 - Commits: `78aff20` (05:15 UTC) and `db56a99` (the save at 06:15 UTC; HEAD). Next save at 07:17 UTC.

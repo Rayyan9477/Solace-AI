@@ -342,10 +342,10 @@ index 0000000..c95f2ec
 +esac
 diff --git a/deploy/backup/solace-backup.sh b/deploy/backup/solace-backup.sh
 new file mode 100644
-index 0000000..b5482c9
+index 0000000..8c4af7c
 --- /dev/null
 +++ b/deploy/backup/solace-backup.sh
-@@ -0,0 +1,572 @@
+@@ -0,0 +1,595 @@
 +#!/bin/sh
 +# solace-backup: continuous encrypted backup of Postgres (MVP-037, D-09). Runs as root in solace/pg-backup.
 +#
@@ -357,11 +357,14 @@ index 0000000..b5482c9
 +#          file BACKUP_ENCRYPTION_KEY. manifest.json comes last: a directory without it is a backup that was cut off.
 +# Archive: Postgres copies finished WAL into /wal-spool only while /wal-spool/.enabled exists. A clean stop removes it,
 +#          so the spool cannot fill the disk while nobody empties it; before that it ships the WAL that is still open.
-+#          It leaves .tail instead: with that, Postgres still puts the next 16 files into the spool, because the other
-+#          services write on while the stack stops. The next agent, or a restore, takes them from there.
++#          It leaves .tail instead, which holds a number: until the spool has so many files, Postgres still puts its WAL
++#          there, because the other services write on while the stack stops. That is 16 files more than waited already. The
++#          next agent, or a restore, takes them from there.
 +#          While .enabled is missing there may be a gap in the WAL, which only a new base backup closes. /wal-spool/.gap
 +#          remembers the gap until that backup is complete (and, with S3, uploaded), also when the agent is killed in
 +#          between. After a crash of the agent .enabled is still there, and nothing is lost.
++#          The agent also ships /wal-restore/kept: WAL that only a replaced data directory had, and that the restore did
++#          not replay.
 +# Metric:  /textfile/solace_backup.prom, solace_backup_last_success_timestamp_seconds. postgres_base: the end of the
 +#          newest base backup. postgres_wal: at this moment Postgres answered, archived without an error, and nothing was
 +#          waiting in the spool, so an idle database is fresh too. With S3 both count only after the upload.
@@ -374,6 +377,8 @@ index 0000000..b5482c9
 +TARGET=/backup-target
 +SPOOL=/wal-spool
 +GAP=$SPOOL/.gap
++TAIL_FILES=16 # 256 MB
++KEPT=/wal-restore/kept
 +WORK=/work
 +TEXTFILE=/textfile
 +RUN=/run/solace-backup
@@ -614,7 +619,7 @@ index 0000000..b5482c9
 +fail_base() { log "error: base backup failed: $1"; return 1; }
 +
 +take_base() { # needs the lock
-+    local plain out label started file
++    local plain out label end started file
 +    empty_work # only the holder of the lock uses it, so this is what a killed run left
 +    probe_server || { fail_base "Postgres does not answer"; return 1; }
 +    is_our_target || { fail_base "$FOREIGN"; return 1; }
@@ -627,25 +632,26 @@ index 0000000..b5482c9
 +    done
 +    plain=$WORK/$BACKUP_ID out=$TARGET/base/$BACKUP_ID
 +    mkdir -m 0700 "$plain" && chown postgres:postgres "$plain" && mkdir "$out" || { fail_base "cannot write"; return 1; }
-+    child su-exec postgres pg_basebackup -h postgres -p 5432 -U postgres -w -D "$plain" -Ft -z -X stream -c fast --no-manifest >&2 ||
-+        { fail_base "pg_basebackup"; return 1; }
++    child su-exec postgres pg_basebackup -h postgres -p 5432 -U postgres -w -D "$plain" -Ft -z -X stream -c fast --no-manifest --verbose >"$RUN_DIR/pg_basebackup.log" 2>&1 ||
++        { cat "$RUN_DIR/pg_basebackup.log" >&2; fail_base "pg_basebackup"; return 1; }
++    end=$(sed -n 's/^.*write-ahead log end point: \([0-9A-F]*\/[0-9A-F]*\)$/\1/p' "$RUN_DIR/pg_basebackup.log")
 +    for file in "$plain"/*; do
 +        case ${file##*/} in base.tar.gz | pg_wal.tar.gz) ;; *) fail_base "unexpected ${file##*/} (tablespaces are not supported)"; return 1 ;; esac
 +    done
 +    label=$(tar -xzOf "$plain/base.tar.gz" backup_label) || { fail_base "it has no backup_label"; return 1; }
 +    encrypt "$plain/base.tar.gz" "$out/base.tar.gz.gpg" --compress-algo none &&
 +        encrypt "$plain/pg_wal.tar.gz" "$out/pg_wal.tar.gz.gpg" --compress-algo none || { fail_base "encryption"; return 1; }
-+    printf '%s\n' "$label" | write_manifest "$out/manifest.json" "$started" || { fail_base "the manifest"; return 1; }
++    printf '%s\n' "$label" | write_manifest "$out/manifest.json" "$started" "$end" || { fail_base "the manifest"; return 1; }
 +    log "base backup $BACKUP_ID is complete"
 +}
 +
-+write_manifest() { # <file> <started>; stdin: the backup_label
++write_manifest() { # <file> <started> <end position>; stdin: the backup_label
 +    local label lsn segment timeline
 +    label=$(cat)
 +    lsn=$(printf '%s\n' "$label" | sed -n 's/^START WAL LOCATION: \([0-9A-F/]*\) (file .*/\1/p')
 +    segment=$(printf '%s\n' "$label" | sed -n 's/^START WAL LOCATION: .* (file \([0-9A-F]\{24\}\)).*/\1/p')
 +    timeline=$(printf '%s\n' "$label" | sed -n 's/^START TIMELINE: \([0-9]*\)$/\1/p')
-+    [ -n "$lsn" ] && [ -n "$segment" ] && [ -n "$timeline" ] || return 1
++    [ -n "$lsn" ] && [ -n "$segment" ] && [ -n "$timeline" ] && [ -n "$3" ] || return 1
 +    cat >"$1.part" <<END && sync "$1.part" && mv "$1.part" "$1" && sync "${1%/*}"
 +{
 +  "backup_id": "$BACKUP_ID",
@@ -656,7 +662,8 @@ index 0000000..b5482c9
 +  "system_identifier": "$SERVER_SYSID",
 +  "timeline": $timeline,
 +  "start_lsn": "$lsn",
-+  "start_wal_segment": "$segment"
++  "start_wal_segment": "$segment",
++  "end_lsn": "$3"
 +}
 +END
 +}
@@ -746,6 +753,19 @@ index 0000000..b5482c9
 +    HISTORY_DONE=$SERVER_TIMELINE
 +}
 +
++# What a restore took out of the old data directory and did not replay. Only while Postgres runs, because until then a restore
++# may be reading it, and only from timelines that are over: a file of the present one may still grow under its own name.
++ship_kept() {
++    local file name
++    [ -d "$KEPT" ] && mkdir -p "$TARGET/wal" || return 0
++    for file in "$KEPT"/*; do
++        name=${file##*/}
++        printf '%s\n' "$name" | grep -qxE "$WAL_NAME" || continue
++        [ $((0x${name%"${name#????????}"})) -ge "$SERVER_TIMELINE" ] || ship_wal "$file" "$name" "$SERVER_SYSID"
++    done
++    rmdir "$KEPT" 2>/dev/null
++}
++
 +# --- the agent --------------------------------------------------------------------------------------------------
 +
 +STOP=
@@ -809,8 +829,9 @@ index 0000000..b5482c9
 +            # in this order: a gap that nobody knows of would never be closed
 +            set_gap base && : >"$SPOOL/.enabled" && rm -f "${SPOOL:?}/.tail"
 +        fi
-+        push_history
 +        newest=$(newest_base)
++        # the history first: a later restore must not take a timeline that was left behind for the newest one
++        push_history && [ -n "$newest" ] && ship_kept
 +        if [ -z "$newest" ]; then
 +            BROKEN="there is no base backup"
 +        elif [ "$(manifest "$newest" timeline)" != "$SERVER_TIMELINE" ]; then
@@ -883,7 +904,9 @@ index 0000000..b5482c9
 +    done
 +    close_wal
 +    log "stopping: the archiving ends here"
-+    [ ! -e "$SPOOL/.enabled" ] || : >"$SPOOL/.tail" # first, so that no file falls between the two
++    if [ -e "$SPOOL/.enabled" ]; then # first, so that no file falls between the two
++        echo $(($(ls "$SPOOL" | wc -l) + TAIL_FILES)) >"$SPOOL/.tail" && sync "$SPOOL/.tail"
++    fi
 +    rm -f "${SPOOL:?}/.enabled"
 +    if [ -n "$JOB" ]; then
 +        kill "$JOB" 2>/dev/null
@@ -920,10 +943,10 @@ index 0000000..b5482c9
 +esac
 diff --git a/deploy/backup/solace-restore.sh b/deploy/backup/solace-restore.sh
 new file mode 100644
-index 0000000..ada88fa
+index 0000000..326aebe
 --- /dev/null
 +++ b/deploy/backup/solace-restore.sh
-@@ -0,0 +1,506 @@
+@@ -0,0 +1,549 @@
 +#!/bin/sh
 +# solace-restore: rebuild the Postgres data directory from the encrypted backup (MVP-037, D-09). Runs as root in
 +# solace/pg-backup, with postgres stopped.
@@ -941,7 +964,8 @@ index 0000000..ada88fa
 +# The WAL comes from the target, then from /wal-spool (finished, but not shipped yet), then from the data directory that
 +# --wipe replaces (after a crash its last changes are nowhere else). It is put together and checked before anything is
 +# changed: every segment up to the last known one, or up to the first change after the target time. What only the old data
-+# directory had stays in /wal-restore/kept until a restore has succeeded, so a failed one can be repeated.
++# directory had goes to /wal-restore/kept, and stays there until a restore has replayed it or the agent has shipped it. So a
++# failed restore can be repeated, and one that stopped too early can be followed by a later one.
 +#
 +# Then a private server without a TCP port replays the WAL and promotes the database to a new timeline. Its recovery
 +# settings are on its command line only: a restore that dies half-way leaves a recovery.signal without a restore_command,
@@ -992,6 +1016,17 @@ index 0000000..ada88fa
 +        --passphrase-file "$KEY_FILE" --decrypt "$1"
 +}
 +
++# Writes what a command prints to a file in $REPLAY; false when the command fails. When the file cannot be written, the
++# restore ends: a full disk that passed for a damaged file would lead to --accept-loss, and cost all that follows.
++place() { # <name> <command ...>
++    local name=$1
++    shift
++    rm -f "${RUN_DIR:?}/whole"
++    { "$@" 2>/dev/null && : >"$RUN_DIR/whole"; } | cat >"$REPLAY/$name" ||
++        die "cannot write $name to the volume pg_wal_restore, probably because its disk is full ($(df -Pm "$REPLAY" | awk 'END { print $4 }') MB free). Free some space and repeat the restore; --accept-loss does not help. Nothing was changed"
++    [ -e "$RUN_DIR/whole" ]
++}
++
 +# --- base backups -----------------------------------------------------------------------------------------------
 +
 +field() { sed -n "s/^ *\"$2\": *\"\{0,1\}\([^\",]*\)\"\{0,1\},\{0,1\}\$/\1/p" "$1" | head -n 1; } # <manifest> <name>
@@ -1010,8 +1045,8 @@ index 0000000..ada88fa
 +        id=${id##*/}
 +        if ! is_complete "$id"; then
 +            log "$id was cut off (it has no manifest); skipped"
-+        elif ! printf '%s %s %s\n' "$(manifest "$id" timeline)" "$(manifest "$id" start_lsn)" "$(manifest "$id" start_wal_segment)" |
-+            grep -qxE '[0-9]+ [0-9A-F]+/[0-9A-F]+ [0-9A-F]{24}'; then
++        elif ! printf '%s %s %s %s\n' "$(manifest "$id" timeline)" "$(manifest "$id" start_lsn)" "$(manifest "$id" end_lsn)" \
++            "$(manifest "$id" start_wal_segment)" | grep -qxE '[0-9]+ [0-9A-F]+/[0-9A-F]+ [0-9A-F]+/[0-9A-F]+ [0-9A-F]{24}'; then
 +            log "the manifest of $id is damaged; skipped"
 +        else
 +            echo "$id"
@@ -1052,7 +1087,7 @@ index 0000000..ada88fa
 +        [ -f "$file" ] || continue
 +        name=${file##*/}
 +        name=${name%.gpg}
-+        decrypt "$file" >"$REPLAY/$name" 2>/dev/null || : >"$REPLAY/$name"
++        place "$name" decrypt "$file" || : >"$REPLAY/$name"
 +        newer $((0x${name%.history}))
 +    done
 +    for id in $BASES; do newer "$(manifest "$id" timeline)"; done
@@ -1076,12 +1111,12 @@ index 0000000..ada88fa
 +    LINE="$LINE$1 $from -"
 +}
 +
-+on_line() { # <backup id>
-+    local timeline from end mine start
-+    mine=$(manifest "$1" timeline) start=$(lsn_number "$(manifest "$1" start_lsn)")
++on_line() { # <backup id>; one that was still running where its timeline ended is not: it lacks the WAL that completes it
++    local timeline from end mine finished
++    mine=$(manifest "$1" timeline) finished=$(lsn_number "$(manifest "$1" end_lsn)")
 +    while read -r timeline from end; do
 +        [ "$timeline" = "$mine" ] || continue
-+        [ "$end" = - ] || [ "$start" -lt "$end" ]
++        [ "$end" = - ] || [ "$finished" -le "$end" ]
 +        return
 +    done <<END
 +$LINE
@@ -1125,7 +1160,7 @@ index 0000000..ada88fa
 +        [ ${#name} = 16 ] && [ -f "$file" ] || continue
 +        number=$((0x${name%.history}))
 +        if [ ! -s "$REPLAY/$name" ]; then
-+            cp "$file" "$REPLAY/$name" || return 1
++            place "$name" cat "$file" || return 1
 +            newer "$number"
 +        elif [ "$(cat "$REPLAY/$name")" != "$(cat "$file")" ]; then
 +            [ -n "$accept_loss" ] ||
@@ -1156,15 +1191,36 @@ index 0000000..ada88fa
 +    sync
 +}
 +
++# After a restore: what it replayed, and what the target has, is no longer needed. The rest is the only way to the changes
++# that this restore left out (a target time, an accepted loss, another timeline), so it stays for the agent.
++drop_kept() {
++    local file name left=
++    for file in "$KEPT"/*; do
++        [ -f "$file" ] || continue
++        name=${file##*/}
++        if [ -e "$TARGET/wal/$name.gpg" ] || { [ "$STOP" = end ] && was_followed "$name"; }; then rm -f "$file"; else left=1; fi
++    done
++    rmdir "$KEPT" 2>/dev/null
++    [ -z "$left" ] ||
++        log "WAL of the old database that this restore left out: its files are kept in the volume pg_wal_restore until pg-backup has shipped them. To reach those changes, restore again with their --timeline and a later --target-time"
++}
++
++was_followed() { # <segment or history file>
++    case $1 in
++        *.history) printf '%s\n' "$LINE" | grep -q "^$((0x${1%.history})) " ;;
++        *) timeline_at "$(segment_number "$1")" && [ "$AT" = $((0x${1%????????????????})) ] ;;
++    esac
++}
++
 +# --- putting the WAL together -----------------------------------------------------------------------------------
 +
 +fetch() { # <name>: puts the segment into $REPLAY; 1 when it is nowhere, 2 when it cannot be read
 +    local path file=$TARGET/wal/$1.gpg
-+    [ -e "$file" ] && decrypt "$file" >"$REPLAY/$1" 2>/dev/null && return 0
++    [ -e "$file" ] && place "$1" decrypt "$file" && return 0
 +    path=$(sed -n "s/^$1 //p" "$RUN_DIR/local" | head -n 1)
-+    [ -n "$path" ] && cp "$path" "$REPLAY/$1" 2>/dev/null && return 0
++    [ -n "$path" ] && place "$1" cat "$path" && return 0
 +    # an agent that still runs may have shipped it in this moment
-+    [ -e "$file" ] && decrypt "$file" >"$REPLAY/$1" 2>/dev/null && return 0
++    [ -e "$file" ] && place "$1" decrypt "$file" && return 0
 +    rm -f "${REPLAY:?}/$1"
 +    [ ! -e "$file" ] || return 2
 +    return 1
@@ -1196,9 +1252,10 @@ index 0000000..ada88fa
 +}
 +
 +# The newest segment that must be there: the last file of the line, whoever holds it; the start of its newest timeline;
-+# and the segment before a later base backup.
++# the segment in which a later timeline left the followed one, because that restore replayed it so far; and the segment
++# before a later base backup.
 +find_last() {
-+    local id max number
++    local id max number position
 +    printf '%s\n' "$LINE" | while read -r AT number max; do segment_name "$AT" "$number"; done >"$RUN_DIR/line"
 +    max=$({
 +        ls "$TARGET/wal" 2>/dev/null | sed -nE 's/^([0-9A-F]{24})[.]gpg$/\1/p'
@@ -1211,6 +1268,10 @@ index 0000000..ada88fa
 +    [ -z "$max" ] || LAST=$(segment_number "00000000$max")
 +    number=$(((FORK + SEGMENT_BYTES - 1) / SEGMENT_BYTES - 1))
 +    [ "$number" -le "$LAST" ] || LAST=$number
++    for position in $(sed -nE "s|^$FOLLOW[[:space:]]+([0-9A-F]+/[0-9A-F]+)([[:space:]].*)?\$|\1|p" "$REPLAY"/*.history 2>/dev/null); do
++        number=$((($(lsn_number "$position") + SEGMENT_BYTES - 1) / SEGMENT_BYTES - 1))
++        [ "$number" -le "$LAST" ] || LAST=$number
++    done
 +    for id in $BASES; do
 +        on_line "$id" || continue
 +        number=$(($(segment_number "$(manifest "$id" start_wal_segment)") - 1))
@@ -1255,7 +1316,7 @@ index 0000000..ada88fa
 +    [ "$STOP" != bound ] || log "no transaction ended between the target time and the base backup that follows it"
 +    case $STOP in
 +        missing | unreadable)
-+            [ "$STOP" = missing ] && why="the WAL file $name is missing, and later WAL exists" || why="the WAL file $name cannot be decrypted"
++            [ "$STOP" = missing ] && why="the WAL file $name is missing, and the database is known to have gone further" || why="the WAL file $name cannot be decrypted"
 +            why="$why. Without it only the changes up to $(last_change $((number - 1))) can be restored"
 +            [ "$AT" -le "$timeline" ] || why="$why (or --timeline $timeline: what timeline $timeline holds, without the later ones)"
 +            [ -n "$accept_loss" ] || die "$why; --accept-loss does that. Nothing was changed"
@@ -1279,9 +1340,14 @@ index 0000000..ada88fa
 +}
 +
 +recovery_failed() {
++    local id older=
 +    [ ! -f "$RUN_DIR/log/server" ] || tail -n 15 "$RUN_DIR/log/server" >&2
 +    [ -z "$(ls -A "$KEPT" 2>/dev/null)" ] || log "the WAL that only the old database had is kept in the volume pg_wal_restore, and the next restore uses it"
-+    die "the recovery failed. The data directory is incomplete and Postgres does not start on it; run this again with --wipe"
++    for id in $BASES; do
++        [ "$id" != "$backup_id" ] || break
++        ! on_line "$id" || older=$id
++    done
++    die "the recovery failed. The data directory is incomplete and Postgres does not start on it; run this again with --wipe${older:+, and if it fails again, also with --backup-id $older, the base backup before this one}"
 +}
 +
 +# --- arguments --------------------------------------------------------------------------------------------------
@@ -1349,7 +1415,7 @@ index 0000000..ada88fa
 +known=$NEWEST
 +find_local "$KEPT" kept && find_local "$SPOOL" && find_local "$PGDATA/pg_wal" present || die "cannot read the WAL on this host"
 +[ -n "$asked" ] || [ "$NEWEST" = "$known" ] ||
-+    die "the present database is on timeline $NEWEST, which the target does not know. --timeline $NEWEST restores its changes too, --timeline $known drops them. Nothing was changed"
++    die "the present database is on timeline $NEWEST, which the target does not know. --timeline $NEWEST restores its changes too, --timeline $known leaves them out. Nothing was changed"
 +FOLLOW=${asked:-$NEWEST}
 +history=$(printf '%08X.history' "$FOLLOW")
 +if [ "$FOLLOW" != 1 ] && [ ! -s "$REPLAY/$history" ]; then
@@ -1386,7 +1452,7 @@ index 0000000..ada88fa
 +find_last
 +collect_wal
 +if [ -n "$wipe" ] && [ -n "$(ls -A "$PGDATA")" ]; then
-+    keep_local || die "cannot keep the last WAL of the present database; nothing was changed"
++    keep_local || die "cannot copy the last WAL of the present database to the volume pg_wal_restore (is its disk full?); nothing was changed"
 +fi
 +chown -R postgres:postgres "$REPLAY" || die "cannot prepare the WAL"
 +
@@ -1424,7 +1490,7 @@ index 0000000..ada88fa
 +su-exec postgres pg_ctl -D "$PGDATA" -m fast -w -t "$RECOVERY_TIMEOUT" stop >&2 || recovery_failed
 +STARTED=
 +[ ! -e "$PGDATA/recovery.signal" ] || recovery_failed
-+rm -rf "${KEPT:?}"
++drop_kept
 +
 +recovered=${state#f|}
 +# no transaction after the base backup: it holds everything up to its own start, at least
@@ -3198,10 +3264,10 @@ index 0000000..10a2f0f
 +}
 diff --git a/docker-compose.backup.yml b/docker-compose.backup.yml
 new file mode 100644
-index 0000000..02f4422
+index 0000000..cb04847
 --- /dev/null
 +++ b/docker-compose.backup.yml
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,159 @@
 +# Solace-AI backups (MVP-037, D-09): continuous WAL archiving and nightly base backups of Postgres, encrypted, on a
 +# directory that is not on the database's volume; the restore; and the commands for operators and drills.
 +#
@@ -3281,6 +3347,7 @@ index 0000000..02f4422
 +    # no postgres_data: the agent reads all it needs over the replication protocol
 +    volumes:
 +      - pg_wal_spool:/wal-spool
++      - pg_wal_restore:/wal-restore # it ships what a restore kept there
 +      - pg_backup_work:/work
 +      - solace_textfile_metrics:/textfile
 +      - *m-target
@@ -3395,7 +3462,7 @@ index b483353..4317e9c 100644
        - ./infrastructure/alertmanager:/etc/alertmanager-src:ro
        - alertmanager_data:/alertmanager
 diff --git a/docker-compose.prod.yml b/docker-compose.prod.yml
-index e8f7a57..a1e41e8 100644
+index e8f7a57..1dae27b 100644
 --- a/docker-compose.prod.yml
 +++ b/docker-compose.prod.yml
 @@ -3,7 +3,8 @@
@@ -3781,7 +3848,7 @@ index e8f7a57..a1e41e8 100644
 -    command: ["postgres", "-c", "ssl=on", "-c", "ssl_cert_file=/var/lib/postgresql/tls/server.crt", "-c", "ssl_key_file=/var/lib/postgresql/tls/server.key"]
 +    # and execs the image's docker-entrypoint.sh. The archive settings are those of the base file (MVP-037).
 +    command: ["postgres", "-c", "ssl=on", "-c", "ssl_cert_file=/var/lib/postgresql/tls/server.crt", "-c", "ssl_key_file=/var/lib/postgresql/tls/server.key",
-+              "-c", "archive_mode=on", "-c", "archive_timeout=300", "-c", "archive_command=if [ -e /wal-spool/.enabled ] || { [ -e /wal-spool/.tail ] && [ ! -e /wal-spool/%f ] && ls /wal-spool | awk 'END { exit NR > 15 }'; }; then test ! -f /wal-spool/%f && cp %p /wal-spool/%f.part && sync /wal-spool/%f.part && mv /wal-spool/%f.part /wal-spool/%f; fi"]
++              "-c", "archive_mode=on", "-c", "archive_timeout=300", "-c", "archive_command=if [ -e /wal-spool/.enabled ] || { [ -e /wal-spool/.tail ] && [ ! -e /wal-spool/%f ] && ls /wal-spool | awk 'END { getline limit < \"/wal-spool/.tail\"; exit NR >= limit + 0 }'; }; then test ! -f /wal-spool/%f && cp %p /wal-spool/%f.part && sync /wal-spool/%f.part && mv /wal-spool/%f.part /wal-spool/%f; fi"]
      environment:
 -      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?POSTGRES_SUPERUSER_PASSWORD must be set}
 -      SOLACE_APP_PASSWORD: *strict-app-db-password
@@ -4073,7 +4140,7 @@ index 0bd7ee2..563047e 100644
  
    safety-service:
 diff --git a/docker-compose.yml b/docker-compose.yml
-index 438922c..7fa7ef2 100644
+index 438922c..d407208 100644
 --- a/docker-compose.yml
 +++ b/docker-compose.yml
 @@ -29,32 +29,61 @@
@@ -4191,10 +4258,10 @@ index 438922c..7fa7ef2 100644
 +    entrypoint: ["sh", "/usr/local/bin/solace-pg-entrypoint.sh"]
 +    # Continuous WAL archiving (MVP-037). The agent of docker-compose.backup.yml creates .enabled and empties the spool.
 +    # Without it the command reports success and copies nothing, so WAL never piles up. It must never overwrite a file.
-+    # A regular stop of the agent leaves .tail instead: the services write on while the stack stops, so up to 16 more
-+    # files (256 MB) wait in the spool for the next start of the agent, or for a restore.
++    # A regular stop of the agent leaves .tail instead: the services write on while the stack stops, so 16 files (256 MB)
++    # more than it held already wait in the spool for the next start of the agent, or for a restore.
 +    # The strict overlay replaces this whole list, so keep the archive settings of both files the same.
-+    command: ["postgres", "-c", "archive_mode=on", "-c", "archive_timeout=300", "-c", "archive_command=if [ -e /wal-spool/.enabled ] || { [ -e /wal-spool/.tail ] && [ ! -e /wal-spool/%f ] && ls /wal-spool | awk 'END { exit NR > 15 }'; }; then test ! -f /wal-spool/%f && cp %p /wal-spool/%f.part && sync /wal-spool/%f.part && mv /wal-spool/%f.part /wal-spool/%f; fi"]
++    command: ["postgres", "-c", "archive_mode=on", "-c", "archive_timeout=300", "-c", "archive_command=if [ -e /wal-spool/.enabled ] || { [ -e /wal-spool/.tail ] && [ ! -e /wal-spool/%f ] && ls /wal-spool | awk 'END { getline limit < \"/wal-spool/.tail\"; exit NR >= limit + 0 }'; }; then test ! -f /wal-spool/%f && cp %p /wal-spool/%f.part && sync /wal-spool/%f.part && mv /wal-spool/%f.part /wal-spool/%f; fi"]
      environment:
        # The image superuser (init, ops and backups only; D-02) and the one application database.
        # init-db creates solace_app and solace_migrator with these two passwords and fails closed
@@ -5348,10 +5415,10 @@ index 0ee4981..a8d7ec5 100644
  The container exits with code 64 and names the variable when a setting makes mail impossible or unencrypted. It then restarts in a loop, so check it after every deploy, and send a test alert:
 diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
 new file mode 100644
-index 0000000..4b4cbea
+index 0000000..5ab949f
 --- /dev/null
 +++ b/docs/runbooks/backup-restore.md
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,210 @@
 +# Runbook: backup and restore
 +
 +How Postgres is backed up, how to restore it, and the monthly drill (MVP-037, D-09). Postgres holds every record that
@@ -5450,8 +5517,9 @@ index 0000000..4b4cbea
 +The agent stops before Postgres does. It has Postgres finish the open WAL file and ships it. What the services write after that,
 +while they stop, waits in the volume `solace_pg_wal_spool`; so does all WAL of a time in which the agent was dead or the target full.
 +A restore replays that too, so **never remove that volume before a restore**. After a crash of Postgres the last changes are only in
-+the old data directory; `--wipe` takes them out before it deletes it. Until a restore has succeeded they stay in the volume
-+`solace_pg_wal_restore`: do not remove that one after a failed restore.
++the old data directory; `--wipe` takes them out before it deletes it, into the volume `solace_pg_wal_restore`. They stay there until a
++restore has replayed them. When it did not (it failed, or it stopped at a target time or at a hole), the message says so: **do not
++remove that volume then.** `pg-backup` ships them to the target once Postgres runs again.
 +
 +When the data volume itself is damaged, remove it and restore into a new one. Do not start postgres in between: it would create
 +an empty database, which the restore then refuses to overwrite.
@@ -5469,8 +5537,13 @@ index 0000000..4b4cbea
 +**`--accept-loss`** restores what comes before a hole or an unreadable file, and drops the rest. The message says up to
 +which change. Look first whether the missing file is in the bucket or on another copy of the target.
 +
++**Disk space:** all WAL since the base backup is unpacked while the old database is still there (16 MB a file). When the disk is
++full, the restore says `cannot write ... to the volume pg_wal_restore` and has changed nothing. Free some space, or start from a
++newer base backup, which needs less WAL. Do not delete the old data volume for it: it may hold the last changes.
++
 +**`--timeline <n>`** follows an older timeline. Every restore starts a new one, and by default the next restore follows the
-+newest. Take the older number when an earlier restore went back too far, and you need a change that it left behind.
++newest. Take the older number when an earlier restore went back too far, and you need a change that it left behind. Add a later
++`--target-time`, or none for all of it. The restore refuses when WAL is missing that the earlier one still had.
 +
 +### Restore on a new host
 +
@@ -5536,19 +5609,22 @@ index 0000000..4b4cbea
 +|---|---|
 +| `the target holds the backups of another database cluster` | This database was created anew (for example after its volume was deleted). Nothing is backed up until `BACKUP_TARGET_DIR` names a new, empty directory. Keep the old one: it may be what you want to restore. |
 +| `is not shipped: the archived ... differs` | Two databases wrote to one target. Stop one, and give the other a target of its own. |
-+| `is not shipped: it does not belong to the cluster of the target` | WAL of a deleted database is left in the volume `pg_wal_spool`. Move that file away. |
++| `is not shipped: it does not belong to the cluster of the target` | WAL of a deleted database is left in the volume `pg_wal_spool` or `pg_wal_restore`. Move that file away. |
 +| `the upload of ... to S3 failed` | It is repeated. Look at the instance role, the KMS key and the bucket. |
 +| `Postgres does not answer` | Look at `docker compose ps postgres`. |
 +| `... only on its own volume` | The agent could not get the last WAL from Postgres when it stopped. The data volume has the only copy: do not remove it. `pg-restore --wipe` uses it. |
 +| `the target time is later than the last archived change` | Choose an earlier time, or none. |
-+| `the WAL file ... is missing, and later WAL exists` | The archiving was off for a time (the agent was stopped for more than an hour), or the file was lost. Start from a newer base backup, or use `--accept-loss`. |
++| `the WAL file ... is missing, and the database is known to have gone further` | The archiving was off for a time (the agent was stopped for more than an hour), or the file was lost. Start from a newer base backup, or use `--accept-loss`. |
 +| `the WAL file ... cannot be decrypted` | It is damaged, or from after a key rotation. With a `--target-time` before the rotation it is not needed. Otherwise use the key of that time, or `--accept-loss`. |
++| `cannot write ... to the volume pg_wal_restore` | The disk is full. See "Disk space" above. `--accept-loss` does not help, and no backup is damaged. |
++| `the recovery failed` | The lines of Postgres above it name the cause. Repeat it with `--wipe`; when it fails the same way, add the `--backup-id` that the message names. |
++| `... are kept in the volume pg_wal_restore` | No error: the restore left out changes that were only in the old data directory. `pg-backup` ships them. |
 +| `the history file ... is missing or cannot be decrypted` | A later restore was made under another key. Use `--timeline` with the number of the base backup (`timeline` in its `manifest.json`). |
-+| `... is not on the way to timeline ...` | A later restore went back to a time before that base backup. Take another one, or `--timeline`. |
++| `... is not on the way to timeline ...` | A later restore went back to a time before that base backup was complete. Take another one, or `--timeline`. |
 +| `the present database is on timeline ..., which the target does not know` | It was restored and changed while no agent ran. Choose with `--timeline` whether these changes count. |
 +
 +- After a crash of the agent the WAL waits in `pg_wal_spool` and is shipped when it is back. After a regular stop only the next
-+  16 WAL files do (a little over an hour), and later ones are lost for a restore, so do not stop it for long. The next start
++  16 WAL files do (a little over an hour), whatever waited there before. Later ones are lost for a restore, so do not stop it for long. The next start
 +  takes a new base backup, and `status` fails until it is complete.
 +- A new `BACKUP_ENCRYPTION_KEY` does not open older backups. Keep the old value for at least 35 days
 +  ([secrets runbook](secrets.md#rotate-a-secret)). To restore to a time before the rotation, render the old value and give
@@ -67417,15 +67493,16 @@ index 0000000..d56ac1c
 +    assert p.run("backup", "age-metric", "soon", check=False).returncode == 64
 diff --git a/tests/deploy/test_mvp_037_backup_restore.py b/tests/deploy/test_mvp_037_backup_restore.py
 new file mode 100644
-index 0000000..886620b
+index 0000000..b617b34
 --- /dev/null
 +++ b/tests/deploy/test_mvp_037_backup_restore.py
-@@ -0,0 +1,368 @@
+@@ -0,0 +1,444 @@
 +"""MVP-037: Postgres is backed up continuously and encrypted off the data volume; a destroyed volume is restored
 +to the last archived transaction within the RTO, and the backup holds no plaintext."""
 +import json
 +import re
 +import secrets
++import threading
 +import time
 +
 +import pytest
@@ -67436,7 +67513,7 @@ index 0000000..886620b
 +
 +BACKUP = "docker-compose.backup.yml"
 +ARCHIVE_COMMAND = ("archive_command=if [ -e /wal-spool/.enabled ] || { [ -e /wal-spool/.tail ] && [ ! -e /wal-spool/%f ]"
-+                   " && ls /wal-spool | awk 'END { exit NR > 15 }'; }; then test ! -f /wal-spool/%f && cp %p /wal-spool/%f.part"
++                   " && ls /wal-spool | awk 'END { getline limit < \"/wal-spool/.tail\"; exit NR >= limit + 0 }'; }; then test ! -f /wal-spool/%f && cp %p /wal-spool/%f.part"
 +                   " && sync /wal-spool/%f.part && mv /wal-spool/%f.part /wal-spool/%f; fi")
 +CAPS = {"CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"}
 +SHA = "SELECT md5(string_agg(id::text || body, ',' ORDER BY id)) FROM backup_drill"
@@ -67482,6 +67559,11 @@ index 0000000..886620b
 +    postgres = render(profile).services["postgres"]
 +    assert {"archive_mode=on", "archive_timeout=300", ARCHIVE_COMMAND} <= set(postgres["command"])
 +    assert _volumes(postgres)["/wal-spool"]["source"] == "pg_wal_spool"    # in the base file: no `up` can drop it
++
++
++def test_the_agent_can_ship_what_a_restore_kept(render):
++    spool = _volumes(render("strict", fragments=[BACKUP]).services["pg-backup"])["/wal-restore"]
++    assert spool["source"] == "pg_wal_restore" and not spool.get("read_only")
 +
 +
 +def test_the_backup_containers_are_confined(render):
@@ -67681,6 +67763,76 @@ index 0000000..886620b
 +
 +@pytest.mark.integration
 +@pytest.mark.e2e
++def test_a_restore_that_went_back_too_far_can_be_repeated(backed_up):
++    # the host lost its power, so the last changes are only in the old data directory, and the first target time was too early
++    p, target = backed_up
++    p.execute("CREATE TABLE backup_drill(id int primary key, body text)")
++    p.execute("INSERT INTO backup_drill VALUES (1, 'archived')")
++    archived = _wait_for_wal(p, target)
++    moments = []
++    for row in (2, 3, 4):
++        p.execute(f"INSERT INTO backup_drill VALUES ({row}, 'only on the volume')")
++        moments.append(_now(p))
++    p._check("docker compose kill", p._call(["kill"], timeout=120))
++    first = p.run("pg-restore", "--wipe", "--target-time", moments[0], profiles=["restore"])
++    assert "are kept" in first.stderr
++    p.up(["postgres", "pg-backup"])
++    assert p.psql("SELECT id FROM backup_drill ORDER BY id") == [(1,), (2,)]
++    # the agent brings it to the target, encrypted, and leaves no plaintext behind
++    assert p.poll("pg-backup", 'test -z "$(ls -A /wal-restore)"'), p._call(["logs", "pg-backup"]).stdout
++    late = [f.name for f in (target / "wal").glob("00000001*") if f.name[:24] > archived and len(f.name) == 28]
++    assert late and (target / "wal/00000002.history.gpg").is_file()
++    p._check("docker compose stop", p._call(["stop"], timeout=300))
++    # without one of them the older timeline is known to be incomplete
++    (target / "wal" / late[0]).rename(target / "aside")
++    refused = p.run("pg-restore", "--wipe", "--timeline", "1", profiles=["restore"], check=False)
++    assert refused.returncode == 1 and late[0][:24] in refused.stderr and "Nothing was changed" in refused.stderr
++    (target / "aside").rename(target / "wal" / late[0])
++    for args, rows in (["--target-time", moments[1]], [(1,), (2,), (3,)]), ([], [(1,), (2,), (3,), (4,)]):
++        p.run("pg-restore", "--wipe", "--timeline", "1", *args, profiles=["restore"])
++        p.up(["postgres"])
++        assert p.psql("SELECT id FROM backup_drill ORDER BY id") == rows
++        p.stop("postgres")
++
++
++@pytest.mark.integration
++@pytest.mark.e2e
++def test_a_base_that_ran_when_the_timeline_ended_is_not_used_again(backed_up):
++    p, target = backed_up
++    p.execute("CREATE TABLE backup_drill(id int primary key, body text)")
++    _wait_for_wal(p, target)
++    first = max(_manifests(target))
++    # hold the next base backup in the middle of the data; as postgres, because root has no CAP_KILL there
++    p.execute("CREATE TABLE filler AS SELECT g, md5(random()::text) || md5(random()::text) AS body FROM generate_series(1, 1000000) g")
++    hold = ("until pid=$(psql -X -At -U postgres -c \"SELECT pid FROM pg_stat_progress_basebackup WHERE phase = 'streaming database files'\")"
++            " && [ -n \"$pid\" ]; do :; done; kill -STOP $pid; echo $pid")
++    walsender = []
++    held = threading.Thread(target=lambda: walsender.append(p._call(["exec", "-T", "-u", "postgres", "postgres", "sh", "-c", hold], timeout=120).stdout.strip()))
++    held.start()
++    base = threading.Thread(target=lambda: p.call("pg-backup", "solace-backup", "base-now"))
++    base.start()
++    held.join()
++    p.execute("INSERT INTO backup_drill VALUES (1, 'kept')")
++    moment = _now(p)
++    p.execute("INSERT INTO backup_drill VALUES (2, 'the mistake')")
++    assert max(_manifests(target)) == first
++    p._check("kill -CONT", p._call(["exec", "-T", "-u", "postgres", "postgres", "kill", "-CONT", walsender[0]], timeout=60))
++    base.join()
++    second = max(_manifests(target))
++    assert second > first
++    _wait_for_wal(p, target)
++    p._check("docker compose stop", p._call(["stop"], timeout=300))
++    out = _last_line(p.run("pg-restore", "--wipe", "--target-time", moment, profiles=["restore"]))
++    assert f"backup_id={first} " in out
++    # the second loss comes before the new timeline has a base backup
++    again = p.run("pg-restore", "--wipe", "--timeline", "2", profiles=["restore"])
++    assert f"backup_id={first} " in _last_line(again) and f"{second} is not on the way to timeline 2" in again.stderr
++    p.up(["postgres"])
++    assert p.psql("SELECT id FROM backup_drill") == [(1,)]
++
++
++@pytest.mark.integration
++@pytest.mark.e2e
 +def test_a_stop_of_the_stack_loses_no_change(backed_up):
 +    p, target = backed_up
 +    p.execute("CREATE TABLE backup_drill(id int primary key, body text)")
@@ -67791,10 +67943,10 @@ index 0000000..886620b
 +        p.down()
 diff --git a/tests/deploy/test_mvp_037_backup_scripts.py b/tests/deploy/test_mvp_037_backup_scripts.py
 new file mode 100644
-index 0000000..eff44fe
+index 0000000..d95a903
 --- /dev/null
 +++ b/tests/deploy/test_mvp_037_backup_scripts.py
-@@ -0,0 +1,1177 @@
+@@ -0,0 +1,1346 @@
 +"""MVP-037: the backup and restore scripts themselves, run on the host with the real gpg and stand-ins for Postgres,
 +su-exec and the AWS CLI. What they refuse, what a metric stamp means, and what survives a crash, a key rotation,
 +another cluster and a failing upload. The real containers: test_mvp_037_backup_restore.py."""
@@ -67834,7 +67986,7 @@ index 0000000..eff44fe
 +             'cat "$STATE/server"'),
 +    "pg_isready": 'exit "$(cat "$STATE/isready" 2>/dev/null || echo 2)"',
 +    "pg_basebackup": ('echo "$* PGSSLMODE=$PGSSLMODE" >> "$STATE/base.log"\n'
-+                      'while [ "$1" != -D ]; do shift; done; mkdir -p "$2"; cp "$STATE"/image/* "$2"/\n'
++                      'while [ "$1" != -D ]; do shift; done; mkdir -p "$2"; cp "$STATE"/image/* "$2"/; cat "$STATE/end" >&2\n'
 +                      '[ ! -e "$STATE/base-fails" ]'),
 +    "pg_ctl": 'echo "$*" >> "$STATE/pg_ctl.log"; case "$*" in *start*) [ ! -e "$STATE/start-fails" ] && rm -f "$DATA/recovery.signal" ;; esac',
 +    # commits = "<segment> <date> <time>" for each transaction that ended in it
@@ -67899,8 +68051,9 @@ index 0000000..eff44fe
 +    def server(self, sysid=SYSID, timeline=1, archiver="t"):
 +        (self.state / "server").write_text(f"{sysid}|{timeline}|{archiver}\n")
 +
-+    def base_image(self, start, timeline=1):
-+        """What the next pg_basebackup writes; it starts in WAL segment ``start``."""
++    def base_image(self, start, timeline=1, end=None):
++        """What the next pg_basebackup writes; it starts in WAL segment ``start`` and ends in the same one, or at ``end``."""
++        (self.state / "end").write_text(f"pg_basebackup: write-ahead log end point: {end or f'0/{start:X}000138'}\n")
 +        label = (f"START WAL LOCATION: 0/{start:X}000028 (file {segment(start, timeline)})\nCHECKPOINT LOCATION: 0/{start:X}000060\n"
 +                 f"BACKUP METHOD: streamed\nSTART TIMELINE: {timeline}\n")
 +        _tar(self.state / "image/base.tar.gz", {"backup_label": label.encode(), "PG_VERSION": b"16\n", "postgresql.auto.conf": b"# auto\n",
@@ -67940,9 +68093,13 @@ index 0000000..eff44fe
 +        (self.spool / name).write_bytes(b"\0" * 24 + sysid.to_bytes(8, "little") + text)
 +        return name
 +
-+    def run(self, *cmd, **env):
++    def run(self, *cmd, max_file=None, **env):
++        """``max_file``: no file can grow beyond so many bytes, as on a full disk."""
++        def limit():
++            import resource
++            resource.setrlimit(resource.RLIMIT_FSIZE, (max_file, max_file))
 +        return subprocess.run([str(self.bin / cmd[0]), *cmd[1:]], env=self.env | env, stdin=subprocess.DEVNULL,  # noqa: S603
-+                              capture_output=True, text=True, timeout=60, check=False)
++                              capture_output=True, text=True, timeout=60, check=False, preexec_fn=limit if max_file else None)
 +
 +    def agent(self, **env):
 +        with (self.root / "agent.log").open("ab") as log:
@@ -68000,10 +68157,10 @@ index 0000000..eff44fe
 +        d.mkdir(mode=0o700, exist_ok=True)
 +        return d
 +
-+    def add_base(self, backup_id, start, *, days_old=0.0, timeline=1, sysid=SYSID, key=KEY):
++    def add_base(self, backup_id, start, *, days_old=0.0, timeline=1, sysid=SYSID, key=KEY, end=None):
 +        """A complete older base backup on the target, made by the script itself and then dated back."""
 +        self.server(sysid, timeline)
-+        self.base_image(start, timeline)
++        self.base_image(start, timeline, end)
 +        self.key(key)
 +        res = self.run("solace-backup", "base-now", BACKUP_RETENTION_DAYS="99999")      # what the test made before stays
 +        assert res.returncode == 0, res.stderr
@@ -68042,8 +68199,8 @@ index 0000000..eff44fe
 +        assert b"SYNTHETIC-PHI" not in f.read_bytes()
 +    assert b"SYNTHETIC-PHI-WAL" in host.decrypt(host.target / "wal" / f"{name}.gpg")
 +    manifest = json.loads((host.target / "base" / backup / "manifest.json").read_text())
-+    assert (manifest["backup_id"], manifest["system_identifier"], manifest["timeline"], manifest["start_lsn"], manifest["start_wal_segment"]) == (
-+        backup, str(SYSID), 1, "0/2000028", segment(2))
++    assert (manifest["backup_id"], manifest["system_identifier"], manifest["timeline"], manifest["start_lsn"], manifest["start_wal_segment"], manifest["end_lsn"]) == (
++        backup, str(SYSID), 1, "0/2000028", segment(2), "0/2000138")
 +    assert host.stamps()["postgres_base"] == manifest["completed_epoch"]
 +    # node-exporter reads the file as nobody, and another writer keeps its own file beside it (CR-13)
 +    assert stat.S_IMODE((host.textfile / "solace_backup.prom").stat().st_mode) == 0o644
@@ -68076,21 +68233,37 @@ index 0000000..eff44fe
 +    assert host.bases[0] == first[0] and not (host.spool / ".tail").exists()
 +
 +
++def _archive(host, render, name):
++    """What Postgres does with a finished segment of its pg_wal."""
++    command, = (c.removeprefix("archive_command=") for c in render("strict").services["postgres"]["command"] if c.startswith("archive_command="))
++    done = subprocess.run(["sh", "-c", command.replace("/wal-spool", str(host.spool)).replace("%p", str(host.data / "pg_wal" / name))  # noqa: S603, S607
++                           .replace("%f", name)], capture_output=True, text=True, check=False)
++    assert done.returncode == 0, done.stderr
++
++
 +@pytest.mark.parametrize("state,limit", [(None, 0), (".tail", 16), (".enabled", 20)])
 +def test_the_archive_command_has_a_limit_while_nobody_empties_the_spool(host, render, state, limit):
 +    # Postgres removes a finished segment once this command succeeds, so after a stop of the agent nothing may be dropped
 +    # that the rest of the stack writes while it stops; and without an agent the disk must not fill
-+    command, = (c.removeprefix("archive_command=") for c in render("strict").services["postgres"]["command"] if c.startswith("archive_command="))
 +    if state:
-+        (host.spool / state).touch()
++        (host.spool / state).write_text("16\n")
 +    # Postgres archives a segment twice after a crash. Without an agent nobody would clear the first copy away, and a
 +    # command that fails for ever keeps all WAL on the database's disk
 +    for n in [*range(20)] + ([3] if state == ".tail" else []):
-+        name = host.data_wal(n)
-+        done = subprocess.run(["sh", "-c", command.replace("/wal-spool", str(host.spool)).replace("%p", str(host.data / "pg_wal" / name))  # noqa: S603, S607
-+                               .replace("%f", name)], capture_output=True, text=True, check=False)
-+        assert done.returncode == 0, done.stderr
++        _archive(host, render, host.data_wal(n))
 +    assert sorted(p.name for p in host.spool.iterdir() if p.name != state) == [segment(n) for n in range(limit)]
++
++
++def test_a_backlog_leaves_room_for_what_is_written_after_a_stop(host, render):
++    # the target was full for hours, so the spool holds more than the limit already when the operator stops the stack
++    (host.target / "wal").write_text("nothing can be shipped\n")
++    proc = host.agent(BACKUP_WAL_PUSH_SECONDS="600")
++    host.until(lambda: "postgres_base" in host.stamps(), "no base")
++    backlog = {host.spool_wal(n) for n in range(2, 32)} | {host.open_wal(32)}
++    assert host.stop(proc) == 0 and "WAL is left in the spool" in host.log
++    for n in range(40, 60):
++        _archive(host, render, host.data_wal(n))
++    assert {f.name for f in host.spool.glob("[0-9]*")} == backlog | {segment(n) for n in range(40, 56)}
 +
 +
 +def test_a_clean_stop_ships_the_segment_that_is_still_open(host):
@@ -68697,6 +68870,96 @@ index 0000000..eff44fe
 +NEW_KEY = "another-synthetic-key-" + "z" * 26
 +
 +
++@pytest.mark.parametrize("where", ["target", "spool", "history"])
++def test_a_full_disk_is_never_taken_for_a_damaged_or_a_missing_file(host, where):
++    # --accept-loss would delete the old database and restore only what came before the moment in which the disk was full
++    host.add_base("20260101T000000Z", 2)
++    _wal(host, segment(2))
++    big = "x" * 200_000
++    if where == "target":
++        _wal(host, segment(3), text=big)
++    elif where == "spool":
++        host.spool_wal(3, text=big.encode())
++    else:
++        _wal(host, "00000002.history", text=f"1\t0/5000028\t{big}\n")
++    _old_database(host)
++    for args in ((), ("--accept-loss",)):
++        res = host.run("solace-restore", "--wipe", *args, max_file=100_000)
++        assert res.returncode == 1 and res.stdout == "" and _untouched(host), res.stderr
++        assert "cannot write" in res.stderr and "pg_wal_restore" in res.stderr and "Nothing was changed" in res.stderr
++        for wrong in ("cannot be decrypted", "is missing", "--accept-loss does that"):
++            assert wrong not in res.stderr
++    if where != "history":
++        assert host.run("solace-restore", "--wipe").returncode == 0
++
++
++def _kept(host):
++    return sorted(f.name for f in host.replay.glob("kept/*"))
++
++
++def _crashed_database(host, *segments, **commits):
++    """An old database whose segments from 3 on were never archived."""
++    host.add_base("20260101T000000Z", 2, days_old=3)
++    _wal(host, segment(2))
++    _old_database(host)
++    host.commits(**commits)
++    return [host.data_wal(n) for n in segments]
++
++
++def test_a_restore_to_a_point_in_time_keeps_what_it_left_behind(host):
++    # the time was too early, and what comes after it is nowhere else
++    last = _crashed_database(host, 3, 4, 5, s2=2.9 * 86400, s3=2.5 * 86400, s4=1.5 * 86400, s5=86400)
++    res = host.run("solace-restore", "--wipe", "--target-time", _ago(2 * 86400))
++    assert res.returncode == 0 and _kept(host) == last and "are kept" in res.stderr, res.stderr
++    shutil.rmtree(host.data)
++    host.data.mkdir()
++    host.record_replay()
++    res = host.run("solace-restore", "--target-time", _ago(1.2 * 86400))      # the second try reaches the later change
++    assert res.returncode == 0 and set(host.replayed) == {segment(2), *last}, res.stderr
++    assert host.run("solace-restore", "--wipe").returncode == 0               # everything was replayed
++    assert not list(host.replay.iterdir())
++
++
++def test_an_accepted_loss_keeps_what_came_after_the_hole(host):
++    last = _crashed_database(host, 4, 5)
++    res = host.run("solace-restore", "--wipe", "--accept-loss")
++    assert res.returncode == 0 and _kept(host) == last, res.stderr
++
++
++def test_an_older_timeline_keeps_what_the_present_one_had(host):
++    _crashed_database(host)
++    late = host.data_wal(5, timeline=2)
++    (host.data / "pg_wal/00000002.history").write_text("1\t0/3000000\tx\n")
++    res = host.run("solace-restore", "--wipe", "--timeline", "1")
++    assert res.returncode == 0 and _kept(host) == ["00000002.history", late], res.stderr
++
++
++def test_what_a_restore_kept_goes_once_it_is_on_the_target(host):
++    last = _crashed_database(host, 3, 4, s2=2.9 * 86400, s3=1.5 * 86400, s4=86400)
++    assert host.run("solace-restore", "--wipe", "--target-time", _ago(2 * 86400)).returncode == 0 and _kept(host) == last
++    _wal(host, last[0])
++    assert host.run("solace-restore", "--wipe", "--target-time", _ago(2 * 86400)).returncode == 0
++    assert _kept(host) == [last[1]]
++
++
++def test_the_agent_ships_what_a_restore_kept(host):
++    # plaintext that no retention would ever remove
++    last = _crashed_database(host, 3, 4, s2=2.9 * 86400, s3=1.5 * 86400, s4=86400)
++    assert host.run("solace-restore", "--wipe", "--target-time", _ago(2 * 86400)).returncode == 0
++    present = host.data_wal(9, timeline=2, where=host.replay / "kept")       # a restore that was cut off before the wipe
++    (host.state / "server").unlink()
++    host.agent()
++    host.until(lambda: "waiting" in host.log, "no cycle")
++    host.cycles()
++    assert _kept(host) == [*last, present] and set(host.wal) == {segment(2)}  # Postgres is down, so a restore may be reading them
++    host.base_image(6, timeline=2)
++    host.server(timeline=2)
++    host.until(lambda: _kept(host) == [present], "the kept WAL was not shipped")
++    assert {"00000002.history", segment(2), *last} == set(host.wal)
++    assert b"only on the volume" in host.decrypt(host.target / f"wal/{last[1]}.gpg")
++    host.until(lambda: "postgres_wal" in host.stamps(), "no stamp")
++
++
 +def test_a_target_time_needs_only_the_wal_up_to_it(host):
 +    # what comes after a rotation has another key, and all WAL of a month does not fit beside the database
 +    host.add_base("20260101T000000Z", 2, days_old=3)
@@ -68813,6 +69076,64 @@ index 0000000..eff44fe
 +    res = host.run("solace-restore")
 +    assert res.returncode == 1 and segment(5, 2) in res.stderr and "--timeline 1" in res.stderr
 +    assert host.run("solace-restore", "--timeline", "1").returncode == 0
++
++
++def test_a_base_that_was_still_running_where_its_timeline_ended_is_never_used(host):
++    # the mistake came during the nightly base backup, and the restore went back to a time before it
++    host.add_base("20260101T000000Z", 2, days_old=2)
++    host.add_base("20260102T000000Z", 4, days_old=1, end="0/5000138")
++    _wal(host, *map(segment, range(2, 7)), segment(5, 2))
++    _wal(host, "00000002.history", text=FORKS["00000002.history"])       # in the middle of segment 5, before 0/5000138
++    _old_database(host)
++    res = host.run("solace-restore", "--wipe", "--backup-id", "20260102T000000Z")
++    assert res.returncode == 1 and "not on the way to timeline 2" in res.stderr and _untouched(host)
++    res = host.run("solace-restore", "--wipe")
++    assert res.returncode == 0 and " backup_id=20260101T000000Z " in res.stdout, res.stderr
++    assert " backup_id=20260102T000000Z " in host.run("solace-restore", "--wipe", "--timeline", "1").stdout
++
++
++@pytest.mark.parametrize("end,used", [("0/5000028", True), ("0/5000029", False)])
++def test_a_base_may_end_exactly_where_its_timeline_ended(host, end, used):
++    host.add_base("20260101T000000Z", 4, end=end)
++    _wal(host, segment(4), segment(5, 2))
++    _wal(host, "00000002.history", text=FORKS["00000002.history"])
++    assert (host.run("solace-restore").returncode == 0) == used
++
++
++def test_a_base_without_a_known_end_is_no_backup(host):
++    (host.state / "end").write_text("pg_basebackup: base backup completed\n")
++    res = host.run("solace-backup", "base-now")
++    assert res.returncode == 1 and "the manifest" in res.stderr and host.bases == []
++
++
++def test_a_failed_recovery_names_the_base_before_it(host):
++    # a repeat with the same one fails again
++    host.add_base("20260101T000000Z", 2, days_old=3)
++    host.add_base("20260102T000000Z", 3, days_old=2)
++    host.add_base("20260103T000000Z", 4, days_old=1)
++    _wal(host, *map(segment, range(2, 6)))
++    (host.state / "start-fails").touch()
++    res = host.run("solace-restore")
++    assert res.returncode == 1 and "--backup-id 20260102T000000Z" in res.stderr
++    res = host.run("solace-restore", "--wipe", "--backup-id", "20260101T000000Z")
++    assert res.returncode == 1 and "--backup-id" not in res.stderr
++
++
++def test_an_older_timeline_is_followed_as_far_as_it_is_known_to_have_gone(host):
++    # timeline 1 went on into segment 5, which nobody has: the first restore replayed more than this one could
++    host.add_base("20260101T000000Z", 2, days_old=2)
++    _wal(host, segment(2), segment(3), segment(5, 2))
++    _wal(host, "00000002.history", text=FORKS["00000002.history"])
++    host.commits(s2=100000, s3=90000)
++    _old_database(host)
++    res = host.run("solace-restore", "--wipe", "--timeline", "1")
++    assert res.returncode == 1 and segment(4) in res.stderr and "--accept-loss" in res.stderr and _untouched(host)
++    _wal(host, segment(4))
++    res = host.run("solace-restore", "--wipe", "--timeline", "1")
++    assert res.returncode == 1 and segment(5) in res.stderr and _untouched(host)
++    assert host.run("solace-restore", "--wipe", "--timeline", "1", "--accept-loss").returncode == 0
++    _wal(host, segment(5))
++    assert host.run("solace-restore", "--wipe", "--timeline", "1").returncode == 0
 +
 +
 +def test_a_history_that_cannot_be_read_still_takes_its_number(host):
