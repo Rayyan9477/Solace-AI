@@ -1216,3 +1216,8 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-15.10) The other hand-offs of the first report (WS-15.13, WS-03.15, WS-11.9, WS-17.18) stand unchanged.
 - [ ] (from WS-10.F1) WS-11.18: use delete_user_checkpoints(user_id), which needs no registry row, or delete_threads(ids, user_id=...). Threads are deleted one after the other and each may wait for a running turn, so close the user's sockets first. A failure is raised and the call can be repeated.
 - [ ] (from WS-10.F1) WS-11.18: has_thread, adelete_thread and the other methods of the Postgres saver now raise ValueError for a raw thread id. Use delete_user_checkpoints(user_id) or delete_threads(ids, user_id=...) on the builder.
+- [ ] Personality /style and /adapt are reads sent by POST and still recorded as phi_write: give them event_type PHI_READ on a second service dependency and update the AUDITED table of test_ws18_f1_access_audit.py (from WS-09.F4).
+- [ ] WS-14.20 or the user-service owner: PUT /api/v1/users/me and PUT /api/v1/users/me/preferences have no access audit row; check whether they need one (from WS-09.F4).
+- [ ] WS-08.16: LinksErasedWithAccount and _delete_account_links are gone (WS-14.F4); LATE_ROWS_SQL covers the event path, and for the local-only path extend UserRepository.anonymize_with_links. A test that signs up with Google passes oauth_account_repository to UserService.
+- [ ] (from WS-09.F4) Follow-up: record personality /style and /adapt as PHI_READ, using event_type on a second service dependency, and update the AUDITED table in test_ws18_f1_access_audit.py.
+- [ ] (from WS-09.F4) user-service owner: check whether PUT /users/me and PUT /users/me/preferences need an access audit row.

@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-09.F4-report.md b/docs/mvp/exec-state/reports/WS-09.F4-report.md
 new file mode 100644
-index 0000000..c189839
+index 0000000..5c5862d
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-09.F4-report.md
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,73 @@
 +# WS-09.F4 report: shared PHI audit dependency
 +
 +Base tree `26a3266fd63db06332a4132f5b1b2acaa1940fe6`.
@@ -60,6 +60,23 @@ index 0000000..c189839
 +## Not verified
 +- No full stack and no run of the real services against the trail; strict mode not exercised.
 +- The Postgres case uses its own app and routes, not a service's router.
++
++## Fix round 1
++**WS-09.F4-R0-SPEC-1 (minor): closed.** Test only, in `services/memory_service/tests/test_mvp_091_memory_phi_audit.py`; no source change.
++- The `tail` text was `<id>}}_`, which `UUID()` refuses too. It is now `<id>}`: `UUID()` accepts it, the route refuses it.
++- The class: the test now asserts `UUID(text) == patient` for each case, so a text that does not tell the two parsers
++  apart fails the test itself.
++- Correction to "RED" above: `6 failed` never included `tail`; it passed on the base code for the wrong reason.
++
++RED: with the new assertion and the old text, `1 failed, 3 passed` (only `tail`). GREEN: file 116 passed.
++Mutation in a copy (`_audited_subject` back to `UUID(path_params["user_id"])`): `3 failed, 113 passed`, the three cases
++of this test (2 before). The copy is deleted.
++
++I checked the other refused texts of the task: the user-service cases (urn, braces) assert only a 404 without a row, and
++the shared `NOT_IDS` cases do not go through a route; neither claims that `UUID()` accepts the text.
++
++Regression: tests/solace_security 5225 passed; personality 756; memory 2503; user-service 1889; conformance 21;
++contracts 129 passed, 8 xfailed; the Postgres case 1 passed (`SOLACE_REQUIRE_REALINFRA=1`), its containers are gone.
 diff --git a/services/memory_service/src/api.py b/services/memory_service/src/api.py
 index 26f9e37..edba7f3 100644
 --- a/services/memory_service/src/api.py

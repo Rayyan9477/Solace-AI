@@ -1,3 +1,175 @@
+diff --git a/docs/mvp/exec-state/reports/WS-11.16-report.md b/docs/mvp/exec-state/reports/WS-11.16-report.md
+new file mode 100644
+index 0000000..f557981
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-11.16-report.md
+@@ -0,0 +1,62 @@
++# WS-11.16: every WebSocket frame checks the token again; re-auth and close 4401 (MVP-163)
++
++One run with WS-11.17 and WS-11.19 (own reports). Trees: `WS-11.16:base` 69a975c5, `WS-11.16:done` 19017751 (this task alone), `WS-11.16:head` (all three). No git writes.
++
++## What it does
++- `WsToken` (`websocket.py`) holds the token and claims of a socket. Each frame checks it before anything runs. A failed check screens the text first (`safety.alert`, page), then `AUTH_EXPIRED`, then close 4401.
++- An idle socket is checked every 5 s. One receive task is kept and never cancelled to wake up; a frame that comes during a check does not wait for it.
++- `{type:'auth', token}` is checked with the new token only and answered `auth.ok`. Another user, a bad token or a refresh token closes 4401.
++- When the revocation store is slow, a message at ELEVATED or above waits 0.2 s, any other 1 s; then signature and expiry decide (D13). A validator that raises is a refusal.
++- Every close by the server (4401, 4403, 4429, idle 1000) goes through one `_ws_close`: it reads and screens what still waits in the socket or crosses the close (hand-off line 534).
++- A turn that has started always gets its answer.
++
++## Files
++- `services/orchestrator_service/src/{api,websocket}.py`
++- `services/orchestrator_service/tests/test_mvp_163_ws_token_lifecycle.py`, `ws_wire.py` (new; `ws_wire.py` is the shared client for the three test files)
++- `services/orchestrator_service/tests/test_mvp_072_ws_protocol.py`: `auth` is a known frame now, so its cases moved (see ruling 2)
++- `tests/integration/test_websocket_revocation.py`: ported from the dead `ConnectionManager` to the live handler with a real `JWTManager` (before the handshake; open socket; token and session; next frame and idle)
++
++## RED and GREEN
++- RED: 30 failed (no validation after the handshake: timeouts, `UNSUPPORTED_FRAME` for `auth`, missing constants). GREEN: 32 passed, 2 of them on a real uvicorn with a real client, added after the code (guards).
++- 14 mutants on a copy (removed): 13 killed by the new file. The other one (an `auth` frame that carries a message is accepted) is covered by the `auth` case of `test_mvp_072`; I did not run the mutant against it.
++
++## Regression (all three tasks, load 14 to 25)
++| Suite | Result |
++|---|---|
++| `services/orchestrator_service/tests` (four parts) | 7959 passed, 3 failed |
++| after the fixes: the three new files, `test_mvp_160_readiness`, `test_mvp_016`, `test_mvp_072` | 367 passed, 2 failed (`072 ..large_refused_frame_is_read_quickly`) |
++| `tests/integration` | 435 passed |
++| `tests/contracts`, `test_service_conformance.py`, `tests/solace_testing` | 926 passed, 6 xfailed |
++| `tests/build/test_mvp_211_container_entry.py` | 42 passed; the 10 image builds failed at `uv pip sync` (no plain build in this cloud session) |
++| `tests/bootstrap -k orchestrator` | 5 passed |
++| `tests/realinfra/orchestrator-edge-contracts` | 24 passed, 3 failed |
++
++- Two of the three failures in the orchestrator suite were mine: the exact field set of `connected` in 072 (adapted), and the order of two start-up steps (code corrected, see WS-11.17).
++- The third, `test_mvp_297_a_refused_batch_of_tiny_messages_is_answered_in_time` (limit 3 s, REST code that I did not change), passed when it ran alone.
++- The two 072 cases have a limit of 5 s. Measured with the same kind of frame: 0.6 to 0.75 s of CPU, 6 to 8 s on the clock.
++- The three real-infrastructure failures (`test_mvp_160_ready_and_refused_chat.py`) are the 90 s that the test gives the service to start. The log of the service shows 102 s without an entry before the graph is built; loading the lexicon alone took 18 s of CPU and 113 s on the clock. With five times longer waits, by a plugin outside the repo, all 3 passed. The limits of the assertions stayed as they are.
++
++## Rulings (those of W3-readiness are applied; proposed)
++1. The size of a frame is checked before the token, but an expired token wins: alert, `AUTH_EXPIRED`, 4401 - otherwise large frames keep a dead socket open - cost if wrong: one branch.
++2. An `auth` frame with `content` or `message` is `INVALID_FRAME` and is screened - its text would get no answer - cost: a client that adds such a field must drop it.
++3. A check that never ends is given up after 1 s and the signature decides, as in D13 - cost: a revoked token gets one more answer.
++4. The idle close (1000) also screens what crosses it - cost: about 1 s more.
++5. `AUTH_EXPIRED` comes about 1 s before the close, because the server listens for messages in between. Longest time from a revocation to the close of an idle socket: about 7 s.
++
++## Concerns
++- While Redis is down, each open socket logs `token_revocation_check_unavailable` every 5 s.
++- When Redis and Postgres both hang, a crisis message waits up to 0.2 s and 0.15 s before the turn, which may take 2.8 s: 3.15 s, over the 3 s bound.
++- A revocation during a turn closes the socket only after that turn.
++
++## Hand-offs
++- WS-11.20: `auth.claims` is the payload of the last accepted token (`cns`, `loc`), also after an `auth` frame.
++- WS-11.10: the socket ends in `_ws_close` or `_ws_left_behind`; both are followed by `writes.drain()`.
++- Can be ticked: `handoffs.md` lines 534 and 1179.
++
++## For docs/api/orchestrator.md
++- Send `{"type":"auth","token":"<new access token>"}` before the old one expires. Wait for `{"type":"auth.ok"}`. The token must be of the same user. It also works shortly after the expiry, while the socket is open.
++- On `{"type":"error","code":"AUTH_EXPIRED"}` the server closes with 4401. Get a new token and connect again. The last message got no turn; when it was a crisis message, `safety.alert` came first.
++- An `auth` frame carries no message.
++
++## Not verified
++- No full stack and no E2E (WS-05.16). Revocation with a real Redis was not run through the socket; the test uses a store that behaves like it.
+diff --git a/docs/mvp/exec-state/reports/WS-11.17-report.md b/docs/mvp/exec-state/reports/WS-11.17-report.md
+new file mode 100644
+index 0000000..82d64ef
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-11.17-report.md
+@@ -0,0 +1,56 @@
++# WS-11.17: cap on sockets, size of a frame, rate of messages (MVP-158)
++
++Trees: `WS-11.17:done` d4fa2ce5 (with 11.16), `WS-11.16:head` (all three; two small fixes came after `done`, see below). No git writes.
++
++## What it does
++- `WsLimiter` (`websocket.py`): `register(user, connection, *, closer=None)`, `release`, `allow_message`, `frame_too_large`, `close_user(user, code)`, `renew`, `run`. Redis when the runtime has one, else this process. `create_ws_limiter` in `main.py` refuses a strict start without Redis (`StartupDependencyError("ws_limiter")`) and registers the background task `ws_limiter`.
++- Sockets: a sorted set per user, 60 s, renewed every 20 s. The fourth socket is accepted, what it sends is screened, then 4429 without `connected`.
++- Size: 8192 bytes in UTF-8. A larger frame is screened, then `INVALID_FRAME`.
++- Rate: 30 messages in 60 s for a user over all sockets. First breach: alert if any, `RATE_LIMITED`. Second one on the same socket within 60 s: alert if any, close 4429. Other frames: 120 a minute for each socket, then 4429.
++- Redis that fails, or needs more than 0.2 s, lets everything through: `solace_ws_limiter_errors_total` counts each call, one warning for each outage.
++- Removed: `ConnectionManager`, `get_connection_manager`, `WebSocketMessage`, `WebSocketConnection`, `MessageType`, `ConnectionState`; `WebSocketSettings` with its accessor and summary line.
++
++## Files
++- `services/orchestrator_service/src/{api,websocket,main,config}.py`
++- `services/orchestrator_service/tests/test_mvp_158_ws_limits.py` (new, 37 cases), `tests/realinfra/orchestrator-edge-contracts/test_mvp_158_ws_limiter_redis.py` (new, 3 cases)
++- `services/orchestrator_service/tests/test_infrastructure.py`: 10 cases removed (9 of `TestWebSocketModule`, 1 of the settings), as the plan says
++- `services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py`: one assertion more
++
++## RED and GREEN
++- RED: `ImportError: cannot import name 'WS_LIMITER_ERRORS'` (the brief expects the ImportError for `WsLimiter`). That the cases can fail is shown by the mutants.
++- GREEN: 37 passed; 3 passed on a real Redis (cap and rate over two clients at the same moment; `CLIENT PAUSE`, and right counts after it).
++- 16 mutants on a copy (removed), all killed. One survived at first (a refused socket keeps its place); the test released it by itself, and is corrected.
++- After `done`, the regression showed one failure of mine: the limiter was made before the thread registry, so a strict start without anything named the wrong component. Order changed; the test is unchanged.
++
++## Regression
++See `WS-11.16-report.md`; one run for the three tasks.
++
++## Rulings (proposed; those of W3-readiness are applied)
++1. `close_user` asks the handler to close and waits at most 3 s for each socket; a turn that runs still answers, and waiting messages are screened - a close from outside would drop an alert and unread messages - cost if wrong: the socket stays open until a slow turn ends (about 20 s).
++2. A frame with text that is `INVALID_FRAME` counts as a message - each one is screened and can page, up to 120 a minute otherwise - cost: a broken client gets `RATE_LIMITED` sooner.
++3. The window begins with the first message, not with the clock minute - no double rate at a border - cost: none.
++4. The token check and the count run at the same time, so a hanging Redis costs a crisis message 0.2 s once - cost: a refused token still counts one message.
++5. No Lua script: one `MULTI` for each call has the same effect here - cost: a refused socket is in the set for one round trip.
++
++## Concerns
++- **A bad mobile network can use up the three places.** A connection that broke without a close counts until uvicorn's ping gives up (about 40 s). A user who reconnects four times in that time gets 4429; REST still works. If the pilot shows this, raise `ORCHESTRATOR_WS_MAX_PER_USER` or close the oldest socket instead.
++- An unknown frame type with crisis text is still screened and paged each time, up to 120 a minute for a socket.
++- Sockets over the cap have no limit on how often they are opened; each one with crisis text is one page. The HTTP rate limiter does not see WebSockets.
++- `close_user` reaches this process only; others close through the 5 s check of WS-11.16.
++
++## Hand-offs
++- WS-11.18: `app.state.ws_limiter.close_user(user_id, 4401)`. When it returns, idle sockets are closed; a turn that runs may last longer, so wait for the thread locks as planned.
++- WS-03: rows in `deploy/env/env-contract.yaml` for `ORCHESTRATOR_WS_MAX_FRAME_BYTES` (8192) and `ORCHESTRATOR_WS_MESSAGES_PER_MINUTE` (30). `ORCHESTRATOR_WS_MAX_PER_USER` is there.
++- WS-04 (alerts): no rule reads `solace_ws_limiter_errors_total`.
++- Controller: OPEN-ITEMS R-16 is closed for 8 to 16 KB; above 16384 bytes uvicorn closes with 1009 and nothing is screened.
++- Can be ticked: `handoffs.md` line 101 (WS-11.3 built the REST hook: `_screen_rate_limited_message` in `main.py`) and line 535 (limits kept, see below).
++
++## For docs/api/orchestrator.md
++- Limits: 3 sockets and 30 messages a minute for a user, 8192 bytes for a frame, 120 other frames a minute for a socket.
++- 4429 without `connected`: too many sockets. Close another one, or use REST.
++- `RATE_LIMITED`: the message got no turn; wait a minute. A second one within a minute closes the socket with 4429.
++- `INVALID_FRAME`: also a frame that is too large. A message has at most 4000 characters. In a script with 3 bytes for each character, 4000 characters are more than 8192 bytes: send it with REST. Never send more than 16384 bytes: the server closes with 1009 and nobody reads the message.
++- `safety.alert` comes first in each of these cases when the text is a crisis.
++
++## Not verified
++- The full stack; several server processes behind Caddy.
+diff --git a/docs/mvp/exec-state/reports/WS-11.19-report.md b/docs/mvp/exec-state/reports/WS-11.19-report.md
+new file mode 100644
+index 0000000..204d9bc
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-11.19-report.md
+@@ -0,0 +1,36 @@
++# WS-11.19: after a reconnect the client reads the history (MVP-294)
++
++Trees: `WS-11.19:done` 903a07a0 (with 11.16 and 11.17), `WS-11.16:head`. No git writes.
++
++## What it does
++- `connected` has two more fields: `last_turn_id` (from the thread's binding, or null) and `recovery: "history"`. The lookup is waited for at most 0.5 s; when it fails or is late, the value is null and the chat works as before.
++- After each reply the socket waits up to 0.15 s for the note of that turn before it reads the next frame. The reply does not wait.
++- `assert_replay_allowed(*, environment, enable_ws_replay)` in `main.py`: a strict start with the in-memory replay buffer is refused. The bare `ENVIRONMENT` counts too.
++
++## Files
++- `services/orchestrator_service/src/{api,main,replay_buffer}.py`
++- `services/orchestrator_service/tests/test_mvp_294_ws_recovery.py` (new, 10 cases)
++- `services/orchestrator_service/tests/test_mvp_072_ws_protocol.py`: the two fields in the exact set of `connected`
++- `docs/api/orchestrator.md` does not exist yet; the text is below.
++
++## RED and GREEN
++- RED: `ImportError: assert_replay_allowed`; with a stand-in for it all 10 failed (`KeyError: 'last_turn_id'`, `DID NOT RAISE`, missing constants). GREEN: 10 passed. 3 mutants on a copy, all killed.
++
++## Regression
++See `WS-11.16-report.md`.
++
++## Rulings (proposed; the one of W3-readiness is applied)
++1. The wait for the note is 0.15 s, not longer - with a silent database the next message may be a crisis - cost if wrong: a later note can win, and `last_turn_id` names an older turn until the next one.
++
++## Concerns
++- `last_turn_id` can be one turn behind when a client comes back within milliseconds, or the database is slow. So a client that has an unanswered message must read the history whatever the value is.
++- A message that got no turn (a refusal, or left behind) is not in the history and does not change `last_turn_id`.
++
++## For docs/api/orchestrator.md (reconnect section)
++- Connect again with the same `session_id`: the thread is the same.
++- Compare `last_turn_id` of `connected` with the `turn_id` of the last reply you have. When they differ, when it is null, or when a message of yours has no reply yet, read `GET /api/v1/orchestrator/sessions/{session_id}/history?thread_id=<thread_id>`.
++- `last_turn_id` is about the socket's own thread, not about another one that a frame named.
++- `recovery` is always `history`. The server does not send missed frames again. `last_seq` works in development only.
++
++## Not verified
++- The value from a real Postgres through the socket (the registry's own tests cover `last_turn_id`).
 diff --git a/services/orchestrator_service/src/api.py b/services/orchestrator_service/src/api.py
 index c68c08f..ebf4f5b 100644
 --- a/services/orchestrator_service/src/api.py
@@ -515,7 +687,7 @@ index 3edc743..83ecb66 100644
          }
  
 diff --git a/services/orchestrator_service/src/main.py b/services/orchestrator_service/src/main.py
-index 8388e72..7722535 100644
+index 8388e72..7001ed9 100644
 --- a/services/orchestrator_service/src/main.py
 +++ b/services/orchestrator_service/src/main.py
 @@ -29,10 +29,13 @@ from services.shared.infrastructure.llm_client import LLMClientSettings, Unified
@@ -562,14 +734,14 @@ index 8388e72..7722535 100644
  
          # Missing provider keys disable the LLM outside strict; in strict, initialize raises.
          llm_client = UnifiedLLMClient(LLMClientSettings(service_environment=settings.environment))
-@@ -135,6 +143,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-         configure_chat_agent_llm(llm_client)
+@@ -136,6 +144,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
          configure_supervisor_llm(llm_client)
  
-+        app.state.ws_limiter = create_ws_limiter(runtime, settings)
          app.state.thread_registry = await create_thread_registry(runtime)
++        app.state.ws_limiter = create_ws_limiter(runtime, settings)
          # Before the graph, so that it closes after the graph's own closers.
          agent_clients = ServiceClientFactory()
+         runtime.register_shutdown("agent_clients", agent_clients.close_all)
 @@ -233,6 +242,41 @@ def _peer_check(http: httpx.AsyncClient, url: str) -> Callable[[], Awaitable[tup
      return check
  
@@ -1397,9 +1569,18 @@ index eb773d2..68fcf67 100644
      asyncio.run(run())
      assert seen["graph"] is not None and seen["llm"].initialized
 diff --git a/services/orchestrator_service/tests/test_mvp_072_ws_protocol.py b/services/orchestrator_service/tests/test_mvp_072_ws_protocol.py
-index bdedd33..1e3e0c5 100644
+index bdedd33..1957859 100644
 --- a/services/orchestrator_service/tests/test_mvp_072_ws_protocol.py
 +++ b/services/orchestrator_service/tests/test_mvp_072_ws_protocol.py
+@@ -278,7 +278,7 @@ def test_mvp_072_a_turn_gets_the_identity_of_the_socket_and_never_a_foreign_thre
+     p, _ = _jwt()
+     with p, _client(b).websocket_connect(f"{BASE}/ws/s1?token=t") as ws:
+         connected = ws.receive_json()
+-        assert set(connected) == {"type", "session_id", "thread_id", "connection_id"}
++        assert set(connected) == {"type", "session_id", "thread_id", "connection_id", "last_turn_id", "recovery"}
+         assert (connected["session_id"], connected["thread_id"]) == ("s1", own)
+         for thread in (own, None):
+             ws.send_json(_chat("hi", thread_id=thread, user_id="someone", turn_id="forged"))
 @@ -346,10 +346,9 @@ INVALID = {
      "broken_message_id": _chat("hi", client_message_id="\ud800"),
      "broken_bytes": b"\xff\xfe\xfa",
@@ -1441,10 +1622,10 @@ index bdedd33..1e3e0c5 100644
  def test_mvp_072_a_refused_frame_without_text_is_logged_as_not_screened(frame, unscreened):
 diff --git a/services/orchestrator_service/tests/test_mvp_158_ws_limits.py b/services/orchestrator_service/tests/test_mvp_158_ws_limits.py
 new file mode 100644
-index 0000000..8c57c63
+index 0000000..c5565ce
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_158_ws_limits.py
-@@ -0,0 +1,459 @@
+@@ -0,0 +1,458 @@
 +"""MVP-158: one user cannot open unbounded sockets, send multi-megabyte frames or flood turns."""
 +from __future__ import annotations
 +
@@ -1674,10 +1855,9 @@ index 0000000..8c57c63
 +    one, two = two_processes
 +    assert [await one.register(USER, "a"), await two.register(USER.upper(), "b"), await two.register(USER, "c")] == [True, True, False]
 +    assert await two.register(OTHER, "d")
-+    await two.release(USER, "c")  # it was refused
-+    assert not await one.register(USER, "c")
++    assert not await one.register(USER, "e")
 +    await one.release(USER, "a")
-+    assert await two.register(USER, "c")
++    assert await two.register(USER, "f")  # those that were refused do not count
 +
 +
 +async def test_mvp_158_a_socket_that_nobody_renews_stops_counting(monkeypatch):

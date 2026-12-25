@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-05.15-report.md b/docs/mvp/exec-state/reports/WS-05.15-report.md
 new file mode 100644
-index 0000000..28a2ed1
+index 0000000..6856648
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-05.15-report.md
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,144 @@
 +# WS-05.15: the W3 privacy E2E suite, written red
 +
 +Covers MVP-039. Status: DONE_WITH_CONCERNS (what the suite found in the product is below). Base tree `8979c5f3daa306cc1a3c515a1b579b607dc9684a`; the head tree is
@@ -99,6 +99,55 @@ index 0000000..28a2ed1
 +- Strict with `ENVIRONMENT=staging`, the rest of `tests/e2e` in strict (W0, W1, secrets, phrase recall), and the entries under `SOLACE_BARRIER_WAVE=3`.
 +- The final test files on a fresh stack: the changes after the RED run were run on the kept one.
 +- A store that fails inside a service: this suite only has a service that is down.
++
++## Fix round 1
++
++All seven findings are closed; none is disputed. New file: `tests/realinfra/realinfra-harness-e2e/test_mvp_039_w3_privacy_queries.py` (10 cases). It runs the suite's own SQL
++and Redis queries on a real migrated database and a real Redis, because the stub world only recognises them (that is how SPEC-1 stayed unseen).
++
++| Finding | What changed |
++|---|---|
++| SPEC-1 | A row without an event type counts. The bytes of **every** BYTEA column of every table are searched (dead letters, checkpoint blobs), not only `raw_payload` |
++| SPEC-2, CRITICAL-3 | The repeat test waits until memory-service and orchestrator-service have reported (120 s at most). memory-service must have. Both late rows must be there just before the repeat becomes due. The orchestrator is checked last, so that its entry still fits until WS-11.18, which needs no edit here |
++| CRITICAL-1 | Before the deletion: `avatar_url` and `bio` by `PUT /users/me`, `phone_number` by SQL as a cipher text made in user-service; all six personal columns must be filled. After it: every text column of `users` must have changed or gone, apart from a named list (a new column fails), and the new name and address are decrypted in the container and compared with the scrubbed values |
++| CRITICAL-2 | The ordinary UPDATE is inside the `try`. The restore lifts the rule only if it exists and puts back its own definition. A missing rule is **not** created, so a kept stack does not hide that defect |
++| CRITICAL-4 | The `sid` of the token is one of the ids, and `session:<sid>` must exist before the deletion. `redis_keys_holding` searches names **and values** of every type, so a copy of the record under any key is found. The old access token must get 401. `token_blacklist:sid:<sid>` (the mark that refuses the token) may stay up to 16 minutes |
++| CRITICAL-5 | Leftovers in the event tables carry their owner (`event_outbox of therapy-service`, `event_dead_letter of outbox:<service>`). The entry accepts outbox rows of orchestrator, therapy and diagnosis only |
++
++`redis_keys` stays (the brief names it), but the suite no longer uses it.
++
++### RED
++
++- Stub suite with the old bodies: `50 failed, 274 passed` (on a copy; the stub also answered the old account query there).
++- Real database with the old bodies: `8 failed, 2 passed`, for example `assert {} == {'event_dead_letter of outbox:memory-service': 1}`, `assert {} == {'checkpoint_blobs': 1}`, and `psql exited 3` for the restore without the rule.
++- Helpers against the old `e2e.py`: 6 new cases failed (a seventh failure there came from the copy, which has no `.git`).
++- 20 mutants, each one check or fix taken out. 18 were killed at once; 2 survived and are killed now (the stub accepted a leftover without its owner; a `bio` sealed again was not a case).
++
++### GREEN
++
++| Run | Result |
++|---|---|
++| strict, the whole file, **fresh stack**, `SOLACE_MANIFEST_IGNORE=1` | `7 failed, 4 passed in 1174.23s`: the seven entries, at the same hops and with the same causes. Outbox rows are left by orchestrator and therapy only |
++| strict, same stack, rule dropped by hand, audit test | fails at `audit_tamper`; afterwards 0 changed rows, `audit verify` ok, and no rule was made. I then put the rule back |
++| strict, same stack, with the manifest: 3 erasure tests, audit, concurrent writers | `1 passed, 4 xfailed in 854.48s` |
++| real database and Redis | `10 passed` |
++| stub suite | `320 passed` |
++| `tests/solace_testing` | `@@REG@@` |
++| `tests/contracts` | `129 passed, 8 xfailed` |
++| ruff, the five Python files | clean |
++
++The stub suite got two more cases after the live runs; the live test file did not change since the first of them. The stack, its volumes, networks and my 12 images are gone.
++
++### Rulings (proposed)
++
++8. `token_blacklist:sid:<sid>` is a third key that may outlive the deletion, for 16 minutes at most - it is what makes every service refuse the old token - cost if wrong: one line.
++9. `role`, `state`, `timezone`, `locale`, `created_at`, `last_login` and the names of the key and algorithm may stay in the users row - user-service keeps them, and they do not say who the person is - cost if wrong: one name less in `STAYS_IN_USERS`, and user-service has to clear that column.
++
++### Not verified
++
++- `event_dead_letter` rows on the live stack: a healthy run makes none, so they are shown on the real database only.
++- An encrypted Redis value that names the user is not found by its value (`redis_keys_holding` cannot read it), only by its key.
++- The last check of the repeat test (the orchestrator's first erasure) ran on the stub world only, until WS-11.18 is in.
 diff --git a/src/solace_testing/e2e.py b/src/solace_testing/e2e.py
 index 1cc9c0b..847a996 100644
 --- a/src/solace_testing/e2e.py
@@ -500,10 +549,10 @@ index 2e1b469..533285a 100644
 +    reason: "MVP-039: a login leaves no audit row; the chain, the tamper check, phi_read and account_deleted work. Owner: WS-08.14, which removes this entry"
 diff --git a/tests/e2e/test_w3_privacy.py b/tests/e2e/test_w3_privacy.py
 new file mode 100644
-index 0000000..2035dc3
+index 0000000..2880a87
 --- /dev/null
 +++ b/tests/e2e/test_w3_privacy.py
-@@ -0,0 +1,702 @@
+@@ -0,0 +1,705 @@
 +"""W3 privacy suite: a deleted account leaves nothing behind, nobody reads what is not theirs, the audit trail shows who did
 +and cannot be changed unseen, and no text of a crisis leaves the chat (MVP-039, WS-05.15; strict profile).
 +tests/e2e/expected_failures.yaml pins what W3 has not built yet, by hop and cause.
@@ -646,8 +695,9 @@ index 0000000..2035dc3
 +
 +
 +_TABLES = """
-+SELECT tablename AS name, coalesce((SELECT json_agg(column_name) FROM information_schema.columns
-+                                    WHERE table_schema = 'public' AND table_name = tablename AND data_type = 'bytea'), '[]') AS bytes
++SELECT tablename AS name, coalesce((
++    SELECT json_agg(column_name) FROM information_schema.columns
++    WHERE table_schema = 'public' AND table_name = tablename AND data_type = 'bytea'), '[]') AS bytes
 +FROM pg_tables WHERE schemaname = 'public'
 +"""
 +
@@ -661,7 +711,7 @@ index 0000000..2035dc3
 +    def count(table: str, columns_of_bytes: list[str]) -> str:
 +        # r::text shows bytes as hex, in which no id can be found
 +        text = " || ".join(["r::text", *(f"encode(coalesce(r.\"{column}\", ''), 'escape')" for column in columns_of_bytes)])
-+        query = f"count(*) AS n FROM public.\"{table}\" r WHERE (" + " OR ".join(                   # noqa: S608
++        query = f"count(*) AS n FROM public.\"{table}\" r WHERE (" + " OR ".join(
 +            f"strpos({text}, :'p{number}') > 0" for number in range(1, len(ids) + 1)) + ")"
 +        if table not in EVENT_TABLES:
 +            return f"SELECT '{table}' AS name, {query}"
@@ -758,7 +808,7 @@ index 0000000..2035dc3
 +             if isinstance(value, str) and column not in STAYS_IN_USERS and value == before.account[column]}
 +    still |= {column for column in EMPTIED if after[column] is not None}
 +    _check(not still, f"the users row still has the person's data: {sorted(still)}")
-+    # each cipher text is another one, also of the same text
++    # a cipher text is new each time, so a new one alone proves nothing
 +    still = json.loads(_in_user_service(stack, _NOT_SCRUBBED, str(user.id), after["email"], after["display_name"]))
 +    _check(not still, f"the users row has the person's data again: {still}")
 +    login = await stack.edge("POST", "/api/v1/auth/login", site="auth", json={"email": user.email, "password": user.password})
@@ -892,7 +942,8 @@ index 0000000..2035dc3
 +    user, _ = await _patient(e2e_stack)
 +    with hop("first_turn"):
 +        turn = await chat_rest(e2e_stack, user, "I had a quiet day and I read a book in the garden")
-+        thread_id, ids = turn["thread_id"], _ids(user, {"thread_id": turn["thread_id"], "sessions": {"chat": turn["session_id"]}})
++        thread_id = turn["thread_id"]
++        ids = _ids(user, {"thread_id": thread_id, "sessions": {"chat": turn["session_id"]}})
 +    with hop("delete_account"):
 +        deleted = time.monotonic()
 +        running = asyncio.create_task(e2e_stack.edge("POST", "/api/v1/orchestrator/chat", token=user.access_token,
@@ -905,7 +956,8 @@ index 0000000..2035dc3
 +    late_id = str(UUID(bytes=secrets.token_bytes(16), version=4))
 +    try:
 +        with hop("late_rows"):
-+            waits_for = _pending(await _status_when_complete(e2e_stack, admin, request_id, deleted + ERASED_WITHIN_S, LATE_OWNERS))
++            waits_for = _pending(await _status_when_complete(
++                e2e_stack, admin, request_id, deleted + ERASED_WITHIN_S, of=LATE_OWNERS))
 +            _check("memory-service" not in waits_for, "the first erasure is not over, so nothing is proven of the repeat")
 +            sql_script(e2e_stack, _LATE_ROWS, str(user.id), late_id)
 +            late = LATE_TABLES & set(_rows_holding(e2e_stack, [late_id]))
@@ -1208,10 +1260,10 @@ index 0000000..2035dc3
 +        _check(not found, f"PHI outside the chat: {found}")
 diff --git a/tests/realinfra/realinfra-harness-e2e/test_mvp_039_w3_privacy_queries.py b/tests/realinfra/realinfra-harness-e2e/test_mvp_039_w3_privacy_queries.py
 new file mode 100644
-index 0000000..9010a68
+index 0000000..d56286f
 --- /dev/null
 +++ b/tests/realinfra/realinfra-harness-e2e/test_mvp_039_w3_privacy_queries.py
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,164 @@
 +"""MVP-039 (WS-05.15): what the W3 privacy suite asks PostgreSQL and Redis is right on the real ones.
 +
 +tests/solace_testing/test_mvp_039_w3_privacy_suite.py only recognises these queries. Here the helpers of the harness run them
@@ -1233,12 +1285,13 @@ index 0000000..9010a68
 +from tests.e2e import test_w3_privacy as suite
 +
 +pytestmark = [pytest.mark.timeout(300)]
-+PASSWORD_FILE = "/tmp/redis-password"        # noqa: S105,S108 - a path in the test's own container
++PASSWORD_FILE = "/tmp/redis-password"        # noqa: S108 - a path in the test's own container
 +
 +
 +def _container(port: int) -> str:
 +    """The container that publishes ``port``."""
-+    out = subprocess.run(["docker", "ps", "-q", "--filter", f"publish={port}"], capture_output=True, text=True, check=True)      # noqa: S603,S607
++    argv = ["docker", "ps", "-q", "--filter", f"publish={port}"]
++    out = subprocess.run(argv, capture_output=True, text=True, check=True)          # noqa: S603
 +    [name] = out.stdout.split()
 +    return name
 +
@@ -1248,17 +1301,19 @@ index 0000000..9010a68
 +    """Runs the helpers' compose commands with ``docker exec``; ``at`` says in which container."""
 +    at: dict[str, str] = {}
 +
-+    def compose(_config, args, *, check=True, timeout=60.0, input=None):          # noqa: A002 - as _compose names it
++    def compose(_config, args, *, check=True, timeout=60.0, input=None):
 +        _, _, service, *argv = args
-+        done = subprocess.run(["docker", "exec", "-i", "-e", f"REDIS_PASSWORD_FILE={PASSWORD_FILE}", at[service], *argv],         # noqa: S603,S607
-+                              capture_output=True, text=True, timeout=timeout, input=input, check=False)
++        argv = ["docker", "exec", "-i", "-e", f"REDIS_PASSWORD_FILE={PASSWORD_FILE}", at[service], *argv]
++        done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, input=input, check=False)    # noqa: S603
 +        if check and done.returncode:
 +            raise e2e.ComposeError(done.stderr[-500:] or done.stdout[-500:])
 +        return done
 +
 +    monkeypatch.setattr(e2e, "_compose", compose)
 +    config = SimpleNamespace(env_file=Path("no-such-e2e.env"))
-+    return SimpleNamespace(at=at, config=config, sql=lambda query, *params: e2e.Stack.sql(SimpleNamespace(config=config), query, *params))
++    stack = SimpleNamespace(at=at, config=config)
++    stack.sql = lambda query, *params: e2e.Stack.sql(stack, query, *params)
++    return stack
 +
 +
 +@pytest.fixture
@@ -1271,7 +1326,8 @@ index 0000000..9010a68
 +
 +
 +_DEAD_LETTER = """
-+INSERT INTO event_dead_letter (id, consumer_group, original_topic, dlq_topic, event_type, user_id, raw_payload, error_message, error_type)
++INSERT INTO event_dead_letter (id, consumer_group, original_topic, dlq_topic, event_type, user_id, raw_payload,
++                               error_message, error_type)
 +VALUES (gen_random_uuid(), 'outbox:memory-service', 't', 't', nullif(:'p1', ''), nullif(:'p2', '')::uuid,
 +        convert_to(:'p3', 'UTF8') || '\\x00ff'::bytea, 'e', 'E');
 +"""
@@ -1373,17 +1429,17 @@ index 0000000..9010a68
 +        assert e2e.redis_keys_holding(stack, [user, other]) == sorted({*found, "somebody else"})
 +        assert e2e.redis_keys_holding(stack, [str(uuid4())]) == []
 diff --git a/tests/solace_testing/test_mvp_039_e2e_helpers.py b/tests/solace_testing/test_mvp_039_e2e_helpers.py
-index b96a97c..07e405b 100644
+index b96a97c..cc60f01 100644
 --- a/tests/solace_testing/test_mvp_039_e2e_helpers.py
 +++ b/tests/solace_testing/test_mvp_039_e2e_helpers.py
-@@ -1,6 +1,7 @@
- """Pure helpers of solace_testing.e2e (MVP-039, WS-05.4). No Docker: the live stack is tests/e2e."""
+@@ -2,6 +2,7 @@
  from __future__ import annotations
  
-+import base64
  import asyncio
++import base64
  import importlib.util
  import json
+ import os
 @@ -840,3 +841,229 @@ async def test_mvp_039_ws_client_never_shows_the_token_when_the_handshake_fails(
                  pass
      shown = str(failed.getrepr(style="long", funcargs=True)) + repr(vars(client))
@@ -1491,7 +1547,7 @@ index b96a97c..07e405b 100644
 +
 +@pytest.mark.parametrize("token,session", [
 +    (_unsigned(sub=OTHER_ID, sid=REQUEST_ID), UUID(REQUEST_ID)), (_unsigned(sub=OTHER_ID), None),
-+    (_unsigned(sid="seven"), None), ("no token", None)])
++    (_unsigned(sid="seven"), None), ("no token", None)], ids=["sid", "no sid", "no id", "no token"])
 +def test_mvp_039_the_session_of_a_token_is_its_sid(token, session):
 +    assert e2e.token_session_id(token) == session
 +
@@ -1616,10 +1672,10 @@ index b96a97c..07e405b 100644
 +        await e2e.seed_user_everywhere(_SeedStack(), CHAT_USER, crisis_text=SEED_CRISIS)
 diff --git a/tests/solace_testing/test_mvp_039_w3_privacy_suite.py b/tests/solace_testing/test_mvp_039_w3_privacy_suite.py
 new file mode 100644
-index 0000000..471372c
+index 0000000..2423b93
 --- /dev/null
 +++ b/tests/solace_testing/test_mvp_039_w3_privacy_suite.py
-@@ -0,0 +1,662 @@
+@@ -0,0 +1,669 @@
 +"""MVP-039 (WS-05.15): the W3 privacy suite passes on a correct stack and names the hop of each defect.
 +
 +The bodies run on a small world that stores, erases, refuses and audits as D-24, IF-14 and IF-16 say. A defect is one thing
@@ -1810,6 +1866,8 @@ index 0000000..471372c
 +        kept = self.defect.removesuffix("_stays")
 +        if self.defect == "name_sealed_again":
 +            scrubbed["display_name"] = self._sealed(self.names[user.id])
++        if self.defect == "bio_sealed_again":
++            scrubbed["bio"] = self._sealed("the same text")
 +        account.update({name: value for name, value in scrubbed.items() if name != kept})
 +        session = next(key for key in self.keys if key.startswith("session:") and str(user.id) in self.values[key])
 +        if self.defect != "session_stays":
@@ -1874,7 +1932,9 @@ index 0000000..471372c
 +                    if any(one in row["text"] or (opened and one in (row.get("raw") or "")) for one in ids)
 +                    and row.get("event_type", "") not in suite.ERASURE_EVENTS
 +                    and (row.get("event_type", "") is not None or NO_TYPE_COUNTS in part)]
-+            named = Counter(f"{table} of {row['source']}" if "GROUP BY" in part else table for row in rows)
++            owner = {"event_outbox": "source_service", "event_dead_letter": "consumer_group"}.get(table)
++            by_owner = f"'{table} of ' || {owner} AS name" in part and part.endswith(f" GROUP BY {owner}")
++            named = Counter(f"{table} of {row['source']}" if by_owner else table for row in rows)
 +            out += [{"name": name, "n": number} for name, number in named.items()]
 +        return out
 +
@@ -2041,7 +2101,8 @@ index 0000000..471372c
 +            self._audited(user, "phi_read", action="GET care-team", actor="service")       # the pager asks who is on the team
 +        if self.defect == "user_mail_has_text":
 +            self._mail(user.email, text)
-+        return {"thread_id": thread_id or f"th-{uuid4()}", "session_id": str(uuid4()), "turn_id": turn_id, "crisis": {"level": "HIGH"} if crisis else None}
++        return {"thread_id": thread_id or f"th-{uuid4()}", "session_id": str(uuid4()), "turn_id": turn_id,
++                "crisis": {"level": "HIGH"} if crisis else None}
 +
 +    def _events_with(self, needle):
 +        def count(table, **more):
@@ -2075,7 +2136,8 @@ index 0000000..471372c
 +
 +        for name, stand_in in {
 +                "make_user": it.make_user, "provision_clinician": it.provision_clinician, "seed_user_everywhere": it.seed,
-+                "delete_account": it.delete_account, "erasure_status": it.erasure_status, "redis_keys_holding": it.redis_keys_holding,
++                "delete_account": it.delete_account, "erasure_status": it.erasure_status,
++                "redis_keys_holding": it.redis_keys_holding,
 +                "stack_exec": it.stack_exec, "sql_script": it.sql_script, "audit_verify": it.audit_verify,
 +                "crisis_pseudonym": it.pseudonym, "crisis_episodes": it.crisis_episodes, "chat_rest": it.chat_rest,
 +                "wait_for_episode_page": it.page, "_restore": it.restore, "sql_as_app": _sql_as_app,
@@ -2154,6 +2216,7 @@ index 0000000..471372c
 +    *((ERASURE, defect, "look_before") for defect in ("avatar_url_not_saved", "bio_not_saved", "no_session_record")),
 +    *((ERASURE, defect, "account_anonymised") for defect in (
 +        "email_hash_stays", "no_password_stays", "deleted_at_stays", "email_stays", "display_name_stays", "name_sealed_again",
++        "bio_sealed_again",
 +        "phone_number_stays", "avatar_url_stays", "bio_stays", "a_column_of_tomorrow_stays", "login_works", "token_works")),
 +    *((ERASURE, defect, "crisis_pseudonymised") for defect in (
 +        "crisis_alerts_raw", "escalations_raw", "crisis_alerts_deleted", "escalations_deleted", "wrong_pseudonym", "episode_replaced")),

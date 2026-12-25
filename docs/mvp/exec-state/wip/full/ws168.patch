@@ -144,7 +144,7 @@ index 37066d9..2dde63e 100644
      def mark_reviewed(self, reviewer: str) -> None:
          """Mark diagnosis as reviewed."""
 diff --git a/services/diagnosis_service/src/domain/models.py b/services/diagnosis_service/src/domain/models.py
-index 4831937..d0cdb0f 100644
+index 4831937..774ee91 100644
 --- a/services/diagnosis_service/src/domain/models.py
 +++ b/services/diagnosis_service/src/domain/models.py
 @@ -3,7 +3,7 @@ Solace-AI Diagnosis Service - Domain Models.
@@ -203,8 +203,8 @@ index 4831937..d0cdb0f 100644
 +    # stored yet. Never stored.
 +    messages_stored: int = field(default=0, compare=False)
 +    steps_stored: int = field(default=0, compare=False)
-+    # This process has ended or erased the session. A turn may still hold this copy, and it must not bring the stored
-+    # session back. Never stored.
++    # This process has erased the session. A turn may still hold this copy, and it must not bring the stored session
++    # back. (After an end the store itself refuses it.) Never stored.
 +    removed: bool = field(default=False, compare=False)
 +
 +    @property
@@ -231,7 +231,7 @@ index 4831937..d0cdb0f 100644
      bias_flags: list[str] = field(default_factory=list)
 +    degraded: list[str] = field(default_factory=list)
 diff --git a/services/diagnosis_service/src/domain/service.py b/services/diagnosis_service/src/domain/service.py
-index c1f5979..876cd1b 100644
+index c1f5979..dc1c6c5 100644
 --- a/services/diagnosis_service/src/domain/service.py
 +++ b/services/diagnosis_service/src/domain/service.py
 @@ -11,33 +11,38 @@ from contextlib import asynccontextmanager
@@ -305,7 +305,7 @@ index c1f5979..876cd1b 100644
          self._pages: set[asyncio.Task[list[str]]] = set()  # the loop itself keeps no strong reference
          self._abandoned: set[asyncio.Task[Any]] = set()  # cancelled calls that are still cleaning up
          self._initialized = False
-@@ -188,20 +200,27 @@ class DiagnosisService(ServiceBase):
+@@ -188,21 +200,35 @@ class DiagnosisService(ServiceBase):
          A miss-only read-through trusts a possibly-stale cache: on a non-sticky
          multi-worker LB another worker can have advanced the durable session (e.g.
          escalated current risk + safety_flags) after this worker cached it. Re-read
@@ -323,6 +323,9 @@ index c1f5979..876cd1b 100644
 -        read is repeated: an ended or erased session does not come back into memory.
 +        read is repeated: an ended or erased session does not come back into memory. It is also repeated if the copy in
 +        memory was stored or replaced meanwhile, as the answer can be older than that.
++
++        A copy in memory whose session another worker has ended is dropped (``has_ended``). If the session is only
++        gone from the store, the copy goes on: it has expired, or Redis has lost it.
  
          A crisis that came while the session could not be read is brought into it (``_settle_unread_crisis``)."""
 +        return (await self._load_with_origin(session_id))[0]
@@ -333,13 +336,18 @@ index c1f5979..876cd1b 100644
 -            deletions = self._deletions
 +            deletions, before = self._deletions, self._write_id_in_memory(session_id)
              durable = None if self._session_store is None else await self._session_store.get_session(session_id)
++            ended = (durable is None and self._session_store is not None and before is not None
++                     and await self._session_store.has_ended(session_id))
              async with self._session_lock:
 -                if deletions != self._deletions:
 +                if deletions != self._deletions or before != self._write_id_in_memory(session_id):
                      continue
++                if ended:
++                    self._drop_ended(session_id)
                  if durable is not None and (session_id in self._deleting or durable.user_id in self._deleting):
                      durable = None
-@@ -211,15 +230,16 @@ class DiagnosisService(ServiceBase):
+                 session = self._active_sessions.get(session_id)
+@@ -211,15 +237,22 @@ class DiagnosisService(ServiceBase):
                      if durable is not None:
                          self._active_sessions[session_id] = durable
                          session = durable
@@ -358,13 +366,19 @@ index c1f5979..876cd1b 100644
 -                return session
 +                return session, durable is not None or self._session_store is None
 +
++    def _drop_ended(self, session_id: UUID) -> None:
++        """Another worker has ended the session: forget the copy in memory. The caller holds the session lock."""
++        session = self._active_sessions.pop(session_id)
++        logger.warning("session_ended_elsewhere", session_id=str(session_id),
++                       unstored_messages=session.messages_total - session.messages_stored)
++
 +    def _write_id_in_memory(self, session_id: UUID) -> str | None:
 +        session = self._active_sessions.get(session_id)
 +        return None if session is None else session.write_id
  
      def _keep_unread_crisis(self, session_id: UUID, user_id: UUID, flags: list[str]) -> None:
          """Start the crisis watch of a session that exists, as far as anyone knows, but could not be read. The watch
-@@ -249,7 +269,7 @@ class DiagnosisService(ServiceBase):
+@@ -249,7 +282,7 @@ class DiagnosisService(ServiceBase):
  
      @asynccontextmanager
      async def _deletion_of(self, owner: UUID) -> AsyncIterator[None]:
@@ -373,7 +387,7 @@ index c1f5979..876cd1b 100644
  
          Until the body ends, also with an error, ``_load_session`` does not bring a stored copy back. What another
          request put into memory meanwhile is taken out at the end."""
-@@ -258,12 +278,15 @@ class DiagnosisService(ServiceBase):
+@@ -258,12 +291,15 @@ class DiagnosisService(ServiceBase):
              await self._forget_in_memory(owner)
              yield
          finally:
@@ -393,14 +407,14 @@ index c1f5979..876cd1b 100644
      async def _forget_in_memory(self, owner: UUID) -> None:
          """Drop the session with this id, or the sessions, the history and the session count of this user, and the
          unread crises of either."""
-@@ -272,35 +295,39 @@ class DiagnosisService(ServiceBase):
+@@ -272,35 +308,39 @@ class DiagnosisService(ServiceBase):
          async with self._session_lock:
              for sid, session in list(self._active_sessions.items()):
                  if owner in (sid, session.user_id):
 +                    session.removed = True  # a turn that still holds it does not bring the stored copy back
                      self._active_sessions.pop(sid, None)
 +            for sid in [s for s, session in self._ending.items() if session.user_id == owner]:
-+                del self._ending[sid]  # erased: the end does not put it back
++                self._ending.pop(sid).removed = True  # erased: the end does not put it back
              for key in [k for k in self._unread_crises if owner in k]:
                  del self._unread_crises[key]
  
@@ -455,7 +469,7 @@ index c1f5979..876cd1b 100644
  
      async def assess(self, user_id: UUID, session_id: UUID, message: str,
                       conversation_history: list[dict[str, str]],
-@@ -317,6 +344,8 @@ class DiagnosisService(ServiceBase):
+@@ -317,6 +357,8 @@ class DiagnosisService(ServiceBase):
          On any other turn the chain is guarded by ``max_reasoning_time_ms``; a timeout returns a partial result
          (L-06) that keeps the risk of the turn and says ``reasoning_timeout`` in ``degraded``.
          The turn ends after ``TURN_LIMIT_SECONDS`` also while the page is still being captured.
@@ -464,7 +478,7 @@ index c1f5979..876cd1b 100644
  
          ``current_phase`` is what the client claims, and it is ignored: the phase is that of the session. After a
          crisis the session stays in CRISIS for the crisis watch, and each turn asks the safety question. The watch
-@@ -332,43 +361,47 @@ class DiagnosisService(ServiceBase):
+@@ -332,43 +374,47 @@ class DiagnosisService(ServiceBase):
          # created on another worker (or before a restart), so the IDOR check and
          # _update_session operate on the real session instead of dropping the turn.
          read = await self._read_session(session_id, turn_id, crisis=raised.screen.is_crisis)
@@ -542,7 +556,7 @@ index c1f5979..876cd1b 100644
      @staticmethod
      def _begin(session: SessionState | None, now: datetime) -> _Began:
          """The phase that an ordinary turn starts from. CRISIS, unless the watch of the session is over: its turns AND
-@@ -411,18 +444,20 @@ class DiagnosisService(ServiceBase):
+@@ -411,18 +457,20 @@ class DiagnosisService(ServiceBase):
              return next_phase
          return DiagnosisPhase.CRISIS
  
@@ -570,7 +584,7 @@ index c1f5979..876cd1b 100644
          return False
  
      def _own_session(self, session_id: UUID, user_id: UUID) -> SessionState | None:
-@@ -434,6 +469,16 @@ class DiagnosisService(ServiceBase):
+@@ -434,6 +482,16 @@ class DiagnosisService(ServiceBase):
          """Whether the session in memory belongs to somebody else."""
          return session_id in self._active_sessions and self._own_session(session_id, user_id) is None
  
@@ -587,7 +601,7 @@ index c1f5979..876cd1b 100644
      async def _within(self, call: Coroutine[Any, Any, Any], seconds: float) -> Any:
          """The result of the call, or ``TimeoutError`` after ``seconds``. Unlike ``asyncio.wait_for`` it does not wait
          for the clean-up of a call that it cancels: that can last as long as a silent connection does."""
-@@ -531,31 +576,26 @@ class DiagnosisService(ServiceBase):
+@@ -531,31 +589,26 @@ class DiagnosisService(ServiceBase):
  
      async def _store_turn(self, session: SessionState | None, turn_id: UUID, result: AssessmentResult, *,
                            crisis: bool) -> None:
@@ -635,7 +649,7 @@ index c1f5979..876cd1b 100644
  
      async def _run_assessment_chain(
          self, user_id: UUID, session_id: UUID, message: str,
-@@ -956,7 +996,9 @@ class DiagnosisService(ServiceBase):
+@@ -956,7 +1009,9 @@ class DiagnosisService(ServiceBase):
              session.symptoms.extend(new_symptoms)
              session.differential = result.differential
              session.reasoning_history.extend(result.reasoning_chain)
@@ -646,7 +660,7 @@ index c1f5979..876cd1b 100644
              return session
  
      async def extract_symptoms(self, user_id: UUID, session_id: UUID, message: str,
-@@ -964,22 +1006,29 @@ class DiagnosisService(ServiceBase):
+@@ -964,22 +1019,29 @@ class DiagnosisService(ServiceBase):
                                 existing_symptoms: list[SymptomDTO], *,
                                 turn_id: UUID | None = None) -> ExtractionResult:
          """Extract symptoms without full assessment. The crisis screen and its page come first, as in ``assess``: at
@@ -685,7 +699,7 @@ index c1f5979..876cd1b 100644
          if extraction is not None:
              result.extracted_symptoms = extraction.symptoms
              result.updated_symptoms = existing_symptoms + extraction.symptoms
-@@ -1042,64 +1091,169 @@ class DiagnosisService(ServiceBase):
+@@ -1042,64 +1104,168 @@ class DiagnosisService(ServiceBase):
          return f"Welcome to session {session_number}. How have things been for you?"
  
      async def end_session(self, user_id: UUID, session_id: UUID, generate_summary: bool) -> SessionEndResult:
@@ -721,8 +735,8 @@ index c1f5979..876cd1b 100644
 +            # old, and the stored session could not be deleted either.
 +            loaded, stored = await self._load_with_origin(session_id)
 +            session = self._checked(loaded, session_id, user_id, "end_session").snapshot()
-+            # A session that is gone from the store is lost, expired or ended by another worker. Nobody knows, so this
-+            # copy counts as of its last write: it does not replace the row of a later end.
++            # A session that is only gone from the store is expired or lost, perhaps together with the mark of an end on
++            # another worker. This copy counts as of its last write: it does not replace the row of a later end.
 +            ended_at = _now() if stored or not session.write_id else session.updated_at
 +            summary = self._generate_session_summary(session) if generate_summary else None
              try:
@@ -790,7 +804,8 @@ index c1f5979..876cd1b 100644
  
 +    async def _remove_ended(self, saved: SessionState) -> bool:
 +        """Remove the session from memory and from the durable store (REV-16: a stale blob must not be recovered after
-+        the end), but only as it was ``saved``. False if either copy has changed: the session then goes on.
++        the end), but only as it was ``saved``. False if either copy has changed: the session then goes on. The store
++        lets no turn that still holds the session bring it back (``has_ended``).
 +
 +        From the check of the copy in memory on, this worker takes no turn of the session (``_load_session``,
 +        ``_update_session``): the caller is told so. Another worker can still store one until the delete."""
@@ -801,7 +816,6 @@ index c1f5979..876cd1b 100644
 +                return False
 +            self._deleting[session_id] += 1
 +            if session is not None:
-+                session.removed = True  # a turn that still holds it does not bring the stored copy back
 +                self._ending[session_id] = self._active_sessions.pop(session_id)
 +        removed = True
 +        try:
@@ -816,7 +830,6 @@ index c1f5979..876cd1b 100644
 +            self._deletion_ended(session_id)
 +            taken = None if session is None else self._ending.pop(session_id, None)
 +            if taken is not None and not removed:
-+                taken.removed = False
 +                self._active_sessions[session_id] = taken
 +            if removed:
 +                await self._forget_in_memory(session_id)
@@ -908,7 +921,7 @@ index c1f5979..876cd1b 100644
      def _generate_session_summary(self, session: SessionState) -> str:
          """Generate session summary."""
          primary = session.differential.primary.name if session.differential and session.differential.primary else "undetermined"
-@@ -1113,8 +1267,10 @@ class DiagnosisService(ServiceBase):
+@@ -1113,8 +1279,10 @@ class DiagnosisService(ServiceBase):
          return recs
  
      def _store_session_history(self, user_id: UUID, session: SessionState) -> None:
@@ -921,7 +934,7 @@ index c1f5979..876cd1b 100644
              "session_id": str(session.session_id), "date": session.started_at.isoformat(),
              "phase": session.phase.value, "symptom_count": len(session.symptoms),
              "differential": session.differential.model_dump() if session.differential else None})
-@@ -1134,19 +1290,20 @@ class DiagnosisService(ServiceBase):
+@@ -1134,19 +1302,20 @@ class DiagnosisService(ServiceBase):
                      "symptom_count": len(r.symptom_summary),
                  } for r in records]
                  return HistoryResult(sessions=sessions)
@@ -952,7 +965,7 @@ index c1f5979..876cd1b 100644
  
      async def challenge_hypothesis(
          self, session_id: UUID, hypothesis_id: UUID, user_id: UUID | None = None
-@@ -1160,23 +1317,21 @@ class DiagnosisService(ServiceBase):
+@@ -1160,23 +1329,21 @@ class DiagnosisService(ServiceBase):
          against the session owner (REV-07 IDOR guard).
          """
          self._stats["challenges"] += 1
@@ -1621,7 +1634,7 @@ index 258cfa8..7939d80 100644
              updated_at=row.get("updated_at", datetime.now(timezone.utc)),
              version=row.get("version", 1),
 diff --git a/services/diagnosis_service/src/infrastructure/redis_session_repository.py b/services/diagnosis_service/src/infrastructure/redis_session_repository.py
-index c36f636..95690c4 100644
+index c36f636..1ea1dca 100644
 --- a/services/diagnosis_service/src/infrastructure/redis_session_repository.py
 +++ b/services/diagnosis_service/src/infrastructure/redis_session_repository.py
 @@ -10,11 +10,19 @@ therapy service's REV-16 store:
@@ -1639,7 +1652,7 @@ index c36f636..95690c4 100644
 +    keep what both copies hold (:func:`merge_concurrent_turns`: the turns, the
 +    ``safety_flags`` and the newest crisis watch) and retry, so a concurrent write
 +    can never clobber a safety escalation. A stored session that is gone is written
-+    again, unless this process has ended or erased it;
++    again, unless it has ended (``_ended_key``) or this process has erased it;
 +  * encryption at rest (MVP-252): with the IF-13 codec the stored value is the envelope
 +    ``{"user_id", "version", "write_id", "enc"}``. The session itself is in ``enc``, bound to its user. What stays
 +    readable is what the CAS and the deletions need. A strict environment has no store without the codec;
@@ -1902,7 +1915,7 @@ index c36f636..95690c4 100644
  
      def __init__(self, session_id: UUID) -> None:
          self.session_id = session_id
-@@ -162,12 +336,25 @@ class DiagnosisSessionStore:
+@@ -162,46 +336,92 @@ class DiagnosisSessionStore:
          settings: DiagnosisSessionRedisSettings | None = None,
          *,
          client: Any,
@@ -1929,7 +1942,13 @@ index c36f636..95690c4 100644
      def _session_key(self, session_id: UUID) -> str:
          return f"{self._settings.key_prefix}session:{session_id}"
  
-@@ -177,11 +364,39 @@ class DiagnosisSessionStore:
++    def _ended_key(self, session_id: UUID) -> str:
++        """Set when an end deletes the stored session, for as long as another worker can still hold a copy of it."""
++        return f"{self._settings.key_prefix}ended:{session_id}"
++
+     def _user_index_key(self, user_id: UUID) -> str:
+         return f"{self._settings.key_prefix}user_sessions:{user_id}"
+ 
      def _user_count_key(self, user_id: UUID) -> str:
          return f"{self._settings.key_prefix}session_count:{user_id}"
  
@@ -1967,12 +1986,14 @@ index c36f636..95690c4 100644
 +        read or stored last (checked under a Redis WATCH). Returns True on commit (advancing ``session.version``); False
 +        on a concurrent-modification conflict. Until the commit ``session`` keeps the
 +        two that it had: another turn must not take the new ones for stored. Raises
-+        :class:`SessionPersistConflict` if there is no durable copy because this process
-+        has ended or erased it."""
++        :class:`SessionPersistConflict` if there is no durable copy because a worker
++        has ended it or this process has erased it."""
          if not self._initialized or self._client is None:
              raise RuntimeError("diagnosis session redis not initialized; cannot CAS-save")
          from redis.exceptions import WatchError
-@@ -190,18 +405,19 @@ class DiagnosisSessionStore:
+ 
+-        key = self._session_key(session.session_id)
++        key, ended_key = self._session_key(session.session_id), self._ended_key(session.session_id)
          index_key = self._user_index_key(session.user_id)
          count_key = self._user_count_key(session.user_id)
          ttl = self._settings.session_ttl
@@ -1980,11 +2001,12 @@ index c36f636..95690c4 100644
  
          async with self._client.pipeline() as pipe:
              try:
-                 await pipe.watch(key)
+-                await pipe.watch(key)
++                await pipe.watch(key, ended_key)
                  existing = await pipe.get(key)
 -                committed_version = json.loads(existing).get("version", 0) if existing else 0
 -                if committed_version != base_version:
-+                if existing is None and session.removed:
++                if existing is None and (session.removed or await pipe.exists(ended_key)):
 +                    raise SessionPersistConflict(session.session_id)
 +                committed = {} if existing is None else json.loads(existing)
 +                if (committed.get("version", 0), committed.get("write_id", "")) != (session.version, session.write_id):
@@ -1998,7 +2020,7 @@ index c36f636..95690c4 100644
                  pipe.multi()
                  pipe.set(key, payload, ex=ttl)
                  pipe.sadd(index_key, str(session.session_id))
-@@ -210,25 +426,29 @@ class DiagnosisSessionStore:
+@@ -210,25 +430,29 @@ class DiagnosisSessionStore:
                      pipe.incr(count_key)
                      pipe.expire(count_key, ttl)
                  await pipe.execute()
@@ -2034,21 +2056,27 @@ index c36f636..95690c4 100644
          raise SessionPersistConflict(session.session_id)
  
      async def get_session(self, session_id: UUID) -> SessionState | None:
-@@ -238,12 +458,18 @@ class DiagnosisSessionStore:
+@@ -238,12 +462,24 @@ class DiagnosisSessionStore:
          data = await self._client.get(self._session_key(session_id))
          if not data:
              return None
 -        return _dict_to_session(json.loads(data))
 +        return self._open(data, session_id)
++
++    async def has_ended(self, session_id: UUID) -> bool:
++        """Whether a worker has ended the session. A session that is only gone may have expired or been lost."""
++        if not self._initialized or self._client is None:
++            return False
++        return bool(await self._client.exists(self._ended_key(session_id)))
++
++    async def delete_session(self, session_id: UUID, saved: SessionState | None = None) -> bool:
++        """Evict a session (and its user-index entry) from the store.
  
 -    async def delete_session(self, session_id: UUID) -> None:
 -        """Evict a session (and its user-index entry) from the store."""
-+    async def delete_session(self, session_id: UUID, saved: SessionState | None = None) -> bool:
-+        """Evict a session (and its user-index entry) from the store.
-+
-+        With ``saved``, the copy that the caller has saved elsewhere, this deletes only that write: False if the store
++        With ``saved``, the copy that an end has saved elsewhere, this deletes only that write: False if the store
 +        holds another one, which then stays, as it may have a turn that ``saved`` lacks. Otherwise True, also if there
-+        is no stored session."""
++        is no stored session, and from then on no worker can store the session again (``has_ended``)."""
          if not self._initialized or self._client is None:
 -            return
 +            return True
@@ -2057,7 +2085,7 @@ index c36f636..95690c4 100644
          existing = await self._client.get(self._session_key(session_id))
          await self._client.delete(self._session_key(session_id))
          if existing:
-@@ -253,6 +479,29 @@ class DiagnosisSessionStore:
+@@ -253,6 +489,29 @@ class DiagnosisSessionStore:
                      await self._client.srem(self._user_index_key(UUID(user_id)), str(session_id))
              except (ValueError, TypeError):
                  pass
@@ -2072,12 +2100,12 @@ index c36f636..95690c4 100644
 +                try:
 +                    await pipe.watch(key)
 +                    existing = await pipe.get(key)
-+                    if existing is None:
-+                        return True
-+                    stored = json.loads(existing)
-+                    if (stored.get("version", 0), stored.get("write_id", "")) != (saved.version, saved.write_id):
-+                        return False
++                    if existing is not None:
++                        stored = json.loads(existing)
++                        if (stored.get("version", 0), stored.get("write_id", "")) != (saved.version, saved.write_id):
++                            return False
 +                    pipe.multi()
++                    pipe.set(self._ended_key(saved.session_id), "1", ex=self._settings.session_ttl)
 +                    pipe.delete(key)
 +                    pipe.srem(self._user_index_key(saved.user_id), str(saved.session_id))
 +                    await pipe.execute()
@@ -2087,7 +2115,7 @@ index c36f636..95690c4 100644
  
      async def get_session_count(self, user_id: UUID) -> int:
          """Cumulative number of sessions created for a user (monotonic)."""
-@@ -290,8 +539,10 @@ class DiagnosisSessionStore:
+@@ -290,8 +549,10 @@ class DiagnosisSessionStore:
  def build_session_store(
      client: Any,
      settings: DiagnosisSessionRedisSettings | None = None,
@@ -3066,10 +3094,10 @@ index 6c4d69c..a6d46f7 100644
  @pytest.mark.asyncio
 diff --git a/services/diagnosis_service/tests/test_mvp_128_an_end_meets_a_turn.py b/services/diagnosis_service/tests/test_mvp_128_an_end_meets_a_turn.py
 new file mode 100644
-index 0000000..2943db9
+index 0000000..61f8e00
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_128_an_end_meets_a_turn.py
-@@ -0,0 +1,440 @@
+@@ -0,0 +1,517 @@
 +"""MVP-128: the end of a session removes only what it has saved. A turn that is answered while the session row is being
 +written, here or on another worker, is in the row, and an older end never replaces a later one."""
 +from __future__ import annotations
@@ -3291,6 +3319,46 @@ index 0000000..2943db9
 +    assert await _nothing_left(here, sid)
 +
 +
++@pytest.mark.parametrize("message", [CALM, CRISIS_TEXT], ids=["ordinary", "crisis"])
++async def test_mvp_128_a_turn_that_is_stored_after_the_end_elsewhere_says_that_it_is_not(message) -> None:
++    """The other worker has read the session before the end and writes after it. The row does not have the turn, so the
++    answer may not be a clean one, and the turn brings no session back that nobody would end again."""
++    here, there, repo, uid, sid = await _workers("two")
++    store = there._session_store
++    save = store.try_save_session
++
++    async def _after_the_end(session):
++        store.try_save_session = save
++        assert (await here.end_session(uid, sid, True)).messages_exchanged == 2
++        return await save(session)
++
++    store.try_save_session = _after_the_end
++    turn = await _assess(there, uid, sid, message)
++    assert turn.degraded == ["session_persist_failed"] and bool(turn.safety_flags) is (message == CRISIS_TEXT)
++    assert _texts(await repo.get_session(sid)) == [SYMPTOMS]
++    with pytest.raises(DiagnosisSessionNotFound):  # the caller then starts a session, with its own crisis watch
++        await _assess(there, uid, sid, message)
++    assert await _nothing_left(there, sid)
++
++
++@pytest.mark.parametrize("unstored", [False, True])
++async def test_mvp_128_a_session_that_ended_elsewhere_takes_no_turn_here(unstored) -> None:
++    publisher = CapturingPublisher()
++    here, there, repo, uid, sid = await _workers("two", event_publisher=publisher.publish)
++    if unstored:
++        store = here._session_store
++        good, store.save_session_cas_merge = store.save_session_cas_merge, None  # any use fails
++        await _assess(here, uid, sid, CALM)
++        store.save_session_cas_merge = good
++    await _assess(there, uid, sid, f"{CALM} there")
++    await there.end_session(uid, sid, True)
++    with capture_logs() as logs, pytest.raises(DiagnosisSessionNotFound):
++        await _assess(here, uid, sid, CRISIS_TEXT)
++    assert [e.event_type for e in publisher.events] == ["safety.crisis.detected"]  # the page does not need a session
++    assert await _nothing_left(here, sid) and _texts(await repo.get_session(sid)) == [SYMPTOMS, f"{CALM} there"]
++    assert [e["unstored_messages"] for e in logs if e["event"] == "session_ended_elsewhere"] == [2 if unstored else 0]
++
++
 +# --- 2. several ends ----------------------------------------------------------------------------------------
 +
 +
@@ -3335,7 +3403,8 @@ index 0000000..2943db9
 +    assert here._active_sessions == there._active_sessions == {} and await _nothing_left(here, sid)
 +
 +
-+async def test_mvp_128_a_worker_with_an_old_copy_does_not_end_the_session_a_second_time() -> None:
++@pytest.mark.parametrize("redis_is_empty", [False, True])
++async def test_mvp_128_a_worker_with_an_old_copy_does_not_end_the_session_a_second_time(redis_is_empty) -> None:
 +    """Its copy lacks the last turns, and the store no longer has the session. What it could not store is logged."""
 +    here, there, repo, uid, sid = await _workers("two")
 +    store = here._session_store
@@ -3345,11 +3414,12 @@ index 0000000..2943db9
 +    await _assess(there, uid, sid, CRISIS_TEXT)
 +    await there.end_session(uid, sid, True)
 +    before = copy.deepcopy(await repo.get_session(sid))
++    if redis_is_empty:  # it has also lost the mark of the end: only the stored row can tell
++        await store._client.flushall()
 +    with capture_logs() as logs, pytest.raises(DiagnosisSessionNotFound):
 +        await here.end_session(uid, sid, True)
 +    assert await repo.get_session(sid) == before and _texts(before) == [SYMPTOMS, CRISIS_TEXT]
-+    assert [(e["log_level"], e["unstored_messages"]) for e in logs if e["event"] == "session_end_superseded"] == [
-+        ("warning", 2)]
++    assert ("warning", 2) in [(e["log_level"], e.get("unstored_messages")) for e in logs]
 +    assert await _nothing_left(here, sid) and here._user_history == {}
 +
 +
@@ -3428,6 +3498,7 @@ index 0000000..2943db9
 +async def test_mvp_128_an_erasure_during_the_end_is_not_undone() -> None:
 +    """The delete finds a newer stored copy, and the user is erased before the end can go on."""
 +    here, there, repo, uid, sid = await _workers("two")
++    held = here._active_sessions[sid]  # by a turn that is still under way
 +
 +    async def _turn() -> None:
 +        await _assess(there, uid, sid, CALM)
@@ -3438,6 +3509,8 @@ index 0000000..2943db9
 +    here._session_store.before_delete, here._session_store.after_delete = _turn, _erase
 +    with pytest.raises(DiagnosisSessionNotFound):
 +        await here.end_session(uid, sid, True)
++    with pytest.raises(SessionPersistConflict):
++        await here._session_store.save_session_cas_merge(held)
 +    assert await _nothing_left(here, sid) and await repo.get_session(sid) is None
 +    assert await repo.list_user_records(uid) == [] and here._user_history == {}
 +
@@ -3471,6 +3544,38 @@ index 0000000..2943db9
 +    assert await store.delete_session(session.session_id, session) is False
 +    assert (await store.get_session(session.session_id)).safety_flags == ["newer"]
 +    assert len(await store._client.keys("*user_sessions:*")) == 1
++
++
++async def test_mvp_128_the_mark_of_an_end_lasts_as_long_as_a_session_and_names_nobody() -> None:
++    store, session = await _stored()
++    assert await store.has_ended(session.session_id) is False
++    await store.delete_session(session.session_id, session)
++    assert await store.has_ended(session.session_id) is True
++    [key] = await store._client.keys("*ended*")
++    assert str(session.user_id) not in key + await store._client.get(key)
++    assert 0 < await store._client.ttl(key) <= store.settings.session_ttl
++    other = SessionState(user_id=session.user_id)
++    await store.save_session_cas_merge(other)
++    await store.delete_session(other.session_id)  # not an end: the session may come back
++    assert await store.has_ended(other.session_id) is False
++
++
++async def test_mvp_128_an_end_between_the_check_and_the_write_of_a_lost_session_is_seen(monkeypatch) -> None:
++    store, session = await _stored()
++    saved = session.snapshot()
++    await store.delete_session(session.session_id)  # Redis lost it
++    execute, ended = Pipeline.execute, []
++
++    async def _execute(pipe, *args, **kwargs):
++        if not ended:
++            ended.append(True)
++            assert await store.delete_session(saved.session_id, saved) is True
++        return await execute(pipe, *args, **kwargs)
++
++    monkeypatch.setattr(Pipeline, "execute", _execute)
++    with pytest.raises(SessionPersistConflict):
++        await store.save_session_cas_merge(session)
++    assert ended and await store.get_session(session.session_id) is None
 +
 +
 +@pytest.mark.parametrize("change", ["written", "deleted"])

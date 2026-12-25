@@ -22767,10 +22767,10 @@ index ff7e0d9..3f57a42 100644
  
 diff --git a/services/orchestrator_service/tests/test_mvp_071_erasure_registration.py b/services/orchestrator_service/tests/test_mvp_071_erasure_registration.py
 new file mode 100644
-index 0000000..a49fe0b
+index 0000000..53efeef
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_071_erasure_registration.py
-@@ -0,0 +1,343 @@
+@@ -0,0 +1,346 @@
 +"""MVP-071: the orchestrator erases a deleted user's threads and checkpoints, checkpoints first."""
 +from __future__ import annotations
 +
@@ -22787,7 +22787,10 @@ index 0000000..a49fe0b
 +
 +from services.orchestrator_service.src import main
 +from services.orchestrator_service.src.agents import chat_agent
-+from services.orchestrator_service.src.events import CrisisPublishRetrier, build_crisis_detected_event
++from services.orchestrator_service.src.events import (
++    CrisisPublishRetrier,
++    build_crisis_detected_event,
++)
 +from services.orchestrator_service.src.infrastructure import thread_registry as tr
 +from services.orchestrator_service.src.infrastructure.thread_registry import (
 +    InMemoryThreadRegistry,
@@ -24419,6 +24422,28 @@ index 0000000..a909b6f
 +        assert names.index("agent_clients") < names.index("safety_check_client")
 +        await dict(closers)["agent_clients"]()
 +        assert client._http.is_closed
+diff --git a/services/orchestrator_service/tests/test_mvp_160_readiness.py b/services/orchestrator_service/tests/test_mvp_160_readiness.py
+index 242ca86..7eaf831 100644
+--- a/services/orchestrator_service/tests/test_mvp_160_readiness.py
++++ b/services/orchestrator_service/tests/test_mvp_160_readiness.py
+@@ -318,9 +318,17 @@ class _Plane:
+ 
+     def __init__(self, runtime, seconds=0.0):
+         self.events, self.stopped, self.attempts, self.seconds = [], False, 0, seconds
++        self.consumers = {}
+         runtime.event_plane = self
+         runtime.register_shutdown("event_plane", self.stop)
+ 
++    def subscribe(self, topic, event_types, handler, *, group_id, max_attempts):
++        """The consumer runs from here on, so watching it registers a stop of this plane (MVP-071)."""
++        self.consumers[f"consumer:{group_id}"] = asyncio.create_task(asyncio.Event().wait())
++
++    def long_running_tasks(self):
++        return self.consumers
++
+     async def publish(self, event, *, conn=None):
+         self.attempts += 1
+         await asyncio.sleep(self.seconds)
 diff --git a/services/orchestrator_service/tests/test_mvp_162_memory_deadline.py b/services/orchestrator_service/tests/test_mvp_162_memory_deadline.py
 new file mode 100644
 index 0000000..b41fc08

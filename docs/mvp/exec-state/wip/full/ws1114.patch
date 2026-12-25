@@ -936,7 +936,7 @@ index 147daf9..1045d9f 100644
 +        agent = TherapyAgent(TherapyAgentSettings.model_construct())
 +        return agent._build_fallback_response(state.get("current_message", ""), state.get("intent", "general_chat"))
 diff --git a/services/orchestrator_service/src/api.py b/services/orchestrator_service/src/api.py
-index f0176a1..e79476b 100644
+index f0176a1..5ee969d 100644
 --- a/services/orchestrator_service/src/api.py
 +++ b/services/orchestrator_service/src/api.py
 @@ -8,16 +8,28 @@ import json
@@ -972,15 +972,16 @@ index f0176a1..e79476b 100644
  from fastapi.exceptions import RequestValidationError
  from fastapi.responses import JSONResponse
  from fastapi.routing import APIRoute
-@@ -28,6 +40,7 @@ import structlog
+@@ -28,6 +40,8 @@ import structlog
  from .infrastructure.thread_registry import ThreadBinding, ThreadNotOwned, ThreadRegistry, validate_thread_id
  from .langgraph import CrisisInfo, OrchestratorGraphBuilder, TurnResult
  from .langgraph.crisis_screen import SCREEN_ERROR_RULE_ID, risk_rank, screen_local
++from .langgraph.graph_builder import TURN_TIMEOUT
 +from .langgraph.memory_node import MemoryTurnWriter
  from .response.safety_copy import SAFE_FALLBACK_TEXT, crisis_reply_text
  from .websocket import (
      MAX_MESSAGE_LENGTH,
-@@ -61,12 +74,14 @@ from solace_security.middleware import (
+@@ -61,17 +75,24 @@ from solace_security.middleware import (
  
  logger = structlog.get_logger(__name__)
  
@@ -997,7 +998,17 @@ index f0176a1..e79476b 100644
  CRISIS_THREAD_CHECK_SECONDS = 0.15
  WS_FOREIGN_THREAD = 4403
  # From the parsed body to the answer of a message that gets no turn, or whose turn failed: the search for its risk and
-@@ -86,6 +101,11 @@ UNREAD_BATCH_SECONDS = 0.1
+ # the wait for its page share this. The page itself goes on after the answer.
+ CRISIS_ANSWER_SECONDS = 2.8
++# What a turn of a batch needs of that time at least. A HIGH or CRITICAL message that has no slot by then gets no turn,
++# but its page and its crisis reply at once.
++BATCH_CRISIS_TURN_SECONDS = 1.0
++# How long after CRISIS_ANSWER_SECONDS a batch with a crisis is answered: a turn that ends just then is still in it.
++BATCH_ANSWER_GRACE_SECONDS = 0.1
+ # A refused text is screened in parts of MAX_MESSAGE_LENGTH. A part that cannot end with a sentence shares this much
+ # with the next one, so that a phrase on the border is whole in one of them.
+ PART_OVERLAP = 1000
+@@ -86,6 +107,11 @@ UNREAD_BATCH_SECONDS = 0.1
  UNREAD_LIMIT_SECONDS = 10.0
  # How many frames are read ahead while a page is awaited. The rest waits in the socket.
  _UNREAD_FRAMES_HELD = 64
@@ -1009,16 +1020,19 @@ index f0176a1..e79476b 100644
  # A longer WebSocket frame is parsed in a thread: to find the texts of a refused one can take seconds.
  _LARGE_FRAME = 65_536
  
-@@ -96,6 +116,8 @@ _refused_screens = ThreadPoolExecutor(max_workers=1, thread_name_prefix="refused
+@@ -96,6 +122,11 @@ _refused_screens = ThreadPoolExecutor(max_workers=1, thread_name_prefix="refused
  _background: set[asyncio.Task[Any]] = set()
  # The same for calls of the thread registry. No page depends on one, so a stop does not wait for them.
  _registry_calls: set[asyncio.Task[Any]] = set()
 +# And for the turns that are written to memory, of REST and of open and ended sockets.
 +_memory_writes: set[asyncio.Task[Any]] = set()
++# And for the turns of a batch, some of which go on after its answer. A stop does not wait for them: a message that is
++# HIGH or CRITICAL by its text is in ``_background`` instead.
++_batch_turns: set[asyncio.Task[Any]] = set()
  
  _PART_SEPARATOR = " . "
  
-@@ -187,6 +209,13 @@ class ConversationHistoryResponse(BaseModel):
+@@ -187,6 +218,13 @@ class ConversationHistoryResponse(BaseModel):
      last_activity: str | None = Field(default=None, description="Last activity timestamp")
  
  
@@ -1032,7 +1046,7 @@ index f0176a1..e79476b 100644
  def get_graph_builder(request: Request) -> OrchestratorGraphBuilder:
      """Dependency to get the graph builder from app state."""
      if not hasattr(request.app.state, "graph_builder"):
-@@ -199,19 +228,29 @@ def get_thread_registry(request: Request) -> ThreadRegistry | None:
+@@ -199,19 +237,29 @@ def get_thread_registry(request: Request) -> ThreadRegistry | None:
      return getattr(request.app.state, "thread_registry", None)
  
  
@@ -1067,7 +1081,7 @@ index f0176a1..e79476b 100644
  
  
  def _request_id() -> str:
-@@ -362,13 +401,13 @@ async def _most_urgent(messages: list[_Refused], answer_by: float = math.inf) ->
+@@ -362,13 +410,13 @@ async def _most_urgent(messages: list[_Refused], answer_by: float = math.inf) ->
      is being read then.
      """
      loop = asyncio.get_running_loop()
@@ -1084,7 +1098,7 @@ index f0176a1..e79476b 100644
          if not read.done():
              read.cancel()
              break
-@@ -434,7 +473,7 @@ async def _page_refused(
+@@ -434,7 +482,7 @@ async def _page_refused(
          return None
      message, session_id = sent
      page = _in_background(_page(graph_builder, user_id, session_id, message, turn_id or UUID(mint_id()), channel))
@@ -1093,7 +1107,7 @@ index f0176a1..e79476b 100644
      return page.result() if page.done() else _local_crisis(message)
  
  
-@@ -471,10 +510,13 @@ async def _refusal(
+@@ -471,10 +519,13 @@ async def _refusal(
      return _error(status_code, code, message, crisis=crisis.to_dict() if crisis else None)
  
  
@@ -1109,7 +1123,7 @@ index f0176a1..e79476b 100644
  
  
  @dataclass(frozen=True)
-@@ -502,7 +544,7 @@ def _look_up(
+@@ -502,7 +553,7 @@ def _look_up(
          if registry is None:
              raise LookupError("no thread registry")
          return await registry.bind_or_verify(thread_id=thread_id, user_id=user_id, session_id=session_id, channel=channel)
@@ -1118,7 +1132,7 @@ index f0176a1..e79476b 100644
  
  
  async def _wait_until(calls: Iterable[asyncio.Task[Any]], end: float) -> set[asyncio.Task[Any]]:
-@@ -514,7 +556,7 @@ async def _wait_until(calls: Iterable[asyncio.Task[Any]], end: float) -> set[asy
+@@ -514,7 +565,7 @@ async def _wait_until(calls: Iterable[asyncio.Task[Any]], end: float) -> set[asy
      """
      running = {call for call in calls if not call.done()}
      if running:
@@ -1127,7 +1141,7 @@ index f0176a1..e79476b 100644
      return running
  
  
-@@ -523,41 +565,37 @@ def _shows_risk(texts: list[str]) -> bool:
+@@ -523,41 +574,37 @@ def _shows_risk(texts: list[str]) -> bool:
      return any(risk_rank(screen_local(text).level) >= risk_rank(CrisisLevel.ELEVATED) for text in texts)
  
  
@@ -1180,7 +1194,7 @@ index f0176a1..e79476b 100644
  def _failure(call: asyncio.Task[Any]) -> str | None:
      """The class of what went wrong, for the log: the text of an exception can quote an id."""
      if not call.done():
-@@ -580,35 +618,43 @@ class _Place:
+@@ -580,35 +627,43 @@ class _Place:
  
  
  async def _places(
@@ -1223,7 +1237,7 @@ index f0176a1..e79476b 100644
 +    """
 +    When the client leaves, page for the most urgent of the messages that are still ``waiting`` then: nobody else does.
 +
-+    A message is taken out of ``waiting`` when its turn starts, which pages for itself, or when it is refused.
++    A message is taken out of ``waiting`` when its turn starts, which pages for itself, or when it is paged without one.
 +    """
      try:
 -        found = await _verified(list(lookups.values()), [sent.message for sent in messages])
@@ -1241,7 +1255,7 @@ index f0176a1..e79476b 100644
  
  
  async def _run_turn(
-@@ -619,13 +665,18 @@ async def _run_turn(
+@@ -619,13 +674,18 @@ async def _run_turn(
      message: str,
      turn_id: UUID,
      channel: _Channel,
@@ -1262,7 +1276,7 @@ index f0176a1..e79476b 100644
          )
          answered = True
          return result
-@@ -656,27 +707,94 @@ async def _bind_stand_in(
+@@ -656,46 +716,118 @@ async def _bind_stand_in(
          await registry.record_turn(place.thread_id, user_id, turn_id)
  
  
@@ -1321,6 +1335,25 @@ index f0176a1..e79476b 100644
 +            logger.error("memory_writes_left_at_stop", tasks=len(left))
 +
 +
++def _reply(
++    place: _Place, turn_id: UUID, crisis: CrisisInfo | None, degraded: list[str], text: str | None = None,
++    agents: Iterable[str] = (),
++) -> ChatMessageResponse:
++    """The answer to one message. Without a ``text`` of the graph it is the crisis reply, or else the safe one."""
++    if text is None:
++        text = crisis_reply_text(crisis.level, crisis.resources) if crisis else SAFE_FALLBACK_TEXT
++    return ChatMessageResponse(
++        response=text,
++        thread_id=place.thread_id,
++        session_id=place.session_id,
++        turn_id=str(turn_id),
++        crisis=crisis.to_dict() if crisis else None,
++        degraded=[*place.degraded, *degraded],
++        agents=list(agents),
++        request_id=_request_id(),
++    )
++
++
  async def _answer(
      graph_builder: OrchestratorGraphBuilder,
      registry: ThreadRegistry | None,
@@ -1329,47 +1362,46 @@ index f0176a1..e79476b 100644
 -    answer_by: float,
 +    received_at: float,
      place: _Place,
--) -> ChatMessageResponse:
--    """Run the turn of one message. When it raises, the answer still depends on what the message says."""
-+    writer: MemoryTurnWriter | None = None,
++    turn_id: UUID,
 +    item: int | None = None,
-+) -> tuple[ChatMessageResponse, _Write | None]:
+ ) -> ChatMessageResponse:
+-    """Run the turn of one message. When it raises, the answer still depends on what the message says."""
+-    turn_id = UUID(mint_id())
+-    thread_id, session_id = place.thread_id, place.session_id
 +    """
 +    Run the turn of one message. When it raises, the answer still depends on what the message says.
 +
-+    Returns the answer, and with ``writer`` the write of the turn to memory, for after the response. ``item`` is the
-+    place of the message in its batch.
++    ``item`` is the place of the message in its batch.
 +    """
-     turn_id = UUID(mint_id())
-     thread_id, session_id = place.thread_id, place.session_id
      try:
 -        result = await _run_turn(graph_builder, registry, user_id, place, sent.message, turn_id, "rest")
-+        result = await _run_turn(graph_builder, registry, user_id, place, sent.message, turn_id, "rest", received_at)
-         response, crisis, agents = result.response_text, result.crisis, result.agents
-         degraded = [*place.degraded, *result.degraded]
+-        response, crisis, agents = result.response_text, result.crisis, result.agents
+-        degraded = [*place.degraded, *result.degraded]
 -    except Exception:
 -        logger.error("chat_turn_failed", turn_id=str(turn_id), exc_info=True)
 -        crisis = await _crisis_of_refused(graph_builder, user_id, [(sent.message, session_id)], answer_by, turn_id)
+-        response = crisis_reply_text(crisis.level, crisis.resources) if crisis else SAFE_FALLBACK_TEXT
+-        agents, degraded = [], [*place.degraded, INTERNAL_ERROR]
+-    return ChatMessageResponse(
+-        response=response,
+-        thread_id=thread_id,
+-        session_id=session_id,
+-        turn_id=str(turn_id),
+-        crisis=crisis.to_dict() if crisis else None,
+-        degraded=degraded,
+-        agents=agents,
+-        request_id=_request_id(),
+-    )
++        result = await _run_turn(graph_builder, registry, user_id, place, sent.message, turn_id, "rest", received_at)
++        return _reply(place, turn_id, result.crisis, result.degraded, result.response_text, result.agents)
 +    except Exception as e:
 +        if item is None:
 +            logger.error("chat_turn_failed", turn_id=str(turn_id), exc_info=True)
 +        else:  # the type only: an exception can quote the message
 +            logger.error("chat_batch_item_failed", item=item, turn_id=str(turn_id), error_type=type(e).__name__)
-+        crisis = await _crisis_of_refused(graph_builder, user_id, [(sent.message, session_id)],
++        crisis = await _crisis_of_refused(graph_builder, user_id, [(sent.message, place.session_id)],
 +                                          received_at + CRISIS_ANSWER_SECONDS, turn_id)
-         response = crisis_reply_text(crisis.level, crisis.resources) if crisis else SAFE_FALLBACK_TEXT
-         agents, degraded = [], [*place.degraded, INTERNAL_ERROR]
--    return ChatMessageResponse(
-+    write = _memory_write(writer, user_id, place, turn_id, sent.message, response) if writer is not None else None
-+    answer = ChatMessageResponse(
-         response=response,
-         thread_id=thread_id,
-         session_id=session_id,
-@@ -686,16 +804,19 @@ async def _answer(
-         agents=agents,
-         request_id=_request_id(),
-     )
-+    return answer, write
++        return _reply(place, turn_id, crisis, [INTERNAL_ERROR])
  
  
  @router.post("/chat", response_model=ChatMessageResponse, summary="Process chat message",
@@ -1386,7 +1418,7 @@ index f0176a1..e79476b 100644
  ) -> Any:
      """
      Process a message of the authenticated user through the multi-agent orchestration system.
-@@ -705,12 +826,15 @@ async def process_chat_message(
+@@ -705,12 +837,17 @@ async def process_chat_message(
      """
      start_time = time.perf_counter()
      logger.info("chat_request_received", user_id=current_user.user_id, message_length=len(request_data.message))
@@ -1400,13 +1432,15 @@ index f0176a1..e79476b 100644
          return await _refusal(status.HTTP_404_NOT_FOUND, "THREAD_NOT_FOUND", "Thread not found", graph_builder,
                                current_user.user_id, [request_data], answer_by)
 -    answer = await _answer(graph_builder, registry, current_user.user_id, request_data, answer_by, place)
-+    answer, write = await _answer(graph_builder, registry, current_user.user_id, request_data, received_at, place, writer)
-+    if write is not None:
-+        background.add_task(_start_memory_writes, [write])
++    turn_id = UUID(mint_id())
++    answer = await _answer(graph_builder, registry, current_user.user_id, request_data, received_at, place, turn_id)
++    if writer is not None:
++        background.add_task(_start_memory_writes, [
++            _memory_write(writer, current_user.user_id, place, turn_id, request_data.message, answer.response)])
      logger.info(
          "chat_request_completed",
          turn_id=answer.turn_id,
-@@ -771,7 +895,7 @@ async def get_conversation_history(
+@@ -771,7 +908,7 @@ async def get_conversation_history(
              raise LookupError("no thread registry")
          lookup = _in_background(registry.get_binding(thread_id, user_id), _registry_calls)
          try:
@@ -1415,7 +1449,7 @@ index f0176a1..e79476b 100644
                  raise TimeoutError
          finally:
              lookup.cancel()  # nothing happens to a call that is done
-@@ -871,10 +995,8 @@ class _WsThreads:
+@@ -871,10 +1008,8 @@ class _WsThreads:
          """
          call = self._own_lookup.call
          await _wait_until([call], self._own_lookup.started + CRISIS_THREAD_CHECK_SECONDS)
@@ -1428,7 +1462,7 @@ index f0176a1..e79476b 100644
  
      async def place(self, named: str | None, text: str) -> _Place:
          """
-@@ -891,31 +1013,34 @@ class _WsThreads:
+@@ -891,31 +1026,34 @@ class _WsThreads:
                  self._own_lookup = self._look_up(thread_id)
              lookup = self._own_lookup
          [verified] = await _verified([lookup], [text])
@@ -1469,7 +1503,7 @@ index f0176a1..e79476b 100644
      try:
          place = await threads.place(named, frame.content)
      except ThreadNotOwned:
-@@ -925,14 +1050,20 @@ async def _ws_answer(
+@@ -925,14 +1063,20 @@ async def _ws_answer(
          _in_background(_page_refused(graph_builder, user_id, [(frame.content, session_id)], answer_by, turn_id, "ws"))
          raise
      try:
@@ -1491,7 +1525,7 @@ index f0176a1..e79476b 100644
      return [*([safety_alert_frame(result.crisis)] if result.crisis else []), reply]
  
  
-@@ -963,7 +1094,7 @@ class _Unread:
+@@ -963,7 +1107,7 @@ class _Unread:
          with suppress(WebSocketDisconnect):
              while websocket.client_state is WebSocketState.CONNECTED:
                  raw = await receive_frame(websocket)
@@ -1500,7 +1534,7 @@ index f0176a1..e79476b 100644
          await self._frames.put(None)
  
      async def _next(self, end: float) -> tuple[str, float] | None:
-@@ -972,7 +1103,7 @@ class _Unread:
+@@ -972,7 +1116,7 @@ class _Unread:
              return self._frames.get_nowait()
          if not self._reader.done():
              with suppress(TimeoutError):
@@ -1509,7 +1543,7 @@ index f0176a1..e79476b 100644
          return None
  
      async def texts(self, wait: float) -> tuple[list[str], float]:
-@@ -981,7 +1112,7 @@ class _Unread:
+@@ -981,7 +1125,7 @@ class _Unread:
  
          Empty when no message comes within ``wait`` seconds; with 0 only what has been read already counts.
          """
@@ -1518,7 +1552,7 @@ index f0176a1..e79476b 100644
          texts: list[str] = []
          messages, since = 0, 0.0
          while (first := await self._next(end)) is not None:
-@@ -993,7 +1124,7 @@ class _Unread:
+@@ -993,7 +1137,7 @@ class _Unread:
                  since = since if texts else frame[1]
                  texts.extend(written)
                  messages += bool(written)
@@ -1527,7 +1561,7 @@ index f0176a1..e79476b 100644
                  break
          if messages:
              logger.warning("websocket_messages_left_behind", count=messages)
-@@ -1012,7 +1143,7 @@ async def _ws_screen_unread(
+@@ -1012,7 +1156,7 @@ async def _ws_screen_unread(
      Nobody waits for an answer. The ``safety.alert`` goes to this socket when it is still open, and to a client that
      comes back.
      """
@@ -1536,7 +1570,7 @@ index f0176a1..e79476b 100644
      while True:
          texts, since = await unread.texts(wait)
          if not texts:
-@@ -1020,7 +1151,7 @@ async def _ws_screen_unread(
+@@ -1020,7 +1164,7 @@ async def _ws_screen_unread(
          outbox.put(await _ws_refused(graph_builder, user_id, session_id, texts, since + CRISIS_ANSWER_SECONDS))
          with suppress(WebSocketDisconnect, RuntimeError):  # the client is gone, or the socket is closed
              await outbox.flush()
@@ -1545,7 +1579,7 @@ index f0176a1..e79476b 100644
              return
          wait = 0.0  # what came during the page has been read
  
-@@ -1148,6 +1279,10 @@ async def websocket_chat_endpoint(
+@@ -1148,6 +1292,10 @@ async def websocket_chat_endpoint(
      outbox = SocketOutbox(websocket, getattr(websocket.app.state, "replay_buffer", None), thread_id, cursor)
      follower: asyncio.Task[Any] | None = None
      threads: _WsThreads | None = None
@@ -1556,7 +1590,7 @@ index f0176a1..e79476b 100644
      refused: _WsThreadRefusedError | None = None
      try:
          await websocket.send_json({
-@@ -1178,8 +1313,12 @@ async def websocket_chat_endpoint(
+@@ -1178,8 +1326,12 @@ async def websocket_chat_endpoint(
                  )
                  await websocket.close(code=1000, reason="Idle timeout")
                  return
@@ -1571,28 +1605,45 @@ index f0176a1..e79476b 100644
              outbox.put(frames)
              await outbox.flush()
      except WebSocketDisconnect:
-@@ -1203,36 +1342,72 @@ async def websocket_chat_endpoint(
+@@ -1203,36 +1355,131 @@ async def websocket_chat_endpoint(
          await _ws_close_foreign(websocket, outbox, graph_builder, user_id, session_id, refused.alert)
      elif graph_builder:
          await _ws_left_behind(websocket, outbox, graph_builder, user_id, session_id)
 +    # Last: the screen of what a client left behind comes before the memory.
 +    await writes.drain()
 +
- 
++
 +def _risk_ranks(texts: list[str]) -> list[int]:
 +    return [risk_rank(screen_local(text).level) for text in texts]
- 
--@router.post("/batch", response_model=list[ChatMessageResponse], summary="Process batch of messages",
 +
-+async def _refused_item(
-+    graph_builder: OrchestratorGraphBuilder, user_id: str, item: int, sent: ChatMessageRequest, answer_by: float
-+) -> BatchItemRefused:
-+    """The error object of a message of a batch whose thread is not the user's, after it is screened."""
-+    crisis = await _crisis_of_refused(graph_builder, user_id, [(sent.message, sent.session_id)], answer_by)
++
++def _refused_item(item: int, crisis: CrisisInfo | None) -> BatchItemRefused:
++    """The error object of a message of a batch whose thread is not the user's."""
 +    logger.info("chat_batch_item_refused", item=item, code="THREAD_NOT_FOUND", crisis_level=crisis.level if crisis else None)
 +    return BatchItemRefused(error=_error_object("THREAD_NOT_FOUND", "Thread not found"),
 +                            crisis=crisis.to_dict() if crisis else None)
 +
+ 
++def _is_crisis(answer: ChatMessageResponse | BatchItemRefused) -> bool:
++    return answer.crisis is not None and risk_rank(answer.crisis["level"]) >= risk_rank(CrisisLevel.HIGH)
++
++
++async def _batch_answered(
++    calls: Iterable[asyncio.Task[ChatMessageResponse | BatchItemRefused]], crisis: bool, answer_by: float
++) -> None:
++    """
++    Wait until a batch can be answered: when all ``calls`` are done, and with a crisis at ``answer_by``.
++
++    ``crisis`` is whether one of the messages is HIGH or CRITICAL by its text. When a turn finds one, its reply does not
++    wait for the other turns either.
++    """
++    left = set(calls)
++    while left and not crisis:
++        done, left = await asyncio.wait(left, return_when=asyncio.FIRST_COMPLETED)
++        crisis = any(_is_crisis(call.result()) for call in done)
++    await _wait_until(left, answer_by + BATCH_ANSWER_GRACE_SECONDS)
+ 
+-@router.post("/batch", response_model=list[ChatMessageResponse], summary="Process batch of messages",
 +
 +@router.post("/batch", response_model=list[ChatMessageResponse | BatchItemRefused], summary="Process batch of messages",
               dependencies=[Depends(_message_sender)])
@@ -1610,11 +1661,15 @@ index f0176a1..e79476b 100644
      """
 -    Process a batch of chat messages of the authenticated user in parallel.
 +    Process at most 10 chat messages of the authenticated user, two at a time. The answers have the order of the messages.
- 
--    Each message is a turn of its own, like in ``/chat``. A batch that is refused runs no turn at all.
++
 +    Each message is a turn of its own, like in ``/chat``; the most urgent ones start first. A message that names a thread
 +    of another user is screened and gets an ``error`` object in its place. A batch that is too large, or that has a
 +    message that is not valid, runs no turn at all.
+ 
+-    Each message is a turn of its own, like in ``/chat``. A batch that is refused runs no turn at all.
++    A batch with a HIGH or CRITICAL message is answered in time for that one. A message whose turn is not done by then
++    gets the safe reply, or the one that its text calls for, with the code ``turn_timeout``. Its turn goes on, so that
++    the safety service still sees the message, and a crisis is paged.
      """
      user_id = current_user.user_id
 -    if len(messages) > MAX_BATCH_MESSAGES:
@@ -1632,33 +1687,71 @@ index f0176a1..e79476b 100644
 -    )
 +    answer_by = received_at + CRISIS_ANSWER_SECONDS
 +    waiting = dict(enumerate(messages))
++    turn_ids = [UUID(mint_id()) for _ in messages]
 +    slots = asyncio.Semaphore(BATCH_CONCURRENCY)
 +
 +    with _paged_when_left(graph_builder, user_id, waiting, answer_by):
-+        # All threads are checked before the first turn. The screens decide the order only: each turn screens again.
++        # All threads are checked before the first turn. The screens say what is urgent: each turn screens again.
 +        places, ranks = await asyncio.gather(_places(registry, user_id, messages),
 +                                             asyncio.to_thread(_risk_ranks, [sent.message for sent in messages]))
 +        ready = _now()
++        urgent = {item for item, rank in enumerate(ranks) if rank >= risk_rank(CrisisLevel.HIGH)}
 +
-+        async def refuse(item: int) -> tuple[BatchItemRefused, None]:
-+            return await _refused_item(graph_builder, user_id, item, waiting.pop(item), answer_by), None
++        async def refuse(item: int) -> BatchItemRefused:
++            sent = waiting.pop(item)
++            return _refused_item(item, await _crisis_of_refused(graph_builder, user_id, [(sent.message, sent.session_id)],
++                                                                answer_by))
 +
-+        async def turn(item: int, place: _Place) -> tuple[ChatMessageResponse, _Write | None]:
-+            async with slots:
++        async def turn(item: int, place: _Place) -> ChatMessageResponse:
++            try:
++                async with asyncio.timeout_at(answer_by - BATCH_CRISIS_TURN_SECONDS if item in urgent else None):
++                    await slots.acquire()
++            except TimeoutError:
++                return await without_turn(item, place)
++            try:
 +                # The wait for a slot is part of the time of a crisis reply. A calm turn would have none left.
-+                urgent = ranks[item] >= risk_rank(CrisisLevel.HIGH)
-+                since = received_at if urgent else received_at + _now() - ready
-+                return await _answer(graph_builder, registry, user_id, waiting.pop(item), since, place, writer, item)
++                since = received_at if item in urgent else received_at + _now() - ready
++                return await _answer(graph_builder, registry, user_id, waiting.pop(item), since, place, turn_ids[item],
++                                     item)
++            finally:
++                slots.release()
++
++        async def without_turn(item: int, place: _Place) -> ChatMessageResponse:
++            logger.error("chat_batch_crisis_item_without_turn", item=item, turn_id=str(turn_ids[item]))
++            message = waiting.pop(item).message
++            crisis = await _crisis_of_refused(graph_builder, user_id, [(message, place.session_id)], answer_by,
++                                              turn_ids[item])
++            return _reply(place, turn_ids[item], crisis, [TURN_TIMEOUT])
 +
 +        # The slots are given in the order in which the tasks start. A refused message needs none.
-+        tasks = {
-+            item: asyncio.create_task(refuse(item) if (place := places[item]) is None else turn(item, place))
++        calls = {
++            item: _in_background(refuse(item) if (place := places[item]) is None else turn(item, place),
++                                 _background if item in urgent else _batch_turns)
 +            for item in sorted(waiting, key=lambda item: -ranks[item])
 +        }
-+        answers = await asyncio.gather(*(tasks[item] for item in range(len(messages))))
-+    if writes := [write for _, write in answers if write is not None]:
++        try:
++            await _batch_answered(calls.values(), bool(urgent), answer_by)
++        except asyncio.CancelledError:
++            for call in calls.values():
++                call.cancel()
++            raise
++
++        answers: list[ChatMessageResponse | BatchItemRefused] = []
++        writes: list[_Write] = []
++        for item, (sent, place) in enumerate(zip(messages, places, strict=True)):
++            if calls[item].done():
++                answer = calls[item].result()
++            else:  # it pages by itself
++                crisis = _local_crisis(sent.message) if ranks[item] >= risk_rank(CrisisLevel.ELEVATED) else None
++                answer = (_refused_item(item, crisis) if place is None
++                          else _reply(place, turn_ids[item], crisis, [TURN_TIMEOUT]))
++                logger.warning("chat_batch_item_cut", item=item, turn_id=str(turn_ids[item]))
++            answers.append(answer)
++            if writer is not None and isinstance(answer, ChatMessageResponse):  # with the reply that the user is shown
++                writes.append(_memory_write(writer, user_id, place, turn_ids[item], sent.message, answer.response))
++    if writes:
 +        background.add_task(_start_memory_writes, writes)
-+    return [answer for answer, _ in answers]
++    return answers
  
  
  @router.get("/agents", summary="List available agents")
@@ -2307,7 +2400,7 @@ index ea7f867..be612bc 100644
 +    """The names of the settings that ``error`` refuses, for the log; never their values. Empty for another error."""
 +    return [str(e["loc"][0]) for e in error.errors() if e["loc"]] if isinstance(error, ValidationError) else []
 diff --git a/services/orchestrator_service/src/langgraph/graph_builder.py b/services/orchestrator_service/src/langgraph/graph_builder.py
-index a9f7397..593d341 100644
+index a9f7397..242ce81 100644
 --- a/services/orchestrator_service/src/langgraph/graph_builder.py
 +++ b/services/orchestrator_service/src/langgraph/graph_builder.py
 @@ -417,7 +417,7 @@ class TurnSettings(BaseSettings):
@@ -2319,16 +2412,18 @@ index a9f7397..593d341 100644
      crisis_response_budget_seconds: float = Field(default=2.8, gt=0)
      # An idle thread is deleted after this.
      checkpoint_ttl_days: int = Field(default=30, ge=1)
-@@ -475,6 +475,8 @@ _WATCH_SAVE_SECONDS = 0.5
+@@ -475,6 +475,10 @@ _WATCH_SAVE_SECONDS = 0.5
  _WATCH_WRITE_SECONDS = 2.0
  # At shutdown, how long the closer (5 s) waits for the watches that are not stored yet.
  _LAST_WATCH_SAVE_SECONDS = 4.0
-+# What the screen, and then the page with the graph, get at least in a turn whose message came in long before it.
++# What the page and the graph get at least after the screen, also in a turn whose message came in long before it.
 +_LATE_TURN_SECONDS = 0.5
++# The same for the screen of a message that is HIGH or CRITICAL by its own text.
++_LATE_SCREEN_SECONDS = 0.3
  
  
  class _StepTimeoutError(Exception):
-@@ -962,14 +964,18 @@ class OrchestratorGraphBuilder:
+@@ -962,14 +966,18 @@ class OrchestratorGraphBuilder:
          turn_id: UUID,
          channel: Literal["rest", "ws"],
          locale: str | None = None,
@@ -2348,7 +2443,7 @@ index a9f7397..593d341 100644
          A HIGH or CRITICAL level starts the thread's crisis watch (D-06). While it runs, every reply has the safety
          footer, and a LOW level or a safety check without an answer counts as ELEVATED.
  
-@@ -981,18 +987,21 @@ class OrchestratorGraphBuilder:
+@@ -981,18 +989,21 @@ class OrchestratorGraphBuilder:
              turn_id: Minted by the orchestrator, never taken from the client
              channel: How the message came in
              locale: The raw ``loc`` claim of the access token
@@ -2371,7 +2466,7 @@ index a9f7397..593d341 100644
                  except asyncio.CancelledError:
                      self._store_watch(thread_id)
                      raise
-@@ -1004,13 +1013,15 @@ class OrchestratorGraphBuilder:
+@@ -1004,13 +1015,15 @@ class OrchestratorGraphBuilder:
                  CRISIS_DETECTED.labels(source="orchestrator", level=page.level.value).inc()
  
      async def _run_turn(
@@ -2391,7 +2486,7 @@ index a9f7397..593d341 100644
  
          state = create_initial_state(
              page.user_id, page.session_id, message, thread_id=watch.thread_id, turn_id=page.turn_id, locale=locale,
-@@ -1098,6 +1109,21 @@ class OrchestratorGraphBuilder:
+@@ -1098,6 +1111,23 @@ class OrchestratorGraphBuilder:
              info = info or _crisis_info(CrisisLevel.ELEVATED, (), resolve_locale(locale))
          return info
  
@@ -2399,16 +2494,18 @@ index a9f7397..593d341 100644
 +        """
 +        Until when the screen of a message may take that came in at ``received``.
 +
-+        A late message keeps the whole check of the safety service, which may be all that sees its crisis. Only one that
-+        is HIGH or CRITICAL by its own text does not wait for that.
++        It leaves ``_LATE_TURN_SECONDS`` of the crisis budget for the page and the graph. A late message still keeps the
++        whole check of the safety service, which may be all that sees its crisis. Only one that is HIGH or CRITICAL by
++        its own text does not wait for that: the service cannot lower its level.
 +        """
 +        budget = self._turn_settings.crisis_response_budget_seconds
-+        due, check = received + budget, entry + min(self._turn_settings.safety_check_timeout_seconds, budget)
-+        if due >= check:
-+            return due
++        end = received + budget - _LATE_TURN_SECONDS
++        check = entry + min(self._turn_settings.safety_check_timeout_seconds, budget)
++        if end >= check:
++            return end
 +        if risk_rank(screen_local(message).level) < risk_rank(CrisisLevel.HIGH):
 +            return check
-+        return min(max(due, entry + _LATE_TURN_SECONDS), check)
++        return min(max(end, entry + _LATE_SCREEN_SECONDS), check)
 +
      async def _screen(self, page: _TurnPage, message: str, channel: str, deadline: float) -> IngressScreen:
          """The fused screen of the message, by ``deadline`` whatever the safety service does."""
@@ -3687,7 +3784,7 @@ index 0000000..b7f2016
 +        # Closers run last-registered first.
 +        assert closers.index("agent_clients") < closers.index("memory_writes")
 diff --git a/services/orchestrator_service/tests/test_mvp_070_thread_ownership.py b/services/orchestrator_service/tests/test_mvp_070_thread_ownership.py
-index bfe37f8..44f75ec 100644
+index bfe37f8..2893b8c 100644
 --- a/services/orchestrator_service/tests/test_mvp_070_thread_ownership.py
 +++ b/services/orchestrator_service/tests/test_mvp_070_thread_ownership.py
 @@ -283,6 +283,18 @@ REFUSED = {
@@ -3746,6 +3843,15 @@ index bfe37f8..44f75ec 100644
  
  
  async def test_mvp_070_one_thread_in_a_batch_is_looked_up_once():
+@@ -508,7 +526,7 @@ async def test_mvp_070_a_stand_in_is_bound_also_when_the_client_leaves_during_th
+ 
+     reg, b = LateRegistry(), Hangs()
+     place = api._Place(UNKNOWN, "s-1", False)
+-    turn = asyncio.create_task(api._answer(b, reg, VICTIM, api.ChatMessageRequest(message=CALM_TEXT), time.monotonic() + 3, place))
++    turn = asyncio.create_task(api._answer(b, reg, VICTIM, api.ChatMessageRequest(message=CALM_TEXT), time.monotonic() + 3, place, uuid4()))
+     await _until(lambda: b.calls)
+     turn.cancel()
+     with pytest.raises(asyncio.CancelledError):
 diff --git a/services/orchestrator_service/tests/test_mvp_159_agent_transport.py b/services/orchestrator_service/tests/test_mvp_159_agent_transport.py
 new file mode 100644
 index 0000000..9635473
@@ -4534,10 +4640,10 @@ index 0000000..b41fc08
 +    assert [(await client.post("/x")).status_code for _ in range(3)] == [503, 404, 200]
 diff --git a/services/orchestrator_service/tests/test_mvp_168_batch_limits.py b/services/orchestrator_service/tests/test_mvp_168_batch_limits.py
 new file mode 100644
-index 0000000..a072206
+index 0000000..f38ad4e
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_168_batch_limits.py
-@@ -0,0 +1,332 @@
+@@ -0,0 +1,348 @@
 +"""MVP-168 / MVP-296: /batch caps size and concurrency and never returns exception text."""
 +from __future__ import annotations
 +
@@ -4707,6 +4813,22 @@ index 0000000..a072206
 +        await asyncio.sleep(0.05)
 +    # The turns that ran page for themselves; the rest is one page, for its most urgent message.
 +    assert b.order == [CRITICAL, CRITICAL] and [kw["message"] for kw in b.refused] == [HIGH]
++    assert b.active == 0
++
++
++async def test_mvp_168_a_foreign_item_that_was_paged_is_not_paged_again_when_the_client_leaves():
++    b = FakeBuilder(held=asyncio.Event())
++    items = [{"message": CRITICAL, "thread_id": THREAD}, *_said(CALM, CRITICAL, CRITICAL, HIGH)]
++    async with _http(_app(b, await _foreign())) as client:
++        request = asyncio.create_task(client.post(f"{BASE}/batch", json=items))
++        await _until(lambda: b.refused and len(b.calls) == 2)
++        request.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await request
++        await _until(lambda: len(b.refused) == 2)
++        await asyncio.sleep(0.05)
++    # The foreign one by its refusal; then the most urgent of its own that has no turn yet.
++    assert [kw["message"] for kw in b.refused] == [CRITICAL, HIGH]
 +
 +
 +@pytest.mark.parametrize("during", ["screens", "lookups"])
@@ -5320,10 +5442,10 @@ index 4891575..2f9161a 100644
 -        )
 diff --git a/services/orchestrator_service/tests/test_ws11_f2_turn_clock.py b/services/orchestrator_service/tests/test_ws11_f2_turn_clock.py
 new file mode 100644
-index 0000000..7e64c3a
+index 0000000..02ca328
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_ws11_f2_turn_clock.py
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,478 @@
 +"""WS-11.F2: the time limits of a turn count from the arrival of its message, not from the end of the thread check."""
 +from __future__ import annotations
 +
@@ -5347,6 +5469,7 @@ index 0000000..7e64c3a
 +    TurnResult,
 +    TurnSettings,
 +)
++from services.orchestrator_service.src.response.safety_copy import SAFE_FALLBACK_TEXT
 +from solace_clinical import ScreenResult
 +from solace_common.enums import CrisisLevel
 +from solace_security.auth import TokenType
@@ -5357,6 +5480,8 @@ index 0000000..7e64c3a
 +THREAD = "11111111-0000-4000-8000-000000000001"
 +BASE = "/api/v1/orchestrator"
 +CALM, CRISIS = "hello there friend", "synthetic marker of a crisis"
++HIGH, ELEVATED = "synthetic marker of a high risk", "synthetic marker of some risk"
++LEVELS = {CRISIS: CrisisLevel.CRITICAL, HIGH: CrisisLevel.HIGH, ELEVATED: CrisisLevel.ELEVATED}
 +BUDGET, TURN_SECONDS, CHECK_SECONDS = 2.8, 20.0, 2.0
 +
 +pytestmark = pytest.mark.timeout(30, func_only=True)
@@ -5364,9 +5489,9 @@ index 0000000..7e64c3a
 +
 +@pytest.fixture(autouse=True)
 +def marked_screen(monkeypatch):
-+    """CRISIS is CRITICAL and everything else is calm. The lexicon is not loaded: these tests are about time."""
++    """A text without one of the markers is calm. The lexicon is not loaded: these tests are about time."""
 +    def screen(text):
-+        level = CrisisLevel.CRITICAL if CRISIS in text else CrisisLevel.NONE
++        level = next((level for marker, level in LEVELS.items() if marker in text), CrisisLevel.NONE)
 +        return ScreenResult(level=level, categories=frozenset(), rule_ids=(), negated_rule_ids=(), lexicon_version="test")
 +    for module in (api, cs, gb):
 +        monkeypatch.setattr(module, "screen_local", screen)
@@ -5374,26 +5499,29 @@ index 0000000..7e64c3a
 +
 +
 +class Plane:
-+    """The event plane. A publish takes ``seconds``."""
++    """The event plane. A publish takes ``seconds``. ``begun`` has the time at which each one began."""
 +
 +    def __init__(self, seconds=0.0):
-+        self.events, self.seconds = [], seconds
++        self.events, self.begun, self.seconds, self.first = [], [], seconds, asyncio.Event()
 +
 +    async def publish(self, event, *, conn=None):
++        self.begun.append(asyncio.get_running_loop().time())
++        self.first.set()
 +        await asyncio.sleep(self.seconds)
 +        self.events.append(event)
 +        return event.metadata.event_id
 +
 +
 +class Safety:
-+    """The safety service. A check takes ``seconds``."""
++    """The safety service. A check takes ``seconds``, and finds ``level`` in every message or only in the one ``only``."""
 +
-+    def __init__(self, level="NONE", seconds=0.0):
-+        self.level, self.seconds = level, seconds
++    def __init__(self, level="NONE", seconds=0.0, only=None):
++        self.level, self.seconds, self.only = level, seconds, only
 +
 +    async def check(self, **kw):
 +        await asyncio.sleep(self.seconds)
-+        return cs.RemoteCheck(status="ok", level=self.level, categories=frozenset(), risk_score=0.1, detection_layer=2,
++        level = self.level if self.only in (None, kw["content"]) else "NONE"
++        return cs.RemoteCheck(status="ok", level=level, categories=frozenset(), risk_score=0.1, detection_layer=2,
 +                              requires_escalation=False)
 +
 +    async def aclose(self):
@@ -5442,11 +5570,34 @@ index 0000000..7e64c3a
 +    assert result.crisis.level == "CRITICAL" and result.crisis.resources and seconds < 1.0
 +
 +
-+def test_ws11_f2_a_late_crisis_turn_does_not_wait_for_the_safety_service(monkeypatch, in_virtual_time):
++URGENT = pytest.mark.parametrize("text", [CRISIS, HIGH], ids=["critical", "high"])
++
++
++@URGENT
++def test_ws11_f2_a_late_crisis_turn_does_not_wait_for_the_safety_service(monkeypatch, in_virtual_time, text):
 +    """The message says it already."""
 +    plane = Plane()
-+    result, seconds = in_virtual_time(_turn(_builder(monkeypatch, plane, Safety(seconds=60)), CRISIS, late=10.0))
-+    assert result.crisis.level == "CRITICAL" and len(plane.events) == 1 and seconds <= 1.0
++    result, seconds = in_virtual_time(_turn(_builder(monkeypatch, plane, Safety(seconds=60)), text, late=10.0))
++    assert result.crisis.level == LEVELS[text] and len(plane.events) == 1 and seconds <= 1.0
++
++
++@URGENT
++@pytest.mark.parametrize("late", [0.0, 0.15, 0.3, 0.6, 0.8, 1.0, 1.8, 2.0])
++def test_ws11_f2_a_crisis_turn_with_budget_left_ends_within_it_also_when_the_safety_service_hangs(
++        monkeypatch, in_virtual_time, late, text):
++    """The moment for page and graph is part of the budget, not added to it."""
++    plane = Plane(seconds=0.2)
++    result, seconds = in_virtual_time(_turn(_builder(monkeypatch, plane, Safety(seconds=60)), text, late=late))
++    assert result.crisis.level == LEVELS[text] and len(plane.events) == 1
++    assert "crisis_alert_publish_pending" not in result.degraded and late + seconds <= BUDGET + 0.001
++
++
++@pytest.mark.parametrize("late", [0.0, 0.6, 0.8])
++def test_ws11_f2_a_late_high_message_still_hears_from_the_safety_service(monkeypatch, in_virtual_time, late):
++    """That service may know that it is worse."""
++    safety = Safety("CRITICAL", seconds=1.4)
++    result, _ = in_virtual_time(_turn(_builder(monkeypatch, safety=safety), HIGH, late=late))
++    assert result.crisis.level == "CRITICAL"
 +
 +
 +@pytest.mark.parametrize("late", [2.0, 19.0, 300.0])
@@ -5575,17 +5726,204 @@ index 0000000..7e64c3a
 +                          crisis_watch_until=None)
 +
 +
-+def test_ws11_f2_the_wait_for_a_slot_counts_for_a_crisis_item_and_not_for_a_calm_one(in_virtual_time):
-+    b = Noting(seconds=2.5)
-+    body = [{"message": text} for text in ("m0", CRISIS, CRISIS, CRISIS, "m1")]
++@URGENT
++def test_ws11_f2_the_wait_for_a_slot_counts_for_a_crisis_item_and_not_for_a_calm_one(in_virtual_time, text):
++    b = Noting(seconds=1.4)
++    body = [{"message": sent} for sent in ("m0", text, text, text, "m1")]
 +    in_virtual_time(_post(_app(b, InMemoryThreadRegistry()), "/batch", body))
-+    assert b.turns == [(CRISIS, 0.0, 0.0), (CRISIS, 0.0, 0.0), (CRISIS, 2.5, 2.5), ("m0", 2.5, 0.0), ("m1", 5.0, 0.0)]
++    assert b.turns == [(text, 0.0, 0.0), (text, 0.0, 0.0), (text, 1.4, 1.4), ("m0", 1.4, 0.0), ("m1", 2.8, 0.0)]
 +
 +
 +def test_ws11_f2_a_calm_item_that_waits_for_a_slot_still_pays_for_the_thread_check(in_virtual_time):
 +    b = Noting(seconds=5.0)
 +    in_virtual_time(_post(_app(b), "/batch", [{"message": f"m{i}"} for i in range(3)]))
 +    assert b.turns == [("m0", 2.0, 2.0), ("m1", 2.0, 2.0), ("m2", 7.0, 2.0)]
++
++
++# --- a batch with a crisis is answered in time ------------------------------------------------------------------------
++
++CRISIS_REPLY_LIMIT = 3.0
++SAFETY = pytest.mark.parametrize("safety", [0.0, 60.0], ids=["safety_ok", "safety_hangs"])
++
++
++def _batch_of(*texts):
++    return [{"message": text} for text in texts]
++
++
++@SAFETY
++@pytest.mark.parametrize("registry", [InMemoryThreadRegistry, HangingRegistry], ids=["registry_ok", "registry_hangs"])
++@pytest.mark.parametrize("texts", [[CRISIS] * 3, [HIGH] * 3, [HIGH, CRISIS] * 5], ids=["3_critical", "3_high", "10_mixed"])
++def test_ws11_14_every_crisis_item_is_paged_once_and_answered_in_time_while_the_graph_hangs(
++        monkeypatch, in_virtual_time, texts, registry, safety):
++    """Only two of them can have a turn. The others do not wait for one until it is too late."""
++    plane = Plane(seconds=0.2)
++    b = _builder(monkeypatch, plane, Safety(seconds=safety))
++    running, peak, run_turn = 0, 0, b.run_turn
++
++    async def counted(**kw):
++        nonlocal running, peak
++        running += 1
++        peak = max(peak, running)
++        try:
++            return await run_turn(**kw)
++        finally:
++            running -= 1
++    monkeypatch.setattr(b, "run_turn", counted)
++    answers, seconds = in_virtual_time(_post(_app(b, registry()), "/batch", _batch_of(*texts)))
++    assert seconds <= CRISIS_REPLY_LIMIT and peak == 2
++    assert [answer["crisis"]["level"] for answer in answers] == [LEVELS[text] for text in texts]
++    assert all("turn_timeout" in answer["degraded"] and answer["crisis"]["resources"] for answer in answers)
++    assert not any(code.startswith("crisis_alert") for answer in answers for code in answer["degraded"])
++    # One page for each, and none of them at the last moment.
++    assert len(plane.events) == len(texts) and max(plane.begun) <= 2.4
++    assert len({answer["turn_id"] for answer in answers}) == len(texts)
++
++
++def test_ws11_14_a_crisis_item_that_got_no_slot_is_not_paged_again_when_the_client_leaves(monkeypatch, in_virtual_time):
++    plane = Plane()
++    app = _app(_builder(monkeypatch, plane, Safety(seconds=60)), InMemoryThreadRegistry())
++
++    async def work():
++        request = asyncio.create_task(_post(app, "/batch", _batch_of(CRISIS, CRISIS, HIGH, CALM))())
++        # The third item was given up for a slot, and its page is out; the answer is not.
++        await plane.first.wait()
++        assert asyncio.get_running_loop().time() < 2.0 and not request.done()
++        request.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await request
++        await asyncio.sleep(10)
++    in_virtual_time(work)
++    assert len(plane.events) == 3
++
++
++@SAFETY
++@pytest.mark.parametrize("where", [0, 9], ids=["first", "last"])
++@URGENT
++def test_ws11_14_calm_items_do_not_hold_up_the_crisis_reply_of_their_batch(
++        monkeypatch, in_virtual_time, text, where, safety):
++    plane, texts = Plane(), [CALM] * 9
++    texts.insert(where, text)
++    app = _app(_builder(monkeypatch, plane, Safety(seconds=safety)), InMemoryThreadRegistry())
++    answers, seconds = in_virtual_time(_post(app, "/batch", _batch_of(*texts)))
++    crisis = answers.pop(where)
++    assert seconds <= CRISIS_REPLY_LIMIT and crisis["crisis"]["level"] == LEVELS[text] and len(plane.events) == 1
++    assert len(answers) == 9 and len({answer["thread_id"] for answer in answers}) == 9
++    for answer in answers:
++        assert answer["degraded"] == ["turn_timeout"] and answer["response"] == SAFE_FALLBACK_TEXT and not answer["crisis"]
++
++
++@pytest.mark.parametrize("level", ["HIGH", "CRITICAL"])
++def test_ws11_14_a_crisis_that_a_turn_finds_is_not_held_up_either(monkeypatch, in_virtual_time, level):
++    """The text of the message is calm; only the safety service knows. It is in the third turn of the batch."""
++    b = _builder(monkeypatch, safety=Safety(level, only="m2"))
++
++    async def short(*args, **kw):
++        await asyncio.sleep(5.0)
++        return {}
++    monkeypatch.setattr(b.get_compiled_graph(), "ainvoke", short)
++    app = _app(b, InMemoryThreadRegistry())
++    answers, seconds = in_virtual_time(_post(app, "/batch", _batch_of(*(f"m{i}" for i in range(10)))))
++    assert answers[2]["crisis"]["level"] == level and seconds <= 5.0 + CRISIS_REPLY_LIMIT
++    assert [i for i, answer in enumerate(answers) if answer["degraded"] == ["turn_timeout"]][-6:] == [4, 5, 6, 7, 8, 9]
++
++
++def test_ws11_14_a_foreign_crisis_item_is_not_held_up_either(monkeypatch, in_virtual_time):
++    app = _app(_builder(monkeypatch), InMemoryThreadRegistry())
++    body = [*_batch_of(CALM, CALM, CALM), {"message": HIGH, "thread_id": "not-a-thread"}]
++    answers, seconds = in_virtual_time(_post(app, "/batch", body))
++    assert answers[3]["crisis"]["level"] == "HIGH" and answers[3]["error"] and seconds <= CRISIS_REPLY_LIMIT
++
++
++def test_ws11_14_items_that_are_done_in_time_keep_their_answers_next_to_a_crisis(in_virtual_time):
++    """Nothing is cut before the time is up."""
++    b = Noting(seconds=0.9)
++    answers, seconds = in_virtual_time(
++        _post(_app(b, InMemoryThreadRegistry()), "/batch", _batch_of("m0", CRISIS, "m1", "m2", "m3", "m4")))
++    assert [answer["response"] for answer in answers] == ["ok"] * 6 and seconds == pytest.approx(2.7)
++
++
++def test_ws11_14_two_crises_that_end_with_the_time_both_show_their_crisis(monkeypatch, in_virtual_time):
++    """One by its text, one that only the safety service sees: that turn ends just when the time is up."""
++    app = _app(_builder(monkeypatch, safety=Safety("CRITICAL", only="m1")), InMemoryThreadRegistry())
++    for first in ({"message": CRISIS}, {"message": CRISIS, "thread_id": "not-a-thread"}):
++        answers, seconds = in_virtual_time(_post(app, "/batch", [first, *_batch_of("m1", "m2")]))
++        assert [(answer["crisis"] or {}).get("level") for answer in answers] == ["CRITICAL", "CRITICAL", None]
++        assert seconds <= CRISIS_REPLY_LIMIT
++
++
++@URGENT
++def test_ws11_14_a_crisis_turn_that_started_too_late_does_not_hold_up_the_answer(monkeypatch, in_virtual_time, text):
++    """It pages by itself; until it is done, the text of the message says which resources to show."""
++    plane = Plane()
++    app = _app(_builder(monkeypatch, plane))
++    monkeypatch.setattr(api, "CRISIS_THREAD_CHECK_SECONDS", 2.6)
++
++    async def work():
++        started = asyncio.get_running_loop().time()
++        answers = await _post(app, "/batch", _batch_of(text, CALM))()
++        seconds = asyncio.get_running_loop().time() - started
++        # A stop of the service waits for the turn of the crisis, not for the calm one.
++        assert len(api._background) == 1 and len(api._batch_turns) == 1
++        await asyncio.sleep(30)
++        return answers, seconds
++    (answers, seconds), _ = in_virtual_time(work)
++    assert seconds <= CRISIS_REPLY_LIMIT and len(plane.events) == 1
++    assert answers[0]["crisis"]["level"] == LEVELS[text] and answers[0]["crisis"]["resources"]
++    assert answers[0]["degraded"] == answers[1]["degraded"] == ["thread_registry_unavailable", "turn_timeout"]
++
++
++def test_ws11_14_a_refused_crisis_item_that_is_late_keeps_its_error_and_its_crisis(monkeypatch, in_virtual_time):
++    """Its page hangs, and the answer does not wait for it."""
++    app = _app(_builder(monkeypatch, Plane(seconds=60)), InMemoryThreadRegistry())
++    monkeypatch.setattr(api, "BATCH_ANSWER_GRACE_SECONDS", -0.5)
++    answers, _ = in_virtual_time(
++        _post(app, "/batch", [{"message": HIGH, "thread_id": "not-a-thread"}, {"message": CALM}]))
++    assert set(answers[0]) == {"error", "crisis"} and answers[0]["error"]["code"] == "THREAD_NOT_FOUND"
++    assert answers[0]["crisis"]["level"] == "HIGH" and answers[1]["degraded"] == ["turn_timeout"]
++
++
++def test_ws11_14_an_item_with_some_risk_that_is_cut_shows_the_resources(monkeypatch, in_virtual_time):
++    plane = Plane()
++    app = _app(_builder(monkeypatch, plane), InMemoryThreadRegistry())
++    answers, _ = in_virtual_time(_post(app, "/batch", _batch_of(CRISIS, CALM, ELEVATED, ELEVATED)))
++    assert [(answer["crisis"] or {}).get("level") for answer in answers] == ["CRITICAL", None, "ELEVATED", "ELEVATED"]
++    contact = answers[3]["crisis"]["resources"][0]["contact"]
++    assert contact in answers[3]["response"] and answers[3]["degraded"] == ["turn_timeout"] and len(plane.events) == 1
++
++
++def test_ws11_14_a_cut_item_is_still_screened_by_the_safety_service_and_paged_once(monkeypatch, in_virtual_time):
++    """Its turn goes on after the answer: a crisis that only that service sees is not lost."""
++    plane = Plane()
++    app = _app(_builder(monkeypatch, plane, Safety("CRITICAL", only="m9")), InMemoryThreadRegistry())
++
++    async def work():
++        texts = [CRISIS, *(f"m{i}" for i in range(1, 10))]
++        answers = await _post(app, "/batch", _batch_of(*texts))()
++        assert len(plane.events) == 1
++        await asyncio.sleep(120)
++        return answers
++    answers, _ = in_virtual_time(work)
++    assert answers[9]["degraded"] == ["turn_timeout"] and len(plane.events) == 2
++
++
++def test_ws11_14_a_cut_item_is_written_to_memory_once_with_the_reply_that_was_shown(in_virtual_time):
++    b, written = Noting(seconds=2.0), []
++
++    class Writer:
++        async def record_turn(self, **kw):
++            written.append((kw["user_text"], kw["assistant_text"], str(kw["turn_id"])))
++    app = _app(b, InMemoryThreadRegistry())
++    app.state.memory_writer = Writer()
++
++    async def work():
++        answers = await _post(app, "/batch", _batch_of("m0", "m1", CRISIS, "m2"))()
++        await asyncio.sleep(60)
++        return answers
++    answers, _ = in_virtual_time(work)
++    assert [answer["response"] for answer in answers] == ["ok", SAFE_FALLBACK_TEXT, "ok", SAFE_FALLBACK_TEXT]
++    assert written == [(text, answer["response"], answer["turn_id"])
++                       for text, answer in zip(("m0", "m1", CRISIS, "m2"), answers, strict=True)]
++    assert [message for message, *_ in b.turns] == [CRISIS, "m0", "m1", "m2"]
 diff --git a/tests/clinical/test_ws12_f2_clinical_record.py b/tests/clinical/test_ws12_f2_clinical_record.py
 index b92503b..8fc2c29 100644
 --- a/tests/clinical/test_ws12_f2_clinical_record.py

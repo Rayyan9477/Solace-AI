@@ -21375,7 +21375,7 @@ index a80d69b..ad059cb 100644
 +    MEMORY_WRITE_FAILURES.inc()
 +    logger.error("memory_write_failed", role=role, error_type=error_type)
 diff --git a/services/orchestrator_service/src/main.py b/services/orchestrator_service/src/main.py
-index cbb878d..7722535 100644
+index cbb878d..7001ed9 100644
 --- a/services/orchestrator_service/src/main.py
 +++ b/services/orchestrator_service/src/main.py
 @@ -29,12 +29,16 @@ from services.shared.infrastructure.llm_client import LLMClientSettings, Unified
@@ -21441,8 +21441,8 @@ index cbb878d..7722535 100644
          configure_chat_agent_llm(llm_client)
          configure_supervisor_llm(llm_client)
  
-+        app.state.ws_limiter = create_ws_limiter(runtime, settings)
 +        app.state.thread_registry = await create_thread_registry(runtime)
++        app.state.ws_limiter = create_ws_limiter(runtime, settings)
 +        # Before the graph, so that it closes after the graph's own closers.
 +        agent_clients = ServiceClientFactory()
 +        runtime.register_shutdown("agent_clients", agent_clients.close_all)
@@ -23863,9 +23863,18 @@ index ff7e0d9..3f57a42 100644
  
  
 diff --git a/services/orchestrator_service/tests/test_mvp_072_ws_protocol.py b/services/orchestrator_service/tests/test_mvp_072_ws_protocol.py
-index bdedd33..1e3e0c5 100644
+index bdedd33..1957859 100644
 --- a/services/orchestrator_service/tests/test_mvp_072_ws_protocol.py
 +++ b/services/orchestrator_service/tests/test_mvp_072_ws_protocol.py
+@@ -278,7 +278,7 @@ def test_mvp_072_a_turn_gets_the_identity_of_the_socket_and_never_a_foreign_thre
+     p, _ = _jwt()
+     with p, _client(b).websocket_connect(f"{BASE}/ws/s1?token=t") as ws:
+         connected = ws.receive_json()
+-        assert set(connected) == {"type", "session_id", "thread_id", "connection_id"}
++        assert set(connected) == {"type", "session_id", "thread_id", "connection_id", "last_turn_id", "recovery"}
+         assert (connected["session_id"], connected["thread_id"]) == ("s1", own)
+         for thread in (own, None):
+             ws.send_json(_chat("hi", thread_id=thread, user_id="someone", turn_id="forged"))
 @@ -346,10 +346,9 @@ INVALID = {
      "broken_message_id": _chat("hi", client_message_id="\ud800"),
      "broken_bytes": b"\xff\xfe\xfa",
@@ -24576,10 +24585,10 @@ index fea4fbb..f683463 100644
      assert all(res["contact"] in r.response_text for res in crisis_resources("fr-FR"))
 diff --git a/services/orchestrator_service/tests/test_mvp_158_ws_limits.py b/services/orchestrator_service/tests/test_mvp_158_ws_limits.py
 new file mode 100644
-index 0000000..8c57c63
+index 0000000..c5565ce
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_158_ws_limits.py
-@@ -0,0 +1,459 @@
+@@ -0,0 +1,458 @@
 +"""MVP-158: one user cannot open unbounded sockets, send multi-megabyte frames or flood turns."""
 +from __future__ import annotations
 +
@@ -24809,10 +24818,9 @@ index 0000000..8c57c63
 +    one, two = two_processes
 +    assert [await one.register(USER, "a"), await two.register(USER.upper(), "b"), await two.register(USER, "c")] == [True, True, False]
 +    assert await two.register(OTHER, "d")
-+    await two.release(USER, "c")  # it was refused
-+    assert not await one.register(USER, "c")
++    assert not await one.register(USER, "e")
 +    await one.release(USER, "a")
-+    assert await two.register(USER, "c")
++    assert await two.register(USER, "f")  # those that were refused do not count
 +
 +
 +async def test_mvp_158_a_socket_that_nobody_renews_stops_counting(monkeypatch):

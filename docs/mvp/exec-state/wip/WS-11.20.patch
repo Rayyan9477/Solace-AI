@@ -1,3 +1,99 @@
+diff --git a/docs/mvp/exec-state/reports/WS-11.20-report.md b/docs/mvp/exec-state/reports/WS-11.20-report.md
+new file mode 100644
+index 0000000..14efab9
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-11.20-report.md
+@@ -0,0 +1,90 @@
++# WS-11.20: consent gate at chat ingress (with 05.16a)
++
++Status: done, with concerns (load-dependent reds, see Regression). Base tree `69a975c54879cc0d889e7f0fde2180cd3bd0d725`; the head tree is in `snapshots.log` (`WS-11.20:head`).
++
++## What changed
++- `services/orchestrator_service/src/api.py`
++  - `consent_ok(user) -> bool` is the whole decision: `cns.ok is True`. A missing claim is refused when `ORCHESTRATOR_ENVIRONMENT` or the bare `ENVIRONMENT` is strict; otherwise it is allowed. Either way there is one warning per process, `consent_claim_missing`, without a user.
++  - `/chat` and `/batch` ask it before the thread check. A refusal goes through the existing `_refusal` with 403, so the message is screened, paged once, and answered with `crisis`. No thread is bound and nothing is written to memory.
++  - The WebSocket asks it at the handshake: `error` frame `CONSENT_REQUIRED`, screen of what the client has already written, close 4403. No `connected`, no replay, no thread. It reuses `_ws_close_foreign`, which now takes the refusal and not only its frames.
++  - `_refusal` with no messages (an empty batch) gives `crisis: null`; it raised an IndexError before.
++- `services/orchestrator_service/src/websocket.py`: `CONSENT_REQUIRED` in `ErrorCode`.
++- `src/solace_testing/e2e.py` (05.16a, separate change): `make_user(..., *, consents=True)` records the four required consents (hop `consents`) and logs in again. Every status except 201 fails.
++- New test: `services/orchestrator_service/tests/test_mvp_100_consent_gate.py` (33 cases). 7 new cases in `tests/solace_testing/test_mvp_039_e2e_helpers.py`.
++- Setup only, every assertion kept:
++  - `tests/conftest.py` of the orchestrator has the new helper `token_ok(sub, cns=, loc=)`; `test_mvp_072`, `test_mvp_070`, `test_mvp_356`, `test_mvp_065` and `test_ws_replay_endpoint` use it instead of a dict payload. The user of `test_mvp_016` has `cns=None`.
++  - `test_mvp_039_crisis_helpers.py`: its fake answers the consent route; the cases that count logins pass `consents=False`.
++
++## For the auth frame of WS-11.16
++After a good `auth` frame has replaced the principal, inside the `try` of the socket loop:
++
++```python
++if not consent_ok(principal): raise _WsConsentRefusedError
++```
++
++- The existing `except _WsThreadRefusedError` and the end of the handler do the rest. If 11.16 builds `principal` at the handshake, `may_chat = consent_ok(principal)` replaces my line there.
++- I tried this path with a throw-away test (`_ws_answer` raised it in an open socket, a crisis message behind it): error, `safety.alert`, 4403, one page, no turn. There is no committed test: the join has to add one with a real `auth` frame whose token has `cns.ok = false`.
++
++## RED
++- Gate file, first run: 28 failed, 5 passed. 200 instead of 403 on REST, `connected` instead of the error on the socket. Some failures came from the test or from a missing name, not from the gate:
++  - the in-memory registry refuses to be built in a strict environment (6 cases). Corrected; 5 of them run again: 200 instead of 403, or `connected` instead of the error. `a_claim_counts_the_same_in_every_environment[production]` was not run again on the old code;
++  - in the case with the real page, the stand-in for the turn gave no usable result. Corrected and run again: 200 instead of 403;
++  - "own data stays readable" had a malformed thread id. It pins behaviour that did not change, so it has no RED;
++  - the two cases of the once-per-process warning failed on the missing function.
++- 05.16a: 7 failed (`unexpected keyword argument 'consents'`, one login instead of two, `DID NOT RAISE`).
++
++## GREEN
++- Gate file: 33 passed. The first run after the change had 32 passed and 1 failed: the log case began to record after the socket had opened. Only the test changed.
++- `test_mvp_039_e2e_helpers.py` with `test_mvp_039_crisis_helpers.py`: 190 passed.
++- 13 mutants on a copy, all killed: truthy `ok`, own or bare environment ignored, missing claim allowed, each of the three entries open, replay kept, no refusal without a builder, empty batch, wrong crisis flag in the log, a warning per message, refusal without a screen.
++
++## Regression (load 16 to 27)
++| Suite | Result |
++|---|---|
++| `services/orchestrator_service/tests`, two halves | 7914 passed, 13 failed |
++| the 13 again, together | 11 passed, 2 failed |
++| `tests/contracts` | 131 passed, 6 xfailed |
++| `tests/integration` | 431 passed |
++| `tests/solace_testing` | 781 passed |
++| `tests/clinical/test_ws12_f2_clinical_record.py` | 142 passed |
++
++Never seen green here; both are wall-clock cases:
++- `test_mvp_160_...::test_a_flood_of_long_messages_does_not_delay_a_refused_crisis_batch[many_users]`: also red on the base (TimeoutError), and listed by WS-11.12.
++- `test_mvp_297_a_turn_that_fails_late_leaves_the_page_only_the_rest_of_the_time` (limit 2.5 s): red in all 6 runs here, and in 1 of 3 on the base. Eight runs of its body in one process, both trees at the same time: 1.9 to 2.8 s here, 1.7 to 3.8 s on the base. `consent_ok` takes 0.14 ms the first time and 0.005 ms after that. So I read it as load. Run it on a quiet machine.
++
++Ruff: `e2e.py` and the changed tests have no finding from this change; `api.py` and `websocket.py` have only the kinds of finding that they had.
++
++## Rulings (proposed)
++1. What a client writes before it hears of the WebSocket refusal is screened and pages, within about 1 s before the close - the brief says that no message can exist then, but a client may write as soon as the socket is open, and the ledger wants every crisis message screened - cost if wrong: a refused socket stays open about 1 s longer.
++2. Consent is asked before the size check of `/batch`, so an empty or a too large batch without consent is a 403 - one rule for all - cost if wrong: another code for a client error.
++3. Nothing is replayed to a socket without consent, and the first frame is the error - the history over REST stays open for the user's own data - cost if wrong: a client reads the history to see a missed reply.
++4. `make_user` accepts only 201 for a consent, also not the 400 that the readiness note wanted to ignore - WS-14.17 is landed, and an ignored 400 would show later as a 403 in every chat - cost if wrong: one status to add.
++
++## For the documents of WS-11.15
++`docs/api/orchestrator.md` and `docs/API-HANDOFF.md` were not edited.
++
++> **Consent.** Chat needs the claim `cns.ok = true` in the access token. It is written when the token is issued: after the user has accepted the current documents, refresh the token once. Refresh once as well when `cns.version` is `unknown`.
++>
++> **`POST /chat` and `POST /batch` without consent: 403**
++> ```json
++> {"error": {"code": "CONSENT_REQUIRED", "message": "...", "request_id": "..."}, "crisis": null}
++> ```
++> `crisis` is null below ELEVATED. Otherwise it is the same object as on a 200, and clients show it in the same way. The refused message is not stored and gets no reply, but it is screened, and a HIGH or CRITICAL one alerts a clinician. A refused batch gives one `crisis` object, for its most urgent message. Consent is checked after the validation of the body (422) and before the thread (404).
++>
++> **WebSocket without consent.** The first and only regular frame is `{"type": "error", "code": "CONSENT_REQUIRED", "message": "..."}`; `connected` does not come. Then the server closes with 4403. A message that the client sent in the meantime gets no reply; when it shows a risk, a `safety.alert` frame comes before the close. Show the static crisis resources of the app next to the consent screen, because a message that was not sent was not screened. 4403 is also the close code for a foreign thread: the error frame tells them apart.
++>
++> `/sessions`, the history and `/agents` stay open without consent: users can still read their own data.
++
++## Hand-offs
++- WS-11.16 (join): the line above and its test. It may have its own token helper in `conftest.py`; keep one.
++- WS-11.14 (join): `/batch` keeps the consent check as its first step.
++- WS-11.21: `crisis_for_refused_message` still gets no locale from the edge, so a refusal shows the default resources like every other refusal.
++- WS-05: a contract file `client__orchestrator/chat.consent-required.post.json` next to the one for a foreign thread.
++- WS-05.15 and 05.16: `make_user(consents=False)` gives the user for the red consent journey. Each `make_user` now logs in twice; the overlay allows 500 logins a minute.
++- Alert owner: `consent_claim_missing` with `refused=true` means that chat is closed for tokens of an issuer that writes no claim.
++- X-06: the open line for the legal review stays open.
++
++## Not verified
++- No Docker, no full stack, no E2E: `make_user` has not run against a real user-service, and the gate has not seen a token that user-service issued. Run all of `tests/e2e` once in dev and once in strict at the barrier.
++- The WebSocket refusal ran in the Starlette test client, not in a real uvicorn.
++- `tests/realinfra` was not run. By reading, `test_mvp_160_ready_and_refused_chat.py` runs in development with tokens without the claim, which stay allowed.
 diff --git a/services/orchestrator_service/src/api.py b/services/orchestrator_service/src/api.py
 index c68c08f..dc48d89 100644
 --- a/services/orchestrator_service/src/api.py

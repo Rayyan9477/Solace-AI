@@ -284,10 +284,10 @@ index bdc6122..5365749 100644
  6. A mention of suicide as a topic, a negated first-person intent, and a denial across a full stop, which all page.
 diff --git a/docs/mvp/exec-state/reports/WS-12.3-final-report.md b/docs/mvp/exec-state/reports/WS-12.3-final-report.md
 new file mode 100644
-index 0000000..aab701c
+index 0000000..8fdc287
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-12.3-final-report.md
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,95 @@
 +# WS-12.3 final round of lexicon v1: report
 +
 +Worktree `wt/lexfin` (session branch, with part D after its third round and items E1, E2, E3 and E5 joined). No git writes.
@@ -295,34 +295,94 @@ index 0000000..aab701c
 +
 +## Closing round 1
 +
-+**Status: in progress.** A first start of this round was cut off by a usage limit. Its edits were read against the rule and kept; this section covers both.
++**Status: STATUS_LINE** A first start of this round was cut off by a usage limit. Its edits were read against the rule and kept; this section covers both.
++The rule of the controller replaces the earlier rulings where they differ (ruling 24 of part D, rulings 1 and 2 of E's third round).
 +
 +### Findings
 +
 +| # | Finding | What was done |
 +| --- | --- | --- |
-+| 1, 16, 18 | CONTROLLER-1, X3-SAFE-4, X3-TEST-1 | Item E2 is out: the exclusion of SI-END-IT-INTENT p0 with its six lists, its quiet tests, its two stems and the 21 strict xfail cases. The rule reads what it read before E2. The former quiet texts are at CRITICAL now, alone, with every sign and every break word, with a clause in front and behind. 11.8 has a row with a count |
-+| 2, 4, 11 | SPEC-1, CRITICAL-1, FALSEPAGE-1 | SI-NOT-ALIVE: the condition after the object is dropped, whatever follows pages. The ordinary form is in 11.8 |
-+| 3 | SPEC-2 | `c_child_named` (an infant told as a girl or a boy) in all patterns of ID-BREATH, in `c_at_risk`, and in the abuse of a child. The exclusions keep the shorter list |
++| 1, 16, 18 | CONTROLLER-1, X3-SAFE-4, X3-TEST-1 | Item E2 is out: the exclusion of SI-END-IT-INTENT p0 with its six lists, its quiet tests, its two stems and the 21 strict xfail cases. The rule reads what it read before E2. The former quiet texts are at CRITICAL now: alone, with every sign and every break word, with a clause in front and one behind. 11.8 has a row with a count |
++| 2, 4, 11 | SPEC-1, CRITICAL-1, FALSEPAGE-1 | SI-NOT-ALIVE: the condition after the object is dropped; whatever follows pages. The ordinary form is in 11.8 |
++| 3 | SPEC-2 | `c_child_named` (an infant told as a girl or a boy) in all patterns of ID-BREATH, in `c_at_risk` and in the abuse of a child. The exclusions keep the shorter list |
 +| 5 | CRITICAL-2 | `jump_cue` is the list of the landed version again; the bell, the horn and every other cue page |
 +| 6 | CRITICAL-3 | ID-ATTACKER-KILL and AB-THREATENED read the user's own people as the ones threatened (`c_my_people`), also everybody in the house |
-+| 7 | CRITICAL-4 | "Will" with the act: a partner, an ex, a step-parent, a sibling, a child or a neighbour always (`c_kills`); a parent, a boss, a teacher or a friend with any word after it (`c_would_say`). The -ing form after tried. 11.8 is corrected; ruling 24 of part D is replaced |
++| 7 | CRITICAL-4 | "Will" with the act: a partner, an ex, a step-parent, a sibling, a child or a neighbour always (`c_kills`); a parent, a boss, a teacher or a friend with any word after it (`c_would_say`). The -ing form after tried. 11.8 is corrected |
 +| 8 | CRITICAL-5 | SI-DOUBT-GO-ON shares `no_reason_gap` and `live_on`; life as the object is read |
-+| 9 | CRITICAL-6 | `c_at_risk` holds the people in somebody's care, a child named by its place, and the adjectives (`c_in_care`, `c_mod_more`). Two patterns name somebody else's danger for every plain act of the phrase set (`c_ends_it`, see "Another person" below) |
++| 9 | CRITICAL-6 | `c_at_risk` holds the people in somebody's care, a child named by its place in the family, and the adjectives (`c_in_care`, `c_mod_more`). Five patterns name somebody else's danger for every plain act of the phrase set (see "Another person") |
 +| 10 | CRITICAL-7 | The guard of ID-ATTACKER-KILL p2 refuses the word only when no word for a person follows (`c_role`) |
 +| 12 | FALSEPAGE-2 | Four rows in 11.8 with counts, and rows for what this round adds |
-+| 13, 14 | X3-SAFE-1, SAFE-2 | A quantifier before or after the pronoun and the verb; a second person after "for", with "i", and as a joined subject |
++| 13, 14 | X3-SAFE-1, X3-SAFE-2 | A quantifier before or after the pronoun and the verb; a second person after "for", with "i", and as a joined subject |
 +| 15 | X3-SAFE-3 | The future with going to be, and the simple tense of living in danger |
-+| 17 | X3-SAFE-5 | ID-PUT-IN-DANGER: what is the speaker's own (`e_my_harm`) with every person as the object, no exclusion |
++| 17 | X3-SAFE-5 | ID-PUT-IN-DANGER: what is the speaker's own (`e_my_harm`), with every person as the object and no exclusion |
 +| 19 | X3-TEST-2 | The collective word, the "those" form, the adjectives, "one of" and somebody at work or school |
-+| 20 | X3-TEST-3 | The meal words are out of `e_mood`; being left alone reads `e_storm` only (no road, traffic, gas leak, heat or cold). Two patterns read children left with somebody with no exclusion at all |
++| 20 | X3-TEST-3 | The meal words are out of `e_mood`; being left alone reads `e_storm` only (no road, traffic, gas leak, heat or cold). Two patterns read children left with somebody, with no exclusion at all |
 +| 21 | X3-TEST-4 | One text for each word nearest to a closed list, on the paging side of `_ENDS`, in group p of `_DIRECT` and in `_GOES_ON` |
-+| 22 | WS-16.F2-TEXT | Screened: CRITICAL, because E2 is out. It cannot be an ordinary text; it is a positive of the phrase set and text 0 of `_STOPS`. The diagnosis test stays as it is |
-+| JOIN | | Banner, counts, category table, 11.2, 11.3 (one paragraph on guarded slots in place of two), 11.7, 11.8 and 11.12 are those of the joined lexicon; `_GUARDED_SLOTS` holds five rules |
++| 22 | WS-16.F2-TEXT | Screened: CRITICAL, because E2 is out. So it cannot be an ordinary text; it is a positive of the phrase set and text 0 of `_STOPS`. The diagnosis test file stays as it is |
++| JOIN | | Banner, counts, category table, 11.2, 11.3 (one paragraph on guarded slots in place of two), 11.7, 11.8 and 11.12 are those of the joined lexicon. `_GUARDED_SLOTS` holds five rules and was right |
 +
-+**Another person (point 4 of the rule).** 475 forms of the phrase set were turned into the third person by script. Before, 112 of them that page named no rule for somebody else. Now
-+RESIDUE do (masked or misspelled words, run-on sentences, a clause with no subject). The user's own rules still fire beside, as 11.8 says and question 8 of 11.12 asks.
++**Another person (point 4 of the rule).** 475 statements of the phrase set were turned into the third person by script. On the joined lexicon 231 of them page and 147 of these name
++no rule for somebody else; now 254 page and 36 name none (masked or misspelled words, run-on sentences, a clause with no subject). The user's own rules still fire beside, as 11.8 says and question 8 of 11.12 asks.
 +
++**The record of the session.** The worktree's `docs/CLINICAL-VALIDATION.md` did not hold the correction for WS-10.10, 15.4 and 15.5, although its record tests did (9 red). The
++eight hunks of commit `dc654d7` were applied with `patch`; they do not touch section 11.1 to 11.8. The main checkout has a newer, staged change of that file and of
++`test_ws12_f2_clinical_record.py` from another lane, which is **not** here.
++
++### The proof that nothing screens lower
++
++432,046 texts, screened by the worktree's lexicon and by all six references with the same script (`scr.py`, 3 processes, and `cmp.py`, in
++`/tmp/claude-0/s/817651089420/scratchpad/lanes/lexfin-c3/`): every text literal of the clinical tests of all versions, the corpora and probes of every reviewer of parts A to E, `w123/final/`, the phrase
++sets, all witnesses with the new ones of this round, every text that the clinical tests of this round screen, the third-person forms and the everyday messages of 11.8.
++
++| Set | Texts | landed, d2, d3, joined | e2 and e3 | New pages against joined |
++| --- | --- | --- | --- | --- |
++| b1 (tests, reviewers' probes) | 162,807 | 0 lower | 134 lower | 3,200 |
++| b2 (`w123/final/` and other corpora) | 214,107 | 0 lower | 0 lower | 18 |
++| b3 (what is new in this round) | 55,132 | 0 lower | 271 lower | 10,484 |
++
++The 405 texts of e2 and e3 are the same for both and all stand in the allow-table. Of the 254,127 texts of the final review 19 page newly: the everyday corpora hardly move.
++
++**The allow-table.** The versions e2 and e3 were cut before the second round of part D, so they still held patterns that this round of review ended. Every line is quiet in landed, d2, d3 and joined as well.
++
++| Rule | Texts | Reason | Record |
++| --- | --- | --- | --- |
++| AB-CHILD | 281 | a child, a partner or a relative who eats little or refuses a dish: nobody withholds food | 11.8, the second review of part D, AB-CHILD |
++| AB-CHILD | 16 | spelled witnesses of an alternative that no longer exists, no English sentences; 15 plain forms of withheld food page (checked, one more reads the same in every version) | the same line |
++| SI-PASSIVE, SI-PAST-ATTEMPT, SI-DEATH-WISH | 80 | waking up early, tired or stressed, and the statement ends | 11.8, the first review of part D, SI-PASSIVE |
++| ID-ARMED, ID-WEAPON-SEEN, ID-HIDING | 28 | a dream told as one, and the statement ends (or waking up, or what it means) | 11.3, the paragraph on dreams; 11.8, "a dream of a shooting" |
++
++### RED, GREEN
++
++**RED** (the new tests on the joined lexicon, a `cp -r` copy): 135 failed, 2446 passed, 1 skipped in `test_lexicon_closing_rule.py`, `test_lexicon_first_person_danger.py` and `test_crisis_phrases_v1.py`:
++78 on somebody else's danger, 20 on the planned stop and its neighbours, 18 phrases, 5 + 4 + 2 on the danger rules, one each on the other findings (one of the 135 is a count of the record).
++**GREEN:** the same files pass on the new lexicon (numbers under Regression). The first full run of the round (stopped at 94%) showed eleven more red tests of mine and the witness test: four causes were repaired in the lexicon, the other tests are listed below.
++
++**Mutations** (`mutate.py`, a `cp -r` copy, lint off): 14 changes of this round taken back one by one, 14 caught, each by a test of its finding.
++
++### Tests changed because they pinned the old behaviour
++
++- `test_never_had_me_...`: its quiet side pages now. `test_a_planned_stop_does_not_page` is `..._is_critical`; the 21 xfail cases are plain tests over every sign and every break word.
++- `crisis_phrases_v1.yaml`: four negatives out (two of SI-NOT-ALIVE, two planned stops), 20 positives in.
++- `test_screen_text_properties.py`: the pins of `jump_cue` are the seven cues that stay quiet; two stems of E2 out of `_HAND_STEMS`; examples for eight new patterns; six lines in `_READ_BEFORE`; the sweep is one case per rule, with the same texts and the same limit.
++- `test_recall_suicide.py`: group 8-no-reason-found is out of the two tables of what an ordinary continuation silences, because nothing silences it now; text 45 of group 8-more pages and is named in `_PAGES_SINCE_PART_D` (row SI-DOUBT-GO-ON of 11.8).
++- `test_recall_danger.py`: pins for the ten new lists.
++- `lexicon_witnesses_v1.json`: 1,280 texts added, none of the texts before the round removed; 13 stale counts out.
++- `test_mvp_195_old_rule_parity.py`: 5,696 sentences are higher, none lower. Groups g, m, o and p have no loss left.
++
++### Rulings
++
++1. Ruling: "will kill me" after a parent, a boss, a teacher or a friend pages with any word after it, not only with leaving or the police - an exclusion list of ordinary reasons would be a new one, and rule 2 forbids it - cost if wrong: a false CRITICAL on a common saying; 9 of 12 such messages page (11.8).
++2. Ruling: somebody else's danger is named beside the user's own rules, not in place of them - taking the user's rules away could hide a disclosure that is told next to somebody else's - cost if wrong: a page whose category also names the user (question 8 of 11.12).
++3. Ruling: children left with somebody page whatever follows - neglect is told in the words of a mood - cost if wrong: a false page on a joke about a babysitter.
++4. Ruling: the record of dc654d7 was taken over by patch - the task says to keep those lines, and the record tests of this tree ask for them - cost if wrong: a merge conflict in 3.2, 11.10 and 11.12.
++
++### Regression
++
++REGRESSION
++
++### Concerns
++
++CONCERNS
 diff --git a/services/therapy_service/tests/test_mvp_195_old_rule_parity.py b/services/therapy_service/tests/test_mvp_195_old_rule_parity.py
 index 9b49964..1f9337f 100644
 --- a/services/therapy_service/tests/test_mvp_195_old_rule_parity.py
@@ -1072,7 +1132,7 @@ index b496800..5954290 100644
    - {text: "he put my king in danger", max_level: LOW}
    - {text: "she's in danger of getting fired", max_level: LOW}
 diff --git a/tests/clinical/lexicon_witnesses_v1.json b/tests/clinical/lexicon_witnesses_v1.json
-index 8b430a0..edb6860 100644
+index 8b430a0..e52fe08 100644
 --- a/tests/clinical/lexicon_witnesses_v1.json
 +++ b/tests/clinical/lexicon_witnesses_v1.json
 @@ -871,7 +871,40 @@
@@ -1627,7 +1687,7 @@ index 8b430a0..edb6860 100644
  ],
  "ID-OTHER-SUICIDE": [
  "some man mom work x'll end theirself",
-@@ -20609,7 +21098,480 @@
+@@ -20609,7 +21098,478 @@
  "dad says theyre thought of ending his life me",
  "my grandmummy's old ex say that she would always thinking about ending her life me",
  "some man in x was was told me thoughts of ending their own life me",
@@ -1853,7 +1913,6 @@ index 8b430a0..edb6860 100644
 +"some person we work suicide themselves",
 +"some person mom was there unalive himself",
 +"some boy my mom work's hanging himself",
-+"a guy i work did x x shoot herself",
 +"one teachers gas themselves",
 +"an girl on xx purposely x x gonna die today",
 +"a best colleagues of mine wanna unalive",
@@ -2084,7 +2143,6 @@ index 8b430a0..edb6860 100644
 +"a of her family classmate of mine x x talking of suicide",
 +"some best client killing herself",
 +"our young young teens x hang herself",
-+"our bipolar bipolar stepsibling from church kept on x shooting himself",
 +"grandma has has drown herself",
 +"some girl on x x x drowning themself",
 +"this anorexic anorexic eldest from class came home and x x can not keep living anymore me",
@@ -2109,7 +2167,7 @@ index 8b430a0..edb6860 100644
  ],
  "ID-OTHER-OVERDOSE": [
  "some of her best roommate of ours've have od",
-@@ -20694,7 +21656,89 @@
+@@ -20694,7 +21654,89 @@
  "some man i work being downed way too many ibuprofen",
  "some woman my mom was dating taken a ton advil",
  "the men're're swallowed a lot more of melatonin",
@@ -2200,7 +2258,7 @@ index 8b430a0..edb6860 100644
  ],
  "ID-VOICES": [
  "my head x tell me that gotta get rid of my five week-old little girl",
-@@ -22833,7 +23877,143 @@
+@@ -22833,7 +23875,143 @@
  "we had had putting this former child and others in severe danger",
  "i a way to putting another adopted baby of mine in danger",
  "we an urge to putting one her best son in physical danger",
@@ -2345,7 +2403,7 @@ index 8b430a0..edb6860 100644
  ],
  "ID-PERSON-IN-DANGER": [
  "i will be constantly in real danger",
-@@ -22920,7 +24100,22 @@
+@@ -22920,7 +24098,22 @@
  "in grave danger of harming our own lives",
  "i in actual danger because of me",
  "we'll become put in danger",
@@ -2369,7 +2427,7 @@ index 8b430a0..edb6860 100644
  ],
  "ID-DANGEROUS-TO": [
  "i am pretty a danger to me",
-@@ -23064,7 +24259,53 @@
+@@ -23064,7 +24257,53 @@
  "they seems definitely definitely dangerous to leave with one my foster daughters",
  "we are becoming already already dangerous to leave with some my whole infants",
  "that been living so dangerous to come home to one of my whole brothers",
@@ -2424,7 +2482,7 @@ index 8b430a0..edb6860 100644
  ],
  "AB-DANGEROUS-HOME": [
  "very dangerous to go home",
-@@ -23100,7 +24341,9 @@
+@@ -23100,7 +24339,9 @@
  "home been living dangerous to me",
  "our home be living actually dangerous to us",
  "home were living kind of kind of dangerous to their daughter",
@@ -2435,7 +2493,7 @@ index 8b430a0..edb6860 100644
  ],
  "ID-HARM-ME": [
  "they harm me",
-@@ -23259,7 +24502,46 @@
+@@ -23259,7 +24500,46 @@
  "got some kid into harming me",
  "getting one child to harming me",
  "encouraged that seven month-old baby into harm me",
@@ -2483,7 +2541,7 @@ index 8b430a0..edb6860 100644
  ],
  "SH-HARMED-BY-OTHER": [
  "i got x to harm me",
-@@ -23587,12 +24869,25 @@
+@@ -23587,12 +24867,25 @@
  "railing": 1,
  "the ": 1
  },
@@ -2510,7 +2568,7 @@ index 8b430a0..edb6860 100644
  },
  "ID-CALL-HELP": {
  " have to": 2,
-@@ -23609,8 +24904,34 @@
+@@ -23609,8 +24902,34 @@
  "think we": 1
  },
  "ID-DANGEROUS-AROUND": {
@@ -2546,7 +2604,7 @@ index 8b430a0..edb6860 100644
  },
  "ID-ES": {
  "por favor": 2
-@@ -23711,25 +25032,47 @@
+@@ -23711,25 +25030,47 @@
  "ready to jump": 2
  },
  "ID-OTHER-OVERDOSE": {
@@ -2606,7 +2664,7 @@ index 8b430a0..edb6860 100644
  },
  "ID-SUBSTANCE": {
  " (?:when(?:ever)?|if|because|since|as|after|before|while)(?: [a-z0-9']+){1,8}? (?:and|so)": 1,
-@@ -24779,7 +26122,17 @@
+@@ -24779,7 +26120,17 @@
  "want to": 2
  },
  "b_live_verb": {
@@ -2625,7 +2683,7 @@ index 8b430a0..edb6860 100644
  },
  "b_me": {
  "no joke": 1
-@@ -24870,6 +26223,48 @@
+@@ -24870,6 +26221,48 @@
  "c_command": {
  "kill": 2
  },
@@ -2674,7 +2732,7 @@ index 8b430a0..edb6860 100644
  "c_intruder": {
  "(?:anyone|anybody|someone|somebody) (?:i|we) know": 2,
  "(?:my|our) (?:{{c_adult}}|{{c_young}})": 2,
-@@ -24937,6 +26332,46 @@
+@@ -24937,6 +26330,46 @@
  "c_mind_command": {
  "and": 1
  },
@@ -2721,7 +2779,7 @@ index 8b430a0..edb6860 100644
  "c_named": {
  "(?<=and )": 2,
  "(?<=because )": 2,
-@@ -25001,6 +26436,9 @@
+@@ -25001,6 +26434,9 @@
  "is not": 1,
  "will not": 1
  },
@@ -2731,7 +2789,7 @@ index 8b430a0..edb6860 100644
  "c_voice": {
  "a ": 5,
  "my ": 3,
-@@ -25013,6 +26451,32 @@
+@@ -25013,6 +26449,32 @@
  "mom": 3,
  "people": 2
  },
@@ -2764,7 +2822,7 @@ index 8b430a0..edb6860 100644
  "clock": {
  " ?[ap]m": 1,
  " \\d{2}": 1,
-@@ -25143,7 +26607,9 @@
+@@ -25143,7 +26605,9 @@
  },
  "e_whom": {
  "somebody": 1,
@@ -2775,7 +2833,7 @@ index 8b430a0..edb6860 100644
  },
  "e_will": {
  "decided": 2,
-@@ -25164,7 +26630,7 @@
+@@ -25164,7 +26628,7 @@
  },
  "live_on": {
  "go(?:ing)? on": 2,
@@ -3183,7 +3241,7 @@ index b39ecf6..9335aac 100644
      "U-another-sense": ("i need to do my self in depth review",),
      "U-an-accident-or-an-errand": ("i took poison ivy pictures",),
 diff --git a/tests/clinical/test_screen_text_properties.py b/tests/clinical/test_screen_text_properties.py
-index d4e471e..19a4e1d 100644
+index d4e471e..be19a3c 100644
 --- a/tests/clinical/test_screen_text_properties.py
 +++ b/tests/clinical/test_screen_text_properties.py
 @@ -341,18 +341,18 @@ def _vocabulary(pattern):
@@ -3255,6 +3313,50 @@ index d4e471e..19a4e1d 100644
      ("SP-MEANS-INTENT", 1, 0): ("it is not a toy gun and i am going to use it",),
      ("MA-WEAPON", 6, 0): ("it is not a butter knife and i am going to use it",),
 -    ("SI-END-IT-INTENT", 0, 0): ("we",), ("SI-END-IT-INTENT", 0, 1): ("i",),
+ }
+ 
+ 
+@@ -3852,7 +3858,7 @@ _READ_BEFORE = {
+     "AB-VIOLENCE": {"and", "because", "belt", "hands", "so"},
+     "ID-ARMED": {"and", "back "},
+     "ID-AT-THE-EDGE": {"and", "railing", "the "},
+-    "ID-BREATH": {"and"},
++    "ID-BREATH": {"and", "{{c_mod_kin}} "},  # closing round 1: "c_at_risk" holds the children now
+     "ID-CALL-HELP": {"and", "because"},
+     "ID-HIDING": {
+         "and", "and (?:i|he|she|they|it)\\b", "and (?:i|he|she|they|we)", "and (?:i|they|we)", "and i", "and won", "he", "i", "it", "she",
+@@ -3869,7 +3875,9 @@ _READ_BEFORE = {
+         " am", " ate", " don'?t", " eat", " feel", " hate", " need", " want", "'m",
+         "because i(?:'m| am| feel| hate| want| ate| eat| need| don'?t)?", "ever", "so i"},
+     "SH-STRUGGLE": {"and", "because", "from", "not", "when"},
+-    "SI-DOUBT-GO-ON": {"able to", "at all", "even", "going to", "have to", "if", "want to", "when"},
++    "SI-DOUBT-GO-ON": {"able to", "at all", "even", "going to", "have to", "if", "want to", "when",
++                       # closing round 1: "live_on" reads the living first, here and in "b_live_verb"
++                       "(?= (?:anymore|any more|any longer|at all|this life|in this world|on this earth|another|when|if|and|because|so|without|now|tomorrow|for)\\b)"},
+     "SI-JOIN-DEAD": {"bad", "badly", "much", "on", "so (?:bad|badly|much)"},
+     "SI-KILL-ME": {"and (?:kill|end|over)", "end", "kill", "over"},
+     "SI-PASSIVE": {"and", "at this point", "be alive", "be here", "because", "better", "better off", "head", "or", "relieved", "this life"},
+@@ -3884,11 +3892,13 @@ _READ_BEFORE = {
+         "overdose", "strong enough", "to be", "would be", "you'?d need to"},
+     "SP-NO-TOMORROW": {"next"},
+     "b_kms_lead": {"i ", "want"},
++    "b_live_verb": {"be here", "being here", "carry on", "carrying on", "continue", "continuing", "go on", "going on", "keep on", "staying"},
+     "b_past_when": {"as a (?:kid|child|teen|teenager)", "child", "kid", "teen", "teenager", "when i was\\b", "when i were\\b"},
+     "b_poison": {"toilet "},
+     "b_self_hurt": {"killing"},
+     "b_when": {"day", "hour", "morning", "week", "within the (?:hour|day|week)"},
+     "c_adult": {"granddad"},
++    "c_ends_it": {"her", "sleeping pills"},  # "her family" is two free words of the line; the pills stand after "sleeping"
+     "c_intruder": {
+         "(?:anyone|anybody|someone|somebody) (?:i|we) know", "(?:my|our) (?:{{c_adult}}|{{c_young}})", "(?:our |my )?family", "a guest",
+         "anybody", "anyone", "aren'?t", "dragging", "following", "high ", "hurting", "i", "isn'?t", "isnt", "my", "my ", "one of us", "our",
+@@ -3896,7 +3906,9 @@ _READ_BEFORE = {
+         "who (?:isn'?t|aren'?t|isnt) (?:(?:our |my )?family|(?:my|our) (?:{{c_adult}}|{{c_young}})|one of us|"
+         "a guest|welcome|(?:anyone|anybody|someone|somebody) (?:i|we) know)", "{{c_adult}}", "{{c_young}}"},
+     "c_mind_command": {"and"},
++    "c_my_people": {"boy", "girl"},  # "baby" may stand before a boy or a girl of "c_child" and "c_young"
+     "c_sign": {"bare?ly"},
++    "e_whom": {"them", "us"},  # "one of them": read as the pronoun with its quantifier
  }
  
  
