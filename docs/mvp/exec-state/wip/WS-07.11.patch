@@ -1,0 +1,959 @@
+diff --git a/docs/mvp/exec-state/reports/WS-07.11-report.md b/docs/mvp/exec-state/reports/WS-07.11-report.md
+new file mode 100644
+index 0000000..cbc0ce9
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-07.11-report.md
+@@ -0,0 +1,79 @@
++# WS-07.11 report: MFA for staff roles and in clinician subject scoping
++
++Status: DONE. Base tree `9feb644e3039e4d0c771145a8b5f8628312de8ad`; the head tree is in `snapshots.log` under `WS-07.11:head`.
++Held patch until the W3 barrier. Land it with or after WS-08.16 and WS-08.17: before them no token has `mfa=true`.
++
++## What changed
++- `src/solace_security/middleware.py`: new `require_mfa_for_roles(*roles)` (403 `MFA_REQUIRED`, marker
++  `__solace_mfa_roles__`, `ValueError` without a role) and `AuthenticatedUser.has_role_with_mfa(*roles)`; `require_roles`
++  carries `__solace_roles__`; the clinician branch of `can_access_subject` needs `mfa is True` (log reason `mfa`, before
++  the lookup). This closes the clinician paths of memory, diagnosis and the user lookup, which all go through it.
++- Erasure of another user by an admin needs MFA: `services/memory_service/src/api.py`, `services/therapy_service/src/api.py`,
++  `services/personality_service/src/api.py`. The refusal keeps its old 403 body.
++- `services/analytics-service/src/api.py`: `_STAFF_MFA = Depends(require_mfa_for_roles(*ANALYTICS_READ_ROLES))` on the
++  eight read routes (R-18-06). The ingest route takes a service token and is unchanged.
++- Diagnosis needed no source change: since WS-16.14 its care routes use `authorize_subject`, and only the user deletes.
++
++## Tests
++- New: `tests/solace_security/test_mvp_344_require_mfa_for_roles.py` (32 cases).
++- New cases: memory `test_mvp_143_session_ownership.py`, therapy and personality `test_gdpr_erasure.py`, analytics
++  `test_mvp_234_staff_only_reads.py`, user-service `test_mvp_120_user_lookup_scoping.py`, diagnosis
++  `test_mvp_091_subject_scope_audit_logs.py`.
++- Set-up only (staff principals with `mfa=True`, every assertion kept): `test_mvp_120_subject_scoping.py`; memory
++  `conftest.py`; therapy `test_mvp_207_phi_free_logs.py`; personality `test_ws18_f1_access_audit.py`; analytics
++  `test_api.py`, `test_mvp_109_*`, `test_mvp_111_*`, `test_mvp_235_*`, `test_mvp_237_*`; diagnosis `test_mvp_258_*`;
++  `tests/realinfra/memory-service/test_mvp_120_clinician_scope_pg.py`,
++  `tests/realinfra/service-auth-authz/test_mvp_120_subject_access_checker.py`.
++
++## RED (before the source change)
++- New file: `ImportError: cannot import name 'require_mfa_for_roles'`. With a stub of the W3 behaviour behind the new
++  names: 18 failed, 14 passed (the 14 guard behaviour that was right).
++- memory 2 failed; therapy 2; personality 1; analytics 32; user-service 1; diagnosis 8 (`assert 200 == 403`).
++
++## GREEN and regression
++| Suite | Result |
++|---|---|
++| the new file | 32 passed |
++| `tests/solace_security` | 5412 passed |
++| `services/memory_service/tests` | 2572 passed |
++| `services/therapy_service/tests` | 2157 passed, 1 xfailed (`test_main.py:85`, an old mark) |
++| `services/personality_service/tests` | 825 passed |
++| `services/analytics-service/tests` | 623 passed |
++| `services/diagnosis_service/tests` | 3821 passed |
++| `services/user-service/tests` | 2258 passed |
++| `tests/realinfra/service-auth-authz` (Docker) | 10 passed |
++| `tests/realinfra/memory-service/test_mvp_120_clinician_scope_pg.py` (Docker) | 5 passed |
++| `tests/contracts` | 137 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| `tests/build/test_mvp_038_lint_gate.py` | 4 passed |
++| `tests/security` | 65 passed |
++
++Mutations on a copy (removed): 21 of 21 killed, among them each analytics route without its guard. Ruff: the new file is
++clean; the edited files have 136 findings, 141 before.
++
++## Still open for staff without MFA until their tasks land
++- **WS-13.16** (notification): `GET /channels` (admin), and under the crisis alerts the list, `POST /{alert_id}/acknowledge` and
++  `POST /{alert_id}/resolve` (`_clinician_id`). The two link routes `/ack/{token}` stay without login by design (D-08).
++- **WS-14.21** (user service): the five routes with `require_roles("admin")`: `GET /users/on-call-clinicians`, the two
++  clinician `PUT` routes, `POST /admin/assignments`, and the read of an erasure request.
++
++## Proposed rulings
++1. Analytics gets the MFA guard as `dependencies=[_STAFF_MFA]` next to `require_roles`, as readiness rules for WS-14.21 - no
++   handler signature changes, and WS-07.9 finds both markers - cost if wrong: eight decorator lines.
++2. A clinician without MFA gets the `SUBJECT_FORBIDDEN` (or session) 403 on another person's data, not `MFA_REQUIRED` - it says
++   nothing about the assignment, and the log has the reason `mfa` - cost if wrong: one more error code in `authorize_subject`.
++3. Nobody needs MFA for their own data, also with a staff role - D-08 protects other people's PHI, and the right to erasure stays
++   open - cost if wrong: one condition in `can_access_subject` and three handlers.
++
++## Hand-offs
++- Closed: 567, 570, 1372.
++- WS-13.16, WS-14.21: import `require_mfa_for_roles` from `solace_security.middleware`; it is not re-exported from the package,
++  like `can_access_subject`. It requires no role by itself: keep `require_roles` next to it.
++- WS-07.9: compare `__solace_roles__` with `__solace_mfa_roles__` over the dependency tree; analytics
++  `test_mvp_344_the_mfa_guard_covers_the_roles_of_the_role_guard` shows how. The four in-handler checks (`has_role_with_mfa`,
++  `can_access_subject`) carry no marker.
++
++## Not verified
++- A running stack and the E2E suites: the controller runs them. By reading, `provision_clinician` in `solace_testing.e2e` enrolls
++  a factor and signs in with it.
++- The rest of `tests/realinfra`, and `tests/integration`.
+diff --git a/services/analytics-service/src/api.py b/services/analytics-service/src/api.py
+index 04bbd9e..b7a272c 100644
+--- a/services/analytics-service/src/api.py
++++ b/services/analytics-service/src/api.py
+@@ -60,6 +60,7 @@ from solace_security.authorization import Role
+ from solace_security.middleware import (
+     AuthenticatedService,
+     AuthenticatedUser,
++    require_mfa_for_roles,
+     require_roles,
+     require_service_permission,
+ )
+@@ -72,6 +73,8 @@ router = APIRouter(prefix="/api/v1/analytics", tags=["analytics"])
+ # The read routes are for staff only (MVP-234). Clinicians and users, on-behalf-of principals
+ # included, get 403. Admins read no PHI here: these are counters (D-18, D-21).
+ ANALYTICS_READ_ROLES = (Role.ADMIN.value, Role.SUPERADMIN.value)
++# They need a second factor too (D-08, R-18-06), on every read route.
++_STAFF_MFA = Depends(require_mfa_for_roles(*ANALYTICS_READ_ROLES))
+ 
+ 
+ _analytics_aggregator: AnalyticsAggregator | None = None
+@@ -352,7 +355,7 @@ class IngestEventResponse(BaseModel):
+     message: str
+ 
+ 
+-@router.get("/dashboard", response_model=DashboardResponse)
++@router.get("/dashboard", response_model=DashboardResponse, dependencies=[_STAFF_MFA])
+ async def get_dashboard(
+     current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
+     aggregator: AnalyticsAggregator = Depends(get_aggregator),
+@@ -377,7 +380,7 @@ async def get_dashboard(
+     )
+ 
+ 
+-@router.post("/metrics/query", response_model=MetricsListResponse)
++@router.post("/metrics/query", response_model=MetricsListResponse, dependencies=[_STAFF_MFA])
+ async def query_metrics(
+     request: MetricQueryRequest,
+     current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
+@@ -437,7 +440,7 @@ async def query_metrics(
+     )
+ 
+ 
+-@router.get("/metrics/names", response_model=list[str])
++@router.get("/metrics/names", response_model=list[str], dependencies=[_STAFF_MFA])
+ async def list_metric_names(
+     current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
+     aggregator: AnalyticsAggregator = Depends(get_aggregator),
+@@ -447,7 +450,7 @@ async def list_metric_names(
+     return await aggregator.store.get_metric_names()
+ 
+ 
+-@router.get("/reports/types", response_model=ReportTypesResponse)
++@router.get("/reports/types", response_model=ReportTypesResponse, dependencies=[_STAFF_MFA])
+ async def list_report_types(
+     current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
+     report_service: ReportService = Depends(get_report_service),
+@@ -457,7 +460,7 @@ async def list_report_types(
+     return ReportTypesResponse(available_types=[t.value for t in types])
+ 
+ 
+-@router.post("/reports/generate", response_model=ReportResponse)
++@router.post("/reports/generate", response_model=ReportResponse, dependencies=[_STAFF_MFA])
+ async def generate_report(
+     report_type: str = Query(description="Type of report to generate"),
+     start_time: datetime | None = Query(default=None, description="Start time (UTC)"),
+@@ -502,7 +505,7 @@ async def generate_report(
+     )
+ 
+ 
+-@router.get("/reports/{report_type}", response_model=ReportResponse)
++@router.get("/reports/{report_type}", response_model=ReportResponse, dependencies=[_STAFF_MFA])
+ async def get_report(
+     report_type: str,
+     period: Literal["hourly", "daily", "weekly", "monthly"] = Query(default="daily"),
+@@ -588,7 +591,7 @@ async def ingest_event(
+         )
+ 
+ 
+-@router.get("/consumer/stats", response_model=ConsumerStatsResponse)
++@router.get("/consumer/stats", response_model=ConsumerStatsResponse, dependencies=[_STAFF_MFA])
+ async def get_consumer_stats(
+     current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
+     consumer: AnalyticsConsumer = Depends(get_consumer),
+@@ -598,7 +601,7 @@ async def get_consumer_stats(
+     return ConsumerStatsResponse(**stats)
+ 
+ 
+-@router.get("/stats", response_model=ServiceStatsResponse)
++@router.get("/stats", response_model=ServiceStatsResponse, dependencies=[_STAFF_MFA])
+ async def get_service_stats(
+     current_user: AuthenticatedUser = Depends(require_roles(*ANALYTICS_READ_ROLES)),
+     aggregator: AnalyticsAggregator = Depends(get_aggregator),
+diff --git a/services/analytics-service/tests/test_api.py b/services/analytics-service/tests/test_api.py
+index 643d45e..36acdc8 100644
+--- a/services/analytics-service/tests/test_api.py
++++ b/services/analytics-service/tests/test_api.py
+@@ -39,6 +39,7 @@ def app(analytics_aggregator, report_service, analytics_consumer):
+         user_id="test-user",
+         token_type=TokenType.ACCESS,
+         roles=["user", "admin"],
++        mfa=True,
+         permissions=["analytics:read", "analytics:write"],
+     )
+     app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(
+diff --git a/services/analytics-service/tests/test_mvp_109_no_payload_logging.py b/services/analytics-service/tests/test_mvp_109_no_payload_logging.py
+index 5c08639..009bcc3 100644
+--- a/services/analytics-service/tests/test_mvp_109_no_payload_logging.py
++++ b/services/analytics-service/tests/test_mvp_109_no_payload_logging.py
+@@ -193,7 +193,7 @@ def _client(aggregator, report_service, consumer) -> TestClient:
+     app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(
+         service_name="synthetic-service", permissions=["service:write:analytics"])
+     app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+-        user_id=str(uuid4()), token_type="access", roles=["admin"], permissions=[])
++        user_id=str(uuid4()), token_type="access", roles=["admin"], mfa=True, permissions=[])
+     return TestClient(app)
+ 
+ 
+diff --git a/services/analytics-service/tests/test_mvp_111_retention_and_coverage.py b/services/analytics-service/tests/test_mvp_111_retention_and_coverage.py
+index c102d11..e26c46d 100644
+--- a/services/analytics-service/tests/test_mvp_111_retention_and_coverage.py
++++ b/services/analytics-service/tests/test_mvp_111_retention_and_coverage.py
+@@ -57,7 +57,7 @@ def _client(aggregator, report_service, consumer) -> TestClient:
+     app.include_router(router)
+     set_dependencies(aggregator, report_service, consumer)
+     app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+-        user_id=str(uuid4()), token_type=TokenType.ACCESS, roles=["admin"])
++        user_id=str(uuid4()), token_type=TokenType.ACCESS, roles=["admin"], mfa=True)
+     return TestClient(app, raise_server_exceptions=False)
+ 
+ 
+diff --git a/services/analytics-service/tests/test_mvp_234_staff_only_reads.py b/services/analytics-service/tests/test_mvp_234_staff_only_reads.py
+index fd3d5d3..ad3a1c2 100644
+--- a/services/analytics-service/tests/test_mvp_234_staff_only_reads.py
++++ b/services/analytics-service/tests/test_mvp_234_staff_only_reads.py
+@@ -44,8 +44,8 @@ def _app(aggregator, reports, consumer, **principal) -> FastAPI:
+     return app
+ 
+ 
+-def _client(roles, aggregator, reports, consumer) -> TestClient:
+-    return TestClient(_app(aggregator, reports, consumer, token_type=TokenType.ACCESS, roles=roles))
++def _client(roles, aggregator, reports, consumer, mfa=True) -> TestClient:
++    return TestClient(_app(aggregator, reports, consumer, token_type=TokenType.ACCESS, roles=roles, mfa=mfa))
+ 
+ 
+ @pytest.mark.parametrize("method,path,body", READS)
+@@ -84,5 +84,28 @@ def test_mvp_234_every_route_but_ingest_refuses_a_user_before_anything_else(meth
+ 
+ 
+ def test_mvp_234_staff_reach_the_503_of_an_uninitialised_service() -> None:
+-    client = TestClient(_app(None, None, None, token_type=TokenType.ACCESS, roles=["admin"]))
++    client = TestClient(_app(None, None, None, token_type=TokenType.ACCESS, roles=["admin"], mfa=True))
+     assert client.get("/api/v1/analytics/dashboard").status_code == 503
++
++
++@pytest.mark.parametrize("roles", [["admin"], ["superadmin"], ["user", "admin"]], ids="+".join)
++@pytest.mark.parametrize("method,path", EVERY_OTHER_ROUTE)
++def test_mvp_344_staff_without_mfa_are_refused_on_every_route_but_ingest(method, path, roles) -> None:
++    """Taken from the router, so a new route cannot be missed (R-18-06). No services are set: the check runs first."""
++    client = TestClient(_app(None, None, None, token_type=TokenType.ACCESS, roles=roles, mfa=False))
++    response = client.request(method, path)
++    assert response.status_code == 403
++    assert response.json()["detail"]["code"] == "MFA_REQUIRED"
++
++
++@pytest.mark.parametrize("route", [r for r in router.routes if isinstance(r, APIRoute) and r.path != INGEST],
++                         ids=lambda r: r.path)
++def test_mvp_344_the_mfa_guard_covers_the_roles_of_the_role_guard(route) -> None:
++    calls, open_ = [], list(route.dependant.dependencies)
++    while open_:
++        dependant = open_.pop()
++        calls.append(dependant.call)
++        open_ += dependant.dependencies
++    asked, covered = ({role for call in calls for role in getattr(call, marker, ())}
++                      for marker in ("__solace_roles__", "__solace_mfa_roles__"))
++    assert asked == {"admin", "superadmin"} and asked <= covered
+diff --git a/services/analytics-service/tests/test_mvp_235_ingest_payload.py b/services/analytics-service/tests/test_mvp_235_ingest_payload.py
+index 76dfd21..395495d 100644
+--- a/services/analytics-service/tests/test_mvp_235_ingest_payload.py
++++ b/services/analytics-service/tests/test_mvp_235_ingest_payload.py
+@@ -222,7 +222,7 @@ def test_mvp_235_unusable_label_reaches_neither_store_nor_log(
+ ) -> None:
+     app = _app(analytics_aggregator, report_service, analytics_consumer, GRANT)
+     app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+-        user_id=str(uuid4()), token_type="access", roles=["admin"], permissions=[])
++        user_id=str(uuid4()), token_type="access", roles=["admin"], mfa=True, permissions=[])
+     client = TestClient(app, raise_server_exceptions=False)
+     headers = {"content-type": "application/json"}
+ 
+diff --git a/services/analytics-service/tests/test_mvp_237_event_time.py b/services/analytics-service/tests/test_mvp_237_event_time.py
+index 747d7cd..ba5f885 100644
+--- a/services/analytics-service/tests/test_mvp_237_event_time.py
++++ b/services/analytics-service/tests/test_mvp_237_event_time.py
+@@ -45,7 +45,7 @@ def _client(analytics_aggregator, report_service, analytics_consumer) -> TestCli
+     app.include_router(router)
+     set_dependencies(analytics_aggregator, report_service, analytics_consumer)
+     app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+-        user_id=str(uuid4()), token_type=TokenType.ACCESS, roles=["admin"])
++        user_id=str(uuid4()), token_type=TokenType.ACCESS, roles=["admin"], mfa=True)
+     return TestClient(app, raise_server_exceptions=False)
+ 
+ 
+diff --git a/services/diagnosis_service/tests/test_mvp_091_subject_scope_audit_logs.py b/services/diagnosis_service/tests/test_mvp_091_subject_scope_audit_logs.py
+index 345369e..7f7b40e 100644
+--- a/services/diagnosis_service/tests/test_mvp_091_subject_scope_audit_logs.py
++++ b/services/diagnosis_service/tests/test_mvp_091_subject_scope_audit_logs.py
+@@ -108,8 +108,9 @@ def trail(monkeypatch) -> _Trail:
+ 
+ 
+ def _user(user_id: UUID = UID, *roles: str, **fields) -> AuthenticatedUser:
++    """Staff signed in with a second factor (D-08) unless ``mfa`` says otherwise; a caller without ``roles`` did not."""
+     return AuthenticatedUser(user_id=str(user_id), roles=list(roles) or ["user"],
+-                             **{"token_type": TokenType.ACCESS, **fields})
++                             **{"token_type": TokenType.ACCESS, "mfa": bool(roles), **fields})
+ 
+ 
+ async def _service(**parts) -> DiagnosisService:
+@@ -245,6 +246,19 @@ async def test_mvp_120_the_clinician_of_a_patient_reaches_their_data_as_the_pati
+         assert response.json()["challenges"]
+ 
+ 
++@each_care_route
++async def test_mvp_344_the_clinician_of_a_patient_needs_mfa(assignments, trail, route) -> None:
++    checker, svc = assignments(assigned=True, acknowledged=True), await _service()
++    session = await _session(svc)
++    before = _trace(svc)
++    response = await _ask(svc, route, _user(OTHER, "clinician", mfa=False), session)
++    assert response.status_code == 403
++    assert response.json()["detail"]["code"] == (MISMATCH if route in SESSION_ROUTES else SUBJECT_FORBIDDEN)
++    assert _trace(svc) == before and HYPOTHESIS not in response.text and checker.asked == 0
++    [(_event, row)] = trail.rows
++    assert (row["outcome"], row["subject_user_id"]) == (AuditOutcome.DENIED, str(UID))
++
++
+ @each_care_route
+ async def test_mvp_120_a_lookup_that_fails_lets_nobody_in(assignments, trail, route) -> None:
+     assignments(fails=True)
+diff --git a/services/diagnosis_service/tests/test_mvp_258_session_ownership_and_cas.py b/services/diagnosis_service/tests/test_mvp_258_session_ownership_and_cas.py
+index 570f579..9af44b9 100644
+--- a/services/diagnosis_service/tests/test_mvp_258_session_ownership_and_cas.py
++++ b/services/diagnosis_service/tests/test_mvp_258_session_ownership_and_cas.py
+@@ -251,7 +251,7 @@ async def _call(svc, caller, method: str, path: str, role: str = "user", **reque
+     app = create_application()
+     app.state.diagnosis_service = svc
+     app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+-        user_id=str(caller), token_type=TokenType.ACCESS, roles=[role])
++        user_id=str(caller), token_type=TokenType.ACCESS, roles=[role], mfa=role != "user")
+     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+         return await client.request(method, f"/api/v1/diagnosis/{path}", **request)
+ 
+diff --git a/services/memory_service/src/api.py b/services/memory_service/src/api.py
+index edba7f3..8c1ee06 100644
+--- a/services/memory_service/src/api.py
++++ b/services/memory_service/src/api.py
+@@ -96,13 +96,13 @@ async def _authorize(current_user: AuthenticatedUser, subject_user_id: UUID) ->
+ 
+ 
+ def _authorize_deletion(current_user: AuthenticatedUser, subject_user_id: UUID) -> None:
+-    """403 unless the caller is the subject or an admin; then the subject is the RLS user.
++    """403 unless the caller is the subject or an admin with MFA (D-08); then the subject is the RLS user.
+ 
+     An assigned clinician passes ``can_access_subject`` for every verb, so it does not decide here.
+     """
+     subject = str(subject_user_id)
+     _requested_subject.set(subject)
+-    if subject != str(current_user.user_id) and not current_user.has_role(Role.ADMIN.value):
++    if subject != str(current_user.user_id) and not current_user.has_role_with_mfa(Role.ADMIN.value):
+         raise _forbidden()
+     set_subject_context(subject)
+ 
+diff --git a/services/memory_service/tests/conftest.py b/services/memory_service/tests/conftest.py
+index 3515a90..6d11af0 100644
+--- a/services/memory_service/tests/conftest.py
++++ b/services/memory_service/tests/conftest.py
+@@ -130,14 +130,17 @@ def memory_service_inmem() -> MemoryService:
+ 
+ @pytest.fixture
+ def memory_api(memory_service_inmem: MemoryService) -> Callable[..., TestClient]:
+-    """``memory_api(user_id, roles=None)``: a client whose requests come from that user."""
++    """``memory_api(user_id, roles=None, mfa=True)``: a client whose requests come from that user.
+ 
+-    def _client(user_id: str, roles: list[str] | None = None) -> TestClient:
++    ``mfa`` says whether staff signed in with a second factor (D-08); a caller without ``roles`` never did.
++    """
++
++    def _client(user_id: str, roles: list[str] | None = None, mfa: bool = True) -> TestClient:
+         app = FastAPI()
+         app.include_router(router, prefix="/api/v1/memory")
+         app.state.memory_service = memory_service_inmem
+         app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+-            user_id=user_id, token_type=TokenType.ACCESS, roles=roles or ["user"]
++            user_id=user_id, token_type=TokenType.ACCESS, roles=roles or ["user"], mfa=bool(roles) and mfa
+         )
+         return TestClient(app)
+ 
+diff --git a/services/memory_service/tests/test_mvp_143_session_ownership.py b/services/memory_service/tests/test_mvp_143_session_ownership.py
+index 80f54ba..47510ee 100644
+--- a/services/memory_service/tests/test_mvp_143_session_ownership.py
++++ b/services/memory_service/tests/test_mvp_143_session_ownership.py
+@@ -5,6 +5,7 @@ from decimal import Decimal
+ from unittest.mock import MagicMock
+ from uuid import UUID, uuid4
+ 
++import jwt
+ import pytest
+ from fastapi import FastAPI
+ from fastapi.testclient import TestClient
+@@ -179,10 +180,12 @@ def token_client(memory_service_inmem, monkeypatch) -> TestClient:
+     return TestClient(app)
+ 
+ 
+-def _user_headers(user_id: str, *roles: str) -> dict[str, str]:
++def _user_headers(user_id: str, *roles: str, mfa: bool = True) -> dict[str, str]:
++    """``mfa`` says whether staff signed in with a second factor (D-08); a caller without ``roles`` never did."""
+     manager = JWTManager(AuthSettings(secret_key=SECRET), token_blacklist=InMemoryTokenBlacklist())
+     token = manager.create_access_token(user_id, roles=list(roles) or ["user"])
+-    return {"Authorization": f"Bearer {token}"}
++    claims = {**jwt.decode(token, options={"verify_signature": False}), "mfa": bool(roles) and mfa}
++    return {"Authorization": f"Bearer {jwt.encode(claims, SECRET, algorithm='HS256')}"}
+ 
+ 
+ def _obo_headers(user_id: str) -> dict[str, str]:
+@@ -522,6 +525,33 @@ def test_mvp_120_an_assignment_never_allows_a_deletion(
+     assert seen == ([patient] if status == 204 else [])
+ 
+ 
++def test_mvp_344_an_admin_without_mfa_deletes_nobody_elses_memory(
++    token_client, memory_service_inmem, roster, monkeypatch
++) -> None:
++    admin, patient = str(uuid4()), str(uuid4())
++    seen = _seen_by_the_service(memory_service_inmem, monkeypatch, "delete_user_data")
++    headers = _user_headers(admin, "admin", mfa=False)
++    refused = token_client.delete(f"{BASE}/user/{patient}", headers=headers)
++    assert (refused.status_code, refused.json()) == (403, {"detail": "Cannot access another user's memory"})
++    assert seen == []
++    # Their own memory needs no second factor
++    assert token_client.delete(f"{BASE}/user/{admin}", headers=headers).status_code == 204
++    assert seen == [admin]
++
++
++def test_mvp_344_an_assigned_clinician_without_mfa_reaches_no_patient(
++    token_client, memory_service_inmem, roster, monkeypatch
++) -> None:
++    clinician, patient = str(uuid4()), str(uuid4())
++    roster.assigned.add((clinician, patient))
++    seen = _seen_by_the_service(memory_service_inmem, monkeypatch, "assemble_context")
++    for mfa, status in ((False, 403), (True, 200)):
++        response = token_client.post(f"{BASE}/context", json={"user_id": patient},
++                                     headers=_user_headers(clinician, "clinician", mfa=mfa))
++        assert response.status_code == status, response.text
++    assert seen == [patient]
++
++
+ def test_mvp_120_users_delete_their_own_memory_without_the_roster(token_client, roster) -> None:
+     roster.down = True
+     user_id = str(uuid4())
+diff --git a/services/personality_service/src/api.py b/services/personality_service/src/api.py
+index 005c55b..818f52d 100644
+--- a/services/personality_service/src/api.py
++++ b/services/personality_service/src/api.py
+@@ -341,8 +341,8 @@ async def delete_user_data(
+     current_user: AuthenticatedUser = Depends(get_current_user),
+ ) -> Response:
+     """Delete all personality data for a user (GDPR compliance, REV-17)."""
+-    # Only allow self-deletion or admin deletion (mirrors memory/diagnosis services).
+-    if str(user_id) != str(current_user.user_id) and Role.ADMIN not in current_user.roles:
++    # Only allow self-deletion or deletion by an admin with MFA (D-08; mirrors the memory service).
++    if str(user_id) != str(current_user.user_id) and not current_user.has_role_with_mfa(Role.ADMIN.value):
+         raise HTTPException(
+             status_code=status.HTTP_403_FORBIDDEN,
+             detail="Cannot delete other user's data without admin role",
+diff --git a/services/personality_service/tests/test_gdpr_erasure.py b/services/personality_service/tests/test_gdpr_erasure.py
+index 165be10..dca1d44 100644
+--- a/services/personality_service/tests/test_gdpr_erasure.py
++++ b/services/personality_service/tests/test_gdpr_erasure.py
+@@ -50,12 +50,12 @@ def _make_orchestrator(repository) -> PersonalityOrchestrator:
+     )
+ 
+ 
+-def _build_app(orchestrator, *, user_id: str, roles=None):
++def _build_app(orchestrator, *, user_id: str, roles=None, mfa=False):
+     app = FastAPI()
+     app.include_router(router, prefix="/api/v1/personality")
+     app.state.personality_orchestrator = orchestrator
+     app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+-        user_id=user_id, token_type=TokenType.ACCESS, roles=roles or ["user"],
++        user_id=user_id, token_type=TokenType.ACCESS, roles=roles or ["user"], mfa=mfa,
+     )
+     return app
+ 
+@@ -119,13 +119,27 @@ class TestDeleteUserEndpoint:
+         asyncio.run(repo.save_profile(EntityProfile(user_id=target)))
+ 
+         orchestrator = _make_orchestrator(repo)
+-        app = _build_app(orchestrator, user_id=OTHER_USER_ID, roles=["admin"])
++        app = _build_app(orchestrator, user_id=OTHER_USER_ID, roles=["admin"], mfa=True)
+         client = TestClient(app)
+         resp = client.delete(f"/api/v1/personality/user/{TEST_USER_ID}")
+ 
+         assert resp.status_code == 204
+         assert asyncio.run(repo.get_profile_by_user(target)) is None
+ 
++    def test_mvp_344_an_admin_without_mfa_deletes_nobody_elses_data(self) -> None:
++        repo = InMemoryPersonalityRepository()
++        target, admin = UUID(TEST_USER_ID), UUID(OTHER_USER_ID)
++        for uid in (target, admin):
++            asyncio.run(repo.save_profile(EntityProfile(user_id=uid)))
++
++        app = _build_app(_make_orchestrator(repo), user_id=OTHER_USER_ID, roles=["admin"], mfa=False)
++        client = TestClient(app)
++        assert client.delete(f"/api/v1/personality/user/{TEST_USER_ID}").status_code == 403
++        assert asyncio.run(repo.get_profile_by_user(target)) is not None
++        # Their own data needs no second factor.
++        assert client.delete(f"/api/v1/personality/user/{OTHER_USER_ID}").status_code == 204
++        assert asyncio.run(repo.get_profile_by_user(admin)) is None
++
+ 
+ # --------------------------------------------------------------------------- #
+ # (c) fail-loud on repo error
+diff --git a/services/personality_service/tests/test_ws18_f1_access_audit.py b/services/personality_service/tests/test_ws18_f1_access_audit.py
+index 0964023..9b17d44 100644
+--- a/services/personality_service/tests/test_ws18_f1_access_audit.py
++++ b/services/personality_service/tests/test_ws18_f1_access_audit.py
+@@ -220,7 +220,7 @@ def test_the_spelling_of_an_id_does_not_take_the_person_out_of_a_refusal(recorde
+ @pytest.mark.parametrize("spelling", SPELLINGS)
+ def test_an_admin_deletion_names_the_target_in_every_spelling(recorded: list, spelling) -> None:
+     route, orchestrator = ("DELETE", "/user/{user_id}"), _orchestrator()
+-    assert _call(_app(orchestrator, user=_user(CALLER, roles=["admin"])), route, spelling).status_code == 204
++    assert _call(_app(orchestrator, user=_user(CALLER, roles=["admin"], mfa=True)), route, spelling).status_code == 204
+     [target] = orchestrator.delete_user_data.await_args.args
+     _assert_row(recorded, route, actor=("user", CALLER), subject=str(target),
+                 outcome=AuditOutcome.SUCCESS, status_code=204)
+@@ -310,7 +310,7 @@ def test_a_service_acting_for_a_user_on_a_user_route_is_the_actor(recorded: list
+ 
+ def test_an_admin_deletion_names_the_target(recorded: list) -> None:
+     route = ("DELETE", "/user/{user_id}")
+-    assert _call(_app(user=_user(CALLER, roles=["admin"])), route).status_code == 204
++    assert _call(_app(user=_user(CALLER, roles=["admin"], mfa=True)), route).status_code == 204
+     _assert_row(recorded, route, actor=("user", CALLER), subject=PATIENT,
+                 outcome=AuditOutcome.SUCCESS, status_code=204)
+ 
+diff --git a/services/therapy_service/src/api.py b/services/therapy_service/src/api.py
+index cb0967d..bfec148 100644
+--- a/services/therapy_service/src/api.py
++++ b/services/therapy_service/src/api.py
+@@ -681,9 +681,9 @@ async def erase_user_data(
+     store fails, a partial erasure is reported as 409 (never as success).
+     """
+     logger.info("user_data_erasure_requested", user_id=str(user_id))
+-    # Enforce ownership: a user may erase only their own data, unless admin.
+-    if str(user_id) != current_user.user_id and not current_user.has_any_role(
+-        ["admin", "superadmin"]
++    # Enforce ownership: a user may erase only their own data, unless admin with MFA (D-08).
++    if str(user_id) != current_user.user_id and not current_user.has_role_with_mfa(
++        "admin", "superadmin"
+     ):
+         raise HTTPException(
+             status_code=status.HTTP_403_FORBIDDEN,
+diff --git a/services/therapy_service/tests/test_gdpr_erasure.py b/services/therapy_service/tests/test_gdpr_erasure.py
+index 9f753c6..bbef2bf 100644
+--- a/services/therapy_service/tests/test_gdpr_erasure.py
++++ b/services/therapy_service/tests/test_gdpr_erasure.py
+@@ -331,8 +331,8 @@ class _FakeOrchestrator:
+         return self._report
+ 
+ 
+-def _user(user_id, roles=()) -> AuthenticatedUser:
+-    return AuthenticatedUser(user_id=str(user_id), token_type=TokenType.ACCESS, roles=list(roles))
++def _user(user_id, roles=(), mfa=False) -> AuthenticatedUser:
++    return AuthenticatedUser(user_id=str(user_id), token_type=TokenType.ACCESS, roles=list(roles), mfa=mfa)
+ 
+ 
+ def _client(orchestrator, user) -> TestClient:
+@@ -378,7 +378,7 @@ def test_endpoint_admin_can_erase_other_user() -> None:
+     user_id = uuid4()
+     report = ErasureReport(user_id=str(user_id), deleted={"therapy_redis": 1}, complete=True)
+     orch = _FakeOrchestrator(report=report)
+-    client = _client(orch, _user(uuid4(), roles=["admin"]))
++    client = _client(orch, _user(uuid4(), roles=["admin"], mfa=True))
+ 
+     resp = client.delete(f"/api/v1/therapy/users/{user_id}")
+ 
+@@ -386,6 +386,21 @@ def test_endpoint_admin_can_erase_other_user() -> None:
+     assert orch.called_with == user_id
+ 
+ 
++@pytest.mark.parametrize("role", ["admin", "superadmin"])
++def test_mvp_344_an_admin_without_mfa_erases_nobody_else(role) -> None:
++    user_id, admin = uuid4(), uuid4()
++    orch = _FakeOrchestrator(report=ErasureReport(user_id=str(user_id), complete=True))
++    client = _client(orch, _user(admin, roles=[role], mfa=False))
++
++    resp = client.delete(f"/api/v1/therapy/users/{user_id}")
++
++    assert resp.status_code == 403
++    assert orch.called_with is None
++    # Their own data needs no second factor.
++    assert client.delete(f"/api/v1/therapy/users/{admin}").status_code == 200
++    assert orch.called_with == admin
++
++
+ def test_endpoint_reports_partial_erasure_as_conflict() -> None:
+     user_id = uuid4()
+     partial = ErasureReport(
+diff --git a/services/therapy_service/tests/test_mvp_207_phi_free_logs.py b/services/therapy_service/tests/test_mvp_207_phi_free_logs.py
+index 65fb071..31821ec 100644
+--- a/services/therapy_service/tests/test_mvp_207_phi_free_logs.py
++++ b/services/therapy_service/tests/test_mvp_207_phi_free_logs.py
+@@ -290,7 +290,7 @@ async def test_mvp_091_routes_of_a_user_write_audit_rows(trail, route) -> None:
+ 
+ 
+ async def test_mvp_091_an_erasure_by_an_admin_names_the_erased_user(trail) -> None:
+-    admin = _user(OTHER, roles=["admin"])
++    admin = _user(OTHER, roles=["admin"], mfa=True)
+     assert (await _call_user_route(_Erases(), "erase", UID, principal=admin)).status_code == 200
+     assert trail.rows == [_row("erase", 200, AuditOutcome.SUCCESS, subject=UID, actor=OTHER)]
+ 
+diff --git a/services/user-service/tests/test_mvp_120_user_lookup_scoping.py b/services/user-service/tests/test_mvp_120_user_lookup_scoping.py
+index 122c87f..9ef22a1 100644
+--- a/services/user-service/tests/test_mvp_120_user_lookup_scoping.py
++++ b/services/user-service/tests/test_mvp_120_user_lookup_scoping.py
+@@ -22,9 +22,10 @@ from src.infrastructure.jwt_service import JWTConfig, JWTService
+ SECRET = "test-secret-key-32-bytes-long!!!"
+ 
+ 
+-def _token(sub, role: str) -> dict[str, str]:
+-    """An access token as this service issues it at login."""
+-    pair = JWTService(JWTConfig(secret_key=SECRET)).generate_token_pair(sub, "caller@test.invalid", role)
++def _token(sub, role: str, *, mfa: bool | None = None) -> dict[str, str]:
++    """An access token as this service issues it at login: staff have the second factor unless ``mfa`` is False (D-08)."""
++    pair = JWTService(JWTConfig(secret_key=SECRET)).generate_token_pair(
++        sub, "caller@test.invalid", role, mfa=role != "user" if mfa is None else mfa)
+     return {"Authorization": f"Bearer {pair.access_token}"}
+ 
+ 
+@@ -94,6 +95,14 @@ def test_mvp_120_user_lookup_is_subject_scoped(world, who, role, status) -> None
+         assert world.reads == [(str(world.patient.user_id), str(world.patient.user_id))]  # read as the data owner
+ 
+ 
++def test_mvp_344_an_assigned_clinician_without_mfa_cannot_read_the_patient(world) -> None:
++    refused = _get(world, world.patient.user_id, _token(world.assigned, "clinician", mfa=False))
++    assert (refused.status_code, refused.json()["detail"]["code"]) == (403, "SUBJECT_FORBIDDEN")
++    assert world.reads == []
++    own = _get(world, world.patient.user_id, _token(world.patient.user_id, "clinician", mfa=False))
++    assert own.status_code == 200  # their own profile needs no second factor
++
++
+ @pytest.mark.parametrize(("hours_ago", "status"), [(71, 200), (72, 200), (73, 403)])
+ def test_mvp_120_an_acknowledged_crisis_episode_gives_access_for_72_hours(world, hours_ago, status) -> None:
+     world.checker.acknowledged[(str(world.stranger), str(world.patient.user_id))] = hours_ago
+diff --git a/src/solace_security/middleware.py b/src/solace_security/middleware.py
+index 3c94393..14459d9 100644
+--- a/src/solace_security/middleware.py
++++ b/src/solace_security/middleware.py
+@@ -20,7 +20,7 @@ Usage:
+ from __future__ import annotations
+ 
+ import os
+-from collections.abc import Callable, Iterator
++from collections.abc import Awaitable, Callable, Iterator
+ from contextvars import Token
+ from functools import lru_cache
+ from typing import Any, NoReturn
+@@ -118,6 +118,10 @@ class AuthenticatedUser(BaseModel):
+         """Check if user has any of the specified roles."""
+         return bool(set(self.roles) & set(roles))
+ 
++    def has_role_with_mfa(self, *roles: str) -> bool:
++        """Check if user has any of the specified roles and signed in with a second factor (D-08)."""
++        return self.mfa is True and self.has_any_role(list(roles))
++
+     def has_all_permissions(self, permissions: list[str]) -> bool:
+         """Check if user has all specified permissions (direct or via role)."""
+         return set(permissions).issubset(self._get_resolved_permissions())
+@@ -517,7 +521,8 @@ def require_roles(*roles: str) -> Callable:
+         *roles: Role names that the user must have (at least one)
+ 
+     Returns:
+-        FastAPI dependency function
++        FastAPI dependency function. It carries ``__solace_roles__``, so that a check of the routes
++        can find a staff route without ``require_mfa_for_roles``.
+ 
+     Example:
+         @router.delete("/users/{user_id}")
+@@ -543,9 +548,50 @@ def require_roles(*roles: str) -> Callable:
+             )
+         return user
+ 
++    _check_roles.__solace_roles__ = roles  # type: ignore[attr-defined]
+     return _check_roles
+ 
+ 
++def require_mfa_for_roles(*roles: str) -> Callable[..., Awaitable[AuthenticatedUser]]:
++    """
++    Create a dependency that refuses a user with any of the roles who has no second factor (D-08).
++
++    It requires no role: a principal that holds none of ``roles`` passes, an on-behalf-of one
++    included. Take it next to ``require_roles``. It carries ``__solace_mfa_roles__``.
++
++    Args:
++        *roles: Role names that need ``mfa=true`` in the token (at least one)
++
++    Returns:
++        FastAPI dependency function; it raises 403 with code ``MFA_REQUIRED``
++
++    Raises:
++        ValueError: no role was named; a guard that checks nothing is refused.
++
++    Example:
++        @router.get("/admin/roster", dependencies=[Depends(require_mfa_for_roles("admin"))])
++        async def roster(admin: AuthenticatedUser = Depends(require_roles("admin"))):
++            ...
++    """
++    if not roles:
++        raise ValueError("require_mfa_for_roles needs at least one role")
++
++    async def _check_mfa(
++        user: AuthenticatedUser = Depends(get_current_user),
++    ) -> AuthenticatedUser:
++        if user.has_any_role(list(roles)) and not user.has_role_with_mfa(*roles):
++            logger.warning("mfa_required", user_id=user.user_id, mfa_roles=roles)
++            raise HTTPException(
++                status_code=status.HTTP_403_FORBIDDEN,
++                detail={"code": "MFA_REQUIRED",
++                        "message": "Multi-factor authentication is required for this account"},
++            )
++        return user
++
++    _check_mfa.__solace_mfa_roles__ = roles  # type: ignore[attr-defined]
++    return _check_mfa
++
++
+ def require_permissions(*permissions: str) -> Callable:
+     """
+     Create a dependency that requires the user to have specific permissions.
+@@ -650,9 +696,9 @@ async def can_access_subject(
+     """Whether ``principal`` may reach the PHI of ``subject_user_id`` (IF-04, D-21).
+ 
+     True for the user themself, also through an on-behalf-of token, without a lookup. True for a
+-    clinician with their own access token when the user is assigned to them, or when they acknowledged a
+-    crisis episode of that user in the last ``CLINICIAN_ACK_ACCESS_HOURS``. False for every other role,
+-    admins included, and when either id is not a UUID. ``checker`` defaults to
++    clinician with their own access token and a second factor (D-08) when the user is assigned to them,
++    or when they acknowledged a crisis episode of that user in the last ``CLINICIAN_ACK_ACCESS_HOURS``.
++    False for every other role, admins included, and when either id is not a UUID. ``checker`` defaults to
+     ``PostgresSubjectAccessChecker()``; a failed lookup raises and is never an answer.
+ 
+     The answer does not depend on the verb: an assigned clinician passes for every one. A route that
+@@ -671,6 +717,8 @@ async def can_access_subject(
+         or principal.via_service is not None
+     ):
+         reason = "role"
++    elif principal.mfa is not True:
++        reason = "mfa"
+     else:
+         if checker is None:
+             checker = PostgresSubjectAccessChecker()
+diff --git a/tests/realinfra/memory-service/test_mvp_120_clinician_scope_pg.py b/tests/realinfra/memory-service/test_mvp_120_clinician_scope_pg.py
+index a3d4c2f..a28e8a4 100644
+--- a/tests/realinfra/memory-service/test_mvp_120_clinician_scope_pg.py
++++ b/tests/realinfra/memory-service/test_mvp_120_clinician_scope_pg.py
+@@ -11,6 +11,7 @@ from types import SimpleNamespace
+ from uuid import UUID, uuid4
+ 
+ import httpx
++import jwt
+ import pytest
+ import pytest_asyncio
+ from fastapi import FastAPI
+@@ -43,7 +44,9 @@ def service(cpm_default, phi_codec):
+ 
+ @pytest_asyncio.fixture(loop_scope="session")
+ async def call(service, monkeypatch) -> AsyncIterator[Call]:
+-    """``await call(user_id, role, verb, path, json=None)``: a request with that user's own access token."""
++    """``await call(user_id, role, verb, path, json=None)``: a request with that user's own access token.
++
++    A clinician or an admin signed in with a second factor (D-08), which ``create_access_token`` cannot say."""
+     manager = JWTManager(AuthSettings(secret_key=SECRET), token_blacklist=InMemoryTokenBlacklist())
+     monkeypatch.setattr(mw, "_get_jwt_manager", lambda: manager)
+     app = FastAPI()
+@@ -51,7 +54,9 @@ async def call(service, monkeypatch) -> AsyncIterator[Call]:
+     app.state.memory_service = service
+     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://memory") as http:
+         async def _call(user_id: UUID, role: str, verb: str, path: str, json: dict | None = None) -> httpx.Response:
+-            token = manager.create_access_token(str(user_id), roles=[role])
++            claims = jwt.decode(manager.create_access_token(str(user_id), roles=[role]),
++                                options={"verify_signature": False})
++            token = jwt.encode({**claims, "mfa": role != "user"}, SECRET, algorithm="HS256")
+             return await http.request(verb, BASE + path, json=json, headers={"Authorization": f"Bearer {token}"})
+ 
+         yield _call
+diff --git a/tests/realinfra/service-auth-authz/test_mvp_120_subject_access_checker.py b/tests/realinfra/service-auth-authz/test_mvp_120_subject_access_checker.py
+index 262f4f2..bd04309 100644
+--- a/tests/realinfra/service-auth-authz/test_mvp_120_subject_access_checker.py
++++ b/tests/realinfra/service-auth-authz/test_mvp_120_subject_access_checker.py
+@@ -137,7 +137,8 @@ async def test_an_authorized_clinician_reads_the_patients_rows_under_rls(pg_migr
+     await _assign(superuser, clinician, patient)
+     for uid in (patient, other):
+         await _insert(superuser, "user_preferences", user_id=uid, theme="dark")
+-    principal = AuthenticatedUser(user_id=str(clinician), token_type=TokenType.ACCESS, roles=["clinician"])
++    principal = AuthenticatedUser(user_id=str(clinician), token_type=TokenType.ACCESS, roles=["clinician"],
++                                  mfa=True)
+     set_current_user_id(str(clinician))
+     assert await _themes_seen(patient) == []  # MVP-141: as the caller, RLS hides an assigned patient's rows
+     with pytest.raises(HTTPException) as exc:
+diff --git a/tests/solace_security/test_mvp_120_subject_scoping.py b/tests/solace_security/test_mvp_120_subject_scoping.py
+index 38c7abc..bd804f7 100644
+--- a/tests/solace_security/test_mvp_120_subject_scoping.py
++++ b/tests/solace_security/test_mvp_120_subject_scoping.py
+@@ -45,9 +45,10 @@ class _DatabaseDown:
+ 
+ 
+ def _p(uid, *roles, via=None, token_type=None) -> AuthenticatedUser:
++    """With MFA done, so that a refusal here never comes from the missing factor (MVP-344)."""
+     return AuthenticatedUser(user_id=str(uid),
+                              token_type=token_type or (TokenType.SERVICE if via else TokenType.ACCESS),
+-                             roles=list(roles), via_service=via)
++                             roles=list(roles), via_service=via, mfa=True)
+ 
+ 
+ @pytest.fixture(autouse=True)
+diff --git a/tests/solace_security/test_mvp_344_require_mfa_for_roles.py b/tests/solace_security/test_mvp_344_require_mfa_for_roles.py
+new file mode 100644
+index 0000000..323d342
+--- /dev/null
++++ b/tests/solace_security/test_mvp_344_require_mfa_for_roles.py
+@@ -0,0 +1,147 @@
++"""MVP-344 (supporting; WS-08 closes it): CLINICIAN/ADMIN tokens without mfa=true are refused (D-08)."""
++from __future__ import annotations
++
++import time
++from uuid import uuid4
++
++import jwt
++import pytest
++from fastapi import Depends, FastAPI, HTTPException
++from fastapi.testclient import TestClient
++from structlog.testing import capture_logs
++
++from solace_security import middleware as mw
++from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager, TokenType
++from solace_security.middleware import (
++    AuthenticatedUser,
++    authorize_subject,
++    can_access_subject,
++    require_mfa_for_roles,
++    require_roles,
++)
++from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManager
++
++SECRET = "test-secret-key-32-bytes-long!!!"
++MFA_REQUIRED = {"detail": {"code": "MFA_REQUIRED",
++                           "message": "Multi-factor authentication is required for this account"}}
++NOT_TRUE = [False, None, 1, "true"]
++
++
++def _token(roles, mfa) -> str:
++    now = int(time.time())
++    return jwt.encode({"sub": str(uuid4()), "type": "access", "jti": str(uuid4()), "iat": now, "exp": now + 600,
++                       "iss": "solace-ai", "aud": "solace-ai-api", "roles": roles, "mfa": mfa,
++                       "amr": ["pwd", "otp"] if mfa else ["pwd"]}, SECRET, algorithm="HS256")
++
++
++def _principal(*roles, mfa) -> AuthenticatedUser:
++    """``model_copy`` validates nothing, so ``mfa`` can also be a value that is only truthy."""
++    user = AuthenticatedUser(user_id=str(uuid4()), token_type=TokenType.ACCESS, roles=list(roles))
++    return user.model_copy(update={"mfa": mfa})
++
++
++@pytest.fixture
++def client(monkeypatch):
++    manager = JWTManager(AuthSettings(secret_key=SECRET), token_blacklist=InMemoryTokenBlacklist())
++    monkeypatch.setattr(mw, "_get_jwt_manager", lambda: manager)
++    app = FastAPI()
++
++    @app.get("/phi")
++    async def phi(user: AuthenticatedUser = Depends(require_mfa_for_roles("clinician", "admin"))):
++        return {"user": user.user_id}
++
++    return TestClient(app)
++
++
++@pytest.mark.parametrize("roles,mfa,status", [
++    (["clinician"], False, 403), (["admin"], False, 403), (["user", "clinician"], False, 403),
++    (["clinician"], True, 200), (["admin"], True, 200), (["user"], False, 200), ([], False, 200)])
++def test_mfa_is_required_for_privileged_roles(client, roles, mfa, status):
++    response = client.get("/phi", headers={"Authorization": f"Bearer {_token(roles, mfa)}"})
++    assert response.status_code == status
++    if status == 403:
++        assert response.json() == MFA_REQUIRED
++
++
++def test_obo_principal_is_not_blocked(client):
++    manager = ServiceTokenManager(AuthSettings(secret_key=SECRET),
++                                  ServiceAuthSettings(service_name="orchestrator-service"))
++    obo = manager.create_service_token("orchestrator-service", on_behalf_of=str(uuid4())).token
++    assert client.get("/phi", headers={"Authorization": f"Bearer {obo}"}).status_code == 200
++
++
++def test_without_a_token_the_answer_is_401(client):
++    assert client.get("/phi").status_code == 401
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("mfa", NOT_TRUE)
++async def test_only_the_value_true_counts_and_a_refusal_is_logged_with_ids_only(mfa):
++    user = _principal("admin", mfa=mfa)
++    with capture_logs() as logs, pytest.raises(HTTPException) as exc:
++        await require_mfa_for_roles("admin")(user)
++    assert (exc.value.status_code, {"detail": exc.value.detail}) == (403, MFA_REQUIRED)
++    assert logs == [{"event": "mfa_required", "log_level": "warning", "user_id": user.user_id,
++                     "mfa_roles": ("admin",)}]
++
++
++def test_a_guard_without_a_role_is_refused():
++    with pytest.raises(ValueError):
++        require_mfa_for_roles()
++
++
++def test_the_guards_name_their_roles_for_the_route_check():
++    """WS-07.9 finds a staff route without MFA by these two markers."""
++    role_guard, mfa_guard = require_roles("admin", "superadmin"), require_mfa_for_roles("clinician", "admin")
++    assert role_guard.__solace_roles__ == ("admin", "superadmin")
++    assert mfa_guard.__solace_mfa_roles__ == ("clinician", "admin")
++    assert not hasattr(role_guard, "__solace_mfa_roles__") and not hasattr(mfa_guard, "__solace_roles__")
++
++
++@pytest.mark.parametrize("held,asked,mfa,answer", [
++    (["admin"], ["admin"], True, True), (["user", "superadmin"], ["admin", "superadmin"], True, True),
++    (["clinician"], ["admin"], True, False), (["user"], ["admin"], True, False), (["admin"], [], True, False),
++    *[(["admin"], ["admin"], mfa, False) for mfa in NOT_TRUE]])
++def test_has_role_with_mfa_needs_the_role_and_the_factor(held, asked, mfa, answer):
++    assert _principal(*held, mfa=mfa).has_role_with_mfa(*asked) is answer
++
++
++class _AssignedChecker:
++    def __init__(self):
++        self.asked = 0
++
++    async def is_assigned(self, clinician_id, subject_user_id):
++        self.asked += 1
++        return True
++
++    async def acknowledged_recent_episode(self, clinician_id, subject_user_id, *, within_hours=72):
++        self.asked += 1
++        return True
++
++
++@pytest.mark.asyncio
++async def test_assigned_clinician_without_mfa_cannot_reach_the_subject():
++    clinician = AuthenticatedUser(user_id=str(uuid4()), token_type=TokenType.ACCESS, roles=["clinician"], mfa=False)
++    assert await can_access_subject(clinician, uuid4(), checker=_AssignedChecker()) is False
++    verified = clinician.model_copy(update={"mfa": True})
++    assert await can_access_subject(verified, uuid4(), checker=_AssignedChecker()) is True
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("mfa", NOT_TRUE)
++async def test_a_clinician_without_mfa_is_refused_before_the_lookup(mfa):
++    clinician, patient, checker = _principal("clinician", mfa=mfa), str(uuid4()), _AssignedChecker()
++    with capture_logs() as logs, pytest.raises(HTTPException) as exc:
++        await authorize_subject(clinician, patient, checker=checker)
++    assert (exc.value.status_code, exc.value.detail["code"]) == (403, "SUBJECT_FORBIDDEN")
++    assert checker.asked == 0
++    assert logs == [{"event": "subject_access_denied", "log_level": "warning", "user_id": clinician.user_id,
++                     "subject_user_id": patient, "reason": "mfa"}]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("role", ["user", "clinician", "admin"])
++async def test_nobody_needs_mfa_for_their_own_data(role):
++    user, checker = _principal(role, mfa=False), _AssignedChecker()
++    assert await can_access_subject(user, user.user_id, checker=checker) is True
++    assert checker.asked == 0

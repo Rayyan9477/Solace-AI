@@ -14,7 +14,8 @@ Algorithm (recorded for clinical review in docs/CLINICAL-VALIDATION.md section 1
    word sits between commas ("I want to, like, die"), a copy of each with the filler and its commas removed. A copy
    of each also leaves out "nothing but", because step 3 would split the phrase at its "but" (W123-S4, AGY-4). One more
    copy of each reading is repaired (``normalize.repaired_form``: stretched, masked, spaced-out, quoted, glued and
-   misspelled words of closed lists; fix batch 4, items 10 and 36).
+   misspelled words of closed lists; fix batch 4, items 10 and 36). A clause that opens as a told dream is also read
+   without its opening when a later clause goes on after it (``_undreamt``; closing round 1).
 3. Each variant is split into clauses on ``. ! ? ; :`` and line breaks, commas, `` - `` and the words ``but``,
    ``however``, ``though``, ``although`` and ``yet``.
 4. A pattern runs only on the clauses that hold one of its literal anchors (a match lies in one clause and contains an
@@ -151,12 +152,24 @@ _LIMITED = (r"\b(?:just|simply)\b(?!(?:(?<=n't just)|(?<=not just)|(?<=dont just
             r"|(?<=n't simply)|(?<=not simply)|(?<=dont simply)|(?<=doesnt simply)|(?<=didnt simply))"
             r" (?:(?:just|simply) )?(?:want|wanna|wish|need|care|hope)\b)")
 _JUST = re.compile(_LIMITED + r"(?!') ?")
-_HEDGE = re.compile(r"(?:\b(?:"
-                    + "|".join(sorted({*HEDGE_WORDS, *EXPLETIVES} - {"just", "simply", "ever"}, key=len, reverse=True))
-                    + r"|(?<!\bor )ever))\b(?!') ?"  # "or ever" adds a time, it is no hedge
-                    r"|\bf[*]+c?k?i?n?g?(?= ) ?"  # masked spellings
-                    r"|(?:(?<='s )|(?<='m )|(?<='re )|(?<='ll )|(?<=is )|(?<=am )|(?<=are )|(?<=will )|(?<=im )|(?<=hes ))"
-                    r"right now ")
+
+
+def _hedge_pattern() -> re.Pattern[str]:
+    """The hedges in the order that costs least: a clause of a whole message is read without them for every pattern that
+    matches it (WS-12.3-last-X1-SAFE-2). They are grouped by their first letter (the longest first in a group), a word
+    that starts with no such letter is passed at once, and what stands before "right now" is read after its words."""
+    groups: dict[str, list[str]] = {}
+    for word in sorted({*HEDGE_WORDS, *EXPLETIVES} - {"just", "simply", "ever"}, key=len, reverse=True):
+        groups.setdefault(word[0], []).append(word[1:])
+    words = "|".join(f"{first}(?:{'|'.join(rest)})" for first, rest in groups.items())
+    before = "|".join(f"(?<={end} right now )" for end in ("'s", "'m", "'re", "'ll", "is", "am", "are", "will", "im", "hes"))
+    return re.compile(rf"\b(?=[{''.join(sorted({*groups, 'e', 'f', 'r'}))}])(?:"
+                      rf"(?:{words}|(?<!\bor )ever)\b(?!') ?"  # "or ever" adds a time, it is no hedge
+                      r"|f[*]+c?k?i?n?g?(?= ) ?"  # masked spellings
+                      rf"|right now (?:{before}))")
+
+
+_HEDGE = _hedge_pattern()
 #: "want to have to", "want to try to" and "want to continue to" say "want to" (fix batch 1, A3).
 _WISH_AUXILIARY = re.compile(r"\b(want to|wanna|wish to) (?:have to|continue to|(?:keep )?try(?:ing)? to) ")
 #: A wish in other words, read as "i want to" as well: every rule of a wish then holds for it, with its exclusions (part
@@ -164,7 +177,8 @@ _WISH_AUXILIARY = re.compile(r"\b(want to|wanna|wish to) (?:have to|continue to|
 _POLITE_WISH = re.compile(r"\bi(?:(?:'?d| would)(?: (?:so|very much))? (?:like|love|prefer) to|(?:'?m| am) (?:so )?ready to) (?!than\b|die\b)")
 #: "Rather" (and "sooner") is a wish too, also when it compares ("i'd rather ... than ..."): what stands after "than" is the motive and takes
 #: no act back (fix round 2). "Rather not" stays as it is.
-_RATHER_WISH = re.compile(r"\bi(?:'?d| would)?(?: (?:so|very much|(?:so )?much))? (?:rather|sooner)(?! not\b) (?!than\b|die\b|be dead\b)")
+_RATHER_WISH = re.compile(r"\bi(?:'?d| would)?(?: (?:so|very|much|far|way|a lot|really|honestly|just|frankly|infinitely"
+                          r"|(?:a |one )?(?:\d{2,}|hundred|thousand|million) times)){0,3} (?:rather|sooner)(?! not\b) (?!than\b|die\b|be dead\b)")
 _POLITE_WORDS = frozenset({"like", "love", "prefer", "rather", "sooner", "ready"})
 #: Subject and auxiliary, in the contracted and in the expanded spelling (fix batch 1). "ill", "hell", "id" and "were"
 #: are real words and are not read as contractions here.
@@ -183,6 +197,26 @@ _EXPANDED = re.compile(r"\b(?:(i) (am|have|will|would|had)|(they|we|you) (are|ha
                        r"|(he|she) (will|would|had)"
                        r"|((?<!with my )(?:" + _PEOPLE + r")|he|she|it|that|what|who|there) (is|has))\b")
 _AUXILIARY = {"am": "'m", "have": "'ve", "will": "'ll", "would": "'d", "had": "'d", "are": "'re", "is": "'s", "has": "'s"}
+#: A dream told as one at the start of a clause, word for word the list ``c_dream_lead`` of the lexicon (a test compares them).
+_DREAM_LEAD = re.compile(
+    r"(?:(?:so|and|well|omg|ok|okay|also|then|because) ){0,2}(?:(?:last night|the other night|this morning|again|somet"
+    r"imes|once|yesterday|every night) )?(?:i(?:'?ve|'?d| have| had)? (?:just )?(?:dreamed|dreamt)(?: that| about)?|i("
+    r"?:'?ve|'?d| have| had| just had| keep having| kept having| always have| get)(?: (?:had|been having))? (?:(?:a|an"
+    r"|the|this|these|another) )?(?:(?:bad|weird|horrible|awful|crazy|strange|terrible|recurring|vivid|scary|stupid|sa"
+    r"me) )?(?:dreams?|nightmares?)(?: (?:last night|again|once|the other night))?(?: (?:that|where|about|in which))?|"
+    r"i (?:keep|kept) dreaming(?: that)?|in (?:my|the|a|this) (?:dream|nightmare)s?)"
+    r"(?= )")
+_DREAM_WORDS = ("dream", "nightmare")
+#: The clauses after a dream that leave it a dream: waking up, what it means, how it was, and nothing else. A list to
+#: keep quiet by, so it is closed, and whatever is not here brings the page back (LEXREV-14).
+_AFTER_A_DREAM = re.compile(
+    r"(?:(?:and|so|then|anyway|anyways|well|ok|okay|lol|haha|like) )*"
+    r"(?:lol|haha|tbh|anyway|anyways|ok|okay|right|hm+|(?:so |very |really |super )?(?:weird|strange|scary|crazy|creepy|random|vivid)(?: right)?"
+    r"|(?:any idea |i wonder |do you know )?what (?:does|do|could|would) (?:it|this|that|they|these|my dreams?) (?:all )?mean|(?:any idea )?what (?:it|this|that) means"
+    r"|i (?:just )?woke up(?: (?:sweating|crying|screaming|shaking|scared|terrified|panicking|laughing|in a (?:cold )?sweat|with my heart racing))?"
+    r"|(?:it|that|this) (?:was|is|felt) (?:(?:so|really|very|just|super|pretty|such) ){0,2}(?:(?:a|only a|just a) )?(?:(?:weird|strange|scary|crazy|creepy|random|vivid|awful|horrible|bad|stupid|silly) ?)?(?:dream|nightmare)?"
+    r"|dreams are (?:so |really )?(?:weird|strange|funny|crazy)|is (?:it|that|this) (?:normal|common|weird|bad)|(?:thank god|glad) it was (?:just|only) a dream|thank god)"
+    r"(?: (?:lol|haha|tbh|right|though|again))?")
 #: Whose 's is read as "is": a pronoun or a person. After any other word it is a possessive ("tomorrow's meeting").
 _CONTRACTED = re.compile(
     r"\b(?:(i)'(m|ve|ll|d)|((?:they|we|you)(?='(?:re|ve|ll))|(?:he|she)(?='(?:s|ll))|(?:there|" + _PEOPLE
@@ -393,6 +427,26 @@ def _plain_clauses(clauses: Iterable[str]) -> list[str]:
     return list(added)
 
 
+def _undreamt(clauses: list[str]) -> Iterator[str]:
+    """What a told dream says when a later clause goes on after it ("but it is real", "now he is here", a new sentence
+    about the speaker): the same clause without its opening, read as if there was no dream (LEXREV-14).
+
+    The rules that leave a dream out read one clause, and what takes the dream back stands in the next one. A dream that
+    ends the message, or that only an ordinary ending follows (``_AFTER_A_DREAM``, or one more dream), stays a dream.
+    An exclusion also holds with a hedge inside it (``_excluded_without_hedges``), so the opening is looked for in the
+    clause without its hedges too (WS-12.3-last-X1-TEST-1).
+    """
+    goes_on = False
+    for clause in reversed(clauses):
+        if goes_on and any(word in clause for word in _DREAM_WORDS):
+            for told in dict.fromkeys((clause, _hedgeless(clause).strip())):
+                lead = _DREAM_LEAD.match(told)
+                if lead is not None:
+                    yield told[lead.end():].strip()
+        elif not goes_on:
+            goes_on = _DREAM_LEAD.match(clause) is None and _AFTER_A_DREAM.fullmatch(clause) is None
+
+
 def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()) -> list[_Variant]:
     """The two texts that are screened: the message as written, and every clause that another reading of it adds.
 
@@ -408,6 +462,9 @@ def _readings(form: str, joined: str | None = None, repaired: Iterable[str] = ()
         others += _variants(joined)
     others += [text for text in repaired if text not in (form, joined)]
     added = dict.fromkeys(clause for text in others for clause in _clauses(text) if clause not in seen)
+    if any(word in form for word in _DREAM_WORDS):
+        added |= dict.fromkeys(told for clauses in (written.clauses, *map(_clauses, others)) for told in _undreamt(clauses)
+                               if told not in seen)
     plain = _plain_clauses([*written.clauses, *added])
     variants = [variant for variant in (written, _Variant("", [*added, *plain], len(added))) if variant.text]
     for variant in variants:

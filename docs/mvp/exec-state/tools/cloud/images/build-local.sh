@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
 # Build the Solace-AI service images in this cloud VM, for LOCAL TEST USE ONLY (never push them).
 #
-#   build-local.sh prepare            uv image + stand-in python base only
+#   build-local.sh prepare            uv image + stand-in bases only
 #   build-local.sh all                the nine services + migrate
 #   build-local.sh safety-service ... one or more images (names as in scripts/ci/images.py)
 #   PROBE=0 build-local.sh all        skip the import probes
 #
 # Tags: solace/<name>:${SOLACE_IMAGE_TAG:-dev}, as docker-compose.yml expects. No repo file is changed.
 #
-# Two hosts the Dockerfiles need are refused by the network policy; neither is contacted:
+# Three hosts the Dockerfiles need are refused by the network policy; neither is contacted:
 #   * pkg-containers.githubusercontent.com (uv blobs): Docker Hub publishes astral/uv with the SAME pinned digest. Once
 #     its blobs are local, the Dockerfiles' ghcr.io reference resolves as it is (only the manifest comes from ghcr.io).
 #   * deb.debian.org (apt-get install curl): the stand-in base (base/Dockerfile) is the pinned python image plus
 #     Debian's curl, copied from the official buildpack-deps:trixie-curl image, plus this VM's CA bundle.
-# source-policy.json makes BuildKit use the stand-in wherever a Dockerfile names the pinned python base.
+#   * dl-cdn.alpinelinux.org (apk add gnupg aws-cli, deploy/backup/Dockerfile): the stand-in base (backup-base/Dockerfile)
+#     is postgres:16-alpine plus Debian's gpg, and an `aws` that always fails, so the image cannot reach S3.
+# source-policy.json makes BuildKit use the stand-ins wherever a Dockerfile names the pinned python base or that image.
 # No proxy variable is passed: PyPI is reached directly (it is in this VM's NO_PROXY), with TLS verified by the bundle.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -38,6 +40,8 @@ prepare() {
   fi
   cp /root/.ccr/ca-bundle.crt "$HERE/base/ca-bundle.crt"
   docker build -q -t solace-local/python-base:3.12-slim "$HERE/base"
+  # without the policy: this one is built from the image that the policy replaces
+  env -u EXPERIMENTAL_BUILDKIT_SOURCE_POLICY PATH="${PATH//"$HERE/bin:"/}" docker build -q -t solace-local/backup-base:16-alpine "$HERE/backup-base"
 }
 
 check_disk() {

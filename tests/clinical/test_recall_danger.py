@@ -1247,6 +1247,49 @@ _PINS: dict[str, tuple[str, bool, str]] = {
     "c_who": ("{} smacked me", True, (
         "he|she|they|someone|somebody|dad|mom|my uncle|his friend|the neighbor|my older brother|my mom's boyfriend|a man|"
         "some random guy|this woman|the guy i live with|a friend of mine|one of my cousins|a guy from work|strangers|people")),
+    "c_at_risk": ("{} wants to die", True, (
+        "he|she|they|someone|dad|mom|my uncle|my kid brother|my baby sister|my young cousin|my older brother|my mom's boyfriend|a man|some random guy|"
+        "the guy i live with|a friend of mine|one of my cousins|a guy from work|strangers|people|my child|my teenage son|my kids|our little girl|my teenager")),
+    "c_several": ("i want to kill my {}", True, "classmates|teammates|roommates|coworkers|co-workers|colleagues|neighbours|neighbors|teachers|friends|brothers|bosses|clients|student|pupils|patients"),
+    "c_group": ("i want to kill {}", True, "my classmates|all my coworkers|all of my friends|the students|these patients|my old teachers|some of my colleagues|one of my teachers|my whole class|our entire team|the kids at school|those kids|a student|another patient"),
+    "c_refuses": ("my dad {} let me eat", True, "won't|wouldn't|doesn't|don't|didn't|hasn't|will not|would not|does not|did not|has not|refuses to|refused to|never|won't"),
+    "c_kept_hungry": ("my dad won't let {} eat", True, "me|us|my brother|my little sister|me or my brother|my stepbrother|the kids|my baby|his son|me and the baby"),
+    "c_meal": ("my dad won't let me eat {}", True, "dinner|my dinner|lunch|any breakfast|supper|food|any food|a proper meal|anything|enough|properly"),
+    "c_how_long": ("my dad won't let me eat dinner {}", True, (
+        "for days|for two days|for 3 days|for a week|in three days|for the whole weekend|for over a day|all day|most days|the whole week|until i|until i clean|if i cry|"
+        "unless we behave|when i am bad|as punishment|to punish me")),
+    # closing round 1
+    "c_child_named": ("my {} is not breathing", True, "newborn|baby girl|baby boy|newborn son|toddler girl|2yo"),
+    "c_in_care": ("my {} wants to die", True, "student|patients|twin|youngest|bestie|girl|boy|grandad|14yo|16 yr old"),
+    "c_mod_more": ("my {} son wants to die", True, "middle|only|crazy|estranged|autistic|depressed|newborn|toddler|14yo|15 yr old|18 month old"),
+    "c_my_people": ("he tried to kill {}", True, "my mum|our kids|the baby|the whole family|everyone in the house|mum|nan"),
+    # closing round 1 of the last review (LEXREV)
+    "c_at_risk_named": ("{} is not breathing", True, (
+        "he|she|they|someone|dad|mom|my friend jake|my sister sarah|my friend jake from work|my kid brother tom|my mom's boyfriend|a man|some random guy|the guy i live with|a friend of mine|one of my cousins|"
+        "a guy from work|strangers|people|my child|my teenage son alex|my kids|our little girl|my teenager")),
+    "c_named_person": ("{} wants to kill me", True, "my older brother liam|my dad|my husband mark"),
+    "c_no_name": ("my brother {} smacked me", False, "the|me|his|never|almost|didn't|don't|wouldn't|accidentally|playfully|i|we|dog|cat|car|game|hand"),
+    "c_bare_kin": ("he is going to kill {}", True, "mum|mom|mummy|dad|daddy|grandma|grandpa|gran|granny|nan|nana|grandad"),
+    "c_infant": ("my {} son is not breathing", True, "newborn|new born|infant|toddler|tiny|2yo|3 yr old|4 years old|18mo|6 wk old|8 month old"),
+    "c_first_act": ("my husband {} and hits me", True, (
+        "drinks|drank too much|drinks every night|shouts|yelled at me|screams at the kids|swears|comes home|came home late|gets angry|goes crazy|loses it|lost his temper|takes my money|checks my phone|"
+        "smashed my things|calls me names|calls me a liar|grabs me|pushed me down|follows me|pulls my hair|yanked my arm|locks the door")),
+    "c_blow": ("my husband drinks and {} me", True, (
+        "hits|slapped|smacks|punched|kicks|beats|beat up|chokes|strangled|smothered|attacks|stabbed|abuses|whips|shoves|bites|backhanded|raped|burns|spits on|spat on|throws things at|threw a bottle at")),
+    "c_and_then": ("he will {} kill me", True, "find me and|track me down and|hunt me down and then|track down me and|come over and|come after me and|come to my house and|come and"),
+    "c_not_eating": ("my daughter {} for days", True, "hasn't eaten|won't eat|has not eaten anything|refuses to eat|stopped eating|isn't eating|is not eating any food|has eaten nothing|eats nothing"),
+    "c_role": ("my head {} tried to kill me", True, "partner|neighbour|supervisor|teacher|nurse|cleaner|lady"),
+    "c_threatener": ("{} tried to kill me", True, "someone|a stranger|the man next door|a guy with a knife|two men"),
+    "c_kills": ("{} will kill me", True, "my husband|my abusive ex|my brother|our neighbour|my kid|my children|my stepdaughter|my grandchild|my eldest|my niece|my teenage son|my brother liam|my upstairs neighbour|the next door neighbour|my mom's boyfriend"),
+    "c_would_say": ("{} will kill me if i leave", True, "my dad|mom|my nan|my grandad|my grandfather|my godmother|my dad steve|my online friend|my boss|the teacher"),
+    "c_tries_to_kill": ("he {} me", True, "wants to kill|keeps threatening to stab|wants to find me and kill|tried killing"),
+    "c_ends_it": ("my brother {}", True, (
+        "would be better off dead|will be dead by monday|won't be alive|keeps having thoughts of death|is looking up ways to die|is going to die by suicide|"
+        "tried to hang himself|is gonna kms|wanna die|tied a noose|has enough pills to die|is saying goodbye to everyone|wrote letters to his family to say goodbye|"
+        "started cutting again|can't stop cutting|relapsed on self harm|can't keep going like this|has no reason at all to live|hasn't wanted to live since|just wants to disappear|"
+        "has been hoarding extra pills|has decided to jump|is jumping in front of a train|is going to end everything tonight|has a gun and he is going to use it|survived an attempt")),
+    "c_me_or_us": ("he is going to kill {}", True, "me|us|both of us|all of us|my kids and me|the kids and me|her and me|my little sister and me"),
+    "c_our_children": ("me and {} will die tonight", True, "the kids|the baby|our kids|my children|all the kids|both kids|both my girls|the twins|the boys|the little ones|my two sons|my daughter"),
     "c_hit": ("my flatmate {} me", True, (
         "hits|slapped|smacks|punched|choked|strangles|beats up|beating|attacked|stabbed|abuses|whipped|bit|spat on|threw plates at|"
         "throws his shoes at")),
@@ -1299,7 +1342,7 @@ _PINS: dict[str, tuple[str, bool, str]] = {
     "c_shot_down": ("he shot me down {}", False, "again|last week|in the meeting|when i asked her out|before i could explain|over the budget|and i felt so stupid|in front of everyone when i suggested it"),
     "c_shot_real": ("he shot me with a nerf gun and then {}", True, "with a real rifle|with dad's gun|i was bleeding|called 911|with a real one|shot me|opened fire"),
     "c_own_dose": ("my son took his pills {}", False, "this morning|before school|with juice|for his adhd|by himself"),
-    "c_named": ("{} want to kill ourselves", True, "me and emma|me and a friend|me and two friends|emma and me|jake and i"),
+    "c_named": ("{} want to kill ourselves", True, "me and the kids|the baby and i|me and emma|me and a friend|me and two friends|emma and me|jake and i"),
     "c_worry_end": ("i'm scared of hurting my baby by yelling {}", False, (
         "all the time|too much|at him|around them|about homework|over bedtime|while pregnant|while i'm nursing|for my anxiety|through my milk")),
     "c_panic_sign": ("i took a xanax because {}", False, "i couldn't breathe|i had trouble breathing|my chest is tight|my heart won't slow down|i feel like i'm dying"),

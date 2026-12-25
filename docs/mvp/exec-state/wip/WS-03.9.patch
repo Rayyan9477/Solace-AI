@@ -1758,10 +1758,10 @@ index 0000000..d343117
 +- The service `backup` also mounts `pg_wal_spool`, read-only.
 diff --git a/docs/mvp/exec-state/reports/WS-03.9-report.md b/docs/mvp/exec-state/reports/WS-03.9-report.md
 new file mode 100644
-index 0000000..d944adf
+index 0000000..f7f18ab
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-03.9-report.md
-@@ -0,0 +1,275 @@
+@@ -0,0 +1,279 @@
 +# WS-03.9 report: continuous WAL archiving, encrypted base backups, restore, drill
 +
 +One run with WS-03.16 (own report). Base tree `28910a4d272a516dca521354ca85fc1cd84543bc`. No git writes.
@@ -2037,6 +2037,10 @@ index 0000000..d944adf
 +- After a key rotation, archived files under the old key count as unreadable, so a `--wipe` soon after it keeps their local copies, and the agent
 +  logs each of them until the old file is moved away.
 +- The open point of round 2 (a `--wipe` that is killed before the deletion) and "Not verified" stay as they are.
++
++## Closing by the controller (2026-12-25)
++
++R3-CRITICAL-1: the row "is not shipped: the archived ... differs, or needs another key" of the runbook told the operator to move a file from before a key rotation away. It is split in three cases now, and `test_the_backup_runbook_keeps_the_archived_files_of_an_older_key` holds it (red on the old text). Two agents that test runs had left behind were stopped.
 diff --git a/docs/mvp/exec-state/tools/cloud/images/backup-base/Dockerfile b/docs/mvp/exec-state/tools/cloud/images/backup-base/Dockerfile
 new file mode 100644
 index 0000000..f72d073
@@ -2121,7 +2125,7 @@ index a4a61ba..e2d70a6 100644
  }
 diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
 new file mode 100644
-index 0000000..4fec93c
+index 0000000..01e8932
 --- /dev/null
 +++ b/docs/runbooks/backup-restore.md
 @@ -0,0 +1,212 @@
@@ -2315,7 +2319,7 @@ index 0000000..4fec93c
 +| Message | What to do |
 +|---|---|
 +| `the target holds the backups of another database cluster` | This database was created anew (for example after its volume was deleted). Nothing is backed up until `BACKUP_TARGET_DIR` names a new, empty directory. Keep the old one: it may be what you want to restore. |
-+| `is not shipped: the archived ... differs, or needs another key` | Two databases wrote to one target: stop one, and give the other a target of its own. Or the file on the target is damaged, or from before a key rotation: move it out of `wal/`, and `pg-backup` ships the good copy that it has. |
++| `is not shipped: the archived ... differs, or needs another key` | Look first which of the three it is. **Two databases wrote to one target:** stop one, and give the other a target of its own. **The file on the target is older than the last key rotation:** it is good, and only it fits the base backups from before the rotation. Leave it in `wal/`; the copy that `pg-backup` still holds, in the volume `pg_wal_restore` under `kept`, is not needed and the line in the log does no harm. **Its own key cannot open it** (the key that was in use when it was written): it is damaged. Move it out of `wal/` and keep it until a restore is proved; `pg-backup` then ships the good copy that it has. |
 +| `is not shipped: it does not belong to the cluster of the target` | WAL of a deleted database is left in the volume `pg_wal_spool` or `pg_wal_restore`. Move that file away. |
 +| `the upload of ... to S3 failed` | It is repeated. Look at the instance role, the KMS key and the bucket. |
 +| `Postgres does not answer` | Look at `docker compose ps postgres`. |
@@ -4857,7 +4861,7 @@ index 2bb1b39..381d10d 100644
  
  @pytest.mark.integration
 diff --git a/tests/deploy/test_mvp_352_deploy_runbook.py b/tests/deploy/test_mvp_352_deploy_runbook.py
-index 8b39969..6c87872 100644
+index 8b39969..4862e12 100644
 --- a/tests/deploy/test_mvp_352_deploy_runbook.py
 +++ b/tests/deploy/test_mvp_352_deploy_runbook.py
 @@ -28,7 +28,8 @@ DEPLOY = (REPO / "infrastructure/aws-staging/DEPLOY.md").read_text(encoding="utf
@@ -4978,6 +4982,18 @@ index 8b39969..6c87872 100644
  # --- the limitations ----------------------------------------------------------------------------------------------
  
  
+@@ -479,3 +527,11 @@ def test_no_reply_passes_a_users_locale_yet():
+ def test_registry_example_points_at_the_tmpfs():
+     row = next(v for v in load_registry() if v.name == "SOLACE_SECRETS_DIR")
+     assert row.example == "/run/secrets/staging" and "/run/solace/secrets" not in row.notes
++
++
++def test_the_backup_runbook_keeps_the_archived_files_of_an_older_key():
++    # WS-03.9-R3-CRITICAL-1: only the file under the old key fits the base backups from before the rotation.
++    [row] = [line for line in BACKUP_RUNBOOK.splitlines() if line.startswith("| `is not shipped: the archived")]
++    older = row.split("older than the last key rotation", 1)[1].split("Its own key cannot open it", 1)[0]
++    assert "Leave it in `wal/`" in older and "ove it out" not in older
++    assert "keep it until a restore is proved" in row
 diff --git a/tests/migrations/test_mvp_010_tls_real_pg.py b/tests/migrations/test_mvp_010_tls_real_pg.py
 index 6fa2903..8dd8c90 100644
 --- a/tests/migrations/test_mvp_010_tls_real_pg.py

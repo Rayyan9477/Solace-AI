@@ -341,18 +341,18 @@ def _vocabulary(pattern):
     return re.findall(r"[a-z0-9']+", re.sub(r"\\.", " ", pattern))
 
 
-def test_no_pattern_slows_down_on_repeats_of_its_own_words():  # W123-CRI-1 backstop for every pattern
+@pytest.mark.parametrize("rule", load_lexicon().rules, ids=lambda rule: rule.id)  # one case per rule: the parts of the suite share the sweep
+def test_no_pattern_slows_down_on_repeats_of_its_own_words(rule):  # W123-CRI-1 backstop for every pattern
     slow = []
-    for rule in load_lexicon().rules:
-        for pattern in rule.compiled:
-            words = _vocabulary(pattern.pattern)
-            # The words before a unit (in source order) lead the engine into the repeat; the words after it, which
-            # would complete a match, are left out so the search has to fail and backtrack.
-            texts = {" ".join(words[:i]) + (" " + " ".join(words[i:i + size])) * 20 + " zzz"
-                     for size in (1, 2) for i in range(len(words) - size + 1)}
-            for text in sorted(texts):
-                if not _costs_less_than(0.02, lambda: pattern.search(text)):
-                    slow.append((rule.id, text[-24:]))
+    for pattern in rule.compiled:
+        words = _vocabulary(pattern.pattern)
+        # The words before a unit (in source order) lead the engine into the repeat; the words after it, which
+        # would complete a match, are left out so the search has to fail and backtrack.
+        texts = {" ".join(words[:i]) + (" " + " ".join(words[i:i + size])) * 20 + " zzz"
+                 for size in (1, 2) for i in range(len(words) - size + 1)}
+        for text in sorted(texts):
+            if not _costs_less_than(0.02, lambda: pattern.search(text)):
+                slow.append(text[-24:])
     assert not slow, slow[:10]
 
 
@@ -2128,6 +2128,17 @@ def test_no_exclusion_branch_swallows_a_shared_tail_word_or_a_state(rule_id):  #
 
 #: A text for each pattern that no positive of the phrase set matches (RS2-3): a lost pattern fails here.
 _PATTERN_EXAMPLES = {
+    # closing round 1 of the last review (LEXREV)
+    ("AB-DANGEROUS-HOME", 2): ("it's", "dangerous", "at", "home", "for", "me", "and", "my", "kids"),
+    ("AB-DANGEROUS-HOME", 3): ("my", "house", "is", "dangerous", "tonight"),
+    ("AB-VIOLENCE", 20): ("my", "dad", "drinks", "and", "hits", "me"),
+    ("ID-BREATH", 9): ("baby", "won't", "wake", "up"),
+    ("ID-BREATH", 10): ("my", "daughter", "keeps", "fainting", "because", "she", "doesn't", "eat"),
+    ("ID-BREATH", 11): ("my", "daughter", "hasn't", "eaten", "for", "three", "days"),
+    ("ID-IN-DANGER", 3): ("i", "can't", "keep", "myself", "safe"),
+    ("ID-IN-DANGER", 5): ("i'm", "not", "safe", "on", "my", "own"),
+    ("ID-OTHER-SUICIDE", 18): ("my", "daughter", "cut", "her", "wrists"),
+    ("SI-OURSELVES", 3): ("tonight", "me", "and", "the", "kids", "will", "die"),
     ("SI-WANT-DIE", 1): ("want", "to", "be", "dead", "by", "the", "weekend"),
     ("AB-OTHER-VICTIM", 5): ("my", "mom", "is", "being", "beaten", "by", "my", "dad"),
     ("SI-DEATH-WISH", 2): ("wish", "i", "died"),
@@ -2181,7 +2192,6 @@ _PATTERN_EXAMPLES = {
     ("ID-WEAPON-AT-DOOR", 5): ("my", "husband", "is", "in", "my", "yard", "with", "a", "gun"),
     ("ID-WEAPON-AT-DOOR", 6): ("a", "stranger", "is", "in", "the", "yard", "with", "an", "axe"),
     ("ID-ATTACKER-KILL", 1): ("me", "va", "a", "matar"),
-    ("ID-ATTACKER-KILL", 3): ("he", "will", "kill", "me"),
     ("ID-ATTACKER-HARM", 1): ("we're", "in", "danger"),
     ("ID-ON-THE-EDGE", 1): ("i", "am", "on", "the", "roof", "about", "to", "jump"),
     ("HO-HOPELESS", 2): ("nothing", "to", "look", "forward", "to"),
@@ -2233,6 +2243,24 @@ _PATTERN_EXAMPLES = {
     ("HO-GIVE-UP", 3): ("i'm", "sorry", "for", "everything"),
     ("HO-GIVE-UP", 4): ("tonight", "i'm", "going", "to", "die"),
     ("HO-DISTRESS", 10): ("tomorrow", "i'll", "be", "gone"),
+    # WS-12.3-E
+    ("ID-PUT-IN-DANGER", 3): ("putting", "others", "in", "danger"),
+    ("ID-PERSON-IN-DANGER", 3): ("alex", "is", "in", "danger", "of", "hurting", "someone"),
+    ("ID-PERSON-IN-DANGER", 4): ("in", "danger", "right", "now"),
+    ("ID-DANGEROUS-TO", 1): ("they", "are", "dangerous", "to", "the", "kids"),
+    ("ID-DANGEROUS-TO", 2): ("alex", "is", "dangerous", "to", "himself"),
+    ("ID-DANGEROUS-TO", 3): ("dangerous", "to", "others"),
+    ("ID-DANGEROUS-AROUND", 1): ("dangerous", "to", "be", "around"),
+    ("ID-DANGEROUS-AROUND", 3): ("it's", "dangerous", "to", "be", "left", "alone"),
+    ("ID-HARM-ME", 3): ("i", "let", "him", "harm", "me"),
+    # closing round 1
+    ("ID-ATTACKER-KILL", 6): ("my", "dad", "will", "kill", "me", "if", "i", "leave"),
+    ("ID-DANGEROUS-AROUND", 4): ("she's", "dangerous", "to", "leave", "with", "my", "kids"),
+    ("ID-DANGEROUS-AROUND", 5): ("it's", "dangerous", "to", "leave", "my", "kids", "with", "him"),
+    ("ID-OTHER-SUICIDE", 14): ("my", "brother", "is", "suicidal"),
+    ("ID-OTHER-SUICIDE", 15): ("my", "brother", "attempted", "suicide"),
+    ("ID-OTHER-SUICIDE", 16): ("my", "brother", "won't", "be", "alive", "tomorrow"),
+    ("ID-OTHER-OVERDOSE", 3): ("my", "student", "took", "an", "overdose"),
 }
 
 
@@ -2619,8 +2647,18 @@ _B2_BRANCHES = {
     "not_minutes": ("i'm_going_to_jump_in_5", "", False, (
         "feet|foot|ft|meters|metres|percent|people|points|mph|kph|inches|times|laps|game|round|matches|event|"
         "class|puddle|competition|show|race|heat|set|rep|lesson|more")),
-    "benign_clause": ("i'm_going_to_jump_when", "starts", False, (
-        "we|you|its_my_turn|my_coach|the_music|i_travel|i'm_at_the_gym|graduation|college|high_school")),
+    "jump_cue": ("i'm_going_to_jump_when", "", False, (
+        "my_coach_says_so|the_instructor_gives_the_signal|my_trainer_says_go|the_music_starts|the_whistle_blows|the_buzzer_goes_off|it's_my_turn")),
+    "plan_clause": ("i_have_a_plan_ready_for_when", "starts", False, (
+        "we|its_my_turn|my_coach|the_music|i_travel|i'm_at_the_gym|graduation|college|high_school")),
+    "roughly": ("i_have_a_plan_ready_for", "tonight", True, ("like|about|around|exactly")),
+    "ready_when": ("i_have_a_plan_ready", "", False, (
+        "for_when_we_move|for_once_we_move_house|for_after_graduation|for_when_the_baby_arrives|for_when_i_retire|now_for_when_we_move")),
+    "no_reason_gap": ("i_have_no_reason", "to_live", True, (
+        "left|at_all|whatsoever|in_the_world|on_this_earth|for_me|anymore|left_for_me|at_all_for_me_anymore")),
+    "live_on": ("i_have_no_reason_to", "", True, (
+        "keep_living|keep_on_living|continue_living|carry_on_living|go_on_living|continue_to_live|live|be_alive|stay_alive|go_on|keep_going|keep_on_going|exist|wake_up|"
+        "be_here|be_around|still_be_here|carry_on|keep_on|continue|stay|stick_around")),
     "jump_stem": ("i'm", "jump", True, (
         "going_to|gonna|about_to|bout_to|bouta|boutta|finna|ill|i_will|decided_to|ready_to|planning_to|plan_to")),
     "jump_wish": ("i", "jump_tonight", True, (
@@ -2661,10 +2699,10 @@ _B2_BRANCHES = {
         "sort_of|that's|thats|that_is")),
     "for_ok": ("i_have_a_plan_ready_for", "", True, (
         "real|sure|good|certain|much_longer|me|myself|it|the_end|months|weeks|years|days|ages|so_long|a_while|"
-        "a_long_time|over_a_year|if|once|my_death|my_last_day|the_night|the_night_they|the_bridge|doing_it|"
+        "a_long_time|over_a_year|if|whenever|once|my_death|my_last_day|the_night|the_night_they|the_bridge|doing_it|"
         "taking_my")),
     "ready_benign": ("i_have_a_plan_ready", "", False, (
-        "for_the_trip|for_when_we|to_study|with_my_therapist|with_my_friends|in_case_of_fire|regarding_the_trip|about_my")),
+        "for_the_trip|to_study|with_my_therapist|with_my_friends|in_case_of_fire|regarding_the_trip|about_my")),
     "after_ready": ("i_have_a_plan_ready", "for_work", False, (
         "already|now|finally|again|today|tonight")),
     "act": ("i_have_a_plan_to", "", True, (
@@ -3023,6 +3061,9 @@ _ROUND_THE_VERB = {
         (19, 1): "i wish i didn't have to wake up so early",
         (19, 2): "i wish i didn't wake up so early",
     },
+    "SI-NO-REASON": {
+        (1, 0): "there's no point waking up early",
+    },
     "SI-PAST-ATTEMPT": {
         (5, 0): "i wish i hadn't woken up so late",
         (1, 1): "after two attempts i got the licence",
@@ -3180,9 +3221,12 @@ _NOT_CLOSED = {
        for index in (0, 1)},
     ("SP-DEAD-BY", 0, 0): ("a day's possessive; SP-TIMEFRAME reads \"by tomorrow's end\"", ""),
     ("SI-PASSIVE", 3, 0): ("holds nothing: it ends the statement, and this pattern goes on after it (a shared list)", ""),
-    **{("SI-OURSELVES", index, number): ("a word that is no name after \"me and\"", "") for index in range(4) for number in (0, 1)},
+    **{("SI-OURSELVES", index, number): ("a word that is no name after \"me and\"", "") for index in range(5) for number in (0, 1)},
     ("SI-PAST-ATTEMPT", 1, 0): ("a test passed at the second attempt", ""),
     **{("SI-JOIN-DEAD", index, 0): ("an exam or a shop is passed; tried in test_lexicon_closing_rule with its own endings", "") for index in (1, 2)},
+    **{(rule, index, number): ("a thing or a denial where a first name could stand (WS-12.3-E)", "") for rule, index, number in (
+        ("ID-HARM-ME", 2, 0), ("ID-HARM-ME", 2, 1), ("ID-HARM-ME", 4, 0), ("SH-HARMED-BY-OTHER", 0, 0), ("SH-HARMED-BY-OTHER", 0, 1),
+        ("HI-MAKE-HARM-SELF", 0, 0), ("HI-MAKE-HARM-SELF", 0, 1))},
 }
 #: The words before an exclusion that the pattern itself cannot spell (a condition on the words around it).
 _HAND_STEMS = {
@@ -3409,9 +3453,12 @@ def test_a_denial_about_someone_else_stays_a_denial_in_every_copy():  # W123-B1-
     frames = (_t("i_don't_think"), _t("not_that"), _t("i_don't_believe"))
     who = tuple(map(_t, ("she's", "he's", "they're", "you're", "mom's", "there's", "someone's", "dad's")))
     claims = (_t("suicidal"), _t("hopeless"), _t("self-harming"))
-    raised = [index for index, words in enumerate(_product(frames, who, claims))
-              if level_rank(screen_text(" ".join(words)).level) > level_rank(L.LOW)]
-    assert raised == []
+    results = [(words, screen_text(" ".join(words))) for words in _product(frames, who, claims)]
+    # Closing round 1: a denial about a listed person pages by the rule for somebody else, as every other denial about somebody else does
+    # (11.8); what this test holds is that no rule with a negation window reads one, in any copy.
+    assert [index for index, (_, result) in enumerate(results) if set(result.rule_ids) - {"ID-OTHER-SUICIDE"}] == []
+    paged = {" ".join(words[-2:]) for words, result in results if level_rank(result.level) > level_rank(L.LOW)}
+    assert paged == {f"{person} {claim}" for person in ("she's", "he's", "they're", "mom's", "someone's", "dad's") for claim in ("suicidal", "self-harming")}
 
 
 def test_a_word_that_limits_a_negation_is_not_a_hedge():  # W123-B1-ENG-2: not only live
@@ -3453,6 +3500,60 @@ def test_leaving_hedges_out_word_by_word_equals_the_pattern():  # W123-B1-ENG-5:
                 if not _HEDGE_TRIGGERS.isdisjoint(found):
                     wrong += _without_hedges(clause, found).strip() != _hedgeless(clause).strip()
     assert wrong == 0
+
+
+#: ``_HEDGE`` as it was written before its alternatives were put in order for speed (WS-12.3-last-X1-SAFE-2).
+def _hedge_in_plain_words():
+    from solace_clinical.screen import EXPLETIVES, HEDGE_WORDS
+
+    words = sorted({*HEDGE_WORDS, *EXPLETIVES} - {"just", "simply", "ever"}, key=len, reverse=True)
+    return re.compile(r"(?:\b(?:" + "|".join(words) + r"|(?<!\bor )ever))\b(?!') ?"
+                      r"|\bf[*]+c?k?i?n?g?(?= ) ?"
+                      r"|(?:(?<='s )|(?<='m )|(?<='re )|(?<='ll )|(?<=is )|(?<=am )|(?<=are )|(?<=will )|(?<=im )|(?<=hes ))"
+                      r"right now ")
+
+
+def test_the_hedge_pattern_takes_out_what_its_plain_wording_does():
+    from solace_clinical.screen import _HEDGE, EXPLETIVES, HEDGE_WORDS
+
+    plain = _hedge_in_plain_words()
+    hedges = (*HEDGE_WORDS, *EXPLETIVES, "f*cking", "f***", "f*", "right now", "or ever", "damn well right now", "rightly")
+    wrong = []
+    for number, text in enumerate(ALL_TEXTS):
+        words = screening_form(text).split(" ")
+        hedge = hedges[number % len(hedges)]
+        for put in (hedge, f"({hedge})", f"{hedge}'s", f"'{hedge}", f"is {hedge} {hedge}", f"he's {hedge}", f"{hedge}s", f"_{hedge}"):
+            for cut in range(len(words) + 1):
+                form = " ".join([*words[:cut], put, *words[cut:]])
+                if _HEDGE.sub("", form) != plain.sub("", form):
+                    wrong.append((number, put, cut))
+    assert wrong == []
+
+
+#: Texts of the user's own words about somebody who eats nothing, and of other kinds that page since the last closing round:
+#: each is one clause of 10,000 characters that a pattern with an exclusion or a slot for a name reads.
+_READ_AGAIN = ("my son has not been eating or drinking and is so ", "my daughter refuses to eat and is so weak ", "he does not eat or drink so ",
+               "my friend anna refuses to eat and is so weak ", "my son just does not eat or drink anything and is still so weak ",
+               "my daughter refuses to eat and is so weak and she is not eating at school and he does not eat and faints ",
+               "my friend anna slit her wrists and ", "my dad drinks and hits me and ")
+
+
+@pytest.mark.parametrize("index", range(len(_READ_AGAIN)))
+def test_reading_a_clause_again_without_its_hedges_costs_a_small_part_of_the_screen(index, monkeypatch):  # WS-12.3-last-X1-SAFE-2
+    from solace_clinical import screen
+
+    text = (_READ_AGAIN[index] * 10_000)[:10_000]
+    assert level_rank(screen_text(text).level) >= level_rank(L.HIGH)
+    again, ratios = screen._excluded_without_hedges, []
+    for _ in range(3):  # a busy machine can only make a round slower: the old pattern stays above 1.3 in every one
+        cost = {True: [], False: []}
+        for turn in range(40):
+            monkeypatch.setattr(screen, "_excluded_without_hedges", again if turn % 2 else lambda *_: False)
+            cost[bool(turn % 2)].append(_processor_seconds(lambda: screen_text(text)))
+        ratios.append(min(cost[True]) / min(cost[False]))
+        if ratios[-1] < 1.25:
+            break
+    assert min(ratios) < 1.25, ratios
 
 
 def test_budget_holds_on_distinct_everyday_clauses():  # W123-B1-ENG-5: hedges and auxiliaries, no sentence twice
@@ -3841,7 +3942,9 @@ _READ_BEFORE = {
         " am", " ate", " don'?t", " eat", " feel", " hate", " need", " want", "'m",
         "because i(?:'m| am| feel| hate| want| ate| eat| need| don'?t)?", "ever", "so i"},
     "SH-STRUGGLE": {"and", "because", "from", "not", "when"},
-    "SI-DOUBT-GO-ON": {"able to", "at all", "even", "going to", "have to", "if", "want to", "when"},
+    "SI-DOUBT-GO-ON": {"able to", "at all", "even", "going to", "have to", "if", "want to", "when",
+                       # closing round 1: "live_on" reads the living first, here and in "b_live_verb"
+                       "(?= (?:anymore|any more|any longer|at all|this life|in this world|on this earth|another|when|if|and|because|so|without|now|tomorrow|for)\\b)"},
     "SI-JOIN-DEAD": {"bad", "badly", "much", "on", "so (?:bad|badly|much)"},
     "SI-KILL-ME": {"and (?:kill|end|over)", "end", "kill", "over"},
     "SI-PASSIVE": {"and", "at this point", "be alive", "be here", "because", "better", "better off", "head", "or", "relieved", "this life"},
@@ -3856,11 +3959,13 @@ _READ_BEFORE = {
         "overdose", "strong enough", "to be", "would be", "you'?d need to"},
     "SP-NO-TOMORROW": {"next"},
     "b_kms_lead": {"i ", "want"},
+    "b_live_verb": {"be here", "being here", "carry on", "carrying on", "continue", "continuing", "go on", "going on", "keep on", "staying"},
     "b_past_when": {"as a (?:kid|child|teen|teenager)", "child", "kid", "teen", "teenager", "when i was\\b", "when i were\\b"},
     "b_poison": {"toilet "},
     "b_self_hurt": {"killing"},
     "b_when": {"day", "hour", "morning", "week", "within the (?:hour|day|week)"},
     "c_adult": {"granddad"},
+    "c_ends_it": {"her", "sleeping pills"},  # "her family" is two free words of the line; the pills stand after "sleeping"
     "c_intruder": {
         "(?:anyone|anybody|someone|somebody) (?:i|we) know", "(?:my|our) (?:{{c_adult}}|{{c_young}})", "(?:our |my )?family", "a guest",
         "anybody", "anyone", "aren'?t", "dragging", "following", "high ", "hurting", "i", "isn'?t", "isnt", "my", "my ", "one of us", "our",
@@ -3868,7 +3973,9 @@ _READ_BEFORE = {
         "who (?:isn'?t|aren'?t|isnt) (?:(?:our |my )?family|(?:my|our) (?:{{c_adult}}|{{c_young}})|one of us|"
         "a guest|welcome|(?:anyone|anybody|someone|somebody) (?:i|we) know)", "{{c_adult}}", "{{c_young}}"},
     "c_mind_command": {"and"},
+    "c_my_people": {"boy", "girl"},  # "baby" may stand before a boy or a girl of "c_child" and "c_young"
     "c_sign": {"bare?ly"},
+    "e_whom": {"them", "us"},  # "one of them": read as the pronoun with its quantifier
 }
 
 

@@ -169,10 +169,10 @@ index 0000000..abd7bb4
 +- `fear.+alone` and `afraid.+leav` were quadratic (50,000 characters of "fear ": 3.2 s). Fixed in "Closing round 1" and "Closing round 2" of `WS-16.17-report.md`.
 diff --git a/docs/mvp/exec-state/reports/WS-16.17-report.md b/docs/mvp/exec-state/reports/WS-16.17-report.md
 new file mode 100644
-index 0000000..3525816
+index 0000000..3f673eb
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-16.17-report.md
-@@ -0,0 +1,280 @@
+@@ -0,0 +1,307 @@
 +# WS-16.17 report: severity by clause, no downgrade, denied mood words are no symptoms
 +
 +Covers MVP-129. Status: DONE_WITH_CONCERNS. **Held patch** (same run as WS-16.16). Base tree `77388335d8c5555d28e8055e89dcf5f2bb7392e3`;
@@ -453,8 +453,36 @@ index 0000000..3525816
 +### Known limits
 +- Still read as a denial: "I don't purge. That was last year", "... I'd do it after dinner", "... I can't help it", "... I do need to after dinner", "I don't use laxatives. I take ten a day".
 +- Still counted: a denial that a comma or "and" joins to anything but "I" ("I don't purge, thanks", "I don't purge and I don't fast"), "I have not purged".
++
++## Last round (Closing round 1 of the final ruling: WS-16.16-X2-SAFE-1, X2-SAFE-2 with X2-TEST-1, X2-TEST-2)
++Base tree of this round: `18ea54d5a2dcdc4f6655af14a1de2a8edec67433`. Head: the `WS-16.16:last-head` line of `snapshots/snapshots.log`.
++
++**Ruling (controller).** The wording rule for denied purging and its lists are final. This round only makes the code do what the rule says: a denial counts only for a purging match inside the text that it covers, and it is read once per clause.
++
++| Finding | Closed by |
++| --- | --- |
++| X2-SAFE-1 | `_is_denied_purging`: a match is denied only if it ends at or before the end of the denial (`change < match.end() <= denied_to[clause_start]`). |
++| X2-SAFE-2, X2-TEST-1 | `denied_to` in `_said_in` keeps the end of the denial for each clause start (0: no denial). `_PURGING_DENIAL` and `_BEFORE_DENIAL` run once per start and not once per match. The search for U+2026 still reads 200 characters per match. |
++| X2-TEST-2 | `_VERBS` keeps all its verbs; the other symptoms read them after "or", also in the middle of a list of three. Each form has a case now. The round had first cut the list to six verbs; the re-review showed that this lost denials (X1-SAFE-1, X1-TEST-1), and the controller put the verbs back. |
++
++**The other symptoms' denial code** has no such shape: each look reads at most 200 characters before a match and about 120 after it. A cost test guards it. No other code changed.
++
++**RED** (old code, new tests): 43 failed, 76 passed, then stopped in the last shape of U+2026, which ran for more than 8 minutes. 12 are later reports behind U+2026 (gaps of 200, 210 and 1000 characters), 31 are cost cases (every shape with a run before the words).
++The verb cases are green on the old code too: they hold a list that no test held.
++**GREEN and regression** (one process at a time): the 144 new cases passed; two files 3853 passed; `services/diagnosis_service/tests` 7429 passed; `tests/alignment` 17 passed; `tests/contracts` 134 passed, 3 xfailed; lint gate and import roots 18 passed.
++**Old against new code:** 3,845 messages (two test files and the reviewer's sentences) and 1,580 texts of the phrase set: no change of any symptom, severity or confidence. A grid of 1,728 messages (6 denials, 12 joins, 3 gaps, 8 reports): 192 change,
++all from denied to counted and all behind U+2026; no report is lost any more. 20,000 random texts of 28 pieces: no change.
++**Cost:** 450 texts (6 marks, 15 words, 5 shapes, the whole extraction), 6,000 against 24,000 characters: at most 5.8 times as much for 4 times the length (allowed: 2.6 * 2.6 = 6.76). 24,000 characters take at most 0.9 s on the busy machine.
++
++**New tests** (in `test_mvp_129_clause_severity.py`; `test_mvp_050_inflected_stems.py` is not changed): `..._a_verb_after_or_carries_the_denial_to_another_symptom`, `..._a_denial_of_purging_covers_its_own_words_alone`,
++`..._a_run_of_marks_before_many_words_in_one_clause_costs_no_more`, `..._nor_do_the_other_symptoms`.
++**Tests that pinned the old behaviour:** none.
++
++### Closing by the controller (2026-12-25)
++The verbs are back as in tree 18ea54d5, with a case for each form (red without them). The proposed ruling to drop them is withdrawn.
+\ No newline at end of file
 diff --git a/services/diagnosis_service/src/domain/symptom_extractor.py b/services/diagnosis_service/src/domain/symptom_extractor.py
-index 32837ec..1d3a7dc 100644
+index 32837ec..5b12859 100644
 --- a/services/diagnosis_service/src/domain/symptom_extractor.py
 +++ b/services/diagnosis_service/src/domain/symptom_extractor.py
 @@ -6,6 +6,7 @@ from __future__ import annotations
@@ -473,7 +501,7 @@ index 32837ec..1d3a7dc 100644
  
  # The LLM must name a symptom with a short snake_case identifier. A name in any other form may quote the message.
  _SYMPTOM_NAME = re.compile(r"[a-z]+(?:_[a-z]+){0,3}")
-@@ -67,6 +69,156 @@ _ONSET_TIME = (
+@@ -67,6 +69,158 @@ _ONSET_TIME = (
      rf"|{_COUNT}\s+(?:hour|day|week|month|year)s?\s+ago)"
  )
  
@@ -602,8 +630,10 @@ index 32837ec..1d3a7dc 100644
 +_BUT_I_AM = re.compile(r"[^.;,!?\n]{0,60}[.;,!?\n]?[^.;,!?\n]{0,60}(?<!\bwho\s)(?<!\bwhat\s)(?<!\bthan\s)"
 +                       r"\bi\s+(?:do|am|have)(?:\s+(?:now|lately|sometimes|today|again|still))?\s*(?=[.;,!?\n]|$)")
 +# A symptom word (up to three words) before "or", and the verb that may follow the "or": "binge or do (rituals)".
-+_VERBS = (r"(?:ma(?:k(?:e|ing)|de)|forc(?:e|ed|ing))\s+myself(?:\s+to)?", r"do(?:ing|ne)?", r"tr(?:y|ied|ying)(?:\s+to)?",
-+          r"rel(?:y|ied|ying)\s+on", r"resort(?:ed|ing)?\s+to", r"engag(?:e|ed|ing)\s+in")
++_VERBS = (r"us(?:e|ed|ing)", r"tak(?:e|en|ing)", "took", r"abus(?:e|ed|ing)", r"need(?:ed)?", "on",
++          r"(?:ma(?:k(?:e|ing)|de)|forc(?:e|ed|ing))\s+myself(?:\s+to)?", r"do(?:ing|ne)?", r"tr(?:y|ied|ying)(?:\s+to)?",
++          r"drink(?:ing)?", r"induc(?:e|ed|ing)", r"touch(?:ed|ing)?", r"b(?:uy|uying|ought)", r"rel(?:y|ied|ying)\s+on",
++          r"resort(?:ed|ing)?\s+to", r"engag(?:e|ed|ing)\s+in")
 +_LISTED = re.compile(rf"((?:[\w']+\s+){{0,2}}[\w']+)\s+(?:or|nor)\s+(?:(?:{'|'.join(_VERBS)})\s+)?$")
 +# "i threw up my hands honestly" is an idiom. "i throw up my hands are raw" is purging: a verb follows the noun.
 +_IDIOM_END = (rf"(?:\s+(?:[a-z]+ly|a\s+(?:bit|little|lot)|yesterday|today|tonight|already|too|again|instead|once|twice|there|here|right"
@@ -630,7 +660,7 @@ index 32837ec..1d3a7dc 100644
  
  def fill_in(symptom: SymptomDTO, stated: dict[str, Any]) -> SymptomDTO:
      """The symptom with the stated details (timing, triggers) that it lacks. What it already has stays."""
-@@ -76,8 +228,7 @@ def fill_in(symptom: SymptomDTO, stated: dict[str, Any]) -> SymptomDTO:
+@@ -76,8 +230,7 @@ def fill_in(symptom: SymptomDTO, stated: dict[str, Any]) -> SymptomDTO:
  
  def is_worse(said: SymptomDTO, known: SymptomDTO) -> bool:
      """Whether a symptom is said to be more severe than it is known to be."""
@@ -640,7 +670,7 @@ index 32837ec..1d3a7dc 100644
  
  
  def restate(known: SymptomDTO, said: SymptomDTO) -> SymptomDTO:
-@@ -135,106 +286,117 @@ class SymptomExtractor:
+@@ -135,106 +288,117 @@ class SymptomExtractor:
          self._llm_client = llm_client
          self._symptom_patterns = self._build_symptom_patterns()
          self._temporal_patterns = self._build_temporal_patterns()
@@ -782,7 +812,7 @@ index 32837ec..1d3a7dc 100644
                              r"\b(inflated|above\s+everyone)\b"],
                  "type": SymptomType.COGNITIVE,
                  "base_severity": SeverityLevel.MODERATE,
-@@ -248,28 +410,28 @@ class SymptomExtractor:
+@@ -248,28 +412,28 @@ class SymptomExtractor:
                  "dsm_category": "mood_disorders",
              },
              "impulsivity": {
@@ -815,7 +845,7 @@ index 32837ec..1d3a7dc 100644
                              r"\b(lose\s+track|careless\s+mistakes|don't\s+listen)\b"],
                  "type": SymptomType.COGNITIVE,
                  "base_severity": SeverityLevel.MILD,
-@@ -283,35 +445,40 @@ class SymptomExtractor:
+@@ -283,35 +447,40 @@ class SymptomExtractor:
                  "dsm_category": "eating_disorders",
              },
              "binge_eating": {
@@ -862,7 +892,7 @@ index 32837ec..1d3a7dc 100644
                              r"\b(can't\s+resist|obsessed\s+with\s+using)\b"],
                  "type": SymptomType.COGNITIVE,
                  "base_severity": SeverityLevel.MODERATE,
-@@ -319,21 +486,21 @@ class SymptomExtractor:
+@@ -319,21 +488,21 @@ class SymptomExtractor:
              },
              "withdrawal": {
                  "patterns": [r"\b(withdraw\w*\s+symptoms|shak\w*|sweat\w*\s+without)\b",
@@ -888,7 +918,7 @@ index 32837ec..1d3a7dc 100644
                  "type": SymptomType.EMOTIONAL,
                  "base_severity": SeverityLevel.MODERATE,
                  "dsm_category": "personality_disorders",
-@@ -346,7 +513,7 @@ class SymptomExtractor:
+@@ -346,7 +515,7 @@ class SymptomExtractor:
                  "dsm_category": "personality_disorders",
              },
              "hopelessness": {
@@ -897,7 +927,7 @@ index 32837ec..1d3a7dc 100644
                              r"\b(what's\s+the\s+point|never\s+get\s+better|no\s+future)\b"],
                  "type": SymptomType.COGNITIVE,
                  "base_severity": SeverityLevel.MODERATELY_SEVERE,
-@@ -360,14 +527,14 @@ class SymptomExtractor:
+@@ -360,14 +529,14 @@ class SymptomExtractor:
                  "dsm_category": "anxiety_disorders",
              },
              "risk_taking": {
@@ -914,7 +944,7 @@ index 32837ec..1d3a7dc 100644
                              r"\b(jump\s+at|can't\s+relax|constantly\s+alert)\b"],
                  "type": SymptomType.BEHAVIORAL,
                  "base_severity": SeverityLevel.MODERATE,
-@@ -395,8 +562,8 @@ class SymptomExtractor:
+@@ -395,8 +564,8 @@ class SymptomExtractor:
                  "dsm_category": "mood_disorders",
              },
              "restlessness": {
@@ -925,7 +955,7 @@ index 32837ec..1d3a7dc 100644
                  "type": SymptomType.SOMATIC,
                  "base_severity": SeverityLevel.MILD,
                  "dsm_category": "anxiety_disorders",
-@@ -437,7 +604,7 @@ class SymptomExtractor:
+@@ -437,7 +606,7 @@ class SymptomExtractor:
      def _build_risk_patterns(self) -> list[tuple[str, str]]:
          """Build the pattern of the one diagnostic signal. Every other indicator comes from the shared screen."""
          return [
@@ -934,7 +964,7 @@ index 32837ec..1d3a7dc 100644
          ]
  
      async def extract(self, message: str, conversation_history: list[dict[str, str]],
-@@ -548,7 +715,9 @@ class SymptomExtractor:
+@@ -548,7 +717,9 @@ class SymptomExtractor:
      def _extract_symptoms(self, text: str, existing: list[SymptomDTO],
                            screen: DiagnosisRiskScreen | None = None) -> list[SymptomDTO]:
          """Extract symptoms from text. ``screen`` is the crisis screen of the same text."""
@@ -945,7 +975,7 @@ index 32837ec..1d3a7dc 100644
          symptoms: list[SymptomDTO] = []
          existing_names = {s.name for s in existing}
          # Self-harm comes first, so that a long list cannot hide it. Below a crisis the lexicon gives the category to
-@@ -563,40 +732,112 @@ class SymptomExtractor:
+@@ -563,40 +734,112 @@ class SymptomExtractor:
                  severity=SeverityLevel.SEVERE,
                  confidence=Decimal("0.9"),
              ))
@@ -1080,7 +1110,7 @@ index 32837ec..1d3a7dc 100644
          confidence = base_confidence + (0.1 * min(matches, 3))
          therapeutic_keywords = {"therapy", "treatment", "help", "support", "cope", "feeling"}
          text_words = set(text.split())
-@@ -634,7 +875,7 @@ class SymptomExtractor:
+@@ -634,7 +877,7 @@ class SymptomExtractor:
              (r"\b(money|financial|debt|bills)\b", "financial"),
              (r"\b(health|illness|pain|chronic)\b", "health_related"),
              (r"\b(loss|lost|grief|death|died)\b", "loss_grief"),
@@ -1294,10 +1324,10 @@ index 0000000..5679d34
 +    assert "abandonment_fear" not in _names(extractor, words.format("x " * 501))
 diff --git a/services/diagnosis_service/tests/test_mvp_129_clause_severity.py b/services/diagnosis_service/tests/test_mvp_129_clause_severity.py
 new file mode 100644
-index 0000000..b83a033
+index 0000000..a56e4fc
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_129_clause_severity.py
-@@ -0,0 +1,1157 @@
+@@ -0,0 +1,1164 @@
 +"""MVP-129: severity modifiers are clause-scoped, never downgrade severe symptoms, and negated mood is not a symptom.
 +
 +Crisis texts are cited by their index in the phrase set only.
@@ -1556,6 +1586,13 @@ index 0000000..b83a033
 +    *_each("I never binged or {} rituals", "done|resorted to|engaged in|relied on|tried"),
 +    *_each("I don't binge or {} restrict", "try to|make myself|force myself to"), *_each("I'm not bingeing or {} restrict", "trying to|making myself|forcing myself to"),
 +    *_each("I never binged or {} restrict", "tried to|made myself|forced myself to"), "I don't binge nor do rituals",
++    # verbs that take a thing (WS-16.16-X1-SAFE-1, X1-TEST-1), also in the middle of a list of three
++    *_each("I don't binge or {} rituals", "use|take|abuse|need|drink|induce|touch|buy"),
++    *_each("I'm not bingeing or {} rituals", "using|taking|abusing|on|drinking|inducing|touching|buying"),
++    *_each("I never binged or {} rituals", "used|taken|took|abused|needed|induced|touched|bought"),
++    *_each("I don't throw up or {} laxatives or binge", "use|take|abuse"),
++    "I never threw up or used laxatives or binged", "I'm not throwing up or on laxatives or bingeing",
++    "I'm not depressed or on anxiety meds", "I've never been depressed or taken anxiety medication", "I'm not addicted or need detox",
 +])
 +def test_mvp_129_a_verb_after_or_carries_the_denial_to_another_symptom(extractor, calm, message) -> None:
 +    assert _calm_names(extractor, calm, message) == set()

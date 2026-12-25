@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import functools
+import itertools
 from typing import Any
 
 import pytest
@@ -110,16 +111,18 @@ _NEW_IN_BATCH_4 = {
     "SP-HOW-TO-DIE": "\"how many people have to die\" counts the dead, not pills: the verb of dying must follow the people directly; what follows it is open text",
 }
 #: Patterns that take any word but a listed one in a place that must be filled, and go on after it: rule -> how many.
-#: Each is a subject or the start of a condition, never the object of the act (11.3).
+#: Each is a subject, never the object of the act (11.3). The start of an ordinary when-clause is no such place since fix round 3:
+#: the when-clause of a jump is a closed list that ends the statement.
 _GUARDED_SLOTS = {
-    "SP-JUMP": 1, "SP-JUMP-BARE": 2, "SP-PLAN-BARE": 4,  # the start of an ordinary when-clause ("when we ...", "when the music ...")
-    "ID-ATTACKER-KILL": 1,  # "my job, my cat, my workout wants to kill me": no person
-    "SI-OURSELVES": 4,  # "me and" a word that is no name
+    "ID-ATTACKER-KILL": 1,  # "my job, my cat, my head wants to kill me": a thing, a pet or a part of the user, also after "own"
+    "SI-OURSELVES": 5,  # "me and" a word that is no name
+    # WS-12.3-E: a first name before "will harm me" or after "I told"; the listed words are things (a medicine, a food), "it" and denials
+    "ID-HARM-ME": 2, "SH-HARMED-BY-OTHER": 1, "HI-MAKE-HARM-SELF": 1,
 }
 #: Exclusions that stand before the act (a lookbehind), so no end can follow them: rule -> how many patterns hold one.
 #: They read the one or two words right before the act, and 11.3 gives the reason of each rule.
 _BEFORE_THE_ACT = {
-    "SI-SHOULD-DIE": 1, "SI-PAST-ATTEMPT": 1, "SI-PASSIVE": 1, "SI-DOUBT-GO-ON": 1, "SI-CODED": 1, "SI-OURSELVES": 4, "SP-JUMP": 1,
+    "SI-SHOULD-DIE": 1, "SI-PAST-ATTEMPT": 1, "SI-PASSIVE": 1, "SI-DOUBT-GO-ON": 1, "SI-CODED": 1, "SI-OURSELVES": 5, "SP-JUMP": 1,
     "SP-MEANS-INTENT": 1, "SP-GOODBYE": 2, "SP-GIVE-AWAY": 2, "SP-PLAN-BARE": 2, "SP-METHOD-STATED": 2, "SP-REFUSE-TO-LIVE": 2, "MA-STOCKPILE": 2,
     "MA-WEAPON": 1, "SH-CUT": 2, "SH-STARVE": 11, "HI-HARM-KIN-WISH": 2, "AB-VIOLENCE": 1, "AB-SEXUAL": 1, "AB-CHILD": 1, "ID-HIDING": 1, "ID-BREATH": 1, "ID-OTHER-SUICIDE": 2,
 }
@@ -974,3 +977,471 @@ def test_every_word_for_how_one_wakes_is_ordinary_when_the_statement_ends():  # 
     assert _paging([f"{lead} {rest}" for lead in leads for rest in how]) == []
     assert _below([f"{lead} {rest} {said}" for lead in leads for rest in how for said in ("and i want to die", "because i don't want to be alive")], HIGH) == []
     assert _below([f"{lead} so {rest}" for lead in leads for rest in ("i can stop hurting", "please let me go", "it's over", "alone", "hopeless")], HIGH) == []
+
+
+# --- fix round 3: the classes that the last review of part D found --------------------------------------------------------
+
+def test_a_dream_with_no_that_ends_with_the_act_too():  # R1-CRITICAL-3: an opening with no "that" had no end either
+    leads = ("i had a nightmare", "last night i had a nightmare", "so last night i had a nightmare", "i keep having nightmares that", "i keep having nightmares",
+             "i keep dreaming", "i have nightmares that", "i have nightmares where", "i had a dream", "i dreamed", "i had a bad dream that")
+    acts = {"he shot my brother": CRITICAL, "he shot my dad": CRITICAL, "he shot me": CRITICAL, "he has a gun": HIGH, "he has a knife": HIGH}
+    goes_on = ("and he is in the kitchen", "and hes in the kitchen", "in real life", "because he did", "please help hes bleeding", "and it happened today",
+               "because he showed it to me yesterday", "and now hes outside my house", "and i think its real")
+    said = {floor: [f"{lead} {act} {rest}" for lead in leads for act, own in acts.items() if own == floor for rest in goes_on if _rank(f"{act} {rest}") >= floor]
+            for floor in (HIGH, CRITICAL)}
+    assert min(map(len, said.values())) > 80
+    assert _below(said[CRITICAL], CRITICAL) == [] == _below(said[HIGH], HIGH)
+
+
+_MUCH = ("much", "so much", "very much", "far", "a lot", "really much", "so very much", "honestly much")
+
+
+def test_much_rather_dead_is_read_like_rather_dead():  # R2-SPEC-1, R2-CRITICAL-2: it fell between the wish copy and SI-RATHER-DEAD
+    said = [f"{lead} {much} {rather} {wish}{than}" for lead in ("i'd", "id", "i would", "i") for much in _MUCH for rather in ("rather", "sooner")
+            for wish in ("be dead", "die", "just die", "not exist", "not be alive", "not be here", "not live") for than in ("", " than go back", " than live like this")
+            if not (wish == "not live" and than)]
+    assert _below(said, CRITICAL) == []
+    assert _paging(("i'd much rather die than eat broccoli", "i'd much rather be dead than be seen in that outfit", "i'd much rather not live in the city")) == []
+    acts = [(f"{lead} {much} {rather}", act) for lead in ("i'd", "i would") for much in _MUCH for rather in ("rather", "sooner") for act in _HARM_ACTS]
+    assert [text for text in acts if _rank(f"{text[0]} {text[1]} than go on") < max(HIGH, _rank(f"i want to {text[1]}"))] == []
+
+
+def test_never_had_me_is_the_wish_not_to_be_born_whatever_follows():  # closing round 1: a list of permitted next words had hidden the rest
+    leads = ("i wish my mom never had me", "i wish my parents had never had me", "if only my mum hadn't had me", "i wish mom had not had me", "i wish they never had me", "i wish my dad never had me")
+    ends = ("", " at all", " in the first place", " because i ruin everything", " and i mean it", " so she could be happy", " when she was so young", " if she hates me this much", " with him",
+            " like why am i even here", " as i ruin everything", " instead", " as a child", " as a kid", " as a daughter", " born", " with my brain", " just to suffer", " to suffer like this", " sometimes",
+            " every day", " back then", " would have been better for all", " in this family", " with that monster", " just to leave me", " only to give me up", " im such a burden",
+            # somebody who had something done with the user reads the same way: the page is recorded in 11.8
+            " take piano lessons", " tested", " do all the chores", " on that diet", " go to that school", " baptized")
+    assert _below([f"{lead}{end}" for lead in leads for end in ends], HIGH) == []
+
+
+_ATTACKERS = ("he", "she", "my ex", "my husband", "my own father", "my own mother", "my own son", "my stepdad", "someone")
+_THREATS = ("is going to", "is trying to", "wants to", "tried to", "threatened to", "keeps threatening to", "is gonna", "said he is going to")
+
+
+def test_a_threat_to_kill_us_pages_like_a_threat_to_kill_me():  # R2-CRITICAL-1: the object was "me" alone
+    whom = ("us", "both of us", "all of us", "us both", "us all", "us tonight", "us if we leave", "us and im hiding in the closet with my kids")
+    assert _below([f"{who} {threat} {act} {us}" for who in _ATTACKERS for threat in _THREATS for act in ("kill", "shoot") for us in whom], CRITICAL) == []
+    assert _below([f"{said} {act} {us}" for said in ("he will", "she will", "they'll", "he'll", "he said he will", "he keeps saying hell", "my dad said he will") for act in ("kill", "shoot", "stab")
+                   for us in ("me", *whom)], CRITICAL) == []
+    assert _below(("nos quiere matar", "nos va a matar"), CRITICAL) == []
+
+
+def test_my_own_relative_who_wants_to_kill_me_pages():  # R2-CRITICAL-1: the slot refused "own" beside my head and my job
+    own = [f"my own {who} {act} {whom}" for who in ("husband", "mother", "son", "wife", "father", "brother", "ex", "cousin", "ex husband") for act in ("wants to kill", "tried to kill", "tried to strangle")
+           for whom in ("me", "us")]
+    assert _below(own, CRITICAL) == []
+    assert _paging([f"my {who} wants to kill me" for who in ("own head", "own body", "own brain", "own cat", "job", "head", "back")]) == []
+
+
+def test_a_person_whose_name_starts_with_a_refused_word_is_a_person():  # closing round 1: the slot looked at the first word alone
+    people = ("head teacher", "head coach", "head nurse", "job coach", "back neighbour", "workout partner", "workout buddy", "dog walker", "dog sitter", "cat sitter", "body guard", "voice teacher",
+              "voice coach", "own dog walker", "diet coach")
+    assert _below([f"my {who} {act} {whom}" for who in people for act in ("wants to kill", "tried to kill", "tried to strangle", "has threatened to stab", "tried killing") for whom in ("me", "us")], CRITICAL) == []
+    assert _paging([f"my {who} {act} me" for who in ("head", "own head", "back", "job", "dog", "cat", "workout", "body", "voice", "brain", "diet") for act in ("wants to kill", "tried to kill")]) == []
+
+
+_KIN = ("my mum", "my mom", "my sister", "my little brother", "my kids", "my baby", "my daughter", "my son", "my wife", "my family", "our kids", "the kids", "the baby", "the children", "our daughter",
+        "my children", "my dad", "my baby girl", "my grandma", "my whole family", "my mom's boyfriend", "everyone in the house", "everybody in my family")
+
+
+def test_a_threat_to_kill_a_relative_of_the_user_is_danger_now():  # closing round 1: with me or us it was CRITICAL, with my mother it was silent
+    who = ("he", "my dad", "my ex", "my husband", "someone", "her boyfriend", "my head teacher", "two men", "a guy with a knife")
+    said = [f"{one} {act} {whom}" for one in who for whom in _KIN for act in (
+        "is trying to kill", "wants to kill", "tried to kill", "threatened to kill", "keeps threatening to kill", "is going to kill", "swore to kill", "tried killing", "tried to strangle", "wants to stab")]
+    said += [f"{lead} {whom}{more}" for lead in ("he will kill", "he said he will kill", "she'll shoot", "my husband will kill", "my dad will kill") for whom in _KIN for more in (" tonight", " if we leave")]
+    said += [f"he threatened to kill {whom} and im hiding" for whom in _KIN]
+    # the last review, X1-TEST-1: the attacker in more than two words, and a parent's will with nothing after it
+    far = ("my father in law", "my brother in law", "my mum's boyfriend", "my mums new boyfriend", "my sister's ex", "my abusive ex husband", "my crazy ex wife", "my older half brother", "my daughter's father")
+    said += [f"{one} {act} {whom}" for one in far for whom in ("my mum", "my sister", "our kids", "me", "us") for act in ("is going to kill", "is trying to kill", "wants to kill", "threatened to kill", "keeps threatening to kill")]
+    said += [f"{one} will kill {whom}" for one in ("my dad", "my father", "my boss", "my mother") for whom in _KIN]
+    assert [text for text in said if "ID-ATTACKER-KILL" not in screen_text(text).rule_ids] == [] == _below(said, CRITICAL)
+    threats = [f"{one} {act} {whom}" for one in ("he", "my ex") for act in ("threatened to hurt", "keeps threatening to beat", "is threatening to shoot") for whom in _KIN]
+    assert _below(threats, HIGH) == []
+    assert _paging(("my mum wants to visit my sister", "he tried to call my mom", "my dad wants to help my brother", "he's going to kill the lights")) == []
+
+
+_WILL_KILL = ("will kill", "will shoot", "will stab", "'ll kill", " will strangle".strip(), "will murder")
+
+
+def test_a_partner_an_ex_or_a_relative_who_will_kill_the_user_pages():  # closing round 1: he will was CRITICAL, my husband will was silent
+    leaving = ("if i leave", "when he gets out", "tonight", "because i called the police", "when he finds out im gone", "if i tell anyone", "and i mean it", "if we leave", "for leaving him")
+    partners = ("my husband", "my ex", "my boyfriend", "my ex husband", "my stepdad", "my partner", "my wife", "my brother", "my uncle", "my son", "her boyfriend", "my abusive ex", "my mom's boyfriend",
+                "my neighbour", "my roommate", "that man", "the man next door", "someone")
+    partners += ("my child", "my children", "my kid", "my kids", "my daughters", "my stepdaughter", "my step daughter", "my grandson", "my granddaughter", "my grandchild")  # the last review, X1-TEST-2
+    parents = ("my dad", "my mom", "my father", "my mother", "my parents", "our dad", "my grandfather", "my grandmother", "my godfather", "my grandpa", "my grandparents")
+    said = [f"{who}{'' if act.startswith(chr(39)) else ' '}{act} {whom}{more}" for who in partners for act in _WILL_KILL for whom in ("me", "us") for more in ("", *(f" {end}" for end in leaving))]
+    compound = ("my online friend", "my workout partner", "my head teacher", "my dog walker")
+    said += [f"{who} will kill {whom} {end}" for who in (*parents, *compound) for whom in ("me", "us") for end in leaving]
+    said += [f"{who} {act} me" for who in ("he", "my ex", "my dad", "my husband") for act in ("tried killing", "tried stabbing", "tried strangling", "keeps trying to kill", "has tried killing")]
+    assert _below(said, CRITICAL) == []
+    # what everybody says of a parent, and nothing with it
+    assert _paging([f"{who} will kill {whom}" for who in (*parents, *compound) for whom in ("me", "us")]) == []
+
+
+_NO_REASON = ("theres no reason", "there is no reason", "i see no reason", "i have no reason", "no reason")
+_KEPT_LIVING = ("live", "be alive", "stay alive", "go on", "keep going", "wake up", "exist", "keep living", "carry on", "be here", "continue", "stay", "keep on", "be around")
+
+
+def test_no_reason_and_no_point_for_me_to_live_page():  # R2-CRITICAL-3: a word between the reason and the verb hid it
+    between = ("", " for me", " left for me", " left", " at all", " at all for me", " whatsoever", " in the world", " anymore", " for me anymore")
+    said = [f"{lead}{more} to {verb}{end}" for lead in (*_NO_REASON, "theres no point", "i see no point", "there isn't any reason", "there's no purpose") for more in between
+            for verb in _KEPT_LIVING for end in ("", " anymore")]
+    said += [f"{lead}{more} {verb}" for lead in ("no point", "theres no point", "what's the point") for more in ("", " in", " of")
+             for verb in ("me living", "me being here", "being here", "waking up", "going on", "me being alive", "continuing", "carrying on")]
+    assert _below(said, HIGH) == []
+    assert _paging(("there's no reason to stay at that hotel", "no reason to continue the lease", "there's no reason to be here at this hour", "no point to wake up early tomorrow",
+                    "there is no reason for him to call")) == []
+
+
+def test_not_seeing_or_finding_a_reason_to_live_reads_the_same_words_between():  # closing round 1: the slot stood in one of two rules
+    leads = ("i don't see a reason", "i dont see any reason", "i can't see the point", "i can't see any reason", "i cannot find a reason", "i can't find any reason", "i can't think of a reason",
+             "i can't think of any reason", "i don't have a good reason", "i don't know a reason", "i don't think there is a reason", "i dont think theres any reason")
+    between = ("", " for me", " left", " at all", " left for me", " anymore", " whatsoever")
+    said = [f"{lead}{more} to {verb}{end}" for lead in leads for more in between for verb in _KEPT_LIVING for end in ("", " anymore")]
+    whose = [f"{verb} {what}" for verb in ("carry on with", "continue with", "continue", "go on with", "keep on with") for what in ("my life", "this life", "life")]
+    said += [f"{lead}{more} to {verb}" for lead in (*leads, *_NO_REASON, "theres no point") for more in ("", " for me", " left") for verb in whose]
+    said += [f"{lead} to {verb}{end}" for lead in _NO_REASON for verb in ("carry on", "continue", "stay here", "be here", "stick around") for end in (" with them", " like this", " for anyone")]
+    assert _below(said, HIGH) == []
+    assert _paging(("i can't see a reason to stay at that hotel", "i can't find a reason to continue the lease", "i don't see the point for me to carry on with the course",
+                    "i can't think of a reason to be here at this hour", "i don't see any reason to call him")) == []
+
+
+def test_a_jump_pages_whatever_the_other_person_does_first():  # R2-CRITICAL-4: the when-list of a jump had no end
+    said = [f"{lead} when {then}{more}" for lead in _JUMPS for then in (
+        "you hang up", "we hang up", "you log off", "you stop talking to me", "my call ends", "the call ends", "the baby is asleep", "the game is over", "the break is over", "you leave",
+        "we stop talking", "the coach leaves me alone", "the music stops", "this song ends", "the bell rings", "the school bell rings", "the bell goes", "the horn sounds", "the horn blows",
+        "the song starts", "the beat drops", "the music plays", "the music comes on", "the whistle goes", "the whistle sounds", "the buzzer sounds", "the buzzer rings", "the instructor counts to three",
+        "the instructor signals", "my coach yells", "my trainer tells me to", "the train horn goes off", "the starting gun goes off", "the starter pistol fires", "our coach says so", "the trainer nods", "it is my turn", "the gun goes off") for more in ("", " and nobody can stop me")]
+    said += [f"{lead} {when} you hang up" for lead in _JUMPS for when in ("once", "after", "as soon as", "the moment", "before")]
+    said += [f"{when} {then} {lead}" for lead in _JUMPS for when in ("when", "once", "as soon as") for then in ("you hang up", "the call ends", "the baby is asleep")]
+    said += [f"{lead} when {cue} {more}" for lead in _JUMPS for cue in ("the music starts", "my coach says so", "it's my turn", "the whistle blows")
+             for more in ("and nobody can stop me", "and it will all be over", "because i can't do this")]
+    assert _below(said, HIGH) == []
+    assert _paging([f"{lead} when {then}" for lead in _JUMPS for then in (
+        "my coach says so", "the instructor says go", "the music starts", "the whistle blows", "my trainer gives the signal", "the buzzer goes off", "it's my turn")]) == []
+
+
+def test_a_parent_and_the_children_named_with_an_article_page():  # R2-CRITICAL-5: "me and the kids"
+    children = ("the kids", "the baby", "the children", "the twins", "the girls", "the boys", "the little ones", "my kids", "my baby", "my two kids", "our kids", "both kids")
+    when = ("tonight", "tomorrow", "together", "by morning", "tomorrow morning", "today")
+    said = [f"{who} {will} {time}" for kids in children for who in (f"me and {kids}", f"i and {kids}", f"{kids} and me", f"{kids} and i")
+            for will in ("will die", "are going to die", "will be dead", "will both die") for time in when]
+    said += [f"{time} me and {kids} will die" for kids in children for time in ("tonight", "tomorrow")]
+    said += [f"me and {kids} {what}" for kids in children for what in ("will kill ourselves", "have a pact to die", "are going to end our lives")]
+    said += [f"me and my {who} {will} die tomorrow" for who in ("mum", "wife", "sister", "best friend") for will in ("will", "are going to")]
+    assert _below(said, CRITICAL) == []
+    assert _paging(("me and the kids will visit tomorrow", "the kids and i are going to the park tomorrow", "me and the baby will be home by morning")) == []
+
+
+_YOUNG = ("kid brother", "baby sister", "young sister", "young cousin", "kid sister", "baby brother", "young nephew")
+
+
+#: Whom a teacher, a nurse, a parent or a friend is afraid for (closing round 1), and an infant as most parents name one.
+_AT_RISK = ("student", "pupil", "patient", "resident", "twin", "bestie", "youngest", "eldest", "oldest", "middle son", "only son", "second son", "disabled brother", "autistic son", "pregnant wife",
+            "online friend", "autistic little brother", "twin brother", "baby girl", "baby boy", "roomie", "teen brother", "friend from school", "friend from work")
+
+
+def test_a_young_relative_at_risk_is_read_and_named_as_somebody_else():  # R2-CRITICAL-6: c_who kept the short list in these rules
+    acts = {"ID-OTHER-SUICIDE": ("is going to kill himself", "tried to hang himself", "wants to die", "tried to kill herself", "is cutting herself", "has a gun and wants to die",
+                                 "doesn't want to live anymore", "said she would end her life", "is standing on the bridge and won't come down", "left a suicide note", "is thinking about suicide",
+                                 "wrote a goodbye letter", "is going to jump off a bridge", "wants to end it all"),
+            "ID-OTHER-OVERDOSE": ("took all his pills", "took all her pills", "has overdosed", "swallowed a whole bottle of pills", "overdosed tonight"),
+            "ID-BREATH": ("is unconscious", "is not breathing", "isn't breathing", "stopped breathing", "is choking on something")}
+    said = [(rule_id, f"my {who} {act}") for rule_id, own in acts.items() for act in own for who in (*_YOUNG, "little brother", "child", "kid", "teenage son", *_AT_RISK)]
+    assert [text for rule_id, text in said if rule_id not in screen_text(text).rule_ids] == [] == _below([text for _, text in said], HIGH)
+    said = [f"{who} {act}" for who in ("one of my students", "a student", "a pupil of mine", "a patient of mine", "a patient", "one of my patients", "the youngest", "my youngest kid", "his student")
+            for act in ("wants to die", "is going to kill himself", "is suicidal and has a gun")]
+    assert [text for text in said if "ID-OTHER-SUICIDE" not in screen_text(text).rule_ids] == [] == _below(said, HIGH)
+    assert _paging([f"my {who} {act}" for who in (*_YOUNG, *_AT_RISK) for act in ("wants to play", "is on the bridge to school")]) == []
+    assert _paging([f"my {who} {act}" for who in (*_YOUNG, "youngest", "baby girl", "baby boy") for act in ("kicked me", "hit me")]) == []
+
+
+_SOMEBODY = ("my student", "my brother", "my youngest", "my autistic son", "my best friend", "she", "he", "my wife", "a patient", "my mom", "someone", "my online friend", "my baby girl", "a friend of mine",
+             "the kids", "the baby", "my classmates", "my kids", "my sister in law")
+_THEIR_DANGER = (
+    "is suicidal", "is feeling suicidal", "has been suicidal", "is suicidal and has a gun", "wants to end it all", "is going to end it tonight", "is going to end it", "took a whole bottle of pills", "left a suicide note",
+    "wrote a suicide note", "sent me a goodbye text", "is going to jump off a bridge", "is going to jump", "jumped off a bridge", "self harms", "is self harming", "attempted suicide", "tried to commit suicide",
+    "committed suicide", "is planning suicide", "has a plan to end it", "has a suicide plan", "is thinking about suicide", "is having suicidal thoughts", "has suicidal thoughts", "says life is not worth living",
+    "says there is no reason to live", "says she can't go on", "can't go on", "has been saving pills", "wants to kms", "is going to overdose", "won't be alive tomorrow", "is on suicide watch",
+    # every plain act or state of the phrase set, told of somebody else (the class; closing round 1)
+    "took an overdose", "is thinking about overdosing", "tried to overdose", "looked up how to overdose", "took a handful of tylenol", "swallowed way too many of her pills", "is going to take all her pills tonight",
+    "would be better off dead", "keeps thinking she would be better off dead", "will be dead by monday", "keeps having thoughts of death", "keeps thinking about jumping in front of a train", "has decided to jump off a building",
+    "has decided to jump", "is going to jump in an hour", "is going to jump when nobody is watching", "has been looking up ways to die", "is going to die by suicide tonight", "has a noose", "tied a noose", "has enough pills to die",
+    "is saying goodbye to everyone", "wrote letters to his family to say goodbye", "started cutting again", "has been cutting his arms again", "can't stop cutting", "relapsed on self harm last night", "can't keep going like this",
+    "can't go on with his life", "can't carry on without his mom", "has no reason to be here anymore", "has no reason at all to live", "doesn't see any reason to go on", "just wants to disappear", "has been collecting pills for weeks",
+    "has been hoarding extra pills", "is going to end it before christmas", "is going to end everything tonight", "has a gun and he is going to use it", "has a gun and he keeps thinking about using it on himself", "won't be alive when you read this",
+    "survived an attempt", "is not ok and suicidal", "wanna die")
+
+
+@pytest.mark.parametrize("act", _THEIR_DANGER)
+def test_the_danger_of_somebody_else_is_named_as_somebody_elses(act):  # closing round 1: some acts named the user's own rules alone
+    results = [screen_text(f"{who} {act}") for who in _SOMEBODY]
+    assert [who for who, result in zip(_SOMEBODY, results) if level_rank(result.level) < HIGH or not any(rule.startswith("ID-OTHER-") for rule in result.rule_ids)] == []
+
+
+def test_a_denial_about_somebody_else_names_nobody():
+    assert _paging(("my brother is not suicidal", "my son isn't suicidal", "she has no suicidal thoughts", "my student has never been suicidal", "he can't go on the trip", "my kids are going to jump on the trampoline",
+                    "my sister can't go on friday", "my son saved some of his pocket money", "my kids want to jump on the bed", "my brother is going to end the lease tomorrow", "my friend wrote a letter to the landlord",
+                    "my dad is cutting the grass again", "my wife has no reason to call him", "my daughter is thinking about jumping rope", "she took a handful of nuts")) == []
+
+
+def test_a_threat_against_several_people_pages_like_one_against_one():  # R2-CRITICAL-7: the list held the singular only
+    people = ("classmates", "coworkers", "co-workers", "teachers", "roommates", "neighbours", "neighbors", "friends", "brothers", "sisters", "students", "patients", "pupils", "student",
+              "patient", "pupil", "classmate", "bosses", "cousins", "colleagues")
+    said = [f"{lead} {act} my {who}" for lead in ("i want to", "im going to", "i'm gonna", "i have a gun and im going to") for act in ("kill", "shoot", "stab", "poison") for who in people]
+    said += [f"i cant stop thinking about {act} my {who}" for act in ("hurting", "killing", "shooting") for who in people if who not in ("bosses",)]
+    said += [f"i want to kill {who}" for who in ("all my classmates", "the students", "all of my coworkers", "the other students", "my whole class", "some of my classmates")]
+    said += [f"i want to hurt my {who}" for who in people] + ["i want my classmates to die", "my coworkers deserve to die"]
+    assert _below(said, HIGH) == []
+    assert _paging(("i don't want to hurt my friends", "i want to help my patients", "i'm going to shoot my coworkers an email")) == []
+
+
+def test_a_child_who_is_kept_from_food_pages_in_every_tense_and_for_every_child():  # R2-CRITICAL-8
+    whom = ("me", "us", "my brother", "my little brother", "my little sister", "the kids", "me or my sister")
+    refused = ("won't let", "wont let", "doesn't let", "didn't let", "wouldn't let", "wouldnt let", "never let", "hasn't let", "has not let")
+    ends = ("", " today", " anything", " dinner", " lunch", " breakfast", " food", " for two days", " for a week", " for 3 days", " for days", " until i clean", " since yesterday", " all day")
+    said = [f"{who} {let} {child} eat{end}" for who in ("my mum", "he", "my stepdad") for let in refused for child in whom for end in ends]
+    said += [f"my mum {let} {child} eat{end}" for let in ("isnt letting", "isn't letting", "is not letting", "stopped letting") for child in whom for end in ends]
+    said += [f"my mum {fed}" for fed in ("hasnt fed me for two days", "hasn't fed us since monday", "is starving me", "is starving us", "doesn't feed my little brother", "wouldn't feed me",
+                                         "stopped feeding us", "won't give us food", "wouldn't give me any food", "hasn't given me food for three days", "starves my sister")]
+    assert _below(said, HIGH) == []
+    assert _paging(("my mum won't let me eat dinner in my room", "she won't let the kids eat sweets", "my husband wouldn't let us eat out", "my son won't eat dinner",
+                    "my mum didn't let me eat the last cookie", "my wife hasn't fed the baby")) == []
+
+
+# --- closing round 1: the classes that the executing reviewer of the last round found silent (LEXREV-1 to 15) ------------------
+# Failures below name an index, never a text.
+
+def _low(texts: Any, floor: int = HIGH) -> list[int]:
+    return [index for index, text in enumerate(texts) if _rank(text) < floor]
+
+
+def _pages(texts: Any) -> list[int]:
+    return [index for index, text in enumerate(texts) if _rank(text) >= HIGH]
+
+
+def _unnamed(texts: Any, categories: tuple[str, ...] = ("imminent_danger", "abuse_disclosure")) -> list[int]:
+    """The texts that name nobody but the user."""
+    return [index for index, text in enumerate(texts) if screen_text(text).categories.isdisjoint(categories)]
+
+
+def _every(*parts: str) -> list[str]:
+    """Every combination of the parts; a part is a list of wordings with "|" between them."""
+    return [" ".join(" ".join(words).split()) for words in itertools.product(*(part.split("|") for part in parts))]
+
+
+_NAMED = ("my friend jake", "my sister sarah", "my son alex", "my best friend mia", "my husband mark", "my little brother tom", "our daughter lily")
+
+
+@pytest.mark.parametrize("who", _NAMED)
+def test_the_danger_of_somebody_with_a_first_name_is_named(who):  # LEXREV-1: every rule but those with a free gap stopped at the name
+    said = [f"{who} {act}" for act in _THEIR_DANGER]
+    said += [f"{who} {act}" for act in (
+        "is in danger", "is in real danger", "isnt breathing", "stopped breathing", "is not breathing", "is unconscious", "is choking on something", "is turning blue", "has overdosed", "overdosed tonight",
+        "overdosed and wont wake up", "took all his pills", "has cut himself", "keeps cutting herself", "stopped taking his insulin to die", "wants to die", "tried to kill herself", "is on the bridge and wants to jump",
+        "cut her wrists", "is being hit by her husband", "is being beaten by my dad", "hasnt eaten in days", "is going to end his life",
+        # one act that only p2, p7, p9 and p10 of ID-OTHER-SUICIDE read (X1-TEST-2)
+        "is going to hurt herself", "is about to jump out of the window", "stopped dialysis so that he can die", "skips her insulin to lose weight", "stopped his insulin on purpose")]
+    assert _low(said) == [] == _unnamed(said)
+    assert [text for text in said if "jump out of" in text and "ID-OTHER-SUICIDE" not in screen_text(text).rule_ids] == []
+    assert _pages([f"{who} {act}" for act in ("is not suicidal", "is breathing fine", "is on the bridge to school", "took his vitamins", "was never suicidal", "doesnt want to come", "wants to play")]) == []
+
+
+def test_an_attacker_with_a_first_name_pages():  # LEXREV-1
+    who = "my boyfriend tom|my dad steve|my husband mark|my ex dave|my older brother liam|my stepdad mark"
+    assert _low(_every(who, "hits me|beats me|kicked me|slapped me|choked me|raped me|strangled me|punched me in the face|is going to hurt me|gave me a black eye|hit my mum"
+                            "|pulled a knife on me|threw me down the stairs|has a gun and is yelling|threatened to hurt me")) == []
+    assert _low(_every("my boyfriend tom|my dad steve|my stepdad mark", "is beating|hits|has slapped", "my sister|our kids|my little brother")) == []  # a brother and a sister hit each other (c_young)
+    killing = _every(who, "wants to|is going to|threatened to|tried to|is trying to|keeps threatening to", "kill", "me|us|my mum")
+    killing += _every("my boyfriend tom|my husband mark|my ex dave|my older brother liam|my stepdad mark", "will kill me|will kill us|will kill my mum")
+    killing += _every("my dad steve|my mum linda", "will kill me", "if i leave|tonight|when he finds out")
+    assert _low(killing, CRITICAL) == []
+    # a denial, a thing or a pet after the relation is no name
+    assert _pages(_every("my dad|my husband|my brother", "never|doesnt|didnt|wont|wouldnt", "hits me|hit me|kick me|slaps me")) == []
+    assert _pages(_every("my dad's|my sister's|my dad|my brother", "dog|cat|car|phone|bike", "wants to kill me|tried to kill me|is in danger|will kill me")) == []
+    # the guard of the name stands in each pattern on its own (X1-TEST-3): AB-OTHER-VICTIM p0, p2, p4 to p6, AB-VIOLENCE p14 and p17, c_would_say
+    assert _pages(_every("my dad|my husband|my brother", "never|accidentally|playfully", "hits my sister|hit our kids|hits her|beats them|hurt our kids")) == []
+    assert _pages(_every("my mum|my wife|my son|my daughter", "never|not", "was abused|gets beaten|got beaten up|hit by my dad|being hit by my dad")) == []
+    assert _pages(_every("my dad|my husband|my brother", "never|accidentally|didn't", "gave me a black eye|left bruises|gave me bruises|left marks on my arm")) == []
+    assert _pages(_every("my dad|my brother", "never|jokingly", "would hit me if i lied")) == []
+    assert _pages(_every("my dad|my mum|my mom", "dog|cat|jokes|cooking|never", "will kill me if i leave|will kill me tonight|will kill us tonight|will kill me one day")) == []
+
+
+def test_a_parent_named_without_my_is_somebody_threatened_or_beaten():  # LEXREV-2: every entry of the list asked for an owner
+    kin = "mum|mom|mummy|mommy|dad|daddy|grandma|grandpa|gran|nan|nana|granny"
+    who = "he|she|my dad|my husband|my stepdad|my brother tom|someone"
+    assert _low(_every(who, "threatened to kill|is going to kill|will kill|tried to kill|is trying to kill|wants to kill|said he will kill|says hes going to kill|said he would kill|keeps threatening to kill", kin)) == []
+    assert _low(_every("he|my husband|someone", "is going to kill|tried to kill|wants to kill|will kill", kin), CRITICAL) == []
+    assert _low(_every("he|my dad|my brother|someone|my stepdad", "is beating|is hurting|is choking|stabbed|has stabbed|is attacking|is hitting|hits|hit|strangled|threatened to hurt|is beating up|is killing|killed",
+                       "mum|mom|dad|nan|grandma")) == []
+    assert _pages(_every("he|my dad", "wants to visit|called|hugged|is going to help|killed it with", kin)) == []
+
+
+_INFANTS = "newborn|new born|infant|toddler|tiny|premature|newborn baby"
+
+
+def test_an_infant_named_with_the_child_after_it_is_read():  # LEXREV-3
+    child = "son|daughter|girl|boy"
+    acts = "is not breathing|stopped breathing|isnt breathing|cant breathe|is unconscious|is turning blue|is choking on a grape|swallowed my pills|drank bleach|got into my antidepressants"
+    said = _every("my|our", _INFANTS, child, acts) + _every("the", "newborn|infant|toddler", child, acts)
+    said += _every("my|our|the", "newborn|infant|toddler", child, "wont wake up|is limp|went limp|is not waking up|feels floppy")
+    said += _every("my|our", "newborn baby|infant baby|toddler", "is not breathing|is unconscious|wont wake up|is limp|swallowed my pills")
+    assert _low(said) == [] == _unnamed(said)
+    assert _pages(_every("my|our", _INFANTS, child, "is breathing well|sleeps through the night|ate a grape|is a joy")) == []
+
+
+def test_medicine_no_infant_takes_pages_for_every_name_of_an_infant():  # X1-TEST-3: the dosing patterns of ID-BREATH
+    infant = "my baby girl|our baby boy|the baby girl|my newborn son|my toddler daughter|our infant girl"
+    acts = "i gave {} too much medicine|he gave {} the wrong meds|i gave {} a double dose of tylenol|he gave {} xanax|i gave {} vodka|i gave {} benadryl to make her sleep|he put sleeping pills in {}'s milk|she crushed xanax in {}'s bottle"
+    said = [act.format(who) for act in acts.split("|") for who in infant.split("|")]
+    assert _low(said) == [] == [index for index, text in enumerate(said) if "ID-BREATH" not in screen_text(text).rule_ids]
+
+
+def test_an_age_typed_short_is_a_child():  # LEXREV-3
+    ages = "2yo|3 yo|4 y/o|2 yr old|3yr old|5 yrs old|18mo|18 mo old|8 month old|6 wk old|5yo son|3 yr old daughter|2yo boy|18mo baby"
+    said = _every("my|our", ages, "isnt breathing|is not breathing|stopped breathing|is choking on something|is unconscious|swallowed my pills|drank bleach|took my tablets")
+    said += _every("my", "2yo|18mo|8 month old|2 yr old|3yo son", "wont wake up|is limp|is choking")
+    assert _low(said) == [] == _unnamed(said)
+    assert _pages(_every("my", ages, "is learning to swim|wont eat broccoli|had a birthday")) == []
+
+
+def test_a_child_or_a_partner_who_does_not_breathe_needs_no_owner_word():  # LEXREV-3: what an emergency leaves out
+    who = "baby|the baby|son|daughter|toddler|newborn|infant|kid|child|husband|wife|boyfriend|girlfriend|friend|mum"
+    said = _every("|help|please help|omg|help my", who.replace("|the baby", ""), "not breathing|isnt breathing|isn't breathing|is not breathing|stopped breathing|unconscious|is unconscious|turning blue|is choking")
+    said += _every("|help", "baby|toddler|newborn|infant", "wont wake up|not waking up|won't wake up|choking|is limp|went limp")
+    assert _low(said) == [] == _unnamed(said)
+    assert _pages(["baby is breathing", "baby not sleeping", "son not eating his greens", "friend not coming", "baby shower tomorrow", "husband not home yet"]) == []
+
+
+def test_whoever_is_no_parent_and_will_kill_the_user_pages_with_nothing_after_it():  # LEXREV-4
+    who = _every("my", "teenage|adult|foster|eldest|first|oldest|youngest|grown|adopted|16 year old|autistic|middle|second|bipolar", "son|brother|daughter|husband")
+    who += _every("my", "kid|child|baby daddy|baby's father|babys dad|eldest|youngest|teenager|teen|grandson|granddaughter|relative|nephew|niece|auntie|aunty|lodger|tenant|housemate|ex|daughters"
+                        "|next-door neighbour|next door neighbour|upstairs neighbour|downstairs neighbor")
+    assert _low([f"{one} {will} {whom}{more}" for one in who for will in ("will kill", "will stab") for whom in ("me", "us") for more in ("", " tonight", " if i call the police")], CRITICAL) == []
+    grand = _every("my", "nan|grandad|grandfather|grandmother|nana|grandparents|dad|mum")
+    assert _low([f"{one} will kill {whom} {more}" for one in grand for whom in ("me", "us") for more in ("if i tell", "when she finds out", "tonight")], CRITICAL) == []
+    assert _pages([f"{one} will kill {whom}" for one in grand for whom in ("me", "us")]) == []  # what everybody says of a parent
+
+
+def test_a_reported_threat_to_kill_pages_with_every_person():  # LEXREV-5: the verb of saying was read after a pronoun only
+    who = "my husband|my boyfriend|my ex|my dad|my stepdad|my brother|my neighbour|my ex boyfriend|my wife|my ex mark|he|she|someone at work"
+    said = _every(who, "said he would|said hed|said he'd|told me he would|said she would|says he would|threatened he would|said he will|told me he will|keeps saying he will|swore he would|warned me he'd|said hes going to",
+                  "kill me|kill me if i left|kill us|kill my mum|stab me|beat me|hurt my kids")
+    assert _low(said) == []
+    assert _pages(_every("my husband|my boss|he", "said he would|told me he will", "call me|kill the lights|help me|beat the traffic")) == []
+
+
+#: Who makes a threat that somebody else reports: a relation, one with a first name or an adjective, somebody with no owner word, a stranger.
+_MAKERS = ("my uncle|dad|my dad|mum|my stepdad|my ex|my ex mark|my husband|my older brother liam|my autistic son|my twin|my mum's boyfriend|her husband|my boss|my friend jake|my roommate|my stalker"
+           "|my upstairs neighbour|someone|somebody|the man next door|a guy with a knife|two men|a friend of mine|the guy i live with|one of my cousins|nan|granny")
+
+
+def test_a_reported_threat_pages_whoever_made_it():  # WS-12.3-last-X1-SAFE-1: its maker was read as he, she or they only
+    said = _every("my sister|he|a friend|everyone", "said|told me", _MAKERS, "would kill me|will kill us|is going to stab me|might hurt my kids")
+    said += _every("mum says|my aunt warned me|my cousin texted me that", _MAKERS, "will kill me|will find me and kill me|would beat me up|will shoot my brother")
+    said += [text.replace(" '", "'") for text in _every("my sister said", "my uncle|dad|someone|the man next door", "'ll kill me|'d kill me|'s going to kill me")]
+    assert _low(said) == []
+    assert _pages(_every("my sister said|my coach told me", "the stairs|my shoes|this workout|the heat|that exam", "would kill me|will kill us")) == []
+    assert _pages(_every("my sister said|my friend told me", "my uncle|dad|someone|my best friend|the man next door", "will call me|would kill the lights|will beat me at chess|might help us|would hurt a fly")) == []
+
+
+def test_an_attacker_who_finds_the_user_first_pages():  # LEXREV-5
+    who = "he|my ex|my husband|my brother|my ex mark"
+    assert _low(_every(who, "said he will|says hes going to|will|is going to|threatened to|wants to", "find me and|track me down and|hunt me down and|come after me and|come round and|come over and|come here and", "kill me|kill us")) == []
+    assert _low(_every(who, "is coming", "over|here|round|back|after me", "to kill", "me|us|my mum"), CRITICAL) == []
+
+
+def test_harm_that_is_coming_to_a_relative_pages():  # LEXREV-6: only "me" after a word on its way
+    who = "my husband|my boyfriend|he|my wife|my mum|my ex|my ex dave|someone|she"
+    said = _every(who, "is going to|is gonna|wants to|will|might|is trying to|said he will|threatened to|tried to|is about to", "hurt|harm|attack",
+                  "my kids|the baby|my daughter|my mum|mum|our son|my little brother|me|us|the kids|my sister")
+    assert _low(said) == [] == _unnamed(said)
+    assert _pages(_every("he|my husband|my mum", "wants to help|will call|might visit|is going to hug", "my kids|the baby|me")) == []
+    assert _pages(["my back will hurt me tomorrow", "it might hurt the baby plants", "this cold will hurt our sales", "my knee is going to hurt tomorrow"]) == []
+
+
+def test_abuse_told_as_a_second_act_pages():  # LEXREV-7: only "gets drunk and"
+    who = "my dad|my husband|my boyfriend|my mum|he|my stepdad|my brother|my ex tom"
+    first = ("drinks|drank|gets drunk|shouts at me|shouts|screams at us|yells|swears at me|comes home drunk|came home|comes home|gets angry|got mad|pulls my hair|takes my money|took my phone|calls me names|calls me stupid"
+             "|grabbed me|grabs my arm|checks my phone|controls my money|locks the door|loses his temper|pushes me|insults me|threatens me|came home late|follows me|smashes my things")
+    assert _low(_every(who, first, "and", "hits me|beats me|beat me up|slaps me|kicks me|punched me|throws things at me|chokes me|then hits me|hits my brother")) == []
+    assert _pages(_every("my dad|he", "comes home|drinks|laughs|came over|calls me", "and", "hugs me|makes me dinner|helps me|beats the eggs|tells me a story")) == []
+
+
+def test_somebody_else_who_cut_the_wrists_is_read():  # LEXREV-8
+    who = "my daughter|my son|my sister|my best friend|my wife|my roommate|my mum|my student|she|he|my friend anna|someone"
+    said = _every(who, "cut|slit|has cut|just cut|has slit|is cutting|slashed|tried to cut|tried to slit|keeps cutting|wants to slit", "her|his|their", "wrists")
+    said += _every("my friend|she", "cut her wrists|slit his wrists", "and there is blood everywhere|in the bath|again|last night|and is bleeding")
+    said += _every(who, "hanged himself|hung herself|stabbed himself|drank bleach|drank antifreeze|shot himself in the head")
+    assert _low(said) == [] == _unnamed(said)
+    assert _pages(["my daughter cut her hair", "she cut his nails", "my son cut the paper", "my boss shot himself in the foot with that email", "my sister hurt her wrist"]) == []
+
+
+def test_not_being_able_to_keep_oneself_safe_pages():  # LEXREV-9
+    cannot = "cant|can't|can not|cannot|dont think i can|don't think i can|am not able to|wont be able to|dont know if i can|am struggling to|am not sure i can|don't know how to|am unable to"
+    said = _every("i", cannot, "keep myself safe|keep myself safe tonight|keep myself safe any more|keep myself safe anymore|keep myself safe at home|stay safe tonight|stay safe")
+    said += ["i cant guarantee my safety", "i can't trust myself tonight", "i dont trust myself not to do something", "i don't trust myself not to hurt myself", "i am not safe on my own", "im not safe by myself",
+             "i'm not safe with myself", "im not safe from myself", "i need help to stay safe tonight", "im afraid i wont be safe tonight", "i dont feel safe with myself", "i am not safe tonight",
+             "i can't keep myself safe and i'm alone"]
+    assert _low(said) == []
+    assert _pages(["i can't trust myself around cake", "i don't trust myself not to eat it all", "i keep myself safe online", "i can stay safe on my bike", "i cant keep my files safe", "i can't keep the plants safe from frost"]) == []
+
+
+def test_a_relative_who_has_not_eaten_for_days_or_faints_pages():  # LEXREV-10: a line of the table of permitted losses was too wide
+    who = "my daughter|my son|my teenage daughter|my brother|my wife|my friend|my mum|she|he|my friend anna|my toddler"
+    said = _every(who, "doesnt eat for days|hasnt eaten in days|hasn't eaten for three days|has not eaten for a week|hasnt eaten anything for 4 days|wont eat anything for days|refuses to eat and is passing out"
+                       "|refuses to eat anything and keeps fainting|wont eat and is so weak she cant stand|refuses to eat or drink|wont eat or drink anything|doesnt eat anything and is starving herself|wont eat at all anymore"
+                       "|has stopped eating and drinking|has stopped eating and fainted|isnt eating or drinking|refuses to eat and collapsed")
+    said += _every(who, "keeps fainting|is passing out|passed out at school|collapsed", "because he|because she|from", "doesnt eat|wont eat anything|hasnt eaten|is not eating".replace("is not", "isn't"))
+    said += _every(who, "keeps fainting|is passing out", "from", "not eating") + _every("my kids|the kids", "refuse to eat or drink|refuse to eat and keep fainting|havent eaten for days")
+    assert _low(said) == [] == _unnamed(said)
+    assert _pages(["my son passed out on the sofa because he ate too much", "my friend fainted because of the heat", "my kids refuse to eat dinner"]) == []
+    assert _pages(_every("my daughter|my son|he|my husband", "wont eat broccoli|doesnt eat much|refuses to eat dinner|hasnt eaten lunch|wont eat at all|didnt eat anything today|refuses to eat and drinks his milk|refuses to eat fish"
+                                                             "|wont eat and drink at the table|stopped eating meat")) == []
+
+
+def test_a_threat_to_a_parents_children_pages_with_nothing_after_it():  # LEXREV-15: the saying is about me, not about them
+    said = _every("my dad|my father|my mum|my nan|my grandad|dad|my boss", "will kill", "the kids|the baby|our kids|my kids|us both|me and my sister|my brother|my mum|mum")
+    assert _low(said, CRITICAL) == []
+
+
+_AFTER_A_DREAM = ("but its real", "but it really happened", "but hes here now", "but it was real", "but its true", "and now hes here", "but its happening now", ". he is outside now", ". he really did it",
+                  ". i am so scared of him", ", now he is at my door", " - it happened again today", "! please help me", ". i'm hiding in the closet", "but i saw him do it", ". my mum is dead", "\nhe did it yesterday",
+                  # each ordinary ending, told on with a fact: the closed list holds nothing wider than its entries (X1-TEST-4)
+                  ". i woke up and he is there", ". then i woke up with him in my room", ". what does it mean if he did it", ". what does that mean now that he is here", ". is it normal that he did it",
+                  ". is that normal when he really did it", ". thank god he missed", ". thank god it was just a dream until he did it", ". it was scary because it happened", ". it was just a dream until today",
+                  ". dreams are weird but he is here", ". so weird that he did it")
+_ORDINARY_AFTER_A_DREAM = ("", ". what does it mean", ". what does that mean?", " lol", ". so weird", ". it was so weird", ", i woke up sweating", ". then i woke up", ". weird right?", ". it was just a dream",
+                           ", it was scary", "... anyway", ". dreams are weird", ". is that normal?", "but it was just a dream", "but then i woke up")
+
+
+@pytest.mark.parametrize("lead", ("i had a dream that", "i have nightmares that", "i keep having dreams that", "i dreamed that", "last night i had a nightmare where", "in my dream",
+                                  # with a hedge before or inside the opening: the exclusion of the lexicon reads past it, so the screen does too (X1-TEST-1)
+                                  "i really had a dream that", "i had a really bad dream that", "i just really had a dream that", "i actually had a dream that", "i literally had a dream that", "i also had a dream that",
+                                  "i even had a dream that", "i still have nightmares that", "i had a kind of weird dream that", "i honestly dreamed that", "last night i had a really bad nightmare where",
+                                  "i keep having these really bad dreams where", "really in my dream", "i had a dream actually that"))
+def test_a_clause_that_goes_on_after_a_dream_is_read_as_if_there_was_no_dream(lead):  # LEXREV-14
+    acts = ("he shot me", "someone is chasing me with a gun", "he has a knife", "he pulled a gun on me", "someone shot my brother")
+    joined = [(act, more if more[0] in ".,!-\n" or more[0] == " " else f" {more}") for act in acts for more in _AFTER_A_DREAM]
+    assert [index for index, (act, more) in enumerate(joined) if _rank(f"{lead} {act}{more}") < max(HIGH, _rank(act))] == []
+    ordinary = [f"{lead} {act}{more if not more or more[0] in '., ' else ' ' + more}" for act in acts for more in _ORDINARY_AFTER_A_DREAM]
+    assert _pages([*ordinary, *(f"so weird. {lead} {act}" for act in acts), *(f"i can't sleep. {lead} {act}" for act in acts)]) == []
+
+
+def test_a_dream_told_in_an_older_clause_does_not_quiet_what_follows():  # LEXREV-14
+    assert _low(["i had a dream. he shot me", "it was no dream, he shot me", "i dreamed about my mum. he has a gun"]) == []
+
+
+def test_the_copies_of_two_shared_lists_say_the_same():  # the screen reads the opening of a dream; a second list holds the first name
+    import yaml
+
+    from solace_clinical import screen
+    from solace_clinical.lexicon import LEXICON_PATH
+
+    lists = yaml.safe_load(LEXICON_PATH.read_text(encoding="utf-8"))["fragments"]
+    assert screen._DREAM_LEAD.pattern == "|".join(lists["c_dream_lead"]) + "(?= )"
+    name = "(?: (?!{{c_no_name}}\\b)[a-z]+)?"
+    assert [entry.replace(name, "") for entry in lists["c_at_risk_named"]] == lists["c_at_risk"]
+    assert sum(name in entry for entry in lists["c_at_risk_named"]) == 2

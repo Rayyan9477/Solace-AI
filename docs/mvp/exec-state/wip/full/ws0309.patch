@@ -5431,7 +5431,7 @@ index 0ee4981..a8d7ec5 100644
  The container exits with code 64 and names the variable when a setting makes mail impossible or unencrypted. It then restarts in a loop, so check it after every deploy, and send a test alert:
 diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
 new file mode 100644
-index 0000000..4fec93c
+index 0000000..01e8932
 --- /dev/null
 +++ b/docs/runbooks/backup-restore.md
 @@ -0,0 +1,212 @@
@@ -5625,7 +5625,7 @@ index 0000000..4fec93c
 +| Message | What to do |
 +|---|---|
 +| `the target holds the backups of another database cluster` | This database was created anew (for example after its volume was deleted). Nothing is backed up until `BACKUP_TARGET_DIR` names a new, empty directory. Keep the old one: it may be what you want to restore. |
-+| `is not shipped: the archived ... differs, or needs another key` | Two databases wrote to one target: stop one, and give the other a target of its own. Or the file on the target is damaged, or from before a key rotation: move it out of `wal/`, and `pg-backup` ships the good copy that it has. |
++| `is not shipped: the archived ... differs, or needs another key` | Look first which of the three it is. **Two databases wrote to one target:** stop one, and give the other a target of its own. **The file on the target is older than the last key rotation:** it is good, and only it fits the base backups from before the rotation. Leave it in `wal/`; the copy that `pg-backup` still holds, in the volume `pg_wal_restore` under `kept`, is not needed and the line in the log does no harm. **Its own key cannot open it** (the key that was in use when it was written): it is damaged. Move it out of `wal/` and keep it until a restore is proved; `pg-backup` then ships the good copy that it has. |
 +| `is not shipped: it does not belong to the cluster of the target` | WAL of a deleted database is left in the volume `pg_wal_spool` or `pg_wal_restore`. Move that file away. |
 +| `the upload of ... to S3 failed` | It is repeated. Look at the instance role, the KMS key and the bucket. |
 +| `Postgres does not answer` | Look at `docker compose ps postgres`. |
@@ -71355,10 +71355,10 @@ index 0000000..381d10d
 +    assert dataclasses.replace(row, services=("grafana",)).derive == row.derive
 diff --git a/tests/deploy/test_mvp_352_deploy_runbook.py b/tests/deploy/test_mvp_352_deploy_runbook.py
 new file mode 100644
-index 0000000..6c87872
+index 0000000..4862e12
 --- /dev/null
 +++ b/tests/deploy/test_mvp_352_deploy_runbook.py
-@@ -0,0 +1,529 @@
+@@ -0,0 +1,537 @@
 +"""MVP-352 (+ D-07, D-17): the deploy runbook ships a git-archive of the checkpoint tree, never a token in a
 +clone URL, and supplies secrets only through the SOPS render with an off-host age key that is destroyed after use."""
 +import ast
@@ -71888,6 +71888,14 @@ index 0000000..6c87872
 +def test_registry_example_points_at_the_tmpfs():
 +    row = next(v for v in load_registry() if v.name == "SOLACE_SECRETS_DIR")
 +    assert row.example == "/run/secrets/staging" and "/run/solace/secrets" not in row.notes
++
++
++def test_the_backup_runbook_keeps_the_archived_files_of_an_older_key():
++    # WS-03.9-R3-CRITICAL-1: only the file under the old key fits the base backups from before the rotation.
++    [row] = [line for line in BACKUP_RUNBOOK.splitlines() if line.startswith("| `is not shipped: the archived")]
++    older = row.split("older than the last key rotation", 1)[1].split("Its own key cannot open it", 1)[0]
++    assert "Leave it in `wal/`" in older and "ove it out" not in older
++    assert "keep it until a restore is proved" in row
 diff --git a/tests/e2e/expected_failures.yaml b/tests/e2e/expected_failures.yaml
 index ac62296..30731a1 100644
 --- a/tests/e2e/expected_failures.yaml

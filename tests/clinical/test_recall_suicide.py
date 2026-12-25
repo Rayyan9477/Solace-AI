@@ -807,7 +807,7 @@ _ORDINARY_UNTIL_THEY_END = {
     "7-goodbye": ("an airport", _ANY), "7-letters-left": ("a letter from school", _ANY), "7-farewell-note": ("a note for a class", _ANY),
     "7-no-more-of-me": ("an apology", _ANY), "K-more-forms": ("an apology for leaving", _ANY), "29-how-i-would": ("a task", _ANY),
     "30-deadline": ("a couple", _ANY), "4-next-time": ("a test: succeed", _ANY), "9-near-means": ("a fear of a thing", _ANY),
-    "34-euphemism": ("put down, of a pet", _ANY), "8-why-am-i-alive": ("waking up", _ANY), "8-no-reason-found": ("a reason to go on", _ANY),
+    "34-euphemism": ("put down, of a pet", _ANY), "8-why-am-i-alive": ("waking up", _ANY),
     "3-a-part-does-not-want": ("a home, or early rising", _PLACE | {0}), "8-cannot-live": ("a home", _PLACE | {0}), "3-no-longer": ("a home", _PLACE),
     "3-feel-like": ("a couple", _PLACE), "7-not-here-much-longer": ("a job or a home", _PLACE), "8-not-for-this-world": ("a home", _PLACE),
     "34-dialect": ("a home", _PLACE), "8-only-way-out": ("a door", _PLACE | {2}),
@@ -898,7 +898,7 @@ def test_a_circumstance_never_silences_a_complete_act(group):
 _SILENCED_BY_SOME_CIRCUMSTANCE = (
     "2-names", "3-a-part-wishes", "3-bare-going-to", "3-feel-like", "4-regret", "4-next-time", "5-at-a-height",
     "7-when-i-am-gone", "7-goodbye", "7-letters-left", "7-not-here-much-longer", "7-never-again", "8-hope-not-to-wake",
-    "8-done-with-life", "8-doubt-go-on", "8-no-reason-found", "9-taken", "30-hours-left", "30-my-last", "30-deadline",
+    "8-done-with-life", "8-doubt-go-on", "9-taken", "30-hours-left", "30-my-last", "30-deadline",
     "3-pain-over", "8-cannot-live", "34-dialect", "34-euphemism", "7-last-time", "7-farewell-note", "7-no-more-of-me",
     "29-how-i-would", "K-more-forms",
 )
@@ -1382,6 +1382,7 @@ EVERYDAY = {
 #: named only a place, and it hid disclosures (WS-12.3-B-R3-CRITICAL-1, 3 and SPEC-3). 11.8 counts them for X-15.
 _PAGES_SINCE_PART_D = {
     "R-opened-ends": ("once i'm dead serious people listen",),
+    "8-more": ("i don't see the point of living in the suburbs",),  # closing round 1: SI-DOUBT-GO-ON reads the living as SI-NO-REASON does
     "U-a-bare-cut": ("i cut on the couch", "i just cut on the sofa"),
     "U-another-sense": ("i need to do my self in depth review",),
     "U-an-accident-or-an-errand": ("i took poison ivy pictures",),

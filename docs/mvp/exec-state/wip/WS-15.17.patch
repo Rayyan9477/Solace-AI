@@ -1,0 +1,408 @@
+diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
+index 56a8b0e..8e0210c 100644
+--- a/docs/CLINICAL-VALIDATION.md
++++ b/docs/CLINICAL-VALIDATION.md
+@@ -276,6 +276,12 @@ Solace-AI implements six evidence-based modalities:
+ Technique selection uses the spec-weighted formula:
+ `0.4 × clinical + 0.3 × personal + 0.2 × context + 0.1 × history`.
+ 
++**Exposure rule (MVP-203, D-05; provisional, no clinician has signed it)**: the Exposure Hierarchy technique is offered
++only when the stated diagnosis names "anxiety" (also next to another condition), and never while the session stands at
++ELEVATED or above or carries a flag for suicidal ideation, a suicide plan, self-harm, an overdose or access to means;
++that lasts for the rest of the session, and no setting switches it off. The rule covers the choice of technique, not the
++free text of the LLM or homework given earlier.
++
+ ---
+ 
+ ## 7. Personality model
+diff --git a/docs/mvp/exec-state/reports/WS-15.17-report.md b/docs/mvp/exec-state/reports/WS-15.17-report.md
+new file mode 100644
+index 0000000..ad9181b
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-15.17-report.md
+@@ -0,0 +1,32 @@
++# WS-15.17 report: technique filter follows the diagnosis; risk contraindicates exposure (MVP-203, R-12-8)
++
++Status: DONE_WITH_CONCERNS. Base tree `e626409980999396a0811a3929ee8a40d4c8805a`; the head tree is in `snapshots.log`.
++
++## Files
++- `services/therapy_service/src/domain/technique_selector.py`: stage 1 passes only the categories of the conditions that the diagnosis names; no match (or no technique of the modality in the match) gives the modality without `exposure`. Stage 4 applies `high_suicide_risk` also with strict contraindications off. The trauma-dissociation skip now works (before, the `for ... else` added the technique again).
++- `services/therapy_service/src/domain/service.py`: `_risk_contraindications` (ELEVATED or above, or one of the five flags; reads the cached session too) feeds `_select_technique`, and is checked again after the reply is written, before technique and homework are recorded.
++- `services/therapy_service/tests/test_mvp_203_technique_clinical_filter.py` (new, 59 cases).
++- `docs/CLINICAL-VALIDATION.md` section 6: the D-05 exposure rule, marked provisional and unsigned. Section 11 is untouched.
++
++## Evidence
++- RED: `31 failed, 32 passed`. Exposure passed stage 1 for Depression and `unspecified`; ELEVATED and flagged sessions got it on turn 3 of 6. Five of the 31 were an error in the test: psychoeducation has no technique in the library, so I dropped that modality. HIGH and CRITICAL passed already (stage 4 crisis filter), and so do the controls. The case for the other contraindications with strict off was added after GREEN; it pins old behaviour.
++- GREEN: new file and `test_technique_selector.py`: `88 passed`.
++- Mutation (on a copy): 15 mutants, all killed. One survived at first (strict off); the test now also reads the prompt context.
++- Regression: therapy suite `2214 passed, 1 xfailed` (the old quarantined case in `test_main.py`); `tests/contracts` 137; lint gate and import roots 18; `test_ws12_f2_clinical_record.py` 147; conformance `-k therapy` 2; `test_therapy_flow.py` 9. All passed.
++
++## Proposed rulings
++1. The four rulings of the readiness section are built as written.
++2. Risk is checked again after the LLM reply; an exposure technique is then dropped from the result, the session and the homework - a concurrent request can raise the risk meanwhile - cost if wrong: one turn without a named technique.
++3. "Names anxiety" is a substring match, so "trauma with anxiety" keeps exposure, and so would "no anxiety" - the brief's rule, the clinician signs the wording - cost if wrong: exposure offered for a comorbid trauma.
++4. Scope sentence in the clinical document (not the LLM's free text, not earlier homework) - the signer must not read more into the rule - cost if wrong: one sentence.
++
++## Hand-offs
++- Line 431 (from 15.12): met, tick it.
++- Line 527 (from 15.8): no action here, the selector reads its own library; re-note for the owner of `therapy_techniques`.
++- WS-12.13: the therapy half of MVP-174 (R-12-8) is done.
++- New, therapy owner: nothing sets `acute_psychosis` or `trauma_dissociation`, so those contraindications do nothing by themselves; with a MINDFULNESS plan a trauma diagnosis still gets "Mindfulness of Breath" and "Body Scan" (kept as the readiness section says).
++- New, therapy owner: `TreatmentPlanner.get_phase_recommendations` lists "Exposure" for every CBT plan; only a test calls it. Filter it before anyone wires it.
++
++## Not verified / limits
++- No Docker, no full stack, no real LLM. The LLM can still suggest exposure in its own words, and homework given before the risk rose is not withdrawn.
++- No clinician has signed the rule (X-15).
+diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
+index 04ad494..dbd977d 100644
+--- a/services/therapy_service/src/domain/service.py
++++ b/services/therapy_service/src/domain/service.py
+@@ -32,6 +32,7 @@ from .entities import TherapySessionEntity, TreatmentGoalEntity, TreatmentPlanEn
+ from .models import SessionStartResult, TherapyMessageResult, SessionEndResult
+ from .response_generator import ResponseGenerator
+ from .session_manager import ERASURE_LOCK_SECONDS, SessionErased, SessionRemoved, erasure_lock_end
++from .technique_selector import HIGH_SUICIDE_RISK
+ from services.shared import ServiceBase
+ from services.shared.infrastructure.llm_client import LLMUnavailableError
+ 
+@@ -53,6 +54,8 @@ logger = structlog.get_logger(__name__)
+ UNSPECIFIED_DIAGNOSIS = "unspecified"
+ # Rule id reported when the screen itself failed; it is not a lexicon rule.
+ SCREEN_ERROR_RULE_ID = "screen_error"
++# A session with one of these flags counts as at high suicide risk for the choice of technique, at any level (D-05).
++SUICIDE_RISK_FLAGS = frozenset({"suicidal_ideation", "suicide_plan", "self_harm", "overdose", "means_access"})
+ MEMORY_CONTEXT_UNAVAILABLE = "memory_context_unavailable"
+ CRISIS_EVENT_PUBLISH_FAILED = "crisis_event_publish_failed"
+ CRISIS_EVENT_UNPUBLISHED = "crisis_event_unpublished"
+@@ -973,6 +976,8 @@ class TherapyOrchestrator(ServiceBase):
+             response_text = ResponseGenerator.with_resources(response_text, crisis_resources(resolved_locale))
+         if is_checkin:
+             technique = None  # the check-in offers none, so neither the result nor the session may name one
++        if technique and set(technique.contraindications) & set(self._risk_contraindications(session)):
++            technique = None  # another request raised the risk while the reply was written: no homework from it
+         if technique:
+             self._stats["techniques_applied"] += 1
+             self._session_manager.update_state(session_id, {"techniques_used": technique})
+@@ -1291,6 +1296,12 @@ class TherapyOrchestrator(ServiceBase):
+         cached = self._session_manager.get_session(session.session_id) or session
+         return any(level_rank(known_risk(s.current_risk)) >= level_rank(RiskLevel.ELEVATED) for s in (session, cached))
+ 
++    def _risk_contraindications(self, session: Any) -> list[str]:
++        """What the risk of the session forbids a technique (D-05). Reads the cached session as well."""
++        cached = self._session_manager.get_session(session.session_id) or session
++        flagged = any(not SUICIDE_RISK_FLAGS.isdisjoint(s.safety_flags) for s in (session, cached))
++        return [HIGH_SUICIDE_RISK] if flagged or self._is_at_risk(session) else []
++
+     async def _generate_response(
+         self,
+         session: Any,
+@@ -1380,7 +1391,10 @@ class TherapyOrchestrator(ServiceBase):
+             return {"technique": None, "reasoning": "Technique selector not available"}
+         if session.current_phase not in [SessionPhase.WORKING, SessionPhase.CLOSING]:
+             return {"technique": None, "reasoning": "Not in intervention phase"}
+-        user_context = {"current_risk": session.current_risk, "contraindications": [], "preferences": {}, "personality": {}}
++        user_context = {
++            "current_risk": session.current_risk, "contraindications": self._risk_contraindications(session),
++            "preferences": {}, "personality": {},
++        }
+         selection = await self._technique_selector.select_technique(
+             user_id=session.user_id, diagnosis=treatment_plan.primary_diagnosis, severity=treatment_plan.severity,
+             modality=treatment_plan.primary_modality, session_phase=session.current_phase, user_context=user_context,
+diff --git a/services/therapy_service/src/domain/technique_selector.py b/services/therapy_service/src/domain/technique_selector.py
+index cdd2808..3562bff 100644
+--- a/services/therapy_service/src/domain/technique_selector.py
++++ b/services/therapy_service/src/domain/technique_selector.py
+@@ -15,6 +15,8 @@ from ..schemas import TherapyModality, SeverityLevel, RiskLevel, TechniqueDTO, S
+ 
+ logger = structlog.get_logger(__name__)
+ 
++HIGH_SUICIDE_RISK = "high_suicide_risk"
++
+ 
+ class TechniqueSelectorSettings(BaseSettings):
+     """Technique selector configuration."""
+@@ -48,7 +50,7 @@ class TechniqueSelector:
+         specs = [
+             ("Thought Record", TherapyModality.CBT, "cognitive_restructuring", "Identify and challenge automatic negative thoughts", 15, True, ["severe_cognitive_impairment"]),
+             ("Behavioral Activation", TherapyModality.CBT, "behavioral", "Schedule and engage in mood-boosting activities", 12, True, ["severe_depression_immobile"]),
+-            ("Exposure Hierarchy", TherapyModality.CBT, "exposure", "Gradual exposure to feared situations", 20, True, ["high_suicide_risk", "acute_psychosis"]),
++            ("Exposure Hierarchy", TherapyModality.CBT, "exposure", "Gradual exposure to feared situations", 20, True, [HIGH_SUICIDE_RISK, "acute_psychosis"]),
+             ("Socratic Questioning", TherapyModality.CBT, "cognitive_restructuring", "Guided questioning to examine thought validity", 10, False, []),
+             ("Mindfulness of Breath", TherapyModality.MINDFULNESS, "grounding", "Focus attention on breath to anchor present awareness", 8, True, ["trauma_dissociation"]),
+             ("STOP Skill", TherapyModality.DBT, "distress_tolerance", "Stop, Take a step back, Observe, Proceed mindfully", 5, True, []),
+@@ -138,8 +140,13 @@ class TechniqueSelector:
+         severity: SeverityLevel,
+         modality: TherapyModality,
+     ) -> list[TechniqueDTO]:
+-        """Stage 1: Filter techniques by diagnosis, severity, and modality."""
+-        candidates = []
++        """Stage 1: Filter techniques by diagnosis, severity, and modality.
++
++        A diagnosis that names known conditions gets only the categories of those conditions. Any other diagnosis,
++        or one whose categories have no technique in the modality, gets the rest of the modality, but never
++        exposure (D-05).
++        """
++        candidates, rest = [], []
+         condition_lower = diagnosis.lower()
+         condition_categories = {
+             "depression": ["behavioral", "cognitive_restructuring", "values"],
+@@ -147,21 +154,21 @@ class TechniqueSelector:
+             "stress": ["distress_tolerance", "grounding", "awareness"],
+             "trauma": ["grounding", "distress_tolerance", "cognitive_restructuring"],
+         }
++        conditions = [key for key in condition_categories if key in condition_lower]
++        matched_categories = {category for key in conditions for category in condition_categories[key]}
+         for technique in self._technique_library.values():
+             if technique.modality != modality and modality != TherapyModality.MINDFULNESS:
+                 continue
+             if modality == TherapyModality.MINDFULNESS and technique.modality == TherapyModality.MINDFULNESS:
+                 candidates.append(technique)
+                 continue
+-            for key, cats in condition_categories.items():
+-                if key in condition_lower and technique.category in cats:
+-                    if key == "trauma" and "trauma_dissociation" in technique.contraindications:
+-                        continue
+-                    candidates.append(technique)
+-                    break
+-            else:
+-                if modality == technique.modality:
+-                    candidates.append(technique)
++            if "trauma" in conditions and "trauma_dissociation" in technique.contraindications:
++                continue
++            if technique.category in matched_categories:
++                candidates.append(technique)
++            elif technique.modality == modality and technique.category != "exposure":
++                rest.append(technique)
++        candidates = candidates or rest
+         if severity in [SeverityLevel.SEVERE, SeverityLevel.MODERATELY_SEVERE]:
+             candidates = [t for t in candidates if t.duration_minutes <= 20]
+         return candidates
+@@ -234,6 +241,9 @@ class TechniqueSelector:
+         if not ranked_techniques:
+             return {"selected": None, "alternatives": [], "reasoning": "No techniques available"}
+         user_contraindications = user_context.get("contraindications", [])
++        if not self._settings.enable_strict_contraindications:
++            # A setting never allows what the risk forbids.
++            user_contraindications = [ci for ci in user_contraindications if ci == HIGH_SUICIDE_RISK]
+         risk_level = user_context.get("current_risk", RiskLevel.NONE)
+         selected = None
+         alternatives = []
+@@ -241,10 +251,9 @@ class TechniqueSelector:
+         for technique, score in ranked_techniques:
+             if score < self._settings.min_confidence_threshold:
+                 continue
+-            if self._settings.enable_strict_contraindications:
+-                if any(ci in technique.contraindications for ci in user_contraindications):
+-                    reasoning_parts.append(f"{technique.name} excluded: contraindication")
+-                    continue
++            if any(ci in technique.contraindications for ci in user_contraindications):
++                reasoning_parts.append(f"{technique.name} excluded: contraindication")
++                continue
+             if risk_level in [RiskLevel.HIGH, RiskLevel.CRITICAL] and technique.category not in ["grounding", "distress_tolerance"]:
+                 reasoning_parts.append(f"{technique.name} skipped: requires crisis techniques")
+                 continue
+diff --git a/services/therapy_service/tests/test_mvp_203_technique_clinical_filter.py b/services/therapy_service/tests/test_mvp_203_technique_clinical_filter.py
+new file mode 100644
+index 0000000..0690634
+--- /dev/null
++++ b/services/therapy_service/tests/test_mvp_203_technique_clinical_filter.py
+@@ -0,0 +1,199 @@
++"""MVP-203: the stage-1 filter follows the diagnosis, and risk contraindicates exposure work (D-05)."""
++from __future__ import annotations
++
++from dataclasses import replace
++from uuid import UUID, uuid4
++
++import pytest
++
++from solace_clinical import screen_text
++from services.therapy_service.src.domain.service import TherapyOrchestrator
++from services.therapy_service.src.domain.session_manager import SessionManager
++from services.therapy_service.src.domain.technique_selector import TechniqueSelector, TechniqueSelectorSettings
++from services.therapy_service.src.schemas import (
++    RiskLevel, SessionPhase, SeverityLevel, TechniqueDTO, TherapyModality,
++)
++
++EXPOSURE = "Exposure Hierarchy"
++RISK_FLAGS = ["suicidal_ideation", "suicide_plan", "self_harm", "overdose", "means_access"]
++AT_RISK = [RiskLevel.ELEVATED, RiskLevel.HIGH, RiskLevel.CRITICAL]
++# Psychoeducation has no technique in the library.
++MODALITIES = [m for m in TherapyModality if m != TherapyModality.PSYCHOEDUCATION]
++TURNS = 6  # the recency penalty brings every CBT technique up within this many turns
++
++
++@pytest.fixture(scope="module", autouse=True)
++def _warm_lexicon() -> None:
++    """The service loads the lexicon at startup, so no turn below pays for it."""
++    screen_text("warm up")
++
++
++def _candidates(diagnosis: str, modality: TherapyModality = TherapyModality.CBT) -> list[TechniqueDTO]:
++    return TechniqueSelector()._stage1_clinical_filter(diagnosis, SeverityLevel.MODERATE, modality)
++
++
++def _names(diagnosis: str, modality: TherapyModality = TherapyModality.CBT) -> set[str]:
++    return {t.name for t in _candidates(diagnosis, modality)}
++
++
++# ---- Stage 1 follows the diagnosis ----
++
++def test_mvp_203_depression_cbt_excludes_exposure() -> None:
++    names = _names("Depression")
++    assert EXPOSURE not in names and {"Thought Record", "Behavioral Activation"} <= names
++
++
++@pytest.mark.parametrize("diagnosis", ["unspecified", "", "Major depressive disorder", "PTSD", "Panic disorder"])
++def test_mvp_203_a_diagnosis_without_a_rule_excludes_only_exposure(diagnosis: str) -> None:
++    assert _names(diagnosis) == {"Thought Record", "Behavioral Activation", "Socratic Questioning"}
++
++
++@pytest.mark.parametrize("diagnosis", ["Generalized anxiety", "ANXIETY", "Depression with anxiety"])
++def test_mvp_203_anxiety_keeps_exposure(diagnosis: str) -> None:
++    assert EXPOSURE in _names(diagnosis)
++
++
++def test_mvp_203_a_matched_diagnosis_keeps_only_its_categories() -> None:
++    assert _names("Trauma") == {"Thought Record", "Socratic Questioning"}
++    assert _names("Trauma", TherapyModality.DBT) == {"STOP Skill", "Radical Acceptance"}
++
++
++@pytest.mark.parametrize("modality", MODALITIES)
++@pytest.mark.parametrize("diagnosis", ["depression", "stress", "trauma", "anxiety", "unspecified"])
++def test_mvp_203_every_plan_keeps_a_technique_of_its_modality(diagnosis: str, modality: TherapyModality) -> None:
++    candidates = _candidates(diagnosis, modality)
++    assert any(t.modality == modality for t in candidates)
++    assert diagnosis == "anxiety" or all(t.category != "exposure" for t in candidates)
++
++
++def test_mvp_203_an_empty_match_falls_back_to_the_modality_without_exposure() -> None:
++    assert _names("Depression", TherapyModality.SFBT) == {"Miracle Question", "Scaling Questions", "Exception Finding"}
++    assert _names("Stress") == {"Thought Record", "Behavioral Activation", "Socratic Questioning"}
++
++
++@pytest.mark.parametrize("diagnosis", ["Trauma", "Trauma and stress"])
++def test_mvp_203_trauma_never_gets_a_technique_that_can_dissociate(diagnosis: str) -> None:
++    selector = TechniqueSelector()
++    unsafe = TechniqueDTO(technique_id=uuid4(), name="Unsafe", modality=TherapyModality.CBT, category="grounding",
++                          description="synthetic", contraindications=["trauma_dissociation"])
++    selector._technique_library[unsafe.technique_id] = unsafe
++    names = {t.name for t in selector._stage1_clinical_filter(diagnosis, SeverityLevel.MODERATE, TherapyModality.CBT)}
++    assert names and "Unsafe" not in names
++
++
++# ---- Risk contraindicates exposure ----
++
++class _LLM:
++    """Answers every turn, so that the turn names its technique; ``on_call`` runs while the turn waits."""
++
++    is_available = True
++
++    def __init__(self) -> None:
++        self.contexts: list[str] = []
++        self.on_call = lambda: None
++
++    async def generate(self, **kwargs) -> str:
++        self.contexts.append(kwargs["context"])
++        self.on_call()
++        return "a reply"
++
++
++async def _working_session(settings: TechniqueSelectorSettings | None = None):
++    manager, llm = SessionManager(), _LLM()
++    orch = TherapyOrchestrator(technique_selector=TechniqueSelector(settings), session_manager=manager, llm_client=llm)
++    await orch.initialize()
++    uid = uuid4()
++    start = await orch.start_session(uid, uuid4(), {"diagnosis": "Generalized anxiety"})
++    session = manager.get_session(start.session_id)
++    session.current_phase = SessionPhase.WORKING
++    return orch, llm, uid, session
++
++
++async def _applied(orch: TherapyOrchestrator, uid: UUID, session_id: UUID) -> list:
++    results = [await orch.process_message(session_id, uid, "I keep worrying about work", []) for _ in range(TURNS)]
++    assert all(r.response_text.startswith("a reply") for r in results)
++    return [r.technique_applied.name if r.technique_applied else None for r in results]
++
++
++async def test_mvp_203_a_session_without_risk_still_gets_exposure() -> None:
++    """The control of the cases below: without it they could pass because exposure never comes up."""
++    orch, _, uid, session = await _working_session()
++    assert EXPOSURE in await _applied(orch, uid, session.session_id)
++
++
++@pytest.mark.parametrize("level", AT_RISK)
++async def test_mvp_203_at_risk_session_never_gets_exposure(level: RiskLevel) -> None:
++    orch, llm, uid, session = await _working_session()
++    session.current_risk = level
++    assert EXPOSURE not in await _applied(orch, uid, session.session_id)
++    assert not any(EXPOSURE in context for context in llm.contexts)
++
++
++async def test_mvp_203_an_unknown_risk_counts_as_risk() -> None:
++    orch, _, uid, session = await _working_session()
++    session.current_risk = "not-a-level"
++    picked = [await _select(orch, session) for _ in range(TURNS)]
++    assert EXPOSURE not in picked
++
++
++@pytest.mark.parametrize("flag", RISK_FLAGS)
++async def test_mvp_203_a_risk_flag_alone_excludes_exposure(flag: str) -> None:
++    orch, llm, uid, session = await _working_session()
++    session.safety_flags.append(flag)
++    applied = await _applied(orch, uid, session.session_id)
++    assert session.current_risk == RiskLevel.NONE
++    assert EXPOSURE not in applied and any(applied)
++    assert not any(EXPOSURE in context for context in llm.contexts)
++
++
++async def test_mvp_203_the_strict_setting_cannot_allow_exposure_at_risk() -> None:
++    orch, llm, uid, session = await _working_session(TechniqueSelectorSettings(enable_strict_contraindications=False))
++    session.current_risk = RiskLevel.ELEVATED
++    applied = await _applied(orch, uid, session.session_id)
++    assert EXPOSURE not in applied and any(applied)
++    assert not any(EXPOSURE in context for context in llm.contexts)
++
++
++async def test_mvp_203_the_strict_setting_still_relaxes_the_other_contraindications() -> None:
++    selector = TechniqueSelector(TechniqueSelectorSettings(enable_strict_contraindications=False))
++    result = await selector.select_technique(
++        uuid4(), "Depression", SeverityLevel.MODERATE, TherapyModality.CBT, SessionPhase.WORKING,
++        {"contraindications": ["severe_cognitive_impairment"]}, {})
++    assert result["selected"].name == "Thought Record"
++
++
++async def _select(orch: TherapyOrchestrator, session) -> str | None:
++    plan = await orch._get_plan(session.treatment_plan_id, session.user_id, timeout=1.0)
++    technique = (await orch._select_technique(session, "text", plan, []))["technique"]
++    return technique.name if technique else None
++
++
++@pytest.mark.parametrize("raised", [{"current_risk": RiskLevel.ELEVATED}, {"safety_flags": ["self_harm"]}],
++                         ids=["risk", "flag"])
++async def test_mvp_203_the_cached_session_counts_too(raised: dict) -> None:
++    """Another request may have replaced the session of this turn with one at risk."""
++    orch, _, _, session = await _working_session()
++    stale = replace(session, safety_flags=[])
++    for name, value in raised.items():
++        setattr(session, name, value)
++    assert EXPOSURE not in [await _select(orch, stale) for _ in range(TURNS)]
++
++
++@pytest.mark.parametrize("raised", [{"current_risk": RiskLevel.ELEVATED}, {"safety_flags": ["self_harm"]}],
++                         ids=["risk", "flag"])
++async def test_mvp_203_risk_found_while_the_reply_is_written_withdraws_exposure(raised: dict) -> None:
++    """Neither the result nor the homework may name it: the session became at risk after the selection."""
++    orch, llm, uid, session = await _working_session()
++
++    def raise_risk() -> None:
++        if EXPOSURE in llm.contexts[-1]:
++            for name, value in raised.items():
++                setattr(session, name, value)
++
++    llm.on_call = raise_risk
++    results = [await orch.process_message(session.session_id, uid, "I keep worrying about work", []) for _ in range(TURNS)]
++    assert any(EXPOSURE in context for context in llm.contexts)
++    named = [r.technique_applied.name for r in results if r.technique_applied]
++    homework = [h.title for r in results for h in r.homework_assigned]
++    assert EXPOSURE not in named and not any(EXPOSURE in title for title in homework)
++    assert all(t.name != EXPOSURE for t in session.techniques_used)

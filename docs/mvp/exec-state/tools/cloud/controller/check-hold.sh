@@ -12,7 +12,7 @@ one(){ i=$1; shift; r=""; case "$*" in *tests/realinfra*|*tests/migrations*|*tes
   cd $L; env $r PYTHONPATH="$L:$L/src" .venv/bin/python -m pytest $* -o addopts= -p no:logging -p no:cacheprovider -q --tb=line > $O/$i.log 2>&1; c=$?
   echo "$c $(echo $* | cut -c1-70): $(tail -1 $O/$i.log | sed 's/, [0-9]* warnings.*//')"; }
 # tests/deploy builds images: in the cloud VM that needs the build shim.
-case "$*" in *tests/deploy*) source /home/user/Solace-AI/docs/mvp/exec-state/tools/cloud/images/activate.sh >/dev/null;; esac
+case "$*" in *tests/deploy*) source $L/docs/mvp/exec-state/tools/cloud/images/activate.sh >/dev/null;; esac
 export -f one; i=0; for g in "$@"; do i=$((i+1)); printf '%s\t%s\n' $i "$g"; done | xargs -P 4 -d '\n' -I{} bash -c 'IFS=$(printf "\t"); set -- $1; unset IFS; one $1 $2' _ {} | tee $O/summary
 [ $(wc -l < $O/summary) = $# ] || bad=1
 # A file with a red case (KNOWN_RED apart) runs again whole and alone, first in line for the processor; it must pass twice.

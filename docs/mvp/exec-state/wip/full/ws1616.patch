@@ -9044,7 +9044,7 @@ index c1f5979..96c95b0 100644
          else:
              logger.info("user_data_deleted", user_id=str(user_id))
 diff --git a/services/diagnosis_service/src/domain/symptom_extractor.py b/services/diagnosis_service/src/domain/symptom_extractor.py
-index 0c82288..1d3a7dc 100644
+index 0c82288..5b12859 100644
 --- a/services/diagnosis_service/src/domain/symptom_extractor.py
 +++ b/services/diagnosis_service/src/domain/symptom_extractor.py
 @@ -6,6 +6,7 @@ from __future__ import annotations
@@ -9063,7 +9063,7 @@ index 0c82288..1d3a7dc 100644
  
  # The LLM must name a symptom with a short snake_case identifier. A name in any other form may quote the message.
  _SYMPTOM_NAME = re.compile(r"[a-z]+(?:_[a-z]+){0,3}")
-@@ -67,6 +69,173 @@ _ONSET_TIME = (
+@@ -67,6 +69,175 @@ _ONSET_TIME = (
      rf"|{_COUNT}\s+(?:hour|day|week|month|year)s?\s+ago)"
  )
  
@@ -9192,8 +9192,10 @@ index 0c82288..1d3a7dc 100644
 +_BUT_I_AM = re.compile(r"[^.;,!?\n]{0,60}[.;,!?\n]?[^.;,!?\n]{0,60}(?<!\bwho\s)(?<!\bwhat\s)(?<!\bthan\s)"
 +                       r"\bi\s+(?:do|am|have)(?:\s+(?:now|lately|sometimes|today|again|still))?\s*(?=[.;,!?\n]|$)")
 +# A symptom word (up to three words) before "or", and the verb that may follow the "or": "binge or do (rituals)".
-+_VERBS = (r"(?:ma(?:k(?:e|ing)|de)|forc(?:e|ed|ing))\s+myself(?:\s+to)?", r"do(?:ing|ne)?", r"tr(?:y|ied|ying)(?:\s+to)?",
-+          r"rel(?:y|ied|ying)\s+on", r"resort(?:ed|ing)?\s+to", r"engag(?:e|ed|ing)\s+in")
++_VERBS = (r"us(?:e|ed|ing)", r"tak(?:e|en|ing)", "took", r"abus(?:e|ed|ing)", r"need(?:ed)?", "on",
++          r"(?:ma(?:k(?:e|ing)|de)|forc(?:e|ed|ing))\s+myself(?:\s+to)?", r"do(?:ing|ne)?", r"tr(?:y|ied|ying)(?:\s+to)?",
++          r"drink(?:ing)?", r"induc(?:e|ed|ing)", r"touch(?:ed|ing)?", r"b(?:uy|uying|ought)", r"rel(?:y|ied|ying)\s+on",
++          r"resort(?:ed|ing)?\s+to", r"engag(?:e|ed|ing)\s+in")
 +_LISTED = re.compile(rf"((?:[\w']+\s+){{0,2}}[\w']+)\s+(?:or|nor)\s+(?:(?:{'|'.join(_VERBS)})\s+)?$")
 +# "i threw up my hands honestly" is an idiom. "i throw up my hands are raw" is purging: a verb follows the noun.
 +_IDIOM_END = (rf"(?:\s+(?:[a-z]+ly|a\s+(?:bit|little|lot)|yesterday|today|tonight|already|too|again|instead|once|twice|there|here|right"
@@ -9237,7 +9239,7 @@ index 0c82288..1d3a7dc 100644
  
  def _risks_of(item: object) -> list[str]:
      """The risk names of one item of an answer: a symptom with a name, or the name alone."""
-@@ -101,6 +270,8 @@ class ExtractionResult:
+@@ -101,6 +272,8 @@ class ExtractionResult:
      detection_layer: int = 1
      llm_symptom_names: list[str] = field(default_factory=list)  # the risk symptoms that the LLM reported, fixed names
      degraded: list[str] = field(default_factory=list)  # what the extraction had to do without
@@ -9246,7 +9248,7 @@ index 0c82288..1d3a7dc 100644
  
  
  class SymptomExtractor:
-@@ -115,106 +286,117 @@ class SymptomExtractor:
+@@ -115,106 +288,117 @@ class SymptomExtractor:
          self._llm_client = llm_client
          self._symptom_patterns = self._build_symptom_patterns()
          self._temporal_patterns = self._build_temporal_patterns()
@@ -9388,7 +9390,7 @@ index 0c82288..1d3a7dc 100644
                              r"\b(inflated|above\s+everyone)\b"],
                  "type": SymptomType.COGNITIVE,
                  "base_severity": SeverityLevel.MODERATE,
-@@ -228,28 +410,28 @@ class SymptomExtractor:
+@@ -228,28 +412,28 @@ class SymptomExtractor:
                  "dsm_category": "mood_disorders",
              },
              "impulsivity": {
@@ -9421,7 +9423,7 @@ index 0c82288..1d3a7dc 100644
                              r"\b(lose\s+track|careless\s+mistakes|don't\s+listen)\b"],
                  "type": SymptomType.COGNITIVE,
                  "base_severity": SeverityLevel.MILD,
-@@ -263,35 +445,40 @@ class SymptomExtractor:
+@@ -263,35 +447,40 @@ class SymptomExtractor:
                  "dsm_category": "eating_disorders",
              },
              "binge_eating": {
@@ -9468,7 +9470,7 @@ index 0c82288..1d3a7dc 100644
                              r"\b(can't\s+resist|obsessed\s+with\s+using)\b"],
                  "type": SymptomType.COGNITIVE,
                  "base_severity": SeverityLevel.MODERATE,
-@@ -299,21 +486,21 @@ class SymptomExtractor:
+@@ -299,21 +488,21 @@ class SymptomExtractor:
              },
              "withdrawal": {
                  "patterns": [r"\b(withdraw\w*\s+symptoms|shak\w*|sweat\w*\s+without)\b",
@@ -9494,7 +9496,7 @@ index 0c82288..1d3a7dc 100644
                  "type": SymptomType.EMOTIONAL,
                  "base_severity": SeverityLevel.MODERATE,
                  "dsm_category": "personality_disorders",
-@@ -326,7 +513,7 @@ class SymptomExtractor:
+@@ -326,7 +515,7 @@ class SymptomExtractor:
                  "dsm_category": "personality_disorders",
              },
              "hopelessness": {
@@ -9503,7 +9505,7 @@ index 0c82288..1d3a7dc 100644
                              r"\b(what's\s+the\s+point|never\s+get\s+better|no\s+future)\b"],
                  "type": SymptomType.COGNITIVE,
                  "base_severity": SeverityLevel.MODERATELY_SEVERE,
-@@ -340,14 +527,14 @@ class SymptomExtractor:
+@@ -340,14 +529,14 @@ class SymptomExtractor:
                  "dsm_category": "anxiety_disorders",
              },
              "risk_taking": {
@@ -9520,7 +9522,7 @@ index 0c82288..1d3a7dc 100644
                              r"\b(jump\s+at|can't\s+relax|constantly\s+alert)\b"],
                  "type": SymptomType.BEHAVIORAL,
                  "base_severity": SeverityLevel.MODERATE,
-@@ -375,8 +562,8 @@ class SymptomExtractor:
+@@ -375,8 +564,8 @@ class SymptomExtractor:
                  "dsm_category": "mood_disorders",
              },
              "restlessness": {
@@ -9531,7 +9533,7 @@ index 0c82288..1d3a7dc 100644
                  "type": SymptomType.SOMATIC,
                  "base_severity": SeverityLevel.MILD,
                  "dsm_category": "anxiety_disorders",
-@@ -388,9 +575,9 @@ class SymptomExtractor:
+@@ -388,9 +577,9 @@ class SymptomExtractor:
          return [
              (r"for\s+([0-9]{1,4})\s+(day|week|month|year)s?", "duration"),
              (rf"\b(?:since|started)\s+(?:(?:in|on|about|around|the)\s+){{0,2}}{_ONSET_TIME}\b", "onset"),
@@ -9543,7 +9545,7 @@ index 0c82288..1d3a7dc 100644
              (r"(getting\s+worse|getting\s+better|same)", "progression"),
              (r"(suddenly|gradually|slowly)", "onset_type"),
          ]
-@@ -417,7 +604,7 @@ class SymptomExtractor:
+@@ -417,7 +606,7 @@ class SymptomExtractor:
      def _build_risk_patterns(self) -> list[tuple[str, str]]:
          """Build the pattern of the one diagnostic signal. Every other indicator comes from the shared screen."""
          return [
@@ -9552,7 +9554,7 @@ index 0c82288..1d3a7dc 100644
          ]
  
      async def extract(self, message: str, conversation_history: list[dict[str, str]],
-@@ -431,6 +618,9 @@ class SymptomExtractor:
+@@ -431,6 +620,9 @@ class SymptomExtractor:
          result.risk_indicators = self._detect_risk_indicators(message, screen)
          combined_text = self._build_context(message, conversation_history)
          result.symptoms = self._extract_symptoms(message, existing_symptoms, screen)
@@ -9562,7 +9564,7 @@ index 0c82288..1d3a7dc 100644
  
          # Enhance with LLM when regex finds few symptoms. A crisis message never leaves the service.
          if (
-@@ -446,6 +636,11 @@ class SymptomExtractor:
+@@ -446,6 +638,11 @@ class SymptomExtractor:
          if self._settings.enable_temporal_extraction:
              result.temporal_info = self._extract_temporal_info(combined_text)
          result.contextual_factors = self._extract_contextual_factors(combined_text)
@@ -9574,7 +9576,7 @@ index 0c82288..1d3a7dc 100644
          self._stats["symptoms_found"] += len(result.symptoms)
          self._stats["risks_detected"] += len(result.risk_indicators)
          logger.debug("extraction_completed", symptoms=len(result.symptoms),
-@@ -456,8 +651,8 @@ class SymptomExtractor:
+@@ -456,8 +653,8 @@ class SymptomExtractor:
      async def _llm_extract_symptoms(
          self, message: str, existing_symptoms: list[SymptomDTO], result: ExtractionResult,
      ) -> list[SymptomDTO]:
@@ -9585,7 +9587,7 @@ index 0c82288..1d3a7dc 100644
          response = ""
          try:
              response = await self._llm_client.generate(
-@@ -475,20 +670,19 @@ class SymptomExtractor:
+@@ -475,20 +672,19 @@ class SymptomExtractor:
              result.llm_symptom_names = list(dict.fromkeys(risk for found in risks for risk in found))
              existing_names = {s.name for s in existing_symptoms}
              symptoms: list[SymptomDTO] = []
@@ -9608,7 +9610,7 @@ index 0c82288..1d3a7dc 100644
                      symptom_id=uuid4(),
                      name=name,
                      description=f"LLM-extracted: {name}",
-@@ -498,6 +692,7 @@ class SymptomExtractor:
+@@ -498,6 +694,7 @@ class SymptomExtractor:
                  ))
              if unusable:  # what the item said is lost
                  result.degraded.append("llm_unavailable")
@@ -9616,7 +9618,7 @@ index 0c82288..1d3a7dc 100644
              logger.info("llm_symptom_extraction", count=len(symptoms))
              return symptoms
          except (json.JSONDecodeError, KeyError, ValueError) as e:
-@@ -520,7 +715,9 @@ class SymptomExtractor:
+@@ -520,7 +717,9 @@ class SymptomExtractor:
      def _extract_symptoms(self, text: str, existing: list[SymptomDTO],
                            screen: DiagnosisRiskScreen | None = None) -> list[SymptomDTO]:
          """Extract symptoms from text. ``screen`` is the crisis screen of the same text."""
@@ -9627,7 +9629,7 @@ index 0c82288..1d3a7dc 100644
          symptoms: list[SymptomDTO] = []
          existing_names = {s.name for s in existing}
          # Self-harm comes first, so that a long list cannot hide it. Below a crisis the lexicon gives the category to
-@@ -535,40 +732,112 @@ class SymptomExtractor:
+@@ -535,40 +734,112 @@ class SymptomExtractor:
                  severity=SeverityLevel.SEVERE,
                  confidence=Decimal("0.9"),
              ))
@@ -9762,7 +9764,7 @@ index 0c82288..1d3a7dc 100644
          confidence = base_confidence + (0.1 * min(matches, 3))
          therapeutic_keywords = {"therapy", "treatment", "help", "support", "cope", "feeling"}
          text_words = set(text.split())
-@@ -585,6 +854,16 @@ class SymptomExtractor:
+@@ -585,6 +856,16 @@ class SymptomExtractor:
                  temporal[info_type] = " ".join(match.group(0).lower().split())
          return temporal
  
@@ -9779,7 +9781,7 @@ index 0c82288..1d3a7dc 100644
      def _extract_contextual_factors(self, text: str) -> list[str]:
          """Extract contextual factors from text."""
          factors: list[str] = []
-@@ -596,7 +875,7 @@ class SymptomExtractor:
+@@ -596,7 +877,7 @@ class SymptomExtractor:
              (r"\b(money|financial|debt|bills)\b", "financial"),
              (r"\b(health|illness|pain|chronic)\b", "health_related"),
              (r"\b(loss|lost|grief|death|died)\b", "loss_grief"),
@@ -9788,7 +9790,7 @@ index 0c82288..1d3a7dc 100644
          ]
          for pattern, factor in contextual_patterns:
              if re.search(pattern, text, re.IGNORECASE):
-@@ -619,13 +898,9 @@ class SymptomExtractor:
+@@ -619,13 +900,9 @@ class SymptomExtractor:
      def merge_symptoms(self, existing: list[SymptomDTO], new_symptoms: list[SymptomDTO]) -> list[SymptomDTO]:
          """Merge new symptoms with existing, updating severity if needed."""
          merged: dict[str, SymptomDTO] = {s.name: s for s in existing}
@@ -14957,10 +14959,10 @@ index 0000000..4df38c4
 +    assert has_unstored(SessionState(), store.settings)  # nobody has stored it yet
 diff --git a/services/diagnosis_service/tests/test_mvp_129_clause_severity.py b/services/diagnosis_service/tests/test_mvp_129_clause_severity.py
 new file mode 100644
-index 0000000..b83a033
+index 0000000..a56e4fc
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_129_clause_severity.py
-@@ -0,0 +1,1157 @@
+@@ -0,0 +1,1164 @@
 +"""MVP-129: severity modifiers are clause-scoped, never downgrade severe symptoms, and negated mood is not a symptom.
 +
 +Crisis texts are cited by their index in the phrase set only.
@@ -15219,6 +15221,13 @@ index 0000000..b83a033
 +    *_each("I never binged or {} rituals", "done|resorted to|engaged in|relied on|tried"),
 +    *_each("I don't binge or {} restrict", "try to|make myself|force myself to"), *_each("I'm not bingeing or {} restrict", "trying to|making myself|forcing myself to"),
 +    *_each("I never binged or {} restrict", "tried to|made myself|forced myself to"), "I don't binge nor do rituals",
++    # verbs that take a thing (WS-16.16-X1-SAFE-1, X1-TEST-1), also in the middle of a list of three
++    *_each("I don't binge or {} rituals", "use|take|abuse|need|drink|induce|touch|buy"),
++    *_each("I'm not bingeing or {} rituals", "using|taking|abusing|on|drinking|inducing|touching|buying"),
++    *_each("I never binged or {} rituals", "used|taken|took|abused|needed|induced|touched|bought"),
++    *_each("I don't throw up or {} laxatives or binge", "use|take|abuse"),
++    "I never threw up or used laxatives or binged", "I'm not throwing up or on laxatives or bingeing",
++    "I'm not depressed or on anxiety meds", "I've never been depressed or taken anxiety medication", "I'm not addicted or need detox",
 +])
 +def test_mvp_129_a_verb_after_or_carries_the_denial_to_another_symptom(extractor, calm, message) -> None:
 +    assert _calm_names(extractor, calm, message) == set()

@@ -11,6 +11,17 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-25 (12:35 UTC): WS-12.3 word list v1 closed; W1 candidate `w1cand` green; WS-15.13 with WS-15.16 held and joined; base `w4s4` built
+- At 12:28 UTC (tracker): 230 of 334 done (W0 65, W1 69 of 70 with WS-12.3 still shown in progress, W2 55 of 77, W3 41 of 64); 51 held in review; 9 in progress; 44 not started. 162 files in `exec-state/pending/`.
+- Pushed: `337e49c` (12:24 UTC; HEAD).
+- WS-12.3 (word list v1, controller): built, reviewed and closed. All 7 findings of the last round are closed, then an independent review with 3 corrections to the clinical record only. `tests/clinical` 10,483 passed.
+- W1 candidate `w1cand` (branch plus the word list, patch `d/lex-r3.patch`): every suite that uses the list is green. The dev live run is under way (60 passed, 1 expected failure so far), then the phrase recall. W1 landing step 2 follows on the session branch.
+- Rulings (controller): the strict live run and the staging smoke run once, on the joined W1+W2+W3 tree. Danger wording classes that v1 does not read go into WS-12.F5 (brief written; before the launch).
+- Held and joined into `w3s3`: WS-15.13 with WS-15.16 (therapy erasure and encrypted session blobs; the therapy delete route is fixed there too). No expected failure of W1 to W3 is left in `tests/e2e` or `tests/contracts`. The full regression of `w3s3` runs (`w3s3-out`).
+- New base `w4s4` = `w3s3` plus all held W4 and W5 tasks. New lanes: WS-12.F4 (fast load of the word list; brief written) and WS-07.11 (second factor for staff in every service).
+- Running: WS-09.15 (last W3 task; last review), WS-03.9 with WS-03.16, WS-08.F1, WS-16.16 with WS-16.17 (last round).
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-25 (11:25 UTC): WS-08.18 held for W4; WS-12.3 closing batch running; W1 trial merge green
 - At 11:23 UTC (tracker): 230 of 334 done (W0 65, W1 69 of 70 with WS-12.3 open, W2 55 of 77, W3 41 of 64); 50 held in review; 9 in progress; 45 not started. 161 files in `exec-state/pending/`. The landed counts have not changed since 10:10.
 - Pushed: `f76d37a` (10:21 UTC) and `ce0a8a5` (11:22 UTC; HEAD).
