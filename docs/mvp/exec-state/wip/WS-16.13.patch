@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-16.13-report.md b/docs/mvp/exec-state/reports/WS-16.13-report.md
 new file mode 100644
-index 0000000..c42f28d
+index 0000000..e325a56
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-16.13-report.md
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,179 @@
 +# WS-16.13 report: `user.deleted` erases every diagnosis store and every copy in memory
 +
 +Covers MVP-121 and the diagnosis part of MVP-029. Status: DONE_WITH_CONCERNS. **Held patch.** Base tree `44043978c460a491f0aa279487c6a2b1ad28af85`; the head tree
@@ -24,7 +24,7 @@ index 0000000..c42f28d
 +| A turn or a start, on any worker | the write watches the marker (`WATCH`, `SessionErased`): it commits before the marker and is deleted, or it is refused |
 +| **The open race:** an end waits for its transaction during the erasure | closed inside `save_completed_session`: the end and the delete take one advisory lock per user, and the end asks for the marker under it. Either the delete waits and then finds the rows, or the end saves nothing, no event either, and answers 404 |
 +| A session, history or log entry in the memory of another worker | dropped when that worker meets the marker; the call gets 404 |
-+| Such a copy after the marker has expired | the erasure also marks each stored session as ended (24 h), so the copy is dropped |
++| Such a copy after the marker has expired | the erasure also marks each stored session as ended (24 h), and since fix round 1 keeps its time for 30 days: whatever began before it is dropped |
 +| No Redis (dev) | the process marks the user itself before the first delete (at most 10 000 users, 2 h) |
 +| A crisis message of an erased user | screen and page first, once; then 404 |
 +
@@ -90,8 +90,10 @@ index 0000000..c42f28d
 +
 +## Known limits
 +
-+- A worker that did not get the event keeps its copies until the user is used there again, or until its restart (accepted ruling 2; one worker per container today). A crisis page that ends after that worker has met the marker leaves one flag entry (ids, level, categories) in its bounded log.
-+- A copy that another worker holds unused for more than 24 h can be stored again, as for an ended session whose row is gone. The repeated erasures of WS-14.F3 remove it only if it comes back within 23 h.
++- A worker that did not get the event keeps its copies until the user calls it again, or until its restart (accepted ruling 2; one worker per container today). They are never shown or stored again, but they are there.
++  "Calls it again" is any call of the user but `/differential`, which touches no copy, also with an unknown session (fix round 2). If Redis does not answer that call, the copies stay until the next one, and so does the safety flag of a crisis message.
++- That holds for 30 days (fix round 1). It needs a second worker, the direct delete route and a worker that has not used the user for longer than that.
++- If Redis does not answer, `GET history` still shows what the process has in memory, as before.
 +- After the direct delete route the user has no diagnosis for 2 h (accepted ruling).
 +- The direct route does not erase event rows, as before; they hold no diagnosis and go with the retention purge.
 +
@@ -99,6 +101,88 @@ index 0000000..c42f28d
 +
 +- No full stack, no strict start, no real Kafka: the consumer ran on the real event plane with a broker in memory, on the real outbox.
 +- Two workers were two services in one process, on one Redis.
++
++## Fix round 1
++
++Start: tree `c68133af` (`WS-16.13:fix1-start`). Head: the line `WS-16.13:fix1-head` of `snapshots/snapshots.log`.
++
++| Finding | Answer |
++|---|---|
++| SPEC-1 (a turn that is under way) | **Its memory part is fixed; the 404 is left to ruling 3.** A turn that could not read its session writes nothing, so it met no marker and stayed in memory. It now asks for the marker itself and drops everything. The reply with `session_persist_failed` stays, also for a turn that is not a crisis, see below. |
++| CRITICAL-1 (500 on `/extract-symptoms`) | Fixed in the service, not in the route: a user whom this process refuses has no session, and gets 404 for the session of somebody else too. The same for `assess`, `end`, `state` and `challenge`, which answered 403. |
++| CRITICAL-2 (a worker that met the marker filled up again) | Fixed. A worker that finds the marker, on a read, on a write or in the save of an end, now refuses the user itself, for the time that the marker has left. So nothing under way refills the event log, the history or the sessions. A read that began before the erasure does not bring the session back either (found here, not in the finding). |
++| CRITICAL-3 (copies after 2 h) | Fixed. The erasure also stores its time, under `solace:erasure-time:diagnosis:<sha256 of the user id>`, for 30 days. It refuses nobody. A session, history entry, unread crisis, event or count from before it is dropped at the next read, start, extraction or history call; what came later stays. |
++
++**Why SPEC-1 keeps the reply.** I built the 404 first. It breaks two cases of WS-16.7 in `test_mvp_258_...` (`..._that_goes_while_its_turn_is_stored_...[erased-ordinary]` and `..._that_goes_after_a_turn_of_another_worker_...[erased-ordinary]`),
++which assert this reply for an erased user, and I may not change their assertions. **To the controller:** record ruling 3 as replacing the sentence of `W3-readiness.md`; or, for the 404, allow those two assertions to change and add after `_store_turn` in `assess`: refuse if `_erased_here(user_id)` and the turn is no crisis.
++
++**Other tests touched (set-up only):** `test_mvp_123_...` removes the third mark too; `runtime_fakes.py` takes the new argument `before` of `purge_user`. `test_mvp_252_...` (its one changed assertion) now names three marks.
++In the two new files of this task: `store.is_erased` is now `store.get_erasure`, and the 40 orders of two workers also check the event log, the history, the count and the unread crises of both workers.
++
++**RED** (the old source, with only the new method name added to its store): 25 failed, 103 passed. The 40 orders passed on the old source too: there the direct cases show the fault. Two more cases and four checks came later, because mutants survived.
++
++**GREEN and regression**
++
++| Suite | Result |
++|---|---|
++| `services/diagnosis_service/tests` | 3544 passed |
++| `tests/realinfra/diagnosis-service` (1 new) | 41 passed |
++| `tests/contracts` | 134 passed, 3 xfailed (other tasks) |
++| `tests/integration` | 431 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| lint gate and import roots | 18 passed |
++
++Mutants on a copy (deleted since), control green: 28 of 28 are caught; 6 survived at first and got a case or a check each. The probes of the reviewers: the four of `test_probe.py` leave nothing now, and both routes of `test_probe2.py` answer 404 with one page per call.
++
++**Rulings (proposed)**
++
++8. The time of an erasure is kept for 30 days, under a hash and without any content - a copy in memory has no end of its own, and 24 h would leave the same gap one day later - cost if wrong: one small key per erased user.
++9. "Before the erasure" means: began before its time plus one hour - no session can start while the marker is there, so the clocks of two workers may differ by up to an hour - cost if wrong: none known.
++10. `start_session` asks Redis once more before it starts - else the greeting would count the erased sessions - cost if wrong: two short Redis calls per start, at most 1.5 s when Redis is silent.
++
++**Join:** a fake dispatcher needs `purge_user(user_id, before)`; a fake session store needs `get_erasure`. `api.py` is unchanged in this round.
++
++## Fix round 2
++
++Start: tree `6c59102e` (`WS-16.13:fix2-start`). Head: the line `WS-16.13:fix2-head` of `snapshots/snapshots.log`.
++
++| Finding | Answer |
++|---|---|
++| SPEC-1 (a turn that is under way) | **Its 404 stays open, for the controller: record ruling 3 as replacing the sentence of `W3-readiness.md`.** Two assertions of WS-16.7 demand the reply (see fix round 1), and I may not change them. Its memory part was fixed in round 1 for a turn that could not read. The same gap was still there for a turn that read its session but was not stored; that is fixed now. |
++| CRITICAL-1 (the safety flag of a refused turn stays in the log) | Fixed. A refused turn asks for the marker while its page is under way, within the limit of the turn. So the log is purged, and a page that ends after the answer leaves nothing either. |
++
++**The class:** a call of an erased user that meets no marker, because no session of theirs is read or written. All such calls ask now:
++
++- a refused turn, for a session that is erased, unknown or somebody else's; the last one answers 404 instead of 403;
++- a turn that was not stored: the write failed, or the session ended meanwhile;
++- `state`, `challenge` and `end` for a session that is not one of the user;
++- `/history`, also when the process has no history of the user but other copies.
++
++`/extract-symptoms` and `start` asked already. No call for a session of the user that is read and stored got a new Redis call, except `/history` (one).
++
++**RED** (tests first, on the source of round 1): 16 failed, 97 passed. The case of the silent marker is a guard, green before and after.
++
++**GREEN and regression**
++
++| Suite | Result |
++|---|---|
++| `services/diagnosis_service/tests` (18 new cases) | 3562 passed |
++| `tests/realinfra/diagnosis-service` | 41 passed |
++| `tests/contracts` | 134 passed, 3 xfailed (other tasks) |
++| `tests/integration` | 431 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| lint gate and import roots | 18 passed |
++
++The probe of the reviewer (`test_r1.py::test_crisis_of_erased_on_other_worker`) shows an empty log now.
++
++Mutants on a copy (deleted since), control green: 12 of 12 are caught. One survived at first (asking only after the page) and got a sharper test.
++
++**Rulings (proposed)**
++
++11. A refused or unstored turn asks for the marker beside its page, not before or after it - so neither takes the time of the other - cost if wrong: one short Redis call for such a turn.
++12. `/history` always asks for the marker - else an erased user who only reads leaves the copies there - cost if wrong: one Redis call, at most 1.5 s when Redis is silent.
++
++**Join with WS-16.14:** `get_session_state(session_id, user_id=None)` checks no owner and so asks no marker for an unknown session. That is harmless: it adds nothing. `_checked` is now `async`.
 diff --git a/services/diagnosis_service/src/api.py b/services/diagnosis_service/src/api.py
 index 6011e34..572304d 100644
 --- a/services/diagnosis_service/src/api.py
@@ -289,7 +373,7 @@ index 27f896b..ce50142 100644
  class SessionState:
      """Active diagnosis session state."""
 diff --git a/services/diagnosis_service/src/domain/service.py b/services/diagnosis_service/src/domain/service.py
-index 44f82e8..3726eac 100644
+index 44f82e8..c3ce2eb 100644
 --- a/services/diagnosis_service/src/domain/service.py
 +++ b/services/diagnosis_service/src/domain/service.py
 @@ -5,7 +5,7 @@ AMIE-inspired diagnostic reasoning with anti-sycophancy mechanisms.
@@ -375,7 +459,7 @@ index 44f82e8..3726eac 100644
                      continue
                  if ended:
                      self._drop_ended(session_id)
-@@ -303,11 +319,77 @@ class DiagnosisService(ServiceBase):
+@@ -303,11 +319,79 @@ class DiagnosisService(ServiceBase):
          request put into memory meanwhile is taken out at the end."""
          self._deleting[owner] += 1
          try:
@@ -413,11 +497,13 @@ index 44f82e8..3726eac 100644
 +        """Whether this process refuses the user: it has erased them, or it has met the marker of a worker that has."""
 +        return self._erased_users.get(user_id, 0.0) > time.monotonic()
 +
-+    async def _erased_before(self, user_id: UUID) -> datetime | None:
++    async def _erased_before(self, user_id: UUID, seconds: float | None = None) -> datetime | None:
 +        """What of the user is erased, by any worker: everything while the user is refused (``_erased_here``), later on
-+        what is from before this time. None if nothing is. Raises the error of a store that does not answer."""
++        what is from before this time. None if nothing is. Raises the error of a store that does not answer within
++        ``seconds``, or ``STORE_WAIT_SECONDS`` if that is less."""
 +        if not self._erased_here(user_id) and self._session_store is not None:
-+            erasure = await self._within(self._session_store.get_erasure(user_id), STORE_WAIT_SECONDS)
++            wait = STORE_WAIT_SECONDS if seconds is None else min(seconds, STORE_WAIT_SECONDS)
++            erasure = await self._within(self._session_store.get_erasure(user_id), wait)
 +            if erasure is None:
 +                return None
 +            self._refuse_user(user_id, erasure.refused_for)
@@ -429,20 +515,20 @@ index 44f82e8..3726eac 100644
 +        """Whether any worker has erased the user, or is doing so. Raises the error of a store that does not answer."""
 +        return await self._erased_before(user_id) == _EVER
 +
-+    async def _is_erased(self, user_id: UUID, started_at: datetime = _EVER) -> bool:
++    async def _is_erased(self, user_id: UUID, started_at: datetime = _EVER, *, seconds: float | None = None) -> bool:
 +        """Whether the user is refused, or a session of theirs that began at ``started_at`` was erased. This process
 +        forgets what was erased: the event of the erasure reaches one worker only. Not under the session lock, which
 +        it takes."""
-+        before = await self._erased_before(user_id)
++        before = await self._erased_before(user_id, seconds)
 +        if before is None:
 +            return False
 +        await self._forget_user(user_id, before)
 +        return before == _EVER or started_at < before
 +
-+    async def _is_known_erased(self, user_id: UUID) -> bool:
++    async def _is_known_erased(self, user_id: UUID, seconds: float | None = None) -> bool:
 +        """As ``_is_erased`` for a call that stores nothing: it goes on if nobody can say."""
 +        try:
-+            return await self._is_erased(user_id)
++            return await self._is_erased(user_id, seconds=seconds)
 +        except Exception as e:
 +            logger.warning("diagnosis_erasure_marker_not_read", error_type=type(e).__name__)
 +            return False
@@ -455,7 +541,7 @@ index 44f82e8..3726eac 100644
  
      def _deletion_ended(self, owner: UUID) -> None:
          self._deleting[owner] -= 1
-@@ -315,26 +397,39 @@ class DiagnosisService(ServiceBase):
+@@ -315,26 +399,39 @@ class DiagnosisService(ServiceBase):
              del self._deleting[owner]
          self._deletions += 1
  
@@ -502,7 +588,7 @@ index 44f82e8..3726eac 100644
          Never raises: a write that fails is logged and returns False, and the caller says so in ``degraded``. That
          holds for a crisis turn too (it reverses P2-9): its page is in the outbox already, and an error would make the
          caller send the message, and page, again. The copy in memory keeps the turn, and the next one stores it, also
-@@ -347,6 +442,11 @@ class DiagnosisService(ServiceBase):
+@@ -347,6 +444,11 @@ class DiagnosisService(ServiceBase):
              await self._within(self._session_store.save_session_cas_merge(session, has_ended=self._has_ended),
                                 STORE_WAIT_SECONDS if seconds is None else seconds)
              return True
@@ -514,7 +600,7 @@ index 44f82e8..3726eac 100644
          except Exception as e:
              # Only the type is logged: the error's text may quote the session.
              logger.error("diagnosis_session_persist_failed", session_id=str(session.session_id), crisis=crisis,
-@@ -373,7 +473,8 @@ class DiagnosisService(ServiceBase):
+@@ -373,7 +475,8 @@ class DiagnosisService(ServiceBase):
          (L-06) that keeps the risk of the turn and says ``reasoning_timeout`` in ``degraded``.
          The turn ends after ``TURN_LIMIT_SECONDS`` also while the page is still being captured.
          Raises ``DiagnosisSessionNotFound`` or ``DiagnosisSessionForbidden`` for a session that does not exist or that
@@ -524,7 +610,7 @@ index 44f82e8..3726eac 100644
  
          ``current_phase`` is what the client claims, and it is ignored: the phase is that of the session. After a
          crisis the session stays in CRISIS for the crisis watch, and each turn asks the safety question. The watch
-@@ -385,6 +486,8 @@ class DiagnosisService(ServiceBase):
+@@ -385,6 +488,8 @@ class DiagnosisService(ServiceBase):
          # Nothing below can drop the page of the screen. Step 1 adds what the extractor finds to ``raised``, so that a
          # failure of the rest of the chain does not lose that either.
          raised = await self._screen_and_raise(message, user_id, session_id, turn_id)
@@ -533,28 +619,44 @@ index 44f82e8..3726eac 100644
          # REV-16 read-through: recover the session from the durable store if it was
          # created on another worker (or before a restart), so the IDOR check and
          # _update_session operate on the real session instead of dropping the turn.
-@@ -413,6 +516,8 @@ class DiagnosisService(ServiceBase):
+@@ -413,18 +518,31 @@ class DiagnosisService(ServiceBase):
              # the next turn that can read the store merges this one.
              logger.error("diagnosis_session_persist_skipped", session_id=str(session_id), turn_id=str(turn_id))
              result.degraded += ["session_store_unavailable", "session_persist_failed"]
-+            # Neither a read nor a write has met the marker of an erased user, and this turn is in memory now.
-+            await self._is_known_erased(user_id)
-         result.degraded += await self._page_outcome(
-             raised.page, TURN_LIMIT_SECONDS - (time.perf_counter() - start_time))
+-        result.degraded += await self._page_outcome(
+-            raised.page, TURN_LIMIT_SECONDS - (time.perf_counter() - start_time))
++        if "session_persist_failed" in result.degraded:
++            result.degraded += await self._unstored_turn_outcome(user_id, raised, start_time)
++        else:
++            result.degraded += await self._page_outcome(
++                raised.page, TURN_LIMIT_SECONDS - (time.perf_counter() - start_time))
          logger.debug("assessment_completed", user_id=str(user_id), turn_id=str(turn_id),
-@@ -421,8 +526,9 @@ class DiagnosisService(ServiceBase):
+                      time_ms=result.processing_time_ms)
+         return result
  
++    async def _unstored_turn_outcome(self, user_id: UUID, raised: _RaisedRisk, start_time: float) -> list[str]:
++        """``_page_outcome`` of a turn that was not stored. No write has met the marker of an erased user, so this asks
++        for it: else what the turn left in this process, also in its event log, would stay. It asks while the page is
++        under way, so that neither takes the time of the other; the log does not keep a page that ends later."""
++        left = TURN_LIMIT_SECONDS - (time.perf_counter() - start_time)
++        degraded, _ = await asyncio.gather(
++            self._page_outcome(raised.page, left), self._is_known_erased(user_id, left))
++        return degraded
++
      async def _refuse_turn(self, session_id: UUID, user_id: UUID, raised: _RaisedRisk, start_time: float) -> NoReturn:
          """End a turn whose session is not one of the user (REV-07). Its page, if it has one, was sent for the user and
 -        is awaited as in any other turn, so that the error can say if it was lost."""
--        foreign = self._is_foreign(session_id, user_id)
 +        is awaited as in any other turn, so that the error can say if it was lost. An erased user has no session, and
 +        learns nothing of the one of somebody else."""
-+        foreign = self._is_foreign(session_id, user_id) and not self._erased_here(user_id)
-         degraded = await self._page_outcome(raised.page, TURN_LIMIT_SECONDS - (time.perf_counter() - start_time))
-         if foreign:
+         foreign = self._is_foreign(session_id, user_id)
+-        degraded = await self._page_outcome(raised.page, TURN_LIMIT_SECONDS - (time.perf_counter() - start_time))
+-        if foreign:
++        degraded = await self._unstored_turn_outcome(user_id, raised, start_time)
++        if foreign and not self._erased_here(user_id):
              logger.warning("assess_owner_mismatch", session_id=str(session_id), user_id=str(user_id))
-@@ -497,10 +603,11 @@ class DiagnosisService(ServiceBase):
+             raise DiagnosisSessionForbidden(session_id, degraded)
+         logger.warning("assess_unknown_session", session_id=str(session_id), user_id=str(user_id))
+@@ -497,10 +615,13 @@ class DiagnosisService(ServiceBase):
          """Whether the session in memory belongs to somebody else."""
          return session_id in self._active_sessions and self._own_session(session_id, user_id) is None
  
@@ -562,15 +664,17 @@ index 44f82e8..3726eac 100644
 -    def _checked(session: SessionState | None, session_id: UUID, user_id: UUID | None, action: str) -> SessionState:
 -        """The session, if it exists and belongs to the user (IDOR guard, REV-07). ``user_id`` None checks no owner."""
 -        if session is None:
-+    def _checked(self, session: SessionState | None, session_id: UUID, user_id: UUID | None,
-+                 action: str) -> SessionState:
++    async def _checked(self, session: SessionState | None, session_id: UUID, user_id: UUID | None,
++                       action: str) -> SessionState:
 +        """The session, if it exists and belongs to the user (IDOR guard, REV-07). ``user_id`` None checks no owner.
-+        An erased user has none."""
++        An erased user has none. Without a session of the user nothing has asked for their marker yet."""
++        if user_id is not None and (session is None or str(session.user_id) != str(user_id)):
++            await self._is_known_erased(user_id)
 +        if session is None or self._erased_here(user_id):
              raise DiagnosisSessionNotFound(session_id)
          if user_id is not None and str(session.user_id) != str(user_id):
              logger.warning(f"{action}_owner_mismatch", session_id=str(session_id))
-@@ -763,7 +870,7 @@ class DiagnosisService(ServiceBase):
+@@ -763,7 +884,7 @@ class DiagnosisService(ServiceBase):
          # Dispatch symptom extraction events
          if self._event_dispatcher and result["symptoms"]:
              for s in result["symptoms"]:
@@ -579,7 +683,7 @@ index 44f82e8..3726eac 100644
                      user_id=user_id, session_id=session_id,
                      symptom_id=s.symptom_id, symptom_name=s.name,
                      severity=s.severity, confidence=s.confidence,
-@@ -840,7 +947,7 @@ class DiagnosisService(ServiceBase):
+@@ -840,7 +961,7 @@ class DiagnosisService(ServiceBase):
                         category_count=len(screen.categories))
          reasons = await self._capture_crisis_event(user_id, session_id, screen, turn_id)
          if self._event_dispatcher is not None:
@@ -588,7 +692,7 @@ index 44f82e8..3726eac 100644
                  user_id, session_id, screen.level.value, tuple(sorted(screen.categories)), screen.detection_layer,
                  turn_id))
          return reasons
-@@ -893,7 +1000,7 @@ class DiagnosisService(ServiceBase):
+@@ -893,7 +1014,7 @@ class DiagnosisService(ServiceBase):
          # Dispatch hypothesis generated events
          if self._event_dispatcher and result["hypotheses"]:
              for h in result["hypotheses"]:
@@ -597,7 +701,7 @@ index 44f82e8..3726eac 100644
                      user_id=user_id, session_id=session_id,
                      hypothesis_id=h.hypothesis_id, hypothesis_name=h.name,
                      confidence=h.confidence, dsm5_code=h.dsm5_code,
-@@ -1065,7 +1172,7 @@ class DiagnosisService(ServiceBase):
+@@ -1065,7 +1186,7 @@ class DiagnosisService(ServiceBase):
          its crisis is kept for it."""
          async with self._session_lock:
              session = self._active_sessions.get(session_id)
@@ -606,7 +710,7 @@ index 44f82e8..3726eac 100644
                  self._keep_unread_crisis(session_id, user_id, result.safety_flags)
                  return None
              if session is None:
-@@ -1120,11 +1227,14 @@ class DiagnosisService(ServiceBase):
+@@ -1120,11 +1241,14 @@ class DiagnosisService(ServiceBase):
                                 turn_id: UUID | None = None) -> ExtractionResult:
          """Extract symptoms without full assessment. The crisis screen and its page come first, as in ``assess``: at
          most one page, and a crisis message never reaches the LLM. The extraction ends at the limit of the turn;
@@ -622,7 +726,7 @@ index 44f82e8..3726eac 100644
          before, indicators = raised.screen, []
          extraction = None
          if self._symptom_extractor is not None:
-@@ -1179,16 +1289,21 @@ class DiagnosisService(ServiceBase):
+@@ -1179,16 +1303,21 @@ class DiagnosisService(ServiceBase):
  
      async def start_session(self, user_id: UUID, session_type: str, initial_context: dict[str, Any],
                              previous_session_id: UUID | None) -> SessionStartResult:
@@ -647,7 +751,7 @@ index 44f82e8..3726eac 100644
          greeting = self._generate_greeting(session_number, previous_session_id is not None)
          logger.info("session_started", user_id=str(user_id), session_id=str(session.session_id))
          return SessionStartResult(session_id=session.session_id, session_number=session_number,
-@@ -1217,7 +1332,10 @@ class DiagnosisService(ServiceBase):
+@@ -1217,13 +1346,16 @@ class DiagnosisService(ServiceBase):
          A later end that is stored already, also by another worker, is never replaced by an older one. The later one has
          everything that the older one has: what only this process has (a turn that could not be stored, a crisis that
          was kept) goes to the store before the session is saved, so that every later read finds it. If the store does
@@ -659,7 +763,14 @@ index 44f82e8..3726eac 100644
          self._stats["sessions_ended"] += 1
          from ..infrastructure.redis_session_repository import SessionPersistConflict, has_unstored
          for _ in range(MAX_END_SAVES):
-@@ -1239,6 +1357,12 @@ class DiagnosisService(ServiceBase):
+             # Unlike a turn, this fails if the store does: the clinical record must not come from a copy that may be
+             # old, and the stored session could not be deleted either.
+-            session = self._checked(await self._load_session(session_id), session_id, user_id, "end_session")
++            session = await self._checked(await self._load_session(session_id), session_id, user_id, "end_session")
+             if (self._session_store is not None and has_unstored(session, self._history_limits)
+                     and (await self._persist_session(session) or session.removed)):
+                 # Read it again: only a copy that is from after the write is later than all that lack the turn. And a
+@@ -1239,6 +1371,12 @@ class DiagnosisService(ServiceBase):
              except SessionEndSuperseded:
                  logger.warning("session_end_superseded", session_id=str(session_id))
                  continue  # the next read finds no session any more, or what came after the other end
@@ -672,7 +783,7 @@ index 44f82e8..3726eac 100644
              self._store_session_history(user_id, session)
              if await self._remove_ended(session):
                  break
-@@ -1248,7 +1372,7 @@ class DiagnosisService(ServiceBase):
+@@ -1248,7 +1386,7 @@ class DiagnosisService(ServiceBase):
              raise SessionPersistConflict(session_id)
          # Dispatch diagnosis recorded event (C-14), inside this process only
          if self._event_dispatcher and event is not None:
@@ -681,7 +792,7 @@ index 44f82e8..3726eac 100644
          logger.info("session_ended", user_id=str(user_id), session_id=str(session_id))
          return SessionEndResult(duration_minutes=int((ended_at - session.started_at).total_seconds() / 60),
                                 messages_exchanged=session.messages_total, final_differential=session.differential,
-@@ -1312,8 +1436,9 @@ class DiagnosisService(ServiceBase):
+@@ -1312,8 +1450,9 @@ class DiagnosisService(ServiceBase):
              with acting_as_user(session.user_id):
                  await self._repository.save_completed_session(
                      self._completed_session(session, summary, ended_at), record,
@@ -693,21 +804,38 @@ index 44f82e8..3726eac 100644
              raise
          except Exception as e:
              # Only the type is logged: the error's text may quote the session.
-@@ -1393,9 +1518,10 @@ class DiagnosisService(ServiceBase):
+@@ -1393,9 +1532,9 @@ class DiagnosisService(ServiceBase):
  
      async def get_history(self, user_id: UUID, limit: int, include_symptoms: bool, include_differentials: bool) -> HistoryResult:
          """Get user diagnosis history."""
 -        in_memory = self._user_history.get(user_id, [])
 -        if in_memory:
 -            return HistoryResult(sessions=in_memory[-limit:])
-+        if user_id in self._user_history:
-+            await self._is_known_erased(user_id)
-+            if user_id in self._user_history:  # what was erased is forgotten now
-+                return HistoryResult(sessions=self._user_history[user_id][-limit:])
++        await self._is_known_erased(user_id)
++        if user_id in self._user_history:  # what was erased is forgotten now
++            return HistoryResult(sessions=self._user_history[user_id][-limit:])
          # Fall back to repository
          if self._repository:
              try:
-@@ -1459,48 +1585,24 @@ class DiagnosisService(ServiceBase):
+@@ -1415,7 +1554,7 @@ class DiagnosisService(ServiceBase):
+     async def get_session_state(self, session_id: UUID, user_id: UUID | None = None) -> dict[str, Any]:
+         """Get current session state. ``user_id`` is the caller, who must own the session; None checks no owner."""
+         read = await self._read_session(session_id)
+-        session = self._checked(self._active_sessions.get(session_id), session_id, user_id, "session_state")
++        session = await self._checked(self._active_sessions.get(session_id), session_id, user_id, "session_state")
+         return {"session_id": str(session.session_id), "user_id": str(session.user_id),
+                 "phase": session.phase.value, "symptom_count": len(session.symptoms),
+                 "started_at": session.started_at.isoformat(),
+@@ -1434,7 +1573,7 @@ class DiagnosisService(ServiceBase):
+         """
+         self._stats["challenges"] += 1
+         read = await self._read_session(session_id)
+-        session = self._checked(self._active_sessions.get(session_id), session_id, user_id, "challenge")
++        session = await self._checked(self._active_sessions.get(session_id), session_id, user_id, "challenge")
+         degraded = [] if read else ["session_store_unavailable"]
+         if not session.differential:
+             return ChallengeResult(degraded=degraded)
+@@ -1459,48 +1598,24 @@ class DiagnosisService(ServiceBase):
          logger.info("gdpr_erasure_completed", **report.to_dict())
  
      async def delete_user_data(self, user_id: UUID) -> None:
@@ -1265,10 +1393,10 @@ index 3d152ff..a2fc426 100644
  
 diff --git a/services/diagnosis_service/tests/test_mvp_029_erasure_marker.py b/services/diagnosis_service/tests/test_mvp_029_erasure_marker.py
 new file mode 100644
-index 0000000..edcb7d0
+index 0000000..6230f0e
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_029_erasure_marker.py
-@@ -0,0 +1,732 @@
+@@ -0,0 +1,826 @@
 +"""MVP-121: the erasure marker in Redis. ``user.deleted`` reaches one worker; the marker stops the writes of all of them."""
 +from __future__ import annotations
 +
@@ -1628,6 +1756,100 @@ index 0000000..edcb7d0
 +    result = await _assess(here, uid, sid, CRISIS_TEXT)
 +    assert result.risk_level is CrisisLevel.CRITICAL and result.degraded == ["session_store_unavailable", NOT_STORED]
 +    assert _holds_nothing(here) and await _nothing_is_stored(here, repo, uid) and len(publisher.events) == 1
++
++
++@pytest.mark.parametrize("session", ["erased", "never-there", "foreign"])
++@pytest.mark.parametrize("message", [CALM, CRISIS_TEXT], ids=["ordinary", "crisis"])
++async def test_mvp_121_a_refused_turn_leaves_nothing_on_a_worker_that_did_not_know_of_the_erasure(message, session) -> None:
++    """No session leads such a worker to the marker: the erased one is gone, also after a restart of the worker."""
++    here, there, repo, publisher, uid, sid = await _workers()
++    await there.delete_user_data(uid)
++    if session == "erased":
++        here = _svc(repo, here._session_store._client.connection_pool.connection_kwargs["server"], publisher)
++    else:
++        assert here._event_dispatcher.get_event_log()
++        sid = uuid4() if session == "never-there" else (
++            await here.start_session(uuid4(), "assessment", {}, None)).session_id
++    for turn in (1, 2):
++        with pytest.raises(DiagnosisSessionNotFound) as refusal:
++            await _assess(here, uid, sid, message)
++        assert refusal.value.degraded == [] and _knows_nothing_of(here, uid)
++        assert len(publisher.events) == (turn if message == CRISIS_TEXT else 0)
++    assert await _nothing_is_stored(here, repo, uid) or session == "foreign"
++
++
++async def test_mvp_121_the_page_of_a_refused_turn_that_ends_after_the_answer_leaves_nothing(monkeypatch) -> None:
++    """The page takes the whole turn. The marker is asked for meanwhile, not in the time that is left after it."""
++    here, there, _, publisher, uid, _ = await _workers()
++    await there.delete_user_data(uid)
++    publish, ask = publisher.publish, here._session_store.get_erasure
++
++    async def _slow(event):
++        await asyncio.sleep(1)
++        return await publish(event)
++
++    async def _as_over_a_network(user_id):
++        await asyncio.sleep(0.02)
++        return await ask(user_id)
++
++    here._event_publisher, here._session_store.get_erasure = _slow, _as_over_a_network
++    monkeypatch.setattr(service_module, "TURN_LIMIT_SECONDS", 0.4)
++    with pytest.raises(DiagnosisSessionNotFound) as refusal:
++        await _assess(here, uid, uuid4(), CRISIS_TEXT)
++    assert refusal.value.degraded == [service_module.CRISIS_EVENT_PUBLISH_FAILED] and publisher.events == []
++    await here.finish_crisis_pages()
++    assert len(publisher.events) == 1 and _knows_nothing_of(here, uid)
++
++
++async def test_mvp_121_a_refused_turn_waits_for_a_silent_marker_no_longer_than_its_limit(monkeypatch) -> None:
++    here, _, _, publisher, uid, _ = await _workers()
++
++    async def _silent(*args, **kwargs):
++        await asyncio.sleep(60)
++
++    here._session_store.get_erasure = _silent
++    monkeypatch.setattr(service_module, "TURN_LIMIT_SECONDS", 0.5)
++    monkeypatch.setattr(service_module, "STORE_WAIT_SECONDS", 5.0)
++    began = asyncio.get_running_loop().time()
++    with pytest.raises(DiagnosisSessionNotFound) as refusal:
++        await _assess(here, uid, uuid4(), CRISIS_TEXT)
++    assert asyncio.get_running_loop().time() - began < 3
++    assert refusal.value.degraded == [] and len(publisher.events) == 1
++
++
++@pytest.mark.parametrize("case", ["write-fails", "ended-meanwhile"])
++async def test_mvp_121_a_turn_that_was_not_stored_leaves_nothing_of_a_user_who_was_erased_elsewhere(case) -> None:
++    """Neither turn writes, so no write meets the marker."""
++    here, there, repo, _, uid, sid = await _workers()
++
++    async def _erase() -> None:
++        if case == "ended-meanwhile":
++            await here.end_session(uid, sid, True)
++        await there.delete_user_data(uid)
++
++    here._symptom_extractor.meanwhile = [_erase]
++    if case == "write-fails":
++        here._session_store.try_save_session = _no_answer
++    assert (await _assess(here, uid, sid, SYMPTOMS)).degraded == [NOT_STORED]
++    assert _holds_nothing(here) and await _nothing_is_stored(here, repo, uid)
++
++
++@pytest.mark.parametrize("session", ["never-there", "foreign"])
++@pytest.mark.parametrize("call", ["state", "challenge", "end", "history"])
++async def test_mvp_121_every_call_of_an_erased_user_empties_a_worker_that_did_not_know(call, session) -> None:
++    """Also one for a session that is none of theirs. It learns nothing of the session of somebody else."""
++    here, there, _, _, uid, _ = await _workers()
++    await there.delete_user_data(uid)
++    sid = uuid4() if session == "never-there" else (await here.start_session(uuid4(), "assessment", {}, None)).session_id
++    assert not _knows_nothing_of(here, uid)
++    calls = {"state": lambda: here.get_session_state(sid, uid), "challenge": lambda: here.challenge_hypothesis(sid, uuid4(), uid),
++             "end": lambda: here.end_session(uid, sid, True)}
++    if call == "history":
++        assert (await here.get_history(uid, 10, True, True)).sessions == []
++    else:
++        with pytest.raises(DiagnosisSessionNotFound):
++            await calls[call]()
++    assert _knows_nothing_of(here, uid)
 +
 +
 +async def test_mvp_121_a_start_that_meets_the_erasure_elsewhere_leaves_nothing() -> None:

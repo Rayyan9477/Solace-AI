@@ -9044,7 +9044,7 @@ index c1f5979..96c95b0 100644
          else:
              logger.info("user_data_deleted", user_id=str(user_id))
 diff --git a/services/diagnosis_service/src/domain/symptom_extractor.py b/services/diagnosis_service/src/domain/symptom_extractor.py
-index 0c82288..9c82835 100644
+index 0c82288..2739fd9 100644
 --- a/services/diagnosis_service/src/domain/symptom_extractor.py
 +++ b/services/diagnosis_service/src/domain/symptom_extractor.py
 @@ -6,6 +6,7 @@ from __future__ import annotations
@@ -9063,7 +9063,7 @@ index 0c82288..9c82835 100644
  
  # The LLM must name a symptom with a short snake_case identifier. A name in any other form may quote the message.
  _SYMPTOM_NAME = re.compile(r"[a-z]+(?:_[a-z]+){0,3}")
-@@ -67,6 +69,125 @@ _ONSET_TIME = (
+@@ -67,6 +69,172 @@ _ONSET_TIME = (
      rf"|{_COUNT}\s+(?:hour|day|week|month|year)s?\s+ago)"
  )
  
@@ -9077,8 +9077,8 @@ index 0c82288..9c82835 100644
 +    """The end of a text before a denied word: a negation, and up to ``words`` words between the two. Their list is
 +    closed: any other word may begin a new thought ("not ok i'm depressed", "not sleeping and exhausted"), and in doubt
 +    the symptom counts. "never so sad" and "never that sad" compare, so "never" does not have these words."""
-+    listed = ("an?", "any", "very", "really", "extremely", "severely", "at", "all", "ever", "feel", "feeling", "felt",
-+              "be", "been", "being", "get", "getting", "have", "having", "had", r"suffer(?:ing)?\s+from",
++    listed = ("an?", "any", "very", "really", "extremely", "severely", "at", "all", "ever", "feels?", "feeling", "felt",
++              "be", "been", "being", "gets?", "getting", "have", "having", "had", r"suffer(?:ing)?\s+from",
 +              r"struggl(?:e|ing)\s+with", r"experienc(?:e|ing)", *more)
 +    gap, compared = (rf"(?:(?:{'|'.join(found)})\s+){{0,{words}}}"
 +                     for found in (listed, (*listed, "so", "too", "that")))
@@ -9087,14 +9087,60 @@ index 0c82288..9c82835 100644
 +
 +
 +_DENIAL = _denial("not|don't|isn't|aren't")
-+# Purging has a SEVERE base. So its plain denials are read in full, with the verbs that people use for laxatives.
-+_PURGING_VERBS = (r"us(?:e|ed|ing)", r"tak(?:e|en|ing)", "took", r"abus(?:e|ed|ing)", r"need(?:ed)?", "on", "tried")
-+_PURGING_DENIAL = _denial("not|don't|isn't|aren't|didn't|doesn't|wasn't|won't|wouldn't", *_PURGING_VERBS, "even", "or",
-+                          r"(?:diet\s+)?(?:pills|drugs)\s+or", words=4)
-+# "no purging today", "not purged in three days": the denial of a short time says that there are other times.
++# Purging has a SEVERE base. So its plain denials are read in full, with the verbs that people use for laxatives and
++# "make myself throw up".
++_PURGING_VERBS = (r"us(?:e|ed|ing)", r"tak(?:e|en|ing)", "took", r"abus(?:e|ed|ing)", r"need(?:ed)?", "on",
++                  r"(?:ma(?:k(?:e|ing)|de)|forc(?:e|ed|ing))\s+myself(?:\s+to)?", r"do(?:ing|ne)?",
++                  r"tr(?:y|ied|ying)(?:\s+to)?", r"drink(?:ing)?", r"induc(?:e|ed|ing)", r"touch(?:ed|ing)?",
++                  r"b(?:uy|uying|ought)", r"rel(?:y|ied|ying)\s+on", r"resort(?:ed|ing)?\s+to",
++                  r"engag(?:e|ed|ing)\s+in")
++_PURGING_DENIAL = _denial("not|don't|isn't|aren't|didn't|doesn't|wasn't|won't|wouldn't|without", *_PURGING_VERBS,
++                          "even", "or", "once", "actually", "intentionally", "deliberately", "purposely",
++                          r"go(?:\s+and)?", r"bing(?:e|e?ing)\s+and(?=\s+$)", r"(?:diet\s+)?(?:pills|drugs)\s+or", words=4)
++# A time or a part of the day: "no purging today", "not purged in a while", "at first i didn't purge". The denial of a
++# time says that there are other times, so the purging counts.
 +_TIME = r"(?:second|minute|hour|day|night|morning|evening|week|month|year|moment|time)s?"
-+_FOR_NOW = re.compile(rf"\s+(?:today|tonight|yesterday|yet|since|lately|recently"
-+                      rf"|(?:in|for|this|last)\s+(?:[\w']+\s+){{0,3}}{_TIME})\b")
++_A_TIME = (rf"(?:(?:right\s+)?now|today|tonight|yesterday|yet|since(?:\s+[\w']+){{0,3}}|lately|recently|currently"
++           rf"|nowadays|initially|originally"
++           rf"|sometimes|occasionally|again|so\s+far|back\s+then|when\s+it\s+(?:all\s+)?(?:started|began)"
++           rf"|at\s+(?:first|the\s+(?:start|beginning)|lunch|dinner|work|school)|in\s+the\s+beginning"
++           rf"|(?:in|for|on|at|over|during|all|this|these|last|past)\s+(?:[\w']+\s+){{0,3}}?"
++           rf"(?:{_TIME}|while|ages|long|weekends?|{_DAY}s?|{_MONTH})"
++           r"|(?:after|before)\s+(?:breakfast|lunch|dinner|work|school))")
++# So only a closed list may follow a plain denial of purging: some phrases, then the end or a new thought ("i don't
++# purge i just feel fat"). It is a list of what is plain, for the ways to limit a denial have no end.
++_FOOD = r"(?:binges?|binge?ing|(?:over)?eat(?:ing)?|(?:over)?ate|meals|food)"
++_PLAIN_END = re.compile(
++    rf"(?:\s+(?:pills?|teas?|tablets|at\s+all|ever|either|really|honestly|actually|myself|any\s*(?:more|longer)"
++    rf"|in\s+(?:my\s+(?:whole\s+)?life|general|any\s+way)|on\s+purpose|deliberately|intentionally"
++    rf"|afterwards|ok(?:ay)?|for\s+weight\s+loss"
++    rf"|to\s+(?:lose\s+weight|be\s+thin)|(?:my\s+)?(?:food|meals)|anything"
++    rf"|(?:after|when(?:ever)?)\s+(?:(?:i|a)\s+)?{_FOOD}|like\s+(?:other|some|most)\s+people(?:\s+do)?)\b){{0,3}}"
++    rf"(?:\s*(?:$|[^\w\s])|\s+(?:and|or|nor|but|because|cause|(?:al)?though|if\s+(?:you|that)"
++    rf"|we|he|she|they|you|there|what|why|how|please|thanks?"
++    rf"|i(?!\s+(?:think|guess|swear|promise)\s+{_A_TIME})|it|(?:my\s+\w+|this|that)(?:'s|\s+is|\s+isn't)"
++    rf"|so(?!\s+many)|(?:just|only)\s+(?:i|bing(?:e|e?ing)|eat|feel))\b)")
++# "i won't purge anymore": there was purging. "i don't purge anymore" is "no longer", a plain denial.
++_ANY_MORE = re.compile(r"\s+any\s*(?:more|longer)\b")
++_NOT_NOW = re.compile(r"(?:didn't|wasn't|won't|ha(?:ve|s|d)n't)\b")
++_NEXT = r"\s*[^\w\s]?\s*(?:(?:but|and|or|well|at\s+least|not|only|just|maybe)\s+){0,4}"
++_TIME_AFTER = re.compile(
++    # "purged, not in a while", "purge but after dinner", "purge. sometimes"
++    rf"{_NEXT}{_A_TIME}(?:\s+(?:{_A_TIME}|at\s+least|though))?\s*(?=[^\w\s]|$)"
++    # "purged or binged in a while", "purged, it's been a week"
++    rf"|\s+(?:or|nor)\s+(?:(?!(?:i|we|he|she|they|it)\b)[\w']+\s+){{0,5}}?{_A_TIME}\b"
++    rf"|{_NEXT}it(?:'s|\s+has)\s+been\s+(?:[\w']+\s+){{0,3}}?(?:{_TIME}|while|ages|long)\b"
++    # "but i did last night", "but last night i did", "i used to", "but now i take ten a day"
++    rf"|[^.;,!?\n]{{0,60}}[.;,!?\n]?[^.;,!?\n]{{0,60}}\b"
++    rf"(?:i\s+(?:did|was|will|used\s+to)(?:\s+{_A_TIME})?\s*(?=[^\w\s]|$)"
++    r"|now\s+i(?:'m|\s+am)?\s+(?:take|taking|use|using|need|do|on|can't\s+stop)\b)")
++_TIME_BEFORE = re.compile(
++    rf"(?:^|[^\w\s]|\b(?:and|but|so)\b)\s*{_A_TIME},?\s+(?:i|we)(?:'[a-z]+)?\s+(?:(?:am|have|had|do|did|was)\s+)?$")
++# "i binge without purging" is a plain denial. "can't eat without", "a day without" and "ate dinner without" are none.
++_BINGE_WITHOUT = re.compile(
++    r"(?:^|\b(?:and|so)\b)\s*(?:i(?:'ve|'m)?\s+)?(?:(?:am|have|been|just|often|always|usually|still|do)\s+){0,3}"
++    r"(?:bing(?:e|ed|es|e?ing)|over(?:eat|ate|eating))"
++    r"(?:\s+(?:eat|eating|a\s+lot|at\s+night|every\s+(?:day|night|week))){0,2}\s+$")
 +_WOULD = re.compile(r"\b(?:would|will)\s+$")  # "i would never take laxatives" is a plain denial
 +# What denies a modifier. "can't" and "won't" are missing: "can't feel really well" is no comfort.
 +_DENIED_MODIFIER = _denial(r"not|(?!(?:ca|wo|could|would|should|ha(?:ve|s|d))n't)[a-z]+n't")
@@ -9104,7 +9150,7 @@ index 0c82288..9c82835 100644
 +_AMOUNT = re.compile(r"\s+(?:much(?!\s+(?:longer|more)\b)|well|often|long|far|good)\b")
 +
 +# "no" denies a noun only: before an adjective it is an answer ("no sad all day").
-+_ADJECTIVE = re.compile(r"(?:sad|down|empty|alone|tense|angry|guilty|scared|\w+(?:ed|less|ous|able|ive|ful))$")
++_ADJECTIVE = re.compile(r"(?:sad|down|empty|alone|tense|angry|guilty|\w+(?:ed|less|ous|able|ive|ful))$")
 +
 +# What stands before a negation and takes the denial back. Any other start leaves it a plain denial.
 +_I = (r"(?:i|we|you)(?:'[a-z]+)?\s+(?:(?:am|was|were|have|had|do|did|feel|be|been|really|actually|just|truly|still|ever"
@@ -9114,32 +9160,32 @@ index 0c82288..9c82835 100644
 +        r"|scarcely|rarely|rare|seldom))")
 +# "not a day (goes by) that i wake up and i'm not sad": it governs every clause that follows.
 +_NOT_A_DAY = re.compile(
-+    rf"\b(?:{_NOT}\s+(?:[\w']+\s+){{0,5}}?(?:an?|one|any|single|the\s+last)|no|only|the\s+last)\s+{_TIME}"
-+    rf"\s+(?:goes|passes|that|when|where|in|of|or|i|we)\b")
++    rf"\b(?:{_NOT}\s+(?:[\w']+\s+){{0,5}}?(?:an?|one|any|single)|no|only|the\s+last)\s+{_TIME}"
++    rf"\s+(?:goes|passes|that|when|where|in|or|i|we)\b")
 +# "and i'm", "or the", "and not": a statement of its own. "at home or at work that i'm" is none.
 +_OWN_STATEMENT = re.compile(
 +    r".*\b(?:and|or|nor)\s+(?=(?:i|we|you|he|she|it|they|my|the|this|these|those|am|is|are|was|were|do|does|did|have"
 +    r"|has|had|today|now|right|lately|currently|still|also|just|really|so|then|honestly|definitely|since)\b|$)")
 +_TAKEN_BACK = re.compile(
 +    # another negation, a wish, a question, a pretence
-+    rf"\b(?:{_NOT}|how(?!\s+are\b)|wish\w*|hope|hoping|pray\w*|dream\w*|imagin\w*|doubt|pretend\w*|no\s+(?:way|one|doubt))\b"
-+    r"|\bthan\s+(?:[\w']+\s+){0,2}$|\bonly\s+(?:(?:when|if|with|at|in|on|after|then)"
-+    r"\b.*)?$"
++    rf"\b(?:{_NOT}|how(?!\s+are\b)|wish\w*|hope|hoping|pray\w*|dream\w*|imagin\w*|doubt|pretend\w*"
++    r"|no\s+(?:way|one))\b"
++    r"|\bthan\s+(?:[\w']+\s+){0,2}$|\bonly\s+(?:(?:when|if|with|at|in|on|after|then)\b.*)?$"
 +    # "when i'm not sad", "the days i'm not sad", "a day with no", "so i don't feel sad", "act as if i'm not sad"
 +    rf"|\b(?:when(?:ever)?|where|if|whether|unless|until|till|once|which)\s+(?:{_I})?$"
-+    rf"|\b(?:(?<!\bat\s)(?<!\bfor\s)the|the\s+(?:last|first|next)|few|an?|one|any|some|most|other|many)\s+{_TIME}\s+"
-+    rf"(?:(?:that|with|of)\s+(?:{_I})?|{_I})$"
-+    rf"|\bso\s+i\s+(?:do\s+)?$|\b(?:so\s+that|like|as\s+(?:if|though))\s+{_I}$|^\s*that\s+{_I}$"
++    rf"|\b(?:(?<!\bat\s)(?<!\bfor\s)the|the\s+(?:first|next)|few|an?|one|any|some|most|other|many)\s+{_TIME}\s+"
++    rf"(?:(?:that|with)\s+(?:{_I})?|{_I})$"
++    rf"|\bso\s+i\s+(?:do\s+)?$|\b(?:so\s+that|like|as\s+though)\s+{_I}$|^\s*that\s+{_I}$"
 +    # an aim or a request: "want to not", "could not", "help me not", "dream of not"
-+    r"|\b(?:to|could|should|would|might|may(?!\s+i\b)|must|can|will|rather|want|miss\w*|love|of|about|without"
-+    r"|help\w*(?:\s+with)?|(?:help\w*|mak(?:e|es|ing)|lets?|teach|keep|get)\s+(?:me|us|myself))\s+"
++    r"|\b(?:to|could|should|would|might|(?<!\bin\s)(?<!\bsince\s)may|must|can|will|rather|want|miss\w*|love|of"
++    r"|help\w*(?:\s+with)?|(?:help\w*|mak(?:e|es|ing)|lets?|teach|get)\s+(?:me|us|myself))\s+"
 +    r"(?:(?:i|just|please|simply|really|actually|maybe|somehow|ever|be|feel|have|get)\s+){0,3}$"
 +    # somebody else says it, or the user says it to others
 +    rf"|(?<!\bi\s)(?<!\bto\s)(?<!\bcan\s)(?<!\bwould\s)"
 +    rf"\b(?:says?|said|saying|thinks?|thought|believes?|assumes?)\s+(?:that\s+)?{_I}$"
 +    rf"|\btell(?:ing|s)?\s+(?:myself|everyone|everybody|people|them)\s+(?:that\s+)?{_I}$")
 +# "want to wake up and not feel sad": the wish governs a verb without a subject.
-+_BARE_VERB = re.compile(r"(?:not|never|no\s+longer)\s+(?:(?:ever|have|get)\s+)?(?:feel|be|get|have)\b")
++_BARE_VERB = re.compile(r"(?:not|never|no\s+longer)\s+(?:ever\s+)?(?:feel|be|get|have)\b")
 +_AIM = re.compile(r"\b(?:want\w*|wish\w*|need|hope|trying|like|love|able|help|let|how|could|would|can|cannot|can't"
 +                  r"|couldn't|[a-z]+'d)\b")
 +
@@ -9148,8 +9194,9 @@ index 0c82288..9c82835 100644
 +_REST = r"(?:(?!\bbut\b)[^.;,!?\n]){0,100}?(?:,\s*)?\b"
 +_EXCEPT = re.compile(rf"{_REST}(?:until|till|unless|except|only\s+(?:when|if|at|in|on))\b"
 +                     r"|\s+(?:[\w']+\s+){0,2}(?:often|much|a\s+lot|every\s*day|all\s+the\s+time)\b")
-+_EXCEPT_NOW = re.compile(rf"{_REST}(?:before|like|as|this|now|but\s+(?:now|ever\s+since|since|lately|recently|today"
-+                         r"|tonight|this|these|last|for|then))\b")
++_BUT_NOW = r"but\s+(?:now|ever\s+since|since|lately|recently|today|tonight|this|these|last|for|then)"
++_EXCEPT_NOW = re.compile(rf"{_REST}(?:before|like|as|this|now|{_BUT_NOW})\b")
++_PURGING_EXCEPT_NOW = re.compile(rf"{_REST}{_BUT_NOW}\b")  # _PLAIN_END reads the rest: "never purged this week"
 +# "not sad but sometimes i am", "never sad. now i am": no more than one mark on the way.
 +_BUT_I_AM = re.compile(r"[^.;,!?\n]{0,60}[.;,!?\n]?[^.;,!?\n]{0,60}(?<!\bwho\s)(?<!\bwhat\s)(?<!\bthan\s)"
 +                       r"\bi\s+(?:do|am|have)(?:\s+(?:now|lately|sometimes|today|again|still))?\s*(?=[.;,!?\n]|$)")
@@ -9189,7 +9236,7 @@ index 0c82288..9c82835 100644
  
  def _risks_of(item: object) -> list[str]:
      """The risk names of one item of an answer: a symptom with a name, or the name alone."""
-@@ -101,6 +222,8 @@ class ExtractionResult:
+@@ -101,6 +269,8 @@ class ExtractionResult:
      detection_layer: int = 1
      llm_symptom_names: list[str] = field(default_factory=list)  # the risk symptoms that the LLM reported, fixed names
      degraded: list[str] = field(default_factory=list)  # what the extraction had to do without
@@ -9198,7 +9245,7 @@ index 0c82288..9c82835 100644
  
  
  class SymptomExtractor:
-@@ -115,106 +238,118 @@ class SymptomExtractor:
+@@ -115,106 +285,118 @@ class SymptomExtractor:
          self._llm_client = llm_client
          self._symptom_patterns = self._build_symptom_patterns()
          self._temporal_patterns = self._build_temporal_patterns()
@@ -9341,7 +9388,7 @@ index 0c82288..9c82835 100644
                              r"\b(inflated|above\s+everyone)\b"],
                  "type": SymptomType.COGNITIVE,
                  "base_severity": SeverityLevel.MODERATE,
-@@ -228,28 +363,28 @@ class SymptomExtractor:
+@@ -228,28 +410,28 @@ class SymptomExtractor:
                  "dsm_category": "mood_disorders",
              },
              "impulsivity": {
@@ -9374,7 +9421,7 @@ index 0c82288..9c82835 100644
                              r"\b(lose\s+track|careless\s+mistakes|don't\s+listen)\b"],
                  "type": SymptomType.COGNITIVE,
                  "base_severity": SeverityLevel.MILD,
-@@ -263,35 +398,41 @@ class SymptomExtractor:
+@@ -263,35 +445,43 @@ class SymptomExtractor:
                  "dsm_category": "eating_disorders",
              },
              "binge_eating": {
@@ -9389,7 +9436,9 @@ index 0c82288..9c82835 100644
 -                "patterns": [r"\b(purg|throw\s+up|vomit|laxativ|make\s+myself\s+sick)\b",
 +                "patterns": [r"\b(purg(?:e|es|ed|ing)|(?:throw\w*|threw)\s+up"
 +                            r"(?!\s+(?:(?:my|our|his|her|their|your|both|the|an?)\s+){0,2}"
-+                            r"(?:hands?|arms?|walls?|errors?)\b)"
++                            r"(?:errors?\b|(?:hands?|arms?|walls?)(?:\s*(?:$|[^\w\s])|\s+(?:in|at|or|when"
++                            r"|whenever|because|with|to|over|again|every|each|as|like|but|for|around|against|between"
++                            r"|and(?!\s+(?:arms?|legs?|f(?:oo|ee)t|face|hands?|fingers?|head|teeth|throat)\b))\b)))"
 +                            r"|vomit\w*|laxativ\w*"
 +                            r"|ma(?:k(?:e|ing)|de)\s+myself\s+sick)\b",
                              r"\b(get\s+rid\s+of\s+food)\b"],
@@ -9422,7 +9471,7 @@ index 0c82288..9c82835 100644
                              r"\b(can't\s+resist|obsessed\s+with\s+using)\b"],
                  "type": SymptomType.COGNITIVE,
                  "base_severity": SeverityLevel.MODERATE,
-@@ -299,20 +440,20 @@ class SymptomExtractor:
+@@ -299,20 +489,20 @@ class SymptomExtractor:
              },
              "withdrawal": {
                  "patterns": [r"\b(withdraw\w*\s+symptoms|shak\w*|sweat\w*\s+without)\b",
@@ -9446,7 +9495,7 @@ index 0c82288..9c82835 100644
                              r"\b(everyone\s+leaves|fear.+alone|clingy)\b"],
                  "type": SymptomType.EMOTIONAL,
                  "base_severity": SeverityLevel.MODERATE,
-@@ -326,7 +467,7 @@ class SymptomExtractor:
+@@ -326,7 +516,7 @@ class SymptomExtractor:
                  "dsm_category": "personality_disorders",
              },
              "hopelessness": {
@@ -9455,7 +9504,7 @@ index 0c82288..9c82835 100644
                              r"\b(what's\s+the\s+point|never\s+get\s+better|no\s+future)\b"],
                  "type": SymptomType.COGNITIVE,
                  "base_severity": SeverityLevel.MODERATELY_SEVERE,
-@@ -340,14 +481,14 @@ class SymptomExtractor:
+@@ -340,14 +530,14 @@ class SymptomExtractor:
                  "dsm_category": "anxiety_disorders",
              },
              "risk_taking": {
@@ -9472,7 +9521,7 @@ index 0c82288..9c82835 100644
                              r"\b(jump\s+at|can't\s+relax|constantly\s+alert)\b"],
                  "type": SymptomType.BEHAVIORAL,
                  "base_severity": SeverityLevel.MODERATE,
-@@ -375,8 +516,8 @@ class SymptomExtractor:
+@@ -375,8 +565,8 @@ class SymptomExtractor:
                  "dsm_category": "mood_disorders",
              },
              "restlessness": {
@@ -9483,7 +9532,7 @@ index 0c82288..9c82835 100644
                  "type": SymptomType.SOMATIC,
                  "base_severity": SeverityLevel.MILD,
                  "dsm_category": "anxiety_disorders",
-@@ -388,9 +529,9 @@ class SymptomExtractor:
+@@ -388,9 +578,9 @@ class SymptomExtractor:
          return [
              (r"for\s+([0-9]{1,4})\s+(day|week|month|year)s?", "duration"),
              (rf"\b(?:since|started)\s+(?:(?:in|on|about|around|the)\s+){{0,2}}{_ONSET_TIME}\b", "onset"),
@@ -9495,7 +9544,7 @@ index 0c82288..9c82835 100644
              (r"(getting\s+worse|getting\s+better|same)", "progression"),
              (r"(suddenly|gradually|slowly)", "onset_type"),
          ]
-@@ -417,7 +558,7 @@ class SymptomExtractor:
+@@ -417,7 +607,7 @@ class SymptomExtractor:
      def _build_risk_patterns(self) -> list[tuple[str, str]]:
          """Build the pattern of the one diagnostic signal. Every other indicator comes from the shared screen."""
          return [
@@ -9504,7 +9553,7 @@ index 0c82288..9c82835 100644
          ]
  
      async def extract(self, message: str, conversation_history: list[dict[str, str]],
-@@ -431,6 +572,9 @@ class SymptomExtractor:
+@@ -431,6 +621,9 @@ class SymptomExtractor:
          result.risk_indicators = self._detect_risk_indicators(message, screen)
          combined_text = self._build_context(message, conversation_history)
          result.symptoms = self._extract_symptoms(message, existing_symptoms, screen)
@@ -9514,7 +9563,7 @@ index 0c82288..9c82835 100644
  
          # Enhance with LLM when regex finds few symptoms. A crisis message never leaves the service.
          if (
-@@ -446,6 +590,11 @@ class SymptomExtractor:
+@@ -446,6 +639,11 @@ class SymptomExtractor:
          if self._settings.enable_temporal_extraction:
              result.temporal_info = self._extract_temporal_info(combined_text)
          result.contextual_factors = self._extract_contextual_factors(combined_text)
@@ -9526,7 +9575,7 @@ index 0c82288..9c82835 100644
          self._stats["symptoms_found"] += len(result.symptoms)
          self._stats["risks_detected"] += len(result.risk_indicators)
          logger.debug("extraction_completed", symptoms=len(result.symptoms),
-@@ -456,8 +605,8 @@ class SymptomExtractor:
+@@ -456,8 +654,8 @@ class SymptomExtractor:
      async def _llm_extract_symptoms(
          self, message: str, existing_symptoms: list[SymptomDTO], result: ExtractionResult,
      ) -> list[SymptomDTO]:
@@ -9537,7 +9586,7 @@ index 0c82288..9c82835 100644
          response = ""
          try:
              response = await self._llm_client.generate(
-@@ -475,20 +624,19 @@ class SymptomExtractor:
+@@ -475,20 +673,19 @@ class SymptomExtractor:
              result.llm_symptom_names = list(dict.fromkeys(risk for found in risks for risk in found))
              existing_names = {s.name for s in existing_symptoms}
              symptoms: list[SymptomDTO] = []
@@ -9560,7 +9609,7 @@ index 0c82288..9c82835 100644
                      symptom_id=uuid4(),
                      name=name,
                      description=f"LLM-extracted: {name}",
-@@ -498,6 +646,7 @@ class SymptomExtractor:
+@@ -498,6 +695,7 @@ class SymptomExtractor:
                  ))
              if unusable:  # what the item said is lost
                  result.degraded.append("llm_unavailable")
@@ -9568,7 +9617,7 @@ index 0c82288..9c82835 100644
              logger.info("llm_symptom_extraction", count=len(symptoms))
              return symptoms
          except (json.JSONDecodeError, KeyError, ValueError) as e:
-@@ -520,7 +669,7 @@ class SymptomExtractor:
+@@ -520,7 +718,7 @@ class SymptomExtractor:
      def _extract_symptoms(self, text: str, existing: list[SymptomDTO],
                            screen: DiagnosisRiskScreen | None = None) -> list[SymptomDTO]:
          """Extract symptoms from text. ``screen`` is the crisis screen of the same text."""
@@ -9577,7 +9626,7 @@ index 0c82288..9c82835 100644
          symptoms: list[SymptomDTO] = []
          existing_names = {s.name for s in existing}
          # Self-harm comes first, so that a long list cannot hide it. Below a crisis the lexicon gives the category to
-@@ -535,40 +684,99 @@ class SymptomExtractor:
+@@ -535,40 +733,113 @@ class SymptomExtractor:
                  severity=SeverityLevel.SEVERE,
                  confidence=Decimal("0.9"),
              ))
@@ -9656,7 +9705,7 @@ index 0c82288..9c82835 100644
 +            return False
 +        frame = before[:denial.start()]
 +        if denials is _PURGING_DENIAL:
-+            if _FOR_NOW.match(text, match.end()):
++            if not self._is_plain_purging_denial(text, match, frame, before[denial.start():], clause_start):
 +                return False
 +            frame = _WOULD.sub("", frame)
 +        if not _is_plain_denial(frame, before[denial.start():]):
@@ -9664,8 +9713,22 @@ index 0c82288..9c82835 100644
 +        if _EXCEPT.match(text, match.end()) or _BUT_I_AM.match(text, match.end()):
 +            return False
 +        if denial["never"]:
-+            return not _EXCEPT_NOW.match(text, match.end())
++            except_now = _PURGING_EXCEPT_NOW if denials is _PURGING_DENIAL else _EXCEPT_NOW
++            return not except_now.match(text, match.end())
 +        return not (denial["no"] and _ADJECTIVE.match(match.group()))
++
++    def _is_plain_purging_denial(self, text: str, match: re.Match[str], frame: str, denial: str,
++                                 clause_start: int) -> bool:
++        """Whether a denial of purging has no limit. ``frame`` is its clause up to it."""
++        if not _PLAIN_END.match(text, match.end()) or _TIME_AFTER.match(text, match.end()):
++            return False
++        if _NOT_NOW.match(denial) and _ANY_MORE.match(text, match.end()):
++            return False
++        if denial.startswith("without") and not _BINGE_WITHOUT.search(frame):
++            return False
++        # The clause before may hold the time: "at first, i didn't purge".
++        start = max(clause_start, match.start() - _NEAR) + len(frame)
++        return not _TIME_BEFORE.search(text[max(0, start - _NEAR):start]) and not frame.rstrip().endswith("why")
 +
 +    def _is_denied_modifier(self, text: str, match: re.Match[str], clause_start: int) -> bool:
 +        """Whether a modifier says nothing: "not very bad", "isn't very bad", "more than a little"."""
@@ -9699,7 +9762,7 @@ index 0c82288..9c82835 100644
          confidence = base_confidence + (0.1 * min(matches, 3))
          therapeutic_keywords = {"therapy", "treatment", "help", "support", "cope", "feeling"}
          text_words = set(text.split())
-@@ -585,6 +793,16 @@ class SymptomExtractor:
+@@ -585,6 +856,16 @@ class SymptomExtractor:
                  temporal[info_type] = " ".join(match.group(0).lower().split())
          return temporal
  
@@ -9716,7 +9779,7 @@ index 0c82288..9c82835 100644
      def _extract_contextual_factors(self, text: str) -> list[str]:
          """Extract contextual factors from text."""
          factors: list[str] = []
-@@ -596,7 +814,7 @@ class SymptomExtractor:
+@@ -596,7 +877,7 @@ class SymptomExtractor:
              (r"\b(money|financial|debt|bills)\b", "financial"),
              (r"\b(health|illness|pain|chronic)\b", "health_related"),
              (r"\b(loss|lost|grief|death|died)\b", "loss_grief"),
@@ -9725,7 +9788,7 @@ index 0c82288..9c82835 100644
          ]
          for pattern, factor in contextual_patterns:
              if re.search(pattern, text, re.IGNORECASE):
-@@ -619,13 +837,9 @@ class SymptomExtractor:
+@@ -619,13 +900,9 @@ class SymptomExtractor:
      def merge_symptoms(self, existing: list[SymptomDTO], new_symptoms: list[SymptomDTO]) -> list[SymptomDTO]:
          """Merge new symptoms with existing, updating severity if needed."""
          merged: dict[str, SymptomDTO] = {s.name: s for s in existing}
@@ -12120,10 +12183,10 @@ index 4375d9e..db64948 100644
  @pytest.mark.asyncio
 diff --git a/services/diagnosis_service/tests/test_mvp_050_inflected_stems.py b/services/diagnosis_service/tests/test_mvp_050_inflected_stems.py
 new file mode 100644
-index 0000000..f5c0df1
+index 0000000..c4c466d
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_050_inflected_stems.py
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,170 @@
 +"""MVP-050: truncated stems no longer hide key symptoms, and mania is not labelled Adjustment Disorder."""
 +from __future__ import annotations
 +import pytest
@@ -12198,6 +12261,16 @@ index 0000000..f5c0df1
 +    ("drank too much", "substance_use"), ("used drugs", "substance_use"), ("dependence", "substance_use"),
 +    ("dependency", "substance_use"), ("nauseated", "withdrawal"), ("startling", "hypervigilance"),
 +    ("throws up", "purging"),
++    # the forms that shared a list with a new one
++    ("empty", "depressed_mood"), ("feeling low", "depressed_mood"), ("feel blue", "depressed_mood"), ("lost interest", "anhedonia"),
++    ("lose interest", "anhedonia"), ("sleeping too much", "sleep_disturbance"), ("oversleeping", "sleep_disturbance"),
++    ("eating too much", "appetite_change"), ("overeating", "appetite_change"), ("exhausted", "fatigue"), ("drained", "fatigue"),
++    ("tired", "fatigue"), ("angry", "irritability"), ("frustrated", "irritability"), ("snapping", "irritability"),
++    ("blame myself", "guilt"), ("feel bad", "guilt"), ("shame", "guilt"), ("sweating", "physical_tension"),
++    ("shaking", "physical_tension"), ("act without thinking", "impulsivity"), ("refusing to eat", "food_restriction"),
++    ("drinking too much", "substance_use"), ("drunk too much", "substance_use"), ("use drugs", "substance_use"),
++    ("using drugs", "substance_use"), ("addicted", "substance_use"), ("dependent", "substance_use"), ("nausea", "withdrawal"),
++    ("startle", "hypervigilance"),
 +]
 +
 +
@@ -12251,14 +12324,27 @@ index 0000000..f5c0df1
 +    ("What a craven man", "craving"),
 +    ("She is fearless", "anxiety"),
 +    ("I threw up my hands", "purging"), ("I throw up both my arms", "purging"), ("They threw up a wall", "purging"),
-+    ("The page throws up an error", "purging"),
++    *((f"Throwing up {whose} hands", "purging") for whose in ("our", "his", "her", "their", "your", "the")),
++    *((f"I threw up a wall {rest}", "purging") for rest in ("around me", "against him", "between us")),
++    ("The page throws up an error", "purging"), ("It throws up errors all day", "purging"), ("It throws up an error message", "purging"),
++    *((f"I throw up my hands {rest}", "purging") for rest in (
++        "in despair", "at him", "and give up", "or give up", "when he calls", "whenever he calls", "because he lies", "with a sigh",
++        "to stop him", "over this", "again", "every time", "each time", "as usual", "like this", "but nothing helps", "for joy", "- enough")),
 +])
 +def test_mvp_050_a_longer_word_with_another_meaning_is_no_symptom(extractor, message, symptom) -> None:
 +    assert symptom not in _names(extractor, message)
 +
 +
 +@pytest.mark.parametrize("message", ["I threw up my dinner", "I threw up on my hands", "I threw up a whole meal",
-+                                     "I throw up after I eat"])
++                                     "I throw up after I eat",
++                                     # run-on text: a verb follows the noun, which begins a new thought
++                                     "every night I throw up my hands are raw", "I throw up my hands hurt", "I threw up my arms ache",
++                                     "I throw up my hands smell", "I throw up my hands won't stop shaking", "I threw up my hands went numb",
++                                     "I throw up my hands and feet are cold", "I throw up my arms and legs hurt",
++                                     *(f"I throw up my arms and {part} hurt" for part in (
++                                         "arm", "leg", "foot", "face", "hands", "hand", "fingers", "head", "teeth", "throat")),
++                                     "I throw up hands shaking",
++                                     "I throw up my hands always burn"])
 +def test_mvp_050_what_is_thrown_up_is_purging(extractor, message) -> None:
 +    assert "purging" in _names(extractor, message)
 +
@@ -14844,10 +14930,10 @@ index 0000000..4df38c4
 +    assert has_unstored(SessionState(), store.settings)  # nobody has stored it yet
 diff --git a/services/diagnosis_service/tests/test_mvp_129_clause_severity.py b/services/diagnosis_service/tests/test_mvp_129_clause_severity.py
 new file mode 100644
-index 0000000..9d10ae0
+index 0000000..4e5508c
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_129_clause_severity.py
-@@ -0,0 +1,302 @@
+@@ -0,0 +1,500 @@
 +"""MVP-129: severity modifiers are clause-scoped, never downgrade severe symptoms, and negated mood is not a symptom.
 +
 +Crisis texts are cited by their index in the phrase set only.
@@ -14930,7 +15016,7 @@ index 0000000..9d10ae0
 +
 +
 +@pytest.mark.parametrize("message", ["I've never been so extremely sad", "I've never been extremely sad before",
-+                                     "I haven't been extremely sad like this", "The only time I'm not extremely sad is at night",
++                                     "I haven't been extremely sad like this", "I hadn't been extremely sad like this", "The only time I'm not extremely sad is at night",
 +                                     "How do I not feel extremely sad", "I can't stop feeling extremely sad",
 +                                     "I don't know why I'm extremely sad", "I can't sleep I'm extremely sad"])
 +def test_mvp_129_in_doubt_the_modifier_counts(extractor, message) -> None:
@@ -14987,6 +15073,26 @@ index 0000000..9d10ae0
 +    "I haven't been vomiting", "I have never purged in my life", "I don't use laxatives in general",
 +    "I would never take laxatives", "I would not use laxatives", "I wouldn't use laxatives", "I will never use laxatives",
 +    "I won't take laxatives",
++    # fix round 2: "make myself" and its kind stand between the negation and the match
++    "I don't make myself throw up", "I don't make myself vomit", "I've never made myself vomit", "I never make myself throw up",
++    "I haven't made myself throw up", "I'm not making myself throw up", "I never force myself to throw up",
++    "I don't force myself to vomit", "I'm not forcing myself to purge", "I have never forced myself to throw up",
++    "I binge but I don't make myself throw up", "I binge but I have never made myself throw up", "I don't do laxatives",
++    "I've never done laxatives", "I don't induce vomiting", "I've never tried to throw up", "I don't resort to laxatives",
++    "I have never once purged", "I don't actually purge", "I don't purge or make myself throw up", "I don't binge or make myself vomit",
++    "I don't binge and purge", "I'm not bingeing and purging", "I binge without purging", "I binge every night without throwing up",
++    "I've been bingeing without using any laxatives", "Binge eating without purging", "I overeat without making myself throw up",
++    # what follows a plain denial
++    "I don't make myself throw up I just feel fat", "I don't purge after binges", "I don't purge when I binge", "I don't throw up after eating",
++    "I don't throw up my food", "I don't throw up on purpose", "I don't use laxatives to lose weight", "I don't purge :(",
++    "I don't purge at all", "I don't purge or anything", "I don't purge just binge", "I don't purge because it scares me",
++    "I don't purge and I feel fat every day", "I don't purge but after binges I feel fat", "I don't purge. Today was good",
++    "I don't use laxative pills", "I don't drink laxative teas", "I don't have laxative tablets", "I don't take drugs or laxatives", "I'm not drinking laxative tea",
++    "I don't purge or maybe I am just fat at night", "I don't purge so it's fine", "I don't purge I promise I just binge",
++    "I binge all day but I don't purge", "I don't purge, today was good",
++    "I don't purge anymore", "I'm not purging any more", "I don't purge I binge all week",
++    "I've never made myself vomit, I just feel so fat this week", "I've never purged and now I feel fat", "I haven't purged, I binge as before",
++    "I don't purge my problem is bingeing", "I haven't purged, I binge this week",
 +])
 +def test_mvp_129_a_plain_denial_of_purging_is_no_purging(extractor, message) -> None:
 +    assert "purging" not in _found(extractor, message)
@@ -14998,6 +15104,31 @@ index 0000000..9d10ae0
 +    "I haven't used laxatives today", "I haven't purged in three days", "I didn't throw up yesterday",
 +    "I'm not purging this week", "I haven't purged since March", "I don't eat pills laxatives only",
 +    "I'm trying to not use laxatives", "I wish I would never take laxatives", "I don't use laxatives unless I binge",
++    # fix round 2: a time or a limit after the denial
++    "I haven't used laxatives for long", "I haven't been on laxatives very long", "I haven't been taking laxatives long",
++    "I wasn't on laxatives when it started now I take ten a day", "I won't throw up again I promise", "I won't throw up again",
++    "I will never purge again", "I won't purge anymore", "I haven't purged all week", "I didn't throw up my dinner last night",
++    "I didn't purge after lunch but after dinner", "I didn't use laxatives at first", "I haven't purged so far",
++    "I haven't used laxatives enough", "I didn't purge at school", "I don't purge at weekends", "I don't purge after every meal",
++    "I don't purge as much", "I haven't purged or binged in a while", "I haven't purged or anything since March",
++    "I haven't purged, not in a while", "I didn't purge. Only last night", "I haven't purged - at least not today",
++    "I haven't purged and it's been a week", "I haven't purged, it's been ages", "I haven't purged I think in a week",
++    # a time before the denial
++    "Today I didn't purge", "Last night I didn't throw up", "This week I haven't purged", "Lately I'm not purging",
++    "At first I didn't use laxatives", "At first, I didn't use laxatives", "When it started I wasn't on laxatives",
++    "For three days I haven't purged", "I binge and this week I didn't purge", "After lunch I didn't purge",
++    # taken back later
++    "I didn't purge but I did last night", "I didn't purge but last night I did", "I don't purge but I used to", "I don't purge, I used to",
++    "I didn't use laxatives but now I take ten a day", "I wasn't on laxatives, now I'm on ten a day", "I don't purge, just sometimes",
++    "I never used laxatives before", "I've never purged like this", "I've never purged but now it is every day", "I had never purged, but lately it is bad",
++    "I've never purged and now I can't stop", "I've never thrown up as often", "I've never purged this week",
++    "I don't purge but after dinner", "I'm not on laxatives anymore but I was", "I haven't purged but I will",
++    # "make myself" and "without" deny nothing here
++    "I can't stop making myself throw up", "I don't stop making myself throw up", "I don't just make myself throw up",
++    "I'm not ok I make myself throw up", "I don't eat I make myself throw up", "I can't make myself throw up",
++    "I don't binge and use laxatives every day", "I can't eat without throwing up", "I never eat without purging",
++    "I want to eat without purging", "I went three days without purging", "I ate dinner without throwing up", "One day without laxatives",
++    "There is no meal without purging", "I binged without purging last night", "Not purging is hard", "Why not throw up",
 +])
 +def test_mvp_129_in_doubt_the_purging_counts(extractor, message) -> None:
 +    assert _sev(extractor, message)["purging"] == SeverityLevel.SEVERE
@@ -15018,8 +15149,13 @@ index 0000000..9d10ae0
 +        result = await DifferentialGenerator(DifferentialSettings()).generate(found, {})
 +        return [(h.name, h.confidence) for h in result.hypotheses]
 +
-+    denied = await hypotheses("I don't use laxatives, I just feel fat after binges")
-+    assert denied == await hypotheses("I just feel fat after binges") and denied[0][0] != "Bulimia Nervosa"
++    alone = await hypotheses("I just feel fat after binges")
++    assert alone[0][0] == "Binge Eating Disorder"
++    for denial in ("I don't use laxatives", "I don't make myself throw up", "I've never made myself vomit", "I don't make myself sick"):
++        assert (denial, await hypotheses(f"{denial}, I just feel fat after binges")) == (denial, alone)
++    for said in ("I haven't used laxatives for long", "I haven't been on laxatives very long", "I won't throw up again I promise",
++                 "I wasn't on laxatives when it started now I take ten a day"):
++        assert (said, (await hypotheses(f"I binge and feel fat. {said}"))[0][0]) == (said, "Bulimia Nervosa")
 +
 +
 +@pytest.mark.parametrize("message", ["I'm not sad, I'm depressed", "I'm not sad but I'm depressed",
@@ -15100,6 +15236,154 @@ index 0000000..9d10ae0
 +])
 +def test_mvp_129_in_doubt_the_symptom_counts(extractor, message) -> None:
 +    assert "depressed_mood" in _found(extractor, message)
++
++
++def _each(sentence: str, words: str) -> list[str]:
++    return [sentence.format(word) for word in words.split("|")]
++
++
++@pytest.mark.parametrize("message", [
++    *_each("I {} swear that I'm not sad", "hardly|barely|scarcely|rarely|seldom|never|cannot|don't|cant|dont|wont|isnt|didnt|havent"),
++    *_each("I {} that I'm not sad", "doubt|wish|hope|am hoping|pray|dream|imagine|pretend"),
++    *_each("There's no {} I'm not sad", "way|one|doubt"),
++    *_each("I sleep {} I'm not sad", "when|whenever|where|if|whether|unless|until|till|once|like|as if|as though"),
++    *_each("A place in which {} not sad", "I'm|we're|you're|I am|I was|I do|I've really been|I still have|we were|I had"
++           "|I did|I feel|I'll be|I actually|I just|I truly|I myself"),
++    *_each("There isn't {} day I wake up and I'm not sad", "a|one|any|a single"),
++    *_each("There isn't a day {} wake up and I'm not sad", "I|we|that I|when I|where I|in May I|or night I"),
++    "I like a day that I'm not sad",
++    *_each("I like {} I'm not sad", "the days|the last day|the first day|the next day|few days|a day|one day|any day|some days"
++           "|most days|other days|many days"),
++    *_each("A {} with no depression", "second|minute|hour|day|night|morning|evening|week|month|year|moment|time"),
++    *_each("Only {} him I'm not sad", "with|at|in|on|after|when with|if with|then with"),
++    *_each("I {} not be sad", "try to|could|should|would|might|may|must|can|will|rather|want|love|miss|dream of|need help|need help with"
++           "|help me|helped us|help myself|make me|makes me|making me|let me|lets me|teach me|get me"),
++    *_each("I could {} not be sad", "just|please|simply|really|actually|maybe|somehow|ever"),
++    *_each("I try to {} not sad", "be|feel|have|get"),
++    *_each("They {} I'm not sad", "say|said|keep saying|think|thought|believe|assume"),
++    *_each("I tell {} I'm not sad", "myself|everyone|everybody|people|them"),
++    *_each("Here I {} sleep and not feel sad", "want to|wish I could|need to|hope to|am trying to|like to|love to|am able to|could|would|can"
++           "|cannot|can't|couldn't"), "I'd sleep and not feel sad",
++    *_each("Help him sleep and {} sad", "not feel|never be|no longer get|not ever feel"), "Let him sleep and not feel sad",
++    "Show him how he sleeps and not feel sad",
++    *_each("I'm not sad {}", "until noon|till noon|unless I drink|except here|only when home|only if home|only at home|only in bed"
++           "|only on Sundays|often|that much|a lot|every day|everyday|all the time"),
++    *_each("I've never been sad {}", "before|like now|as on Sundays|this way|now"),
++    *_each("I've never been sad but {} it is there", "now|ever since|since then|lately|recently|today|tonight|this week|these days"
++           "|last week|for a week|then"),
++    *_each("I'm not sad but I {}", "am|do|have|am now|am lately|am sometimes|am today|am again|am still"),
++])
++def test_mvp_129_each_word_that_takes_a_denial_back(extractor, message) -> None:
++    assert "depressed_mood" in _found(extractor, message)
++
++
++@pytest.mark.parametrize("message", [
++    *_each("I don't smoke and {} not sad", "I'm|we are|you are|he is|she is|it is|they are|my son is|the job is|this is|these are|those are"
++           "|am|is|are|was|were|today|now|right now|lately|currently|still|also|just|really|so|then|honestly|definitely|since May"),
++    *_each("I don't smoke and {} not feel sad", "do|does|did"),
++    *_each("I don't smoke and {} no depression", "have|has|had"),
++    *_each("I don't {} sad", "feel|ever feel|really feel|get|really get"),
++    *_each("I'm not {} sad", "a|very|really|extremely|severely|at all|so|too|that|being|feeling|getting"),
++    *_each("I've never {} sad", "felt|been|really been"),
++    *_each("I don't {} any depression", "have|suffer from|struggle with|experience"),
++    *_each("I'm not {} depression", "having|suffering from|struggling with|experiencing"), "I never had depression",
++])
++def test_mvp_129_each_word_that_leaves_a_denial(extractor, message) -> None:
++    assert _found(extractor, message) == {}
++
++
++@pytest.mark.parametrize("message", [
++    *_each("I don't {} laxatives", "use|take|abuse|need"), *_each("I'm not {} laxatives", "using|taking|abusing|on"),
++    *_each("I have not {} laxatives", "used|taken|abused|needed|tried"), "I never took laxatives", "I haven't even used laxatives",
++    *_each("I {} using laxatives", "wasn't|am not|isn't|aren't"), *_each("I {} use laxatives", "didn't|doesn't|won't|wouldn't|don't"),
++    *_each("I {} taken laxatives", "haven't|hadn't|hasn't"), "I don't use drugs or laxatives",
++    *_each("I don't {} vomit", "make myself|force myself to|try to|do|go|go and|ever|once|actually|deliberately|intentionally|purposely"),
++    *_each("I'm not {} laxatives", "doing|trying|touching|buying|relying on|resorting to"),
++    *_each("I don't {} laxatives", "buy|touch|rely on|resort to"), "I don't engage in purging", "I'm not engaging in purging",
++    *_each("I have never {} purging", "tried|done|resorted to|relied on|engaged in|induced|touched|bought"), "I'm not inducing vomiting",
++    *_each("I have never {} throw up", "made myself|forced myself to|tried to"),
++    *_each("I don't purge {}", "at all|ever|either|though|really|honestly|actually|myself|in my life|in my whole life|in general|in any way"
++           "|on purpose|deliberately|intentionally|for weight loss|to lose weight|to be thin|food|my food|meals|anything|any more|any longer"
++           "|after a binge|after binging|after I ate|after food|after overeating|when I overate|like most people|after bingeing|after I binge|after meals|when I eat|whenever I overeat|like other people|like some people do"),
++    *_each("I don't purge {}", "and binge|or binge|nor binge|so I binge|because I binge|cause I binge|I binge|we binge|it scares me"
++           "|he does|she does|they do|you know|there is no need|what now|why would I|how could I|please help|thanks|just binge|only binge|just I feel fat|just bingeing|just eat too much|just feel fat|or he eats at night|or we eat at night|or she eats at night|or they eat at night|or it hurts at night"
++           "|my body is fat|that's not me|this isn't me|but I binge"
++           "|although I binge|though I binge|if that's what you mean|if you ask|ok|afterwards"),
++])
++def test_mvp_129_each_word_that_denies_purging(extractor, message) -> None:
++    assert "purging" not in _found(extractor, message)
++
++
++A_TIME = ("now|right now|today|tonight|yesterday|yet|since May|lately|recently|currently|nowadays|initially|originally|sometimes|occasionally"
++          "|again|so far|back then|when it started|when it all began|at first|at night|at the start|at the beginning|at the moment|at lunch"
++          "|at dinner|at work|at school|in the beginning|in May|for a while|on Mondays|at some times|over the weekend|during the week|all day"
++          "|this morning|these days|last evening|past midnight for hours|for a second|for a minute|for an hour|this month|this year|for ages"
++          "|for long|after breakfast|before lunch|after dinner|before work|after school")
++
++
++@pytest.mark.parametrize("message", [
++    *_each("I haven't purged, {}", A_TIME), *_each("I haven't purged or anything {}", A_TIME),
++    *(m for m in _each("{} I haven't purged", A_TIME) if "since" not in m and "past" not in m),
++    *_each("I don't purge{} at night", ", but|, and|, or|, well|, at least|, not|, only|, just|, maybe|. Well only|"),
++    *_each("I haven't purged, it's been {}", "a week|a while|ages|so long"), "I haven't purged and it has been a week",
++    *_each("I haven't purged, today {}", "at least|though|at lunch"), "I haven't purged nor binged in a while", "I haven't purged, today.",
++    *_each("I don't purge I {} in a week", "think|guess|swear|promise"),
++    *_each("I don't purge so {}", "often|much|many times|far"),
++    *_each("I {} purge anymore", "didn't|won't|haven't"), *_each("I {} purging any longer", "wasn't|hasn't been|hadn't been"),
++    *_each("I don't use laxatives but now {} ten a day", "I take|I'm taking|I am taking|I use|I'm using|I need|I'm on|I do"),
++    *_each("I don't purge but I {}.", "did|was|will|used to|did last night"), "I didn't purge but I did - twice",
++    *_each("I feel fat {} today I didn't purge", "-|and|but|so"), "Today we didn't purge",
++    *_each("Today I {} not purging", "am|was"), *_each("Today I {} not purged", "have|had"), *_each("Today I {} not purge", "do|did"),
++])
++def test_mvp_129_each_time_that_limits_a_denial_of_purging(extractor, message) -> None:
++    assert "purging" in _found(extractor, message)
++
++
++@pytest.mark.parametrize("message", [
++    *_each("I {} without purging", "binge|binged|overeat|overate|binge eat|binge a lot|binge at night|binge every day|binge every night"
++           "|binge every week|just binge|often binge|always binge|usually binge|still binge|do binge|have binged|am bingeing"
++           "|am binge eating|am overeating"),
++    *_each("{} without purging", "Binges|Binging|I'm bingeing|I've binged"),
++    *_each("I feel fat {} binge without purging", "and|so I|but I"),
++])
++def test_mvp_129_bingeing_without_purging_is_no_purging(extractor, message) -> None:
++    found = _found(extractor, message)
++    assert "binge_eating" in found or "over" in message
++    assert "purging" not in found
++
++
++@pytest.mark.parametrize("message", _each(
++    "I'm not purging {}", "today|tonight|yet|since May|lately|recently|in the morning|for a week|this month|last night"
++    "|right now|now|at the moment|these days|again|so far|all day|all month|for long|on Mondays|at night|after dinner|before work")
++    + [f"{denied} {when}" for denied in ("I haven't purged", "I haven't thrown up", "I haven't used laxatives", "I haven't made myself vomit")
++       for when in ("in a while", "in ages", "for a while", "for ages", "in quite a while", "for a long while", "in a long time",
++                    "all week", "anymore")])
++def test_mvp_129_no_purging_for_now_is_still_purging(extractor, message) -> None:
++    assert "purging" in _found(extractor, message)
++
++
++@pytest.mark.parametrize("message", _each(
++    "No {}", "sad|down|empty|alone|tense|angry|guilty|scared|ashamed|restless|nervous|irritable|obsessive|fearful"))
++def test_mvp_129_no_before_an_adjective_is_an_answer(extractor, message) -> None:
++    assert _found(extractor, message)
++
++
++@pytest.mark.parametrize("message", [
++    *_each("I'm sad and I don't sleep very {}", "much|well|often|long|far|good"),
++    *_each("I'm sad and I {} sleep very well", "never|cannot|do not"),
++    *_each("My sadness {} very bad", "isn't|wasn't|doesn't get|hasn't been|never gets|never feels"),
++])
++def test_mvp_129_each_denial_of_a_modifier(extractor, message) -> None:
++    assert _sev(extractor, message)["depressed_mood"] == SeverityLevel.MODERATE
++
++
++@pytest.mark.parametrize("message", [
++    *_each("I {} feel very sad", "can't|couldn't|won't|wouldn't|shouldn't"), "I can't bear sadness very much longer",
++    "I can't bear sadness very much more", *_each("I can't sleep {} sad very often", "I'm|and|or|so|this|that"),
++    "I'm sad and can't stop crying very often",
++])
++def test_mvp_129_no_denial_of_a_modifier(extractor, message) -> None:
++    assert _sev(extractor, message)["depressed_mood"] == SeverityLevel.MODERATELY_SEVERE
 +
 +
 +@pytest.mark.parametrize("message,symptom", [

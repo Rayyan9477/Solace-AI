@@ -1,15 +1,15 @@
-# Unfinished lanes, saved 2026-12-25 07:17 UTC
+# Unfinished lanes, saved 2026-12-25 08:19 UTC
 
 Each patch applies on the base commit named here plus the held patches of its stack (docs/mvp/exec-state/pending/), oldest first.
 
 | Task | Workflow | Run | Worktree | When it is done | Patch | Base commit | Stack below it (oldest first) |
 |---|---|---|---|---|---|---|---|
-| WS-12.3 last recall round (LEXREV-1 to 15) | wjmwzktzb | wf_a9645806-82d | lexrev | land W1 step 2, then the live runs on w1final | WS-12.3-D.patch (220322 bytes) | 8d9a5a0 | none |
+| WS-12.3 last recall round (LEXREV-1 to 15) | wjmwzktzb | wf_a9645806-82d | lexrev | land W1 step 2, then the live runs on w1final | WS-12.3-D.patch (229860 bytes) | 8d9a5a0 | none |
 | W1 live runs (dev, strict, phrase recall) | - | - | w1final | after the final lexicon, on worktree w1final, under stack.lock | W1.patch (22264 bytes) | 7e7d06c | none |
 | W2 step 2 join | - | - | w2s2 | more patches (10.F1, 15.9, 15.10, 16.8, 11.10, 11.14), then a joint run and the landing | W2.patch (0 bytes) | f76631e | none |
 | W3 step 2 join | - | - | w3s3 | more patches (11.16, 11.21, 15.14, 15.15, 05.16 ...), then a joint run and the landing | W3.patch (0 bytes) | 2efa20a | none |
-| WS-03.9 with WS-03.16 (W4, early) | wanktig6n | wf_179dae72-921 | ws0309 | hold, W4 | WS-03.9.patch (247125 bytes) | 43062e5 | none |
-| WS-16.13 | wbbhj42hf | wf_19188818-78b | ws1613 | join into w3s3, hold W3 | WS-16.13.patch (159528 bytes) | 124fb48 | none |
-| WS-08.16 with WS-08.17 and 05.18a (W4, early) | w2x4rpikq | wf_98e4c730-94c | ws0816 | hold, W4 (on 08.15) | WS-08.16.patch (225925 bytes) | f16e26d | none |
-| WS-16.16 with WS-16.17 (W4, early) | wznjwqigp | wf_e8d9bcd1-1a4 | ws1616 | hold, W4 | WS-16.16.patch (74388 bytes) | f187b3e | none |
-| WS-15.13 with WS-15.16 (one run) | wsowtuwjj | wf_4d355c7b-b2c | ws1513 | join, hold W3 | WS-15.13.patch (0 bytes) | 2efa20a | none |
+| WS-03.9 with WS-03.16 (W4, early) | wanktig6n | wf_179dae72-921 | ws0309 | hold, W4 | WS-03.9.patch (247556 bytes) | 43062e5 | none |
+| WS-16.13 | wbbhj42hf | wf_19188818-78b | ws1613 | join into w3s3, hold W3 | WS-16.13.patch (175411 bytes) | 124fb48 | none |
+| WS-08.16 with WS-08.17 and 05.18a (W4, early) | w2x4rpikq | wf_98e4c730-94c | ws0816 | hold, W4 (on 08.15) | WS-08.16.patch (276228 bytes) | f16e26d | none |
+| WS-16.16 with WS-16.17 (W4, early) | wznjwqigp | wf_e8d9bcd1-1a4 | ws1616 | hold, W4 | WS-16.16.patch (107614 bytes) | f187b3e | none |
+| WS-15.13 with WS-15.16 (one run) | wsowtuwjj | wf_4d355c7b-b2c | ws1513 | join, hold W3 | WS-15.13.patch (200581 bytes) | 2efa20a | none |

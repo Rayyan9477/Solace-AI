@@ -1,5 +1,5 @@
 diff --git a/docs/api/auth.md b/docs/api/auth.md
-index f1a38ab..9081d67 100644
+index f1a38ab..b93f4f0 100644
 --- a/docs/api/auth.md
 +++ b/docs/api/auth.md
 @@ -1,7 +1,7 @@
@@ -76,7 +76,7 @@ index f1a38ab..9081d67 100644
  | 401 | `REAUTH_REQUIRED` | The Google sign-in is too old | Sign in with Google again |
  | 401 | `ACCOUNT_UNAVAILABLE` | The account is suspended, deleted or not active. This session is ended | Log out |
  | 401 | `INVALID_TOKEN` | The access token names no session (it is from an old version) | Log in |
-@@ -285,6 +291,94 @@ out, use logout. Answer: `204`.
+@@ -285,6 +291,97 @@ out, use logout. Answer: `204`.
  
  Limit: 30 a minute, together with logout.
  
@@ -157,13 +157,16 @@ index f1a38ab..9081d67 100644
 +- With an `enrollment_token` the answer also has `access_token`, `refresh_token`, `token_type` and `expires_in`. If they are missing, no
 +  session could be started: show the recovery codes all the same, then log in with the next code.
 +- With an access token the session goes on as it is, with `mfa` still `false`.
++- **Every other session of the user ends**, on every device: it was opened without the second factor. Those devices log in again, with a code.
++- `"other_sessions_ended": false` is there only when that failed, and some may go on. Tell the user, and offer the password change, which
++  ends every session.
 +
 +| Status | Code | Meaning | What to do |
 +|---|---|---|---|
 +| 401 | `MFA_INVALID` | The code is wrong, or no `start` came before. The factor stays off | Ask for the next code, or start again |
 +| 401 | `MFA_TOKEN_INVALID` | The `enrollment_token` is expired or used, had five attempts, or the account or its password changed | Log in again |
 +| 409 | `MFA_ALREADY_ENROLLED` | The account has a second factor | Log in with a code |
-+| 429 | `MFA_LOCKED` | Five attempts in this session, or ten for this account, within 15 minutes | Wait for `Retry-After` seconds at most |
++| 429 | `MFA_LOCKED` | Five attempts in this session within 15 minutes | Wait for `Retry-After` seconds at most |
 +| 503 | `IDENTITY_BACKEND_UNAVAILABLE` | Could not be checked. The factor may be on | Log in again later: the answer tells |
 +
 +Limit: 10 a minute, together with verify and start.
@@ -171,7 +174,7 @@ index f1a38ab..9081d67 100644
  ## Google sign-in
  
  All four routes are a 404 `NOT_FOUND` unless the operator configured Google. The steps:
-@@ -347,8 +441,8 @@ Limit: 30 a minute, together with start, exchange and link.
+@@ -347,8 +444,8 @@ Limit: 30 a minute, together with start, exchange and link.
  
  ### `POST /api/v1/auth/oauth/google/exchange`
  
@@ -182,7 +185,7 @@ index f1a38ab..9081d67 100644
  
  | Status | Code | Meaning | What to do |
  |---|---|---|---|
-@@ -362,7 +456,8 @@ Limit: 30 a minute, together with start, callback and link.
+@@ -362,7 +459,8 @@ Limit: 30 a minute, together with start, callback and link.
  
  Links the Google account to the account with the same address, once its password proves whose it is. Body:
  `{"link_code": "<link_code of the redirect>", "password": "<the account's password>"}`. Answer: `200` with a token pair whose `amr` is
@@ -192,8 +195,206 @@ index f1a38ab..9081d67 100644
  
  The code works once, whatever the answer is, and for 5 minutes. After a wrong password start the Google sign-in again to get a new one. Only
  a 422 does not use it up.
+diff --git a/docs/mvp/exec-state/reports/WS-05.18a-report.md b/docs/mvp/exec-state/reports/WS-05.18a-report.md
+new file mode 100644
+index 0000000..f66a197
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-05.18a-report.md
+@@ -0,0 +1,34 @@
++# WS-05.18a: the E2E harness enrolls its clinician (MVP-344)
++
++One run and one landing with WS-08.16 and WS-08.17: after those no clinician gets a token from a password. Trees and regression: see `WS-08.16-report.md`.
++
++## What changed
++- `src/solace_testing/e2e.py`
++  - `provision_clinician` logs in, sets the second factor up with the enrollment token and returns a user whose access token has `mfa: true`.
++  - `TestUser.authenticator` (hidden from tracebacks) gives each code once: the code of the next 30 seconds is used at once, for a later one it sleeps.
++  - `sign_in` and `reauth` give a code for such a user. `enroll_second_factor(stack, user)` gives a patient a second factor.
++  - It is an error when a clinician or admin is **not** asked for the second factor, so every crisis E2E now also proves the rule.
++  - A 429 on any of these steps is waited out like one at the login. No password, token, secret or code is shown.
++- `tests/e2e/test_w3_privacy.py`: the patient of the deletion test has a second factor (new hop `second_factor`), and `SEEDED_TABLES` wants a row in `user_mfa_factors` and `mfa_recovery_codes` (hand-off 1342).
++- `tests/solace_testing/`: five new cases in `test_mvp_039_e2e_helpers.py`; the stand-in of `test_mvp_039_crisis_helpers.py` and the world of `test_mvp_039_w3_privacy_suite.py` follow, the latter with a defect for each new table.
++- `test_mvp_344_mfa_enrollment.py` (user-service) runs the harness against the real routes in one process, for a clinician and a patient.
++
++## RED
++`7 failed, 258 passed`: `KeyError: 'access_token'` for the clinician (4), `has no attribute 'enroll_second_factor'`, `DID NOT RAISE`, and the collection of the privacy suite; that suite: `ImportError: cannot import name 'enroll_second_factor'`.
++
++## GREEN
++The three files: 586 passed. `tests/solace_testing`: 1260 passed, 1 failed under load and passed alone (see the main report).
++
++## Rulings (proposed)
++1. The harness fails when a staff account gets in without a second factor, instead of going on with the tokens - otherwise a lost rule would stay green in every E2E - cost if wrong: none.
++2. `enroll_second_factor` always reauthenticates first - seeding a patient can take longer than the 5 minutes in which a session may enroll - cost if wrong: one request more.
++
++## Hand-offs
++- WS-05.18, WS-05.17: use `user.authenticator`; never log a clinician in with a bare `/login`.
++- Overlay: `"auth-mfa": 500` in `docker-compose.test.yml` (see the main report). Without it more than five clinicians in a minute wait for the window.
++
++## Not verified
++Any live stack.
++
++## Fix round 1
++See the section of the same name in `WS-08.16-report.md`.
+diff --git a/docs/mvp/exec-state/reports/WS-08.16-report.md b/docs/mvp/exec-state/reports/WS-08.16-report.md
+new file mode 100644
+index 0000000..72d7316
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-08.16-report.md
+@@ -0,0 +1,98 @@
++# WS-08.16: TOTP step-up at login (MVP-344)
++
++Built in one run with WS-08.17 and WS-05.18a (own reports); **the three land together**. Base tree `c87347a4b19fa42a7f0fd5f234331874e2b826ea`
++(`WS-08.16:base`); head: the `WS-08.16:head` checkpoint, which holds all three. Held patch until the W3 barrier.
++
++## What it does
++- A right password or Google sign-in of an account with a confirmed factor answers 200 `{mfa_required, mfa_token, expires_in: 300}`; a CLINICIAN or ADMIN without one answers
++  `{mfa_enrollment_required, enrollment_token, expires_in: 600}`. No session, no tokens, no `logins` count, no `AUTH_LOGIN_SUCCEEDED` row. One function (`mfa.step_up`) serves `/login`, `/exchange` and `/link`.
++- `POST /api/v1/auth/mfa/verify` takes the token and a code or a recovery code and starts the session through `oauth._sign_in`: `amr=[<first>, "otp"]`, `mfa=true`, with `loc` and `cns`.
++- A factor that cannot be looked up (store down, service not wired, secret that does not decrypt) is 503, never "no factor".
++- pyotp 2.9.0 is in both locks: no lock change. Its source was read; the step is computed here and compared with `hmac.compare_digest` for all three steps.
++
++## Files
++- New: `services/user-service/src/mfa.py`, `src/infrastructure/mfa_repository.py`, `tests/test_mvp_344_mfa_login_step_up.py` (68 cases).
++- Changed: `src/infrastructure/jwt_service.py` (types `mfa`, `mfa_enroll`, `create_step_up_token`, `verify_step_up_token`, `password_mark`), `src/api_auth.py`, `src/oauth.py`, `src/api_deps.py`
++  (`no_store` moved here from `oauth.py`, which still exports it), `src/identity_wiring.py`, `src/main.py`, `docs/api/auth.md`, `docs/runbooks/clinician-onboarding.md` (section 4).
++- Test setup only: `tests/identity_testkit.py`; `mfa_service` in the hand-made states of `tests/test_api.py`, `test_oauth_endpoints.py`, `test_mvp_107_single_rate_limiter.py`, `test_ws14_f2_column_updates.py`, and of
++  `tests/realinfra/accounts-roster-consent-erasure/test_mvp_100_cns_claim_pg.py`, `test_ws14_f2_column_updates_pg.py`. `tests/test_mvp_217_auth_contract_doc.py` also checks `mfa.py` and the new sections.
++
++## RED
++- New file: `ModuleNotFoundError: No module named 'src.infrastructure.mfa_repository'`.
++- The defect itself, against the old kit: `test_red_privileged_role_without_a_factor_must_enroll[clinician]`, `[admin]`: `(['access_token', 'expires_in', 'refresh_token', 'token_type'], ['clinician'], False)`, `2 failed`.
++
++## GREEN and regression (all three parts in, one process each)
++| Suite | Result |
++|---|---|
++| `test_mvp_344_mfa_login_step_up.py` | 68 passed |
++| `services/user-service/tests` | 2114 passed, 1 failed: red before this task (below) |
++| `tests/solace_testing` | 1260 passed, 1 failed under load (below) |
++| `tests/contracts` | 134 passed, 3 xfailed |
++| `tests/bootstrap -k user-service` | 7 passed |
++| `tests/realinfra/identity-auth-mfa` | 55 passed |
++| `tests/realinfra/accounts-roster-consent-erasure` | 220 passed (first run: 2 failed, two test states without the new service, fixed) |
++| `tests/realinfra/realinfra-harness-e2e/test_mvp_039_w3_privacy_queries.py` | 16 passed |
++| `tests/alignment`; `tests/realinfra/service-auth-authz/test_mvp_101_shared_redis_limits.py` | 17 passed; 2 passed |
++| `tests/deploy/test_mvp_042*`, `test_mvp_250*`, `tests/build/test_import_roots.py` | 127 passed, 13 skipped |
++
++- **Red before this task:** `test_mvp_217_registration_contract.py::test_mvp_217_the_harness_finds_the_user_id_without_a_user_id_in_the_answer` (`_HarnessStack._edge_sync() got an unexpected keyword argument 'token'`).
++  It fails the same way on an export of the base commit: `make_user` gives consents since WS-14.17, and that test's stand-in cannot. Not changed.
++- **Load:** `test_mvp_039_w1_phrase_recall_suite.py::test_a_run_that_hangs_ends_at_its_own_hop...`: "not finished after 0.5 s, 0 of 992 positives answered"; alone: passed.
++- 27 mutants over the three parts on a copy (deleted since): all killed. One survived at first (confirm without the account lock) and got a real test.
++- Ruff: no new kind of finding in the services' code except the names `MFAAlreadyEnrolled` (the brief's) and `MFAAccountEnded` without an `Error` suffix.
++
++## Rulings (proposed; those of the readiness section are taken as they are)
++1. The attempt count of a token is not cleared on success, only that of the account - the token is used up then, and clearing it would give its holder five more tries - cost if wrong: none seen, the key ends after 5 minutes.
++2. `Retry-After` of `MFA_LOCKED` is always 900, the longest it can be - the counter does not tell its remaining time - cost if wrong: a user waits up to 15 minutes instead of less.
++3. A stored link whose sign-in stops at the second factor writes `AUTH_OAUTH_LOGIN` with outcome `partial`, reason `account_linked` - the link is for good, as after an outage - cost if wrong: one more row.
++4. A second factor that is refused is `AUTH_MFA_FAILED`: `failure` for `bad_code` and `bad_recovery_code`, `denied` for `mfa_token_refused`, `mfa_attempts_used_up`, `mfa_locked`; no `_WRONG_CREDENTIAL` entry - the brief names that event,
++   and hand-off 1208 counts passwords by reason - cost if wrong: one query more in a report.
++5. A sign-in with a recovery code has `reason_code=recovery_code` in its success row - somebody should see that a phone is lost - cost if wrong: nothing.
++
++## Hand-offs
++- WS-07.11: `require_mfa_for_roles` is not built here (readiness ruling 5); no route here needs it.
++- WS-08.18: a password reset must not start a session, or it must go through `mfa.step_up`.
++- W4 test overlay (`docker-compose.test.yml`, not declared here): add `"auth-mfa": 500` to `RATE_LIMIT_OVERRIDES_JSON`. Without it the harness waits 429s out, 5 clinicians a minute.
++- Owner of `auth.py`: `AuthenticationService.authenticate` still makes tokens from a password alone. No route calls it; delete it.
++- Owner of the red test above (WS-14.17 / WS-05.15): give its stand-in a `token` argument and the consent route, or pass `consents=False`.
++
++## Not verified
++The full stack (the controller's run: provision, enroll, log in with a code, acknowledge a page; then the crisis suites). A real authenticator app: the codes were compared with RFC 6238 and with pyotp only.
++
++## Fix round 1 (all three parts)
++All six findings are closed. Start: the `WS-08.16:head` tree; end: the `WS-08.16:fix1-head` checkpoint.
++
++| Finding | What changed |
++|---|---|
++| SPEC-1 | A right `confirm` in a session clears `mfa_enroll_attempts:<session>`; a confirm of an enrolled account counts nothing at all. |
++| SPEC-2 | The harness makes the body again for each attempt, so a code is of now. `reauth`, `enroll/start` and `enroll/confirm` in a session wait a 429 out too. |
++| SPEC-3 | Four guards have a test now: the migrated hash at login (own and parallel), the suspended account on `start` and `confirm`, the cleared count after a right reauth code, the new hash at `/link`. |
++| CRITICAL-1 | `confirm` ends every other session of the user (with an enrollment token: all) and writes one `AUTH_TOKEN_REVOKED` row, reason `mfa_enrolled`, with their number. If that fails, the answer still has the recovery codes, and `"other_sessions_ended": false`. A sign-in that passed the check before the enrollment and got its session after it asks again (`mfa.step_up_since`) and gets the challenge. |
++| CRITICAL-2 | A right credential that stops at the second factor writes one `partial` row with `mfa_required` or `mfa_enrollment_required`: `AUTH_LOGIN_FAILED` at `/login`, `AUTH_OAUTH_LOGIN` at `/exchange`. Every 503 of `/mfa/verify`, and of `enroll/start` and `confirm` with an enrollment token, writes an `error` row, `session_unavailable`. |
++| CRITICAL-3 | 409 comes before the count, and `confirm` counts only under its own token or session, never under `mfa_fail:<user>`. |
++
++**RED** on the code of before: the two unit files `35 failed, 125 passed`; the helper file `3 failed` (`enroll confirm: HTTP 401` twice, no wait at all once). The SPEC-3 cases pass on that code, which was right: their proof is the mutants.
++**Mutants** on a copy (deleted since): 21, all killed. One survived at first (one failed revocation answers before the others are done) and got a sharper test.
++
++**GREEN and regression**, one process each:
++
++| Suite | Result |
++|---|---|
++| `test_mvp_344_mfa_enrollment.py`, `test_mvp_344_mfa_login_step_up.py` | 79 and 81 passed |
++| `services/user-service/tests` | 2153 passed, 1 failed: the one red before this task (`test_mvp_217_the_harness_finds_the_user_id...`) |
++| `tests/realinfra/identity-auth-mfa` | 57 passed (2 new: the enrollment on real Redis and Postgres) |
++| `tests/realinfra/accounts-roster-consent-erasure` | 220 passed |
++| `tests/solace_testing` | 1264 passed |
++| `tests/contracts`; `tests/bootstrap -k user-service` | 134 passed, 3 xfailed; 7 passed |
++
++Changed tests: four older cases expected no row at the challenge or counted from it; they now expect that row or start counting after it. The sets of rows they check are unchanged otherwise.
++
++Rulings (proposed):
++1. The row of a password login that stops at the second factor is `AUTH_LOGIN_FAILED` with outcome `partial` - readiness ruling 7 forbids `AUTH_LOGIN_SUCCEEDED`, which a report would count as a sign-in, and an outage after a right password uses the same event
++   - cost if wrong: a report that counts failed logins by event alone, against hand-off 1208, counts it too.
++2. `confirm` has no limit per account (it had 10) - the password does not guard it, so the limit was a way to lock the owner out; five codes for each token or session stay, and somebody with the password can start their own enrollment anyway - cost if wrong: one
++   argument.
++3. A failed revocation is told in the answer and not tried again; the client offers the password change, which ends every session - the codes must not wait - cost if wrong: a retry in the background.
++4. Ruling 1 of the first round holds for the enrollment token only: the count of a session is cleared on success.
++
++Not verified: any live stack, as before.
+diff --git a/docs/mvp/exec-state/reports/WS-08.17-report.md b/docs/mvp/exec-state/reports/WS-08.17-report.md
+new file mode 100644
+index 0000000..21b9bfc
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-08.17-report.md
+@@ -0,0 +1,48 @@
++# WS-08.17: MFA enrollment, the Postgres factor store, erasure and reauth by code (MVP-344)
++
++One run and one landing with WS-08.16 and WS-05.18a. Base and head trees, regression table, mutants and the one red from before: see `WS-08.16-report.md`.
++
++## What it does
++- `POST /auth/mfa/enroll/start` gives `{otpauth_uri, secret}`, `POST /auth/mfa/enroll/confirm {code}` gives ten recovery codes. They take an enrollment token, or an access token whose session is at most 300 s old or that comes with
++  `X-Reauth-Token` for `sensitive`. With an enrollment token `confirm` also gives the tokens (`mfa=true`).
++- `PostgresMFARepository`: every method runs as the user it is given, because a login has no user in its context and RLS would then show no factor. The secret is codec ciphertext, recovery codes are hashes.
++- `/auth/reauth` of an enrolled user takes only a code or a recovery code; password alone or Google alone is 400 `MFA_CODE_REQUIRED` and not counted. Wrong codes and wrong passwords share the `StepUpGuard` (hand-off 897).
++- Erasure: the factor and its codes go in the transaction that ends the account, on both paths (request and local), as the store `identity_mfa` (hand-offs 1026, 1029, 1221, 1225, 1340). A failed erasure keeps them.
++- Strict without a pool refuses the start; development without one uses memory and warns.
++
++## Files
++- `services/user-service/src/mfa.py`, `src/infrastructure/mfa_repository.py`, `src/api_auth.py`, `src/identity_wiring.py`, `src/main.py`, `src/domain/service.py`, `src/domain/erasure.py`,
++  `src/infrastructure/repository.py`, `src/infrastructure/postgres_repository.py` (`LATE_ROWS_SQL`, `finalize`, `anonymize_with_links`), `docs/api/auth.md`.
++- Tests: new `services/user-service/tests/test_mvp_344_mfa_enrollment.py` (53) and `tests/realinfra/identity-auth-mfa/test_mvp_344_mfa_repository_real_pg.py` (13); `tests/fixtures.py`, `tests/identity_testkit.py`;
++  two cases on both paths in `tests/realinfra/accounts-roster-consent-erasure/test_mvp_029_erasure_fanout_pg.py`.
++- `test_mvp_107_runtime_adoption.py` needed no change; its wiring cases are in the new file.
++
++## RED
++- New unit file: `ImportError: cannot import name 'PostgresMFARepository'`. The behaviour, with WS-08.16 in: `enroll/start` is `404 NOT_FOUND`; for an enrolled user reauth with the password alone is 200 and with a code
++  400 `MFA_NOT_ENROLLED`: `2 failed`.
++- The real-infra file was written before the class, but its first run was after it. The mutants stand for its RED: lookup without the user, step not compared, recovery code reused, confirmed factor replaced, secret not compared,
++  confirm without the account lock, no late rows, local erasure without the user: each fails a case on Postgres.
++
++## Rulings (proposed)
++1. `confirm_factor` also gets the ciphertext the code was checked against, and confirms only that one - a second `start` between the check and the write would confirm a secret that the user's app does not have, and shut them out for good -
++   cost if wrong: one more argument.
++2. `confirm` always answers with the recovery codes once the factor is on, also when no session could start; the tokens are then missing and the client logs in - the codes are shown once, and no route makes new ones - cost if wrong: one
++   more case for the client.
++3. A session that has used its five codes up gets 429 `MFA_LOCKED`, an enrollment token 401 `MFA_TOKEN_INVALID` - the session goes on, the token does not - cost if wrong: one status code.
++4. `add_recovery_codes` of the brief does not exist: `confirm_factor` stores them in its transaction (readiness) - cost if wrong: WS-08.F1 adds a method for new codes.
++5. `anonymize_with_links` returns `{store: rows}` instead of the number of links - it deletes from two stores now - cost if wrong: one signature.
++6. `identity_mfa` counts factors (0 or 1), not recovery codes - one statement, one number - cost if wrong: a report that says less.
++7. A wrong code at reauth has the audit reason `reauth_failed`, like a wrong password - they share the count and the consequence - cost if wrong: the two cannot be told apart in the trail.
++
++## Hand-offs
++- **WS-08.F1 (before the pilot):** no route or command makes new recovery codes or removes a factor. The runbook now says so. `PostgresMFARepository.delete_for_user` is ready for it.
++- WS-08.18: `finalize` and `anonymize_with_links` take one repository per store; add the reset tokens the same way as `identity_reset_tokens`. With it the audit detail `stores` is 116 of 128 characters (a test counts it).
++  Hand-off 1342 is done for the factor only: the patient of `tests/e2e/test_w3_privacy.py` still needs a reset token.
++- Databases made before slot 013 was filled have no factor tables: every sign-in is then 503. Recreate dev and test databases at landing.
++- Clients: `docs/api/auth.md`, "Second factor". The QR code must be drawn in the app, never by a web service.
++
++## Not verified
++The full stack, and the E2E privacy suite with an enrolled patient (its unit world passes). A key rotation of the codec over stored secrets: `encryption_key_id` is stored, and no re-encryption job reads this table.
++
++## Fix round 1
++See the section of the same name in `WS-08.16-report.md`.
 diff --git a/docs/runbooks/clinician-onboarding.md b/docs/runbooks/clinician-onboarding.md
-index a742f52..eaec44c 100644
+index a742f52..e1abb41 100644
 --- a/docs/runbooks/clinician-onboarding.md
 +++ b/docs/runbooks/clinician-onboarding.md
 @@ -69,7 +69,7 @@ If the two result lines were printed, the account is complete.
@@ -205,7 +406,7 @@ index a742f52..eaec44c 100644
    cannot log in.
  
  ### A lost or expired link
-@@ -96,5 +96,13 @@ check that it still names at least two people. Put the replacement on call befor
+@@ -96,5 +96,14 @@ check that it still names at least two people. Put the replacement on call befor
  
  ## 4. Second factor
  
@@ -217,12 +418,13 @@ index a742f52..eaec44c 100644
 +- Ask them to do it in the same hour, with you on the line. Until then the password alone opens the account to whoever has it first.
 +- **The ten recovery codes are shown once.** Ask them to keep the codes in a password manager or on paper, not on the same phone.
 +  Each code replaces the app once.
-+- An account from before this rule is asked at its next login. Its open sessions lose access to staff pages; log in again.
++- An account from before this rule is asked at its next login. Its open sessions lose access to staff pages, and end when the
++  second factor is set up; log in again.
 +- Someone who loses the phone and the codes cannot log in, and no command here removes a second factor. Pages still reach them,
 +  and the acknowledgement link in a page works without a login. Tell the engineering team, and put somebody else on call.
 +- Ten wrong codes within 15 minutes lock the second factor of the account for the rest of that time.
 diff --git a/services/user-service/src/api_auth.py b/services/user-service/src/api_auth.py
-index a9b4591..09e46a9 100644
+index a9b4591..7cb8391 100644
 --- a/services/user-service/src/api_auth.py
 +++ b/services/user-service/src/api_auth.py
 @@ -15,7 +15,7 @@ from __future__ import annotations
@@ -234,7 +436,7 @@ index a9b4591..09e46a9 100644
  from uuid import UUID, uuid4
  
  from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request, status
-@@ -71,10 +71,12 @@ from .api_deps import (
+@@ -71,10 +71,20 @@ from .api_deps import (
      get_user_service,
      identity_backend_or_503,
      in_strict_environment,
@@ -243,12 +445,20 @@ index a9b4591..09e46a9 100644
      token_error_message,
  )
 -from .oauth import no_store, oauth_router
-+from .mfa import SignInResponse, mfa_router, mfa_service_of, step_up, wrong_code
++from .mfa import (
++    SignInResponse,
++    audit_step,
++    mfa_router,
++    mfa_service_of,
++    step_up,
++    step_up_since,
++    wrong_code,
++)
 +from .oauth import oauth_router
  
  logger = structlog.get_logger(__name__)
  router = APIRouter()
-@@ -439,12 +441,13 @@ class RefreshRequest(BaseModel):
+@@ -439,12 +449,13 @@ class RefreshRequest(BaseModel):
  
  
  class ReauthRequest(BaseModel):
@@ -264,7 +474,7 @@ index a9b4591..09e46a9 100644
      purpose: Literal["account_delete", "sensitive"] = Field(default="sensitive", description="What it is for")
  
  
-@@ -539,7 +542,7 @@ async def register(
+@@ -539,7 +550,7 @@ async def register(
  
  @router.post(
      "/auth/login",
@@ -273,7 +483,7 @@ index a9b4591..09e46a9 100644
      dependencies=[Depends(no_store)],
      tags=["Authentication"],
  )
-@@ -552,11 +555,12 @@ async def login(
+@@ -552,11 +563,12 @@ async def login(
      user_service: UserService = Depends(get_user_service),
      session_manager: SessionManager = Depends(get_session_manager),
      background_tasks: BackgroundTasks = None,  # type: ignore[assignment]
@@ -288,21 +498,35 @@ index a9b4591..09e46a9 100644
  
      Order (MVP-213, MVP-219): unknown account, then an account blocked for any reason but verification, then the
      password, then, in staging and production, an unverified address: all 401 INVALID_CREDENTIALS. An answer of its own
-@@ -640,6 +644,13 @@ async def login(
+@@ -640,6 +652,13 @@ async def login(
              await audit_login_refused("account_unavailable", action=_LOGIN, user_id=user.user_id)
              raise _invalid_credentials()
  
 +        # The token of the step names the hash that was just checked, so that it dies with the password.
-+        step = await step_up(
-+            request.app.state.service, user.model_copy(update={"password_hash": password_hash}), amr=("pwd",),
-+            operation="login")
++        proven = user.model_copy(update={"password_hash": password_hash})
++        step = await step_up(request.app.state.service, proven, amr=("pwd",), operation="login")
 +        if step is not None:
++            await audit_step(step, AuditEventType.AUTH_LOGIN_FAILED, action=_LOGIN, user_id=user.user_id, amr=("pwd",))
 +            return step
 +
          # Create session
          with identity_backend_or_503("login", user_id=user.user_id):
              session = await open_session(
-@@ -820,6 +831,7 @@ async def refresh_token(
+@@ -661,6 +680,13 @@ async def login(
+             await audit_login_refused("account_unavailable", action=_LOGIN, user_id=user.user_id)
+             raise _invalid_credentials()
+ 
++        # The same for a second factor: turning it on ends every session of before.
++        step = await step_up_since(
++            request.app.state.service, proven, session.session_id, amr=("pwd",), operation="login")
++        if step is not None:
++            await audit_step(step, AuditEventType.AUTH_LOGIN_FAILED, action=_LOGIN, user_id=user.user_id, amr=("pwd",))
++            return step
++
+         # Generate tokens
+         token_pair = await issue_token_pair(
+             jwt_service, user_service, user,
+@@ -820,6 +846,7 @@ async def refresh_token(
  )
  async def reauth(
      request_data: ReauthRequest,
@@ -310,7 +534,7 @@ index a9b4591..09e46a9 100644
      current_user: TokenPayload = Depends(get_current_user),
      jwt_service: JWTService = Depends(get_jwt_service),
      password_service: PasswordService = Depends(get_password_service),
-@@ -836,6 +848,10 @@ async def reauth(
+@@ -836,6 +863,10 @@ async def reauth(
  
      An account that Google made has a password that nobody knows. There a Google sign-in of the last minutes counts as
      the proof; a refresh does not renew it. Neither that nor its refusal changes the count of wrong passwords.
@@ -321,7 +545,7 @@ index a9b4591..09e46a9 100644
      """
      user_id, session_id = current_user.user_id, current_user.session_id
      if session_id is None:
-@@ -850,13 +866,23 @@ async def reauth(
+@@ -850,13 +881,23 @@ async def reauth(
              await _end_session(session_revoker, session_id, user_id, reason="account_unavailable", action=_REAUTH)
              raise _account_unavailable()
  
@@ -347,7 +571,7 @@ index a9b4591..09e46a9 100644
              if "google" not in current_user.amr:
                  raise HTTPException(
                      status_code=status.HTTP_400_BAD_REQUEST,
-@@ -871,32 +897,10 @@ async def reauth(
+@@ -871,32 +912,10 @@ async def reauth(
          else:
              result = await password_service.verify_password_async(request_data.password, user.password_hash)
              if not result.is_valid:
@@ -382,7 +606,7 @@ index a9b4591..09e46a9 100644
              await step_up_guard.clear(session_id)
  
      logger.info("reauth_succeeded", user_id=str(user_id), session_id=str(session_id), purpose=request_data.purpose)
-@@ -906,6 +910,35 @@ async def reauth(
+@@ -906,6 +925,35 @@ async def reauth(
      )
  
  
@@ -418,7 +642,7 @@ index a9b4591..09e46a9 100644
  @router.post(
      "/auth/logout",
      status_code=status.HTTP_204_NO_CONTENT,
-@@ -1271,4 +1304,5 @@ async def jwks() -> dict[str, Any]:
+@@ -1271,4 +1319,5 @@ async def jwks() -> dict[str, Any]:
  auth_router = APIRouter()
  auth_router.include_router(router, prefix="/api/v1")
  auth_router.include_router(oauth_router, prefix="/api/v1")
@@ -1187,10 +1411,10 @@ index f1c3493..5a78b1d 100644
      )
 diff --git a/services/user-service/src/mfa.py b/services/user-service/src/mfa.py
 new file mode 100644
-index 0000000..c7089fe
+index 0000000..313139d
 --- /dev/null
 +++ b/services/user-service/src/mfa.py
-@@ -0,0 +1,614 @@
+@@ -0,0 +1,694 @@
 +"""
 +Solace-AI User Service - the second factor (MVP-344, D-08).
 +
@@ -1207,13 +1431,14 @@ index 0000000..c7089fe
 +"""
 +from __future__ import annotations
 +
++import asyncio
 +import hashlib
 +import hmac
 +import re
 +import secrets
 +import time
 +from collections.abc import AsyncIterator
-+from contextlib import asynccontextmanager
++from contextlib import asynccontextmanager, nullcontext
 +from dataclasses import dataclass
 +from datetime import datetime, timedelta, timezone
 +from typing import Annotated, Any, Literal
@@ -1451,6 +1676,8 @@ index 0000000..c7089fe
 +class MFAEnrollmentConfirmResponse(BaseModel):
 +    """The recovery codes, shown this once. With an enrollment token also the tokens of the new session, if it began."""
 +    recovery_codes: list[str] = Field(..., description="Each works once instead of a code")
++    other_sessions_ended: Literal[False] | None = Field(
++        default=None, description="false when the user's other sessions could not be ended, and otherwise not there")
 +    access_token: str | None = Field(default=None, description="JWT access token")
 +    refresh_token: str | None = Field(default=None, description="JWT refresh token")
 +    token_type: str | None = Field(default=None, description="Token type")
@@ -1490,6 +1717,36 @@ index 0000000..c7089fe
 +    return MFAEnrollmentRequiredResponse(enrollment_token=token, expires_in=MFA_ENROLL_TOKEN_TTL_SECONDS)
 +
 +
++async def step_up_since(
++    svc: Any, user: User, session_id: UUID, *, amr: tuple[str, ...], operation: str,
++) -> MFAChallengeResponse | MFAEnrollmentRequiredResponse | None:
++    """Ask :func:`step_up` again once the session of a sign-in exists. A factor that was turned on since the first time
++    has ended every session that it saw, and it may not have seen this one. A session that may not go on ends here.
++    """
++    goes_on = False
++    try:
++        step = await step_up(svc, user, amr=amr, operation=operation)
++        goes_on = step is None
++        return step
++    finally:
++        if not goes_on:
++            try:
++                await svc.session_manager.revoke_session(session_id)  # no token names it yet
++            except Exception as e:
++                logger.error("login_session_revoke_failed", user_id=str(user.user_id), error_type=type(e).__name__)
++
++
++async def audit_step(
++    step: MFAChallengeResponse | MFAEnrollmentRequiredResponse, event_type: AuditEventType, *, action: str, user_id: UUID,
++    amr: tuple[str, ...],
++) -> None:
++    """Write the row of a right credential that got a step instead of a session. Its answer tells whoever tried it that
++    it was right, and perhaps no other row follows."""
++    await audit_auth_event(
++        event_type, outcome=AuditOutcome.PARTIAL, action=action, user_id=user_id, amr=amr,
++        reason_code="mfa_required" if isinstance(step, MFAChallengeResponse) else "mfa_enrollment_required")
++
++
 +def _token_refused() -> HTTPException:
 +    """The one answer to a step-up token that is not good (any more), whatever the reason."""
 +    return HTTPException(
@@ -1521,14 +1778,17 @@ index 0000000..c7089fe
 +    """The claim of a step-up token and its account of now; 401 when either is not good any more."""
 +    from .oauth import _sign_in_allowed
 +
-+    with identity_backend_or_503(operation):
-+        try:
-+            claim = await svc.jwt_service.verify_step_up_token(token, token_type=token_type)
-+        except TokenInvalidError:
-+            await _audit_failure("mfa_token_refused", action=action, user_id=None)
-+            raise _token_refused() from None
-+        with identity_backend("account_read"):
-+            user = await svc.user_repository.get_by_id(claim.user_id)
++    # Only for the row of an outage, and there is none before the signature and the type have been verified.
++    named = (svc.jwt_service.decode_token_unsafe(token) or {}).get("sub")
++    async with audited_sign_in(named, action=action):
++        with identity_backend_or_503(operation):
++            try:
++                claim = await svc.jwt_service.verify_step_up_token(token, token_type=token_type)
++            except TokenInvalidError:
++                await _audit_failure("mfa_token_refused", action=action, user_id=None)
++                raise _token_refused() from None
++            with identity_backend("account_read"):
++                user = await svc.user_repository.get_by_id(claim.user_id)
 +    if (user is None or not _sign_in_allowed(user, claim.user_id)
 +            or not hmac.compare_digest(password_mark(user.password_hash), claim.password_mark)):
 +        await _audit_failure("mfa_token_refused", action=action, user_id=claim.user_id)
@@ -1538,10 +1798,12 @@ index 0000000..c7089fe
 +
 +async def _count_attempt(
 +    svc: Any, key: str, window_seconds: int, *, user_id: UUID, operation: str, action: str, session_id: UUID | None = None,
++    account_too: bool = False,
 +) -> bool:
 +    """Count an attempt before its code is looked at, so that parallel guesses cannot pass the limit.
 +
-+    False when the token or the session ``key`` has used its attempts up; the caller answers that.
++    False when the token or the session ``key`` has used its attempts up; the caller answers that. ``account_too`` counts
++    it for the account as well: only where the password was right, or a stolen access token could lock the owner out.
 +
 +    Raises:
 +        HTTPException: 429 MFA_LOCKED when the account has used up its own; 503 when nothing can be counted
@@ -1551,7 +1813,8 @@ index 0000000..c7089fe
 +        if counter is None:
 +            raise IdentityBackendUnavailable("mfa_attempt_counter", "NotConfigured")
 +        spent = await counter.incr(key, window_seconds) > MAX_TOKEN_ATTEMPTS
-+        locked = not spent and await counter.incr(_account_key(user_id), ACCOUNT_WINDOW_SECONDS) > MAX_ACCOUNT_ATTEMPTS
++        locked = (account_too and not spent
++                  and await counter.incr(_account_key(user_id), ACCOUNT_WINDOW_SECONDS) > MAX_ACCOUNT_ATTEMPTS)
 +    if spent:
 +        await _audit_failure("mfa_attempts_used_up", action=action, user_id=user_id, session_id=session_id)
 +    if locked:
@@ -1608,23 +1871,24 @@ index 0000000..c7089fe
 +    claim, user = await _account_of_token(
 +        svc, request_data.mfa_token, token_type=TokenType.MFA, operation="mfa_verify", action=_VERIFY)
 +    user_id = user.user_id
-+    if not await _count_attempt(
-+        svc, f"mfa_attempts:{claim.jti}", MFA_TOKEN_TTL_SECONDS, user_id=user_id, operation="mfa_verify", action=_VERIFY,
-+    ):
-+        raise _token_refused()
-+
-+    with identity_backend_or_503("mfa_verify", user_id=user_id):
-+        if request_data.code is not None:
-+            right = await mfa_service_of(svc).verify_code(user_id, request_data.code)
-+        else:
-+            right = await mfa_service_of(svc).consume_recovery_code(user_id, request_data.recovery_code or "")
-+    if not right:
-+        logger.warning("second_factor_refused", user_id=str(user_id))
-+        await _audit_failure("bad_code" if request_data.code is not None else "bad_recovery_code",
-+                             action=_VERIFY, user_id=user_id, wrong=True)
-+        raise wrong_code()
-+
 +    async with audited_sign_in(user_id, action=_VERIFY) as progress:
++        if not await _count_attempt(
++            svc, f"mfa_attempts:{claim.jti}", MFA_TOKEN_TTL_SECONDS, user_id=user_id, operation="mfa_verify",
++            action=_VERIFY, account_too=True,
++        ):
++            raise _token_refused()
++
++        with identity_backend_or_503("mfa_verify", user_id=user_id):
++            if request_data.code is not None:
++                right = await mfa_service_of(svc).verify_code(user_id, request_data.code)
++            else:
++                right = await mfa_service_of(svc).consume_recovery_code(user_id, request_data.recovery_code or "")
++        if not right:
++            logger.warning("second_factor_refused", user_id=str(user_id))
++            await _audit_failure("bad_code" if request_data.code is not None else "bad_recovery_code",
++                                 action=_VERIFY, user_id=user_id, wrong=True)
++            raise wrong_code()
++
 +        with identity_backend_or_503("mfa_verify", user_id=user_id):
 +            with identity_backend("mfa_attempt_counter"):
 +                await svc.failure_counter.clear(_account_key(user_id))
@@ -1709,6 +1973,11 @@ index 0000000..c7089fe
 +    raise _reauth_required()
 +
 +
++def _outage_row(who: _Enrolling, *, action: str) -> Any:
++    """With an enrollment token this is a step of a sign-in, so an outage in it leaves a row, as at ``/auth/mfa/verify``."""
++    return nullcontext() if who.claim is None else audited_sign_in(who.user.user_id, action=action)
++
++
 +def _already_enrolled() -> HTTPException:
 +    return HTTPException(
 +        status_code=status.HTTP_409_CONFLICT,
@@ -1735,13 +2004,14 @@ index 0000000..c7089fe
 +    svc, user = request.app.state.service, who.user
 +    if who.claim is None:
 +        await _require_fresh_proof(svc, who, x_reauth_token)
-+    try:
-+        with identity_backend_or_503("mfa_enroll", user_id=user.user_id):
-+            uri, secret = await mfa_service_of(svc).begin_enrollment(user.user_id, user.email)
-+    except MFAAlreadyEnrolled:
-+        raise _already_enrolled() from None
-+    except MFAAccountEnded:
-+        raise _account_unavailable() from None
++    async with _outage_row(who, action=_START):
++        try:
++            with identity_backend_or_503("mfa_enroll", user_id=user.user_id):
++                uri, secret = await mfa_service_of(svc).begin_enrollment(user.user_id, user.email)
++        except MFAAlreadyEnrolled:
++            raise _already_enrolled() from None
++        except MFAAccountEnded:
++            raise _account_unavailable() from None
 +    logger.info("mfa_enrollment_started", user_id=str(user.user_id))
 +    return MFAEnrollmentStartResponse(otpauth_uri=uri, secret=secret)
 +
@@ -1759,21 +2029,26 @@ index 0000000..c7089fe
 +    """Turn the second factor on with a first code, and get the recovery codes. An enrollment token also starts the
 +    session that the sign-in was waiting for.
 +
-+    An enrollment token, or a session, allows ``MAX_TOKEN_ATTEMPTS`` codes.
++    Every other session of the user ends: it was opened with the first factor alone, perhaps by somebody else. An
++    enrollment token, or a session, allows ``MAX_TOKEN_ATTEMPTS`` codes.
 +    """
 +    svc, user, claim = request.app.state.service, who.user, who.claim
 +    user_id = user.user_id
-+    if not await _count_attempt(
-+        svc, f"mfa_enroll_attempts:{claim.jti if claim else who.session_id}",
-+        MFA_ENROLL_TOKEN_TTL_SECONDS if claim else ACCOUNT_WINDOW_SECONDS, user_id=user_id, operation="mfa_enroll",
-+        action=_CONFIRM, session_id=who.session_id,
-+    ):
-+        raise _token_refused() if claim else _locked()
-+    try:
-+        with identity_backend_or_503("mfa_enroll", user_id=user_id):
-+            codes = await mfa_service_of(svc).confirm_enrollment(user_id, request_data.code)
-+    except MFAAlreadyEnrolled:
-+        raise _already_enrolled() from None
++    attempts_key = f"mfa_enroll_attempts:{claim.jti if claim else who.session_id}"
++    async with _outage_row(who, action=_CONFIRM):
++        try:
++            with identity_backend_or_503("mfa_enroll", user_id=user_id):
++                if await mfa_service_of(svc).has_confirmed_factor(user_id):
++                    raise MFAAlreadyEnrolled  # there is no code to guess, so nothing is counted
++            if not await _count_attempt(
++                svc, attempts_key, MFA_ENROLL_TOKEN_TTL_SECONDS if claim else ACCOUNT_WINDOW_SECONDS, user_id=user_id,
++                operation="mfa_enroll", action=_CONFIRM, session_id=who.session_id,
++            ):
++                raise _token_refused() if claim else _locked()
++            with identity_backend_or_503("mfa_enroll", user_id=user_id):
++                codes = await mfa_service_of(svc).confirm_enrollment(user_id, request_data.code)
++        except MFAAlreadyEnrolled:
++            raise _already_enrolled() from None
 +    if codes is None:
 +        await _audit_failure("bad_code", action=_CONFIRM, user_id=user_id, session_id=who.session_id, wrong=True)
 +        raise wrong_code()
@@ -1782,15 +2057,44 @@ index 0000000..c7089fe
 +    await audit_auth_event(AuditEventType.AUTH_MFA_ENROLLED, outcome=AuditOutcome.SUCCESS, action=_CONFIRM,
 +                           user_id=user_id, session_id=who.session_id)
 +    # From here on nothing may fail the answer: the factor is on, and nobody can show these codes again.
++    ended = await _end_other_sessions(svc, user_id, keep=who.session_id)
 +    tokens = None
-+    try:
-+        with identity_backend("mfa_attempt_counter"):
-+            await svc.failure_counter.clear(_account_key(user_id))
-+        if claim is not None:
++    if claim is None:
++        try:
++            await svc.failure_counter.clear(attempts_key)  # it names the session, and would outlive the account
++        except Exception as e:
++            logger.warning("mfa_attempts_not_cleared", user_id=str(user_id), error_type=type(e).__name__)
++    else:
++        try:
 +            tokens = await _session_after_enrollment(svc, request, user, claim)
++        except Exception as e:
++            logger.error("mfa_enrolled_without_session", user_id=str(user_id), error_type=type(e).__name__)
++    return MFAEnrollmentConfirmResponse(
++        recovery_codes=codes, other_sessions_ended=None if ended else False, **(tokens.model_dump() if tokens else {}))
++
++
++async def _end_other_sessions(svc: Any, user_id: UUID, *, keep: UUID | None) -> bool:
++    """End the user's sessions but ``keep``, the one that turned the factor on. False if one may be left. Never raises."""
++    failure, live = None, 0
++    try:
++        # Also those that ended just now, like SessionRevoker.revoke_all: their last access token may still be alive.
++        sessions = [session for session in await svc.session_manager.get_user_sessions(user_id, active_only=False)
++                    if session.session_id != keep]
++        live = sum(session.is_active for session in sessions)
++        # All at once, because the answer holds the recovery codes: a store that hangs is waited for only once.
++        results = await asyncio.gather(
++            *(svc.session_revoker.revoke_session(session.session_id, reason="mfa_enrolled") for session in sessions),
++            return_exceptions=True)
++        failure = next((result for result in results if isinstance(result, BaseException)), None)
 +    except Exception as e:
-+        logger.error("mfa_enrolled_without_session", user_id=str(user_id), error_type=type(e).__name__)
-+    return MFAEnrollmentConfirmResponse(recovery_codes=codes, **(tokens.model_dump() if tokens else {}))
++        failure = e
++    if failure is not None:
++        logger.error("mfa_enrolled_other_sessions_left", user_id=str(user_id), error_type=type(failure).__name__)
++    if live or failure is not None:
++        await audit_auth_event(
++            AuditEventType.AUTH_TOKEN_REVOKED, outcome=AuditOutcome.SUCCESS if failure is None else AuditOutcome.ERROR,
++            action=_CONFIRM, user_id=user_id, reason_code="mfa_enrolled", extra={"count": live})
++    return failure is None
 +
 +
 +async def _session_after_enrollment(svc: Any, request: Request, user: User, claim: StepUpClaim) -> TokenResponse | None:
@@ -1806,7 +2110,7 @@ index 0000000..c7089fe
 +            action=_CONFIRM, progress=progress, password_hash=user.password_hash,
 +        )
 diff --git a/services/user-service/src/oauth.py b/services/user-service/src/oauth.py
-index 5c8db44..d4ad7fb 100644
+index 5c8db44..748c3de 100644
 --- a/services/user-service/src/oauth.py
 +++ b/services/user-service/src/oauth.py
 @@ -48,14 +48,14 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -1830,7 +2134,7 @@ index 5c8db44..d4ad7fb 100644
      verify_id_token_async,
  )
  from .infrastructure.repository import EntityNotFoundError, ExternalIdentity
-+from .mfa import SignInResponse, step_up
++from .mfa import SignInResponse, audit_step, step_up, step_up_since
  
  logger = structlog.get_logger(__name__)
  
@@ -1863,7 +2167,21 @@ index 5c8db44..d4ad7fb 100644
  
      The code works once, whatever the answer. The account is read again: it can have ended since the callback.
      """
-@@ -645,16 +642,18 @@ async def google_oauth_exchange(request_data: OAuthExchangeRequest, request: Req
+@@ -637,24 +634,30 @@ async def google_oauth_exchange(request_data: OAuthExchangeRequest, request: Req
+         if not _sign_in_allowed(user, user_id):
+             await audit_login_refused("account_unavailable", action=_EXCHANGE, user_id=user_id)
+             raise _account_unavailable()
+-        return await _sign_in(
+-            svc, request, user, amr=tuple(payload["amr"]), operation="google_exchange", refused=_account_unavailable,
++        amr = tuple(payload["amr"])
++        answer = await _sign_in(
++            svc, request, user, amr=amr, operation="google_exchange", refused=_account_unavailable,
+             action=_EXCHANGE, progress=progress,
+         )
++        if not isinstance(answer, TokenResponse):
++            await audit_step(answer, AuditEventType.AUTH_OAUTH_LOGIN, action=_EXCHANGE, user_id=user_id, amr=amr)
++        return answer
+ 
  
  @oauth_router.post(
      "/auth/oauth/google/link",
@@ -1884,7 +2202,7 @@ index 5c8db44..d4ad7fb 100644
      """
      # Imported here: api_auth imports this module.
      from .api_auth import _constant_time_dummy_verify, _hash_of_password_now, _invalid_credentials
-@@ -715,15 +714,23 @@ async def google_oauth_link(request_data: OAuthLinkRequest, request: Request) ->
+@@ -715,15 +718,23 @@ async def google_oauth_link(request_data: OAuthLinkRequest, request: Request) ->
                  await audit_login_refused(reason, action=_LINK, user_id=user_id)
                  raise refused
              logger.info("google_oauth_account_linked", user_id=str(user_id))
@@ -1912,7 +2230,7 @@ index 5c8db44..d4ad7fb 100644
  
  
  async def _take_code(code_store: Any, code: str, *, flow: str, operation: str, action: str) -> dict[str, Any]:
-@@ -743,13 +750,19 @@ async def _take_code(code_store: Any, code: str, *, flow: str, operation: str, a
+@@ -743,13 +754,18 @@ async def _take_code(code_store: Any, code: str, *, flow: str, operation: str, a
  async def _sign_in(
      svc: Any, request: Request, user: Any, *, amr: tuple[str, ...], operation: str,
      refused: Callable[[], HTTPException], action: str, progress: SignInProgress, password_hash: str | None = None,
@@ -1925,17 +2243,24 @@ index 5c8db44..d4ad7fb 100644
  
      ``password_hash`` is given when a password was proven: a change of it since then refuses the sign-in as well.
 +    ``mfa`` says that a second factor was proven just now, also after a password. Without it the answer is the step to one
-+    when the account needs it (MVP-344), and nothing is started, counted or recorded.
++    when the account needs it (MVP-344); nothing is started or counted then, and the caller writes the row.
      """
      user_id = user.user_id
-+    if not mfa:
-+        proven = user if password_hash is None else user.model_copy(update={"password_hash": password_hash})
-+        if (step := await step_up(svc, proven, amr=amr, operation=operation)) is not None:
-+            return step
++    proven = user if password_hash is None else user.model_copy(update={"password_hash": password_hash})
++    if not mfa and (step := await step_up(svc, proven, amr=amr, operation=operation)) is not None:
++        return step
      with identity_backend_or_503(operation, user_id=user_id):
          session = await open_session(
              svc.session_manager, user,
-@@ -781,6 +794,7 @@ async def _sign_in(
+@@ -776,11 +792,15 @@ async def _sign_in(
+         if changed:
+             await audit_login_refused("account_unavailable", action=action, user_id=user_id)
+         raise
++    if not mfa and (step := await step_up_since(
++            svc, proven, session.session_id, amr=amr, operation=operation)) is not None:
++        return step
+ 
+     token_pair = await issue_token_pair(
          svc.jwt_service, svc.user_service, user,
          session_id=session.session_id,
          amr=amr,
@@ -1943,7 +2268,7 @@ index 5c8db44..d4ad7fb 100644
          not_after=svc.session_manager.ends_at(session),
      )
      try:
-@@ -788,9 +802,11 @@ async def _sign_in(
+@@ -788,9 +808,11 @@ async def _sign_in(
      except Exception:  # stat counter is best-effort
          pass
  
@@ -2024,7 +2349,7 @@ index e65dd0e..1e88834 100644
          now = self.now()
          self.reasons[request_id], self.local_stores[request_id] = reason, dict(local_stores)
 diff --git a/services/user-service/tests/identity_testkit.py b/services/user-service/tests/identity_testkit.py
-index 5ccbbd9..8d503eb 100644
+index 5ccbbd9..cceecda 100644
 --- a/services/user-service/tests/identity_testkit.py
 +++ b/services/user-service/tests/identity_testkit.py
 @@ -2,7 +2,8 @@
@@ -2045,7 +2370,7 @@ index 5ccbbd9..8d503eb 100644
  from fastapi import FastAPI
  from fixtures import (
      InMemoryAccountTokenRepository,
-@@ -20,6 +22,7 @@ from fixtures import (
+@@ -20,11 +22,13 @@ from fixtures import (
  )
  
  from solace_infrastructure.runtime import ServiceRuntimeSpec, create_service_app
@@ -2053,7 +2378,14 @@ index 5ccbbd9..8d503eb 100644
  from src.api_auth import auth_router
  from src.auth import (
      InMemoryFailureCounter,
-@@ -35,6 +38,10 @@ from src.domain.entities import User
+     InMemoryRefreshRotationStore,
+-    RedisRefreshRotationStore,  # noqa: F401 - for tests/realinfra, which take service names from here
++    RedisFailureCounter,  # noqa: F401 - for tests/realinfra, which take service names from here
++    RedisRefreshRotationStore,  # noqa: F401
+     RedisSessionManager,
+     SessionConfig,
+     SessionManager,
+@@ -35,6 +39,10 @@ from src.domain.entities import User
  from src.domain.service import UserService
  from src.domain.value_objects import AccountStatus, UserRole
  from src.infrastructure.jwt_service import InMemoryTokenBlacklist, JWTConfig, JWTService
@@ -2064,19 +2396,20 @@ index 5ccbbd9..8d503eb 100644
  from src.infrastructure.oauth_account_repository import (
      InMemoryOAuthAccountRepository,
      OAuthSubjectAlreadyLinked,  # noqa: F401 - for tests/realinfra, like the Postgres repositories below
-@@ -49,6 +56,11 @@ from src.infrastructure.postgres_repository import (  # noqa: F401
+@@ -49,6 +57,12 @@ from src.infrastructure.postgres_repository import (  # noqa: F401
      PostgresUserRepository,
  )
  from src.infrastructure.repository import EntityNotFoundError  # noqa: F401
 +from src.mfa import (
 +    MFAAlreadyEnrolled,  # noqa: F401 - for tests/realinfra
 +    MFAService,
++    TOTPVerifier,  # noqa: F401
 +    hash_recovery_code,
 +)
  from src.oauth import InMemoryOAuthStateStore, InMemoryOneTimeCodeStore, parse_allowed_origins
  
  SECRET = "test_secret_key_for_pytest_only_not_for_production_use_minimum_32_chars"  # noqa: S105 - synthetic
-@@ -100,6 +112,20 @@ def fake_codec(monkeypatch: Any) -> None:
+@@ -100,6 +114,20 @@ def fake_codec(monkeypatch: Any) -> None:
                          lambda: SimpleNamespace(search_hash=lambda value, *, purpose: "h" * 64))
  
  
@@ -2097,7 +2430,7 @@ index 5ccbbd9..8d503eb 100644
  def redis_sessions(client: Any) -> RedisSessionManager:
      return RedisSessionManager(client, SessionConfig(secret_key=SECRET))
  
-@@ -112,6 +138,7 @@ def build_identity_state(**overrides: Any) -> IdentityTestState:
+@@ -112,6 +140,7 @@ def build_identity_state(**overrides: Any) -> IdentityTestState:
      sessions = overrides.pop("session_manager", None) or SessionManager(SessionConfig(secret_key=SECRET))
      revoker = SessionRevoker(sessions, blacklist, access_token_ttl=timedelta(minutes=15))
      failure_counter = overrides.pop("failure_counter", None) or InMemoryFailureCounter()
@@ -2105,7 +2438,7 @@ index 5ccbbd9..8d503eb 100644
      state = IdentityTestState(
          stats={}, initialized=True, settings=None, token_blacklist=blacklist, password_service=passwords,
          jwt_service=JWTService(JWTConfig(secret_key=SECRET), blacklist=blacklist),
-@@ -119,7 +146,8 @@ def build_identity_state(**overrides: Any) -> IdentityTestState:
+@@ -119,7 +148,8 @@ def build_identity_state(**overrides: Any) -> IdentityTestState:
          account_token_repository=account_tokens,
          user_service=UserService(user_repository=users, preferences_repository=prefs,
                                   consent_repository=consents, password_service=passwords,
@@ -2115,7 +2448,7 @@ index 5ccbbd9..8d503eb 100644
          session_manager=sessions,
          session_revoker=revoker,
          rotation_store=InMemoryRefreshRotationStore(),
-@@ -127,6 +155,7 @@ def build_identity_state(**overrides: Any) -> IdentityTestState:
+@@ -127,6 +157,7 @@ def build_identity_state(**overrides: Any) -> IdentityTestState:
          oauth_settings=None, oauth_state_store=None, oauth_http_client_factory=None, oauth_id_token_verifier=None,
          oauth_jwks_cache=None, oauth_code_store=None, oauth_allowed_origins=None,
          oauth_account_repository=oauth_accounts,
@@ -2123,7 +2456,7 @@ index 5ccbbd9..8d503eb 100644
      )
      for name, value in overrides.items():
          setattr(state, name, value)
-@@ -161,6 +190,18 @@ async def seed_user(state: IdentityTestState, *, email: str = "alice@example.com
+@@ -161,6 +192,18 @@ async def seed_user(state: IdentityTestState, *, email: str = "alice@example.com
      return (await state.user_repository.save(user)).model_copy()
  
  
@@ -2191,7 +2524,7 @@ index d4f7232..e426a29 100644
      return state
  
 diff --git a/services/user-service/tests/test_mvp_217_auth_contract_doc.py b/services/user-service/tests/test_mvp_217_auth_contract_doc.py
-index d6f4481..ffebec4 100644
+index d6f4481..a0007b8 100644
 --- a/services/user-service/tests/test_mvp_217_auth_contract_doc.py
 +++ b/services/user-service/tests/test_mvp_217_auth_contract_doc.py
 @@ -45,7 +45,7 @@ def test_every_auth_route_has_a_section_that_names_its_success_status():
@@ -2203,24 +2536,25 @@ index d6f4481..ffebec4 100644
  def test_every_error_code_of_the_identity_routes_is_documented(module):
      codes = set(re.findall(r'"code": "([A-Z_]+)"', (SRC / module).read_text(encoding="utf-8")))
      assert codes
-@@ -58,6 +58,11 @@ def test_every_error_code_of_the_identity_routes_is_documented(module):
+@@ -58,6 +58,12 @@ def test_every_error_code_of_the_identity_routes_is_documented(module):
      ("/api/v1/auth/login", ["INVALID_CREDENTIALS", "IDENTITY_BACKEND_UNAVAILABLE", "resend-verification"]),
      ("/api/v1/auth/refresh", ["SESSION_EXPIRED", "INVALID_TOKEN", "INVALID_TOKEN_TYPE", "ACCOUNT_UNAVAILABLE",
                                "REFRESH_REUSED", "IDENTITY_BACKEND_UNAVAILABLE", "30 seconds", "30 days"]),
 +    ("/api/v1/auth/login", ["Second factor"]),
 +    ("/api/v1/auth/mfa/verify", ["MFA_INVALID", "MFA_TOKEN_INVALID", "MFA_LOCKED", "IDENTITY_BACKEND_UNAVAILABLE"]),
 +    ("/api/v1/auth/mfa/enroll/start", ["MFA_ALREADY_ENROLLED", "REAUTH_REQUIRED", "MFA_TOKEN_INVALID", "300 seconds"]),
-+    ("/api/v1/auth/mfa/enroll/confirm", ["MFA_INVALID", "MFA_ALREADY_ENROLLED", "MFA_LOCKED", "shown this once"]),
++    ("/api/v1/auth/mfa/enroll/confirm", ["MFA_INVALID", "MFA_ALREADY_ENROLLED", "MFA_LOCKED", "shown this once",
++                                           "other_sessions_ended"]),
 +    ("/api/v1/auth/reauth", ["MFA_CODE_REQUIRED", "MFA_INVALID", "MFA_NOT_ENROLLED"]),
      ("/api/v1/auth/verify-email", ["INVALID_VERIFICATION_TOKEN", "VERIFICATION_UNAVAILABLE"]),
      ("/api/v1/users/me/password", ["every device", "IDENTITY_BACKEND_UNAVAILABLE"]),
  ])
 diff --git a/services/user-service/tests/test_mvp_344_mfa_enrollment.py b/services/user-service/tests/test_mvp_344_mfa_enrollment.py
 new file mode 100644
-index 0000000..84fad47
+index 0000000..5abe7d0
 --- /dev/null
 +++ b/services/user-service/tests/test_mvp_344_mfa_enrollment.py
-@@ -0,0 +1,630 @@
+@@ -0,0 +1,833 @@
 +"""MVP-344: users enroll TOTP and get 10 one-time recovery codes; clinicians enroll with their enrollment token."""
 +from __future__ import annotations
 +
@@ -2232,6 +2566,7 @@ index 0000000..84fad47
 +from urllib.parse import parse_qs, unquote, urlsplit
 +from uuid import UUID, uuid4
 +
++import httpx
 +import pyotp
 +import pytest
 +from fastapi import FastAPI
@@ -2265,7 +2600,7 @@ index 0000000..84fad47
 +from src.config import UserServiceSettings
 +from src.domain.service import UserService
 +from src.domain.value_objects import AccountStatus, UserRole
-+from src.infrastructure.jwt_service import TokenType
++from src.infrastructure.jwt_service import IdentityBackendUnavailable, TokenType
 +from src.infrastructure.mfa_repository import PostgresMFARepository
 +from src.infrastructure.oauth_google import GoogleIdentity
 +from src.main import ServiceState
@@ -2276,6 +2611,7 @@ index 0000000..84fad47
 +START = "/api/v1/auth/mfa/enroll/start"
 +CONFIRM = "/api/v1/auth/mfa/enroll/confirm"
 +REAUTH = "/api/v1/auth/reauth"
++REFRESH = "/api/v1/auth/refresh"
 +ME = "/api/v1/users/me"
 +RECOVERY = "abcde-fghij"
 +GOOGLE = GoogleIdentity(provider_user_id="g-1", email="alice@example.com", email_verified=True, name="Alice")
@@ -2515,7 +2851,160 @@ index 0000000..84fad47
 +    assert sum(r.status_code == 200 for r in answers) == 1 and state.stats["logins"] == 1
 +
 +
++# --- The sessions from before the second factor ---
++
++
++async def _works(c, tokens) -> tuple[int, int]:
++    """What the access token and the refresh token of a sign-in still get: 400 (no reauth without a password) and 200."""
++    access = await c.post(REAUTH, headers=bearer(tokens["access_token"]), json={})
++    return access.status_code, (await c.post(REFRESH, json={"refresh_token": tokens["refresh_token"]})).status_code
++
++
++async def _confirm(c, headers):
++    secret = (await c.post(START, headers=headers)).json()["secret"]
++    return await c.post(CONFIRM, headers=headers, json={"code": _code(secret)})
++
++
++async def test_mvp_344_an_enrollment_ends_the_other_sessions_of_the_user_and_keeps_its_own(monkeypatch):
++    """They were opened with the password alone, perhaps by the one whom the second factor is to keep out."""
++    app, state = build_identity_app()
++    await seed_user(state)
++    await seed_user(state, email="bob@example.com")
++    async with client_for(app) as c:
++        others, bob = [await login(c) for _ in range(2)], await login(c, email="bob@example.com")
++        own = await login(c)
++        assert await _works(c, others[0]) == (400, 200)
++        spy = install_audit_spy(monkeypatch)
++        done = await _confirm(c, bearer(own["access_token"]))
++        rows = [x for x in spy.calls if x["event_type"] is E.AUTH_TOKEN_REVOKED]
++        assert done.status_code == 200 and set(done.json()) == {"recovery_codes"}
++        assert [await _works(c, tokens) for tokens in others] == [(401, 401)] * 2
++        assert await _works(c, own) == await _works(c, bob) == (400, 200)
++    assert [(x["outcome"], x["action"], x["actor_id"], x["details"]) for x in rows] == [
++        (O.SUCCESS, f"POST {CONFIRM}", claims(own["access_token"])["sub"], {"reason_code": "mfa_enrolled", "count": 2})]
++
++
++async def _staff_with_an_old_session(state):
++    """A clinician from before the rule: signed in with the password alone."""
++    user = await seed_user(state, role=UserRole.CLINICIAN)
++    session = await state.session_manager.create_session(user=user)
++    pair = state.jwt_service.generate_token_pair(user.user_id, user.email, "clinician", session_id=session.session_id)
++    return user, {"access_token": pair.access_token, "refresh_token": pair.refresh_token}
++
++
++async def test_mvp_344_an_enrollment_at_the_sign_in_ends_every_session_from_before_it():
++    app, state = build_identity_app()
++    _user, old = await _staff_with_an_old_session(state)
++    async with client_for(app) as c:
++        done = (await _confirm(c, bearer(await _enrollment_token(c)))).json()
++        assert await _works(c, old) == (401, 401)
++        assert await _works(c, done) == (400, 200) and "other_sessions_ended" not in done
++
++
++@pytest.mark.parametrize("broken", ["one", "list", "missing"])
++@pytest.mark.parametrize("staff", [False, True], ids=["session", "enrollment-token"])
++async def test_mvp_344_sessions_that_cannot_be_ended_cost_no_recovery_code_and_are_told(monkeypatch, broken, staff):
++    app, state = build_identity_app()
++    async with client_for(app) as c:
++        if staff:
++            _user, first = await _staff_with_an_old_session(state)
++            second, headers = None, bearer(await _enrollment_token(c))
++        else:
++            await seed_user(state)
++            first, second = await login(c), await login(c)
++            headers = bearer((await login(c))["access_token"])
++        spy = install_audit_spy(monkeypatch)
++        revoke, stuck = state.session_revoker.revoke_session, UUID(claims(first["access_token"])["sid"])
++
++        async def one_fails(session_id, *, reason):
++            if session_id == stuck:
++                raise IdentityBackendUnavailable("session_revocation", "ConnectionError")
++            await asyncio.sleep(0.05)  # the answer waits for the others too
++            await revoke(session_id, reason=reason)
++
++        if broken == "one":
++            monkeypatch.setattr(state.session_revoker, "revoke_session", one_fails)
++        elif broken == "list":
++            monkeypatch.setattr(state.session_manager, "get_user_sessions", _down)
++        else:
++            state.session_revoker = None
++        with capture_logs() as logs:
++            done = await _confirm(c, headers)
++    assert done.status_code == 200 and len(done.json()["recovery_codes"]) == 10
++    assert done.json()["other_sessions_ended"] is False and ("access_token" in done.json()) is staff
++    assert [(x["outcome"], x["details"]["reason_code"]) for x in spy.calls if x["event_type"] is E.AUTH_TOKEN_REVOKED] == [
++        (O.ERROR, "mfa_enrolled")]
++    assert [e["log_level"] for e in logs if e["event"] == "mfa_enrolled_other_sessions_left"] == ["error"]
++    if broken == "one" and second:  # one that fails does not save the others
++        assert not await state.session_manager.validate_session(UUID(claims(second["access_token"])["sid"]))
++
++
++@pytest.mark.parametrize("google", [False, True], ids=["password", "google"])
++@pytest.mark.parametrize("recheck_fails", [False, True])
++async def test_mvp_344_a_sign_in_that_overlaps_the_enrollment_gets_no_session(monkeypatch, google, recheck_fails):
++    """It was let through while there was no factor, and its session began after the others had ended."""
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    await state.oauth_account_repository.link(user.user_id, "google", GOOGLE.provider_user_id)
++    enable_google_oauth(state, identity=GOOGLE)
++    create = state.session_manager.create_session
++
++    async def enrolled_first(**kwargs):
++        await seed_totp(state, user)
++        if recheck_fails:
++            monkeypatch.setattr(state.mfa_repository, "get_factor", _down)
++        return await create(**kwargs)
++
++    monkeypatch.setattr(state.session_manager, "create_session", enrolled_first)
++    spy = install_audit_spy(monkeypatch)
++    async with client_for(app) as c:
++        r = await google_sign_in(c) if google else await c.post(LOGIN, json={"email": user.email, "password": PASSWORD})
++    if recheck_fails:
++        assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
++    else:
++        assert r.status_code == 200 and set(r.json()) == {"mfa_required", "mfa_token", "expires_in"}
++    assert await state.session_manager.get_user_sessions(user.user_id) == [] and state.stats.get("logins", 0) == 0
++    assert [x["details"]["reason_code"] for x in spy.calls] == ["session_unavailable" if recheck_fails else "mfa_required"]
++
++
 +# --- Guessing the confirming code ---
++
++
++async def test_mvp_344_no_count_of_an_enrollment_names_the_user_or_the_session_afterwards():
++    """It would outlive the account: the deletion test of the E2E finds every key that names the user or the session."""
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        tokens = await login(c)
++        auth, sid = bearer(tokens["access_token"]), claims(tokens["access_token"])["sid"]
++        secret = (await c.post(START, headers=auth)).json()["secret"]
++        await c.post(CONFIRM, headers=auth, json={"code": _wrong(secret)})
++        assert [key for key in state.failure_counter._entries if sid in key]
++        assert (await c.post(CONFIRM, headers=auth, json={"code": _code(secret)})).status_code == 200
++        assert _error(await c.post(CONFIRM, headers=auth, json={"code": _code(secret)})) == (409, "MFA_ALREADY_ENROLLED")
++        assert (await c.post(REAUTH, headers=auth, json={"code": _wrong(secret)})).status_code == 401
++        assert (await c.post(REAUTH, headers=auth, json={"code": _code(secret, 1)})).status_code == 200
++    assert not [key for key in state.failure_counter._entries if sid in key or str(user.user_id) in key]
++
++
++@pytest.mark.parametrize("enrolled", [True, False])
++async def test_mvp_344_an_access_token_cannot_use_up_the_attempts_of_the_account(enrolled):
++    """Whoever stole two of them, without the password, could lock the owner out of the sign-in or of the enrollment."""
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        stolen = [bearer((await login(c))["access_token"]) for _ in range(2)]
++        own = bearer((await login(c))["access_token"])
++        secret = await seed_totp(state, user) if enrolled else (await c.post(START, headers=own)).json()["secret"]
++        answers = {_error(await c.post(CONFIRM, headers=auth, json={"code": _wrong(secret)})) for auth in stolen for _ in range(5)}
++        assert answers == {(409, "MFA_ALREADY_ENROLLED") if enrolled else (401, "MFA_INVALID")}
++        assert f"mfa_fail:{user.user_id}" not in state.failure_counter._entries
++        if enrolled:
++            token = (await c.post(LOGIN, json={"email": user.email, "password": PASSWORD})).json()["mfa_token"]
++            r = await c.post(VERIFY, json={"mfa_token": token, "code": _code(secret)})
++        else:
++            r = await c.post(CONFIRM, headers=own, json={"code": _code(secret)})
++    assert r.status_code == 200, r.text
 +
 +
 +async def test_mvp_344_an_enrollment_token_allows_five_wrong_codes():
@@ -2580,6 +3069,19 @@ index 0000000..84fad47
 +        assert _error(await c.post(START, headers=auth)) == (401, "ACCOUNT_UNAVAILABLE")
 +
 +
++@pytest.mark.parametrize("path", [START, CONFIRM])
++async def test_mvp_344_a_suspended_account_cannot_enroll_with_an_access_token(path):
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        auth = bearer((await login(c))["access_token"])
++        secret = (await c.post(START, headers=auth)).json()["secret"]
++        before = await state.mfa_repository.get_factor(user.user_id)
++        await state.user_repository.overwrite(user.model_copy(update={"status": AccountStatus.SUSPENDED}))
++        assert _error(await c.post(path, headers=auth, json={"code": _code(secret)})) == (401, "ACCOUNT_UNAVAILABLE")
++    assert before.confirmed_at is None and await state.mfa_repository.get_factor(user.user_id) == before
++
++
 +async def test_mvp_344_an_access_token_without_a_session_cannot_enroll():
 +    app, state = build_identity_app()
 +    user = await seed_user(state)
@@ -2640,11 +3142,32 @@ index 0000000..84fad47
 +    assert own == [(E.AUTH_MFA_FAILED, O.FAILURE, {"reason_code": "bad_code", "sid": sid}),
 +                   (E.AUTH_MFA_ENROLLED, O.SUCCESS, {"sid": sid})]
 +    signed_in = {"sid": claims(done["access_token"])["sid"], "amr": "pwd,otp", "mfa": True}
++    asked = {"reason_code": "mfa_enrollment_required", "amr": "pwd"}
 +    assert [(x["event_type"], x["action"], x["actor_id"], x["details"]) for x in spy.calls] == [
++        (E.AUTH_LOGIN_FAILED, f"POST {LOGIN}", str(clinician.user_id), asked),
 +        (E.AUTH_MFA_ENROLLED, f"POST {CONFIRM}", str(clinician.user_id), {}),
 +        (E.AUTH_LOGIN_SUCCEEDED, f"POST {CONFIRM}", str(clinician.user_id), signed_in)]
 +    private = (secret, other, *codes, *done["recovery_codes"], "otpauth", "@example.com", _code(other))
 +    assert logs and not [text for text in private if text in repr(logs) + repr(spy.calls)]
++
++
++@pytest.mark.parametrize("path, what", [
++    *((START, what) for what in ("upsert_pending_factor", "get_by_id", "is_blacklisted")),
++    *((CONFIRM, what) for what in ("get_factor", "confirm_factor", "incr", "get_by_id", "is_blacklisted"))])
++async def test_mvp_344_an_outage_between_the_sign_in_and_the_enrollment_leaves_a_row(monkeypatch, path, what):
++    app, state = build_identity_app()
++    user = await seed_user(state, role=UserRole.CLINICIAN)
++    async with client_for(app) as c:
++        enroll = bearer(await _enrollment_token(c))
++        secret = (await c.post(START, headers=enroll)).json()["secret"]
++        spy = install_audit_spy(monkeypatch)
++        store = {"incr": state.failure_counter, "get_by_id": state.user_repository,
++                 "is_blacklisted": state.token_blacklist}.get(what, state.mfa_repository)
++        monkeypatch.setattr(store, what, _down)
++        r = await c.post(path, headers=enroll, json={"code": _code(secret)})
++    assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
++    assert [(x["event_type"], x["outcome"], x["action"], x["actor_id"], x["details"]) for x in spy.calls] == [
++        (E.AUTH_LOGIN_FAILED, O.ERROR, f"POST {path}", str(user.user_id), {"reason_code": "session_unavailable"})]
 +
 +
 +# --- Confirming it again (hand-off 897) ---
@@ -2715,6 +3238,16 @@ index 0000000..84fad47
 +        assert answers == [(401, "MFA_INVALID")] * 2 + [(401, "SESSION_REVOKED")]
 +        assert (await c.post(REAUTH, headers=auth, json={"code": _code(secret)})).status_code == 401
 +    assert [x["details"]["reason_code"] for x in spy.calls] == ["reauth_failed"] * 5 + ["stepup_failures"]
++
++
++async def test_mvp_344_a_right_code_at_reauth_starts_the_count_of_the_session_again():
++    app, state = build_identity_app()
++    async with client_for(app) as c:
++        auth, secret = await _signed_in(c, state)
++        for good in (RECOVERY, _code(secret, 1)):
++            for _ in range(4):
++                assert _error(await c.post(REAUTH, headers=auth, json={"code": _wrong(secret)})) == (401, "MFA_INVALID")
++            assert (await c.post(REAUTH, headers=auth, json={"code": good})).status_code == 200
 +
 +
 +async def test_mvp_344_a_reauth_that_cannot_look_the_factor_up_is_an_outage(monkeypatch):
@@ -2822,13 +3355,17 @@ index 0000000..84fad47
 +
 +
 +class _AuthSite:
-+    """The auth site of an E2E stack, answered by the identity app in this process."""
++    """The auth site of an E2E stack, answered by the identity app in this process. Its edge refuses the first request to
++    each route, for a minute."""
 +
 +    def __init__(self, client: TestClient) -> None:
-+        self._client = client
++        self._client, self._seen = client, set()
 +
 +    def _edge_sync(self, method, path, *, site, json=None, token=None, headers=None):
 +        assert site == "auth"
++        if path not in self._seen:
++            self._seen.add(path)
++            return httpx.Response(429, headers={"Retry-After": "60"})
 +        return self._client.request(method, path, json=json, headers={**(headers or {}), **(bearer(token) if token else {})})
 +
 +    async def edge(self, method, path, **request):
@@ -2853,10 +3390,10 @@ index 0000000..84fad47
 +    assert await e2e.reauth(site, person)
 diff --git a/services/user-service/tests/test_mvp_344_mfa_login_step_up.py b/services/user-service/tests/test_mvp_344_mfa_login_step_up.py
 new file mode 100644
-index 0000000..91a45f2
+index 0000000..a521d25
 --- /dev/null
 +++ b/services/user-service/tests/test_mvp_344_mfa_login_step_up.py
-@@ -0,0 +1,605 @@
+@@ -0,0 +1,690 @@
 +"""MVP-344: TOTP step-up at login; clinicians and admins cannot obtain tokens without a second factor."""
 +from __future__ import annotations
 +
@@ -2906,12 +3443,14 @@ index 0000000..91a45f2
 +)
 +from src.infrastructure.mfa_repository import InMemoryMFARepository
 +from src.infrastructure.oauth_google import GoogleIdentity
++from src.infrastructure.password_service import PasswordConfig, PasswordService
 +from src.main import ServiceState
 +from src.mfa import MFAService, TOTPVerifier, hash_recovery_code
 +
 +LOGIN = "/api/v1/auth/login"
 +VERIFY = "/api/v1/auth/mfa/verify"
 +LINK = "/api/v1/auth/oauth/google/link"
++EXCHANGE = "/api/v1/auth/oauth/google/exchange"
 +RECOVERY = "abcde-fghij"
 +GOOGLE = GoogleIdentity(provider_user_id="g-1", email="alice@example.com", email_verified=True, name="Alice")
 +
@@ -3187,6 +3726,37 @@ index 0000000..91a45f2
 +    assert state.session_manager.get_statistics()["total_sessions"] == 0
 +
 +
++async def _changes_hash_on_the_way(state, monkeypatch, user) -> None:
++    """The next right password is checked, and meanwhile a parallel login stores another hash of the same password."""
++    verify = state.password_service.verify_password_async
++
++    async def migrated_meanwhile(password, stored):
++        result = await verify(password, stored)
++        monkeypatch.setattr(state.password_service, "verify_password_async", verify)
++        now = await state.user_repository.get_by_id(user.user_id)
++        await state.user_repository.overwrite(now.model_copy(
++            update={"password_hash": state.password_service.hash_password(PASSWORD)}))
++        return result
++
++    monkeypatch.setattr(state.password_service, "verify_password_async", migrated_meanwhile)
++
++
++@pytest.mark.parametrize("how", ["own-login", "parallel-login"])
++async def test_mvp_344_the_token_names_the_hash_that_the_login_leaves_behind(monkeypatch, how):
++    """A login can migrate the hash. Named with the one from before, its token would always be refused."""
++    app, state, user, secret = await _enrolled()
++    if how == "own-login":
++        old = PasswordService(PasswordConfig(argon2_time_cost=2, argon2_memory_cost=8192)).hash_password(PASSWORD)
++        await state.user_repository.overwrite(user.model_copy(update={"password_hash": old}))
++    else:
++        old = user.password_hash
++        await _changes_hash_on_the_way(state, monkeypatch, user)
++    async with client_for(app) as c:
++        token = (await _challenge(c))["mfa_token"]
++        assert (await state.user_repository.get_by_id(user.user_id)).password_hash != old
++        assert (await _verify(c, token, pyotp.TOTP(secret).now())).status_code == 200
++
++
 +# --- The token of the step ---
 +
 +
@@ -3330,7 +3900,38 @@ index 0000000..91a45f2
 +    assert claims(done.json()["access_token"])["amr"] == ["google", "otp"]
 +
 +
++async def test_mvp_344_a_link_whose_password_got_a_new_hash_meanwhile_can_be_completed(monkeypatch):
++    app, state, user, secret = await _enrolled()
++    enable_google_oauth(state, identity=GOOGLE)
++    async with client_for(app) as c:
++        query = parse_qs(urlparse((await google_round_trip(c)).headers["location"]).query)
++        await _changes_hash_on_the_way(state, monkeypatch, user)
++        r = await c.post(LINK, json={"link_code": query["link_code"][0], "password": PASSWORD})
++        assert (await state.user_repository.get_by_id(user.user_id)).password_hash != user.password_hash
++        assert (await _verify(c, r.json()["mfa_token"], pyotp.TOTP(secret).now())).status_code == 200
++
++
 +# --- What is recorded ---
++
++
++@pytest.mark.parametrize("google", [False, True], ids=["password", "google"])
++@pytest.mark.parametrize("enrolled", [False, True])
++async def test_mvp_344_a_sign_in_that_stops_at_the_second_factor_leaves_a_row(monkeypatch, google, enrolled):
++    """Whoever sees the step knows that the password was right, so the trail has to know it too."""
++    app, state = build_identity_app()
++    user = await seed_user(state, role=UserRole.CLINICIAN)
++    if enrolled:
++        await seed_totp(state, user)
++    await state.oauth_account_repository.link(user.user_id, "google", GOOGLE.provider_user_id)
++    enable_google_oauth(state, identity=GOOGLE)
++    spy = install_audit_spy(monkeypatch)
++    async with client_for(app) as c:
++        assert (await google_sign_in(c) if google else await c.post(
++            LOGIN, json={"email": user.email, "password": PASSWORD})).status_code == 200
++    event, path, amr = (E.AUTH_OAUTH_LOGIN, EXCHANGE, "google") if google else (E.AUTH_LOGIN_FAILED, LOGIN, "pwd")
++    assert [(x["event_type"], x["outcome"], x["action"], x["actor_id"], x["details"]) for x in spy.calls] == [
++        (event, O.PARTIAL, f"POST {path}", str(user.user_id),
++         {"reason_code": "mfa_required" if enrolled else "mfa_enrollment_required", "amr": amr})]
 +
 +
 +async def test_mvp_344_the_audit_trail_names_the_challenge_only_when_it_is_answered(monkeypatch):
@@ -3338,7 +3939,9 @@ index 0000000..91a45f2
 +    app, _state, user, secret = await _enrolled()
 +    async with client_for(app) as c:
 +        token = (await _challenge(c))["mfa_token"]
-+        assert spy.calls == []  # neither a login that succeeded nor one that failed
++        [asked] = spy.calls  # a right password, and nobody is signed in yet
++        assert (asked["outcome"], asked["details"]["reason_code"]) == (O.PARTIAL, "mfa_required")
++        spy.calls.clear()
 +        await _verify(c, token, _wrong(secret))
 +        await c.post(VERIFY, json={"mfa_token": token, "recovery_code": "zzzzz-zzzzz"})
 +        r = await _verify(c, token, pyotp.TOTP(secret).now())
@@ -3361,6 +3964,7 @@ index 0000000..91a45f2
 +    enable_google_oauth(state, identity=GOOGLE)
 +    async with client_for(app) as c:
 +        token = (await google_sign_in(c)).json()["mfa_token"]
++        spy.calls.clear()
 +        assert (await c.post(VERIFY, json={"mfa_token": token, "recovery_code": RECOVERY})).status_code == 200
 +        [row] = spy.calls
 +        assert row["event_type"] is E.AUTH_OAUTH_LOGIN and row["details"]["reason_code"] == "recovery_code"
@@ -3373,15 +3977,33 @@ index 0000000..91a45f2
 +
 +
 +async def test_mvp_344_an_outage_after_the_right_code_leaves_a_row(monkeypatch):
-+    spy = install_audit_spy(monkeypatch)
 +    app, state, _user, secret = await _enrolled()
 +    async with client_for(app) as c:
 +        token = (await _challenge(c))["mfa_token"]
++        spy = install_audit_spy(monkeypatch)
 +        monkeypatch.setattr(state.session_manager, "create_session", _down)
 +        r = await _verify(c, token, pyotp.TOTP(secret).now())
 +    assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
 +    assert [(x["event_type"], x["outcome"], x["details"]["reason_code"]) for x in spy.calls] == [
 +        (E.AUTH_LOGIN_FAILED, O.ERROR, "session_unavailable")]
++
++
++@pytest.mark.parametrize("what", ["get_factor", "secret", "advance_last_used_step", "incr", "get_by_id", "is_blacklisted"])
++async def test_mvp_344_an_outage_while_the_code_is_checked_leaves_a_row(monkeypatch, what):
++    app, state, user, secret = await _enrolled()
++    async with client_for(app) as c:
++        token = (await _challenge(c))["mfa_token"]
++        spy = install_audit_spy(monkeypatch)
++        if what == "secret":
++            state.mfa_repository._factors[user.user_id].secret_ciphertext = "enc:v1:another"
++        else:
++            store = {"incr": state.failure_counter, "get_by_id": state.user_repository,
++                     "is_blacklisted": state.token_blacklist}.get(what, state.mfa_repository)
++            monkeypatch.setattr(store, what, _down)
++        r = await _verify(c, token, pyotp.TOTP(secret).now())
++    assert _error(r) == (503, "IDENTITY_BACKEND_UNAVAILABLE")
++    assert [(x["event_type"], x["outcome"], x["action"], x["actor_id"], x["details"]) for x in spy.calls] == [
++        (E.AUTH_LOGIN_FAILED, O.ERROR, f"POST {VERIFY}", str(user.user_id), {"reason_code": "session_unavailable"})]
 +
 +
 +async def test_mvp_344_an_outage_of_the_factor_store_at_login_leaves_a_row(monkeypatch):
@@ -3511,9 +4133,18 @@ index 9715409..d6842d1 100644
      try:
          await login(LoginRequest(email=EMAIL, password=PASSWORD), request, password_service=env.passwords,
 diff --git a/src/solace_testing/e2e.py b/src/solace_testing/e2e.py
-index 7a6ac62..ef0c6d1 100644
+index 7a6ac62..ce302a3 100644
 --- a/src/solace_testing/e2e.py
 +++ b/src/solace_testing/e2e.py
+@@ -40,7 +40,7 @@ import subprocess
+ import sys
+ import tempfile
+ import time
+-from collections.abc import Collection, Iterable, Mapping, Sequence
++from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+ from dataclasses import dataclass, field, replace
+ from http.cookies import SimpleCookie
+ from pathlib import Path
 @@ -49,6 +49,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
  from uuid import UUID, uuid4
  
@@ -3557,31 +4188,65 @@ index 7a6ac62..ef0c6d1 100644
  
  
  # ---------------------------------------------------------------------------------------------------------------
-@@ -991,23 +1013,51 @@ def token_session_id(access_token: str) -> UUID | None:
+@@ -991,23 +1013,78 @@ def token_session_id(access_token: str) -> UUID | None:
      return _token_id(access_token, "sid")
  
  
 -def _login_tokens(stack: Stack, email: str, password: str) -> dict[str, str]:
 -    """Log in through the auth site and return the access and the refresh token.
-+def _login_step(stack: Stack, path: str, what: str, body: dict[str, str] | None, **request: Any) -> httpx.Response:
-+    """POST one step of a login to the auth site and return the 200.
++def _is_limited(response: httpx.Response, attempt: int) -> bool:
++    """Wait a 429 out as its Retry-After says, at most LOGIN_ATTEMPTS - 1 times; True when the step may be sent again.
  
-     Behind the edge every client of a stack has the same address, so one login bucket (the limit
-     of the test overlay). A 429 is waited out as its Retry-After says, at most LOGIN_ATTEMPTS - 1 times; any
-     other answer than 200 fails at once.
+-    Behind the edge every client of a stack has the same address, so one login bucket (the limit
+-    of the test overlay). A 429 is waited out as its Retry-After says, at most LOGIN_ATTEMPTS - 1 times; any
+-    other answer than 200 fails at once.
++    Behind the edge every client of a stack has the same address, so one bucket for each kind of step (the limit of the
++    test overlay).
++    """
++    if response.status_code != 429 or attempt == LOGIN_ATTEMPTS:
++        return False
++    retry_after = response.headers.get("Retry-After", "")
++    pause = min(max(float(retry_after), 1.0), 60.0) if retry_after.isdecimal() else LOGIN_PAUSE_S
++    _log.info("e2e_login_rate_limited", pause_s=pause, attempt=attempt)
++    time.sleep(pause)
++    return True
++
++
++def _secrets(body: dict[str, str]) -> dict[str, str]:
++    return {name: _Secret(value) for name, value in body.items()}
++
++
++def _login_step(stack: Stack, path: str, what: str, body: Callable[[], dict[str, str]] | None = None,
++                **request: Any) -> httpx.Response:
++    """POST one step of a login to the auth site and return the 200. A 429 is waited out; any other answer fails at once.
++
++    ``body`` is made again for each attempt: after a long wait a code of before it does not work any more.
      """
-+    body = body if body is None else {name: _Secret(value) for name, value in body.items()}
      for attempt in range(1, LOGIN_ATTEMPTS + 1):
 -        response = stack._edge_sync("POST", "/api/v1/auth/login", site="auth", json={"email": email, "password": password})
-+        response = stack._edge_sync("POST", f"/api/v1/auth/{path}", site="auth", json=body, **request)
-         if response.status_code != 429 or attempt == LOGIN_ATTEMPTS:
+-        if response.status_code != 429 or attempt == LOGIN_ATTEMPTS:
++        response = stack._edge_sync("POST", f"/api/v1/auth/{path}", site="auth", json=_secrets(body()) if body else None, **request)
++        if not _is_limited(response, attempt):
              break
-         retry_after = response.headers.get("Retry-After", "")
-         pause = min(max(float(retry_after), 1.0), 60.0) if retry_after.isdecimal() else LOGIN_PAUSE_S
-         _log.info("e2e_login_rate_limited", pause_s=pause, attempt=attempt)
-         time.sleep(pause)
+-        retry_after = response.headers.get("Retry-After", "")
+-        pause = min(max(float(retry_after), 1.0), 60.0) if retry_after.isdecimal() else LOGIN_PAUSE_S
+-        _log.info("e2e_login_rate_limited", pause_s=pause, attempt=attempt)
+-        time.sleep(pause)
 -    _expect(response, (200,), "login")
 -    return token_pair(response)
++    _expect(response, (200,), what)
++    return response
++
++
++async def _signed_in_step(stack: Stack, user: TestUser, path: str, what: str, body: Callable[[], dict[str, str]] | None = None,
++                          **request: Any) -> httpx.Response:
++    """The same as :func:`_login_step` for a step in the user's session."""
++    for attempt in range(1, LOGIN_ATTEMPTS + 1):
++        # in a thread: a body with a code can wait for the code
++        sent = {"json": _secrets(await asyncio.to_thread(body))} if body else {}
++        response = await stack.edge("POST", f"/api/v1/auth/{path}", site="auth", token=user.access_token, **sent, **request)
++        if not await asyncio.to_thread(_is_limited, response, attempt):
++            break
 +    _expect(response, (200,), what)
 +    return response
 +
@@ -3589,7 +4254,7 @@ index 7a6ac62..ef0c6d1 100644
 +def _login_tokens(stack: Stack, email: str, password: str, authenticator: Authenticator | None = None) -> dict[str, str]:
 +    """Log in through the auth site and return the access and the refresh token. An account with a second factor gives a
 +    code of its ``authenticator``; it is an error when the login does not ask for one, or asks a user who has none."""
-+    response = _login_step(stack, "login", "login", {"email": email, "password": password})
++    response = _login_step(stack, "login", "login", lambda: {"email": email, "password": password})
 +    asked = "mfa_required" in response.json()
 +    if authenticator is None:
 +        if asked:
@@ -3597,24 +4262,25 @@ index 7a6ac62..ef0c6d1 100644
 +        return token_pair(response)
 +    if not asked:
 +        raise AssertionError("login: the account has a second factor and was not asked for the second factor")
-+    return token_pair(_login_step(stack, "mfa/verify", "second factor", {
-+        "mfa_token": response.json()["mfa_token"], "code": authenticator.code()}))
++    mfa_token = response.json()["mfa_token"]
++    return token_pair(_login_step(stack, "mfa/verify", "second factor", lambda: {
++        "mfa_token": mfa_token, "code": authenticator.code()}))
 +
 +
 +def _login_and_enroll(stack: Stack, email: str, password: str) -> tuple[Authenticator, dict[str, str]]:
 +    """The first login of a clinician or an admin: it gives no token before the second factor is set up (WS-08.16)."""
-+    response = _login_step(stack, "login", "login", {"email": email, "password": password})
++    response = _login_step(stack, "login", "login", lambda: {"email": email, "password": password})
 +    if "enrollment_token" not in response.json():
 +        raise AssertionError("login: a clinician or admin was not asked to set up a second factor")
 +    token = _Secret(response.json()["enrollment_token"])
-+    start = _login_step(stack, "mfa/enroll/start", "enroll start", None, token=token)
++    start = _login_step(stack, "mfa/enroll/start", "enroll start", token=token)
 +    authenticator = Authenticator(start.json()["secret"])
-+    confirm = _login_step(stack, "mfa/enroll/confirm", "enroll confirm", {"code": authenticator.code()}, token=token)
++    confirm = _login_step(stack, "mfa/enroll/confirm", "enroll confirm", lambda: {"code": authenticator.code()}, token=token)
 +    return authenticator, token_pair(confirm)
  
  
  def token_pair(response: httpx.Response) -> dict[str, str]:
-@@ -1023,7 +1073,22 @@ def _login(stack: Stack, email: str, password: str) -> str:
+@@ -1023,7 +1100,18 @@ def _login(stack: Stack, email: str, password: str) -> str:
  
  async def sign_in(stack: Stack, user: TestUser) -> dict[str, str]:
      """A new sign-in of the user with their password: ``access_token`` and ``refresh_token``. The caller names the hop."""
@@ -3624,21 +4290,17 @@ index 7a6ac62..ef0c6d1 100644
 +
 +async def enroll_second_factor(stack: Stack, user: TestUser) -> TestUser:
 +    """Give a user who has none a second factor, and return the user with its authenticator: from now on it is asked for at
-+    every login and reauth. The session goes on. The caller names the hop."""
++    every login and reauth. This session goes on, and every other one of the user ends. The caller names the hop."""
 +    # a session older than 5 minutes needs the proof, a younger one may send it
 +    proof = await reauth(stack, user, "sensitive")
-+    response = await stack.edge("POST", "/api/v1/auth/mfa/enroll/start", site="auth", token=user.access_token,
-+                                headers={"X-Reauth-Token": proof})
-+    _expect(response, (200,), "enroll start")
-+    enrolled = replace(user, authenticator=Authenticator(response.json()["secret"]))
-+    response = await stack.edge("POST", "/api/v1/auth/mfa/enroll/confirm", site="auth", token=user.access_token,
-+                                json={"code": enrolled.authenticator.code()})
-+    _expect(response, (200,), "enroll confirm")
-+    return enrolled
++    start = await _signed_in_step(stack, user, "mfa/enroll/start", "enroll start", headers={"X-Reauth-Token": proof})
++    authenticator = Authenticator(start.json()["secret"])
++    await _signed_in_step(stack, user, "mfa/enroll/confirm", "enroll confirm", lambda: {"code": authenticator.code()})
++    return replace(user, authenticator=authenticator)
  
  
  async def refresh_tokens(stack: Stack, refresh_token: str) -> dict[str, str]:
-@@ -1091,7 +1156,8 @@ async def make_user(stack: Stack, role: str = "user", verified: bool = True, *,
+@@ -1091,7 +1179,8 @@ async def make_user(stack: Stack, role: str = "user", verified: bool = True, *,
  def provision_clinician(stack: Stack, email: str, phone: str, on_call: bool = True, backup: bool = False, *,
                          role: str = "CLINICIAN", assign: UUID | None = None) -> TestUser:
      """Provision a privileged account with the IF-08 CLI in the user-service container, set its password through
@@ -3648,7 +4310,7 @@ index 7a6ac62..ef0c6d1 100644
      if role not in ("CLINICIAN", "ADMIN"):
          raise ValueError(f"role must be CLINICIAN or ADMIN, not {role!r}")
      # exec skips the image's entry script, which loads the secrets from their files (IF-22)
-@@ -1114,8 +1180,9 @@ def provision_clinician(stack: Stack, email: str, phone: str, on_call: bool = Tr
+@@ -1114,8 +1203,9 @@ def provision_clinician(stack: Stack, email: str, phone: str, on_call: bool = Tr
      password = new_password()
      _expect(stack._edge_sync("POST", "/api/v1/users/account-setup", site="auth",
                               json={"token": token, "new_password": password}), (200, 204), "account-setup")
@@ -3660,22 +4322,23 @@ index 7a6ac62..ef0c6d1 100644
  
  
  # ---------------------------------------------------------------------------------------------------------------
-@@ -1410,9 +1477,12 @@ SEED_EPISODE_TIMEOUT_S = 90.0
+@@ -1410,10 +1500,11 @@ SEED_EPISODE_TIMEOUT_S = 90.0
  
  
  async def reauth(stack: Stack, user: TestUser, purpose: str = "account_delete") -> str:
 -    """The one-use token that proves the user's password for ``purpose`` (WS-08.8). The caller names the hop."""
+-    response = await stack.edge("POST", "/api/v1/auth/reauth", site="auth", token=user.access_token,
+-                                json={"password": user.password, "purpose": purpose})
+-    _expect(response, (200,), "reauth")
 +    """The one-use token for ``purpose``, for the user's password, or for a code when they have a second factor (WS-08.8,
 +    WS-08.17). The caller names the hop."""
-+    proof = ({"password": user.password} if user.authenticator is None
-+             else {"code": await asyncio.to_thread(user.authenticator.code)})
-     response = await stack.edge("POST", "/api/v1/auth/reauth", site="auth", token=user.access_token,
--                                json={"password": user.password, "purpose": purpose})
-+                                json={**proof, "purpose": purpose})
-     _expect(response, (200,), "reauth")
++    app = user.authenticator
++    response = await _signed_in_step(stack, user, "reauth", "reauth", lambda: {
++        **({"password": user.password} if app is None else {"code": app.code()}), "purpose": purpose})
      return _Secret(response.json()["reauth_token"])
  
-@@ -1781,6 +1851,7 @@ __all__ = [
+ 
+@@ -1781,6 +1872,7 @@ __all__ = [
      "OVERLAY_SERVICES",
      "OVERLAY_USER_ENV_KEYS",
      "SERVICE_PORTS",
@@ -3683,7 +4346,7 @@ index 7a6ac62..ef0c6d1 100644
      "ComposeError",
      "Faults",
      "GoogleReturn",
-@@ -1797,6 +1868,7 @@ __all__ = [
+@@ -1797,6 +1889,7 @@ __all__ = [
      "crisis_pseudonym",
      "delete_account",
      "erasure_status",
@@ -3814,10 +4477,10 @@ index 0ceefb1..942e10b 100644
          await api_auth.login(
 diff --git a/tests/realinfra/identity-auth-mfa/test_mvp_344_mfa_repository_real_pg.py b/tests/realinfra/identity-auth-mfa/test_mvp_344_mfa_repository_real_pg.py
 new file mode 100644
-index 0000000..1ca185c
+index 0000000..b4da082
 --- /dev/null
 +++ b/tests/realinfra/identity-auth-mfa/test_mvp_344_mfa_repository_real_pg.py
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,301 @@
 +"""tests/realinfra/identity-auth-mfa/test_mvp_344_mfa_repository_real_pg.py
 +MVP-344 on the migrated schema as solace_app: secrets are ciphertext at rest, rows are per-user under RLS,
 +context-less lookups still work and step advancement is atomic."""
@@ -3831,24 +4494,34 @@ index 0000000..1ca185c
 +import pyotp
 +import pytest
 +import pytest_asyncio
++import redis.asyncio as aioredis
 +from identity_testkit import (
 +    PASSWORD,
++    SECRET,
 +    MFAAlreadyEnrolled,
 +    MFAService,
 +    PostgresErasureRequestRepository,
 +    PostgresMFARepository,
 +    PostgresUserPreferencesRepository,
 +    PostgresUserRepository,
++    RedisFailureCounter,
++    RedisRefreshRotationStore,
++    TOTPVerifier,
 +    UserRole,
++    bearer,
 +    build_identity_app,
 +    claims,
 +    client_for,
 +    hash_recovery_code,
++    login,
++    redis_sessions,
 +    seed_user,
 +)
 +
 +from solace_common.request_context import acting_as_user, get_current_user_id
 +from solace_infrastructure.database.connection_manager import ConnectionPoolManager
++from solace_security.auth import AuthSettings, JWTManager
++from solace_security.middleware import build_token_blacklist
 +from solace_security.phi_codec import get_phi_codec, reset_phi_codec
 +
 +pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
@@ -4032,27 +4705,36 @@ index 0000000..1ca185c
 +
 +
 +async def test_mvp_344_the_deletion_waits_for_a_confirm_in_flight_and_erases_its_codes(su, insert_minimal_user):
-+    """The codes are stored after the factor: a delete that did not wait would not see them, and they would stay."""
-+    user_id = await insert_minimal_user(su)
-+    assert await PostgresMFARepository().upsert_pending_factor(user_id, "enc:v1:k1:x", "k1")
-+    async with su.transaction():
-+        await su.execute("SELECT 1 FROM users WHERE id = $1 FOR SHARE", user_id)  # as confirm_factor does first
-+        deletion = asyncio.create_task(_finalize(user_id, {}))
-+        assert await _is_waiting(deletion)
-+        await su.execute("INSERT INTO mfa_recovery_codes (id, user_id, code_hash) VALUES ($1, $2, repeat('a', 64))", uuid4(), user_id)
-+    assert await asyncio.wait_for(deletion, 10) and await _rows(su, user_id) == (0, 0)
++    """The codes are stored after the factor: a delete that did not wait for them would not see them, and they would stay."""
++    user_id, repo = await insert_minimal_user(su), PostgresMFARepository()
++    assert await repo.upsert_pending_factor(user_id, "enc:v1:k1:x", "k1")
++    blocker = su.transaction()
++    await blocker.start()  # the same code, not committed: the confirm stops there, with its factor already changed
++    await su.execute("INSERT INTO mfa_recovery_codes (id, user_id, code_hash) VALUES ($1, $2, repeat('a', 64))", uuid4(), user_id)
++    confirm = asyncio.create_task(repo.confirm_factor(user_id, 1, ["a" * 64, "b" * 64], secret_ciphertext="enc:v1:k1:x"))
++    assert await _is_waiting(confirm)
++    deletion = asyncio.create_task(_finalize(user_id, {}))
++    assert await _is_waiting(deletion)
++    await blocker.rollback()
++    assert await asyncio.wait_for(confirm, 10) and await asyncio.wait_for(deletion, 10)
++    assert await _rows(su, user_id) == (0, 0)
 +
 +
 +# --- A whole sign-in ---
 +
 +
-+async def test_mvp_344_a_clinician_enrolls_and_signs_in_again_with_a_code(su):
-+    """The routes on the Postgres stores: at login nobody is in the request context, and RLS then shows no factor."""
++def _app_on_postgres(**stores):
 +    factors = PostgresMFARepository()
 +    app, state = build_identity_app(
 +        user_repository=PostgresUserRepository(), preferences_repository=PostgresUserPreferencesRepository(),
-+        mfa_repository=factors, mfa_service=MFAService(factors))
++        mfa_repository=factors, mfa_service=MFAService(factors), **stores)
 +    state.user_service._user_repo = state.user_repository
++    return app, state
++
++
++async def test_mvp_344_a_clinician_enrolls_and_signs_in_again_with_a_code(su):
++    """The routes on the Postgres stores: at login nobody is in the request context, and RLS then shows no factor."""
++    app, state = _app_on_postgres()
 +    email = f"doc-{uuid4().hex[:8]}@example.com"
 +    user = await seed_user(state, email=email, role=UserRole.CLINICIAN)
 +    base, me = "/api/v1/auth", {"email": email, "password": PASSWORD}
@@ -4068,6 +4750,38 @@ index 0000000..1ca185c
 +    for answer in (done, signed_in):
 +        access = claims(answer.json()["access_token"])
 +        assert (access["roles"], access["mfa"], access["sub"]) == (["clinician"], True, str(user.user_id))
++
++
++@pytest.mark.parametrize("decode_responses", [True, False], ids=["text", "bytes"])
++async def test_mvp_344_an_enrollment_ends_the_other_sessions_in_every_service(su, redis_url, decode_responses):
++    """On the stores of production. Afterwards no count names the user or the session: it would outlive the account."""
++    client = aioredis.from_url(redis_url, decode_responses=decode_responses)
++    try:
++        app, state = _app_on_postgres(
++            token_blacklist=build_token_blacklist(client), session_manager=redis_sessions(client),
++            failure_counter=RedisFailureCounter(client), rotation_store=RedisRefreshRotationStore(client))
++        email, base = f"pat-{uuid4().hex[:8]}@example.com", "/api/v1/auth"
++        user = await seed_user(state, email=email)
++        service = JWTManager(AuthSettings(secret_key=SECRET), token_blacklist=build_token_blacklist(client))
++        async with client_for(app) as c:
++            others, own = [await login(c, email=email) for _ in range(2)], await login(c, email=email)
++            auth = bearer(own["access_token"])
++            secret = (await c.post(f"{base}/mfa/enroll/start", headers=auth)).json()["secret"]
++            wrong = "000000" if TOTPVerifier().matching_step(secret, "000000") is None else "111111"
++            assert (await c.post(f"{base}/mfa/enroll/confirm", headers=auth, json={"code": wrong})).status_code == 401
++            done = await c.post(f"{base}/mfa/enroll/confirm", headers=auth, json={"code": pyotp.TOTP(secret).now()})
++            assert done.status_code == 200 and set(done.json()) == {"recovery_codes"}
++            for tokens, works in ((others[0], False), (others[1], False), (own, True)):
++                assert (await service.validate_access_token_async(tokens["access_token"])).success is works
++                refreshed = await c.post(f"{base}/refresh", json={"refresh_token": tokens["refresh_token"]})
++                assert refreshed.status_code == (200 if works else 401), refreshed.text
++        sid = claims(own["access_token"])["sid"]
++        assert [s.session_id.hex for s in await state.session_manager.get_user_sessions(user.user_id)] == [sid.replace("-", "")]
++        keys = [key if decode_responses else key.decode() for key in await client.keys("*")]
++        named = {key.partition(":")[0] for key in keys if sid in key or str(user.user_id) in key}
++        assert named == {"session", "user_sessions", "ended_sessions"}
++    finally:
++        await client.aclose()
 diff --git a/tests/solace_testing/test_mvp_039_crisis_helpers.py b/tests/solace_testing/test_mvp_039_crisis_helpers.py
 index b0e31e7..c0dde8f 100644
 --- a/tests/solace_testing/test_mvp_039_crisis_helpers.py
@@ -4118,7 +4832,7 @@ index b0e31e7..c0dde8f 100644
  
      async def edge(self, method: str, path: str, **kwargs: object) -> httpx.Response:
 diff --git a/tests/solace_testing/test_mvp_039_e2e_helpers.py b/tests/solace_testing/test_mvp_039_e2e_helpers.py
-index 6ae3d7b..cf8bb36 100644
+index 6ae3d7b..bbb09a5 100644
 --- a/tests/solace_testing/test_mvp_039_e2e_helpers.py
 +++ b/tests/solace_testing/test_mvp_039_e2e_helpers.py
 @@ -9,6 +9,7 @@ import os
@@ -4137,7 +4851,7 @@ index 6ae3d7b..cf8bb36 100644
  import pytest
  import websockets
  import yaml
-@@ -1349,3 +1351,122 @@ def test_mvp_039_the_names_of_the_google_sign_in_are_those_of_the_stack():
+@@ -1349,3 +1351,150 @@ def test_mvp_039_the_names_of_the_google_sign_in_are_those_of_the_stack():
      assert e2e.APP_RETURN_URL.startswith(user["OAUTH_ALLOWED_REDIRECT_ORIGINS"] + "/")
      source = (REPO / "services" / "user-service" / "src" / "oauth.py").read_text(encoding="utf-8")
      assert f'OAUTH_STATE_COOKIE = "{e2e.OAUTH_STATE_COOKIE}"' in source
@@ -4154,8 +4868,9 @@ index 6ae3d7b..cf8bb36 100644
 +
 +    config = SimpleNamespace(env_file=Path("no-such-e2e.env"))
 +
-+    def __init__(self, *, enrolled=False, asks=True, limited=0):
++    def __init__(self, *, enrolled=False, asks=True, limited=0, retry_after=7, full=()):
 +        self.enrolled, self.asks, self.limited, self.used, self.sent = enrolled, asks, limited, 0, []
++        self.retry_after, self.full = retry_after, list(full)  # full: the routes that answer 429 once
 +
 +    def _code_works(self, code):
 +        now = int(time.time() // 30)
@@ -4175,9 +4890,12 @@ index 6ae3d7b..cf8bb36 100644
 +            return httpx.Response(200, json=step if self.asks else TOKENS)
 +        if path == "/api/v1/users/account-setup":
 +            return httpx.Response(204)
-+        if path.startswith(MFA) and self.limited:
-+            self.limited -= 1
-+            return httpx.Response(429, headers={"Retry-After": "7"})
++        if (path.startswith(MFA) and self.limited) or path in self.full:
++            if path in self.full:
++                self.full.remove(path)
++            else:
++                self.limited -= 1
++            return httpx.Response(429, headers={"Retry-After": str(self.retry_after)})
 +        if path == MFA + "enroll/start":
 +            return httpx.Response(200, json={"secret": TOTP_SECRET, "otpauth_uri": "otpauth://totp/x"})
 +        if path == "/api/v1/auth/reauth" and "password" in json:
@@ -4260,6 +4978,30 @@ index 6ae3d7b..cf8bb36 100644
 +    """All clients of a stack share one bucket of 10 a minute."""
 +    assert _provision(_MfaStack(limited=2), monkeypatch).access_token == TOKENS["access_token"]
 +    assert clock.slept == [7.0, 7.0]
++
++
++@pytest.mark.parametrize("offset", [0, 29])
++async def test_mvp_344_after_a_long_wait_the_harness_gives_a_code_of_then(monkeypatch, clock, offset):
++    """The body of before the 429 holds a code whose time is over when Retry-After has passed."""
++    clock.at += offset
++    enrolling = [MFA + "enroll/start", MFA + "enroll/confirm"]
++    stack = _MfaStack(retry_after=60, full=enrolling)
++    clinician = _provision(stack, monkeypatch)
++    stack.full = [MFA + "verify"]
++    assert await e2e.sign_in(stack, clinician) == TOKENS
++    stack.full = ["/api/v1/auth/reauth"]
++    assert await e2e.reauth(stack, clinician) == "with a code"
++    patients = _MfaStack(retry_after=60, full=["/api/v1/auth/reauth", *enrolling])
++    user = await e2e.enroll_second_factor(patients, CHAT_USER)
++    assert user.authenticator is not None and patients.enrolled and not patients.full
++    assert clock.slept.count(60.0) == 7
++
++
++async def test_mvp_344_a_limit_that_does_not_end_fails_the_step(clock):
++    stack = _MfaStack(limited=9)
++    with pytest.raises(AssertionError, match="enroll start: HTTP 429"):
++        await e2e.enroll_second_factor(stack, CHAT_USER)
++    assert clock.slept == [7.0] * (e2e.LOGIN_ATTEMPTS - 1)
 diff --git a/tests/solace_testing/test_mvp_039_w3_privacy_suite.py b/tests/solace_testing/test_mvp_039_w3_privacy_suite.py
 index 7102d2d..8b80e89 100644
 --- a/tests/solace_testing/test_mvp_039_w3_privacy_suite.py

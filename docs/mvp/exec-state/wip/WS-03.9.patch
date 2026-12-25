@@ -1675,10 +1675,10 @@ index 0000000..d343117
 +- The service `backup` also mounts `pg_wal_spool`, read-only.
 diff --git a/docs/mvp/exec-state/reports/WS-03.9-report.md b/docs/mvp/exec-state/reports/WS-03.9-report.md
 new file mode 100644
-index 0000000..be78e36
+index 0000000..3c55162
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-03.9-report.md
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,168 @@
 +# WS-03.9 report: continuous WAL archiving, encrypted base backups, restore, drill
 +
 +One run with WS-03.16 (own report). Base tree `28910a4d272a516dca521354ca85fc1cd84543bc`. No git writes.
@@ -1800,7 +1800,7 @@ index 0000000..be78e36
 +
 +### RED (the scripts and compose files of tree `f901eba`)
 +
-+    test_mvp_037_backup_scripts.py    30 of the new or changed cases failed
++    test_mvp_037_backup_scripts.py    34 failed, 91 passed
 +    Docker                            5 failed: SELECT id gave [] for [(1,)] after a stop, [] for [(1,), (2,)] with a full spool;
 +                                      exit 0 on a hole; the wipe before the refusal; status green after a restore
 +    render                            3 failed (spool mount, archive_command in both profiles)
@@ -1809,7 +1809,12 @@ index 0000000..be78e36
 +
 +### GREEN
 +
-+@@GREEN@@
++    test_mvp_037_backup_scripts.py    125 passed
++    test_mvp_037_*.py with Docker     9 passed
++    tests/deploy with Docker          787 passed, 2 failed (28 min 20 s), both listed under Regression above as not mine
++    tests/migrations/test_mvp_010     15 passed (Docker)
++    tests/scripts                     291 passed, 27 skipped
++    tests/build with the shim         293 passed, 1 skipped, 1 failed (`.venv/x`: `.venv` is a link in this worktree)
 +
 +31 mutations of the three scripts on a copy: 30 caught, 1 survived (pruning after a failed upload); it got its own test and is caught now.
 +
