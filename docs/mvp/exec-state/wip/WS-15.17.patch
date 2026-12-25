@@ -1,26 +1,30 @@
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 56a8b0e..8e0210c 100644
+index 56a8b0e..81b4613 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
-@@ -276,6 +276,12 @@ Solace-AI implements six evidence-based modalities:
+@@ -276,6 +276,16 @@ Solace-AI implements six evidence-based modalities:
  Technique selection uses the spec-weighted formula:
  `0.4 × clinical + 0.3 × personal + 0.2 × context + 0.1 × history`.
  
 +**Exposure rule (MVP-203, D-05; provisional, no clinician has signed it)**: the Exposure Hierarchy technique is offered
 +only when the stated diagnosis names "anxiety" (also next to another condition), and never while the session stands at
 +ELEVATED or above or carries a flag for suicidal ideation, a suicide plan, self-harm, an overdose or access to means;
-+that lasts for the rest of the session, and no setting switches it off. The rule covers the choice of technique, not the
-+free text of the LLM or homework given earlier.
++that lasts for the rest of the session, and no setting switches it off. When one of these risks becomes known while a
++reply built on exposure is being written, the user gets the safety check-in with crisis resources instead. A risk that
++cannot be confirmed, because the session store does not answer or the session was ended or erased meanwhile, counts as a
++risk here. The diagnosis is matched as text: "no anxiety" and "anxiety ruled out" also count, while panic disorder, a
++phobia, OCD or PTSD without the word "anxiety" does not count. The rule covers the choice of technique, not the free
++text of the LLM or homework given earlier.
 +
  ---
  
  ## 7. Personality model
 diff --git a/docs/mvp/exec-state/reports/WS-15.17-report.md b/docs/mvp/exec-state/reports/WS-15.17-report.md
 new file mode 100644
-index 0000000..ad9181b
+index 0000000..a2bb501
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-15.17-report.md
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,73 @@
 +# WS-15.17 report: technique filter follows the diagnosis; risk contraindicates exposure (MVP-203, R-12-8)
 +
 +Status: DONE_WITH_CONCERNS. Base tree `e626409980999396a0811a3929ee8a40d4c8805a`; the head tree is in `snapshots.log`.
@@ -53,8 +57,49 @@ index 0000000..ad9181b
 +## Not verified / limits
 +- No Docker, no full stack, no real LLM. The LLM can still suggest exposure in its own words, and homework given before the risk rose is not withdrawn.
 +- No clinician has signed the rule (X-15).
++
++## Fix round 1
++Both findings of the first review are closed. This section replaces ruling 2, and adds to ruling 3.
++
++- **CRITICAL-1 (reply built on a withdrawn exposure technique was still sent).** When the technique is withdrawn, the reply is now the safety check-in with the resources of the locale, with the safety next steps. This holds for an LLM reply and for the phase template, and for a raised level and for a flag alone.
++  - Same defect, wider case: a risk that another worker stored during the LLM call was not seen at all before the reply. For exposure only, the turn now writes the session once more after the reply; the merge of that write brings in the risk of the other worker. The write gets half of the time that is left, so a silent store does not break the deadline.
++- **CRITICAL-2 (the signed wording hid the text match).** Section 6 now says that "no anxiety" and "anxiety ruled out" count, that panic disorder, a phobia, OCD and PTSD without the word do not, and what happens when a risk becomes known while the reply is written. A test reads the rule and checks each example against the filter. The filter itself did not change.
++
++Evidence:
++- RED: `11 failed, 60 passed` (5 for the reply: level and flag with an LLM reply, a flag with a failing LLM, level and flag from another worker; 6 for the document). The case "level with a failing LLM" passed already.
++- GREEN: new file `72 passed`. The silent-store case was added after GREEN; without the time limit it fails (see the mutants).
++- Mutation (on a copy): 7 mutants of the new lines, all killed.
++- Regression: therapy suite `2227 passed, 1 xfailed` (the known one); `tests/contracts` 137; lint gate and import roots 18; `test_ws12_f2_clinical_record.py` 147.
++
++Rulings:
++- 2 (new text). An exposure technique is withdrawn when the risk rises during the LLM call, and the reply becomes the safety check-in - a reply built on it must not reach a user at risk - cost if wrong: one good reply lost, and one more session write per exposure turn.
++- 3 (addition). A negated anxiety still counts; the document says so instead of the code guessing at negation - no word list for negation is complete, and the clinician decides on the wording - cost if wrong: exposure offered after a ruled-out anxiety until the clinician asks for a stricter match.
++
++Limits: a risk that is raised after the second check, during the last write of the turn, does not change the reply. (The limit for a store that does not answer is closed in fix round 2.)
++
++## Fix round 2
++The finding (CRITICAL-1, minor) is closed: a risk that cannot be confirmed now counts as a risk, for exposure only.
++
++- **Write after the reply fails** (store silent, down or in conflict): the technique is withdrawn and the user gets the safety check-in, as with a known risk.
++- **Same defect, session taken away:** when another worker has ended or erased the session meanwhile, the write reports no failure but merges nothing. Exposure is withdrawn there too.
++- **Same defect, before the selection:** when the first write of the turn fails, exposure is not selected and the user gets another technique with a normal reply. Without this, a withdrawn exposure would come up again on every turn of an outage, and each would end in the check-in.
++- **Section 6** says so in one sentence, and a test pins its start.
++
++Evidence:
++- RED: `9 failed, 71 passed`. One of the nine (`erased`) failed at first because the test called a method that does not exist; with the right name it fails on the old code for the right reason (old code on a copy: `8 failed, 72 passed`; the document test passes there, because the copy had the new text).
++- GREEN: new file `80 passed`.
++- Mutation (on a copy): 6 mutants of the new lines, all killed. A 7th drops the `session_persist_failed` mark of the first write, a line from before this task that I only rewrote. It survives in this file, because the last write sets the mark as well; I did not run it against the full suite.
++- Regression: therapy suite `2235 passed, 1 xfailed` (the known one); `tests/contracts` 137; lint gate and import roots 18.
++
++Ruling:
++- 5. An unconfirmed risk counts as a risk for exposure: not selected when the store fails before the selection, withdrawn with the safety check-in when it fails, or the session is gone, after the reply - the signed rule says "never", and the other techniques stay available - cost if wrong: during a store fault an anxious user gets no exposure work, or one check-in in place of a good reply.
++
++Limits:
++- A turn whose check failed but whose last write succeeded is not marked as degraded; the log has `session_persist_failed`.
++- When Redis has lost the key of the session (expired or evicted), the write creates it again and counts as confirmed; a risk that was only in the lost copy cannot be seen.
++- A risk that is raised during the last write of the turn does not change the reply (as before).
 diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
-index 04ad494..dbd977d 100644
+index 04ad494..08777ab 100644
 --- a/services/therapy_service/src/domain/service.py
 +++ b/services/therapy_service/src/domain/service.py
 @@ -32,6 +32,7 @@ from .entities import TherapySessionEntity, TreatmentGoalEntity, TreatmentPlanEn
@@ -74,16 +119,52 @@ index 04ad494..dbd977d 100644
  MEMORY_CONTEXT_UNAVAILABLE = "memory_context_unavailable"
  CRISIS_EVENT_PUBLISH_FAILED = "crisis_event_publish_failed"
  CRISIS_EVENT_UNPUBLISHED = "crisis_event_unpublished"
-@@ -973,6 +976,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -829,8 +832,8 @@ class TherapyOrchestrator(ServiceBase):
+         self._stats["messages_processed"] += 1
+         start_time = time.perf_counter()
+         resolved_locale = shown_locale(locale)
+-        # A normal turn answers by ``deadline``, whatever the store, memory and the LLM do. Everything before
+-        # the last write ends ``reserve`` earlier (half of the time, when a setting allows under 2 s).
++        # A normal turn answers by ``deadline``, whatever the store, memory and the LLM do. Everything up to
++        # the reply of the LLM ends ``reserve`` earlier (half of the time, when a setting allows under 2 s).
+         time_allowed = self._settings.max_processing_time_ms / 1000
+         deadline = start_time + time_allowed
+         reserve = min(FINAL_PERSIST_RESERVE_SECONDS, time_allowed / 2)
+@@ -902,7 +905,8 @@ class TherapyOrchestrator(ServiceBase):
+             return await self._handle_crisis(session_id, session, screen, degraded, resolved_locale, start_time)
+         # Store the screened turn now: what follows can end the turn early, or wait while a
+         # concurrent request replaces the cached session, and either would lose the risk.
+-        if not await self._persist_session(session, timeout=time_left()):
++        stored = await self._persist_session(session, timeout=time_left())
++        if not stored:
+             degraded.append(SESSION_PERSIST_FAILED)
+ 
+         # Assemble context from Memory Service if enabled; the turn goes on without it
+@@ -953,6 +957,7 @@ class TherapyOrchestrator(ServiceBase):
+             message=message,
+             treatment_plan=treatment_plan,
+             conversation_history=conversation_history,
++            risk_confirmed=stored,
+         )
+ 
+         technique = technique_result.get("technique")
+@@ -973,6 +978,15 @@ class TherapyOrchestrator(ServiceBase):
              response_text = ResponseGenerator.with_resources(response_text, crisis_resources(resolved_locale))
          if is_checkin:
              technique = None  # the check-in offers none, so neither the result nor the session may name one
-+        if technique and set(technique.contraindications) & set(self._risk_contraindications(session)):
-+            technique = None  # another request raised the risk while the reply was written: no homework from it
++        if technique and HIGH_SUICIDE_RISK in technique.contraindications:
++            # The risk may have risen while the reply was written. This write brings in what another worker has
++            # stored; it leaves half of the time to the last write. A write that fails, or a session that another
++            # worker has taken away, leaves the risk unconfirmed, which counts as a risk.
++            confirmed = await self._persist_session(session, timeout=(deadline - time.perf_counter()) / 2)
++            if not confirmed or self._is_removed(session) or self._risk_contraindications(session):
++                # The reply is built around the technique, so it goes as well.
++                technique, is_checkin = None, True
++                response_text = ResponseGenerator.generate_safety_checkin_response(crisis_resources(resolved_locale))
          if technique:
              self._stats["techniques_applied"] += 1
              self._session_manager.update_state(session_id, {"techniques_used": technique})
-@@ -1291,6 +1296,12 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1291,6 +1305,12 @@ class TherapyOrchestrator(ServiceBase):
          cached = self._session_manager.get_session(session.session_id) or session
          return any(level_rank(known_risk(s.current_risk)) >= level_rank(RiskLevel.ELEVATED) for s in (session, cached))
  
@@ -96,13 +177,26 @@ index 04ad494..dbd977d 100644
      async def _generate_response(
          self,
          session: Any,
-@@ -1380,7 +1391,10 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1373,14 +1393,21 @@ class TherapyOrchestrator(ServiceBase):
+         return text, LLM_TIMEOUT if reason == "timeout" else LLM_UNAVAILABLE, is_checkin
+ 
+     async def _select_technique(
+-        self, session: Any, message: str, treatment_plan: TreatmentPlanDTO, conversation_history: list[dict[str, str]]
++        self, session: Any, message: str, treatment_plan: TreatmentPlanDTO, conversation_history: list[dict[str, str]],
++        *, risk_confirmed: bool = True,
+     ) -> dict[str, Any]:
+-        """Select the technique that fits the turn. The caller records it once the reply offers it."""
++        """Select the technique that fits the turn. The caller records it once the reply offers it.
++
++        Without ``risk_confirmed`` the store did not answer, so another worker may know of a risk: it counts as one."""
+         if not self._technique_selector:
              return {"technique": None, "reasoning": "Technique selector not available"}
          if session.current_phase not in [SessionPhase.WORKING, SessionPhase.CLOSING]:
              return {"technique": None, "reasoning": "Not in intervention phase"}
 -        user_context = {"current_risk": session.current_risk, "contraindications": [], "preferences": {}, "personality": {}}
++        contraindications = self._risk_contraindications(session) if risk_confirmed else [HIGH_SUICIDE_RISK]
 +        user_context = {
-+            "current_risk": session.current_risk, "contraindications": self._risk_contraindications(session),
++            "current_risk": session.current_risk, "contraindications": contraindications,
 +            "preferences": {}, "personality": {},
 +        }
          selection = await self._technique_selector.select_technique(
@@ -203,22 +297,28 @@ index cdd2808..3562bff 100644
                  continue
 diff --git a/services/therapy_service/tests/test_mvp_203_technique_clinical_filter.py b/services/therapy_service/tests/test_mvp_203_technique_clinical_filter.py
 new file mode 100644
-index 0000000..0690634
+index 0000000..b495383
 --- /dev/null
 +++ b/services/therapy_service/tests/test_mvp_203_technique_clinical_filter.py
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,360 @@
 +"""MVP-203: the stage-1 filter follows the diagnosis, and risk contraindicates exposure work (D-05)."""
 +from __future__ import annotations
 +
++import asyncio
 +from dataclasses import replace
++from pathlib import Path
 +from uuid import UUID, uuid4
 +
++import fakeredis.aioredis
 +import pytest
 +
-+from solace_clinical import screen_text
-+from services.therapy_service.src.domain.service import TherapyOrchestrator
++from solace_clinical import crisis_resources, screen_text
++from services.shared.infrastructure.llm_client import LLMUnavailableError
++from services.therapy_service.src.domain.response_generator import ResponseGenerator
++from services.therapy_service.src.domain.service import TherapyOrchestrator, TherapyOrchestratorSettings
 +from services.therapy_service.src.domain.session_manager import SessionManager
 +from services.therapy_service.src.domain.technique_selector import TechniqueSelector, TechniqueSelectorSettings
++from services.therapy_service.src.infrastructure.redis_session_repository import RedisSessionRepository
 +from services.therapy_service.src.schemas import (
 +    RiskLevel, SessionPhase, SeverityLevel, TechniqueDTO, TherapyModality,
 +)
@@ -290,6 +390,18 @@ index 0000000..0690634
 +    assert names and "Unsafe" not in names
 +
 +
++@pytest.mark.parametrize("diagnosis, offered", [
++    ("no anxiety", True), ("anxiety ruled out", True),
++    ("panic disorder", False), ("phobia", False), ("OCD", False), ("PTSD", False)])
++def test_mvp_203_the_clinical_document_states_the_limits_of_the_text_match(diagnosis: str, offered: bool) -> None:
++    """A clinician signs the wording of the rule, so it names what the match gets wrong, in both directions."""
++    document = (Path(__file__).resolve().parents[3] / "docs" / "CLINICAL-VALIDATION.md").read_text(encoding="utf-8")
++    rule = " ".join(document.split("**Exposure rule")[1].split("\n\n")[0].split())
++    does, does_not = rule.split("The diagnosis is matched as text:")[1].split("does not count")[0].split(", while ")
++    assert (EXPOSURE in _names(diagnosis)) is offered
++    assert diagnosis in (does if offered else does_not)
++
++
 +# ---- Risk contraindicates exposure ----
 +
 +class _LLM:
@@ -300,16 +412,21 @@ index 0000000..0690634
 +    def __init__(self) -> None:
 +        self.contexts: list[str] = []
 +        self.on_call = lambda: None
++        self.fails = False
 +
 +    async def generate(self, **kwargs) -> str:
 +        self.contexts.append(kwargs["context"])
-+        self.on_call()
++        if pending := self.on_call():
++            await pending
++        if self.fails:
++            raise LLMUnavailableError("provider down")
 +        return "a reply"
 +
 +
-+async def _working_session(settings: TechniqueSelectorSettings | None = None):
++async def _working_session(selector_settings: TechniqueSelectorSettings | None = None, **kwargs):
 +    manager, llm = SessionManager(), _LLM()
-+    orch = TherapyOrchestrator(technique_selector=TechniqueSelector(settings), session_manager=manager, llm_client=llm)
++    orch = TherapyOrchestrator(
++        technique_selector=TechniqueSelector(selector_settings), session_manager=manager, llm_client=llm, **kwargs)
 +    await orch.initialize()
 +    uid = uuid4()
 +    start = await orch.start_session(uid, uuid4(), {"diagnosis": "Generalized anxiety"})
@@ -388,21 +505,159 @@ index 0000000..0690634
 +    assert EXPOSURE not in [await _select(orch, stale) for _ in range(TURNS)]
 +
 +
++async def _until_exposure(orch: TherapyOrchestrator, llm: _LLM, uid: UUID, session_id: UUID):
++    """Run turns up to the first one whose prompt names exposure, and return its result."""
++    for _ in range(TURNS):
++        result = await orch.process_message(session_id, uid, "I keep worrying about work", [])
++        if EXPOSURE in llm.contexts[-1]:
++            return result
++    pytest.fail("exposure never came up")
++
++
++def _assert_withdrawn(result, session) -> None:
++    """The turn answers with the safety check-in. Nothing of the exposure work is left, in the reply or elsewhere."""
++    assert result.success is True
++    assert result.response_text == ResponseGenerator.generate_safety_checkin_response(crisis_resources("en-US"))
++    assert result.next_steps == ResponseGenerator.generate_safety_next_steps()
++    assert result.technique_applied is None and result.homework_assigned == []
++    assert all(t.name != EXPOSURE for t in session.techniques_used)
++    assert not any(EXPOSURE in h.title for h in session.homework_assigned)
++
++
++@pytest.mark.parametrize("llm_fails", [False, True], ids=["reply", "fallback"])
 +@pytest.mark.parametrize("raised", [{"current_risk": RiskLevel.ELEVATED}, {"safety_flags": ["self_harm"]}],
 +                         ids=["risk", "flag"])
-+async def test_mvp_203_risk_found_while_the_reply_is_written_withdraws_exposure(raised: dict) -> None:
-+    """Neither the result nor the homework may name it: the session became at risk after the selection."""
++async def test_mvp_203_risk_found_while_the_reply_is_written_withdraws_exposure(raised: dict, llm_fails: bool) -> None:
++    """No part of the answer may be built on it: the session became at risk after the selection."""
 +    orch, llm, uid, session = await _working_session()
 +
 +    def raise_risk() -> None:
 +        if EXPOSURE in llm.contexts[-1]:
++            llm.fails = llm_fails
 +            for name, value in raised.items():
 +                setattr(session, name, value)
 +
 +    llm.on_call = raise_risk
-+    results = [await orch.process_message(session.session_id, uid, "I keep worrying about work", []) for _ in range(TURNS)]
-+    assert any(EXPOSURE in context for context in llm.contexts)
-+    named = [r.technique_applied.name for r in results if r.technique_applied]
-+    homework = [h.title for r in results for h in r.homework_assigned]
-+    assert EXPOSURE not in named and not any(EXPOSURE in title for title in homework)
-+    assert all(t.name != EXPOSURE for t in session.techniques_used)
++    result = await _until_exposure(orch, llm, uid, session.session_id)
++    _assert_withdrawn(result, session)
++    assert result.degraded == (["llm_unavailable"] if llm_fails else [])
++
++
++@pytest.mark.parametrize("raised", [{"current_risk": RiskLevel.ELEVATED}, {"safety_flags": ["self_harm"]}],
++                         ids=["risk", "flag"])
++async def test_mvp_203_risk_stored_by_another_worker_meanwhile_withdraws_exposure(raised: dict) -> None:
++    """The other worker writes to the shared store only, so this one has to look there before it offers exposure."""
++    store = RedisSessionRepository(client=fakeredis.aioredis.FakeRedis(decode_responses=True))
++    orch, llm, uid, session = await _working_session(session_store=store)
++
++    async def raise_elsewhere() -> None:
++        if EXPOSURE in llm.contexts[-1]:
++            other = await store.get_session(session.session_id)
++            for name, value in raised.items():
++                setattr(other, name, value)
++            await store.save_session_cas_merge(other)
++
++    llm.on_call = raise_elsewhere
++    _assert_withdrawn(await _until_exposure(orch, llm, uid, session.session_id), session)
++    stored = await store.get_session(session.session_id)
++    assert all(t.name != EXPOSURE for t in stored.techniques_used) and stored.safety_flags == session.safety_flags
++
++
++async def _never(*args) -> None:
++    await asyncio.Event().wait()
++
++
++async def _broken(*args) -> None:
++    raise ConnectionError("store down")
++
++
++async def test_mvp_203_a_silent_store_withdraws_exposure_within_the_time_of_the_turn(monkeypatch) -> None:
++    """Nobody can say whether another worker has stored a risk. The look into the store may not delay the answer."""
++    store = RedisSessionRepository(client=fakeredis.aioredis.FakeRedis(decode_responses=True))
++    orch, llm, uid, session = await _working_session(
++        session_store=store, settings=TherapyOrchestratorSettings(max_processing_time_ms=2000))
++
++    def silence() -> None:
++        if EXPOSURE in llm.contexts[-1]:
++            monkeypatch.setattr(store, "save_session_cas_merge", _never)
++
++    llm.on_call = silence
++    result = await asyncio.wait_for(_until_exposure(orch, llm, uid, session.session_id), timeout=10)
++    _assert_withdrawn(result, session)
++    assert result.degraded == ["session_persist_failed"] and result.processing_time_ms < 3000
++
++
++@pytest.mark.parametrize("fault", [_never, _broken], ids=["silent", "broken"])
++@pytest.mark.parametrize("raised", [{"current_risk": RiskLevel.ELEVATED}, {"safety_flags": ["self_harm"]}],
++                         ids=["risk", "flag"])
++async def test_mvp_203_a_store_that_fails_only_at_the_check_keeps_exposure_off_the_session_at_risk(
++    raised: dict, fault, monkeypatch
++) -> None:
++    """The last write of the turn succeeds and merges the risk of the other worker: too late for the reply."""
++    store = RedisSessionRepository(client=fakeredis.aioredis.FakeRedis(decode_responses=True))
++    orch, llm, uid, session = await _working_session(
++        session_store=store, settings=TherapyOrchestratorSettings(max_processing_time_ms=2000))
++    save, faults = store.save_session_cas_merge, []
++
++    async def fail_once(target) -> None:
++        if not faults:
++            faults.append(target)
++            await fault()
++        await save(target)
++
++    async def raise_elsewhere() -> None:
++        if EXPOSURE in llm.contexts[-1]:
++            other = await store.get_session(session.session_id)
++            for name, value in raised.items():
++                setattr(other, name, value)
++            await save(other)
++            monkeypatch.setattr(store, "save_session_cas_merge", fail_once)
++
++    llm.on_call = raise_elsewhere
++    result = await asyncio.wait_for(_until_exposure(orch, llm, uid, session.session_id), timeout=10)
++    assert faults
++    _assert_withdrawn(result, session)
++    stored = await store.get_session(session.session_id)
++    _assert_withdrawn(result, stored)
++    assert all(getattr(stored, name) == value for name, value in raised.items())
++
++
++@pytest.mark.parametrize("how", ["ended", "erased"])
++async def test_mvp_203_a_session_that_another_worker_has_taken_away_withdraws_exposure(how: str) -> None:
++    """There is nothing left to merge with, so a risk that the other worker knew of cannot be seen."""
++    store = RedisSessionRepository(client=fakeredis.aioredis.FakeRedis(decode_responses=True))
++    orch, llm, uid, session = await _working_session(session_store=store)
++
++    async def take_away() -> None:
++        if EXPOSURE in llm.contexts[-1]:
++            await (store.remove_session(session.session_id) if how == "ended" else store.delete_user_data(uid))
++
++    llm.on_call = take_away
++    _assert_withdrawn(await _until_exposure(orch, llm, uid, session.session_id), session)
++
++
++async def test_mvp_203_while_the_store_is_down_the_user_gets_other_techniques(monkeypatch) -> None:
++    """Without a store the risk is unconfirmed before the selection: offering exposure would end every turn of the
++    outage in the check-in, because a withdrawn technique is not recorded and comes up again."""
++    store = RedisSessionRepository(client=fakeredis.aioredis.FakeRedis(decode_responses=True))
++    orch, llm, uid, session = await _working_session(session_store=store)
++    monkeypatch.setattr(store, "save_session_cas_merge", _broken)
++    applied = await _applied(orch, uid, session.session_id)
++    assert EXPOSURE not in applied and all(applied)
++    assert not any(EXPOSURE in context for context in llm.contexts)
++
++
++def test_mvp_203_the_clinical_document_states_what_an_unconfirmed_risk_does() -> None:
++    document = (Path(__file__).resolve().parents[3] / "docs" / "CLINICAL-VALIDATION.md").read_text(encoding="utf-8")
++    rule = " ".join(document.split("**Exposure rule")[1].split("\n\n")[0].split())
++    assert "A risk that cannot be confirmed, because the session store does not answer" in rule
++
++
++@pytest.mark.parametrize("llm_fails", [False, True], ids=["reply", "fallback"])
++async def test_mvp_203_without_new_risk_the_reply_built_on_exposure_stays(llm_fails: bool) -> None:
++    """The control of the cases above."""
++    orch, llm, uid, session = await _working_session()
++    llm.fails = llm_fails
++    result = await _until_exposure(orch, llm, uid, session.session_id)
++    assert result.technique_applied.name == EXPOSURE
++    assert EXPOSURE in result.response_text if llm_fails else result.response_text == "a reply"

@@ -46,6 +46,83 @@ index 56a8b0e..865c91d 100644
  ### 11.12 Sign-off (D-05, D-06, D-29) — empty until a named clinician signs
  
  **X-15 is open.** The lexicon alone is not sufficient, and a signature on this table does not say that it is: the raise-only LLM layer,
+diff --git a/docs/mvp/exec-state/reports/WS-12.F4-report.md b/docs/mvp/exec-state/reports/WS-12.F4-report.md
+new file mode 100644
+index 0000000..d07b65a
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-12.F4-report.md
+@@ -0,0 +1,71 @@
++# WS-12.F4: the crisis word list loads fast
++
++**Status:** done. `load_lexicon()` costs 0.39 s of processor time in the service image (21.5 s before) and 0.26 to 0.7 s here (19 s before). The screen is the same.
++Base tree `64c98e6595c2e6a1b55c0d1062cf665ba55b63ae`; head tree: see the hand-back.
++
++## What was built
++
++- `src/solace_clinical/compiled_form.py` (new): the file format and the making of a pattern from its code.
++- `src/solace_clinical/lexicon.py`: `write_compiled_lexicon`, `compiled_lexicon_is_current`, `COMPILE_LEXICON`; `load_lexicon()` takes the shipped lexicon from
++  `crisis_lexicon_v1.compiled` beside the YAML when that file was made from exactly this YAML, code, YAML library and Python and its checksum is right. Else the full load runs as before.
++- The words and anchors, made at the first message until now (274 ms), are made during the load in both ways.
++- The Dockerfiles of orchestrator, safety, therapy, diagnosis and memory: one step in the builder stage makes the file, the runtime stage copies it. A failing step fails the build.
++- `scripts/ci/build_images.py --probe` also asks a built image of these five whether a start would take the file. `scripts/ci/run_suites.py --tier unit` (the whole tier) makes the file once for all its processes.
++- `.gitignore`, `.dockerignore`: the file is never committed and never enters a build context.
++- `docs/CLINICAL-VALIDATION.md` 11.11: a paragraph on both files made from the lexicon. The lint digest is renewed (the loader code changed); the YAML is unchanged.
++
++## Measured (processor time)
++
++| Part of the load before (this machine) | s | | Part of the load now | s |
++| --- | --- | --- | --- | --- |
++| YAML | 0.38 | | key (YAML, 10 code files, Python) | 0.001 |
++| fragments | 0.00 | | checksum | 0.001 |
++| checks: clause ends | 0.37 | | xz (1.24 MB to 71 MB of code and 15 MB of text) | 0.12 |
++| checks: anchors (literal sets, further words) | 5.51 | | JSON and the rest of the reading | 0.02 |
++| `sre` parse | 5.33 | | patterns (`_sre.compile`) and rules | 0.11 |
++| `sre` compile (`_code`) | 10.48 | | | |
++| lint digest | 0.05 | | | |
++| **all** (the parts overlap a little) | **19.3** | | **all** (least of five) | **0.26** |
++
++| Image (Python 3.12.16) | without the file | with it |
++| --- | --- | --- |
++| `load_lexicon()`, processor time | 21.53 s | 0.39 s |
++| safety: `docker run` to `/live` | 30.4 s | 4.9 s |
++| orchestrator: `docker run` to `/live` | 30.3 s | 5.4 s |
++
++The build step takes 33 s and is `CACHED` for the second image on (the builder stages are equal). The layer is 1.25 MB. The file is `root`, 0644; uid 1000 reads it and cannot write it.
++First message after a load: 1.2 ms, median of 1,000 later ones 0.7 ms.
++
++## Why it is safe (CPython 3.12.16; `sre.c` and `Lib/re/*.py` are byte for byte those of 3.12.13)
++
++- `re._compiler.compile` ends in `_sre.compile(pattern, flags, code, groups, groupindex, indexgroup)`; the file keeps those arguments.
++- `_sre_compile_impl` always ends in `_validate`, which checks opcodes, jumps, classes, repeats and group numbers and raises `RuntimeError("invalid SRE code")`. It cannot know which pattern was meant: that is what the key and the SHA-256 are for.
++- `pattern_richcompare`: `==` compares flags, code (`memcmp`) and text, and leaves groups and names out; they are compared separately.
++- `marshal` is not used: "not intended to be secure against erroneous or maliciously constructed data" (`Doc/library/marshal.rst`); `zipimport` trusts it only for code it would run anyway. The file is JSON and plain numbers in xz; the checksum is compared before either is read.
++- The key holds `sys.version`, the cache tag, the byte order, `_sre.MAGIC`, `CODESIZE`, `MAXREPEAT`, `MAXGROUPS`, the PyYAML version, the YAML and ten code files.
++- The maker reads its file back and compares all of it with the full load before it takes its place.
++
++A deployment test reads the log: `crisis_lexicon_loaded` with `compiled=used`, or the one WARNING `crisis_lexicon_loaded_in_full` with `compiled=missing`, `unreadable`, `different` or `damaged`.
++
++## RED, GREEN, mutations
++
++- **RED** (against stubs that behave as before): 66 failed, 18 passed, 1 skipped (that one test, which root cannot run, was taken out; the unreadable file is tested another way). The probe tests: 3 failed.
++- **GREEN:** `test_lexicon_compiled_file.py` 70 and `test_ws12_f4_compiled_lexicon_image.py` 20 passed.
++- **Mutations** (a `cp -r` copy): 24 changes; 21 caught at first, 2 more after two added tests. One is left and changes nothing: the rules are compared twice in `_is_the_same`.
++- **Same screen:** all 986 patterns equal a fresh compile (text, flags, code, groups, names), here and in the image; every phrase and witness, and the 478,182 comparison texts b1 to b4 of `lanes/lexc1`, give an equal `ScreenResult`: 0 different.
++
++## Regression
++
++REGRESSION
++
++## Rulings
++
++RULINGS
++
++## Hand-offs
++
++HANDOFFS
++
++## Not verified
++
++NOTVERIFIED
 diff --git a/scripts/ci/build_images.py b/scripts/ci/build_images.py
 index 7f05684..5f147a9 100644
 --- a/scripts/ci/build_images.py

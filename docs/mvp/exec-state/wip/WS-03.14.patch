@@ -1,5 +1,5 @@
 diff --git a/.env.example b/.env.example
-index 364866b..3f6f95e 100644
+index 364866b..3e452bb 100644
 --- a/.env.example
 +++ b/.env.example
 @@ -14,18 +14,16 @@
@@ -10,7 +10,7 @@ index 364866b..3f6f95e 100644
 +# secret: yes | required in strict: as a file | format: urlsafe48 | HS256 key for service tokens (until WS-07.10) and, in dev, user tokens; at least 32 characters. Replaces the JWT_SECRET_KEY interpolation name (IF-22).
  AUTH_SECRET_KEY=
 -# secret: no | required in strict: no | format: text | HS256 until the W4 RS256 cut-over.
-+# secret: no | required in strict: no | format: text | how user tokens are signed (D-03). Dev: HS256, or RS256 with the generated files of docker-compose.secrets.yml. Strict is always RS256 and ignores this value
++# secret: no | required in strict: no | format: text | how user tokens are signed (D-03). Dev: HS256, or RS256 with the generated files of docker-compose.secrets.yml (with AUTH_ACCEPT_LEGACY_HS256=false to check as strict does). Strict is always RS256 and ignores this value
  AUTH_ALGORITHM=HS256
 -# secret: no | required in strict: no | format: json | JSON {kid: public PEM} verification keyset; unused while AUTH_ALGORITHM=HS256.
 -AUTH_PUBLIC_KEYS_JSON=
@@ -28,7 +28,7 @@ index 364866b..3f6f95e 100644
  # --- phi-audit ---
  # secret: yes | required in strict: as a file | format: hex64 | AES-256 master key, 64 hex characters (python -c "import secrets; print(secrets.token_hex(32))"); a raw 32-character value, such as the public dev default, is development/test only (WS-09.1).
 diff --git a/deploy/env/env-contract.yaml b/deploy/env/env-contract.yaml
-index 0dbdd0d..80b9604 100644
+index 0dbdd0d..ffcbb10 100644
 --- a/deploy/env/env-contract.yaml
 +++ b/deploy/env/env-contract.yaml
 @@ -3,8 +3,11 @@
@@ -61,7 +61,7 @@ index 0dbdd0d..80b9604 100644
 +    strict_default: RS256
      group: auth
 -    notes: HS256 until the W4 RS256 cut-over.
-+    notes: "how user tokens are signed (D-03). Dev: HS256, or RS256 with the generated files of docker-compose.secrets.yml. Strict is always RS256 and ignores this value"
++    notes: "how user tokens are signed (D-03). Dev: HS256, or RS256 with the generated files of docker-compose.secrets.yml (with AUTH_ACCEPT_LEGACY_HS256=false to check as strict does). Strict is always RS256 and ignores this value"
 +  # The public half of the signing keys. Public, but it has to fit the private keys, so the tools that write those write
 +  # it too, as files; neither a settings file nor an operator supplies it.
    - name: AUTH_PUBLIC_KEYS_JSON
@@ -141,17 +141,18 @@ index 0dbdd0d..80b9604 100644
    - {name: LANGGRAPH_STRICT_MSGPACK, services: [orchestrator-service], format: bool, dev_default: "true", strict_default: "true", group: orchestrator, notes: "langgraph's strict msgpack checkpoint decoding; the PYSEC-2026-83 fix is opt-in (WS-01.F2)"}
  
 diff --git a/deploy/env/generate_dev_env.py b/deploy/env/generate_dev_env.py
-index f56b9eb..0f9a031 100644
+index f56b9eb..b15ba3f 100644
 --- a/deploy/env/generate_dev_env.py
 +++ b/deploy/env/generate_dev_env.py
-@@ -10,7 +10,9 @@ overlay every container reads the files written here instead, as strict containe
+@@ -10,7 +10,10 @@ overlay every container reads the files written here instead, as strict containe
  
  It writes one file per secret source of deploy/env/env-contract.yaml that dev mounts:
  
 -* a fresh value in the registry's format for every source strict requires, and the derived URLs that carry one;
 +* a fresh value in the registry's format for every source strict requires, the RS256 signing keys among them (one for
 +  user tokens, one of each service), and what is derived from those: the URLs with a password and the public keysets.
-+  User tokens stay HS256 until ``AUTH_ALGORITHM=RS256`` is in .env;
++  User tokens stay HS256 until ``AUTH_ALGORITHM=RS256`` is in .env, and HS256 ones are accepted until
++  ``AUTH_ACCEPT_LEGACY_HS256=false`` is there too, as in strict;
  * an empty file for the optional ones and for the SMTP login (``DEV_BLANK_SECRETS``): a generated value would switch
    a feature on with a false credential. A developer who needs such a key writes it into its file, never into .env,
    and recreates the containers (``docker compose up -d --force-recreate``);
@@ -394,7 +395,7 @@ index 1c7072e..78f15ae 100644
  
  
 diff --git a/deploy/env/render_env_example.py b/deploy/env/render_env_example.py
-index 536d24e..8053895 100644
+index 536d24e..449428e 100644
 --- a/deploy/env/render_env_example.py
 +++ b/deploy/env/render_env_example.py
 @@ -5,7 +5,8 @@
@@ -407,16 +408,23 @@ index 536d24e..8053895 100644
  as ``''`` so the operator keeps the single quotes its $ signs need (MVP-117). Non-secret sources show
  their dev default (else their example). A value containing ``$`` or whitespace is single-quoted.
  """
-@@ -16,7 +17,7 @@ import sys
+@@ -16,7 +17,14 @@ import sys
  from collections.abc import Iterable, Sequence
  from pathlib import Path
  
 -from deploy.env.registry import PROFILES, REGISTRY_PATH, EnvVar, load_registry, sources
-+from deploy.env.registry import PROFILES, REGISTRY_PATH, EnvVar, is_service_source, load_registry, sources
++from deploy.env.registry import (
++    PROFILES,
++    REGISTRY_PATH,
++    EnvVar,
++    is_service_source,
++    load_registry,
++    sources,
++)
  
  REPO_ROOT = Path(__file__).resolve().parents[2]
  ENV_EXAMPLE_PATH = REPO_ROOT / ".env.example"
-@@ -91,7 +92,7 @@ def render_env_example(registry: Iterable[EnvVar]) -> str:
+@@ -91,7 +99,7 @@ def render_env_example(registry: Iterable[EnvVar]) -> str:
      groups: dict[str, list[tuple[str, EnvVar, list[EnvVar]]]] = {}
      for source, rows in sources(list(registry)).items():
          primary = _primary(source, rows)
@@ -869,6 +877,103 @@ index 292dea8..3f5427d 100644
  
  ## 3. Build + start the stack
  In a root shell, in the repository root:
+diff --git a/docs/mvp/exec-state/reports/WS-03.14-report.md b/docs/mvp/exec-state/reports/WS-03.14-report.md
+new file mode 100644
+index 0000000..cb94d3b
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-03.14-report.md
+@@ -0,0 +1,91 @@
++# WS-03.14 report: RS256 signing keys as files, one per signer
++
++Base tree `e626409980999396a0811a3929ee8a40d4c8805a`. No git writes. Followed the section in `W4-W5-readiness.md`; it wins over the brief.
++
++## What was built
++
++- **Registry** (`deploy/env/registry.py`, `env-contract.yaml`): a source `NAME.<service>` is the secret `NAME` of that one service
++  (the loader refuses any other reader) and is mounted there as `/run/secrets/NAME`. `derive` also takes `rsa-user-keyset`,
++  `rsa-user-kid` and `rsa-service-keyset`. A key must be an unencrypted RSA key of 2048 bits or more, and no two signers may
++  share one; messages hold names only.
++- **Strict**: `AUTH_ALGORITHM=RS256` and `AUTH_ACCEPT_LEGACY_HS256="false"` are literals. `AUTH_PRIVATE_KEY_PEM` is required and only
++  user-service mounts it. Each service mounts its own `SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>`. All nine get the files
++  `AUTH_PUBLIC_KEYS_JSON`, `AUTH_ACTIVE_KID`, `SERVICE_TOKEN_PUBLIC_KEYS_JSON`, which the render derives.
++- **Dev**: plain dev has no key and signs HS256. Generated dev files hold all keys; `AUTH_ALGORITHM=RS256` in `.env` then works.
++- `deploy/render_secrets.py` (merges the optional `AUTH_RETIRED_PUBLIC_KEYS_JSON`), `generate_dev_env.py` (text only),
++  `render_env_example.py`, the three compose files, `.env.example`, `scripts/test/gen_e2e_env.py`, `src/solace_testing/e2e.py`.
++- **Runbooks**: `secrets.md` (`new_signing_key NAME`, `new_jwt_key`, a block for a compromise), `STAGING-BRINGUP.md` section 2.
++- Hand-offs: 606 (add part) and 607 done (`ORCHESTRATOR_MEMORY_NODE_TIMEOUT_SECONDS=3`). 208: `LLM_ASSESSOR_TIMEOUT_SECONDS` was
++  registered and set already; a test holds it. Also done: the WS-11.16 request (`ORCHESTRATOR_WS_MAX_FRAME_BYTES=8192`,
++  `ORCHESTRATOR_WS_MESSAGES_PER_MINUTE=30`, the code defaults).
++
++**Outside the declared lists, because the change made them wrong:**
++- `docs/runbooks/backup-restore.md`, point 4: after a restore on a new host it rotated `AUTH_SECRET_KEY` to end revoked sessions.
++  That ends no session once user tokens are RS256. It now rotates `AUTH_PRIVATE_KEY_PEM`, never with `new_jwt_key`.
++- `deploy/env/scan_env_file.py`, one line: `SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>=...` in an env file passed as clean.
++
++Existing tests adapted: `test_mvp_348`, `test_mvp_349`, `test_mvp_352` (tests/deploy), `test_mvp_039_overlay_w1_env.py` (the names that
++are empty in dev), `tests/e2e/test_w3_secrets_injection.py`. Three assertions followed the new behaviour instead of only the setup:
++the signing-key row, the restore check (names another key now) and the signing part of the runbook round trip.
++New cases in `test_mvp_039_gen_e2e_env.py` and `test_mvp_039_e2e_helpers.py`.
++
++## RED
++
++    test_mvp_209_key_provisioning.py     36 failed, 2 passed   (the 2: LLM_ASSESSOR_TIMEOUT_SECONDS, set already)
++      AssertionError: assert ('HS256', 'true') == ('RS256', 'false')     KeyError: 'SERVICE_TOKEN_PUBLIC_KEYS_JSON'
++      Failed: DID NOT RAISE SecretMissingError                             FileNotFoundError: .../SERVICE_TOKEN_PUBLIC_KEYS_JSON
++    test_mvp_039_gen_e2e_env.py          3 failed, 16 passed   (AUTH_PUBLIC_KEYS_JSON: derive names no source)
++    test_mvp_039_e2e_helpers.py -k 209   2 failed              (the key file is not seen; a line of a key stays visible)
++    test_mvp_349 covers_every_registry   1 failed              (the env-file scan)
++    test_mvp_352 restored_database       1 failed              (AUTH_PRIVATE_KEY_PEM not named)
++
++## GREEN and regression
++
++    tests/deploy (Docker cases skipped)                      792 passed, 68 skipped
++    test_mvp_348 + test_mvp_349, Docker cases                28 passed    (real sops and age: create, rotate, compromise, re-key)
++    test_mvp_040 + test_mvp_045, Docker cases                3 passed     (strict files)
++    tests/deploy with Docker, stopped by me after 18 min     130 passed   (d04 to part of test_mvp_037_backup_restore)
++    tests/scripts                                            294 passed, 27 skipped
++    tests/solace_testing                                     1170 passed, 1 failed; the case is adapted, its file then 25 passed
++    tests/build lint gate + import roots                     18 passed
++    tests/bootstrap (349, 055, 091) + alignment contracts    218 passed, 1 skipped
++    tests/security                                           65 passed
++    16 mutations on a copy                                   16 killed
++
++## Proposed rulings
++
++1. The deploy tools make and read keys with `cryptography` alone, not `solace_security.keys` - the tools image has no jwt or
++   structlog - cost if wrong: about 30 lines twice.
++2. `AUTH_RETIRED_PUBLIC_KEYS_JSON` holds the previous user key only, and each entry must stand under its derived id - bounds how long an
++   old key is trusted, and a private or a service key can never be published there - cost: a second rotation within 30 days logs the
++   older sessions out.
++3. It is mounted at user-service although no program reads it - every strict secret has one mounted file, and the pinned tests rely on
++   that - cost: one needless public file.
++4. A key file has real line breaks; SOPS and env files may hold `\n` escapes - one form for every reader - cost: none known.
++5. The two sources and one line named above were edited outside the list - otherwise the restore runbook would leave revoked sessions
++   alive - cost: a small merge conflict.
++6. The WS-11.16 rows are landed too - the brief gives this task every W4 request to WS-03 - cost: two lines.
++
++## Hand-offs
++
++- **WS-07.10**: blank `SERVICE_TOKEN_PRIVATE_KEY_PEM` / `SERVICE_TOKEN_PUBLIC_KEYS_JSON` means "no key" (plain dev). Files hold a PEM with
++  real line breaks and no trailing one. The user `kid` is the first 16 hex characters of the SHA-256 of the public key (DER
++  SubjectPublicKeyInfo), `registry.derive_value`; let the script print or write the same id. KNOWN-LIMITATIONS 3.4 still says HS256.
++- **WS-08.19**: strict always supplies all four `AUTH_*` values; the HS256 fallback of `identity_wiring.py` can go.
++- **Deployment**: an existing SOPS file needs the ten keys before the next render (`--check` names them), and every user logs in again.
++  A developer with older generated files runs `generate_dev_env --rotate` and `docker compose down -v`.
++- **WS-03.15**: `AUTH_ALGORITHM` and `AUTH_ACCEPT_LEGACY_HS256` are dev-only settings now.
++
++## Not verified: the strict run for the controller
++
++No full stack was started. In this tree, after `. docs/mvp/exec-state/tools/cloud/images/activate.sh` and with images of this tree:
++
++    export PYTHONPATH="$PWD:$PWD/src" TELEMETRY_ENABLED=false SOLACE_REQUIRE_REALINFRA=1 SOLACE_E2E_PROFILE=strict
++    .venv/bin/python -m pytest tests/e2e/test_w0_boot_smoke.py tests/e2e/test_w3_secrets_injection.py \
++      tests/e2e/test_w1_crisis_alerting.py -o addopts= -p no:logging -q
++
++Then the first two files with `SOLACE_E2E_PROFILE=dev`. It must show: login with an RS256 token whose `kid` is the file's (HS256 in
++dev), a chat turn, a page to a provisioned clinician, and no key line in any log. The e2e file itself was only collected here.
++
++`docs/mvp/exec-state/tools/cloud/images/` (`backup-base/`, `build-local.sh`, `source-policy.json`) changed in this worktree at 13:08 UTC;
++that was not this task.
 diff --git a/docs/mvp/exec-state/tools/cloud/images/backup-base/Dockerfile b/docs/mvp/exec-state/tools/cloud/images/backup-base/Dockerfile
 new file mode 100644
 index 0000000..f72d073
@@ -966,7 +1071,7 @@ index 01e8932..34b61c8 100644
  Then start everything:
  
 diff --git a/docs/runbooks/secrets.md b/docs/runbooks/secrets.md
-index 84394a2..b812f49 100644
+index 84394a2..b257c0b 100644
 --- a/docs/runbooks/secrets.md
 +++ b/docs/runbooks/secrets.md
 @@ -8,6 +8,9 @@ re-keys them for staging and production (D-07, IF-22, MVP-348, MVP-349).
@@ -979,19 +1084,20 @@ index 84394a2..b812f49 100644
  - `deploy/env/env-contract.yaml` lists every secret, its format and its readers.
  
  | Profile | Where the files come from |
-@@ -71,7 +74,10 @@ COMPOSE_FILE=docker-compose.yml:docker-compose.secrets.yml
+@@ -71,7 +74,11 @@ COMPOSE_FILE=docker-compose.yml:docker-compose.secrets.yml
  - `BASIC_AUTH_PASSWORD` is the password behind `BASIC_AUTH_HASH`. No container mounts it.
  - If the command prints `SOLACE_SECRETS_GID=...` or `SOLACE_SECRETS_DIR=...`, put that line into `.env`. The containers
    read the files through that group.
 -- A container that mounts a missing file does not start: compose reports `bind source path does not exist`.
 +- A container that mounts a missing file does not start: compose reports `bind source path does not exist`. After an
 +  update that added a secret, make the files again with `--rotate` (next lines).
-+- User tokens are signed with HS256 in dev. The generated files hold signing keys too: with the overlay, a line that sets
-+  `AUTH_ALGORITHM` to `RS256` in `.env` makes dev work as strict does.
++- User tokens are signed with HS256 in dev. The generated files hold signing keys too: with the overlay, set
++  `AUTH_ALGORITHM` to `RS256` and `AUTH_ACCEPT_LEGACY_HS256` to `false` in `.env`, and dev signs and checks user tokens
++  as strict does. With the first one alone, every service still accepts an HS256 user token, which strict refuses.
  
  **Rotate:** `python -m deploy.env.generate_dev_env --rotate`, then `docker compose down -v` and start again. Rotation
  replaces every generated value and keeps what you wrote into an optional file. Without `down -v` every service is
-@@ -97,9 +103,11 @@ What the renderer (`python -m deploy.render_secrets`) does:
+@@ -97,9 +104,11 @@ What the renderer (`python -m deploy.render_secrets`) does:
    not on a tmpfs. The files of the last render then stay as they are.
  - **Leave an optional secret out of the file; never write an empty value.** SOPS does not encrypt an empty text, and the
    check refuses it. The renderer writes an empty file for it, and the feature stays off. Optional are
@@ -1006,7 +1112,7 @@ index 84394a2..b812f49 100644
  - It keeps the three Postgres TLS files that it finds in the directory. They come from `gen_certs`, not from SOPS.
  
  ### Create the file of an environment
-@@ -129,7 +137,8 @@ creation_rules:
+@@ -129,7 +138,8 @@ creation_rules:
  EOF
  ```
  
@@ -1016,7 +1122,7 @@ index 84394a2..b812f49 100644
  
  ```bash
  python - <<'PY' | sops --config deploy/secrets/.sops.yaml encrypt --filename-override deploy/secrets/staging.sops.yaml \
-@@ -219,33 +228,48 @@ print(json.dumps(generate_value({v.source: v.format for v in load_registry()}[sy
+@@ -219,33 +229,48 @@ print(json.dumps(generate_value({v.source: v.format for v in load_registry()}[sy
  new_value REDIS_PASSWORD
  ```
  
@@ -1082,7 +1188,7 @@ index 84394a2..b812f49 100644
  | `POSTGRES_PASSWORD`, `POSTGRES_MIGRATOR_PASSWORD`, `POSTGRES_SUPERUSER_PASSWORD` | `new_value` | Also change the database: [Database passwords](#database-passwords). |
  | `ENCRYPTION_MASTER_KEY`, `ENCRYPTION_RETIRED_KEYS_JSON` | the block below | Old records stay readable through `ENCRYPTION_RETIRED_KEYS_JSON`. Never drop an old key while a record or a backup needs it. |
  | `AUDIT_HMAC_KEY`, `AUDIT_HMAC_RETIRED_KEYS_JSON` | not before WS-09.11 | Until then nothing reads `AUDIT_HMAC_RETIRED_KEYS_JSON`, and older audit rows would no longer verify. |
-@@ -313,8 +337,8 @@ sops rotate -i "$FILE"
+@@ -313,8 +338,8 @@ sops rotate -i "$FILE"
  ```
  
  1. `updatekeys` changes who can open the file, and `sops rotate` encrypts it with a new data key. Neither changes a value.
@@ -1246,10 +1352,10 @@ index ce302a3..29fa173 100644
  # ---------------------------------------------------------------------------------------------------------------
 diff --git a/tests/deploy/test_mvp_209_key_provisioning.py b/tests/deploy/test_mvp_209_key_provisioning.py
 new file mode 100644
-index 0000000..6817131
+index 0000000..08ce1b6
 --- /dev/null
 +++ b/tests/deploy/test_mvp_209_key_provisioning.py
-@@ -0,0 +1,324 @@
+@@ -0,0 +1,349 @@
 +"""Supports MVP-209 (WS-03.14): each container holds only its own signing key; only user-service holds the user-token
 +issuer key; strict rejects legacy HS256; the public keysets match the private keys. Every key here is made by the test."""
 +import hashlib
@@ -1263,6 +1369,7 @@ index 0000000..6817131
 +from cryptography.hazmat.primitives import serialization
 +from cryptography.hazmat.primitives.asymmetric import ec, rsa
 +
++from deploy.env import generate_dev_env
 +from deploy.env.generate_dev_env import generate
 +from deploy.env.registry import (
 +    APP_SERVICES,
@@ -1382,6 +1489,23 @@ index 0000000..6817131
 +    token = JWTManager(_auth(r.container_env("user-service")), token_blacklist=InMemoryTokenBlacklist()).create_access_token("u")
 +    peer = JWTManager(_auth(r.container_env("memory-service")), token_blacklist=InMemoryTokenBlacklist())
 +    assert jwt.get_unverified_header(token)["alg"] == "RS256" and peer.decode_token(token, TokenType.ACCESS).success
++
++
++def test_the_dev_switch_of_the_runbook_checks_user_tokens_as_strict_does(render):
++    # with exactly the lines the runbook tells a developer to set: what strict refuses must not pass in dev
++    bullet, = re.findall(r"^- User tokens are signed with HS256 in dev\..*?(?=\n- |\n\n)", RUNBOOK, re.M | re.S)
++    switch = dict(re.findall(r"`(AUTH_\w+)`\s+to\s+`(\w+)`", bullet))
++    assert switch.get("AUTH_ALGORITHM") == "RS256"
++    r = render("dev", environment="development", fragments=(DEV_SECRETS,), overrides=switch)
++    issuer = JWTManager(_auth(r.container_env("user-service")), token_blacklist=InMemoryTokenBlacklist())
++    token = issuer.create_access_token("synthetic-user")
++    shared = r.container_env("safety-service")["AUTH_SECRET_KEY"]
++    forged = jwt.encode(jwt.decode(token, options={"verify_signature": False}), shared, algorithm="HS256")
++    for name in APP_SERVICES:
++        manager = JWTManager(_auth(r.container_env(name)), token_blacklist=InMemoryTokenBlacklist())
++        assert manager.decode_token(token, TokenType.ACCESS).success, name
++        assert manager.decode_token(forged, TokenType.ACCESS).error_code == "INVALID_TOKEN", name
++        assert manager.decode_token(issuer.create_service_token("safety-service", []), TokenType.SERVICE).success, name
 +
 +
 +@pytest.mark.parametrize("profile", ["dev", "strict"])
@@ -1574,6 +1698,13 @@ index 0000000..6817131
 +    text = (REPO / name).read_text(encoding="utf-8")
 +    assert not re.search(r"AUTH_(?:ALGORITHM|ACTIVE_KID|PUBLIC_KEYS_JSON)=", text)
 +    assert "log in again" in text
++
++
++def test_whoever_names_the_dev_switch_to_rs256_names_the_legacy_setting_too(registry):
++    # AUTH_ALGORITHM alone leaves dev accepting HS256 user tokens, which strict refuses
++    note, = (v.notes for v in registry if v.name == "AUTH_ALGORITHM")
++    for text in (note, generate_dev_env.__doc__):
++        assert "RS256" in text and "AUTH_ACCEPT_LEGACY_HS256=false" in text, text
 diff --git a/tests/deploy/test_mvp_348_secrets_store.py b/tests/deploy/test_mvp_348_secrets_store.py
 index 6c9df9a..6d1ceea 100644
 --- a/tests/deploy/test_mvp_348_secrets_store.py
@@ -2039,3 +2170,19 @@ index bbb09a5..b00a4c6 100644
  def test_mvp_039_no_registry_secret_is_treated_as_public():
      data = yaml.safe_load((REPO / "deploy" / "env" / "env-contract.yaml").read_text(encoding="utf-8"))
      secret_sources = {row.get("source") or row["name"] for row in data["variables"] if row.get("secret")}
+diff --git a/tests/solace_testing/test_mvp_039_overlay_w1_env.py b/tests/solace_testing/test_mvp_039_overlay_w1_env.py
+index 83e18de..bb40654 100644
+--- a/tests/solace_testing/test_mvp_039_overlay_w1_env.py
++++ b/tests/solace_testing/test_mvp_039_overlay_w1_env.py
+@@ -145,8 +145,9 @@ def test_mvp_039_alert_mails_go_to_the_ops_mailbox_in_mailpit(render, profile, e
+     assert alertmanager["image"].startswith("prom/alertmanager:")
+ 
+ 
+-# required in strict only: the dev mailpit offers no login
+-STRICT_ONLY = {"EMAIL_SMTP_USERNAME", "EMAIL_SMTP_PASSWORD"}
++# required in strict only: the dev mailpit offers no login, and dev signs HS256, so it has no signing key and no keyset
++STRICT_ONLY = {"EMAIL_SMTP_USERNAME", "EMAIL_SMTP_PASSWORD", "AUTH_PRIVATE_KEY_PEM", "AUTH_PUBLIC_KEYS_JSON",
++               "AUTH_ACTIVE_KID", "SERVICE_TOKEN_PRIVATE_KEY_PEM", "SERVICE_TOKEN_PUBLIC_KEYS_JSON"}
+ 
+ 
+ @pytest.mark.parametrize(("profile", "environment"), STACKS)

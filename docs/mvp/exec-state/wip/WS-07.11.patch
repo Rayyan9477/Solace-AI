@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-07.11-report.md b/docs/mvp/exec-state/reports/WS-07.11-report.md
 new file mode 100644
-index 0000000..cbc0ce9
+index 0000000..b5fb9f1
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-07.11-report.md
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,105 @@
 +# WS-07.11 report: MFA for staff roles and in clinician subject scoping
 +
 +Status: DONE. Base tree `9feb644e3039e4d0c771145a8b5f8628312de8ad`; the head tree is in `snapshots.log` under `WS-07.11:head`.
@@ -83,6 +83,32 @@ index 0000000..cbc0ce9
 +- A running stack and the E2E suites: the controller runs them. By reading, `provision_clinician` in `solace_testing.e2e` enrolls
 +  a factor and signs in with it.
 +- The rest of `tests/realinfra`, and `tests/integration`.
++
++## Fix round 1
++**R0-MINOR-1 (a signed `mfa` claim of `1` or `"true"` counted as a second factor): closed for every HTTP route.**
++- `middleware.py`: `get_current_user` reads the claim of the token that `JWTManager` has just accepted once more
++  (`_mfa_claim_is_true`); a claim that is not the JSON value `true` gives `mfa=False`, the rule of the user service. So
++  `require_mfa_for_roles`, `has_role_with_mfa` and `can_access_subject` all refuse it. The extra read runs only when the lax field says True.
++- `AuthenticatedUser.mfa` is a `StrictBool`: no other caller can build a principal with a value that is only truthy.
++- Answers: `1`, `1.0`, `"1"`, `"true"`, `"True"`, `"t"`, `"yes"`, `"y"`, `"on"` give 403 `MFA_REQUIRED` (200 before). `false`, `0` and `"false"` stay
++  403; `null`, `2` and `""` stay 401 (malformed claims).
++- **`auth.py` is unchanged**: it is not a declared file. `TokenPayload.mfa` itself stays lax; see the hand-off.
++
++Tests: 34 new cases in `test_mvp_344_require_mfa_for_roles.py`, the values sent as signed tokens through the HTTP client.
++RED on the head of round 0: 27 failed, 39 passed (`200 == 403`, `mfa: True`, `DID NOT RAISE`). GREEN: 66 passed.
++Mutations on a copy (removed): 5 of 5 killed.
++
++Regression: `tests/solace_security` 5446 passed; memory 2572; therapy 2157 and 1 xfailed (old mark); personality 825; analytics 623;
++diagnosis 3821; user-service 2258; `tests/contracts` 137; conformance 21; lint gate 4; real infra: `service-auth-authz` 10,
++`test_mvp_120_clinician_scope_pg.py` 5; five orchestrator files that sign in through the middleware 500. No failure. Ruff: both files clean.
++
++Hand-off (owner of `src/solace_security/auth.py`): make `TokenPayload.mfa` strict, with a before-validator that maps every value except `True` to
++`False` (keeps 403) or with `StrictBool` (gives 401; then the 403 rows of the new test become 401). Then remove `_mfa_claim_is_true` and its call.
++Until then a reader of `TokenPayload.mfa` outside `get_current_user` gets the lax value. Today there is one path, the orchestrator WebSocket
++(`from_payload`), and it reads only the consent claim.
++
++Proposed ruling 4: a signed claim of the wrong type counts as "no second factor" (403), not as a malformed token (401) - the same
++answer as the user service, and the user keeps access to their own data - cost if wrong: one line.
 diff --git a/services/analytics-service/src/api.py b/services/analytics-service/src/api.py
 index 04bbd9e..b7a272c 100644
 --- a/services/analytics-service/src/api.py
@@ -634,10 +660,10 @@ index 122c87f..9ef22a1 100644
  def test_mvp_120_an_acknowledged_crisis_episode_gives_access_for_72_hours(world, hours_ago, status) -> None:
      world.checker.acknowledged[(str(world.stranger), str(world.patient.user_id))] = hours_ago
 diff --git a/src/solace_security/middleware.py b/src/solace_security/middleware.py
-index 3c94393..14459d9 100644
+index 3c94393..5392397 100644
 --- a/src/solace_security/middleware.py
 +++ b/src/solace_security/middleware.py
-@@ -20,7 +20,7 @@ Usage:
+@@ -20,18 +20,19 @@ Usage:
  from __future__ import annotations
  
  import os
@@ -646,7 +672,29 @@ index 3c94393..14459d9 100644
  from contextvars import Token
  from functools import lru_cache
  from typing import Any, NoReturn
-@@ -118,6 +118,10 @@ class AuthenticatedUser(BaseModel):
+ from uuid import UUID
+ 
++import jwt
+ import structlog
+ from fastapi import Depends, FastAPI, HTTPException, Request, status
+ from fastapi.dependencies.models import Dependant
+ from fastapi.routing import APIRoute, APIWebSocketRoute
+ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+-from pydantic import BaseModel, Field
++from pydantic import BaseModel, Field, StrictBool
+ from starlette.routing import Mount
+ 
+ from .auth import (
+@@ -69,7 +70,7 @@ class AuthenticatedUser(BaseModel):
+     permissions: list[str] = Field(default_factory=list, description="User permissions")
+     session_id: str | None = Field(default=None, description="Session ID if present")
+     amr: list[str] = Field(default_factory=list, description="Authentication methods")
+-    mfa: bool = Field(default=False, description="MFA completed")
++    mfa: StrictBool = Field(default=False, description="MFA completed")
+     cns: dict | None = Field(default=None, description="Consent claim")
+     locale: str | None = Field(
+         default=None,
+@@ -118,6 +119,10 @@ class AuthenticatedUser(BaseModel):
          """Check if user has any of the specified roles."""
          return bool(set(self.roles) & set(roles))
  
@@ -657,7 +705,33 @@ index 3c94393..14459d9 100644
      def has_all_permissions(self, permissions: list[str]) -> bool:
          """Check if user has all specified permissions (direct or via role)."""
          return set(permissions).issubset(self._get_resolved_permissions())
-@@ -517,7 +521,8 @@ def require_roles(*roles: str) -> Callable:
+@@ -374,6 +379,16 @@ def _obo_user(payload: TokenPayload, jwt_manager: JWTManager) -> AuthenticatedUs
+     )
+ 
+ 
++def _mfa_claim_is_true(verified_token: str) -> bool:
++    """Whether the ``mfa`` claim is the JSON value ``true``, as the user service reads it (D-08).
++
++    ``TokenPayload.mfa`` is a lax boolean: a signed ``1`` or ``"true"`` is already ``True`` there. Only
++    for a token that ``JWTManager`` has just accepted: the signature is not checked a second time.
++    """
++    claims = jwt.decode(verified_token, options={"verify_signature": False})
++    return claims.get("mfa") is True
++
++
+ async def get_current_user(
+     request: Request,
+     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
+@@ -409,6 +424,8 @@ async def get_current_user(
+ 
+     if payload.type == TokenType.ACCESS:
+         user = AuthenticatedUser.from_payload(payload)
++        if user.mfa and not _mfa_claim_is_true(token):
++            user = user.model_copy(update={"mfa": False})
+     elif payload.type == TokenType.SERVICE:
+         user = _obo_user(payload, jwt_manager)
+     else:
+@@ -517,7 +534,8 @@ def require_roles(*roles: str) -> Callable:
          *roles: Role names that the user must have (at least one)
  
      Returns:
@@ -667,7 +741,7 @@ index 3c94393..14459d9 100644
  
      Example:
          @router.delete("/users/{user_id}")
-@@ -543,9 +548,50 @@ def require_roles(*roles: str) -> Callable:
+@@ -543,9 +561,50 @@ def require_roles(*roles: str) -> Callable:
              )
          return user
  
@@ -718,7 +792,7 @@ index 3c94393..14459d9 100644
  def require_permissions(*permissions: str) -> Callable:
      """
      Create a dependency that requires the user to have specific permissions.
-@@ -650,9 +696,9 @@ async def can_access_subject(
+@@ -650,9 +709,9 @@ async def can_access_subject(
      """Whether ``principal`` may reach the PHI of ``subject_user_id`` (IF-04, D-21).
  
      True for the user themself, also through an on-behalf-of token, without a lookup. True for a
@@ -731,7 +805,7 @@ index 3c94393..14459d9 100644
      ``PostgresSubjectAccessChecker()``; a failed lookup raises and is never an answer.
  
      The answer does not depend on the verb: an assigned clinician passes for every one. A route that
-@@ -671,6 +717,8 @@ async def can_access_subject(
+@@ -671,6 +730,8 @@ async def can_access_subject(
          or principal.via_service is not None
      ):
          reason = "role"
@@ -806,10 +880,10 @@ index 38c7abc..bd804f7 100644
  @pytest.fixture(autouse=True)
 diff --git a/tests/solace_security/test_mvp_344_require_mfa_for_roles.py b/tests/solace_security/test_mvp_344_require_mfa_for_roles.py
 new file mode 100644
-index 0000000..323d342
+index 0000000..dbd9c6e
 --- /dev/null
 +++ b/tests/solace_security/test_mvp_344_require_mfa_for_roles.py
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,184 @@
 +"""MVP-344 (supporting; WS-08 closes it): CLINICIAN/ADMIN tokens without mfa=true are refused (D-08)."""
 +from __future__ import annotations
 +
@@ -820,6 +894,7 @@ index 0000000..323d342
 +import pytest
 +from fastapi import Depends, FastAPI, HTTPException
 +from fastapi.testclient import TestClient
++from pydantic import ValidationError
 +from structlog.testing import capture_logs
 +
 +from solace_security import middleware as mw
@@ -828,6 +903,7 @@ index 0000000..323d342
 +    AuthenticatedUser,
 +    authorize_subject,
 +    can_access_subject,
++    get_current_user,
 +    require_mfa_for_roles,
 +    require_roles,
 +)
@@ -837,6 +913,8 @@ index 0000000..323d342
 +MFA_REQUIRED = {"detail": {"code": "MFA_REQUIRED",
 +                           "message": "Multi-factor authentication is required for this account"}}
 +NOT_TRUE = [False, None, 1, "true"]
++# Signed claims that a lax boolean field reads as True.
++COERCED = [1, 1.0, "1", "true", "True", "t", "yes", "y", "on"]
 +
 +
 +def _token(roles, mfa) -> str:
@@ -862,6 +940,11 @@ index 0000000..323d342
 +    async def phi(user: AuthenticatedUser = Depends(require_mfa_for_roles("clinician", "admin"))):
 +        return {"user": user.user_id}
 +
++    @app.get("/subject/{subject_id}")
++    async def subject(subject_id: str, user: AuthenticatedUser = Depends(get_current_user)):
++        return {"allowed": await can_access_subject(user, subject_id, checker=_AssignedChecker()), "mfa": user.mfa,
++                "admin": user.has_role_with_mfa("admin")}
++
 +    return TestClient(app)
 +
 +
@@ -873,6 +956,34 @@ index 0000000..323d342
 +    assert response.status_code == status
 +    if status == 403:
 +        assert response.json() == MFA_REQUIRED
++
++
++@pytest.mark.parametrize("claim,status", [*[(value, 403) for value in COERCED],
++                                          (False, 403), (0, 403), ("false", 403), (None, 401), (2, 401), ("", 401)])
++def test_a_signed_claim_that_is_not_the_value_true_is_refused(client, claim, status):
++    token = _token(["admin"], claim)
++    response = client.get("/phi", headers={"Authorization": f"Bearer {token}"})
++    assert response.status_code == status
++    if status == 403:
++        assert response.json() == MFA_REQUIRED
++
++
++@pytest.mark.parametrize("claim", COERCED)
++def test_a_signed_claim_that_is_only_truthy_is_no_second_factor_in_a_handler(client, claim):
++    headers = {"Authorization": f"Bearer {_token(['clinician', 'admin'], claim)}"}
++    response = client.get(f"/subject/{uuid4()}", headers=headers)
++    assert (response.status_code, response.json()) == (200, {"allowed": False, "mfa": False, "admin": False})
++
++
++def test_the_signed_claim_true_is_a_second_factor_in_a_handler(client):
++    headers = {"Authorization": f"Bearer {_token(['clinician', 'admin'], True)}"}
++    assert client.get(f"/subject/{uuid4()}", headers=headers).json() == {"allowed": True, "mfa": True, "admin": True}
++
++
++@pytest.mark.parametrize("claim", COERCED)
++def test_a_principal_is_not_built_with_a_value_that_is_only_truthy(claim):
++    with pytest.raises(ValidationError):
++        AuthenticatedUser(user_id=str(uuid4()), token_type=TokenType.ACCESS, roles=["admin"], mfa=claim)
 +
 +
 +def test_obo_principal_is_not_blocked(client):

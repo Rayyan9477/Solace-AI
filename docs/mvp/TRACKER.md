@@ -13,7 +13,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 42 | 8 | 53 | 0 | 231 | 0 | 0 | 334 |
+| Tasks | 42 | 7 | 54 | 0 | 231 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
@@ -455,7 +455,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | Task | Title | Sev | Review | Model | Infra | Waits on (same phase) | Covers | Status | Notes |
 |---|---|---|---|---|---|---|---|---|---|
 | [WS-16.15](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-1615-phase-advancement-follows-met-diagnostic-criteria-one-step-per-two-turns-and-adjustment-disorder-never-drives-it) | Phase advancement follows met diagnostic criteria, one step per two turns, and Adjustment Disorder never drives it | high | safety-critical | Opus | no | - | MVP-048 | `todo` |  |
-| [WS-16.16](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-1616-symptom-patterns-match-inflected-words) | Symptom patterns match inflected words | high | safety-critical | Opus | no | WS-16.15 | MVP-050 | `in-progress` | cloud lane, 2026-12-25 |
+| [WS-16.16](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-1616-symptom-patterns-match-inflected-words) | Symptom patterns match inflected words | high | safety-critical | Opus | no | WS-16.15 | MVP-050 | `review` | built and reviewed clean, tree 587bc4a; held patch until the W4 barrier (W5; with 16.17) |
 | [WS-16.17](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-1617-severity-comes-from-modifiers-in-the-symptoms-own-clause-never-downgrades-a-severe-symptom-and-negated-mood-words-are-skipped) | Severity comes from modifiers in the symptom's own clause, never downgrades a severe symptom, and negated mood words are skipped | medium | safety-critical | Opus | no | WS-16.16 | MVP-129 | `in-progress` | cloud lane, 2026-12-25 |
 | [WS-15.17](../superpowers/plans/2026-10-18-mvp-remediation/WS-15-therapy-service.md#task-ws-1517-stage-1-technique-filter-follows-the-diagnosis-and-at-risk-sessions-contraindicate-exposure) | Stage-1 technique filter follows the diagnosis and at-risk sessions contraindicate exposure | medium | safety-critical | Opus | no | - | MVP-203 | `in-progress` | early lane 2026-12-25 |
 | [WS-16.18](../superpowers/plans/2026-10-18-mvp-remediation/WS-16-diagnosis-service.md#task-ws-1618-the-differential-honours-minimum-criteria-duration-and-exclusions-and-panic-fear-and-psychomotor-criteria-are-extractable) | The differential honours minimum criteria, duration and exclusions, and panic, fear and psychomotor criteria are extractable | medium | safety-critical | Opus | no | WS-16.17 | MVP-126 | `todo` |  |

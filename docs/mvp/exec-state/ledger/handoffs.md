@@ -1417,3 +1417,4 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-08.F1) Owner of src/solace_security/audit.py: event types of their own for new recovery codes and for an operator reset, if reports need them.
 - [ ] (from WS-08.F1) No command or route suspends an account. The runbook sends the operator to the engineering team when the mailbox is in other hands too.
 - [ ] (from WS-08.F1) Owner of src/solace_security/rate_limit.py: count /api/v1/auth/mfa/recovery-codes for each user, as the enroll routes are, and then change its limit line in docs/api/auth.md. The page now describes today's keying (for each client address).
+- [ ] (from the hold of WS-16.16) test_mvp_129_a_run_of_marks_before_many_words_in_one_clause_costs_no_more compares process time at two lengths and failed once under load (green twice alone): take the best of up to three rounds, as the hedge test of tests/clinical does, before W5 lands.
