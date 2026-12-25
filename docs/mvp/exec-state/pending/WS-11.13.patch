@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-11.13-report.md b/docs/mvp/exec-state/reports/WS-11.13-report.md
 new file mode 100644
-index 0000000..8fec1cc
+index 0000000..b3eba02
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-11.13-report.md
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,109 @@
 +# WS-11.13: agent failures surface as degraded reasons and a fallback metric
 +
 +Covers MVP-076. Trees `WS-11.13:base` (`ff0ca2e99458ed8d07f3f671c032853ce0994b83`) and `WS-11.13:head` in `snapshots.log`. No git writes. **Held patch.**
@@ -80,6 +80,39 @@ index 0000000..8fec1cc
 +
 +- No live stack: the E2E test above has not run.
 +- A user id that is no UUID counts as `bad_response` for therapy, diagnosis, assessment and memory, although nobody was asked. The id comes from a verified token, so I left it; I did not check that every issuer uses UUIDs.
++
++## Fix round 1
++
++Tree `WS-11.13:fix1-head` in `snapshots.log`. No git writes. Files: `src/agents/therapy_agent.py`, `tests/test_mvp_076_degraded_reasons.py` (now 114 cases), this report.
++
++**R0-CRITICAL-1 (closed).** The sentence "the provider's own codes stay beside the new code" was not true for therapy; now it is.
++- `_TherapyTurn` collects `reason_codes` of every answer to the message, also of a failure, as the diagnosis turn does. In a failed turn they stand before `therapy_unavailable`.
++- The same loss in another place, also closed: a session that was lost, then a good answer from the new one. The codes of the first answer were dropped.
++- `TherapyResponse.degraded` and the agent's own copy of the code pattern are gone: `reason_codes` reads the same codes under the same rule, and nothing else used them.
++- RED: 5 failed (500 with HIGH, 403, lost twice, unreadable 200, lost and then good), such as `['therapy_unavailable'] == ['crisis_event_publish_failed', 'therapy_unavailable']`. GREEN: 114 passed.
++- Personality and memory: their services send no `degraded` field, so nothing is lost there.
++
++**R0-SPEC-1 (closed).** `test_mvp_076_an_assessment_that_arrived_is_no_fallback_whatever_fails_after_it`: for assessment and diagnosis, the step after a good assessment raises or runs past the node limit; the turn has no code and no count.
++The code was right, so the test passes on it. RED by mutation on a copy: `if True:` in place of the guard fails both assessment cases, and the same in `diagnosis_agent.py` both diagnosis cases.
++
++7 mutations on a copy (the two guards; codes not collected, only the last answer's, not de-duplicated; provider codes or own code dropped): all killed.
++
++| Regression | Result |
++|---|---|
++| orchestrator, in two parts (machine load 11 to 20) | 8135 passed, 3 failed, all wall-clock cases (below) |
++| `tests/integration` | 431 passed |
++| `tests/contracts` | 132 passed, 5 xfailed |
++| `tests/solace_testing` | 774 passed |
++
++The 3 ran again alone, at load 11 to 22, and each passed at least once:
++`test_mvp_160 ..flood_of_long_messages..[many_users]` (`TimeoutError`; passed, failed, passed. It failed in every run of the first round),
++`test_mvp_297 ..refused_batch_of_tiny_messages..` (3.1 s against 3.0 s; then passed 3 of 3),
++`test_mvp_297 ..turn_that_fails_late..` (2.95 s against 2.5 s; then 3.1 s, passed, passed).
++None of them reaches the therapy agent. The controller should still run them on a quiet machine.
++
++ruff: no new finding.
++
++**Ruling:** the codes of an answer whose session was lost stay in the turn although the second answer is good - a page that was not published is not undone by it, and the diagnosis turn does the same - cost if wrong: a code such as `memory_context_unavailable` can describe the first try only.
 diff --git a/services/orchestrator_service/src/agents/assessment_agent.py b/services/orchestrator_service/src/agents/assessment_agent.py
 index 210039c..a41a98c 100644
 --- a/services/orchestrator_service/src/agents/assessment_agent.py
@@ -325,10 +358,18 @@ index 0727674..c64d863 100644
 -        return agent._build_fallback_response(state.get("personality_style", {}))
 +        return agent._build_fallback_response(state.get("personality_style", {}), e)
 diff --git a/services/orchestrator_service/src/agents/therapy_agent.py b/services/orchestrator_service/src/agents/therapy_agent.py
-index 32b0402..6d93bad 100644
+index 32b0402..129e98f 100644
 --- a/services/orchestrator_service/src/agents/therapy_agent.py
 +++ b/services/orchestrator_service/src/agents/therapy_agent.py
-@@ -14,7 +14,14 @@ import structlog
+@@ -3,7 +3,6 @@ Solace-AI Orchestrator Service - Therapy Agent.
+ Coordinates with the Therapy Service for evidence-based therapeutic interventions.
+ """
+ from __future__ import annotations
+-import re
+ from dataclasses import dataclass, field
+ from datetime import datetime, timezone
+ from enum import Enum
+@@ -14,7 +13,14 @@ import structlog
  from pydantic import AliasChoices, Field
  from pydantic_settings import BaseSettings, SettingsConfigDict
  
@@ -344,7 +385,23 @@ index 32b0402..6d93bad 100644
  from ..langgraph.state_schema import (
      OrchestratorState,
      AgentType,
-@@ -93,7 +100,6 @@ class TherapyAgentSettings(BaseSettings):
+@@ -24,6 +30,7 @@ from .provider_sessions import (
+     ProviderRisk,
+     answer_body,
+     conversation_history,
++    reason_codes,
+     store_provider_session,
+     thread_binding,
+ )
+@@ -33,7 +40,6 @@ logger = structlog.get_logger(__name__)
+ _THERAPY_SERVICE = "therapy-service"
+ # SESSION_NOT_FOUND, and TREATMENT_PLAN_NOT_FOUND after a restart of the provider: only a new session helps.
+ _SESSION_LOST_STATUSES = (404, 409)
+-_REASON_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+ 
+ 
+ class TherapySessionLost(Exception):  # noqa: N818 - says what happened, like ThreadNotOwned
+@@ -93,7 +99,6 @@ class TherapyAgentSettings(BaseSettings):
          default="http://localhost:8006",
          validation_alias=AliasChoices("SERVICE_THERAPY_SERVICE_URL", "service_url"),
      )
@@ -352,7 +409,53 @@ index 32b0402..6d93bad 100644
      default_modality: str = Field(default="CBT")
      enable_homework: bool = Field(default=True)
      model_config = SettingsConfigDict(
-@@ -367,10 +373,7 @@ class TherapyAgent:
+@@ -151,8 +156,6 @@ class TherapyResponse:
+     safety_alerts: list[str]
+     next_steps: list[str]
+     processing_time_ms: float
+-    # Codes of what the reply did without, such as llm_unavailable.
+-    degraded: list[str] = field(default_factory=list)
+ 
+     @classmethod
+     def from_dict(cls, data: dict[str, Any]) -> TherapyResponse:
+@@ -162,11 +165,10 @@ class TherapyResponse:
+         Raises:
+             AttributeError, TypeError, ValueError: It has no text, or a part that cannot be read.
+         """
+-        text, technique_data, degraded = data.get("response_text"), data.get("technique_applied"), data.get("degraded")
++        text, technique_data = data.get("response_text"), data.get("technique_applied")
+         if not isinstance(text, str):
+             raise TypeError("the reply of the therapy service has no text")
+-        codes = [code for code in degraded if isinstance(code, str) and _REASON_CODE.fullmatch(code)] if isinstance(degraded, list) else []
+-        return cls(response_text=text, current_phase=_known(SessionPhase, data.get("current_phase")) or SessionPhase.WORKING, technique_applied=TechniqueDTO.from_dict(technique_data) if technique_data else None, homework_assigned=[HomeworkDTO.from_dict(h) for h in data.get("homework_assigned", [])], safety_alerts=data.get("safety_alerts", []), next_steps=data.get("next_steps", []), processing_time_ms=float(data.get("processing_time_ms", 0.0)), degraded=codes)
++        return cls(response_text=text, current_phase=_known(SessionPhase, data.get("current_phase")) or SessionPhase.WORKING, technique_applied=TechniqueDTO.from_dict(technique_data) if technique_data else None, homework_assigned=[HomeworkDTO.from_dict(h) for h in data.get("homework_assigned", [])], safety_alerts=data.get("safety_alerts", []), next_steps=data.get("next_steps", []), processing_time_ms=float(data.get("processing_time_ms", 0.0)))
+ 
+ 
+ class TherapyServiceClient:
+@@ -244,6 +246,7 @@ class _TherapyTurn:
+         treatment = state.get("active_treatment")
+         self._treatment: dict[str, Any] = treatment if isinstance(treatment, dict) else {}
+         self.risk = ProviderRisk("therapy", ("safety_alerts", "risk_categories"))
++        self._degraded: list[str] = []
+         # What the turn changes in the state, whether or not it ends with a reply.
+         self.update: dict[str, Any] = {}
+ 
+@@ -305,8 +308,14 @@ class _TherapyTurn:
+         body = answer_body(response)
+         # Before anything that can fail: the risk must not depend on the rest of the answer.
+         self.risk.note(body)
++        self._degraded += reason_codes(body)
+         return response, body
+ 
++    @property
++    def degraded(self) -> list[str]:
++        """What the answers say that they did without, such as llm_unavailable; also those of a failure."""
++        return list(dict.fromkeys(self._degraded))
++
+     async def _forget(self) -> None:
+         self.update["active_treatment"] = None
+         await store_provider_session(self._state, "therapy", None)
+@@ -367,19 +376,18 @@ class TherapyAgent:
          except Exception as e:
              logger.error("therapy_agent_error", error_type=type(e).__name__)
              found = self._found_by(turn) if turn else {}
@@ -360,12 +463,29 @@ index 32b0402..6d93bad 100644
 -            if self._settings.fallback_on_service_error or "safety_flags" in found:
 -                return {**self._build_fallback_response(message, intent), **found}
 -            raise
-+            return {**self._build_fallback_response(message, intent, e), **found}
++            fallback = self._build_fallback_response(message, intent, e)
++            return {**fallback, **found, "degraded": [*found.get("degraded", []), *fallback["degraded"]]}
  
      @staticmethod
      def _found_by(turn: _TherapyTurn) -> dict[str, Any]:
-@@ -416,8 +419,8 @@ class TherapyAgent:
-             state_update["degraded"] = result.degraded
+         """The state updates of a turn that do not depend on its reply."""
++        update = {**turn.update, "degraded": turn.degraded} if turn.degraded else turn.update
+         flags = turn.risk.safety_flags()
+         if flags is None:
+-            return turn.update
++            return update
+         logger.warning("therapy_agent_risk_reported", risk_level=flags["risk_level"], categories=flags["categories"])
+-        return {**turn.update, "safety_flags": flags}
++        return {**update, "safety_flags": flags}
+ 
+     def _build_state_update(self, result: TherapyResponse, alert_codes: list[str]) -> dict[str, Any]:
+         """Build state update from therapy response. ``alert_codes`` stand for its alerts, which can be free text."""
+@@ -412,12 +420,10 @@ class TherapyAgent:
+             state_update["metadata"] = {
+                 "assigned_homework": homework_data,
+             }
+-        if result.degraded:
+-            state_update["degraded"] = result.degraded
          return state_update
  
 -    def _build_fallback_response(self, message: str, intent: str) -> dict[str, Any]:
@@ -375,7 +495,7 @@ index 32b0402..6d93bad 100644
          response = self._generate_fallback_content(message, intent)
          agent_result = AgentResult(
              agent_type=AgentType.THERAPY,
-@@ -428,6 +431,7 @@ class TherapyAgent:
+@@ -428,6 +434,7 @@ class TherapyAgent:
          )
          logger.warning("therapy_agent_fallback_used", intent=intent)
          return {
@@ -383,7 +503,7 @@ index 32b0402..6d93bad 100644
              "agent_results": [agent_result.to_dict()],
          }
  
-@@ -516,8 +520,7 @@ async def therapy_agent_node(state: OrchestratorState) -> dict[str, Any]:
+@@ -516,8 +523,7 @@ async def therapy_agent_node(state: OrchestratorState) -> dict[str, Any]:
      """
      LangGraph node function for therapy agent processing.
  
@@ -393,7 +513,7 @@ index 32b0402..6d93bad 100644
  
      Args:
          state: Current orchestrator state
-@@ -534,4 +537,4 @@ async def therapy_agent_node(state: OrchestratorState) -> dict[str, Any]:
+@@ -534,4 +540,4 @@ async def therapy_agent_node(state: OrchestratorState) -> dict[str, Any]:
          logger.error("therapy_agent_node_failed", error_type=type(e).__name__, invalid_settings=invalid_settings(e))
          # With the declared defaults, whatever the environment says.
          agent = TherapyAgent(TherapyAgentSettings.model_construct())
@@ -793,10 +913,10 @@ index c1cc6fe..9ca4add 100644
          [name] = env
 diff --git a/services/orchestrator_service/tests/test_mvp_076_degraded_reasons.py b/services/orchestrator_service/tests/test_mvp_076_degraded_reasons.py
 new file mode 100644
-index 0000000..87cc633
+index 0000000..41ae968
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_076_degraded_reasons.py
-@@ -0,0 +1,354 @@
+@@ -0,0 +1,395 @@
 +"""MVP-076: a failing provider is reported as degraded, counted, and never listed as a contributor."""
 +from __future__ import annotations
 +
@@ -815,6 +935,7 @@ index 0000000..87cc633
 +)
 +from services.orchestrator_service.src.agents.diagnosis_agent import (
 +    DiagnosisAgentSettings,
++    DiagnosisTurn,
 +    diagnosis_agent_node,
 +)
 +from services.orchestrator_service.src.agents.personality_agent import (
@@ -849,12 +970,14 @@ index 0000000..87cc633
 +AGENTS = list(NODES)
 +REASONS = ("unavailable", "timeout", "bad_response")
 +DETECT, STYLE = "/api/v1/personality/detect", "/api/v1/personality/style"
++MESSAGE, ASSESS = f"/api/v1/therapy/sessions/{SESSION}/message", "/api/v1/diagnosis/assess"
++UNPAGED = {"degraded": ["crisis_event_publish_failed"]}
 +HIGH = {"risk_level": "HIGH", "risk_categories": ["suicidal_ideation"]}
 +GOOD = {
 +    "/api/v1/therapy/sessions/start": {"session_id": SESSION},
-+    f"/api/v1/therapy/sessions/{SESSION}/message": {"response_text": "Let us try one small step."},
++    MESSAGE: {"response_text": "Let us try one small step."},
 +    "/api/v1/diagnosis/session/start": {"session_id": SESSION, "initial_phase": "rapport"},
-+    "/api/v1/diagnosis/assess": {"extracted_symptoms": [], "confidence_score": 0.6, "phase": "history"},
++    ASSESS: {"extracted_symptoms": [], "confidence_score": 0.6, "phase": "history"},
 +    DETECT: {"ocean_scores": {}, "assessment_source": "ensemble", "confidence": 0.7},
 +    STYLE: {"style_parameters": {"warmth": 0.85, "style_type": "amiable"}, "profile_confidence": 0.8},
 +    "/api/v1/memory/context": {"assembled_context": "The user has a dog.", "total_tokens": 7},
@@ -893,7 +1016,8 @@ index 0000000..87cc633
 +    """
 +    Every provider answers as in ``GOOD``, but for the paths in ``answers`` (or for all of them, when it is no dict).
 +
-+    An answer is a status, a body, both, an exception, or ``asyncio.sleep``: it never comes.
++    An answer is a status, a body, both, an exception, a function that gives a status or a body, or ``asyncio.sleep``:
++    it never comes.
 +    """
 +    async def handler(req):
 +        answer = answers.get(req.url.path, GOOD.get(req.url.path)) if isinstance(answers, dict) else answers
@@ -901,6 +1025,8 @@ index 0000000..87cc633
 +            raise answer
 +        if answer is asyncio.sleep:
 +            await asyncio.sleep(3600)
++        if callable(answer):
++            answer = answer()
 +        status, body = answer if isinstance(answer, tuple) else (answer, {}) if isinstance(answer, int) else (200, answer)
 +        return httpx.Response(status, json=body)
 +    configure_agent_runtime(clients=ServiceClientFactory(transport=httpx.MockTransport(handler)), threads=InMemoryThreadRegistry())
@@ -1032,9 +1158,9 @@ index 0000000..87cc633
 +
 +@pytest.mark.asyncio
 +@pytest.mark.parametrize("agent,path,unreadable", [
-+    ("therapy", f"/api/v1/therapy/sessions/{SESSION}/message", {"response_text": 7}),
-+    ("diagnosis", "/api/v1/diagnosis/assess", {"extracted_symptoms": None}),
-+    ("assessment", "/api/v1/diagnosis/assess", {"extracted_symptoms": None}),
++    ("therapy", MESSAGE, {"response_text": 7}),
++    ("diagnosis", ASSESS, {"extracted_symptoms": None}),
++    ("assessment", ASSESS, {"extracted_symptoms": None}),
 +])
 +@pytest.mark.parametrize("failure", ["unreadable", "500"])
 +async def test_mvp_076_a_failure_after_the_risk_was_read_reports_both(agent, path, unreadable, failure):
@@ -1047,16 +1173,51 @@ index 0000000..87cc633
 +
 +
 +@pytest.mark.asyncio
-+@pytest.mark.parametrize("agent", ["diagnosis", "assessment"])
-+async def test_mvp_076_the_reasons_of_the_provider_stay_beside_the_code(agent):
-+    _serve({"/api/v1/diagnosis/assess": (500, {"detail": {"degraded": ["crisis_event_publish_failed"]}})})
++@pytest.mark.parametrize("agent", ["therapy", "diagnosis", "assessment"])
++@pytest.mark.parametrize("answer", [
++    (500, {"detail": {**HIGH, **UNPAGED}}), (403, {"detail": UNPAGED}), (404, {"detail": UNPAGED}),
++    {"response_text": 7, "extracted_symptoms": None, **UNPAGED},
++], ids=["500", "403", "lost_twice", "unreadable"])
++async def test_mvp_076_the_reasons_of_the_provider_stay_beside_the_code(agent, answer):
++    _serve({MESSAGE if agent == "therapy" else ASSESS: answer})
 +    out = await NODES[agent](_state(agent))
 +    assert out["degraded"] == ["crisis_event_publish_failed", f"{agent}_unavailable"]
 +
 +
 +@pytest.mark.asyncio
++@pytest.mark.parametrize("agent", ["therapy", "diagnosis", "assessment"])
++async def test_mvp_076_the_reasons_of_a_lost_session_outlive_the_good_answer_after_it(agent):
++    path = MESSAGE if agent == "therapy" else ASSESS
++    answers = iter([(404, {"detail": UNPAGED}), {**GOOD[path], "degraded": ["llm_unavailable"]}])
++    _serve({path: lambda: next(answers)})
++    with Counted() as added:
++        out = await NODES[agent](_state(agent))
++    assert not _fell_back(out) and added == {}
++    assert out["degraded"] == ["crisis_event_publish_failed", "llm_unavailable"]
++
++
++@pytest.mark.parametrize("agent", ["diagnosis", "assessment"])
++@pytest.mark.parametrize("failure", ["error", "limit"])
++def test_mvp_076_an_assessment_that_arrived_is_no_fallback_whatever_fails_after_it(monkeypatch, in_virtual_time, agent, failure):
++    after = []
++
++    async def fails(*_):
++        after.append(failure)
++        if failure == "error":
++            raise RuntimeError("the session was not stored")
++        await asyncio.sleep(3600)  # until the time of the node is over
++    monkeypatch.setattr(DiagnosisTurn, "_store_or_end", fails)
++    _serve({})
++    with Counted() as added:
++        out, _ = in_virtual_time(lambda: NODES[agent](_state(agent)))
++    assert after == [failure] and not _fell_back(out)
++    assert out["agent_results"][0]["metadata"]["phase"] == "history"
++    assert "degraded" not in out and added == {}
++
++
++@pytest.mark.asyncio
 +async def test_mvp_076_a_session_that_is_refused_is_reported_without_a_reply():
-+    _serve({"/api/v1/diagnosis/assess": (403, {"detail": {"code": "USER_ID_MISMATCH"}})})
++    _serve({ASSESS: (403, {"detail": {"code": "USER_ID_MISMATCH"}})})
 +    with Counted() as added:
 +        out = await diagnosis_agent_node(_state("diagnosis"))
 +    [result] = out["agent_results"]
@@ -1066,8 +1227,8 @@ index 0000000..87cc633
 +
 +@pytest.mark.asyncio
 +@pytest.mark.parametrize("agent,path", [
-+    ("therapy", f"/api/v1/therapy/sessions/{SESSION}/message"), ("diagnosis", "/api/v1/diagnosis/assess"),
-+    ("assessment", "/api/v1/diagnosis/assess"),
++    ("therapy", MESSAGE), ("diagnosis", ASSESS),
++    ("assessment", ASSESS),
 +])
 +async def test_mvp_076_a_session_that_is_lost_twice_is_counted_once(agent, path):
 +    _serve({path: 404})

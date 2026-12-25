@@ -2293,10 +2293,10 @@ index 0000000..5aa3acf
 +        task.cancel()
 diff --git a/services/orchestrator_service/tests/test_mvp_163_ws_token_lifecycle.py b/services/orchestrator_service/tests/test_mvp_163_ws_token_lifecycle.py
 new file mode 100644
-index 0000000..5a43548
+index 0000000..5ec5e00
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_163_ws_token_lifecycle.py
-@@ -0,0 +1,422 @@
+@@ -0,0 +1,421 @@
 +"""MVP-163: an expired, revoked or swapped token ends the socket instead of being trusted for its lifetime."""
 +from __future__ import annotations
 +
@@ -2554,13 +2554,13 @@ index 0000000..5a43548
 +
 +async def test_mvp_163_an_idle_socket_closes_when_its_token_ends(tokens, monkeypatch):
 +    monkeypatch.setattr(api, "WS_TOKEN_RECHECK_SECONDS", 0.05)
-+    started = time.monotonic()
 +    wire = await _connected(FakeBuilder())
++    connected = time.monotonic()  # the handshake can take long, and no idle check runs in it
 +    async with asyncio.timeout(5):  # on a busy machine a check comes late
-+        while len(tokens.asked) < 3 or time.monotonic() - started < 0.2:
++        while len(tokens.asked) < 3 or time.monotonic() - connected < 0.2:
 +            await asyncio.sleep(0.005)
 +    # One check for each interval, and the one of the handshake: a check costs two reads of the revocation store.
-+    assert wire.code is None and len(tokens.asked) <= 2 + (time.monotonic() - started) / 0.05
++    assert wire.code is None and len(tokens.asked) <= 2 + (time.monotonic() - connected) / 0.05
 +    tokens.subjects.clear()
 +    assert kinds(await wire.ended()) == ["AUTH_EXPIRED"] and wire.code == 4401
 +
@@ -2569,10 +2569,9 @@ index 0000000..5a43548
 +    """In production there are 60 of them before it."""
 +    monkeypatch.setattr(api, "WS_TOKEN_RECHECK_SECONDS", 0.02)
 +    monkeypatch.setattr(api, "WS_IDLE_SECONDS", 1.0)  # room for two of them, also when each comes late
-+    started = time.monotonic()
 +    wire = await _connected(FakeBuilder())
 +    assert await wire.ended() == [] and wire.code == 1000
-+    assert time.monotonic() - started >= 1.0 and len(tokens.asked) >= 3
++    assert time.monotonic() - wire.greeted_at >= 1.0 and len(tokens.asked) >= 3
 +
 +
 +def test_mvp_163_an_idle_socket_is_checked_often_enough_for_a_withdrawn_consent():
@@ -2900,15 +2899,16 @@ index 0000000..ba964a3
 +    await _leave(wire)
 diff --git a/services/orchestrator_service/tests/ws_wire.py b/services/orchestrator_service/tests/ws_wire.py
 new file mode 100644
-index 0000000..966dfb5
+index 0000000..c4185a2
 --- /dev/null
 +++ b/services/orchestrator_service/tests/ws_wire.py
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,126 @@
 +"""A client socket on the test's own event loop, for the tests of the WebSocket handler (WS-11.16, 11.17, 11.19)."""
 +from __future__ import annotations
 +
 +import asyncio
 +import json
++import time
 +from unittest.mock import MagicMock
 +
 +from fastapi import FastAPI
@@ -2977,6 +2977,7 @@ index 0000000..966dfb5
 +    def __init__(self, app, session="s1", crosses=(), token="t"):
 +        self._inbox, self._sent, self._crosses, self._gone = asyncio.Queue(), asyncio.Queue(), crosses, False
 +        self.code = self.reason = None
++        self.greeted_at = None  # when the server sent its first frame (monotonic)
 +        self._inbox.put_nowait({"type": "websocket.connect"})
 +        path = f"{BASE}/ws/{session}"
 +        scope = {"type": "websocket", "scheme": "ws", "path": path, "raw_path": path.encode(), "root_path": "",
@@ -2988,6 +2989,7 @@ index 0000000..966dfb5
 +        if self._gone:
 +            raise OSError("client disconnected")
 +        if message["type"] == "websocket.send":
++            self.greeted_at = self.greeted_at or time.monotonic()
 +            self._sent.put_nowait(json.loads(message["text"]))
 +        elif message["type"] == "websocket.close":
 +            self.code, self.reason = message["code"], message.get("reason")

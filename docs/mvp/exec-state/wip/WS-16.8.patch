@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-16.8-report.md b/docs/mvp/exec-state/reports/WS-16.8-report.md
 new file mode 100644
-index 0000000..6fdb54b
+index 0000000..146e508
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-16.8-report.md
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,247 @@
 +# WS-16.8 report: session row, record and `diagnosis.completed` event in one transaction, encrypted, under RLS
 +
 +Covers MVP-128, MVP-253. Status: DONE_WITH_CONCERNS. **Held patch** (W2). Base tree `8cd8f73e9ec2c411d90db7f70f84889b9fd4c19b`, boundary to
@@ -205,6 +205,52 @@ index 0000000..6fdb54b
 +  turn would have to read Postgres.
 +- If Redis is lost while two workers have different turns of a session, the one that ends first wins; the other copy is dropped, and `session_ended_elsewhere` is logged. Only the turns that Redis never had are counted there.
 +- Copies in memory are still never evicted; they can do no harm any more, but they take memory.
++
++## Fix round 3
++
++Both findings are closed, with their class. Start tree `409d045772fef207edcd5b1dcd66f69179865152`, head: line `WS-16.8:fix3-head`. No git writes.
++
++**CRITICAL-1.** Before `end_session` takes its snapshot, it writes what only this process has to the store, and then reads the session again. So every read of another worker either
++finds the turn or is older than the row. If the store does not take the write, the end goes on as before.
++
++- "What only this process has" is found with a digest of the content at the last write or read (`has_unstored`), not with the count of the messages. The count misses a crisis that was
++  kept while the session could not be read (it has a flag and a watch, but no message) and a corrected reply.
++- The second read is needed: a worker that asks between the time stamp of the write and its commit has a later `updated_at` and lacks the turn.
++- An end that has nothing new writes nothing. Otherwise two ends at once would change the session for each other again and again.
++
++**CRITICAL-2.** `_load_session` repeats the read when the copy that it asked about is no longer the one in memory, so there is no `KeyError` (also when an erasure takes the copy).
++`_drop_ended` now counts as a deletion: an older answer of the store no longer brings a dropped copy back.
++
++The two probes of the reviewer now give: case D, both ends return 4 messages and the final row has the crisis; case E, the final row has 6 messages, the flag and CRISIS; the three requests, 404 for the calm and for the crisis turn.
++
++**Files:** `domain/service.py`, `domain/models.py` (`stored_digest`, never stored), `infrastructure/redis_session_repository.py`; tests: `test_mvp_128_an_end_meets_a_turn.py` (29 new cases).
++Set-up only, as an end now writes too: two older cases of that file and `test_mvp_047_a_deletion_that_lands_before_the_write_of_a_crisis_turn_...` in `test_mvp_046_...` (their hook held or
++refused every write, and now does so for the write of the turn only, or until the delete). No assertion changed.
++
++**RED** (the final tests on the source of the start tree): 22 of the 29 new cases failed: 15 because of the behaviour, and seven because `has_unstored` did not exist. The seven
++that passed guard what was right already: an end whose write fails (1), an end that has nothing to write (4), and the crisis turn in CRITICAL-2 (2).
++
++**Mutants** on a copy, control green: 13 of 13 are caught.
++
++| Suite after the fix | Result |
++|---|---|
++| `services/diagnosis_service/tests` | 3321 passed |
++| `tests/realinfra/diagnosis-service` | 34 passed |
++| `tests/integration` | 429 passed |
++| `tests/migrations` (real infra) | 142 passed |
++| `tests/contracts` | 91 passed, 6 xfailed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| `tests/build`: import roots and lint gate | 18 passed |
++
++**Ruling:**
++
++14. An end first stores the turns that the store never got, and each such write uses one of its `MAX_END_SAVES` attempts - otherwise a later read elsewhere counts as newer than the row that has
++    them - cost if wrong: one more write for the few ends that have such a turn, and up to 1.5 s more per attempt while Redis reads but does not write.
++
++**Still open:**
++
++- If Redis answers reads but refuses the write of the end as well, both forms of CRITICAL-1 are still possible. The turn and the end then have an error in the log, and the turn said `session_persist_failed`.
++- Controller, for the merge: the new hunks in `service.py` are in `_load_session`, `_drop_ended` and `end_session`.
 diff --git a/docs/mvp/exec-state/reports/WS-16.9-report.md b/docs/mvp/exec-state/reports/WS-16.9-report.md
 new file mode 100644
 index 0000000..5ea89c8
@@ -363,7 +409,7 @@ index c7a2efb..7762baf 100644
  @dataclass
  class AssessmentResult:
 diff --git a/services/diagnosis_service/src/domain/service.py b/services/diagnosis_service/src/domain/service.py
-index 66c7570..c5e829d 100644
+index 66c7570..198d6bb 100644
 --- a/services/diagnosis_service/src/domain/service.py
 +++ b/services/diagnosis_service/src/domain/service.py
 @@ -12,33 +12,37 @@ from dataclasses import dataclass, field
@@ -557,7 +603,7 @@ index 66c7570..c5e829d 100644
              return session
  
      async def extract_symptoms(self, user_id: UUID, session_id: UUID, message: str,
-@@ -1069,58 +1118,171 @@ class DiagnosisService(ServiceBase):
+@@ -1069,58 +1118,172 @@ class DiagnosisService(ServiceBase):
          return f"Welcome to session {session_number}. How have things been for you?"
  
      async def end_session(self, user_id: UUID, session_id: UUID, generate_summary: bool) -> SessionEndResult:
@@ -591,8 +637,9 @@ index 66c7570..c5e829d 100644
 +            # old, and the stored session could not be deleted either.
 +            session = self._checked(await self._load_session(session_id), session_id, user_id, "end_session")
 +            if (self._session_store is not None and has_unstored(session, self._history_limits)
-+                    and await self._persist_session(session)):
-+                # Read it again: only a copy that is from after the write is later than all that lack the turn.
++                    and (await self._persist_session(session) or session.removed)):
++                # Read it again: only a copy that is from after the write is later than all that lack the turn. And a
++                # session whose user was erased meanwhile is not there any more, and must not be saved.
 +                continue
 +            session = session.snapshot()
 +            # The moment that this copy is from, so that it replaces the row of an earlier end only. That is now, or the
@@ -776,7 +823,7 @@ index 66c7570..c5e829d 100644
      def _generate_session_summary(self, session: SessionState) -> str:
          """Generate session summary."""
          primary = session.differential.primary.name if session.differential and session.differential.primary else "undetermined"
-@@ -1134,8 +1296,10 @@ class DiagnosisService(ServiceBase):
+@@ -1134,8 +1297,10 @@ class DiagnosisService(ServiceBase):
          return recs
  
      def _store_session_history(self, user_id: UUID, session: SessionState) -> None:
@@ -789,7 +836,7 @@ index 66c7570..c5e829d 100644
              "session_id": str(session.session_id), "date": session.started_at.isoformat(),
              "phase": session.phase.value, "symptom_count": len(session.symptoms),
              "differential": session.differential.model_dump() if session.differential else None})
-@@ -1155,8 +1319,10 @@ class DiagnosisService(ServiceBase):
+@@ -1155,8 +1320,10 @@ class DiagnosisService(ServiceBase):
                      "symptom_count": len(r.symptom_summary),
                  } for r in records]
                  return HistoryResult(sessions=sessions)
@@ -2532,7 +2579,7 @@ index c103117..b6e0cd7 100644
 +        await service.end_session(owner, sid, True)
 +    assert bridged == [] and [e.event_type for e in runtime.event_plane.events] == ["diagnosis.completed"]
 diff --git a/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py b/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py
-index 1a4b69b..92e5176 100644
+index 1a4b69b..34de765 100644
 --- a/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py
 +++ b/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py
 @@ -386,9 +386,9 @@ class _Store(DiagnosisSessionStore):
@@ -2596,12 +2643,13 @@ index 1a4b69b..92e5176 100644
  
  
  async def _removal(erased: bool):
-@@ -651,10 +651,10 @@ async def test_mvp_047_a_deletion_that_lands_before_the_write_of_a_crisis_turn_d
+@@ -651,10 +651,11 @@ async def test_mvp_047_a_deletion_that_lands_before_the_write_of_a_crisis_turn_d
      svc, store, uid, sid, remove = await _removal(erased)
      save = store.save_session_cas_merge
  
 -    async def _save_after_the_deletion(session, max_retries: int = 5):
 +    async def _save_after_the_deletion(session, max_retries: int = 5, **parts):
++        store.save_session_cas_merge = save  # only the write of the turn waits: an end writes too
          store.go.set()
          await remove()
 -        await save(session, max_retries)
@@ -2609,7 +2657,7 @@ index 1a4b69b..92e5176 100644
  
      store.save_session_cas_merge = _save_after_the_deletion
      result = await asyncio.wait_for(_assess(svc, uid, sid, CRITICAL), 5)
-@@ -671,7 +671,10 @@ async def test_mvp_047_a_deletion_that_failed_can_be_repeated(erased) -> None:
+@@ -671,7 +672,10 @@ async def test_mvp_047_a_deletion_that_failed_can_be_repeated(erased) -> None:
      svc, store, uid, sid, remove = await _removal(erased)
      store.delete_error = redis.exceptions.ConnectionError("synthetic")
      store.go.set()
@@ -2664,10 +2712,10 @@ index a6d46f7..9a525f4 100644
      store = _Failing(client=one._client)
 diff --git a/services/diagnosis_service/tests/test_mvp_128_an_end_meets_a_turn.py b/services/diagnosis_service/tests/test_mvp_128_an_end_meets_a_turn.py
 new file mode 100644
-index 0000000..b2b0531
+index 0000000..4df38c4
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_128_an_end_meets_a_turn.py
-@@ -0,0 +1,1044 @@
+@@ -0,0 +1,1094 @@
 +"""MVP-128: the end of a session removes only what it has saved. A turn that is answered while the session row is being
 +written, here or on another worker, is in the row, and an older end never replaces a later one."""
 +from __future__ import annotations
@@ -2698,6 +2746,7 @@ index 0000000..b2b0531
 +from services.diagnosis_service.src.infrastructure.redis_session_repository import (
 +    DiagnosisSessionStore,
 +    SessionPersistConflict,
++    has_unstored,
 +)
 +from services.diagnosis_service.src.schemas import DiagnosisPhase
 +from services.diagnosis_service.tests.fixtures import InMemoryDiagnosisRepository
@@ -2866,9 +2915,9 @@ index 0000000..b2b0531
 +    store = here._session_store
 +    good, store.save_session_cas_merge = store.save_session_cas_merge, None  # any use fails
 +    assert (await _assess(here, uid, sid, f"{CALM} here")).degraded == ["session_persist_failed"]
-+    store.save_session_cas_merge = good
 +
 +    async def _turn() -> None:
++        store.save_session_cas_merge = good  # until now the end could not store the turn either
 +        assert (await _assess(there, uid, sid, f"{CALM} there")).degraded == []
 +
 +    store.before_delete = _turn
@@ -2884,6 +2933,7 @@ index 0000000..b2b0531
 +    save = store.try_save_session
 +
 +    async def _slow(session):
++        store.try_save_session = save  # only the write of the turn waits
 +        writes.set()
 +        await go.wait()
 +        return await save(session)
@@ -3254,8 +3304,14 @@ index 0000000..b2b0531
 +
 +
 +async def _keep_a_crisis_to_itself(worker, uid, sid, how: str) -> None:
-+    """A crisis turn that only the memory of ``worker`` has, as Redis did not take it."""
++    """A crisis turn that only the memory of ``worker`` has: Redis did not take it, or came back without it."""
 +    store = worker._session_store
++    await worker.get_session_state(sid, uid)
++    if how == "redis-went-back":
++        older = await store._client.get(store._session_key(sid))
++        assert (await _assess(worker, uid, sid, CRISIS_TEXT)).degraded == []
++        await store._client.set(store._session_key(sid), older)
++        return
 +    save, read = store.save_session_cas_merge, store.get_session
 +    store.save_session_cas_merge = None  # any use fails
 +    if how != "not-stored":
@@ -3268,7 +3324,8 @@ index 0000000..b2b0531
 +
 +
 +@pytest.mark.parametrize("how, redis_is_empty", [
-+    ("not-stored", False), ("not-read", False), ("kept-until-read", False), ("not-stored", True), ("not-read", True)])
++    ("not-stored", False), ("not-read", False), ("kept-until-read", False), ("redis-went-back", False),
++    ("not-stored", True), ("not-read", True)])
 +async def test_mvp_128_an_end_elsewhere_does_not_replace_a_row_with_a_turn_that_redis_never_got(
 +        how, redis_is_empty) -> None:
 +    """The caller repeats the end, and the second one reaches a worker that knows the session from Redis only. It reads
@@ -3306,7 +3363,7 @@ index 0000000..b2b0531
 +    assert await _nothing_left(there, sid) and here._active_sessions == {}
 +
 +
-+@pytest.mark.parametrize("how", ["not-stored", "not-read", "kept-until-read"])
++@pytest.mark.parametrize("how", ["not-stored", "not-read", "kept-until-read", "redis-went-back"])
 +async def test_mvp_128_a_copy_read_during_an_end_does_not_replace_its_row_when_the_mark_is_lost(how) -> None:
 +    here, there, repo, uid, sid = await _workers("two")
 +    await _keep_a_crisis_to_itself(there, uid, sid, how)
@@ -3381,6 +3438,29 @@ index 0000000..b2b0531
 +    row = await repo.get_session(sid)
 +    assert _texts(row) == [SYMPTOMS, CRISIS_TEXT] and row.safety_flags and len(repo.rows) == 1
 +    assert await _nothing_left(here, sid)
++
++
++@pytest.mark.parametrize("redis_takes_it", [True, False])
++async def test_mvp_128_an_erasure_while_an_end_writes_its_turn_leaves_nothing(redis_takes_it) -> None:
++    """The end does not save the copy that it still holds: its user has been told that everything is gone."""
++    publisher = CapturingPublisher()
++    here, _, repo, uid, sid = await _workers("one", event_publisher=publisher.publish)
++    await _keep_a_crisis_to_itself(here, uid, sid, "not-stored")
++    sent, save, erased = len(publisher.events), here._session_store.try_save_session, []
++
++    async def _erase(session):
++        if not erased:
++            await here.delete_user_data(uid)
++            erased.append(await repo.get_session(sid))
++        if not redis_takes_it:
++            raise ConnectionError
++        return await save(session)
++
++    here._session_store.try_save_session = _erase
++    with pytest.raises(DiagnosisSessionNotFound):
++        await here.end_session(uid, sid, True)
++    assert erased == [None] and repo.rows == [] and await repo.get_session(sid) is None
++    assert uid not in here._user_history and len(publisher.events) == sent and await _nothing_left(here, sid)
 +
 +
 +@pytest.mark.parametrize("copy_is", ["written", "read", "adopted", "merged"])
@@ -3698,12 +3778,16 @@ index 0000000..b2b0531
 +# --- 5. the snapshot ----------------------------------------------------------------------------------------
 +
 +
-+@pytest.mark.parametrize("change", [
-+    lambda s: s.messages.append({"role": "user", "content": "new"}), lambda s: s.messages[0].update(content="new"),
-+    lambda s: s.safety_flags.append("new"), lambda s: s.symptoms.append(s.symptoms[0]),
-+    lambda s: s.reasoning_history.append(s.reasoning_history[0]), lambda s: setattr(s, "phase", DiagnosisPhase.CLOSURE),
-+    lambda s: setattr(s, "crisis_watch_turns_left", 9), lambda s: setattr(s, "write_id", "new")],
-+    ids=["message", "reply", "flag", "symptom", "step", "phase", "watch", "write"])
++changes = {
++    "message": lambda s: s.messages.append({"role": "user", "content": "new"}),
++    "reply": lambda s: s.messages[0].update(content="new"),
++    "flag": lambda s: s.safety_flags.append("new"), "symptom": lambda s: s.symptoms.append(s.symptoms[0]),
++    "step": lambda s: s.reasoning_history.append(s.reasoning_history[0]),
++    "phase": lambda s: setattr(s, "phase", DiagnosisPhase.CLOSURE),
++    "watch": lambda s: setattr(s, "crisis_watch_turns_left", 9), "write": lambda s: setattr(s, "write_id", "new")}
++
++
++@pytest.mark.parametrize("change", changes.values(), ids=changes)
 +async def test_mvp_128_a_snapshot_shows_every_change_and_takes_none_over(change) -> None:
 +    here, _, _, _, sid = await _workers("one")
 +    session = here._active_sessions[sid]
@@ -3712,6 +3796,20 @@ index 0000000..b2b0531
 +    assert saved == session
 +    change(session)
 +    assert saved != session and saved == before
++
++
++@pytest.mark.parametrize("change", [c for name, c in changes.items() if name != "write"],
++                         ids=[name for name in changes if name != "write"])
++async def test_mvp_128_a_copy_knows_whether_the_store_has_all_of_it(change) -> None:
++    here, _, _, _, sid = await _workers("one")
++    store, written = here._session_store, here._active_sessions[sid]
++    for session in (written, await store.get_session(sid)):
++        assert not has_unstored(session, store.settings)
++        change(session)
++        assert has_unstored(session, store.settings)
++    await store.save_session_cas_merge(written)
++    assert not has_unstored(written, store.settings)
++    assert has_unstored(SessionState(), store.settings)  # nobody has stored it yet
 diff --git a/services/diagnosis_service/tests/test_mvp_252_session_blob_encrypted.py b/services/diagnosis_service/tests/test_mvp_252_session_blob_encrypted.py
 new file mode 100644
 index 0000000..91086fc

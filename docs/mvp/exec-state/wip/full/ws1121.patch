@@ -3344,10 +3344,10 @@ index cb16e66..c556c3e 100644
      services, and may it stay for the fallback of §11.6?
  26. (D-06) Pages that wait for the database are lost at a crash, and at a normal stop or redeploy while the database is
 diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
-index 02c763c..7e5c151 100644
+index 02c763c..2f141d8 100644
 --- a/docs/KNOWN-LIMITATIONS.md
 +++ b/docs/KNOWN-LIMITATIONS.md
-@@ -44,6 +44,35 @@ Hofstede-dimensional adaptation (individualism, power distance,
+@@ -44,6 +44,38 @@ Hofstede-dimensional adaptation (individualism, power distance,
  uncertainty avoidance, masculinity-femininity) was specified in the
  design but not implemented. Style adaptation is currently OCEAN-only.
  
@@ -3374,16 +3374,19 @@ index 02c763c..7e5c151 100644
 +  is, and a change reaches the token at the next login or refresh. A
 +  profile without a region (`en`) or with another language (`es-US`) gets
 +  the fallback, not the US numbers: clients always send the region.
++- The log line of a shown fallback (`crisis_resources_locale_fallback`)
++  names the locale beside the ids of the request. Whoever reads the logs can
++  so tie a country or a language to a user who was shown crisis resources.
 +
-+**Do not admit a user from outside the US before WS-15.23 is done**, also
-+not into the pilot cohort (D-31). A country is then added with
++**Do not admit a user from outside the US before WS-15.23 is done and that
++log line is corrected**, also not into the pilot cohort (D-31). A country is then added with
 +clinician-verified resources before its users join. The US texts and the
 +fallback still need the clinician's sign-off.
 +
  ---
  
  ## 2. Modality and feature scope
-@@ -74,15 +103,31 @@ Program enrollment ($99/yr) the team chose to defer.
+@@ -74,15 +106,31 @@ Program enrollment ($99/yr) the team chose to defer.
  ### 3.1 Single-VPS docker-compose deployment
  
  Production on Hetzner CX32 (cheapest tier per user direction). No
@@ -24346,10 +24349,10 @@ index 0000000..d0be49d
 +        assert {entry["role"] for entry in example["conversation_history"]} == {"user", "assistant"}
 diff --git a/services/orchestrator_service/tests/test_mvp_079_locale_edge.py b/services/orchestrator_service/tests/test_mvp_079_locale_edge.py
 new file mode 100644
-index 0000000..998ca98
+index 0000000..78cfc85
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_079_locale_edge.py
-@@ -0,0 +1,512 @@
+@@ -0,0 +1,513 @@
 +"""D-29: the token's locale reaches run_turn, every refusal screen, the edge fallback and therapy, with no lookup.
 +
 +The 429 is in test_mvp_160_refused_chat_message.py, because the limiter needs the real application.
@@ -24764,6 +24767,7 @@ index 0000000..998ca98
 +    """The ids of the request lead to the user, so a country beside them says where the user lives.
 +
 +    The line of ``solace_clinical`` about a served fallback still does it. Its owner has the hand-off (WS-11.21).
++    When that line is corrected this test fails: from then on no line at all may have the locale.
 +    """
 +    b = FakeBuilder(exc=RuntimeError("synthetic"), page_exc=RuntimeError("synthetic"))
 +    if channel == "rest":
@@ -24778,7 +24782,7 @@ index 0000000..998ca98
 +        ws.__exit__(None, None, None)
 +    names = [line["event"] for line in lines if "fr-fr" in repr(line).lower().replace("_", "-")]
 +    assert any("request_id" in line for line in lines)
-+    assert set(names) <= {"crisis_resources_locale_fallback"}
++    assert set(names) == {"crisis_resources_locale_fallback"}
 +
 +
 +# --- every way through the edge ---------------------------------------------------------------------------------------
@@ -60034,13 +60038,14 @@ index 0000000..2bb1b39
 +    assert dataclasses.replace(row, services=("grafana",)).derive == row.derive
 diff --git a/tests/deploy/test_mvp_352_deploy_runbook.py b/tests/deploy/test_mvp_352_deploy_runbook.py
 new file mode 100644
-index 0000000..dd661da
+index 0000000..482e1fd
 --- /dev/null
 +++ b/tests/deploy/test_mvp_352_deploy_runbook.py
-@@ -0,0 +1,484 @@
+@@ -0,0 +1,512 @@
 +"""MVP-352 (+ D-07, D-17): the deploy runbook ships a git-archive of the checkpoint tree, never a token in a
 +clone URL, and supplies secrets only through the SOPS render with an off-host age key that is destroyed after use."""
 +import ast
++import json
 +import os
 +import re
 +import select
@@ -60051,6 +60056,7 @@ index 0000000..dd661da
 +import zipfile
 +
 +import pytest
++import structlog
 +import yaml
 +
 +from deploy.env.registry import (
@@ -60061,6 +60067,8 @@ index 0000000..dd661da
 +)
 +from deploy.env.scan_env_file import main as scan
 +from scripts.db.gen_certs import main as gen_certs
++from solace_infrastructure.runtime import logging as runtime_logging
++from solace_infrastructure.runtime.spec import ServiceRuntimeSpec
 +from solace_security.rate_limit import _over_limit_body
 +from tests.deploy.conftest import REPO, _scrubbed_env
 +
@@ -60517,6 +60525,30 @@ index 0000000..dd661da
 +            isinstance(node, ast.Attribute) and node.attr in ("locale", "loc") and isinstance(node.ctx, ast.Load)
 +            for file in files for node in ast.walk(ast.parse(file.read_text(encoding="utf-8"))))
 +    assert readers == {"orchestrator_service": True, "safety_service": False, "therapy_service": False}
++
++
++def test_limitations_say_whether_the_log_ties_a_locale_to_a_request(capsys, monkeypatch):
++    """The logging chain of a service adds the ids of the request, and they lead to the user (WS-11.21).
++
++    When this fails because no line has the locale any more, take the point about the log out of 1.6,
++    and the condition out of its last paragraph.
++    """
++    monkeypatch.setattr(runtime_logging, "_route_stdlib_logging", lambda *_: None)
++    monkeypatch.setattr(runtime_logging, "_capture_warnings", lambda: None)
++    before = structlog.get_config()
++    try:
++        runtime_logging.configure_service_logging(
++            ServiceRuntimeSpec(service_name="orchestrator-service", environment="production"))
++        with structlog.contextvars.bound_contextvars(request_id="0b7e2a10-0000-4000-8000-00000000000a"):
++            _over_limit_body("/api/v1/orchestrator/chat", "fr-FR")
++    finally:
++        structlog.configure(**before)
++    (line,) = (json.loads(row) for row in capsys.readouterr().out.splitlines() if "locale_fallback" in row)
++    assert line["request_id"] and line["reason"] == "unsupported_locale"
++    tied = "fr-fr" in repr(line).lower().replace("_", "-")
++    text = _limitation("(D-29)")
++    assert ("names the locale beside the ids of the request" in text) is tied
++    assert ("before WS-15.23 is done and that log line is corrected" in text) is tied
 +
 +
 +def test_registry_example_points_at_the_tmpfs():

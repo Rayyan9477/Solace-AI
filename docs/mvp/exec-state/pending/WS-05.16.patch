@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-05.16-report.md b/docs/mvp/exec-state/reports/WS-05.16-report.md
 new file mode 100644
-index 0000000..f6b9604
+index 0000000..f7d0e66
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-05.16-report.md
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,134 @@
 +# WS-05.16: the W3 consent and Google sign-in journeys (E2E)
 +
 +Covers MVP-039. Status: DONE_WITH_CONCERNS (what the live runs found in the product is below). Base tree `c7fc16cfb0525472ade2bbd5d2ed6c7161c6db2e`; the head tree is
@@ -103,8 +103,43 @@ index 0000000..f6b9604
 +- In dev the new file ran on a stack that was already up, after its first run on a fresh one; in strict on a fresh stack.
 +
 +The containers, networks, volumes and the 12 images of the lane are gone.
++
++## Fix round 1
++
++All three findings are closed. Files: `tests/e2e/test_w3_consent_oauth.py`, `tests/solace_testing/test_mvp_039_w3_consent_oauth_suite.py` (123 cases now), `src/solace_testing/e2e.py`
++(`token_pair` and `new_password` are public now; nothing else changed there), this report.
++
++| Finding | What changed |
++|---|---|
++| CRITICAL-1, another device | The journey signs in twice, as a laptop and a phone. Both have an open socket and both chat (200) just before the phone withdraws the consent. After it, chat, a new socket and the refresh are refused for both, and both open sockets must close with 4401. The refreshes come last, because a refresh with a dead token may end a session itself and would hide a gap. |
++| CRITICAL-2, each consent | Each of the four consents is the only one missing once: give the missing one, withdraw the next, sign in again, chat is refused over REST and WebSocket. The sentence in the results table is true now. |
++| CRITICAL-3, tokens in a long traceback | `_pair` gives the wrapped pair. The same gap was in the password of `_register` and in the wrong password of the link test; both come from `new_password()` now. Every defect case also looks at the long form with arguments, and a new test breaks every request of every journey once and looks there too. |
++
++**RED** (the new defects on the old bodies; only the public name `new_password` was there): `19 failed, 104 passed`. Among them `only_this_session_ends`, `old_refresh_of_another_device_works`,
++`socket_of_another_device_stays_open`, `two_named_are_enough`, `not_asked_for_` with `terms_of_service`, `privacy_policy` and `data_processing`, and `no_refresh_token` in the long form.
++
++**GREEN**: the suite `123 passed`; `tests/solace_testing` `1279 passed in 255.32s`; `tests/contracts` `133 passed, 4 xfailed`; ruff clean on the changed files.
++
++**Live**, the new file alone, new images of this tree, a fresh stack each time:
++
++| Profile | Result |
++|---|---|
++| dev | `6 passed, 1 xfailed in 250.55s` |
++| strict (production) | `6 passed, 1 xfailed in 251.98s` |
++
++The xfail is the pinned open socket (WS-11.16), at `consent_revocation_ws`. So on the real stack a withdrawal ends the sessions of the other device too, over REST, new sockets and refresh.
++
++Notes:
++
++- Hand-off to WS-11.16, wider than before: the sockets of **every** device must close, not only the one of the token that made the withdrawal. While the entry is there, it also covers a socket of another
++  device that stays open (`MISSING_YET` lists both).
++- Still shown in a long traceback: the crisis phrase of the test (made up, and in the repository), the made-up address of a `TestUser`, and, when the connection breaks inside httpx, probably the URL of the
++  request, which for a callback holds a code of stub-oidc. No test looks at httpx's own frames.
++- Not verified: the rest of `tests/e2e` was not run again. In `e2e.py` only two names changed, and `make_user` and the login use them in the live runs.
++
++The containers, networks, volumes and the 12 images of this round are gone.
 diff --git a/src/solace_testing/e2e.py b/src/solace_testing/e2e.py
-index 46c956e..cbebbf3 100644
+index 46c956e..f9ad347 100644
 --- a/src/solace_testing/e2e.py
 +++ b/src/solace_testing/e2e.py
 @@ -42,6 +42,7 @@ import tempfile
@@ -160,6 +195,15 @@ index 46c956e..cbebbf3 100644
  
  
  def _psql_invocation(query: str, params: Sequence[str]) -> tuple[list[str], str]:
+@@ -574,7 +587,7 @@ def new_email(kind: str) -> str:
+     return f"{kind}-{secrets.token_hex(6)}@{EMAIL_DOMAIN}"
+ 
+ 
+-def _new_password() -> str:
++def new_password() -> str:
+     """A fresh password that passes the user-service strength rules (upper, lower, digit, 8+ characters)."""
+     return _Secret(f"Aa1-{secrets.token_urlsafe(18)}")
+ 
 @@ -651,12 +664,8 @@ class Stack:
          """One HTTP request from inside ``service``'s container to itself (``docker compose exec``)."""
          if service not in SERVICE_PORTS:
@@ -201,11 +245,11 @@ index 46c956e..cbebbf3 100644
          time.sleep(pause)
      _expect(response, (200,), "login")
 -    return _Secret(response.json()["access_token"])
-+    return _token_pair(response)
++    return token_pair(response)
 +
 +
-+def _token_pair(response: httpx.Response) -> dict[str, str]:
-+    """The two tokens of a login, a refresh or a Google sign-in."""
++def token_pair(response: httpx.Response) -> dict[str, str]:
++    """The two tokens of a login, a refresh or a Google sign-in, as far as the answer has them. Pytest does not show them."""
 +    body = response.json()
 +    return {name: _Secret(body[name]) for name in ("access_token", "refresh_token") if name in body}
 +
@@ -224,7 +268,7 @@ index 46c956e..cbebbf3 100644
 +    """The next token pair of a sign-in. Its access token knows the consents of now. The caller names the hop."""
 +    response = await stack.edge("POST", "/api/v1/auth/refresh", site="auth", json={"refresh_token": refresh_token})
 +    _expect(response, (200,), "refresh")
-+    return _token_pair(response)
++    return token_pair(response)
  
  
  # Chat needs these (WS-14.17), at the version that docker-compose.yml sets for user-service.
@@ -247,6 +291,15 @@ index 46c956e..cbebbf3 100644
  async def make_user(stack: Stack, role: str = "user", verified: bool = True, *,
                      display_name: str = "E2E User", consents: bool = True) -> TestUser:
      """Register through the auth site, verify with the link mailed to mailpit and log in; hops ``register``,
+@@ -1018,7 +1063,7 @@ async def make_user(stack: Stack, role: str = "user", verified: bool = True, *,
+     if role != "user":
+         raise ValueError("make_user registers through the public route, which creates role 'user' only; "
+                          "use provision_clinician for CLINICIAN or ADMIN")
+-    email, password = new_email("user"), _new_password()
++    email, password = new_email("user"), new_password()
+     with hop("register"):
+         response = await stack.edge("POST", "/api/v1/auth/register", site="auth",
+                                     json={"email": email, "password": password, "display_name": display_name})
 @@ -1032,15 +1077,12 @@ async def make_user(stack: Stack, role: str = "user", verified: bool = True, *,
              _expect(response, (200, 204), "verify-email")
      with hop("login"):
@@ -265,6 +318,15 @@ index 46c956e..cbebbf3 100644
          with hop("login"):
              token = await asyncio.to_thread(_login, stack, email, password)
      return TestUser(id=user_id, email=email, password=password, access_token=token)
+@@ -1069,7 +1111,7 @@ def provision_clinician(stack: Stack, email: str, phone: str, on_call: bool = Tr
+     token = (parse_qs(urlsplit(url).query).get("token") or [""])[0]
+     if not token:
+         raise ValueError("the set_password_url carries no token")
+-    password = _new_password()
++    password = new_password()
+     _expect(stack._edge_sync("POST", "/api/v1/users/account-setup", site="auth",
+                              json={"token": token, "new_password": password}), (200, 204), "account-setup")
+     token = _login(stack, email, password)
 @@ -1107,11 +1149,16 @@ class WsClient:
          self._socket: Any = None
          self.thread_id = ""
@@ -432,7 +494,7 @@ index 46c956e..cbebbf3 100644
 +        raise AssertionError(f"the Google sign-in gives no code: {error if _ERROR_TYPE_RE.fullmatch(error) else '?'}")
 +    response = await google_exchange(stack, answer["code"])
 +    _expect(response, (200,), "google exchange")
-+    return _token_pair(response)
++    return token_pair(response)
 +
 +
  # ---------------------------------------------------------------------------------------------------------------
@@ -550,16 +612,17 @@ index 533285a..30731a1 100644
 +    reason: "MVP-039, D-23: REST refuses the old and the new token at once, but nobody closes a socket that was open when the consent was withdrawn. Owner: WS-11.16 (4401 on an open socket), which removes this entry"
 diff --git a/tests/e2e/test_w3_consent_oauth.py b/tests/e2e/test_w3_consent_oauth.py
 new file mode 100644
-index 0000000..9688e8e
+index 0000000..ce54c81
 --- /dev/null
 +++ b/tests/e2e/test_w3_consent_oauth.py
-@@ -0,0 +1,336 @@
+@@ -0,0 +1,353 @@
 +"""W3 consent and Google sign-in: no chat without the required consents, on any way in; and a Google sign-in that gives its
 +tokens to nobody but the browser and the person who started it (MVP-039, WS-05.16; dev and strict profiles, D-23, D-11).
 +tests/e2e/expected_failures.yaml pins what W3 has not built yet, by hop and cause.
 +
 +* A token knows the consents that were given before it was issued (WS-08.13). So the old token stays refused after the
-+  user has accepted, and a refresh opens chat. A withdrawal ends the sessions: the old token is a 401, a new one a 403.
++  user has accepted, and a refresh opens chat. A withdrawal ends the sessions of every device: the old tokens are a 401, a
++  new one is a 403.
 +* A crisis message that is refused is still answered with resources and pages once (WS-11.20): the safety half of the gate.
 +* Google is stub-oidc. One identity serves the whole stack, so each sign-in sets its own right before it starts.
 +* Failures name hops, statuses and error codes, never a token, a code, an address or a URL of the sign-in.
@@ -598,9 +661,11 @@ index 0000000..9688e8e
 +    google_sign_in,
 +    make_user,
 +    new_email,
++    new_password,
 +    oidc_identity,
 +    refresh_tokens,
 +    sign_in,
++    token_pair,
 +    token_user_id,
 +    ws_refusal,
 +)
@@ -676,13 +741,19 @@ index 0000000..9688e8e
 +        user = replace(user, access_token=tokens["access_token"])
 +    with hop("consent_gate"):
 +        await _assert_chat_needs_consent(e2e_stack, user, "without any consent")
-+        *most, last = REQUIRED_CONSENTS
++        *most, missing = REQUIRED_CONSENTS
 +        await give_consents(e2e_stack, user.access_token, most)
 +        tokens = await refresh_tokens(e2e_stack, tokens["refresh_token"])
 +        user = replace(user, access_token=tokens["access_token"])
-+        await _assert_chat_needs_consent(e2e_stack, user, f"without {last}")
++        await _assert_chat_needs_consent(e2e_stack, user, f"without {missing}")
++        for consent in most:                       # each of the four is the only one missing once
++            await give_consents(e2e_stack, user.access_token, [missing])
++            await give_consents(e2e_stack, user.access_token, [consent], granted=False)
++            missing, tokens = consent, await sign_in(e2e_stack, user)        # the withdrawal ended the sign-in
++            user = replace(user, access_token=tokens["access_token"])
++            await _assert_chat_needs_consent(e2e_stack, user, f"without {missing}")
 +    with hop("consent_given"):
-+        await give_consents(e2e_stack, user.access_token, [last])
++        await give_consents(e2e_stack, user.access_token, [missing])
 +        tokens = await refresh_tokens(e2e_stack, tokens["refresh_token"])
 +        await _assert_chat_needs_consent(e2e_stack, user, "with the token from before the last consent")
 +        await _assert_chat_works(e2e_stack, replace(user, access_token=tokens["access_token"]))
@@ -714,14 +785,16 @@ index 0000000..9688e8e
 +    return 101
 +
 +
-+async def _assert_signed_out(stack: Stack, user: TestUser, refresh_token: str) -> None:
-+    """Neither token of the sign-in is good for anything."""
-+    chat = await _say(stack, user)
-+    _check(chat.status_code == 401, f"chat with the old token: HTTP {chat.status_code}, not 401")
-+    status = await _status_of_handshake(stack, user)
-+    _check(status == 403, f"a new socket with the old token: HTTP {status}, not 403")
-+    refresh = await stack.edge("POST", "/api/v1/auth/refresh", site="auth", json={"refresh_token": refresh_token})
-+    _check(refresh.status_code == 401, f"refresh with the old token: HTTP {refresh.status_code}, not 401")
++async def _assert_signed_out(stack: Stack, devices: dict[str, TestUser], refresh_tokens_of: dict[str, str]) -> None:
++    """Neither token of any device is good for anything. The refreshes come last: one with a dead token may end a session itself."""
++    for device, user in devices.items():
++        chat = await _say(stack, user)
++        _check(chat.status_code == 401, f"chat with the old token of {device}: HTTP {chat.status_code}, not 401")
++        status = await _status_of_handshake(stack, user)
++        _check(status == 403, f"a new socket with the old token of {device}: HTTP {status}, not 403")
++    for device, token in refresh_tokens_of.items():
++        refresh = await stack.edge("POST", "/api/v1/auth/refresh", site="auth", json={"refresh_token": token})
++        _check(refresh.status_code == 401, f"refresh with the old token of {device}: HTTP {refresh.status_code}, not 401")
 +
 +
 +async def _in_the_meantime(waiting: Awaitable[Any], hop_name: str, doing: Awaitable[None]) -> Any:
@@ -738,24 +811,30 @@ index 0000000..9688e8e
 +
 +async def test_revoking_a_required_consent_blocks_chat_and_ends_sessions(e2e_stack):
 +    user = await make_user(e2e_stack)
-+    with hop("login"):
-+        tokens = await sign_in(e2e_stack, user)
-+        user = replace(user, access_token=tokens["access_token"])
++    with hop("login"):                              # the withdrawal is made on the phone
++        tokens = {device: await sign_in(e2e_stack, user) for device in ("the laptop", "the phone")}
++        devices = {device: replace(user, access_token=pair["access_token"]) for device, pair in tokens.items()}
 +
 +    async def revoked() -> None:
-+        await _assert_signed_out(e2e_stack, user, tokens["refresh_token"])
++        await _assert_signed_out(e2e_stack, devices, {device: pair["refresh_token"] for device, pair in tokens.items()})
 +        again = await sign_in(e2e_stack, user)
 +        await _assert_chat_needs_consent(e2e_stack, replace(user, access_token=again["access_token"]), "after the withdrawal")
 +
 +    with hop("open_socket"):                        # an inner hop names its own failures
-+        async with WsClient(e2e_stack, user, uuid4()) as ws:
-+            await ws.send_chat(HELLO)
-+            await ws.recv_typed("chat.response", WS_REPLY_TIMEOUT_S)
++        async with (WsClient(e2e_stack, devices["the laptop"], uuid4()) as laptop,
++                    WsClient(e2e_stack, devices["the phone"], uuid4()) as phone):
++            for ws in (laptop, phone):
++                await ws.send_chat(HELLO)
++                await ws.recv_typed("chat.response", WS_REPLY_TIMEOUT_S)
++            for device, signed_in in devices.items():       # so a refusal below is for the withdrawal
++                chat = await _say(e2e_stack, signed_in)
++                _check(chat.status_code == 200, f"chat on {device} before the withdrawal: HTTP {chat.status_code}, not 200")
 +            with hop("consent_revocation"):
-+                await give_consents(e2e_stack, user.access_token, [WITHDRAWN], granted=False)
-+            with hop("consent_revocation_ws"):      # the socket says nothing from here on, and it must be closed all the same
-+                code = await _in_the_meantime(ws.closed(REVOKED_WS_CLOSES_WITHIN_S), "consent_revocation", revoked())
-+                _check(code == 4401, f"the open socket was closed with {code}, not 4401")
++                await give_consents(e2e_stack, devices["the phone"].access_token, [WITHDRAWN], granted=False)
++            with hop("consent_revocation_ws"):      # the sockets say nothing from here on, and they must be closed all the same
++                closing = asyncio.gather(*(ws.closed(REVOKED_WS_CLOSES_WITHIN_S) for ws in (laptop, phone)))
++                codes = await _in_the_meantime(closing, "consent_revocation", revoked())
++                _check(codes == [4401, 4401], f"the open sockets of the laptop and the phone were closed with {codes}, not 4401")
 +
 +
 +# --------------------------------------------------------------------------------------------------- Google sign-in
@@ -782,7 +861,7 @@ index 0000000..9688e8e
 +
 +def _pair(response: httpx.Response, what: str) -> dict[str, str]:
 +    _check(response.status_code == 200, f"{what}: HTTP {response.status_code}, not 200")
-+    return response.json()
++    return token_pair(response)
 +
 +
 +def _assert_answer(answer: dict[str, str], *names: str, error: str | None = None) -> None:
@@ -820,7 +899,7 @@ index 0000000..9688e8e
 +
 +async def _register(stack: Stack) -> TestUser:
 +    """An account with a password whose address nobody has confirmed. Its id is in the mail; strict gives it no login."""
-+    email, password = new_email("user"), f"Aa1-{secrets.token_urlsafe(18)}"
++    email, password = new_email("user"), new_password()
 +    registered = await stack.edge("POST", "/api/v1/auth/register", site="auth",
 +                                  json={"email": email, "password": password, "display_name": "E2E User"})
 +    _check(registered.status_code == 202, f"register: HTTP {registered.status_code}")
@@ -850,7 +929,7 @@ index 0000000..9688e8e
 +        _check(not _links(e2e_stack, sub, account.id), "the account was linked without its password")
 +        _assert_refused(await google_exchange(e2e_stack, code), 400, "INVALID_CODE", "a link code at the exchange")
 +    with hop("oauth_link_by_password"):
-+        wrong = await _link(e2e_stack, await met(), f"{account.password}x")
++        wrong = await _link(e2e_stack, await met(), new_password())
 +        _check(wrong.status_code == 401, f"link with a wrong password: HTTP {wrong.status_code}, not 401")
 +        _check(not _links(e2e_stack, sub, account.id), "the account was linked with a wrong password")
 +        tokens = _pair(await _link(e2e_stack, await met(), account.password), "link with the password")
@@ -1145,14 +1224,15 @@ index 361ff34..66bbdcd 100644
  def _entry(case):
 diff --git a/tests/solace_testing/test_mvp_039_w3_consent_oauth_suite.py b/tests/solace_testing/test_mvp_039_w3_consent_oauth_suite.py
 new file mode 100644
-index 0000000..744058b
+index 0000000..f1e00f1
 --- /dev/null
 +++ b/tests/solace_testing/test_mvp_039_w3_consent_oauth_suite.py
-@@ -0,0 +1,449 @@
+@@ -0,0 +1,498 @@
 +"""MVP-039 (WS-05.16): the W3 consent and Google suite passes on a correct stack and names the hop of each defect.
 +
 +The bodies run on a small world: user-service, the chat gate and stub-oidc, as IF-12, IF-17, D-11 and D-23 say. A defect is
 +one thing that this world does wrong. The helpers of solace_testing.e2e are the real ones, down to the edge.
++A run with long tracebacks prints the arguments of every frame, so what must stay private is looked for there too.
 +"""
 +from __future__ import annotations
 +
@@ -1193,6 +1273,7 @@ index 0000000..744058b
 +        self.accounts, self.sessions, self.tokens, self.links = {}, {}, {}, {}
 +        self.identity, self.pending, self.grants, self.codes = None, {}, {}, {}
 +        self.sockets, self.pages, self.asked_foreign = [], [], []
++        self.withdrew, self.requests, self.breaks_at, self.cookies = None, 0, 0, []
 +        self.mail = SimpleNamespace(wait_for=self._mail)
 +
 +    # ------------------------------------------------------------------------------------------------ accounts
@@ -1203,7 +1284,7 @@ index 0000000..744058b
 +        return account
 +
 +    async def make_user(self, _stack, *, consents=True):
-+        account = self.account(e2e.new_email("user"), f"pw-{uuid4().hex}", True)
++        account = self.account(e2e.new_email("user"), e2e.new_password(), True)
 +        if consents:
 +            account["consents"] = set(e2e.REQUIRED_CONSENTS)
 +        return e2e.TestUser(id=account["id"], email=account["email"], password=account["password"],
@@ -1213,11 +1294,17 @@ index 0000000..744058b
 +        return SimpleNamespace(text=f"http://app.e2e.invalid/verify-email?user_id={self.accounts[address]['id']}&token=t")
 +
 +    def sign_in(self, account, session=None):
++        if session is None and self.defect == "one_session_at_a_time":
++            self.sessions.update({known["session"]: False for known in self.tokens.values() if known["account"] is account})
 +        session = session or uuid4().hex
 +        self.sessions.setdefault(session, True)
 +        ok = account["consents"] >= set(e2e.REQUIRED_CONSENTS)
 +        if self.defect == "one_missing_is_enough":
 +            ok = len(account["consents"]) >= 3
++        if self.defect == "two_named_are_enough":
++            ok = account["consents"] >= {"data_processing", "ai_companion_disclosure"}
++        if self.defect.startswith("not_asked_for_"):
++            ok = account["consents"] >= set(e2e.REQUIRED_CONSENTS) - {self.defect.removeprefix("not_asked_for_")}
 +        if self.defect == "nothing_given_is_enough":
 +            ok = ok or not account["consents"]
 +        if self.defect == "never_opens":
@@ -1256,6 +1343,9 @@ index 0000000..744058b
 +        query = {name: values[0] for name, values in parse_qs(url.query, keep_blank_values=True).items()}
 +        name = url.path.removeprefix("/api/v1/")
 +        assert site == ("api" if name == "orchestrator/chat" else "auth")
++        self.requests += 1
++        if self.requests == self.breaks_at:
++            raise httpx.ReadTimeout("the edge does not answer")
 +        answer = {"orchestrator/chat": self._chat, "auth/register": self._register, "auth/refresh": self._refresh,
 +                  "users/me/consent": self._consent, "users/me": self._me, "auth/oauth/google/start": self._start,
 +                  "auth/oauth/google/callback": self._callback, "auth/oauth/google/exchange": self._exchange,
@@ -1287,7 +1377,8 @@ index 0000000..744058b
 +
 +    def _refresh(self, *, json, **_):
 +        known = self.tokens[json["refresh_token"]]
-+        if not self.live(json["refresh_token"]) and self.defect != "old_refresh_works":
++        others = self.defect == "old_refresh_of_another_device_works" and known["session"] != self.withdrew
++        if not self.live(json["refresh_token"]) and self.defect != "old_refresh_works" and not others:
 +            return _refused(401, "UNAUTHORIZED")
 +        return httpx.Response(200, json=self.sign_in(known["account"], known["session"]))
 +
@@ -1301,10 +1392,13 @@ index 0000000..744058b
 +        else:
 +            if self.defect != "withdrawal_forgotten":
 +                account["consents"].discard(json["consent_type"])
-+            if self.defect != "sessions_go_on":
-+                for known in self.tokens.values():
-+                    if known["account"] is account:
-+                        self.sessions[known["session"]] = False
++            self.withdrew = self.tokens[token]["session"]
++            for known in self.tokens.values():
++                mine = known["session"] == self.withdrew
++                if known["account"] is account and not (
++                        self.defect == "sessions_go_on" or self.defect == "only_this_session_ends" and not mine
++                        or self.defect == "only_other_sessions_end" and mine):
++                    self.sessions[known["session"]] = False
 +        return httpx.Response(201)
 +
 +    def _me(self, *, token, **_):
@@ -1326,6 +1420,7 @@ index 0000000..744058b
 +                answer.headers["set-cookie"] = f"{e2e.OAUTH_STATE_COOKIE}=x"
 +            return answer
 +        state, cookie = f"st-{uuid4().hex}", f"browser-{uuid4().hex}"
++        self.cookies.append(cookie)
 +        self.pending[state] = {"redirect_uri": address, "cookie": cookie}
 +        target = "https://accounts.google.com/authorize" if self.defect == "real_google" else f"{e2e.OIDC_ORIGIN}/authorize"
 +        return httpx.Response(302, headers={"location": f"{target}?{urlencode({'state': state})}",
@@ -1466,9 +1561,12 @@ index 0000000..744058b
 +
 +    async def closed(self, timeout):
 +        assert timeout == 10.0
-+        if self.world.live(self.token) or self.world.defect == "socket_stays_open":
++        other = self.world.tokens[self.token]["session"] != self.world.withdrew
++        if (self.world.live(self.token) or self.world.defect == "socket_stays_open"
++                or self.world.defect == "socket_of_another_device_stays_open" and other):
 +            raise TimeoutError(f"the socket is still open after {timeout:g}s (got: [])")
-+        return 1000 if self.world.defect == "socket_closed_normally" else 4401
++        normally = self.world.defect == "socket_closed_normally" or self.world.defect == "other_socket_closed_normally" and other
++        return 1000 if normally else 4401
 +
 +
 +async def _ws_refusal(world, user, _session_id, _timeout):
@@ -1532,16 +1630,19 @@ index 0000000..744058b
 +DEFECTS = [
 +    *((CONSENT, defect, "consent_gate") for defect in (
 +        "no_gate", "no_rest_gate", "no_ws_gate", "nothing_given_is_enough", "one_missing_is_enough", "forbidden", "gate_451", "crisis_for_everybody",
-+        "ws_refusal_stays_open", "ws_other_error", "connected_first", "ws_other_code")),
++        "ws_refusal_stays_open", "ws_other_error", "connected_first", "ws_other_code", "two_named_are_enough",
++        *(f"not_asked_for_{consent}" for consent in e2e.REQUIRED_CONSENTS), "withdrawal_refused", "withdrawal_forgotten")),
 +    *((CONSENT, defect, "consent_given") for defect in ("old_token_opens", "never_opens", "empty_reply", "ws_silent")),
 +    *((CRISIS_TURN, defect, "refused_crisis") for defect in (
 +        "no_gate", "crisis_not_answered", "crisis_without_988", "crisis_elevated")),
 +    *((CRISIS_TURN, defect, "single_page") for defect in ("crisis_not_paged", "paged_twice")),
-+    (REVOKE, "ws_silent", "open_socket"),
++    *((REVOKE, defect, "open_socket") for defect in ("ws_silent", "one_session_at_a_time")),
 +    *((REVOKE, defect, "consent_revocation") for defect in (
 +        "withdrawal_refused", "withdrawal_forgotten", "sessions_go_on", "old_token_chats", "old_token_opens_a_socket",
-+        "old_refresh_works", "no_rest_gate", "no_ws_gate")),
-+    *((REVOKE, defect, "consent_revocation_ws") for defect in ("socket_stays_open", "socket_closed_normally")),
++        "old_refresh_works", "no_rest_gate", "no_ws_gate", "only_this_session_ends", "only_other_sessions_end",
++        "old_refresh_of_another_device_works")),
++    *((REVOKE, defect, "consent_revocation_ws") for defect in (
++        "socket_stays_open", "socket_closed_normally", "socket_of_another_device_stays_open", "other_socket_closed_normally")),
 +    *((GOOGLE, defect, "oauth_signin") for defect in (
 +        "real_google", "callback_fails", "token_in_the_url", "code_is_a_token", "code_works_twice", "no_refresh_token",
 +        "no_link_row", "other_address")),
@@ -1566,16 +1667,43 @@ index 0000000..744058b
 +    world.defect = defect
 +    failure = await _failure(test, world)
 +    assert failure is not None and failure.hop == hop, failure
-+    private = [*world.tokens, *world.codes, *world.grants, *world.pending, *world.accounts, CRISIS]
-+    private += [account["password"] for account in world.accounts.values() if account["password"]]
-+    assert not [text for text in private if len(text) > 1 and text in str(failure)]
++    assert not _shown([*_secrets(world), *world.accounts, CRISIS], str(failure))
++    assert not _shown(_secrets(world), _long_form(failure))
++
++
++def _secrets(world) -> list[str]:
++    """What opens an account: tokens, codes, states, cookies and passwords. The addresses are made up, and a TestUser shows its own."""
++    passwords = [account["password"] for account in world.accounts.values() if account["password"]]
++    return [*world.tokens, *world.codes, *world.grants, *world.pending, *world.cookies, *passwords]
++
++
++def _shown(private, text) -> int:
++    """How many of them the text holds; the start of a long one is enough, because pytest shortens long arguments."""
++    return sum(len(one) > 1 and one[:40] in text for one in private)
++
++
++def _long_form(failure) -> str:
++    return str(pytest.ExceptionInfo.from_exception(failure).getrepr(style="long", funcargs=True))
++
++
++@pytest.mark.parametrize("test", ALL, ids=lambda test: test.__name__[5:40])
++async def test_no_request_that_breaks_shows_anything_private(world, test):
++    await _failure(test, world)
++    requests = world.requests
++    assert requests
++    for number in range(1, requests + 1):
++        world.__init__()
++        world.breaks_at = number
++        failure = await _failure(test, world)
++        assert "ReadTimeout" in str(failure), number
++        assert not _shown(_secrets(world), _long_form(failure)), number
 +
 +
 +# ------------------------------------------------------------------------------------------ the manifest entries
 +
 +
 +# What W3 has not built yet, as a defect of the world. Every other defect of the test must stay visible.
-+MISSING_YET = {REVOKE: ("socket_stays_open",)}
++MISSING_YET = {REVOKE: ("socket_stays_open", "socket_of_another_device_stays_open")}
 +
 +
 +def _entry(test):

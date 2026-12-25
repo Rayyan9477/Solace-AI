@@ -1,0 +1,485 @@
+diff --git a/migrations/versions/013_identity_mfa.py b/migrations/versions/013_identity_mfa.py
+index a3079f4..8a5d14f 100644
+--- a/migrations/versions/013_identity_mfa.py
++++ b/migrations/versions/013_identity_mfa.py
+@@ -1,4 +1,4 @@
+-"""Slot 013: identity and MFA. Empty until filled.
++"""Slot 013: identity and MFA (TOTP factor, recovery codes, password reset tokens).
+ 
+ Revision ID: 013_identity_mfa
+ Revises: 012_user_accounts
+@@ -20,8 +20,9 @@ is created ``WITH (security_invoker = true)``.
+ """
+ from __future__ import annotations
+ 
+-import sqlalchemy as sa  # noqa: F401  (for the owner's upgrade() and downgrade())
+-from alembic import context, op  # noqa: F401  (for the owner's upgrade() and downgrade())
++import sqlalchemy as sa
++from alembic import context, op
++from sqlalchemy.dialects import postgresql
+ 
+ # Alembic identifiers
+ revision = "013_identity_mfa"
+@@ -29,6 +30,10 @@ down_revision = "012_user_accounts"
+ branch_labels = None
+ depends_on = None
+ 
++# Each user's second factor. Without a user a read finds nothing, so a lookup at sign-in runs as that user.
++_RLS_TABLES: tuple[str, ...] = ("user_mfa_factors", "mfa_recovery_codes")
++_NULLIF_PREDICATE = "user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid"  # as in 009
++
+ 
+ def _is_postgres() -> bool:
+     bind = context.get_bind()
+@@ -36,8 +41,61 @@ def _is_postgres() -> bool:
+ 
+ 
+ def upgrade() -> None:
+-    pass
++    if not _is_postgres():
++        return
++    # MVP-344: one TOTP factor per user (D-08). The secret is PHI codec ciphertext; encryption_key_id has no default, so a
++    # writer that does not say which key sealed it is refused. last_used_step stops a code from being used twice.
++    op.create_table(
++        "user_mfa_factors",
++        sa.Column("user_id", postgresql.UUID(as_uuid=True),
++                  sa.ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
++        sa.Column("factor_type", sa.String(16), nullable=False, server_default=sa.text("'totp'")),
++        sa.Column("secret_ciphertext", sa.Text(), nullable=False),
++        sa.Column("encryption_key_id", sa.String(32), nullable=False),
++        sa.Column("confirmed_at", sa.DateTime(timezone=True), nullable=True),
++        sa.Column("last_used_step", sa.BigInteger(), nullable=True),
++        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")),
++        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")),
++        sa.CheckConstraint("factor_type = 'totp'", name="ck_user_mfa_factors_factor_type"),
++    )
++    # Only a hash of a recovery code is stored, and each code works once.
++    op.create_table(
++        "mfa_recovery_codes",
++        sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
++        sa.Column("user_id", postgresql.UUID(as_uuid=True),
++                  sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
++        sa.Column("code_hash", sa.CHAR(64), nullable=False),
++        sa.Column("used_at", sa.DateTime(timezone=True), nullable=True),
++        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")),
++        sa.UniqueConstraint("user_id", "code_hash", name="uq_mfa_recovery_codes_user_code"),
++    )
++    op.create_index("ix_mfa_recovery_codes_user_id", "mfa_recovery_codes", ["user_id"])
++    # MVP-099: one-time password reset tokens, stored as a hash. No RLS: a token is looked up before authentication, when
++    # there is no user context. DML for solace_app comes from 009.
++    op.create_table(
++        "password_reset_tokens",
++        sa.Column("token_hash", sa.CHAR(64), primary_key=True),
++        sa.Column("user_id", postgresql.UUID(as_uuid=True),
++                  sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
++        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")),
++        sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
++        sa.Column("used_at", sa.DateTime(timezone=True), nullable=True),
++    )
++    op.create_index("ix_password_reset_tokens_user_id", "password_reset_tokens", ["user_id"])
++    for table in _RLS_TABLES:
++        op.execute(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
++        op.execute(f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY")
++        op.execute(f"CREATE POLICY {table}_by_user ON {table} "
++                   f"USING ({_NULLIF_PREDICATE}) WITH CHECK ({_NULLIF_PREDICATE})")
+ 
+ 
+ def downgrade() -> None:
+-    pass
++    if not _is_postgres():
++        return
++    for table in reversed(_RLS_TABLES):
++        op.execute(f"DROP POLICY {table}_by_user ON {table}")
++    op.drop_index("ix_password_reset_tokens_user_id", table_name="password_reset_tokens")
++    op.drop_table("password_reset_tokens")
++    op.drop_index("ix_mfa_recovery_codes_user_id", table_name="mfa_recovery_codes")
++    op.drop_table("mfa_recovery_codes")
++    op.drop_table("user_mfa_factors")
+diff --git a/migrations/versions/014_safety.py b/migrations/versions/014_safety.py
+index abd15ec..036f67b 100644
+--- a/migrations/versions/014_safety.py
++++ b/migrations/versions/014_safety.py
+@@ -1,4 +1,4 @@
+-"""Slot 014: safety (escalation decision columns, per-user RLS on the safety tables).
++"""Slot 014: safety (escalation decision columns, per-user RLS on the safety tables, risk state of each user).
+ 
+ Revision ID: 014_safety
+ Revises: 013_identity_mfa
+@@ -70,11 +70,28 @@ def upgrade() -> None:
+         op.execute(f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY")
+         op.execute(f"CREATE POLICY {table}_by_user ON {table} "
+                    f"USING ({_NULLIF_PREDICATE}) WITH CHECK ({_NULLIF_PREDICATE})")
++    # MVP-175: the crisis watch of a user outlives a restart. No CHECK on the levels: a refused row would lose the watch.
++    op.create_table(
++        "safety_user_risk_state",
++        sa.Column("user_id", postgresql.UUID(as_uuid=True),
++                  sa.ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
++        sa.Column("last_crisis_level", sa.String(16), nullable=True),
++        sa.Column("last_crisis_at", sa.DateTime(timezone=True), nullable=True),
++        sa.Column("crisis_events", sa.Integer(), nullable=False, server_default=sa.text("0")),
++        sa.Column("recent_levels", postgresql.ARRAY(sa.String(16)), nullable=False, server_default=sa.text("'{}'")),
++        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")),
++    )
++    op.execute("ALTER TABLE safety_user_risk_state ENABLE ROW LEVEL SECURITY")
++    op.execute("ALTER TABLE safety_user_risk_state FORCE ROW LEVEL SECURITY")
++    op.execute("CREATE POLICY safety_user_risk_state_by_user ON safety_user_risk_state "
++               f"USING ({_NULLIF_PREDICATE}) WITH CHECK ({_NULLIF_PREDICATE})")
+ 
+ 
+ def downgrade() -> None:
+     if not _is_postgres():
+         return
++    op.execute("DROP POLICY safety_user_risk_state_by_user ON safety_user_risk_state")
++    op.drop_table("safety_user_risk_state")
+     for table in reversed(_RLS_TABLES):
+         op.execute(f"DROP POLICY {table}_by_user ON {table}")
+         op.execute(f"ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY")
+diff --git a/tests/migrations/test_chain_real_pg.py b/tests/migrations/test_chain_real_pg.py
+index db4166d..de809bc 100644
+--- a/tests/migrations/test_chain_real_pg.py
++++ b/tests/migrations/test_chain_real_pg.py
+@@ -240,6 +240,7 @@ RLS_DEFERRED: frozenset[str] = frozenset({
+     "crisis_alerts",            # non-RLS by design (IF-03), slot 015 (WS-13.3): consumers, sweeps and link clicks have no user context; no message text
+     "risk_alert_windows",       # non-RLS by design (IF-03), slot 015 (WS-13.3): consumers and the digest sweep have no user context; no message text
+     "account_tokens",           # slot 012 (WS-14.4): looked up by token hash before authentication, so no user context
++    "password_reset_tokens",    # slot 013 (WS-08.15): looked up by token hash before authentication, so no user context
+     "event_dead_letter",        # non-RLS by design (IF-03): slot 010 (WS-06.1); written by consumers and reapers outside any user context
+ })
+ # SECURITY DEFINER functions in public, by regprocedure signature, each with why it cannot leak rows. Empty today.
+diff --git a/tests/realinfra/identity-auth-mfa/test_mvp_344_slot_013_schema.py b/tests/realinfra/identity-auth-mfa/test_mvp_344_slot_013_schema.py
+new file mode 100644
+index 0000000..f39fb6b
+--- /dev/null
++++ b/tests/realinfra/identity-auth-mfa/test_mvp_344_slot_013_schema.py
+@@ -0,0 +1,176 @@
++"""MVP-344 / MVP-099: slot 013 creates the MFA tables under per-user RLS and a context-free reset-token table.
++
++Every statement runs as solace_app and sets its user for one transaction only, so no pooled connection keeps one.
++"""
++from __future__ import annotations
++
++from collections.abc import AsyncIterator
++from contextlib import asynccontextmanager
++from datetime import UTC, datetime, timedelta
++from typing import NamedTuple
++from uuid import UUID, uuid4
++
++import asyncpg
++import pytest
++import pytest_asyncio
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++RLS_TABLES = ("user_mfa_factors", "mfa_recovery_codes")
++TABLES = (*RLS_TABLES, "password_reset_tokens")
++PREDICATE = "(user_id = (NULLIF(current_setting('app.current_user_id'::text, true), ''::text))::uuid)"
++TZ = "timestamp with time zone"
++COLUMNS = {  # table: {name: (type, NOT NULL, default)}
++    "user_mfa_factors": {
++        "user_id": ("uuid", True, None),
++        "factor_type": ("character varying(16)", True, "'totp'::character varying"),
++        "secret_ciphertext": ("text", True, None), "encryption_key_id": ("character varying(32)", True, None),
++        "confirmed_at": (TZ, False, None), "last_used_step": ("bigint", False, None),
++        "created_at": (TZ, True, "now()"), "updated_at": (TZ, True, "now()")},
++    "mfa_recovery_codes": {
++        "id": ("uuid", True, None), "user_id": ("uuid", True, None), "code_hash": ("character(64)", True, None),
++        "used_at": (TZ, False, None), "created_at": (TZ, True, "now()")},
++    "password_reset_tokens": {
++        "token_hash": ("character(64)", True, None), "user_id": ("uuid", True, None),
++        "created_at": (TZ, True, "now()"), "expires_at": (TZ, True, None), "used_at": (TZ, False, None)},
++}
++_TO_USERS = "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE"
++CONSTRAINTS = {
++    "user_mfa_factors": {"PRIMARY KEY (user_id)", _TO_USERS,
++                         "CHECK (((factor_type)::text = 'totp'::text))"},
++    "mfa_recovery_codes": {"PRIMARY KEY (id)", _TO_USERS, "UNIQUE (user_id, code_hash)"},
++    "password_reset_tokens": {"PRIMARY KEY (token_hash)", _TO_USERS},
++}
++INSERT_FACTOR = ("INSERT INTO user_mfa_factors (user_id, secret_ciphertext, encryption_key_id) "
++                 "VALUES ($1, 'enc:v1:k1:synthetic', 'k1')")
++INSERT_CODE = "INSERT INTO mfa_recovery_codes (id, user_id, code_hash) VALUES (gen_random_uuid(), $1, repeat('a', 64))"
++INSERTS = {"user_mfa_factors": INSERT_FACTOR, "mfa_recovery_codes": INSERT_CODE}
++INSERT_TOKEN = "INSERT INTO password_reset_tokens (token_hash, user_id, expires_at) VALUES ($1, $2, $3)"
++
++
++class Users(NamedTuple):
++    a: UUID
++    b: UUID
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def users(pg_migrated, insert_minimal_user) -> AsyncIterator[Users]:
++    su = await asyncpg.connect(pg_migrated.dsn_superuser)
++    try:
++        pair = Users(await insert_minimal_user(su), await insert_minimal_user(su))
++        try:
++            yield pair
++        finally:
++            await su.execute("DELETE FROM users WHERE id = ANY($1)", list(pair))
++    finally:
++        await su.close()
++
++
++@asynccontextmanager
++async def _app(pg, user: UUID | None) -> AsyncIterator[asyncpg.Connection]:
++    """One transaction as solace_app for ``user``; None is a request without a user."""
++    async with pg.app_pool.acquire() as conn, conn.transaction():
++        await conn.execute("SELECT set_config('app.current_user_id', $1, true)", str(user) if user else "")
++        yield conn
++
++
++async def _rows_of(pg, table: str, user: UUID) -> int:
++    """The user's rows as the superuser sees them: RLS cannot hide one that was left behind."""
++    rows = await pg.superuser_fetch(f"SELECT count(*) AS n FROM {table} WHERE user_id = $1", user)  # noqa: S608
++    return rows[0]["n"]
++
++
++async def test_mvp_344_slot_013_tables_exist_with_the_right_rls(pg_migrated) -> None:
++    flags = await pg_migrated.superuser_fetch(
++        "SELECT relname, relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = ANY($1)", list(TABLES))
++    assert {r["relname"]: (r["relrowsecurity"], r["relforcerowsecurity"]) for r in flags} == {
++        "user_mfa_factors": (True, True), "mfa_recovery_codes": (True, True), "password_reset_tokens": (False, False)}
++    policies = await pg_migrated.superuser_fetch(
++        "SELECT tablename, policyname, permissive, roles::text[] AS roles, cmd, qual, with_check FROM pg_policies "
++        "WHERE schemaname = 'public' AND tablename = ANY($1) ORDER BY tablename DESC", list(TABLES))
++    assert [tuple(p) for p in policies] == [
++        (table, f"{table}_by_user", "PERMISSIVE", ["public"], "ALL", PREDICATE, PREDICATE) for table in RLS_TABLES]
++
++
++@pytest.mark.parametrize("table", TABLES)
++async def test_mvp_344_slot_013_columns_keys_and_index(pg_migrated, table) -> None:
++    columns = await pg_migrated.superuser_fetch(
++        "SELECT a.attname, format_type(a.atttypid, a.atttypmod) AS type, a.attnotnull, "
++        "pg_get_expr(d.adbin, d.adrelid) AS dflt FROM pg_attribute a "
++        "LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
++        "WHERE a.attrelid = to_regclass($1::text) AND a.attnum > 0 AND NOT a.attisdropped", f"public.{table}")
++    assert {c["attname"]: (c["type"], c["attnotnull"], c["dflt"]) for c in columns} == COLUMNS[table]
++    constraints = await pg_migrated.superuser_fetch(
++        "SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conrelid = to_regclass($1::text)",
++        f"public.{table}")
++    assert {c["def"] for c in constraints} == CONSTRAINTS[table]
++    if table != "user_mfa_factors":  # there user_id is the key
++        indexes = await pg_migrated.superuser_fetch(
++            "SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' AND tablename = $1", table)
++        assert any(i["indexdef"].endswith("(user_id)") for i in indexes)
++
++
++@pytest.mark.parametrize("table", RLS_TABLES)
++async def test_mvp_344_rows_are_invisible_and_unwritable_across_users(pg_migrated, users, table) -> None:
++    async with _app(pg_migrated, users.a) as conn:
++        await conn.execute(INSERTS[table], users.a)
++        assert await conn.fetchval(f"SELECT count(*) FROM {table}") == 1  # noqa: S608
++    for other in (users.b, None):
++        async with _app(pg_migrated, other) as conn:
++            assert await conn.fetchval(f"SELECT count(*) FROM {table}") == 0  # noqa: S608
++            assert await conn.execute(f"UPDATE {table} SET created_at = now()") == "UPDATE 0"  # noqa: S608
++            assert await conn.execute(f"DELETE FROM {table}") == "DELETE 0"  # noqa: S608
++    assert await _rows_of(pg_migrated, table, users.a) == 1
++
++
++@pytest.mark.parametrize("table", RLS_TABLES)
++async def test_mvp_344_nobody_writes_a_row_for_another_user(pg_migrated, users, table) -> None:
++    for writer in (users.b, None):
++        with pytest.raises(asyncpg.InsufficientPrivilegeError):
++            async with _app(pg_migrated, writer) as conn:
++                await conn.execute(INSERTS[table], users.a)
++    async with _app(pg_migrated, users.b) as conn:
++        await conn.execute(INSERTS[table], users.b)
++    with pytest.raises(asyncpg.InsufficientPrivilegeError):  # nor hands over a row they own
++        async with _app(pg_migrated, users.b) as conn:
++            await conn.execute(f"UPDATE {table} SET user_id = $1", users.a)  # noqa: S608
++    assert await _rows_of(pg_migrated, table, users.a) == 0
++
++
++async def test_mvp_344_a_user_has_one_totp_factor_and_each_code_once(pg_migrated, users) -> None:
++    async with _app(pg_migrated, users.a) as conn:
++        await conn.execute(INSERT_FACTOR, users.a)
++        await conn.execute(INSERT_CODE, users.a)
++    for insert in (INSERT_FACTOR, INSERT_CODE):
++        with pytest.raises(asyncpg.UniqueViolationError):
++            async with _app(pg_migrated, users.a) as conn:
++                await conn.execute(insert, users.a)
++    with pytest.raises(asyncpg.CheckViolationError):
++        async with _app(pg_migrated, users.a) as conn:
++            await conn.execute("UPDATE user_mfa_factors SET factor_type = 'sms'")
++
++
++async def test_mvp_099_reset_tokens_work_without_a_user_context(pg_migrated, users) -> None:
++    token_hash, expires_at = uuid4().hex * 2, datetime.now(UTC) + timedelta(minutes=30)
++    async with _app(pg_migrated, None) as conn:
++        await conn.execute(INSERT_TOKEN, token_hash, users.a, expires_at)
++    redeem = ("UPDATE password_reset_tokens SET used_at = now() "
++              "WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now() RETURNING user_id")
++    async with _app(pg_migrated, None) as conn:
++        assert await conn.fetchval(redeem, token_hash) == users.a
++        assert await conn.fetchval(redeem, token_hash) is None  # one use
++    with pytest.raises(asyncpg.UniqueViolationError):
++        async with _app(pg_migrated, None) as conn:
++            await conn.execute(INSERT_TOKEN, token_hash, users.b, expires_at)
++
++
++async def test_mvp_344_a_hard_deleted_account_leaves_no_factor_code_or_token(pg_migrated, users) -> None:
++    for user in users:
++        async with _app(pg_migrated, user) as conn:
++            await conn.execute(INSERT_FACTOR, user)
++            await conn.execute(INSERT_CODE, user)
++            await conn.execute(INSERT_TOKEN, uuid4().hex * 2, user, datetime.now(UTC) + timedelta(minutes=30))
++    async with _app(pg_migrated, None) as conn:  # the cascade does not need the user's context
++        assert await conn.execute("DELETE FROM users WHERE id = $1", users.a) == "DELETE 1"
++    assert {t: await _rows_of(pg_migrated, t, users.a) for t in TABLES} == dict.fromkeys(TABLES, 0)
++    assert {t: await _rows_of(pg_migrated, t, users.b) for t in TABLES} == dict.fromkeys(TABLES, 1)
+diff --git a/tests/realinfra/safety-detection-lexicon/test_mvp_175_slot014_risk_state.py b/tests/realinfra/safety-detection-lexicon/test_mvp_175_slot014_risk_state.py
+new file mode 100644
+index 0000000..b56b9eb
+--- /dev/null
++++ b/tests/realinfra/safety-detection-lexicon/test_mvp_175_slot014_risk_state.py
+@@ -0,0 +1,149 @@
++"""Slot 014 (WS-12.14, MVP-175): the risk state of a user is stored in one row, which only that user can reach.
++
++``pg_migrated.app_pool`` sets no user by itself. Every test sets one for a single transaction, so no pooled
++connection keeps it.
++"""
++from __future__ import annotations
++
++import uuid
++from collections.abc import AsyncIterator
++from contextlib import asynccontextmanager
++from datetime import UTC, datetime
++from typing import NamedTuple
++
++import asyncpg
++import pytest
++import pytest_asyncio
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++TABLE = "safety_user_risk_state"
++PREDICATE = "(user_id = (NULLIF(current_setting('app.current_user_id'::text, true), ''::text))::uuid)"
++TZ = "timestamp with time zone"
++COLUMNS = {  # name: (type, NOT NULL, default)
++    "user_id": ("uuid", True, None), "last_crisis_level": ("character varying(16)", False, None),
++    "last_crisis_at": (TZ, False, None), "crisis_events": ("integer", True, "0"),
++    "recent_levels": ("character varying(16)[]", True, "'{}'::character varying[]"),
++    "updated_at": (TZ, True, "now()"),
++}
++INSERT = "INSERT INTO safety_user_risk_state (user_id) VALUES ($1)"
++COUNT = "SELECT count(*) FROM safety_user_risk_state"
++
++
++class Users(NamedTuple):
++    a: uuid.UUID
++    b: uuid.UUID
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def users(pg_migrated) -> AsyncIterator[Users]:
++    pair = Users(uuid.uuid4(), uuid.uuid4())
++    for uid in pair:
++        await pg_migrated.superuser_fetch(
++            "INSERT INTO users (id, created_at, updated_at, encryption_key_id, email, password_hash, display_name) "
++            "VALUES ($1, now(), now(), 'none', $2, 'synthetic', 'Synthetic')", uid, f"{uid}@test.invalid")
++    try:
++        yield pair
++    finally:
++        await pg_migrated.superuser_fetch("DELETE FROM users WHERE id = ANY($1)", list(pair))
++
++
++@asynccontextmanager
++async def _app(pg, user: uuid.UUID | None) -> AsyncIterator[asyncpg.Connection]:
++    """One transaction as solace_app for ``user``; None sets no user at all."""
++    async with pg.app_pool.acquire() as conn, conn.transaction():
++        if user is not None:
++            await conn.execute("SELECT set_config('app.current_user_id', $1, true)", str(user))
++        yield conn
++
++
++async def _rows_of(pg, user: uuid.UUID) -> int:
++    """The user's rows as the superuser sees them: RLS cannot hide one."""
++    rows = await pg.superuser_fetch("SELECT count(*) AS n FROM safety_user_risk_state WHERE user_id = $1", user)
++    return rows[0]["n"]
++
++
++async def test_mvp_175_table_forces_rls_and_the_policy_uses_nullif(pg_migrated) -> None:
++    flags = await pg_migrated.superuser_fetch(
++        "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE oid = to_regclass('public.' || $1::text)", TABLE)
++    assert [tuple(f) for f in flags] == [(True, True)]
++    policies = await pg_migrated.superuser_fetch(
++        "SELECT policyname, permissive, roles::text[] AS roles, cmd, qual, with_check FROM pg_policies "
++        "WHERE schemaname = 'public' AND tablename = $1", TABLE)
++    assert [tuple(p) for p in policies] == [
++        (f"{TABLE}_by_user", "PERMISSIVE", ["public"], "ALL", PREDICATE, PREDICATE)]
++
++
++async def test_mvp_175_columns_and_keys(pg_migrated) -> None:
++    columns = await pg_migrated.superuser_fetch(
++        "SELECT a.attname, format_type(a.atttypid, a.atttypmod) AS type, a.attnotnull, "
++        "pg_get_expr(d.adbin, d.adrelid) AS dflt FROM pg_attribute a "
++        "LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
++        "WHERE a.attrelid = to_regclass('public.' || $1::text) AND a.attnum > 0 AND NOT a.attisdropped", TABLE)
++    assert {c["attname"]: (c["type"], c["attnotnull"], c["dflt"]) for c in columns} == COLUMNS
++    constraints = await pg_migrated.superuser_fetch(
++        "SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conrelid = to_regclass('public.' || $1::text)",
++        TABLE)
++    assert {c["def"] for c in constraints} == {  # no CHECK on the levels: a refused row loses the crisis watch
++        "PRIMARY KEY (user_id)", "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE"}
++
++
++async def test_mvp_175_owner_can_write_and_read_own_row(pg_migrated, users) -> None:
++    at = datetime.now(UTC)
++    async with _app(pg_migrated, users.a) as conn:
++        await conn.execute(INSERT, users.a)
++        fresh = await conn.fetchrow("SELECT * FROM safety_user_risk_state")
++        assert (fresh["last_crisis_level"], fresh["last_crisis_at"], fresh["crisis_events"],
++                fresh["recent_levels"]) == (None, None, 0, [])
++    async with _app(pg_migrated, users.a) as conn:
++        assert await conn.execute(
++            "UPDATE safety_user_risk_state SET last_crisis_level = 'HIGH', last_crisis_at = $1, crisis_events = 1, "
++            "recent_levels = $2", at, ["NONE", "HIGH"]) == "UPDATE 1"
++    async with _app(pg_migrated, users.a) as conn:
++        row = await conn.fetchrow("SELECT * FROM safety_user_risk_state")
++        assert (row["user_id"], row["last_crisis_level"], row["last_crisis_at"], row["crisis_events"],
++                row["recent_levels"]) == (users.a, "HIGH", at, 1, ["NONE", "HIGH"])
++        assert await conn.execute("DELETE FROM safety_user_risk_state") == "DELETE 1"
++    assert await _rows_of(pg_migrated, users.a) == 0
++
++
++async def test_mvp_175_other_users_rows_are_invisible(pg_migrated, users) -> None:
++    async with _app(pg_migrated, users.a) as conn:
++        await conn.execute(INSERT, users.a)
++    async with _app(pg_migrated, users.b) as conn:
++        assert await conn.fetchval(COUNT) == 0
++        assert await conn.execute("UPDATE safety_user_risk_state SET crisis_events = 0") == "UPDATE 0"
++        assert await conn.execute("DELETE FROM safety_user_risk_state") == "DELETE 0"
++    assert await _rows_of(pg_migrated, users.a) == 1
++
++
++async def test_mvp_175_nobody_writes_a_row_for_another_user(pg_migrated, users) -> None:
++    with pytest.raises(asyncpg.InsufficientPrivilegeError):
++        async with _app(pg_migrated, users.b) as conn:
++            await conn.execute(INSERT, users.a)
++    async with _app(pg_migrated, users.b) as conn:
++        await conn.execute(INSERT, users.b)
++    with pytest.raises(asyncpg.InsufficientPrivilegeError):  # nor hands over a row they own
++        async with _app(pg_migrated, users.b) as conn:
++            await conn.execute("UPDATE safety_user_risk_state SET user_id = $1", users.a)
++    assert await _rows_of(pg_migrated, users.a) == 0
++
++
++async def test_mvp_175_no_context_sees_nothing_and_cannot_write(pg_migrated, users) -> None:
++    async with _app(pg_migrated, users.a) as conn:
++        await conn.execute(INSERT, users.a)
++    async with _app(pg_migrated, None) as conn:
++        assert await conn.fetchval(COUNT) == 0
++        assert await conn.execute("DELETE FROM safety_user_risk_state") == "DELETE 0"
++    with pytest.raises(asyncpg.InsufficientPrivilegeError):  # a writer without a user fails loud
++        async with _app(pg_migrated, None) as conn:
++            await conn.execute(INSERT, users.b)
++
++
++async def test_mvp_175_a_hard_deleted_account_leaves_no_risk_state(pg_migrated, users) -> None:
++    for user in users:
++        async with _app(pg_migrated, user) as conn:
++            await conn.execute(INSERT, user)
++    async with _app(pg_migrated, None) as conn:  # the cascade does not need the user's context
++        assert await conn.execute("DELETE FROM users WHERE id = $1", users.a) == "DELETE 1"
++    assert (await _rows_of(pg_migrated, users.a), await _rows_of(pg_migrated, users.b)) == (0, 1)

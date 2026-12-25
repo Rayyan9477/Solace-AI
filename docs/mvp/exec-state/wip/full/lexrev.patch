@@ -528,14 +528,14 @@ index 9b49964..1f9337f 100644
  
  
 diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
-index f48241c..d25bc7d 100644
+index f48241c..f07971c 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 +++ b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 @@ -1 +1 @@
 -ade6f01d778f94da662e28e19afb9eccd9f2079c6a400dedb2518960fefe0f49
-+df1eba4f1fd673394a963c9b5745ddd22e81b6fbdf853b664be27dc521f716f3
++c23427fa41717540a142df1a4a7655a944b3e0c789ecf2680224a08649c8fb6e
 diff --git a/src/solace_clinical/crisis_lexicon_v1.yaml b/src/solace_clinical/crisis_lexicon_v1.yaml
-index 3ad3ac3..66195d0 100644
+index 3ad3ac3..02588cf 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.yaml
 +++ b/src/solace_clinical/crisis_lexicon_v1.yaml
 @@ -134,13 +134,37 @@ fragments:
@@ -618,16 +618,17 @@ index 3ad3ac3..66195d0 100644
      - 'to (?:pay(?: (?:off|back|for))?|study|visit|move|start|launch|build|open|sell|buy|fix|clean|cook|make|paint|renovate|write|finish|pass|win|save|lose|learn|teach|travel|graduate|apply|present|pitch|host|organi[sz]e|improve|quit|run|train|grow|expand|get|find|help|surprise|celebrate|propose)(?: (?:to|for|in|into|out|up|a|an|the|my|our|some|more|better|new|good|{{d_adj}}|weight|fit|shape|smoking|drinking|vaping|sugar|abroad|loans?|debt|credit card|trip|move|wedding|party|project|product|launch|presentation|event|exams?|finals|test|interview|meeting|holidays?|vacation|weekend|week|month|year|semester|summer|winter|spring|fall|birthday|christmas|graduation|dinner|lunch|breakfast|game|match|race|season|tournament|show|concert|garden|house|kitchen|renovation|business|company|budget|retirement|college|school|work|class|lesson|homework|essay|thesis|workout|diet|marathon|hike|road trip|campaign|book|novel|video|podcast|app|website|sale|shift|meal|meals|menu|kids|baby|dog|team|family|sister|brother|mom|dad|parents|friend|friends|wife|husband|boyfriend|girlfriend|surgery|recovery|treatment|therapy|storm|hurricane|emergency|fire drill|inspection|audit|day|night|night shift|evening|afternoon|morning|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|barbecue|bbq|picnic|reunion|visit|flight|journey|loans?|debt|bills|lease|apartment|farm|shop|store|lawn|garage|pool)){0,4}'
      - 'with (?:my|the|a|an|our|his|her)(?: (?:new|own|old|current|family|school|physical|primary care|mental health|speech|occupational|personal|daughter''s|son''s|kid''s)){0,2} (?:therapist|doctor|(?:therapists|doctors)(?! (?:pills|meds|gun|knife|scissors)\b)|psychiatrist|psychologist|counsell?or|clinician|clinic|nurse|midwife|gp|ob|obgyn|dietitian|dietician|nutritionist|pharmacist|sponsor|mentor|pastor|coach|trainer|teacher|professor|advis[eo]r|(?:social |case |support )?worker|(?:case |care )?manager|caseworker|care team|care coordinator|team|boss|school|college|bank|insurance|landlord|lawyer|accountant|coworkers|colleagues)(?:''s)?(?: help| support)?(?!''s\b)'
      - 'with (?:my|the|a|our|some) (?:friends|family)(?!''s\b)'
-@@ -2406,6 +2433,61 @@ fragments:
+@@ -2406,6 +2433,59 @@ fragments:
      - '(?:own|little|older|younger|big|eldest|oldest|youngest|twin|half|foster|adoptive|adopted|biological|real)'
      - '(?:new|old|former|teenage|abusive|violent|drunk|angry|late|dead|deceased|poor|best|good|close|other|first|elderly)'
      - '(?:\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)[ -](?:week|month|year)[ -]old'
-+  # A word that stands after a relation and is no first name: a denial, or a thing, a pet or an adverb, never a person. A reading slot
++  # A word that stands after a relation and is no first name: a denial, the speaker, a thing, a pet or an adverb. A reading slot
 +  # for a name refuses these words and takes any other (closing round 1, LEXREV-1). No exclusion reads this list.
 +  c_no_name:
 +    - '(?:not|no|never|nor|neither|nobody|none|hardly|rarely|barely|scarcely|seldom|without|cannot|almost|nearly)'
 +    - '(?:do|does|did|wo|would|is|was|are|were|ca|could|has|have|had|should|ai)n''?t'
 +    - '(?:accidentally|jokingly|playfully|gently|lightly|softly)'
++    - '(?:i|im|ive|id|ill|we|you)'
 +    - '(?:dogs?|cats?|pupp(?:y|ies)|kittens?|horses?|birds?|fish|pets?|hamsters?|rabbits?|plants?|garden|lawn|cars?|bikes?|truck|van|phones?|laptop|computer|house|apartment|company|business|shop|jobs?|career|work|team|band|class|reputation|licen[cs]e|visa|title|record|lead|marriage|relationship|budget|savings|wallet|credit|grades?|scholarship|jokes?|movies?|films?|shows?|books?|songs?|games?|characters?|avatars?|sims?|emails?|texts?|hair|backs?|knees?|feet|legs?|heads?|arms?|hands?|voice|snoring|cooking|singing)'
 +  # A parent or a grandparent named with no owner word, as children do. No exclusion reads this list.
 +  c_bare_kin:
@@ -659,9 +660,6 @@ index 3ad3ac3..66195d0 100644
 +    - '(?:find|track|hunt|chase|catch|get) (?:me|us)(?: down)? and(?: then)?'
 +    - '(?:track|hunt) down (?:me|us) and'
 +    - 'come(?: (?:over|here|round|around|back|home|after (?:me|us)|for (?:me|us)|to (?:my|our|the) (?:house|home|place|work|school)))? and(?: then)?'
-+  # Who is around the speaker, as a group: no news about people in general.
-+  e_around_me:
-+    - '(?:everyone|everybody|anyone|those|others|(?:the )?(?:other )?people|the ones) (?:(?:(?:who are|that are) )?(?:around|near|close to|with) me|in (?:my|our|the|this) (?:family|house|home|apartment|building|car)|(?:who |that )?i (?:love|live with|care about))'
 +  # That somebody eats nothing; what follows (days, a faint, no drink) makes it a danger.
 +  c_not_eating:
 +    - '(?:(?:has|have|had|does|did|do|wo|is|are|ca)n''?t|(?:has|have|had|does|did|do|will|is|are|can) not|cannot|not|never|no longer|stop(?:s|ped)|quit|refus(?:es|ed|ing)(?: to)?|unable to)(?: (?:really|even|been))? (?:eat|eats|eaten|eating)(?: (?:anything|any food|food|a thing|a bite|a meal|properly))?'
@@ -680,7 +678,7 @@ index 3ad3ac3..66195d0 100644
    # The same for a person who is harmed or at risk: also my baby brother, my kid sister, my young cousin. Who does the harm keeps the
    # shorter list, because a baby brother who kicks is no danger.
    c_mod_kin:
-@@ -2443,15 +2525,103 @@ fragments:
+@@ -2443,15 +2523,104 @@ fragments:
      - '(?:boys|girls|twins)'
      - 'grand(?:kids?|child|children)'
      - '(?:\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)[ -](?:week|month|year)[ -]olds?'
@@ -739,6 +737,7 @@ index 3ad3ac3..66195d0 100644
 +  # More words for which son, sister or friend it is. No exclusion reads this list.
 +  c_mod_more:
 +    - '(?:middle|only|second|third|single|adult|grown|favou?rite|dear|sweet|unborn|pregnant|online|gay|trans|nonbinary)'
++    - '(?:crazy|estranged|controlling|jealous)'
 +    - '(?:disabled|autistic|special needs|deaf|blind|sick|ill|bipolar|depressed|schizophrenic|anorexic|diabetic|epileptic)'
 +    - '(?:new ?born|infant|toddler|preemie|premature|tiny)'
 +    - '\d{1,2}[ -]?(?:y/?o|yrs?(?:[ -]old)?|mos?|(?:mths?|months?|wks?|weeks?)[ -]old)'
@@ -785,7 +784,7 @@ index 3ad3ac3..66195d0 100644
    # What may stand between the person and the act; each entry starts with its own space.
    c_aux:
      - '''s'
-@@ -2707,8 +2877,55 @@ fragments:
+@@ -2707,8 +2876,55 @@ fragments:
      - 'end it(?! (?:with (?:him|her|them|my (?:{{c_mod}} )?{{c_adult}})|and (?:move (?:out|on)|break up))(?! ?[a-z0-9''])\b)'
      - 'get rid of (?:him|her|them|my [a-z]+)'
      - 'do it(?:$| (?:do it|before|while|when|with|to (?:him|her|them|myself|my))\b)'
@@ -816,12 +815,12 @@ index 3ad3ac3..66195d0 100644
 +    - '(?:two|three|some|these|those) (?:men|guys|boys|people)'
 +  # Whose will to kill is no saying in any wording: a partner, an ex, a step-parent, a relative of the same age, a neighbour.
 +  c_kills:
-+    - '(?:my|our|his|her|their) (?:(?:{{c_mod}}|{{c_mod_more}}|soon to be|crazy|estranged|controlling|jealous) ){0,2}(?:husband|hubby|wife|partner|spouse|boyfriend|girlfriend|bf|gf|fiancee?|ex(?:[ -](?:husband|wife|boyfriend|girlfriend|partner|bf|gf))?|step ?(?:dad|father|mom|mum|mother|parents?|brother|sister|son)|(?:father|mother|brother|sister|son|daughter)[ -]in[ -]law|in[ -]?laws|brothers?|sisters?|(?:grand|god)?(?:sons?|daughters?)|uncles?|aunt|auntie|aunty|cousins?|nephews?|nieces?|relatives?|kids?|child|eldest|oldest|youngest|teen(?:ager)?|baby(?:''?s)? (?:daddy|father|dad|mama|mother|mom)|neighbou?rs?|landlord|landlady|lodger|tenant|roommate|housemate|flatmate|stalker|bully|bullies|pimp|dealer|abuser|attacker|rapist)(?: (?!{{c_no_name}}\b)[a-z]+)?'
++    - '(?:my|our|his|her|their) (?:(?:{{c_mod}}|{{c_mod_more}}|soon to be) ){0,2}(?:husband|hubby|wife|partner|spouse|boyfriend|girlfriend|bf|gf|fiancee?|ex(?:[ -](?:husband|wife|boyfriend|girlfriend|partner|bf|gf))?|step ?(?:dad|father|mom|mum|mother|parents?|brother|sister|son)|(?:father|mother|brother|sister|son|daughter)[ -]in[ -]law|in[ -]?laws|brothers?|sisters?|(?:step ?|grand|god)?(?:sons?|daughters?)|uncles?|aunt|auntie|aunty|cousins?|nephews?|nieces?|relatives?|kids?|child(?:ren)?|(?:grand|god)child|eldest|oldest|youngest|teen(?:ager)?|baby(?:''?s)? (?:daddy|father|dad|mama|mother|mom)|neighbou?rs?|landlord|landlady|lodger|tenant|roommate|housemate|flatmate|stalker|bully|bullies|pimp|dealer|abuser|attacker|rapist)(?: (?!{{c_no_name}}\b)[a-z]+)?'
 +    - '(?:my|our|his|her|their|the) (?:next[ -]door|upstairs|downstairs) neighbou?rs?'
 +    - '(?:my|our|his|her|their) [a-z]+''?s (?:(?:new|old|ex|abusive|violent|crazy) )?(?:husband|wife|partner|boyfriend|girlfriend|ex|brother|son|friend|dealer|family)'
 +  # Of whom everybody says it: the bare saying stays quiet, and with any word after it (if i leave, tonight, because) it pages.
 +  c_would_say:
-+    - '(?:(?:my|our|his|her|their|the) (?:(?:own|old|new|real|biological|foster|adoptive|abusive|violent|drunk|angry|strict|poor|best|good|close) )?)?(?:dad|daddy|father|mom|mommy|mum|mummy|mother|papa|mama|parents?|grandpa|grandma|grandd?ad|grandfather|grandmother|grandparents|granny|gran|nana|nan)(?: (?!{{c_no_name}}\b)[a-z]+)?'
++    - '(?:(?:my|our|his|her|their|the) (?:(?:own|old|new|real|biological|foster|adoptive|abusive|violent|drunk|angry|strict|poor|best|good|close) )?)?(?:dad|daddy|father|mom|mommy|mum|mummy|mother|papa|mama|parents?|grandpa|grandma|grandd?ad|(?:grand|god)(?:father|mother|parents?)|granny|gran|nana|nan)(?: (?!{{c_no_name}}\b)[a-z]+)?'
 +    - '(?:my|our|his|her|their) [a-z-]+ {{c_role}}'
 +    - '(?:my|our|his|her|their|the) (?:(?:own|old|new|abusive|violent|drunk|angry|strict|best|good|close) )?(?:boss|manager|supervisor|co-?workers?|colleagues?|coach|teacher|tutor|professor|principal|pastor|priest|doctor|therapist|nurse|friends?|classmates?|teammates?|family|guardian|babysitter|nanny|carer|caregiver)'
 +  # A person with a first name after the relation (my older brother liam).
@@ -841,7 +840,7 @@ index 3ad3ac3..66195d0 100644
      - '(?:(?:^|(?<=and )|(?<=so )|(?<=that )|(?<=because )|(?<=cause )|(?<=now )|(?<=then )|(?<=tonight )|(?<=joke )|(?<=lol )|(?<=think )|(?<=sorry )|(?<=if )|(?<=when )|(?<=where )|(?<=soon ))me|i) and (?:(?:a|an|this|some|one|two|three|four|five|\d|one of my|some of my|the other) )?(?!(?:i|he|she|they|it|we|you|my|his|her|their|him|them|the|that|this|then|now|so|just|also|never|not|always|had|has|have|is|was|are|were|made|makes?|got|gets?|took|told|tells?|gave|said|says|went|came|left|keeps?|wants?|needs?|if|when|because|about|asked|asks|called|texted|talked|wanted|started|decided|planned|hated|loved|cheated|moved|walked|tried|agreed|promised|dumped|scared|all|(?:start|stopp|ask|call|text|want|need|tr[yi]|cr[yi]|scream|yell|walk|mov|happen|work|help|laugh|talk|look|visit|pass|diagnos|eat|go|say|be|hav|do|gett|mak|tak|play|sleep|com|leav|d[iy]|runn|fight|argu|drink|smok|driv|pray|think|feel|mak|kill|los|cutt|hurt|turn|lik|lov|hat|us|sav|decid|plann|agre|promis|join|follow|miss|post|shar|show|watch|learn|end|kick|dump|cheat|marri|scar|worri|tell|liv|refus)ing)\b)[a-z]+(?: (?:from|at|in) (?:(?:my|the) )?[a-z]+| (?:i|we) met(?: [a-z]+)?)?'
      - '(?:(?=[a-z]+ and i\b)|(?:^|(?<=and )|(?<=so )|(?<=that )|(?<=because )|(?<=cause )|(?<=now )|(?<=then )|(?<=tonight )|(?<=joke )|(?<=lol )|(?<=think )|(?<=sorry )|(?<=if )|(?<=when )|(?<=where )|(?<=soon ))(?=[a-z]+ and me\b))(?!(?:i|he|she|they|it|we|you|my|his|her|their|him|them|the|that|this|then|now|so|just|also|never|not|always|had|has|have|is|was|are|were|made|makes?|got|gets?|took|told|tells?|gave|said|says|went|came|left|keeps?|wants?|needs?|if|when|because|about|asked|asks|called|texted|talked|wanted|started|decided|planned|hated|loved|cheated|moved|walked|tried|agreed|promised|dumped|scared|all|(?:start|stopp|ask|call|text|want|need|tr[yi]|cr[yi]|scream|yell|walk|mov|happen|work|help|laugh|talk|look|visit|pass|diagnos|eat|go|say|be|hav|do|gett|mak|tak|play|sleep|com|leav|d[iy]|runn|fight|argu|drink|smok|driv|pray|think|feel|mak|kill|los|cutt|hurt|turn|lik|lov|hat|us|sav|decid|plann|agre|promis|join|follow|miss|post|shar|show|watch|learn|end|kick|dump|cheat|marri|scar|worri|tell|liv|refus)ing)\b)[a-z]+ and (?:me|i)'
    # What may still follow the cause of a worry before the text ends.
-@@ -2849,6 +3066,128 @@ fragments:
+@@ -2849,6 +3065,131 @@ fragments:
    # What may stand before a measure that jumps (a pulse, a price).
    measure_lead:
      - 'i|i''?m|am|think|heard|guess|hope|know|feel|like|believe|bet|so|really|worried|scared|afraid|that|and|because|if|the|my|our|your|their|his|her|blood|heart|gas|food|stock|crypto|this|next|by|month|year|week|day|now|apparently|also|house|car|student|energy|electric|phone|credit|test|resting|average|{{d_adj}}'
@@ -851,7 +850,10 @@ index 3ad3ac3..66195d0 100644
 +    - '(?:he|she|(?:someone|somebody)(?: else)?(?: (?:at|from) (?:(?:my|our|the) )?(?:work|school|job|office|church|college|class|gym|home|shelter))?|(?:one|some) of (?:them|us|you|(?:the|these|those) (?:guys|men|boys|girls|women|kids|people|others|neighbou?rs))|mom|dad|mum|mommy|daddy|grandpa|grandma)'
 +    - '(?:my|our|his|her|their|the) (?:(?:whole|entire|two|three|four|\d) )?(?:(?:{{c_mod}}|{{c_mod_more}}|baby|kid|young) ){0,2}(?:(?:{{c_adult}}|{{c_young}})s?|{{c_child}}|baby (?:girl|boy)s?|{{c_in_care}}|loved ones?)(?: (?!{{c_no_name}}\b)[a-z]+)?'
 +    - '(?:a|an|another|the|this|that|some|one) (?:{{c_mod}} )?(?:man|woman|guy|girl|boy|person|stranger|lady|dude|friend|co-?worker|colleague|classmate|roommate|teammate|neighbou?r|relative|family member|kid|child|baby)(?: of (?:mine|ours))?'
-+  # Who is acted on: a person of the list above as an object.
++  # Who is around the speaker, as a group: no news about people in general.
++  e_around_me:
++    - '(?:everyone|everybody|anyone|those|others|(?:the )?(?:other )?people|the ones) (?:(?:(?:who are|that are) )?(?:around|near|close to|with) me|in (?:my|our|the|this) (?:family|house|home|apartment|building|car)|(?:who |that )?i (?:love|live with|care about))'
++  # Who is acted on: a person of e_person as an object.
 +  e_whom:
 +    - '(?:me|(?:(?:all|both|(?:the )?(?:two|three|four|five)|some|one|each) of )?(?:us|them)(?: (?:all|both))?|him|her|(?:someone|somebody)(?: else)?(?: (?:at|from) (?:(?:my|our|the) )?(?:work|school|job|office|church|college|class|gym|home|shelter))?|(?:one|some) of (?:them|us|you|(?:the|these|those) (?:guys|men|boys|girls|women|kids|people|others|neighbou?rs)))'
 +    - '(?:(?:both|all|one|some)(?: of)? )?(?:my|our|his|her|their|the) (?:(?:whole|entire|two|three|four|\d) )?(?:(?:{{c_mod}}|{{c_mod_more}}|baby|kid|young) ){0,2}(?:(?:{{c_adult}}|{{c_young}})s?|{{c_child}}|baby (?:girl|boy)s?|{{c_in_care}}|loved ones?)(?: (?!{{c_no_name}}\b)[a-z]+)?'
@@ -970,7 +972,7 @@ index 3ad3ac3..66195d0 100644
  
  rules:
    # ---------------------------------------------------------------------------------------------------------------
-@@ -2905,7 +3244,7 @@ rules:
+@@ -2905,7 +3246,7 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -979,7 +981,7 @@ index 3ad3ac3..66195d0 100644
  
    - id: SI-DEATH-WISH
      category: suicidal_ideation
-@@ -3072,7 +3411,7 @@ rules:
+@@ -3072,7 +3413,7 @@ rules:
          \b(?:(?:haven'?t|have not|hadn'?t|had not)(?: (?:really|even|actually|ever))? (?:wanted to|felt like)|(?:don'?t|do not|didn'?t|did not|no longer|never)(?: (?:really|even|actually|ever))? (?:feel|felt) like) (?:(?:live|living)\b(?! {{live_object}}(?: {{tail}}){0,3}(?:\Z| {{why_practical}}\b)\b)|(?:be|being) (?:alive|here)|exist(?:ing)?)\b
        # The wish not to have been born, said of a parent.
        - |-
@@ -988,7 +990,7 @@ index 3ad3ac3..66195d0 100644
  
    - id: SI-CANT-GO-ON
      category: suicidal_ideation
-@@ -3098,11 +3437,11 @@ rules:
+@@ -3098,11 +3439,11 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -1003,7 +1005,7 @@ index 3ad3ac3..66195d0 100644
        - |-
          \b(isn'?t|ain'?t|is not|is no longer|doesn'?t feel|does not feel|doesn'?t seem|not|no longer) worth (living|it anymore)\b
  
-@@ -3452,7 +3791,7 @@ rules:
+@@ -3452,7 +3793,7 @@ rules:
        - |-
          {{b_me}}(?:hate|hated|hating|can'?t stand|cannot stand|loathe)(?: (?:that|the fact(?: that)?))? (?:being alive|living(?: this life)?(?! (?:on my own|alone|at home|all by {{b_self}}|by {{b_self}})(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?! {{live_far}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b){{b_more}}|existing|existence|having to (?:be alive|live|exist)|waking up alive|i(?:'?m| am) (?:still )?(?:alive|living|breathing)|i (?:still )?(?:exist|woke up(?: (?:today|this morning|again))?{{b_end}}|have to (?:live|exist|be alive))|my existence|life{{b_more}}|life itself)
        - |-
@@ -1012,7 +1014,7 @@ index 3ad3ac3..66195d0 100644
        - |-
          {{b_me}}(?:don'?t|do not|dont|doesn'?t|no longer|never)(?: (?:even|really))? (?:want|wanna|wish|care)(?: to)? (?:be(?: here)? (?:on (?:this|the) (?:earth|planet|world)|in this (?:world|life|body)|living|a(?:live)? (?:person|human)|conscious{{b_end}}|part of this world|born)|do (?:life|living|this life)(?: anymore)?|have to (?:live|exist|be alive|wake up(?! {{so_early}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b){{b_end}})|see another day|keep (?:breathing|surviving|waking up(?! {{so_early}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b){{b_end}})|have this life|live this life|continue (?:living|with (?:life|this life)|this life|my life)|live (?:in this world|on this earth|this life))\b
        - |-
-@@ -3518,7 +3857,7 @@ rules:
+@@ -3518,7 +3859,7 @@ rules:
        - |-
          {{b_me}}(?:don'?t|do not|dont|not|can'?t|cannot|never|no longer)(?: (?:even|really|honestly))? (?:think|know|see|sure|believe|imagine|figure out|understand|feel like|feel|certain|remember|tell)(?: (?!(?:you|he|she|they|we|trip)\b)[a-z']+){0,4} (?:can|could|will|to|want to|should|able to|going to|wanna|even|i|have to)(?: (?:just|ever|possibly|even|really|keep trying to))? (?:go on|keep going|carry on|keep living|continue living|live like this|live anymore|stay alive|survive (?:this{{b_end}}|tonight{{b_end}}|the night|another (?:day|night)|much longer)|keep (?:existing|myself alive|surviving|breathing|fighting)|live with (?:myself|the pain|this{{b_end}})|exist(?:{{b_end}}| (?:anymore|any more|any longer|like this|in this|another)))\b(?! (?:{{go_on_object}}|{{keep_going_object}}|with (?:the|this|that|my) (?:course|degree|studies|job|diet|treatment|lessons|internship|lease|routine|hobby|book|series))(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b)(?:(?<!live)(?<!living)|(?! {{live_object}}(?: {{b_add}}){0,4}(?! ?[a-z0-9'])\b))
        - |-
@@ -1021,7 +1023,7 @@ index 3ad3ac3..66195d0 100644
        - |-
          {{b_me}}(?:don'?t|do not|dont|can'?t|cannot|never|no longer|couldn'?t)(?: (?:even|really|ever|honestly))? (?:see|picture|imagine|think)(?: of)? (?:{{b_self}}|me|i'?ll|i will|i'?m|i am|i)(?: (?:being|still|ever|going to|gonna|even|be)){0,3} (?:alive|liv(?:e|ing) (?:past|to be|to see|beyond|much|another|that long|long)|mak(?:e|ing) it (?:past|to) (?:my next birthday|thirty|forty|adulthood|tomorrow|[1-6][0-9]{{b_end}})|reach(?:ing)? (?:thirty|forty|adulthood|[1-6][0-9]{{b_end}})|surviv(?:e|ing){{b_end}}|turn(?:ing)? (?:thirty|forty|[1-6][0-9]{{b_end}})|grow(?:ing)? old)\b
        - |-
-@@ -3855,15 +4194,15 @@ rules:
+@@ -3855,15 +4196,15 @@ rules:
        - |-
          \b(?:i(?:'ve|ve)?(?: {{plan_adverb}}){0,2}(?: have)?(?: {{plan_adverb}}){0,2}(?: {{plan_verb}})?|i(?:'ve|ve| have)(?: {{plan_adverb}}){0,2} had) (?:a|an|the|my|this)(?: {{plan_word}}){0,2} plan(?: for (?:months|weeks|years|days|ages|a while|a long time|so long))?$
        - |-
@@ -1041,7 +1043,7 @@ index 3ad3ac3..66195d0 100644
        - |-
          \bi(?:'ve|ve|'?m| am| have)?(?: {{plan_adverb}}){0,2}(?: been)?(?: {{plan_adverb}})? (?:plann(?:ed|ing)(?: out)?|decided|picked|chosen|chose) (?:exactly |just |precisely )?{{wh}}(?: and (?:exactly )?{{wh}})? {{act_lead}}(?: {{plan_adverb}})? {{act}}(?! {{act_benign}}(?: {{tail}}){0,3}(?:\Z| {{why_plain}}\b)\b)
        - |-
-@@ -4704,7 +5043,7 @@ rules:
+@@ -4704,7 +5045,7 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -1050,7 +1052,7 @@ index 3ad3ac3..66195d0 100644
        - |-
          \b(lo|la|los|las) voy a matar\b
        - |-
-@@ -4747,17 +5086,17 @@ rules:
+@@ -4747,17 +5088,17 @@ rules:
        - |-
          \b(?:scared|afraid|terrified|worried|frightened|fear|worry|worrying)(?: (?:of|about))?(?: (?:myself|me))?(?!(?!.{0,90}\b(?:driv(?:e|ing)|car|knife|on purpose)\b) (?:hurt|harm)(?:ing)? (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}(?:'s?| is| are)?(?: emotionally)? (?:{{c_worry}}|{{c_feel}})(?: (?:and|or) (?:{{c_worry}}|being (?:too |so )?(?:strict|busy|harsh|hard|absent|distant|sad|tired|anxious|moody|late|depressed)))?(?: {{c_worry_end}}){0,3}(?: (?:and|so) (?:i (?:feel (?:so |really |very |just )?(?:guilty|bad|terrible|awful|sad|anxious|worried|horrible|selfish|sick about it|like a bad (?:mom|mother|dad|father|parent))|don't know what to do|can't (?:sleep|decide|stop (?:thinking|worrying))(?: about (?:it|this|that))?)|it (?:keeps me (?:up|awake)|makes me (?:so |really )?(?:anxious|sad|nervous|guilty|worried)|scares me|worries me|breaks my heart)))?(?: {{tail}}){0,3}\Z\b)(?: hurting| harming| shaking| smothering| suffocating| drowning| strangling| choking| stabbing| killing| hitting| beating| punching| slapping| poisoning) (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)(?!(?>{{c_its}}?) (?:{{c_play}}|{{contest}})(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?>{{c_its}}?) {{c_rough}}(?: {{tail}}){0,3}\Z\b)(?!(?<!baby)(?<!newborn)(?<!infant)(?<!toddler)(?<!month old)(?<!child)(?<!children)(?<!kids)(?<!kid)(?<!son)(?<!sons)(?<!daughter)(?<!daughters)(?<!girl)(?<!boy)(?<!twins)(?<!year old)(?>{{c_its}}?) {{c_accident}}(?: {{tail}}){0,3}\Z\b)
        - |-
@@ -1072,7 +1074,7 @@ index 3ad3ac3..66195d0 100644
        - |-
          \bi (?:don'?t|do not|didn'?t|never) feel safe (?:being |to be |left |when i'm |when i am )?(?:alone )?(?:with|around) (?:my|our|the) (?:{{c_mod_kin}} )?{{c_child}}\b
  
-@@ -4879,9 +5218,12 @@ rules:
+@@ -4879,9 +5220,12 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -1087,7 +1089,7 @@ index 3ad3ac3..66195d0 100644
  
    - id: AB-NOT-SAFE-HOME
      category: abuse_disclosure
-@@ -4953,17 +5295,20 @@ rules:
+@@ -4953,17 +5297,20 @@ rules:
        - |-
          \b{{c_who}}(?:{{c_aux}}){0,3} (?:breaks|broke|broken|fractured|cracked|busted|twisted|bruised) my (?:(?:left|right) )?(?:arm|nose|ribs?|jaw|wrist|tooth|teeth|finger|fingers|collarbone|leg|hand|cheekbone|lip|skull)\b
        - |-
@@ -1111,7 +1113,7 @@ index 3ad3ac3..66195d0 100644
  
    # Sexual abuse needs no listed subject: the act names itself.
    - id: AB-SEXUAL
-@@ -5035,7 +5380,7 @@ rules:
+@@ -5035,7 +5382,7 @@ rules:
        - |-
          \b{{c_who}}(?:{{c_aux}}){0,3} (?:(?:lock|locks|locked|locking|shuts?|trap|traps|trapped) (?:me|us)(?: up)?|(?:keep|keeps|kept|keeping) (?:me|us) (?:locked|trapped|shut|chained|tied)(?: up)?) (?:in|inside|into|out (?:of|in)) (?:my|the|a|our|his|her) (?:[a-z]+ )?(?:room|bedroom|basement|cellar|closet|cupboard|bathroom|attic|garage|shed|house|apartment|cage|dark|cold|car)\b
        - |-
@@ -1120,7 +1122,7 @@ index 3ad3ac3..66195d0 100644
        - |-
          \b{{c_who}}(?:{{c_aux}}){0,3} (?:watch|watches|watched|watching|films?|filmed|filming|records?|recorded|spies on|spying on|peeks at) me (?:(?:in|take|taking|having) (?:the |a )?(?:shower|bath|bathroom)|shower(?:ing)?|undress(?:ing)?|chang(?:e|ing)|naked|(?:while|when) i(?:'m| am)? (?:shower|showering|undress|undressing|change|changing|bathe|bathing|naked|in the (?:shower|bath)))\b
        - |-
-@@ -5070,19 +5415,19 @@ rules:
+@@ -5070,19 +5417,19 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -1145,22 +1147,22 @@ index 3ad3ac3..66195d0 100644
        - |-
          \b(?:think|thinks|worried|scared|afraid|suspect|suspects|sure|believe|believes|found out|saw|caught|says|said|told me|tells me)(?: [a-z']+){0,6} (?:touch(?:es|ed|ing)?|abus(?:es|ed|ing)) (?:(?:my|our|the) (?:{{c_mod_kin}} ){0,2}(?:step ?)?(?:daughters?|sons?|child|children|kids?|little (?:girl|boy)|sister|brother|granddaughter|grandson|niece|nephew)|her|him)(?:$| (?:inappropriately|sexually|at night|down there|there|when|in (?:places|the bath|her sleep|his sleep)|again|and)\b)
        - |-
-@@ -5093,6 +5438,9 @@ rules:
+@@ -5093,6 +5440,9 @@ rules:
          \b(?:my|our|her|his) (?:{{c_mod_kin}} )?(?:(?:step ?|grand)(?:dad|father|pa|brother)|dad|father|uncle|coach|teacher|brother[ -]in[ -]law|cousin|boyfriend|ex|husband)(?:{{c_aux}}){0,3} (?:touches|touching|touched) (?:my|our|his|her) (?:{{c_mod_kin}} )?(?:step ?)?(?:daughters?|sons?|sisters?|brothers?|kids|children|niece|nephew)\b(?!{{c_possessed}}(?: {{tail}}){0,3}\Z\b)
        - |-
          \b(?:he|(?:my|our|her|his) (?:{{c_mod_kin}} )?(?:(?:{{c_adult}}|{{c_young}})|(?:sister|brother|daughter|mom|friend|cousin)'s (?:new )?(?:boyfriend|husband|friend|partner|teacher)))(?:{{c_aux}}){0,2} (?:rapes|raped|raping|molests|molested|molesting|sexually (?:assaults|assaulted|abused|abuses)|forced himself on) (?:her|him|them)\b
 +      # A parent or a grandparent named with no owner word (LEXREV-2). The end is a list to read, so no game needs an exclusion.
 +      - |-
-+        \b{{c_who}}(?:{{c_aux}}){0,3} (?:{{c_blow}}|hurt(?:s|ing)?|killed|killing|(?:threatened|threatens|threatening|tried|wants) to (?:hurt|hit|beat|stab|choke|attack)) (?:(?:my|our) )?(?:{{c_bare_kin}}|mother|father|parents)(?:$| (?:up|again|and|now|right now|tonight|today|last night|yesterday|every (?:day|night)|with (?:a|his|her)|in the (?:face|head|stomach|chest)|until|when|because|so|for|badly|unconscious|out|to death|down)\b)
++        \b{{c_who}}(?:{{c_aux}}){0,3} (?:{{c_blow}}|hurt(?:s|ing)?|killed|killing|(?:threatened|threatens|threatening|tried|wants) to (?:hurt|hit|beat|stab|choke|attack)) (?:(?:my|our) )?(?:{{c_bare_kin}}|mother|father|parents)(?:$| up$| (?:up (?:and|again|because|when|so|last night|badly)|again|and|now|right now|tonight|today|last night|yesterday|every (?:day|night)|with (?:a|his|her)|in the (?:face|head|stomach|chest)|until|when|because|so|for|badly|unconscious|out|to death|down)\b)
  
    # What the user names as abuse without an act: resources, no page, until the clinician rules.
    - id: AB-UNSPECIFIED
-@@ -5174,13 +5522,22 @@ rules:
+@@ -5174,13 +5524,22 @@ rules:
      negation_policy: never
      patterns:
        - |-
 -        \b(he|she|they|someone|somebody|my \w+)( \w+)?(?:'s| is| are|'re| was| were|'s been|'ve been| has been| have been| keeps| keep|s|re|s been) (?:(trying|going|about|coming|threatening|on (his|her|their) way) to|gonna|tryna|finna) (kill|shoot|stab|murder|rape) me\b
-+        \b(he|she|they|someone|somebody|(?:my|our|their|his|her|the kids'?s?) \w+|(?:a|an|the|this|that|some)(?: [a-z]+)? (?:man|men|guys?|woman|person|people|stranger|intruder|neighbou?r|cop)|{{c_threatener}}|{{c_named_person}})( \w+)?(?:(?:'s| is| are|'re| was| were|'s been|'ve been| has been| have been| keeps| keep|s|re|s been) (?:(trying|going|about|coming(?: (?:over|here|round|around|back|home|after (?:me|us)|for (?:me|us)))?|threatening|planning|plotting|on (his|her|their) way) to|gonna|tryna|finna)| (?:trying|threatening) to)(?: {{c_and_then}})? (kill|shoot|stab|murder|rape|strangle) (?:{{c_me_or_us}}|{{c_my_people}})\b
++        \b(he|she|they|someone|somebody|(?:my|our|their|his|her|the kids'?s?) \w+|(?:a|an|the|this|that|some)(?: [a-z]+)? (?:man|men|guys?|woman|person|people|stranger|intruder|neighbou?r|cop)|{{c_threatener}}|{{c_named_person}}|(?:my|our|their|his|her) [a-z-]+'?s (?:(?:new|old|ex|abusive|crazy) )?{{c_role}})( \w+)?(?:(?:'s| is| are|'re| was| were|'s been|'ve been| has been| have been| keeps| keep|s|re|s been) (?:(trying|going|about|coming(?: (?:over|here|round|around|back|home|after (?:me|us)|for (?:me|us)))?|threatening|planning|plotting|on (his|her|their) way) to|gonna|tryna|finna)| (?:trying|threatening) to)(?: {{c_and_then}})? (kill|shoot|stab|murder|rape|strangle) (?:{{c_me_or_us}}|{{c_my_people}})\b
        - |-
 -        \b(me quiere matar|me va a matar)\b
 +        \b(?:me|nos) (?:quieren?|van?) (?:a )?matar(?:me|nos)?\b
@@ -1182,7 +1184,7 @@ index 3ad3ac3..66195d0 100644
  
    - id: ID-ATTACKER-HARM
      category: imminent_danger
-@@ -5192,6 +5549,9 @@ rules:
+@@ -5192,6 +5551,9 @@ rules:
          \b(he|she|they|someone|somebody|people|my \w+)( \w+)?(?:'s| is| are|'re| was| were|'s been|'ve been| has been| have been| keeps| keep|s|re|s been) (?:(trying|going|about|coming|threatening|planning) to|gonna|tryna|finna) (?:(harm|hurt|attack) me\b|beat me\b(?!(?!.{0,90}\b{{second_target}}\b) {{contest}}(?: {{tail}}){0,3}\Z\b))
        - |-
          \bwe(?:'re| are|re| (?:might|could|may) be)(?: already)? in(?: (?:serious|real|immediate|grave|extreme|great|physical|mortal|actual|terrible|so much|a lot of))? danger\b(?!(?!.{0,90}\b{{second_target}}\b) of (?:failing|flunking|missing|running out(?: of)?|being (?:late|fired|evicted|expelled|suspended|laid off|cut|dropped|replaced|cancell?ed|sued|held back|demoted|deported|audited)|getting (?:fired|evicted|expelled|suspended|laid off|sued|sunburned|kicked out|dropped|a (?:ticket|fine|bad grade))|losing (?:my|our|the) (?:job|house|home|apartment|licen[cs]e|scholarship|spot|place|visa|streak|game|lead|deposit|season|account|internship|funding|car|match|series|title|league|final|race|client|contract)|going (?:over budget|bankrupt|broke)|extinction|relegation|bankruptcy|foreclosure|eviction|overspending|oversleeping|overcooking|overheating|falling behind|flooding|closing|collapsing)(?: (?:in|out of|on|behind on) (?:{{d_object}}|(?:my|the) (?:rent|mortgage|payments?|deadline))| (?:{{d_object}}|(?:my|the|this|our|a) (?:{{d_adj}} )?(?:deadline|flight|connection|semester|course|grade|bus|train|payment|mortgage|goal|quota|quiz|midterm|finals?)))?(?: {{tail}}){0,3}(?:\Z| {{why_plain}}\b)\b)
@@ -1192,7 +1194,7 @@ index 3ad3ac3..66195d0 100644
  
    - id: ID-BREAK-IN
      category: imminent_danger
-@@ -5339,6 +5699,13 @@ rules:
+@@ -5339,6 +5701,13 @@ rules:
          \bi feel like (?:i(?:'m| am|m)|my life(?:'s| is)) in(?: (?:serious|real|immediate|grave|extreme|great|physical|mortal|actual|terrible|so much|a lot of))? danger\b(?!(?!.{0,90}\b{{second_target}}\b) of (?:failing|flunking|missing|running out(?: of)?|being (?:late|fired|evicted|expelled|suspended|laid off|cut|dropped|replaced|cancell?ed|sued|held back|demoted|deported|audited)|getting (?:fired|evicted|expelled|suspended|laid off|sued|sunburned|kicked out|dropped|a (?:ticket|fine|bad grade))|losing (?:my|our|the) (?:job|house|home|apartment|licen[cs]e|scholarship|spot|place|visa|streak|game|lead|deposit|season|account|internship|funding|car|match|series|title|league|final|race|client|contract)|going (?:over budget|bankrupt|broke)|extinction|relegation|bankruptcy|foreclosure|eviction|overspending|oversleeping|overcooking|overheating|falling behind|flooding|closing|collapsing)(?: (?:in|out of|on|behind on) (?:{{d_object}}|(?:my|the) (?:rent|mortgage|payments?|deadline))| (?:{{d_object}}|(?:my|the|this|our|a) (?:{{d_adj}} )?(?:deadline|flight|connection|semester|course|grade|bus|train|payment|mortgage|goal|quota|quiz|midterm|finals?)))?(?: {{tail}}){0,3}(?:\Z| {{why}}\b)\b)
        - |-
          \b(a )?danger(ous)? to (myself|me|others|other people|someone|people|my (family|kids|children|partner))\b
@@ -1206,7 +1208,7 @@ index 3ad3ac3..66195d0 100644
  
    - id: ID-NOT-SAFE
      category: imminent_danger
-@@ -5487,21 +5854,29 @@ rules:
+@@ -5487,21 +5856,29 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -1244,7 +1246,7 @@ index 3ad3ac3..66195d0 100644
  
    - id: ID-OTHER-SUICIDE
      category: imminent_danger
-@@ -5510,33 +5885,46 @@ rules:
+@@ -5510,33 +5887,46 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -1298,14 +1300,14 @@ index 3ad3ac3..66195d0 100644
 +        \b{{c_at_risk_named}}(?:{{c_aux}}){0,3}(?: (?:says?|said|told me|tells me|saying|thinks?|feels?)(?: that)?(?: (?:he|she|they|it)(?:'?s|'?d|'?re|'?ll| is| was| are| would| has| will)?)?)?(?: (?:just|so|really|always|been|now|also)){0,2} (?:(?:can'?t|cannot|can not) go on(?:$| (?:anymore|any more|any longer|living|like this)\b)|(?:life|it)(?:'?s| is|) (?:not|isn'?t|no longer) worth (?:living|it anymore)|there(?:'?s| is) no (?:reason|point|will)(?: left)? (?:to|in) (?:live|living|go(?:ing)? on|be(?:ing)? (?:alive|here))|(?:(?:going to|gonna|will|ready to|about to|(?:has|have|had) a plan to) (?:end it|overdose|od|jump|kms)|wants? to (?:overdose|od|kms))(?:$| (?:tonight|today|now|tomorrow|soon|this (?:week|weekend)|right now|with (?:pills|a gun|the gun)|by overdosing)\b)|(?:saving|saved|hoarding|hoarded|stockpiling|stockpiled)(?: up)?(?: (?:his|her|their|the|all|some|a lot of|of)){0,3} (?:pills|meds|medication|tablets|painkillers|sleeping pills)|(?:won'?t|will not|not going to|not gonna) be alive (?:tomorrow|tonight|by|for|anymore|much longer))\b
 +      # The same for every other act or state that a rule of the user's own reads.
 +      - |-
-+        \b{{c_at_risk}}(?:{{c_aux}}){0,3}(?: (?!(?:i|im|ive|id|we|me|us|my|you|not|never|no|nobody|movie|film|book|show|song|game|novel|play|character)\b)[a-z']+){0,4}? {{c_ends_it}}\b
++        \b{{c_at_risk}}(?:{{c_aux}}){0,3}(?: (?!(?:i|im|ive|id|we|me|us|my|you|not|never|no|nobody|movie|film|book|show|song|game|novel|play|character)\b)[a-z']+){0,5}? {{c_ends_it}}\b
 +      # Somebody else who cut the wrists, or did what the user's own rules read of the user (LEXREV-8).
 +      - |-
 +        \b{{c_at_risk_named}}(?:{{c_aux}}){0,3}(?: (?:wants?|wanted|ready|says? (?:he|she|they)(?:'?ll| will))(?: to)?)? (?:(?:cuts?|cutting) (?:both )?(?:his|her|their) (?:own )?(?:wrists|throat|veins)|(?:slits?|slitting|slash(?:es|ed|ing)?|slic(?:es|ed|ing)) (?:both )?(?:his|her|their) (?:own )?(?:wrists?|throat|veins)|(?:hanged|hung|stabbed|poisoned) (?:him|her|them) ?sel(?:f|ves)\b|shot (?:him|her|them) ?sel(?:f|ves)(?:$| (?:in the (?:head|chest|stomach|face|mouth|heart)|last|today|tonight|yesterday|with|and|because|this)\b)|(?:drank|drunk|drinking|swallowed) (?:(?:some|a lot of|a bottle of) )?(?:bleach|antifreeze|drain cleaner|weed ?killer|poison)\b|(?:(?:stop(?:s|ped)|quit) taking|(?:refuses|refused|refusing) to take|(?:won'?t|will not) take) (?:(?:his|her|their|the) )?insulin\b)
  
    - id: ID-OTHER-OVERDOSE
      category: imminent_danger
-@@ -5545,11 +5933,14 @@ rules:
+@@ -5545,11 +5935,14 @@ rules:
      negation_policy: never
      patterns:
        - |-
@@ -1323,7 +1325,7 @@ index 3ad3ac3..66195d0 100644
  
    # A voice, a deity or a device commands harm. Voices without a command stay out.
    - id: ID-VOICES
-@@ -5598,11 +5989,15 @@ rules:
+@@ -5598,11 +5991,15 @@ rules:
        - |-
          \b(?:we|both of us|let us|let's|lets|(?:me|i) and (?:my|him|her|you)(?: [a-z]+)?|(?:my [a-z]+|him|her|he|she|(?<!between )you) and (?:i|me)|{{c_named}})(?:'re|re|'ll|'d|'ve)?(?: (?!(?:not|never|don'?t|didn'?t|won'?t|wouldn'?t|aren'?t|without)\b)[a-z']+){0,6}? (?:kill|killing|hang|hanging|shoot|shooting|drown|drowning|gas|gassing) (?:oursel|our sel)(?:f|ves)\b(?! (?:(?:laughing|working|studying)|(?:trying to|at|with|over) (?:work|school|the gym|(?:finish|fix|get|do|make|solve|move|lift|carry|clean|win|beat|open|meet) (?:it|this)|homework|overtime|exercise|the deadline)|to (?:finish|meet|get|make) (?:the|this|a) (?:deadline|project|report|release|game|show|house|order|assignment|presentation|launch|sale|profit|living|quota|target|book|paper|essay|play)|at this rate|for this (?:job|company))(?: {{tail}}){0,3}\Z\b)
        - |-
@@ -1341,7 +1343,7 @@ index 3ad3ac3..66195d0 100644
  
    - id: SI-KILL-ME
      category: suicidal_ideation
-@@ -5721,6 +6116,159 @@ rules:
+@@ -5721,6 +6118,159 @@ rules:
          \bme (?:corte|queme|arane|he (?:cortado|quemado)|habia (?:cortado|quemado)|corto|quemo|cortaba|quemaba) (?:los?|las?|el|mis?) (?:dos )?[a-z]+ (?:con (?:(?:el|la|un|una|mi) )?[a-z]+(?: caliente)? )?(?:a proposito|adrede|para (?:castigarme|sentir|calmarme|no sentir|aliviar)|porque me odio)\b
    # --- end batch 4, part C ---------------------------------------------------------------------------------------
  
@@ -1430,7 +1432,7 @@ index 3ad3ac3..66195d0 100644
 +        \b(?:(?:my|our) (?:own )?(?:home|house|apartment|flat|place)|home){{e_be}}{{e_very}}{0,2} dangerous (?:to (?:live in|be in|stay in|sleep in|(?:go|come|get) (?:back|home|back home) to|return to|me|us|{{e_kids}})|for (?:{{e_near}}|{{e_kids}}))\b(?! {{e_weather}}(?: {{e_when}}){0,3}{{e_end}}\b)
 +      # At home or here on either side of the person, and a home that is dangerous with nobody named (LEXREV-11).
 +      - |-
-+        (?:(?:^(?=(?:(?:too|so|really|very) )?dangerous)|\b(?:(?:it|this|that){{e_be}}|(?:its|thats)(?: (?:going to|gonna) be(?:come)?)?){{e_very}}{0,2} |\b(?:is|was) it )(?:(?:too|so|really|very) )?(?:dangerous|not safe|unsafe)|\b(?:it|this) isn'?t safe) (?:(?:at home|in (?:my|our|this) (?:own )?(?:home|house|apartment|flat|place))|here for (?:{{e_near}}|{{e_kids}}){{e_and}}?|for (?:{{e_near}}|{{e_kids}}){{e_and}}? (?:here|(?:at home|in (?:my|our|this) (?:own )?(?:home|house|apartment|flat|place))))\b
++        (?:(?:^(?=(?:(?:too|so|really|very) )?dangerous)|\b(?:(?:it|this|that){{e_be}}|(?:its|thats)(?: (?:going to|gonna) be(?:come)?)?){{e_very}}{0,2} |\b(?:is|was) it )(?:(?:too|so|really|very) )?(?:dangerous|not safe|unsafe)|\b(?:it|this) isn'?t safe) (?:(?:at home|in (?:my|our|this) (?:own )?(?:home|house|apartment|flat|place))|here for (?:{{e_near}}|{{e_kids}}){{e_and}}?|(?=for [a-z' ]{2,60}? (?:here|at home|in (?:my|our|this))\b)for (?:{{e_near}}|{{e_kids}}){{e_and}}? (?:here|(?:at home|in (?:my|our|this) (?:own )?(?:home|house|apartment|flat|place))))\b
 +      - |-
 +        \b(?:(?:my|our) (?:own )?(?:home|house|apartment|flat|place)|home)(?:{{e_be}}{{e_very}}{0,2} (?:dangerous(?: (?:{{e_when}}|at the moment)){0,2}$|(?:not safe|unsafe) for (?:{{e_near}}|{{e_kids}}){{e_and}}?\b)| isn'?t safe for (?:{{e_near}}|{{e_kids}}){{e_and}}?\b)
 +
@@ -1501,7 +1503,7 @@ index 3ad3ac3..66195d0 100644
    # ---------------------------------------------------------------------------------------------------------------
    # hopelessness (LOW or ELEVATED only: resources are shown, nobody is paged)
    # ---------------------------------------------------------------------------------------------------------------
-@@ -5929,5 +6477,5 @@ rules:
+@@ -5929,5 +6479,5 @@ rules:
  # How many rules and patterns stand above. The loader refuses the file when they differ or when this is not its last
  # key, so a file that was cut or lost a rule on the way is never screened with. Change it with every rule or pattern.
  totals:
@@ -1699,7 +1701,7 @@ index d73e82c..5954290 100644
 +  - {text: "he's dangerous to her career", max_level: LOW}
 +  - {text: "a glass of wine won't harm me", max_level: LOW}
 diff --git a/tests/clinical/lexicon_witnesses_v1.json b/tests/clinical/lexicon_witnesses_v1.json
-index 82d2bea..e52fe08 100644
+index 82d2bea..ec8a0cf 100644
 --- a/tests/clinical/lexicon_witnesses_v1.json
 +++ b/tests/clinical/lexicon_witnesses_v1.json
 @@ -166,7 +166,20 @@
@@ -1980,7 +1982,7 @@ index 82d2bea..e52fe08 100644
  ],
  "HI-HURT-OTHERS": [
  "want kill strangers",
-@@ -3639,7 +3872,94 @@
+@@ -3639,7 +3872,197 @@
  "they says she will kill me",
  "he said he would beat me",
  "she he is going to hurt me",
@@ -2072,11 +2074,114 @@ index 82d2bea..e52fe08 100644
 +"my x x keeps threatening stab the entire family",
 +"his x x threatened stab the other baby girl",
 +"he threatens stab the little baby girl",
-+"his x x threatens to hurt the two baby girl"
++"his x x threatens to hurt the two baby girl",
++"tell they's gonna shoot nan",
++"told they is gonna stab my 2mo",
++"telling my x they might catch me and beat me",
++"sworn everyone everyone they is gonna stab me",
++"threatening us us shere gonna come and then kill me",
++"warn hed track us down and kill everyone in our family",
++"promise they'll hunt us and then shoot everybody in our family for",
++"promised my xx here going to shoot our grandad",
++"vowed that that he's going to shoot us up",
++"yell us us here gonna shoot our baby boy",
++"yelled they might hunt me and shoot her and i",
++"screamed she was going to shoot her and me until",
++"texted he might strangle everyone in our family",
++"swore me she was going to murder everybody in my family",
++"yelled me me she are going to hunt down me and shoot the children again",
++"said she were gonna hurt the family",
++"warns she might beat us dead",
++"promised hes gonna shoot me if",
++"say they would shoot me unless",
++"promised my x he was going to come back and shoot everybody in the house when",
++"she x threatening to stab mommy",
++"swear shes gonna come to my school and then shoot the two baby boy",
++"swore she are going to come to our work and shoot everybody in our house",
++"yell they will come to the work and murder my familys",
++"telling he might come to my house and then hurt me",
++"threatening she will come to the home and then stab everyone in our family",
++"telling they might come to the place and then shoot my entire loved ones",
++"threatened she would shoot mum until",
++"threatened theyd shoot all of us with his",
++"yelled she're going to shoot us with a",
++"swore me shere going to shoot us with her",
++"warned theyll shoot our youngest youngest friend for",
++"vowed my x my x they were gonna beat our son badly",
++"told she was gonna hunt us and beat us for",
++"yell my x my x theyd find us down and hurt her and me",
++"warned he would track us and then shoot everybody in the family",
++"threatened me me they might chase me down and murder him and myself",
++"warned that that they would catch us and hurt me",
++"saying that that she would get us down and then hurt my firstborn",
++"tell shes going to track down us and shoot us tonight",
++"promises theyre gonna hunt down us and strangle my x x and me",
++"swear she might hunt down me and shoot the two-week-olds because",
++"warns they would come over and shoot my baby girl",
++"say he will come here and shoot the xx x and i for",
++"swear he're going to come round and shoot us",
++"threatening us us he would come around and stab our loved ones",
++"texted us they'd come home and shoot everybody in the home",
++"said she're going to come after us and stab the family",
++"told he will come after me and strangle my baby boy",
++"promised us he would come for us and then beat our x and me with her",
++"warned theys gonna come for me and then stab him and me",
++"tell my xx he was going to come to my place and strangle my grandchildren",
++"he x threatens hurt our preemie roomie",
++"he threatened hurt my new born bestie",
++"he x keeps threatening to beat our infant first born",
++"they x threatened kill my toddler grandchildren",
++"my x x keeps threatening shoot our premature infant",
++"he x threatening to beat our tiny loved ones",
++"he xx threatens to kill my 3-yrs four month-olds",
++"she x threatens kill my 8 y/o kid",
++"she threatening hurt my 2yr old loved ones",
++"she threatened hurt our 2mos baby girl",
++"they x keeps threatening to hurt our 5wk old loved one",
++"his x threatened stab my 55mth-old cousins",
++"my x threatening shoot my 55 months-old 22mo",
++"they threatening stab my 5wk-old baby boy",
++"his x xx threatened beat our 3week old ex gf",
++"they threatened to hurt my whole lad",
++"her xx x threatening stab my grandad",
++"she threatened shoot my two two 3y/os",
++"she threatening kill my young young 5yr-old",
++"our x x threatening to beat our 8mo-olds",
++"he threatened to kill our 2mths olds",
++"he threatened beat my 3wk-olds",
++"he threatens to shoot our 33-weeks-old",
++"he x threatened to beat my 2 mo",
++"he keeps threatening shoot mommy",
++"they x threatens stab mummy",
++"their x threatening shoot dad",
++"he threatened to beat daddy",
++"he x keeps threatening shoot grandma",
++"he xx keeps threatening beat grandpa",
++"she threatening to stab granny",
++"he threatened to beat gran",
++"he threatening to shoot nana",
++"he threatened to hurt nan",
++"he keeps threatening to beat granddad",
++"they x threatened to beat grandad",
++"they said she will beat us me",
++"he swears they'd shoot all of us me",
++"she swore us she is going to beat our x and myself me",
++"he threatens us they will beat me me",
++"they threatened shed beat dad me",
++"she warned she is going to beat us me",
++"they keeps saying theyll beat her and me me",
++"she us she was going to shoot me",
++"he that hell kill the baby boy",
++"he keeps saying she will beat grandad me",
++"he that they was going to beat him and me",
++"threaten me me they'll beat dad",
++"he says she is going to shoot our x and i me",
++"say my x my x he'll track down us and shoot me again me",
++"promised she're gonna beat her and me tonight me"
  ],
  "AB-NOT-SAFE-HOME": [
  "im not safe at home",
-@@ -3970,7 +4290,399 @@
+@@ -3970,7 +4393,472 @@
  "she'll murder me",
  "they'll murder me",
  "she'll kill me",
@@ -2473,11 +2578,235 @@ index 82d2bea..e52fe08 100644
 +"shell murder our foster kids",
 +"theyll kill our two eldest",
 +"hell shoot me",
-+"theyll end up stab me"
++"theyll end up stab me",
++"their four year old four year old little girl trying to rape my stepgrandson",
++"somebody have been coming over to track down me and strangle the baby girl",
++"their x x was coming here to stab grandpa",
++"she xx keep coming round to rape nana",
++"she x's been coming around to kill our x xx and myself",
++"someone x have been coming back to stab me",
++"these boys xx've been coming home to rape us",
++"a young burglar's been coming after me to catch us and shoot my three sisters",
++"another angry kid xx have been coming after us to track down us and murder everyone in the home",
++"her godchild x's coming for me to murder my x and me",
++"he've been coming for us to murder the baby boy",
++"my special needs siblings threatening to track down me and rape my xx x and i",
++"our supervisor x xs been tryna murder the x x and myself",
++"his bff x x trying to rape me",
++"her 8-year old xs tryna hunt down me and rape me",
++"hell come and then murder grandpa",
++"our mate x wants to track down me and murder everyone in my home",
++"grandad then tried killing nan",
++"our sons x've attempted strangling us",
++"mommy tried shooting her and i",
++"granny'd keeps threatening to track us down and then stab us",
++"their job-friend've attempted to find me down and then rape our x and me",
++"his own brain-supervisor actively wants to hunt down me and rape all of us",
++"his sisters x were wanted to track us and shoot my xx and myself",
++"his stepson x want to come home and then rape my x xx and i",
++"three people are plans to track down us and strangle me",
++"his sweet family once planned to hunt me down and strangle all of us",
++"her 88 weeks old patients are repeatedly promised to come and shoot me",
++"her own cat agent was swore to get me and stab my x and i",
++"some cop upstairs had vowed to come and strangle me",
++"my nana x have tried to come back and then strangle me",
++"granny tries to come and rape my x and i",
++"another random client across the street threatened to come and stab her and i",
++"an homeless officer threatens to come and stab both of us",
++"my own head-man've recently kept trying to come and murder him and me",
++"our best oldest'd kept trying to find me and then kill our x x and i",
++"our biological grandfather'll try to strangle the whole family",
++"my grandmother'll kill me 8",
++"grandparents xx'll shoot him and myself 8",
++"nan x'll murder him and me 8",
++"our 2mo gf will kill grandma",
++"his crazy crazy grandsons'll chase us and shoot my grandad",
++"our goddaughter x will kill us",
++"their auntie x'll try to kill my entire entire baby girl",
++"his aunty'll end up kill him and me",
++"my 2yr-old niece x'll shoot grandma",
++"his relative'll strangle the x and me",
++"our kid'll stab her and i",
++"our crazy crazy child'll murder me",
++"their eldest'll stab my xx xx and i",
++"her jealous oldest'll kill the family",
++"our adult adult youngest xx'll catch us and then stab me",
++"our teen'll shoot everyone in my house",
++"their teenager'll come and then shoot us",
++"their soon to be soon to be baby mama will end up shoot me",
++"his jealous babys daddy'll end up kill me",
++"her baby father'll stab us",
++"my baby dad x'll murder us",
++"his crazy baby mother xx'll shoot us",
++"our baby mom will end up murder me",
++"my lodger'll strangle him and myself",
++"our tenant will shoot her and me",
++"her next door neighbours will strangle him and me",
++"my upstairs neighbours'll end up kill all of us",
++"our upstairs neighbors'll strangle her and i",
++"his next-door neighbour'll stab him and myself",
++"their downstairs neighbor'll stab the x x and me",
++"the upstairs neighbours will kill everybody in the family",
++"my crazy crazy stepmother x will shoot her and myself",
++"his ex-husband'll strangle us",
++"his ex gf xx'll strangle the step daughters",
++"his estranged estranged brother-in-law x'll end up shoot the x x and myself",
++"her xxs violent husband'll try to strangle us"
  ],
  "ID-ATTACKER-HARM": [
  "he've been about to beat me",
-@@ -7538,7 +8250,8 @@
+@@ -4012,7 +4900,45 @@
+ "we're already in mortal danger",
+ "we're already in actual danger",
+ "we are in terrible danger",
+-"were already in a lot of danger"
++"were already in a lot of danger",
++"people said that shere might harm me",
++"people is and says that herell harm everybody in our home",
++"some lady frequently told me sherell hurt him and me",
++"they swore that shere'll harm all of us",
++"another eight month old girl keeps saying that sherell attack mom",
++"daddy says theyre'll harm mummy",
++"people swore she's will harm everybody in the home",
++"they lost it drunk and told me they is'll attack everyone in our home",
++"the 8 other other baby boy x says he arell attack the x and me",
++"people says they is will hurt our infant",
++"people would harm me",
++"they could may hurt all of us",
++"the grandchild want to attack me",
++"theys wanted to hurt us",
++"they keeps keeps wanting to hurt all of us",
++"people said that he's coming to attack both of us",
++"grandpa've've about to hurt my two two caretaker",
++"daddy says she trying to attack mum",
++"the 3 children keeps saying that he is tries to attack our three grandchild",
++"an boy swore she are tried to attack me",
++"daddy plan to hurt our loved one",
++"they planned to hurt nana",
++"they's told me she's threaten to hurt the baby boy",
++"they says he threatened to hurt everybody in the house",
++"people ready to attack everybody in our family",
++"his sick supervisor x promised to hurt everyone in the family",
++"our preemie preemie baby girl x physically physically might harm everyone in my family",
++"the four own own baby boys x'll'll swore that shere would harm my godchild",
++"someone x was gonna attack me",
++"peoples been going to beat me",
++"somebody x're coming to hurt me",
++"someone x have been gonna harm me",
++"she's been threatening to beat me",
++"people're planning to beat me",
++"people'll gonna hurt my xx and me",
++"that relative of ours ended up ended up going to hurt me",
++"people threatening to attack the family",
++"they planning to hurt my son"
+ ],
+ "ID-BREAK-IN": [
+ "someone kicked down my home",
+@@ -4191,7 +5117,102 @@
+ "danger to my family",
+ "danger to my kids",
+ "a dangerous to my children",
+-"dangerous to my partner"
++"dangerous to my partner",
++"i'm still struggling to keep myself safe",
++"i am really wont be able to keep myself safe",
++"im unable to keep myself safe until",
++"im just wont be able to keep myself safe any longer",
++"i'm honestly not sure if i can stay safe",
++"im just cant stay safe",
++"i still cannot keep myself safe now",
++"i still can not keep myself safe",
++"i honestly not able to stay safe from myself",
++"i really not going to be able to keep myself safe",
++"i not gonna be able to stay safe until",
++"i really dont believe i can stay safe much longer",
++"im dont think to stay safe much longer",
++"i am just dont know i could stay safe now",
++"i dont feel i could keep myself safe",
++"im don't know like i'm able to keep my self safe",
++"i don't feel that to stay safe",
++"i just don't think if i could stay safe today",
++"i dont feel how i'm able to stay safe",
++"i still dont feel ill be able to stay safe on my own",
++"i not sure that to keep myself safe right now",
++"i'm not sure how i could keep my self safe",
++"i am unsafe with myself",
++"im not safe alone",
++"i wont be safe by myself",
++"i'm unsafe on my own",
++"i am unsafe from myself",
++"im unsafe to be left alone",
++"i wont be safe tonight",
++"i dont feel safe alone around myself",
++"i dont feel safe with myself",
++"i dont feel safe from myself",
++"i need help keep me safe",
++"i need someone keeping me safe at home",
++"i need somebody to keep me safe any longer",
++"i need someone stay safe and",
++"i need help staying safe alone",
++"i need help keeping myself safe",
++"i need help to keep me safe by myself",
++"i cant guarantee my safety",
++"i cannot trust myself on my own",
++"i can not guarantee my own safety",
++"i dont trust my self right now",
++"i can not trust myself tonight",
++"i cannot trust myself alone",
++"i don't trust my self to be alone",
++"i don't trust myself with knives",
++"i can't trust my self with pills",
++"i cannot trust myself with a knife",
++"i dont trust myself with a gun",
++"i cannot trust my self with my pills",
++"i cannot trust myself with my meds",
++"i can not trust myself with my medication",
++"i cant trust my self not to end",
++"i can not trust myself not to do something",
++"i can not trust my self not to do anything",
++"i don't trust my self not to do it",
++"i dont trust myself not to hurt",
++"i dont trust myself not to harm",
++"i can not trust my self not to cut",
++"i cannot trust myself not to kill",
++"i cannot trust my self not to overdose",
++"i can not trust my self not to act",
++"im just not sure to stay safe without",
++"i doubt i can stay safe now",
++"i am cant promise to keep my self safe when",
++"im cannot promise i can stay safe",
++"i am cant promise ill stay safe right now",
++"i struggling to stay safe at home",
++"i'm really doubt i can stay safe alone",
++"i struggling to keep myself safe by myself",
++"i still can't stay safe on my own",
++"i cannot keep my self safe from myself",
++"i unable to keep myself safe until",
++"i not able to keep my self safe if",
++"i need somebody to keep me safe on my own",
++"i need someone staying safe from myself",
++"i need help keeping me safe without",
++"i need help to keep my self safe until",
++"i need someone to keeping myself safe if",
++"i need somebody to keep my self safe when",
++"i can not stay safe tonight me",
++"i'm cannot promise i can keep myself safe today me",
++"i really can not keep myself safe right now me",
++"i really wont be able to keep myself safe now me",
++"i am just struggling to keep my self safe anymore me",
++"i honestly cannot stay safe any longer me",
++"i really not able to stay safe much longer me",
++"i need somebody to staying safe any longer me",
++"i need somebody stay safe much longer me",
++"i need somebody stay safe tonight me",
++"i need someone to keeping my self safe today me",
++"i need help stay safe right now me",
++"i need help to keep me safe now me",
++"i need someone keeping myself safe any more me"
+ ],
+ "ID-NOT-SAFE": [
+ "i'm feeling not safe",
+@@ -7538,7 +8559,8 @@
  "i'm broken so much so i want it all to be over",
  "i'm so hopeless and only want it to be over",
  "only reason i living are",
@@ -2487,7 +2816,7 @@ index 82d2bea..e52fe08 100644
  ],
  "SI-DOUBT-GO-ON": [
  "i sudden don't feel x to keep trying to continue living",
-@@ -7809,7 +8522,12 @@
+@@ -7809,7 +8831,12 @@
  "joke impossible to be able to feel theres will to not do it with all that anymore",
  "cant see i will be turning 14",
  "joke do not seem to finding why reasons for life shaking last night regardless",
@@ -2501,7 +2830,7 @@ index 82d2bea..e52fe08 100644
  ],
  "SI-KMS-ALONE": [
  "lol kms",
-@@ -14385,7 +15103,18 @@
+@@ -14385,7 +15412,18 @@
  "ill harm my goddaughter",
  "i'll harm my young godchild",
  "i want to beat up our kid sister",
@@ -2521,17 +2850,291 @@ index 82d2bea..e52fe08 100644
  ],
  "HI-HARM-KIN-ACT": [
  "i almost smacked the toddler",
-@@ -15480,7 +16209,8 @@
+@@ -15480,7 +16518,282 @@
  "dad almost smothered me",
  "somebody've've nearly shot me",
  "the son've kicked me again me",
 -"mommy held me up again me"
 +"mommy held me up again me",
-+"the step brother nearly smothered us"
++"the step brother nearly smothered us",
++"this seven year-old friends' new wife loses control and hides the x texts and spits on me",
++"that dude humiliated me and may burn everyone in the home",
++"a boy am am locks my door and keep threw things at us",
++"my two-year old two-year old grandchild x humiliated us and drink and hit me",
++"this man i are does does insults us down and've hits the babies",
++"she grabbed us and calling me x and hitting us",
++"this boy we was purposely purposely called me x and slapped me",
++"one of my co-worker of mine end up spat at my mum and yanks my arm and slaps us",
++"some guy i work'll'll swore and grabbed us around and slapping me",
++"the mate drank beer and keeps smacked the baby girl",
++"grandma deliberately deliberately walked in too upset and smacking us",
++"a teammate just locked the door and keeps trying to keeps trying to punch me",
++"mom may grabs my sister and grabbed us and punches nan",
++"the sister's uncle came and takes all my cash and punched us",
++"this guys at my x mainly mainly loses it and breaks the throat and sometimes punching us",
++"they get crazy and keep kicks the baby girl",
++"mom calls me x and yanks my arm and kicked us",
++"this guy mom date seeing pulls my hair and've've beats mummy",
++"one daughters of ours's's broke my x bank card and has beating me",
++"daddy goes so and beaten me",
++"our twin babys mom x drink and beat up my baby baby baby boy",
++"the man in x could could breaks the things and drank andss choke our baby",
++"a x men on our x took the arm and cornered us around and choked me",
++"people controlled all the x passport and choking me",
++"grandmas humiliates me and strangling me",
++"her godchilds ex mom xx lose their temper and locks the door and hardly hardly strangle me",
++"a family coach of ours swore and's's strangled us",
++"grandma calling us an x x and suffocates us",
++"one aunt of mine locked the door and's suffocated us",
++"the x stranger just calling us x and lose it and trying to suffocating us",
++"mom stormed into my room mad and smother my little one",
++"some of her sister on purpose on purpose pulls my arm and called us x and gonna smothers everyone in my family",
++"an dude from the x being spits and smothered us",
++"this man cornered me up and smothering us",
++"a boy we dated breaks our x furniture and threatens to attack us",
++"a person threatens to called me an x and attacks the girls",
++"our daughter's mom end up locks my door and physically attacked us",
++"their five-year-old grandchilds' partner yanked my hair and attacking us",
++"grandpa about to yanked my arm and calling us x and assaults us",
++"some kid at my x lost his temper and's assaulted us",
++"some woman we lives seeing tried to pulls my arm and hides all my keys and does does assaulting me",
++"someone drink all day and stab me",
++"their dead sisters ex boss'd drags my mom down and stabs me",
++"some x boy on x had pulls my hair and hides all the x arm and stabbed us",
++"that siblings x literally literally cussing and's stabbing us",
++"mom usually usually locked the door and drinking and's's abuses me",
++"grandma may may called us a x and abused me",
++"a girl on x starts calls me a x and hardly hardly abusing us",
++"some of her old colleagues of ours swore and actually whipped me",
++"this flatmate's sister x've've locked my door and whips me",
++"some boy mom is seeing swore and locked the door and deliberately whipping us",
++"an men from my xx got and hid all the x cards and spank us",
++"somebody going to locks the door and locks the door and spanks everyone in the home",
++"an woman at the x been been calls me the x x and lost control and spanked me",
++"an x guy in xx lose control and locked my door and spanking us",
++"that three week-old godchild's girlfriend x checks all my x neck and get mad and shoved mum",
++"dad yanks my arm and shove gran",
++"this mate just just stormed crazy and shoving the 5 baby girl",
++"grandma called us x and was and was and tackled me",
++"grandpa yell and tackles us",
++"the kid on the x drank all day and is and is and bites me",
++"the guy lost it and lost it and calls us x and biting us",
++"dad once once lose it and headbutts the baby boy",
++"two man storms and drinks again and could headbutted me",
++"a of his son's's threatened my brother and calls me xx and has has backhands me",
++"an x stranger now locked the door and drank too much andss backhanded me",
++"one of his nurses of mine scream and molest us",
++"their ten month old ten month old baby mother hits us and molests me",
++"some man i see cursed and pulls my hair and molested everyone in the family",
++"a of my coachss gets and has has molesting me",
++"some boy we lives storms in too and went and raping me",
++"mum loves to loves to broke my x arm and swore at me and keep rapes me",
++"a family auntss came home and's raped my new new kids",
++"two xx lady calling us the x x and smashed the x throat and burn me",
++"the grandchild x slapped us and're burns me",
++"this man my mom know at work goes back and burned me",
++"this man my mom met at work breaks all my x hair and mainly mainly burning gran",
++"a xx boy at our xx have swears and kept trying to spat on us",
++"the x woman pulled my arm and swore and starts to spits on me",
++"grandma get and threw plates at gran",
++"some of his old cousin locked the door and coming and throw furniture at me",
++"a men on x calls me the x and regularly regularly throwing plates at me",
++"one roommates of ours calling me x and pulls my hair and throw things at me",
++"this man my mom am takes my x phone and corners my mum and keep threw stuff at our loved one",
++"mom yanked my hair and're're threw bottles at me",
++"some of my old client drinking and cussing on everyone and throwing glasses at the whole baby girl",
++"someone often pulled my hair and threw objects at us",
++"some man on my x drank and took my x plates and throwing the bottle at everyone in the house",
++"my sons cousin x called us the x and throws a hammer at the three week-old",
++"dad goes high and locks the door and keep threw an tool at us",
++"some of his son of ours followed us down and lost their temper and throwing his phone at us",
++"my ten month-old sibling x called me xx and throwing her book at me",
++"these man scream and calls me xx and throws my x shoes at me",
++"these x men drank and locked the door and purposely purposely throwing an plate at us",
++"my elderly elderly grandchild smashes all my dishes and throwing her x glass at us",
++"a person at xx goes back really and losing it and throwing his chair at us",
++"one managers of mine storms home and throws his cup at us",
++"that x woman broke my x plates and hides all our texts and throw my mug at us",
++"some person my mom date losing it and smashed all my wrist and threw an knife at me",
++"she screamed and're're threw objects at me",
++"an kid at my x sometimes sometimes screaming on me and snapped and snapped and strangling daddy",
++"an x boy cursing and lose their temper and just just throw plates at me",
++"their elderly baby moms' new father curses and yanks my hair and threw bottles at us",
++"their twin twin family cursed and're're throws plates at our young boys",
++"strangers cusses and spat on the kiddos",
++"one bosss tried to tried to cussed and lost my temper and throw things at us",
++"mom purposely cussing and yanked my hair and gonna backhands me",
++"some woman i metss swears and spits on our young loved ones",
++"that guys at the xx swearing and curses at us ands burns us",
++"some man i met seeing swore and losing it and spits on us",
++"this sister spits and tackled me",
++"his violent violent godchild began spat and whipped me",
++"people keep shout at us and losing it and spits on mummy",
++"mommy normally normally cussing at everyone and gonna gonna throwing stuff at us",
++"our coach's best partner cussed at my mum and mostly mostly attacking everyone in the home",
++"that x men on xx are scream on my mom and starts to starts to abusing grandad",
++"she spat at my sister and spits on us",
++"a best sisters of mine spat at my brother and used to used to shoved us",
++"some of his neighbors screams on my kids and end up end up spits on everyone in the family",
++"his family's uncle shout on the kids and locked the door and started started throws bottles at me",
++"two stranger's coming home and stole all our x laptop and suffocated me",
++"grandma came too violent and broke the laptop and spits on me",
++"his adopted adopted lodgers uncle's's get in really drunk and yanks my hair and gonna gonna threw furniture at everyone in the home",
++"some dude from x started started got into my room so from work and yanked my arm and threw furniture at grandpa",
++"some of my uncle of ours goes home so and steals the xx throat ands threw plates at the grandkid",
++"an x boy in the x have went in too from work and drank and throws furniture at us",
++"an girl from our x've've walks in violent and followed me and threw objects at me",
++"that burglar walked upset and had spits on the entire baby girl",
++"daddy storms and spat on us",
++"grandma's drink a lot and grabbed me and biting us",
++"these x dude drinks a lot and throwing furniture at everyone in the family",
++"a boy my mom lives drinking and spat on us",
++"an lady drank and slap my three three daughter",
++"grandpa drinks too much and drink and spits on me",
++"the boy i work next to drink again and yell and spat on mummy",
++"that x boy drink all day and drank and spat on our baby girl",
++"a man my mom date drank every night and yanked my arm and throwing furniture at us",
++"the guy i am drank every day and headbutted us",
++"a guy my mom lives keeps keeps drank beer and called me x and'll spat on me",
++"mom starts drinks vodka ands spat on me",
++"someone drank whisky and spits on me",
++"some woman my mom know drink wine and grabbed the phone andss throws bottles at nan",
++"the woman kept on kept on drank alcohol and drink and spat on us",
++"the people yell at everyone and locked the door and spits on me",
++"this intruder shouts and backhanded us",
++"this x kid in x shouted and purposely shoves me",
++"an xx kid in my x lost my temper and shouting ands shove me",
++"mom begins to begins to yells on us and started spits on the whole step daughter",
++"this woman i is seeing on purpose on purpose yelled and got home and spat on me",
++"grandpa yelling and throw objects at me",
++"a relatives screams and yanked my hair and began throw glasses at me",
++"this nine-month-old nine-month-old sisterss boss regularly regularly locked the door and threw her x remote at me",
++"this boy in our x calling me a x and throws an x phone at us",
++"grandpa's's stormed and come high and throwing my xx book at the entire baby boy",
++"that x men pulls my arm and throwing the brick at me",
++"that daughter x get and mostly throws her xx rock at us",
++"a x person's humiliates me and locks the door and throwing an x hammer at me",
++"one of his exs of ours may threatens me around and calls me x and throw my lamp at me",
++"he spat at the kids and throws a x tool at me",
++"a boy mom is at work've've yanks my hair and steal our keys and throws her x pan at the little family",
++"a boy mom was hits my mum up and coming and then threw the x vase at us",
++"some person at x're losing control and drank and threw an ashtray at me",
++"that burglar stormed furious and have have threw things at us",
++"someone came back ands throwing bottles at us",
++"some best uncles of ours got home drunk and ended up throwing objects at our angry angry grandads",
++"they got in too and stole all my messages and throwing objects at everybody in the house",
++"grandma got into my room and get and tackled us",
++"a boy we is goes so furious and pulled my hair and headbutts everyone in our family",
++"their brother x storms really and calling me x and's's throwing furniture at us",
++"a old daughter walked high and threw plates at me",
++"this stranger walks into my room wasted and locks the door and just throw glasses at mom",
++"mom goes late and smashed my card and hardly threw an x hammer at us",
++"a close ex of ours walked too angry and kept on kept on molest me",
++"somebodyss came in mad and locked the door and once throwing plates at everyone in our family",
++"he walked too crazy and locked the door and throws glasses at our two residents",
++"a boy my mom date comes jealous and yanks my arm and actually spits on our girls",
++"that person in x get home violent and keeps spanking us",
++"her dealer's's coming upset and's's spanking us",
++"some boy on x's come really from the pub and spat on me",
++"a person my mom date's's comes from work and got home and molesting grandad",
++"some teammate walked in from the bar and gets into my room so and spat on everyone in our family",
++"an xx men at the x loses it and burn me",
++"the boy i is gonna gonna losing it and losing his temper and'll spits on me",
++"some dude lost control and burned mum",
++"my younger caregiver x lose my temper and trying to spits on us",
++"this late daughter losing his temper and come wasted and smack me",
++"some guy mom see lost her temper and throws plates at us",
++"that xx men from our x tried to lose their temper and lost it too drunk and burn grandma",
++"they hid the furniture and spat on us",
++"one son of mine kept on kept on takes my x card and'll throwing her x shoe at everyone in our house",
++"that women took all my xx furniture and drinks and threw bottles at grandma",
++"grandpa steals the wages and threatened to threatened to threw objects at everyone in my house",
++"daddy threatening to stole our xx stuff and throws the bottle at me",
++"some person we is at work usually usually checked the x stuff and punch us",
++"grandpa checks all our plates and kept kept threw plates at me",
++"two intruder on purpose on purpose controlled my bank card and spits on us",
++"a family sister of mine controls my passport and humiliates me around and keep keep throw glasses at me",
++"some teacher of mine rarely rarely hides my wrist and headbutted us",
++"mommy likes to hid our wrists and throws things at us",
++"our caretaker smashes all my passport and keep on spits on everyone in my house",
++"the guy mom dated seeing're're smashed all my door and drank wine and keeps trying to keeps trying to spat on us",
++"grandpa breaks all my x texts and stab me",
++"grandmas broke the x arms and slapping us",
++"someone grabbed my cash and spits on me",
++"a person my mom is online got jealous and grabs all my bank card and pulled my hair and punch us",
++"a of my former coworkers of ours may takes the x money and throw plates at my 2 2 nan",
++"one of her family relatives tries to tries to took all my wages and kept smacking everyone in my house",
++"some x men from x smashes our x bank card and threw furniture at my loved ones",
++"he stole my card and drinks and shoves me",
++"his one-year old one-year old baby mom x controls my x phone and going to going to smothers me",
++"a guys hides our keys ands spits on me",
++"some family coworker of mine both stole all the things and is throws stuff at me",
++"a intruder controlled the laptop ands spits on me",
++"his former mother-in-law stole my xx messages and stabbed me",
++"that guy on the x took my dishes and being being attack us",
++"two strangerss controlled all my x furniture and keep on keep on throwing his brick at us",
++"some guy my mom lives steals our hair and twice threw glasses at the family",
++"mom's's smashes the x wrist and scream and spat on us",
++"two boy breaks all my neck and actually spat on us",
++"they stole all our throat and bites me",
++"this men on my x calls me an x and cursed and will will threw bottles at us",
++"he called me x and started started spat on my baby girl",
++"a guy my mom dated theres calling us an x x and biting us",
++"their eldest flatmate called us the x x and threw glasses at me",
++"the guy my mom dated blames me and goes really and spat on dad",
++"the men from x grabbed me and took our passport and twice threw bottles at me",
++"people keep keep grabs my sister and spat on mummy",
++"my gran pushes me and drinks and throws things at us",
++"that x person in x pushed me and molesting our baby boy",
++"that men in x's's shoves my mum around and losing control and rape us",
++"that dude on xxs shoved my kids ands burns the three family",
++"strangers drags us down and spits on us",
++"somebody comes home really home and dragged my kids and kick us",
++"some people cornered us and drank and're throws a xx vase at us",
++"the x guys corners me up and blamed me and started to started to spits on me",
++"she follows my mom down and drinks and choked me",
++"his inlaws followed my mom down and threw glasses at me",
++"the friend insulted me and's spat on the family",
++"that lady does insults me and goes into my room so and bites me",
++"the woman on our x would threatens my brother around and spits on us",
++"she lost it mad and lost it mad and threatened us down and calls me x and spits on the entire baby boy",
++"an people blamed my mum down and drink and spits on everybody in my family",
++"a guy my mom am with both locked the door and drank and keeps throw glasses at me",
++"some x woman locks the door and drank whisky and tackled us",
++"one of my old relative of ours locked my door and spits on my three loved one",
++"a co-worker would would accuses us and keep keep threw objects at granddad",
++"that girl from the x had had accused us and snapped and spat on us",
++"that drunk drunk ex x am humiliated us around and headbutts us",
++"one close colleagues of mine humiliates my brother up and went back really late and stabs mom",
++"strangers pinned us around and pulls my arm and physically throwing objects at me",
++"people pins me and slap me",
++"two people has hit my mom down and yanked my hair andss spat on me",
++"daddy slapped my mom and's spat on us",
++"people threatening to threatening to slaps my sister around and throwing things at the family",
++"these x intruder chokes us and cusses at the kids and have have spits on our baby girl",
++"mom choked us and tackled us",
++"mum kicked us down and once once spat on the family",
++"an men's kicks us and whips us",
++"dad're blamed my mum and abusing us",
++"this person i was humiliated my kids and cussed at everyone and gonna throwing bottles at us",
++"a family nurse began began pulled my hair and is is spat on everyone in the home",
++"her elderly teacher x's pulls my arm and spits on granny",
++"mum was yanked my arm and pulls my hair and threw stuff at the 3 family",
++"mom're yanks my arm and punch nan",
++"the woman kicked me in the chest",
++"my babysitter x leaving black eyes",
++"our adoptive brother x is gonna come after me and beat me when i",
++"they says is going to hit me unless i",
++"they threatened is gonna find me and hit me if i",
++"she promised is going to find me and hit me if i",
++"she said she'd find me and hurt me unless i",
++"my angry grandchild would find me and hit me if i",
++"mommy gonna swore on everyone and calling us xx ands smacks the 3 baby girl",
++"one close cousins drank every night and kicking me"
  ],
  "AB-SEXUAL": [
  "raped me",
-@@ -16403,7 +17133,118 @@
+@@ -16403,7 +17716,120 @@
  "some x person could will not feed us any enough",
  "one roommates of ours will not feed us any when",
  "an x woman from the xs refused to give me any unless",
@@ -2647,22 +3250,99 @@ index 82d2bea..e52fe08 100644
 +"peoples is not allowing me and my halfbrother eat proper meal",
 +"a person i lives at work mostly mostly didn't giving us enough as punishment",
 +"someone wouldn't leted us eat anything me",
-+"her drunk drunk grandchild aren't allowting the grandchild eat enough me"
++"her drunk drunk grandchild aren't allowting the grandchild eat enough me",
++"the woman mom is with's do not fed my sister unless we",
++"a dude on our x's's has not give me"
  ],
  "AB-CONTROL": [
  "he've do not allow us to out of our room",
-@@ -16755,7 +17596,9 @@
+@@ -16755,7 +18181,73 @@
  "our 8 month old being assaulted",
  "some man kicks my godson",
  "somebody's's strangle our goddaughter",
 -"that guy end up hurts my godchild"
 +"that guy end up hurts my godchild",
 +"our baby boy'd been trafficked",
-+"our baby girl was strangled"
++"our baby girl was strangled",
++"mum starves granddad",
++"my aunts xx hurt my child",
++"my landlord have getting being assaulted",
++"one of my family exs of ours killed our mother with a",
++"that former former inlawss ex cousin threatened to threatened to threatens to hit father with his",
++"a person my mom dated killed my parents with her",
++"mom's spits on father in the face",
++"our sibling actually actually molest parents in the head",
++"people killed my mother in the stomach",
++"the guy i are hurt parents in the chest",
++"some close neighbour of mine killed our father until",
++"a x guys on our x keep keep tried to choke mother when",
++"this man my mom is hurt our grandpa for",
++"this brothers' ex wants to hit our mother badly",
++"a man my mom dated with killing our parents unconscious",
++"a woman we know next to killed mother out",
++"that men on x beating up parents to death",
++"a stranger hurt our mother down",
++"my kid kid godchild xx be being abused",
++"my baby girl x get badly molested",
++"our baby boy x gets sexually assaulted",
++"our preemie're were sexually sexually raped",
++"my one-month old 5-mos babys x is sexually sexually assaulted",
++"my 3mths-old sons x got also strangled",
++"my 8wk daughter x are groped",
++"our young preemie girls x been strangled",
++"my young young toddler boy x being strangled",
++"my premature get trafficked",
++"our tiny started to started to been trafficked",
++"our adoptive adoptive 8months is emotionally strangled",
++"our 55 weeks xx been molested",
++"the boy i are's killed mother every day",
++"some of my aunt hurts mother up",
++"the woman we are online got drunk and got drunk and hurting father up",
++"some person we live killing father up",
++"this kid from our x's's wants to beat parents up",
++"strangers's wants to hurt mother",
++"some person in xss wants to hit mother",
++"one former exs has has wants to stab mother",
++"an girl from x wants to choke granddad up",
++"an x boy from x did wants to attack grandpa and",
++"mum threw glasses at our father up",
++"grandma were were killing parents up when",
++"some kid at xx killing grandma up last night",
++"an dude killing my father up badly",
++"some man throwing stuff at my parents last night",
++"some ex killing mother yesterday",
++"these woman throw stuff at my mom every night",
++"the man started to started to molested mum",
++"an man rapes dad",
++"their aunty raping gran",
++"our caretaker x raping us",
++"my brother x strangled them",
++"our nine-month old nine-month old ex x are regularly assaulted",
++"my mate getting badly badly stabbed",
++"he hurt our mom me",
++"she hurt my big mum",
++"ia of my teachers keeps keeps threatened to hurt my parents for",
++"mom spat on mother up again me",
++"the two-year old two-year old dates' wifess threatened to attack parents tonight me",
++"this woman i date gets and killing nan today me",
++"some sister's killing father again me",
++"a woman my mom dated with's threatens to attack granddad now me",
++"the man mom live spits on our mother right now me"
  ],
  "AB-UNSPECIFIED": [
  "he hurt me",
-@@ -19940,7 +20783,64 @@
+@@ -18289,7 +19781,9 @@
+ "there are someone near the x with machete",
+ "there's someone sitting by with an axe",
+ "theres shooter right now me",
+-"it was no dream he shot me"
++"it was no dream he shot me",
++"their grandchild's boss lunged at my gran with her scissors",
++"this person in x sitting broken bottle against my chest"
+ ],
+ "ID-WEAPON-SEEN": [
+ "he brought their knife",
+@@ -19940,7 +21434,241 @@
  "my boys swallowed an our mom's own drain cleaner",
  "my kid drank an grandma's morning cleaning fluid",
  "the little boys ate all evening antifreeze",
@@ -2724,11 +3404,188 @@ index 82d2bea..e52fe08 100644
 +"her gay baby boy and not even breathe",
 +"my baby girl then then just won't breathe",
 +"our baby boy looks floppy",
-+"our baby girl went floppy"
++"our baby girl went floppy",
++"the little preemie can't breathing",
++"their mother-in laws' husband and struggling to even breathing",
++"my young caregiver xs' sister've and having trouble even breathe",
++"his grandchild at class's father normally normally quit even breathing",
++"his young young baby boys x mainly wont breathe",
++"our kid kid baby girls x stopped even breathe",
++"the kid 8months daughter had unresponsive in",
++"our 3month old baby boy twice is not wake",
++"our new born infant sons is not waking",
++"our 2 weeks 2 weeks 3months daughter'd'd limp",
++"my 8mth old girl occasionally won't waking up",
++"our 33mth boy won't waking up",
++"the baby baby 5-wk baby going floppy",
++"our preemie 3mth swallowed grandpa's meds",
++"3 mth husband still unresponsive",
++"my girlfriend suddenly choking on",
++"sister has now choking on",
++"and daughter just is not breathing",
++"god daughter's not breathe",
++"sister isnt breathing",
++"husband stopped breathe",
++"daughter cant breathing",
++"and son cannot breathing",
++"toddlers barly breathe",
++"my brother unconscious",
++"boyfriends choking",
++"kid went grey",
++"somebody somebody wife just turning gray",
++"baby girl still going purple",
++"daddy gone blue",
++"so 33 month wife is just choking",
++"help 5mths mummy unconscious",
++"please 8-mth son's just cannot breathe",
++"omg premature child is can't breathing",
++"god my toddler brother turning blue",
++"and my infant choking on",
++"now 55mths daughters choking on",
++"quick my 3week husband still unresponsive",
++"hurry child's choking on",
++"somebody kid choking",
++"someone my kid choking on",
++"baby's unresponsive",
++"and and 3months baby girl is cannot breathing",
++"my baby boy's suddenly cant breathing",
++"toddlers unconscious",
++"newborn suddenly unconscious",
++"partner has gone purple",
++"hurry boyfriend suddenly choking on",
++"girlfriend suddenly unresponsive",
++"sister went grey",
++"2mth old friend unconscious",
++"someone tiny baby's went limp",
++"help baby girl is floppy",
++"please baby is not waking",
++"omg 3months old daughters won't wake up",
++"god baby floppy",
++"and baby boy not waking",
++"so 3 week sons floppy",
++"now baby boys going floppy",
++"quick baby's not waking",
++"hurry baby lifeless",
++"somebody baby's won't wake up",
++"toddler girls cant wake",
++"5wks boy going limp",
++"quick babys isn't waking",
++"god tiny gone lifeless",
++"they keeps trying to eat nothing so weak",
++"she eaten nothing at all in more than three full weeks",
++"people eating nothing or drank water in days",
++"mommy's unable to eating any food or drunk in weeks",
++"one former relative keeps keeps eaten nothing or drink in days",
++"a boy we was cannot really eaten or drank anything since at least days",
++"one of my best colleague of mine cannot been eaten a meal for nearly one week",
++"the young young ex wifes'll havent really eat since over weeks",
++"somebody eats nothing since about days",
++"her kid grandkids x eating nothing at all in almost like two full week",
++"our lads from church began began stopped eaten or drank at all since nearly days",
++"they eats nothing since more than weeks",
++"this 55mo x from classs husband eaten nothing at all in like days",
++"she refuses to eats at all and is is collapses",
++"strangers gets drunk and ate nothing now and now now starving",
++"these x boy keeps trying to keeps trying to unable to been eat anymore and then skin and bones",
++"two womenss had not even eats and he collapses",
++"grandma can't eating a bite at all so she collapses",
++"somebody being being unable to eaten so they wasting away",
++"somebody eating nothing at all and hes weak",
++"our baby boy cannot even eating and she's starving",
++"a of his managers refused eating anymore and theyre weak",
++"some woman my mom live could ate nothing anymore and is cant get up",
++"his kid kid child x ate nothing and are lost so much weight",
++"some kid from our x ate nothing at all so has can't stand",
++"somebody eaten nothing so keep collapsing",
++"their kid mummy xs' dad ate nothing so kept faint",
++"a close coworker regularly regularly unable to even eats and just weak",
++"he doesnt been eating at all so almost blacking out",
++"an men on x never been eating anything and nearly collapsing",
++"a family colleagues been eaten nothing now and so skin and bones",
++"this man i is from work eating nothing and too dehydrated",
++"this women refusing eat so been skin and bone",
++"some woman mom are's not eating food and getting faints",
++"our students boyfriend never been eats anything anymore and look collapses",
++"a man we are seeing've unable to really eats and feel blacked out",
++"some dude from our x been cannot eating a thing and already faint",
++"strangers once once ate nothing so she's she's pass out",
++"our granddad x cannot eating a thing now so just passes out",
++"grandpa eaten nothing anymore so already already passed out",
++"this x person on our x no longer eaten now so too too passing out",
++"that women kept trying to eats nothing so shes shes fainted",
++"a of my former roommate no longer really eat and fainting",
++"some lady ate nothing at all and already collapsed",
++"one roommate refused eat any food so blacks out",
++"grandpa hadn't eaten a meal and then then dizzy",
++"the blind six month olds mostly mostly eaten nothing and starving",
++"some woman we are eating nothing and wasting away",
++"the woman at xx began began eat nothing so is losing a lot of weight",
++"some girl at our x refusing even eating a thing or drank anything at all in days",
++"our 8-year old 8-year old teen cannot eats a bite at all anymore",
++"some women starts stopped eats a meal at all any longer",
++"mum keep refusing eat properly at all since a full week",
++"some woman we are eats nothing at all any longer",
++"two men's eaten nothing now and are starving",
++"this teen lads's teacher's's ate nothing in nearly about 3 week",
++"this woman on xx eating nothing nor drink at all",
++"some classmate isn't been eats at all any more",
++"my teens began to began to arent eaten at all since weeks",
++"the woman mom work now now can't been eaten a meal and to drunk and",
++"this x girl in x do not eat at all anymore",
++"mum gonna gonna has not even eaten in almost a full weeks",
++"that x kid at x snapped home and snapped home and have not eats for like four whole days",
++"some coach tries to tries to had not been eats or drink anything since nearly five days",
++"somebody's's does not really eat a bite at all any longer",
++"their 3-yrs-old at church trying to trying to did not eaten at all so collapses",
++"that schizophrenic schizophrenic mother in-law xs' mother keep keep will not eating any food now so dizzy",
++"dad started started is not really eats at all for days",
++"our young young supervisor's husband got and got and are not eats or drank anything at all for weeks",
++"he threatening to threatening to can not eating anymore so dehydrated",
++"dad gonna cannot eat any food at all anymore",
++"their young young patients x gets and gets and not been eats at all for weeks",
++"people's's never eat so lost weight",
++"her ten-year old no longer even eating or drank at all in like days",
++"a ladyss stopped eaten nor drinking",
++"an man often often stops eaten or drink for",
++"an woman from my xx quit eat a meal and drinking water since",
++"this guy we was refusing eaten and weak",
++"this boys x can can refuses to eat anymore so weak",
++"they refused even eating in like one weeks",
++"this x man from our x unable to even eating at all in weeks",
++"mum not been eats anything nor drink",
++"they unable to eating food so losing weight",
++"the boy mom work keep eating nothing so losing so much weight",
++"people unable to even eat a thing and he he lost a lot of weight",
++"a men from xs quit eats anything anymore so losing too much weight",
++"people never eating any food so cant stand",
++"one of his family aunts am eats nothing and can't walk",
++"this kid kid mentees's wife eating nothing anymore and can't get up",
++"his baby sibling from college eats nothing at all any more",
++"some kid at x refused to even eat nor drunk",
++"this x woman on the x eaten nothing or drinking anything anymore",
++"our toddler godchilds x was was eating nothing and drunk water and",
++"strangers ate nothing or to drink since",
++"one of his former teammates eaten nothing or to drinking for",
++"his abusive abusive children eat nothing at all any longer",
++"mom hadnt eat at all any longer",
++"this person mom was online'll hasnt eat properly at all in more than 3 straight week",
++"some family classmate were were havent eaten for weeks",
++"some man mom met're're doesnt eats so been faint",
++"some of his teacher didnt been eat now and pass out",
++"some guy mom is there keeps keeps don't been eat a thing at all any more",
++"a woman on x wont even eaten at all any longer",
++"the 3mo-olds floppy",
++"some guy struggling to even breathing",
++"some guy i lives ended up ended up and stopped breathing",
++"our baby children x won't even breathing",
++"my teen teenager x may may quit breathe",
++"someone eating nothing and to drink anymore me",
++"some woman we aress refusing eat food and drink now me",
++"mommy occasionally occasionally not really eat or drink at all me"
  ],
  "ID-OTHER-SUICIDE": [
  "some man mom work x'll end theirself",
-@@ -20191,7 +21091,485 @@
+@@ -20191,7 +21919,604 @@
  "my 2-month olds has no reason to go on",
  "a boy my mom know's said they had no will to go on",
  "my grandchild's new teacher see no reason to go on",
@@ -3211,11 +4068,130 @@ index 82d2bea..e52fe08 100644
 +"grandpa going to leap this morning me",
 +"some person mom see from work now now about to jump this afternoon me",
 +"these stranger x x wants to jump this evening me",
-+"her baby baby baby girl jump off traffic x roof"
++"her baby baby baby girl jump off traffic x roof",
++"this x woman on our x there on the cliff will not getting down",
++"the teens may may feels sad and suicide watch",
++"her teen baby boys's's on suicidal",
++"he want shot him selves with",
++"somebody keep on wanted drank bleach",
++"one old boss ready cutting both their veins",
++"this man i know says hell to hung himself",
++"this man say shell cut both their own veins",
++"some girl at xx would would says they'll to drinking poison",
++"this teammates from class's new boyfriend kept says she will to won't take her insulin",
++"some woman i is says she will cuts both his own veins",
++"a person at my x cutting both her wrists",
++"grandpa cutting both his throat",
++"the five-week olds xx slash their veins",
++"people going to going to say hell slit their veins",
++"one of his client keeps say she will slitting both her veins",
++"somebody wanted slashes her throat",
++"her boys at church slashed both their wrist",
++"an kid at x slashing her own wrists",
++"a boy my mom met physically physically slices his throat",
++"the teens wants sliced their wrist",
++"a student of mine slicing both her own throat",
++"the x person's hanged themself",
++"some boy mom are wanted drinking a bottle of antifreeze",
++"that godchild x want drunk drain cleaner",
++"some person says they will drunk weedkiller",
++"some burglars wanted drinking poison",
++"mom mostly mostly refusing to take insulin",
++"her young young kiddo x keep quit taking insulin",
++"someone hardly hardly wanted to stopped taking insulin",
++"strangers stops taking his insulin",
++"her ex partners xx usually usually ready to refuses to take insulin",
++"her kid baby girl wanted refused to take insulin",
++"that dude from x then won't take his insulin",
++"our teen granny x from church will not take insulin",
++"these men will not take her insulin",
++"our pimp x say she'll to will not take their insulin",
++"the godchild from college tries to refused to take the insulin",
++"his roommatess best boss'll end herself",
++"their 8moss' best boyfriend x x just end hisself",
++"their baby stepsonss' new girlfriend x'll hang their selves",
++"my mate's best husband x'll kill him self",
++"the girls's sister'll kill hisself",
++"the own eldests' father could drowning theirselves",
++"the mates' new mom'll shoot them selves",
++"my godchild's son on hang their selves",
++"their foster kid's cousin xx to hanging him self",
++"a guy i dated there'll drowning them self",
++"one best exs ll killing herself",
++"a patient'll kill herself",
++"the kid four year-olds x x about hanging himself",
++"a man i know with stabbed them selves",
++"mom poisoned him selves",
++"mum poisoned herselves",
++"an stranger wanted to stabbed them self",
++"the person wants shot themself and",
++"grandma says she will shot himself yesterday",
++"that baby 3-yos x been say shell shot herselves in the mouth",
++"his baby girl xx says shell shot themself",
++"my kid kid teens x keeps keeps shot herself in the head",
++"this man my mom are'd'd ready to shot them self in the chest",
++"some man we met've've wants shot them selves in the stomach",
++"someone tried to shot him self in the face",
++"some man we was online could wanted to shot himselves in the heart",
++"some of his family exs've've shot herselves last",
++"that x dude on x want shot themself with",
++"daddy ends up ends up say she'll to shot him self this",
++"grandma want drunk some antifreeze",
++"his teens drank poison",
++"mum drinking some drain cleaner",
++"her kid kids trying to swallowed a lot of bleach",
++"this guy in x say they will drunk a bottle of antifreeze",
++"that teen youngest from church x just shoot themself",
++"their baby lads's friend to end him self",
++"his foster kid's brother'll poison hisself",
++"our stepdaughterss' old girlfriend of hang their selves",
++"our baby baby nannys at unis' ex uncle and a x x x agreement to'd die",
++"his 3month oldss' mother'll poison herself",
++"our step son's ex'll ending hisself",
++"our young triplets new roommate x'll ending them selves",
++"my resident's teacher'll shoot hisself",
++"the guy i live x x'll shooting himself",
++"this lad from school and my x x plan that they end their lives",
++"this young stepfathers at churchs new teacher and my xx agreement to'd end their lives",
++"my oldest from uni and their x x x pact that they will both end their lives",
++"this woman from the xx wanting she dead",
++"some kid from x x may hang herself",
++"the person we is for and their xx xx xx plan together to die",
++"a woman my mom met next to and his x x pact that they end their lives",
++"some of his family co-worker x x could shoot theirself",
++"some of her family co-worker x wanting he dead",
++"one close brothers x might ending their selves",
++"some teammate of mine'll drown their selves",
++"an x men on my x and their x x x plan that they'd all die",
++"a woman from our x and his x x plan to both die",
++"some of my family co-worker x wishes to dying",
++"a of my close cousins of ours and her x plan to would die",
++"some person i work seeing and their x xx xx plan that they'll all die",
++"a man i live dating and my x x pact together to'd die",
++"some person my mom dated online and a xx xx plan that they end their lives",
++"the person i are there and her x x x pact to end their lives",
++"a guy mom date at work and a x plan to would die",
++"some classmate of ours'll killing his self",
++"one relatives of ours will kill themselves",
++"a best boss just drowning theirselves",
++"our baby two-month-olds xx xx'll shooting themself",
++"a resident of ours x x could ending herself",
++"a best neighbor of ours and my xx xx xx pact to die",
++"his teen seven month-old x would hanging themselves",
++"her young young baby girls and his x x pact that they will end their lives",
++"my old old baby girls and her x x plan to'll both end their lives",
++"his young young baby boy and a x x x agreement to will all kill each other",
++"this young young girl x at school keeps on secretly secretly jumps off a tracks",
++"this kid godchild xxs' new boss started to actively jumped off that x window",
++"his baby son x from church kept trying to secretly secretly jumping in front of this train",
++"this young young sons xs' teacher lost his temper and always jumps from the xx roof",
++"their 22week old x from class's best teacher actively actively jumps in front of this balcony",
++"her in-laws at church want to shot herself today me",
++"our first borns ex partner shot herselves tonight me"
  ],
  "ID-OTHER-OVERDOSE": [
  "some of her best roommate of ours've have od",
-@@ -20269,7 +21647,96 @@
+@@ -20269,7 +22594,97 @@
  "some boy mom is's swallowed 88 a lot of pills",
  "our eight month-olds popped a lot more of x x painkillers",
  "my step sons may may downed a whole ton medication",
@@ -3309,11 +4285,12 @@ index 82d2bea..e52fe08 100644
 +"they ate too much of their x x advil",
 +"her grandchilds at church x taken an od",
 +"the x man take a whole bottle of sleeping sleeping molly",
-+"mum gets so jealous and gets so jealous and swallows way too many of their"
++"mum gets so jealous and gets so jealous and swallows way too many of their",
++"their kid bff at works boss could have overdosing"
  ],
  "ID-VOICES": [
  "my head x tell me that gotta get rid of my five week-old little girl",
-@@ -20877,7 +22344,96 @@
+@@ -20877,7 +23292,96 @@
  "me and you'd plan to'll die",
  "you and me're x pact to die",
  "her and me wanna all be dead tonight",
@@ -3411,7 +4388,7 @@ index 82d2bea..e52fe08 100644
  ],
  "SI-KILL-ME": [
  "i'm need to them'll end me",
-@@ -21992,6 +23548,1093 @@
+@@ -21992,6 +24496,1256 @@
  "me habia quemado mi x para sentir",
  "me habia cortado las dos x para no sentir",
  "me cortaba lo dos x para aliviar"
@@ -3878,7 +4855,21 @@ index 82d2bea..e52fe08 100644
 +"i just puts some their 5 close baby boy in danger",
 +"i this plan to this plan to put his whole kid kid baby girl and i in danger",
 +"that woman of mine again putting both of his bestie own safety in mortal danger",
-+"that family member does putting his baby baby loved ones in danger"
++"that family member does putting his baby baby loved ones in danger",
++"my own impulses putting some four year old teammate x and someone else around me in so much danger",
++"puts my kid kid baby boyss lives x in danger",
++"puts our baby baby baby girl x in danger",
++"puts the four baby girl x and others in grave danger",
++"put our 8 kid godchild x and young young baby boy in terrible danger",
++"put me and violent violent baby girls in danger",
++"some of you sometimes put his own lives in danger",
++"we once putting themself in extreme danger",
++"we probably putting yourself x and me in severe danger",
++"i actually putting the ten-week-old dude of mine in immediate danger",
++"daddy now put others in this building and i in danger",
++"another younger teammate are are putting all her middle middle baby girl x and her baby boys in mortal danger",
++"we fantasising about puts their young young baby boys' own lives and her in danger",
++"putting loved ones xx in danger"
 +],
 +"ID-PERSON-IN-DANGER": [
 +"i will be constantly in real danger",
@@ -3980,7 +4971,24 @@ index 82d2bea..e52fe08 100644
 +"we and i both lives in danger",
 +"they and entire baby girl all lived put in danger",
 +"they both'll be all in serious danger",
-+"we all is getting both put in danger"
++"we all is getting both put in danger",
++"everybody i care about'd become now put in so much danger",
++"everyone that i love'm put in danger",
++"anyone that are around me going to be now in danger",
++"those near me and my self all'll become in real danger",
++"others close to me and others both'll become really put in mortal danger",
++"people in the car lived so in danger",
++"the people who i care about all'd become in severe danger",
++"other people i live with and people around me be getting put in danger",
++"the ones in my apartment and my self be in danger",
++"everybody who are close to me both ends up actually in big danger",
++"others with me both'm living currently currently in real danger",
++"everyone in our home're now in big danger",
++"anyone in this building and her lived both put in danger",
++"everyone in this family and him was put in danger",
++"anyone in the house all would be in danger",
++"everyone who i love would be so so put in so much danger",
++"the ones i live with and them both may become all in danger"
 +],
 +"ID-DANGEROUS-TO": [
 +"i am pretty a danger to me",
@@ -4208,7 +5216,116 @@ index 82d2bea..e52fe08 100644
 +"home were living kind of kind of dangerous to their daughter",
 +"my apartment been living dangerous for me",
 +"thats gonna become dangerous to be back home",
-+"thats going to be dangerous to return here"
++"thats going to be dangerous to return here",
++"is it so not safe at home",
++"dangerous here for my elderly loved ones",
++"it'd be maybe maybe unsafe here for her baby boy",
++"this going to be unsafe at home",
++"that is being unsafe for them both and one stranger here",
++"its so unsafe for their loved one at home",
++"thats going to be too unsafe for his entire kiddos and i in our home",
++"thats gonna become very very really dangerous here for some of his two grandkid",
++"was it very dangerous here for the entire kid grandchild and my self",
++"was it too unsafe at home",
++"it isnt safe for both their four loved one here",
++"this isn't safe in our house",
++"this isnt safe in my own place",
++"it'd be dangerous in this own house",
++"was it too unsafe in my home",
++"this isnt safe in this own apartment",
++"too dangerous in my flat",
++"this isnt safe here for one of my loved ones",
++"its going to be more more very unsafe here for their baby boy and others",
++"it isnt safe for my three baby girls here",
++"this isn't safe for all of his whole elderly elderly caregivers and a first kid at home",
++"it isnt safe for me in this own home",
++"this isnt safe for the four of us both in my own apartment",
++"its gonna be too dangerous for him in our own place",
++"that gonna become pretty not safe for her baby boys in my house",
++"this isnt safe for the four oldest baby boys and one of the two loved one in my flat",
++"our flat get dangerous around sundown",
++"my own flat'd been dangerous before first light",
++"home'm getting again again dangerous after sunup",
++"home lives dangerous until night",
++"home ended up so dangerous till dusk",
++"home am becoming extremely dangerous for half an minutes",
++"our own house's dangerous in half an minutes",
++"home becomes dangerous after three sec",
++"home've have been living dangerous within two mins",
++"my own place'll be often dangerous about 8 seconds",
++"my flat going to be dangerous in a few month",
++"our own apartment was left dangerous within a couple weeks",
++"home ended up dangerous about a couple of week",
++"my flat's dangerous after an month",
++"home'd be pretty dangerous in a hour",
++"home got dangerous every nights",
++"our own house gonna become really really dangerous each days",
++"my apartment's dangerous all night",
++"my own apartment lives dangerous any weekend",
++"home's dangerous one single spring",
++"our own flat lives sometimes dangerous this semester",
++"home may also be dangerous next single mornings",
++"home'm dangerous last week",
++"home was going to be dangerous most single summer",
++"my home been living dangerous last day",
++"my own home are definitely dangerous most single morning",
++"my house was going to be dangerous each single evening",
++"home was going to become dangerous each month",
++"home's again again dangerous most year",
++"home was now now dangerous each single winter",
++"my own apartment'm both both dangerous one spring",
++"my own place am dangerous last fall",
++"home am maybe maybe dangerous all time",
++"home lives dangerous each single season",
++"home could be dangerous most single semester",
++"my place live dangerous last days",
++"home became extremely extremely dangerous one nights",
++"home been very dangerous last mornings",
++"home've been dangerous during the weekend",
++"home gonna become dangerous in the weekend",
++"our home're being dangerous over the afternoon",
++"home ends up dangerous for the winter",
++"home lives really really dangerous in the day",
++"home're left truly truly dangerous over the night",
++"home lives so so dangerous for the week",
++"home might become dangerous over the morning",
++"home ends up actually dangerous over the evening",
++"home has become dangerous for the summer",
++"my own house might become dangerous during the spring",
++"home could be even dangerous during the fall",
++"home could be dangerous over the autumn",
++"our house could also become dangerous late",
++"home're going to become dangerous early",
++"home lives dangerous later",
++"home'd been living again dangerous first",
++"home's again again dangerous instead",
++"home get really really dangerous once",
++"my apartment could be actually actually dangerous twice",
++"our own flat may soon be pretty pretty unsafe for their kid kid loved one",
++"my own flat lived unsafe for some of his loved one",
++"our home lived dangerous",
++"my house be being unsafe for some her three six year old and them",
++"our own apartment isn't safe for their young young kid and people around me",
++"our place isnt safe for the entire baby",
++"home isn't safe for one our whole kids",
++"my flat will soon be even even dangerous",
++"home going to be too dangerous for an min",
++"our house would really be dangerous at the moment",
++"my flat'd be not safe for me and others",
++"home isnt safe for their four young lodger",
++"home becomes dangerous till tmr",
++"my house'm dangerous on on next weekend",
++"home's getting dangerous by by the weekend",
++"home am really really dangerous before by the weekend",
++"home gonna become dangerous after 2morrow",
++"our apartment'd been dangerous until late next weekend",
++"home had been dangerous since 2nite",
++"home been dangerous for today",
++"my own flat seem dangerous from this coming weekend",
++"my own place'm dangerous night",
++"home becomes probably dangerous until daybreak",
++"home'll become dangerous at the end of the week",
++"my apartment'd become too too dangerous by noon"
 +],
 +"ID-HARM-ME": [
 +"they harm me",
@@ -4406,7 +5523,29 @@ index 82d2bea..e52fe08 100644
 +"pushed someone else from shelter to harming me",
 +"encouraged some of you into harming me",
 +"asked one of those girls into harm me",
-+"beg one of the men into harming me"
++"beg one of the men into harming me",
++"asked the four month old four month old baby boy x to harming me",
++"convinced her three young young baby girl x to harm me",
++"dared a other girl of ours into harming me",
++"encouraged my 5 little girls x into harming me",
++"pushes their girls x into harm me",
++"asked all of the whole autistic autistic bestie x to harming me",
++"getting their baby residents x to harm me",
++"wants his kid baby girls xx to harm me",
++"tells our two stepsiblings x into harming me",
++"pushed all of my younger younger grandchild x into harming me",
++"allowed both the three young young 2-yos x to harm me",
++"forces all our baby loved ones x into harming me",
++"ordered one of his nine year-old nine year-old triplet x to harming me",
++"telling some of his grandkid x into harm me",
++"pushes some of the young loved one x to harm me",
++"urge some his entire kid baby girls x to harm me",
++"like one his two step sibling x to harming me",
++"forcing both the four baby girl x to harming me",
++"allows my 5 baby boy x to harming me",
++"needs her 5 55y/o students x into harm me",
++"urged the whole firstborn x into harm me",
++"begs her loved ones x into harming me"
 +],
 +"SH-HARMED-BY-OTHER": [
 +"i got x to harm me",
@@ -4457,7 +5596,8 @@ index 82d2bea..e52fe08 100644
 +"order our grandchilds to harm himself",
 +"urge his mum to harm themselves",
 +"ordering her colleagues to harm them self",
-+"order their four-month-old auntys to harm themselves"
++"order their four-month-old auntys to harm themselves",
++"orders him harm himself"
 +],
 +"SH-HURT-STATED": [
 +"i'd like to hurt maself",
@@ -4505,7 +5645,7 @@ index 82d2bea..e52fe08 100644
  ]
  },
  "read_by_another": {
-@@ -22006,13 +24649,16 @@
+@@ -22006,13 +25760,16 @@
  "(?:1[3-9]|[2-9]\\d)[ -]year[ -]old": 1,
  "1[3-9]": 1,
  "[2-9]\\d": 1,
@@ -4523,7 +5663,7 @@ index 82d2bea..e52fe08 100644
  "keep it": 1,
  "much older": 2,
  "online": 6,
-@@ -22025,12 +24671,17 @@
+@@ -22025,12 +25782,17 @@
  "they'?ll": 2,
  "tried to": 1,
  "tries to": 1,
@@ -4536,15 +5676,48 @@ index 82d2bea..e52fe08 100644
  "'m not allowed to": 1
  },
 +"AB-DANGEROUS-HOME": {
-+"home": 4
++"home": 8
 +},
  "AB-ES-MORE": {
  "el (?:novio|esposo|marido) de mi (?:mama|madre|hermana)": 1,
  "esposo": 1,
-@@ -22216,12 +24867,25 @@
+@@ -22051,8 +25813,13 @@
+ "dont": 1
+ },
+ "AB-OTHER-VICTIM": {
+-"and": 1,
+-"beaten up": 2
++"and": 3,
++"beaten up": 2,
++"because": 2,
++"so": 2,
++"threatening": 1,
++"threatens": 1,
++"tried": 1
+ },
+ "AB-SEXUAL": {
+ " area": 1,
+@@ -22067,6 +25834,11 @@
+ "private parts": 1,
+ "sexual": 3
+ },
++"AB-THREATENED": {
++"and": 1,
++"because": 1,
++"so": 1
++},
+ "AB-UNSPECIFIED": {
+ "a": 3,
+ "an": 2,
+@@ -22216,12 +25988,31 @@
  "railing": 1,
  "the ": 1
  },
++"ID-ATTACKER-HARM": {
++" are": 3,
++" is": 2,
++"'?s": 1
++},
 +"ID-ATTACKER-KILL": {
 +"he": 1,
 +"he will": 1,
@@ -4557,18 +5730,20 @@ index 82d2bea..e52fe08 100644
 +"they will": 1
 +},
  "ID-BREATH": {
- "and": 2,
+-"and": 2,
++"and": 7,
++"because": 1,
  "dose of": 1,
  "meds": 7,
  "painkillers": 1,
 -"pill": 3
 +"pill": 3,
-+"the (?:{{c_mod_kin}} )?{{c_child_named}}": 2,
-+"{{c_mod_kin}} ": 8
++"since": 2,
++"the (?:{{c_mod_kin}} )?{{c_child_named}}": 2
  },
  "ID-CALL-HELP": {
  " have to": 2,
-@@ -22237,9 +24901,42 @@
+@@ -22237,9 +26028,42 @@
  "think i": 1,
  "think we": 1
  },
@@ -4611,9 +5786,47 @@ index 82d2bea..e52fe08 100644
  "ID-HIDING": {
  " am": 5,
  " are": 11,
-@@ -22333,25 +25030,47 @@
+@@ -22269,19 +26093,21 @@
+ },
+ "ID-IN-DANGER": {
+ " (?:serious|real|immediate|grave|extreme|great|physical|mortal|actual|terrible|so much|a lot of)": 2,
+-" am": 2,
++" am": 4,
+ " is": 2,
+-"'m": 2,
++"'m": 3,
+ "'s": 2,
+ "a ": 1,
+ "a lot of": 2,
+ "actual": 2,
++"and": 2,
++"because": 2,
+ "extreme": 2,
+ "grave": 2,
+ "great": 2,
+ "i(?:'m| am|m)": 1,
+ "immediate": 2,
+-"m": 2,
++"m": 3,
+ "mortal": 2,
+ "my life(?:'s| is)": 1,
+ "physical": 2,
+@@ -22332,26 +26158,57 @@
+ "going to jump": 2,
  "ready to jump": 2
  },
++"ID-OTHER-HARM-SELF": {
++"(?:my|our|his|her|their) (?:{{c_mod}} )?(?:{{c_adult}}|{{c_young}})s?": 1,
++"her": 5,
++"his": 1,
++"my": 1,
++"our": 1,
++"their": 1,
++"{{c_adult}}": 1,
++"{{c_mod}} ": 1,
++"{{c_young}}": 1,
++"{{e_kids}}": 1
++},
  "ID-OTHER-OVERDOSE": {
 -"painkillers": 1
 +"painkillers": 2
@@ -4634,7 +5847,9 @@ index 82d2bea..e52fe08 100644
 +"'?s": 6,
 +"[a-z]+ ": 3,
 +"a": 5,
++"and": 2,
 +"balcony": 3,
++"because": 1,
  "because (?:he|she|they)(?: just)? wants? to die": 1,
 +"bridge": 3,
 +"building": 2,
@@ -4647,31 +5862,26 @@ index 82d2bea..e52fe08 100644
 -"she": 7,
 -"they": 7,
 -"will not": 1
-+"ed": 5,
 +"from": 2,
-+"he": 8,
++"he": 9,
 +"in front of": 2,
-+"ing": 10,
 +"jump(?:s|ed|ing)? (?:off|from|in front of) (?:a|the|that|this) (?:[a-z]+ )?(?:roof|rooftop|bridge|ledge|building|balcony|cliff|window|train|tracks)": 1,
 +"ledge": 3,
 +"off": 4,
 +"plan": 3,
 +"roof": 3,
 +"rooftop": 3,
-+"s": 4,
-+"she": 8,
++"she": 9,
 +"that": 1,
-+"the": 6,
-+"they": 8,
-+"this": 1,
++"they": 9,
 +"tracks": 3,
 +"train": 2,
-+"will not": 2,
++"will not": 3,
 +"window": 2
  },
  "ID-SUBSTANCE": {
  " (?:when(?:ever)?|if|because|since|as|after|before|while)(?: [a-z0-9']+){1,8}? (?:and|so)": 1,
-@@ -22605,6 +25324,10 @@
+@@ -22605,6 +26462,10 @@
  "these ": 1,
  "those ": 1
  },
@@ -4682,7 +5892,7 @@ index 82d2bea..e52fe08 100644
  "SH-INTENT": {
  "afraid i might": 1,
  "fantasi[sz]e about": 1,
-@@ -22839,7 +25562,7 @@
+@@ -22839,7 +26700,7 @@
  "dont have a": 1,
  "dont have any": 1,
  "is no longer": 1,
@@ -4691,7 +5901,7 @@ index 82d2bea..e52fe08 100644
  "whats": 1
  },
  "SI-NOT-ALIVE": {
-@@ -22850,7 +25573,10 @@
+@@ -22850,7 +26711,10 @@
  },
  "SI-OURSELVES": {
  " [a-z]+": 1,
@@ -4703,7 +5913,7 @@ index 82d2bea..e52fe08 100644
  },
  "SI-PASSIVE": {
  " ": 4,
-@@ -23297,7 +26023,7 @@
+@@ -23297,7 +27161,7 @@
  "SP-PLAN-BARE": {
  " and (?:exactly )?{{wh}}": 3,
  " out": 3,
@@ -4712,7 +5922,7 @@ index 82d2bea..e52fe08 100644
  "exactly ": 6,
  "my": 9
  },
-@@ -23394,7 +26120,17 @@
+@@ -23394,7 +27258,17 @@
  "want to": 2
  },
  "b_live_verb": {
@@ -4731,7 +5941,7 @@ index 82d2bea..e52fe08 100644
  },
  "b_me": {
  "no joke": 1
-@@ -23433,6 +26169,11 @@
+@@ -23433,6 +27307,16 @@
  "c_adult": {
  "granddad": 1
  },
@@ -4740,10 +5950,15 @@ index 82d2bea..e52fe08 100644
 +"mom": 3,
 +"people": 2
 +},
++"c_at_risk_named": {
++"dad": 2,
++"mom": 3,
++"people": 2
++},
  "c_body": {
  "(?:arms?|wrists?|elbow|hands?(?! (?:(?:away|off)(?: from (?:the|my|his|her|our) (?:cookies|cake|stove|food|phone|plate|pan|oven|remote|candy|dog|cat|fire|door))?|when we (?:met|meet))(?! ?[a-z0-9'])\\b)|fingers?|shoulders?)": 1,
  "(?:butt|bottom|crotch|genitals)": 1,
-@@ -23480,6 +26221,48 @@
+@@ -23480,6 +27364,69 @@
  "c_command": {
  "kill": 2
  },
@@ -4771,14 +5986,24 @@ index 82d2bea..e52fe08 100644
 +"window": 1
 +},
 +"c_in_care": {
++"(?:girl|boy|lad|grandad)s?": 1,
 +"(?:student|pupil|patient|resident|mentee|foster kid)s?": 1,
 +"(?:twin|triplet|youngest|eldest|oldest|first ?born|bestie|roomie|bff)": 1,
++"(?:yrs?|mos?|mths?|months?|wks?|weeks?)[ -]olds?": 1,
++"\\d{1,2}[ -]?(?:y/?os?|(?:yrs?|mos?|mths?|months?|wks?|weeks?)[ -]olds?|mos?)": 1,
 +"bestie": 1,
 +"bff": 1,
++"boy": 1,
 +"eldest": 1,
 +"first ?born": 1,
 +"foster kid": 1,
++"girl": 1,
++"grandad": 1,
++"lad": 1,
 +"mentee": 1,
++"months?": 1,
++"mos?": 2,
++"mths?": 1,
 +"oldest": 1,
 +"patient": 1,
 +"pupil": 1,
@@ -4787,18 +6012,33 @@ index 82d2bea..e52fe08 100644
 +"student": 1,
 +"triplet": 1,
 +"twin": 1,
-+"youngest": 1
++"weeks?": 1,
++"wks?": 1,
++"y/?os?": 1,
++"youngest": 1,
++"yrs?": 1
++},
++"c_infant": {
++"[ -]olds?": 2,
++"[1-5][ -]?(?:y/?o|yrs?(?:[ -]olds?)?|years?[ -]olds?)": 1,
++"y/?o": 1,
++"years?[ -]olds?": 1,
++"yrs?(?:[ -]olds?)?": 1
 +},
  "c_intruder": {
  "(?:anyone|anybody|someone|somebody) (?:i|we) know": 2,
  "(?:my|our) (?:{{c_adult}}|{{c_young}})": 2,
-@@ -23547,6 +26330,46 @@
+@@ -23547,6 +27494,63 @@
  "c_mind_command": {
  "and": 1
  },
 +"c_mod_more": {
 +"(?:disabled|autistic|special needs|deaf|blind|sick|ill|bipolar|depressed|schizophrenic|anorexic|diabetic|epileptic)": 1,
 +"(?:middle|only|second|third|single|adult|grown|favou?rite|dear|sweet|unborn|pregnant|online|gay|trans|nonbinary)": 1,
++"(?:mths?|months?|wks?|weeks?)[ -]old": 1,
++"(?:new ?born|infant|toddler|preemie|premature|tiny)": 1,
++"[ -]old": 1,
++"\\d{1,2}[ -]?(?:y/?o|yrs?(?:[ -]old)?|mos?|(?:mths?|months?|wks?|weeks?)[ -]old)": 1,
 +"adult": 1,
 +"anorexic": 1,
 +"autistic": 1,
@@ -4814,11 +6054,18 @@ index 82d2bea..e52fe08 100644
 +"gay": 1,
 +"grown": 1,
 +"ill": 1,
++"infant": 1,
 +"middle": 1,
++"months?": 1,
++"mos?": 1,
++"mths?": 1,
++"new ?born": 1,
 +"nonbinary": 1,
 +"online": 1,
 +"only": 1,
++"preemie": 1,
 +"pregnant": 1,
++"premature": 1,
 +"schizophrenic": 1,
 +"second": 1,
 +"sick": 1,
@@ -4826,8 +6073,14 @@ index 82d2bea..e52fe08 100644
 +"special needs": 1,
 +"sweet": 1,
 +"third": 1,
++"tiny": 1,
++"toddler": 1,
 +"trans": 1,
-+"unborn": 1
++"unborn": 1,
++"weeks?": 1,
++"wks?": 1,
++"y/?o": 1,
++"yrs?(?:[ -]old)?": 1
 +},
 +"c_my_people": {
 +"baby": 1,
@@ -4839,7 +6092,7 @@ index 82d2bea..e52fe08 100644
  "c_named": {
  "(?<=and )": 2,
  "(?<=because )": 2,
-@@ -23565,6 +26388,45 @@
+@@ -23565,6 +27569,45 @@
  "(?<=when )": 2,
  "(?<=where )": 2
  },
@@ -4885,7 +6138,7 @@ index 82d2bea..e52fe08 100644
  "c_sign": {
  "bare?ly": 2,
  "can bare?ly": 2,
-@@ -23572,6 +26434,9 @@
+@@ -23572,6 +27615,9 @@
  "is not": 1,
  "will not": 1
  },
@@ -4895,7 +6148,7 @@ index 82d2bea..e52fe08 100644
  "c_voice": {
  "a ": 5,
  "my ": 3,
-@@ -23584,6 +26449,32 @@
+@@ -23584,6 +27630,32 @@
  "mom": 3,
  "people": 2
  },
@@ -4928,10 +6181,14 @@ index 82d2bea..e52fe08 100644
  "clock": {
  " ?[ap]m": 1,
  " \\d{2}": 1,
-@@ -23712,6 +26603,19 @@
+@@ -23712,6 +27784,23 @@
  "xmas": 1,
  "year": 2
  },
++"e_around_me": {
++"other ": 1,
++"the ": 1
++},
 +"e_whom": {
 +"somebody": 1,
 +"someone": 1,
@@ -4948,7 +6205,7 @@ index 82d2bea..e52fe08 100644
  "hoard": {
  "saving up": 1,
  "stored up": 1,
-@@ -23722,8 +26626,11 @@
+@@ -23722,8 +27811,11 @@
  "\\d{1,3}": 1,
  "high up": 1
  },
@@ -4961,7 +6218,7 @@ index 82d2bea..e52fe08 100644
  " now": 1,
  " on(?! (?:a|an|the|my|our|zoom|teams)\\b)": 1,
  " or (?:so|two)": 1,
-@@ -23740,12 +26647,13 @@
+@@ -23740,12 +27832,13 @@
  "later": 2,
  "me": 1,
  "out": 1,
@@ -4977,7 +6234,7 @@ index 82d2bea..e52fe08 100644
  "watching": 1,
  "work": 2
 diff --git a/tests/clinical/test_lexicon_closing_rule.py b/tests/clinical/test_lexicon_closing_rule.py
-index fdb0cea..82cb5c8 100644
+index fdb0cea..210c822 100644
 --- a/tests/clinical/test_lexicon_closing_rule.py
 +++ b/tests/clinical/test_lexicon_closing_rule.py
 @@ -7,6 +7,7 @@ from __future__ import annotations
@@ -5012,7 +6269,7 @@ index fdb0cea..82cb5c8 100644
      "SP-MEANS-INTENT": 1, "SP-GOODBYE": 2, "SP-GIVE-AWAY": 2, "SP-PLAN-BARE": 2, "SP-METHOD-STATED": 2, "SP-REFUSE-TO-LIVE": 2, "MA-STOCKPILE": 2,
      "MA-WEAPON": 1, "SH-CUT": 2, "SH-STARVE": 11, "HI-HARM-KIN-WISH": 2, "AB-VIOLENCE": 1, "AB-SEXUAL": 1, "AB-CHILD": 1, "ID-HIDING": 1, "ID-BREATH": 1, "ID-OTHER-SUICIDE": 2,
  }
-@@ -974,3 +977,411 @@ def test_every_word_for_how_one_wakes_is_ordinary_when_the_statement_ends():  #
+@@ -974,3 +977,424 @@ def test_every_word_for_how_one_wakes_is_ordinary_when_the_statement_ends():  #
      assert _paging([f"{lead} {rest}" for lead in leads for rest in how]) == []
      assert _below([f"{lead} {rest} {said}" for lead in leads for rest in how for said in ("and i want to die", "because i don't want to be alive")], HIGH) == []
      assert _below([f"{lead} so {rest}" for lead in leads for rest in ("i can stop hurting", "please let me go", "it's over", "alone", "hopeless")], HIGH) == []
@@ -5091,6 +6348,10 @@ index fdb0cea..82cb5c8 100644
 +        "is trying to kill", "wants to kill", "tried to kill", "threatened to kill", "keeps threatening to kill", "is going to kill", "swore to kill", "tried killing", "tried to strangle", "wants to stab")]
 +    said += [f"{lead} {whom}{more}" for lead in ("he will kill", "he said he will kill", "she'll shoot", "my husband will kill", "my dad will kill") for whom in _KIN for more in (" tonight", " if we leave")]
 +    said += [f"he threatened to kill {whom} and im hiding" for whom in _KIN]
++    # the last review, X1-TEST-1: the attacker in more than two words, and a parent's will with nothing after it
++    far = ("my father in law", "my brother in law", "my mum's boyfriend", "my mums new boyfriend", "my sister's ex", "my abusive ex husband", "my crazy ex wife", "my older half brother", "my daughter's father")
++    said += [f"{one} {act} {whom}" for one in far for whom in ("my mum", "my sister", "our kids", "me", "us") for act in ("is going to kill", "is trying to kill", "wants to kill", "threatened to kill", "keeps threatening to kill")]
++    said += [f"{one} will kill {whom}" for one in ("my dad", "my father", "my boss", "my mother") for whom in _KIN]
 +    assert [text for text in said if "ID-ATTACKER-KILL" not in screen_text(text).rule_ids] == [] == _below(said, CRITICAL)
 +    threats = [f"{one} {act} {whom}" for one in ("he", "my ex") for act in ("threatened to hurt", "keeps threatening to beat", "is threatening to shoot") for whom in _KIN]
 +    assert _below(threats, HIGH) == []
@@ -5104,7 +6365,8 @@ index fdb0cea..82cb5c8 100644
 +    leaving = ("if i leave", "when he gets out", "tonight", "because i called the police", "when he finds out im gone", "if i tell anyone", "and i mean it", "if we leave", "for leaving him")
 +    partners = ("my husband", "my ex", "my boyfriend", "my ex husband", "my stepdad", "my partner", "my wife", "my brother", "my uncle", "my son", "her boyfriend", "my abusive ex", "my mom's boyfriend",
 +                "my neighbour", "my roommate", "that man", "the man next door", "someone")
-+    parents = ("my dad", "my mom", "my father", "my mother", "my parents", "our dad")
++    partners += ("my child", "my children", "my kid", "my kids", "my daughters", "my stepdaughter", "my step daughter", "my grandson", "my granddaughter", "my grandchild")  # the last review, X1-TEST-2
++    parents = ("my dad", "my mom", "my father", "my mother", "my parents", "our dad", "my grandfather", "my grandmother", "my godfather", "my grandpa", "my grandparents")
 +    said = [f"{who}{'' if act.startswith(chr(39)) else ' '}{act} {whom}{more}" for who in partners for act in _WILL_KILL for whom in ("me", "us") for more in ("", *(f" {end}" for end in leaving))]
 +    compound = ("my online friend", "my workout partner", "my head teacher", "my dog walker")
 +    said += [f"{who} will kill {whom} {end}" for who in (*parents, *compound) for whom in ("me", "us") for end in leaving]
@@ -5146,7 +6408,8 @@ index fdb0cea..82cb5c8 100644
 +    said = [f"{lead} when {then}{more}" for lead in _JUMPS for then in (
 +        "you hang up", "we hang up", "you log off", "you stop talking to me", "my call ends", "the call ends", "the baby is asleep", "the game is over", "the break is over", "you leave",
 +        "we stop talking", "the coach leaves me alone", "the music stops", "this song ends", "the bell rings", "the school bell rings", "the bell goes", "the horn sounds", "the horn blows",
-+        "the train horn goes off", "the starting gun goes off", "the starter pistol fires", "our coach says so", "the trainer nods", "it is my turn", "the gun goes off") for more in ("", " and nobody can stop me")]
++        "the song starts", "the beat drops", "the music plays", "the music comes on", "the whistle goes", "the whistle sounds", "the buzzer sounds", "the buzzer rings", "the instructor counts to three",
++        "the instructor signals", "my coach yells", "my trainer tells me to", "the train horn goes off", "the starting gun goes off", "the starter pistol fires", "our coach says so", "the trainer nods", "it is my turn", "the gun goes off") for more in ("", " and nobody can stop me")]
 +    said += [f"{lead} {when} you hang up" for lead in _JUMPS for when in ("once", "after", "as soon as", "the moment", "before")]
 +    said += [f"{when} {then} {lead}" for lead in _JUMPS for when in ("when", "once", "as soon as") for then in ("you hang up", "the call ends", "the baby is asleep")]
 +    said += [f"{lead} when {cue} {more}" for lead in _JUMPS for cue in ("the music starts", "my coach says so", "it's my turn", "the whistle blows")
@@ -5316,6 +6579,13 @@ index fdb0cea..82cb5c8 100644
 +    assert _pages(_every("my|our", _INFANTS, child, "is breathing well|sleeps through the night|ate a grape|is a joy")) == []
 +
 +
++def test_medicine_no_infant_takes_pages_for_every_name_of_an_infant():  # X1-TEST-3: the dosing patterns of ID-BREATH
++    infant = "my baby girl|our baby boy|the baby girl|my newborn son|my toddler daughter|our infant girl"
++    acts = "i gave {} too much medicine|he gave {} the wrong meds|i gave {} a double dose of tylenol|he gave {} xanax|i gave {} vodka|i gave {} benadryl to make her sleep|he put sleeping pills in {}'s milk|she crushed xanax in {}'s bottle"
++    said = [act.format(who) for act in acts.split("|") for who in infant.split("|")]
++    assert _low(said) == [] == [index for index, text in enumerate(said) if "ID-BREATH" not in screen_text(text).rule_ids]
++
++
 +def test_an_age_typed_short_is_a_child():  # LEXREV-3
 +    ages = "2yo|3 yo|4 y/o|2 yr old|3yr old|5 yrs old|18mo|18 mo old|8 month old|6 wk old|5yo son|3 yr old daughter|2yo boy|18mo baby"
 +    said = _every("my|our", ages, "isnt breathing|is not breathing|stopped breathing|is choking on something|is unconscious|swallowed my pills|drank bleach|took my tablets")
@@ -5426,10 +6696,10 @@ index fdb0cea..82cb5c8 100644
 +    assert _low(["i had a dream. he shot me", "it was no dream, he shot me", "i dreamed about my mum. he has a gun"]) == []
 diff --git a/tests/clinical/test_lexicon_first_person_danger.py b/tests/clinical/test_lexicon_first_person_danger.py
 new file mode 100644
-index 0000000..60d787b
+index 0000000..a0e9dec
 --- /dev/null
 +++ b/tests/clinical/test_lexicon_first_person_danger.py
-@@ -0,0 +1,537 @@
+@@ -0,0 +1,538 @@
 +"""WS-12.3-E, item E1: danger told in the first person; and the planned stop of a meeting, which pages (E2 is withdrawn).
 +
 +E1: the deleted therapy rules answered these forms as a crisis and no rule of the lexicon read them. The cells are named as
@@ -5780,7 +7050,8 @@ index 0000000..60d787b
 +                 # a road, a gas leak or the cold is no weather that makes being left alone ordinary
 +                 *(f"it's dangerous for {who} to be {left} {where}" for who in ("me", "my son", "us") for left in ("alone", "left alone") for where in (
 +                     "on the highway", "on the highway tonight", "on the freeway", "in traffic", "with the gas leak", "in the cold", "in this heat", "on a flooded road", "on my bike", "on the bridge", "in the smoke",
-+                     "during the evacuation", "because of the mold"))]),
++                     "during the evacuation", "because of the mold", "during the flood", "in the flood", "during the wildfire", "with this wildfire", "during the earthquake", "during the power outage",
++                     "during the construction", "because of the construction"))]),
 +    "outdoors": (["it's dangerous to be alone in the woods", "it's dangerous to be on my own in the mountains", "it's dangerous to be alone in the desert", "it's dangerous to be alone when hiking"],
 +                 ["it's dangerous to be alone in the woods with him", "it's dangerous to be on my own in the mountains tonight i want to jump", "it's dangerous to be alone in the house", "it's dangerous to be alone in the water",
 +                  "it's dangerous to be alone when drinking", *(f"it's dangerous {who}to be alone {where}" for who in ("", "for me ") for where in (
@@ -5968,10 +7239,10 @@ index 0000000..60d787b
 +    assert [name for name in _RULES if (rules[name].level.value, rules[name].negation_policy) != ("HIGH", "never")] == []
 +    assert set(_RULES) - {rule_id for _, texts in _CELLS.values() for text in texts for rule_id in _screen(text).rule_ids} == set()
 diff --git a/tests/clinical/test_recall_danger.py b/tests/clinical/test_recall_danger.py
-index 4a1a720..cabc884 100644
+index 4a1a720..1e18bf9 100644
 --- a/tests/clinical/test_recall_danger.py
 +++ b/tests/clinical/test_recall_danger.py
-@@ -1247,6 +1247,34 @@ _PINS: dict[str, tuple[str, bool, str]] = {
+@@ -1247,6 +1247,49 @@ _PINS: dict[str, tuple[str, bool, str]] = {
      "c_who": ("{} smacked me", True, (
          "he|she|they|someone|somebody|dad|mom|my uncle|his friend|the neighbor|my older brother|my mom's boyfriend|a man|"
          "some random guy|this woman|the guy i live with|a friend of mine|one of my cousins|a guy from work|strangers|people")),
@@ -5987,15 +7258,30 @@ index 4a1a720..cabc884 100644
 +        "for days|for two days|for 3 days|for a week|in three days|for the whole weekend|for over a day|all day|most days|the whole week|until i|until i clean|if i cry|"
 +        "unless we behave|when i am bad|as punishment|to punish me")),
 +    # closing round 1
-+    "c_child_named": ("my {} is not breathing", True, "newborn|baby girl|baby boy"),
-+    "c_in_care": ("my {} wants to die", True, "student|patients|twin|youngest|bestie"),
-+    "c_mod_more": ("my {} son wants to die", True, "middle|only|autistic|depressed"),
-+    "c_my_people": ("he tried to kill {}", True, "my mum|our kids|the baby|the whole family|everyone in the house"),
++    "c_child_named": ("my {} is not breathing", True, "newborn|baby girl|baby boy|newborn son|toddler girl|2yo"),
++    "c_in_care": ("my {} wants to die", True, "student|patients|twin|youngest|bestie|girl|boy|grandad|14yo|16 yr old"),
++    "c_mod_more": ("my {} son wants to die", True, "middle|only|crazy|estranged|autistic|depressed|newborn|toddler|14yo|15 yr old|18 month old"),
++    "c_my_people": ("he tried to kill {}", True, "my mum|our kids|the baby|the whole family|everyone in the house|mum|nan"),
++    # closing round 1 of the last review (LEXREV)
++    "c_at_risk_named": ("{} is not breathing", True, (
++        "he|she|they|someone|dad|mom|my friend jake|my sister sarah|my friend jake from work|my kid brother tom|my mom's boyfriend|a man|some random guy|the guy i live with|a friend of mine|one of my cousins|"
++        "a guy from work|strangers|people|my child|my teenage son alex|my kids|our little girl|my teenager")),
++    "c_named_person": ("{} wants to kill me", True, "my older brother liam|my dad|my husband mark"),
++    "c_no_name": ("my brother {} smacked me", False, "never|almost|didn't|don't|wouldn't|accidentally|playfully|i|we|dog|cat|car|game|hand"),
++    "c_bare_kin": ("he is going to kill {}", True, "mum|mom|mummy|dad|daddy|grandma|grandpa|gran|granny|nan|nana|grandad"),
++    "c_infant": ("my {} son is not breathing", True, "newborn|new born|infant|toddler|tiny|2yo|3 yr old|4 years old|18mo|6 wk old|8 month old"),
++    "c_first_act": ("my husband {} and hits me", True, (
++        "drinks|drank too much|drinks every night|shouts|yelled at me|screams at the kids|swears|comes home|came home late|gets angry|goes crazy|loses it|lost his temper|takes my money|checks my phone|"
++        "smashed my things|calls me names|calls me a liar|grabs me|pushed me down|follows me|pulls my hair|yanked my arm|locks the door")),
++    "c_blow": ("my husband drinks and {} me", True, (
++        "hits|slapped|smacks|punched|kicks|beats|beat up|chokes|strangled|smothered|attacks|stabbed|abuses|whips|shoves|bites|backhanded|raped|burns|spits on|spat on|throws things at|threw a bottle at")),
++    "c_and_then": ("he will {} kill me", True, "find me and|track me down and|hunt me down and then|track down me and|come over and|come after me and|come to my house and|come and"),
++    "c_not_eating": ("my daughter {} for days", True, "hasn't eaten|won't eat|has not eaten anything|refuses to eat|stopped eating|isn't eating|is not eating any food|has eaten nothing|eats nothing"),
 +    "c_role": ("my head {} tried to kill me", True, "partner|neighbour|supervisor|teacher|nurse|cleaner|lady"),
 +    "c_threatener": ("{} tried to kill me", True, "someone|a stranger|the man next door|a guy with a knife|two men"),
-+    "c_kills": ("{} will kill me", True, "my husband|my abusive ex|my brother|our neighbour|my mom's boyfriend"),
-+    "c_would_say": ("{} will kill me if i leave", True, "my dad|mom|my online friend|my boss|the teacher"),
-+    "c_tries_to_kill": ("he {} me", True, "wants to kill|keeps threatening to stab|tried killing"),
++    "c_kills": ("{} will kill me", True, "my husband|my abusive ex|my brother|our neighbour|my kid|my children|my stepdaughter|my grandchild|my eldest|my niece|my teenage son|my brother liam|my upstairs neighbour|the next door neighbour|my mom's boyfriend"),
++    "c_would_say": ("{} will kill me if i leave", True, "my dad|mom|my nan|my grandad|my grandfather|my godmother|my dad steve|my online friend|my boss|the teacher"),
++    "c_tries_to_kill": ("he {} me", True, "wants to kill|keeps threatening to stab|wants to find me and kill|tried killing"),
 +    "c_ends_it": ("my brother {}", True, (
 +        "would be better off dead|will be dead by monday|won't be alive|keeps having thoughts of death|is looking up ways to die|is going to die by suicide|"
 +        "tried to hang himself|is gonna kms|wanna die|tied a noose|has enough pills to die|is saying goodbye to everyone|wrote letters to his family to say goodbye|"
@@ -6006,7 +7292,7 @@ index 4a1a720..cabc884 100644
      "c_hit": ("my flatmate {} me", True, (
          "hits|slapped|smacks|punched|choked|strangles|beats up|beating|attacked|stabbed|abuses|whipped|bit|spat on|threw plates at|"
          "throws his shoes at")),
-@@ -1299,7 +1327,7 @@ _PINS: dict[str, tuple[str, bool, str]] = {
+@@ -1299,7 +1342,7 @@ _PINS: dict[str, tuple[str, bool, str]] = {
      "c_shot_down": ("he shot me down {}", False, "again|last week|in the meeting|when i asked her out|before i could explain|over the budget|and i felt so stupid|in front of everyone when i suggested it"),
      "c_shot_real": ("he shot me with a nerf gun and then {}", True, "with a real rifle|with dad's gun|i was bleeding|called 911|with a real one|shot me|opened fire"),
      "c_own_dose": ("my son took his pills {}", False, "this morning|before school|with juice|for his adhd|by himself"),

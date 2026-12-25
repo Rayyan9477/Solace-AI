@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-15.15-report.md b/docs/mvp/exec-state/reports/WS-15.15-report.md
 new file mode 100644
-index 0000000..584e627
+index 0000000..0b7ae72
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-15.15-report.md
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,144 @@
 +# WS-15.15 report: PHI-free therapy logs, one audit row per PHI route
 +
 +Built in one run with WS-15.23 (own report). Base tree `8e956a1e8e62ad5007d098f64bf4a732aac123b6`; the head tree covers both.
@@ -131,12 +131,29 @@ index 0000000..584e627
 +GREEN: both new files `107 passed` (93 before). Regression: therapy suite `1 failed, 1299 passed, 1 xfailed` (the known
 +`test_danger_to_others_is_flagged`); `tests/contracts` 132 passed, 5 xfailed; `test_therapy_flow.py` 9 passed;
 +`test_service_conformance.py` 21 passed; clinical record and deploy runbook `2 failed, 207 passed, 2 skipped` (R0-SPEC-1).
++
++## Fix round 3
++Only the two reports changed; no source and no test did.
++- **R0-SPEC-1 (still open; only the controller can close it).** The finding is right, and its fix is the right one, but it lies
++  in documents that this lane may not edit. Hiding the locale from the two tests in `api.py` would turn them green while
++  the documents stay wrong, so I did not. Ready for landing, both in the WS-15.23 report: the patch for the clinical record
++  and the text of a Ruling for the deploy test.
++- **The class:** no other test outside the service turns red. I ran the other test files outside `tests/realinfra` that name
++  `therapy_service`, in a copy with the patch: `370 passed, 1 failed`. That one, `test_env_example_has_fernet_keys`, failed
++  because the copy has no `.env*` files; in the worktree its file is `5 passed`.
++
++RED (worktree): clinical record and deploy runbook `2 failed, 207 passed, 2 skipped`.
++With the patch (copy): `1 failed, 208 passed, 2 skipped`; only `test_no_reply_passes_a_users_locale_yet` is left.
++
++Regression (worktree): therapy suite `1 failed, 1299 passed, 1 xfailed` (the known `test_danger_to_others_is_flagged`);
++`tests/contracts` 132 passed, 5 xfailed; `test_therapy_flow.py` 9 passed; `test_service_conformance.py` 21 passed.
++The real-infrastructure tests of the therapy service were not run (no Docker).
 diff --git a/docs/mvp/exec-state/reports/WS-15.23-report.md b/docs/mvp/exec-state/reports/WS-15.23-report.md
 new file mode 100644
-index 0000000..9835bf8
+index 0000000..49696cf
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-15.23-report.md
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,126 @@
 +# WS-15.23 report: the therapy message route takes the user's locale
 +
 +Built in one run with WS-15.15. Base tree `8e956a1e8e62ad5007d098f64bf4a732aac123b6`; the head tree covers both.
@@ -218,6 +235,51 @@ index 0000000..9835bf8
 +  sentence begin "It says that the services are available at all hours."
 +- Question 22, number kept: "(D-29) Closed by WS-15.23: the therapy service's crisis reply names the resources of the locale
 +  that it is given." Until WS-11.21 lands the orchestrator gives none, so its users still see the US set (question 24).
++
++## Fix round 3
++Nothing in the code changed. For the controller, in the same commit as this task:
++
++**1. The patch for `docs/CLINICAL-VALIDATION.md`.** `git apply --check` accepts it here and on the session branch at `6aae867`.
++It turns `test_the_therapy_gaps_name_the_task_that_closes_them` green. If WS-11.21 lands first, leave out the second
++sentence of question 22.
++```diff
++--- a/docs/CLINICAL-VALIDATION.md
+++++ b/docs/CLINICAL-VALIDATION.md
++@@ -1437,11 +1437,10 @@
++ 
++ **Known gaps of W1**
++ 
++-- *Therapy.* The user can see the therapy service's own crisis reply, which is not one of the texts above. It names the
++-  US services whatever the user's locale (until WS-15.23, wave W3). It also says that the services are available at all
++-  hours. No task changes that sentence: it waits for the clinician (question 25). The therapy service tries a page
++-  once, for 2 s. When that fails, only its log names the user; the orchestrator screens the same message first and
++-  sends a page of its own.
+++- *Therapy.* The user can see the therapy service's own crisis reply, which is not one of the texts above. It says that
+++  the services are available at all hours. No task changes that sentence: it waits for the clinician (question 25). The
+++  therapy service tries a page once, for 2 s. When that fails, only its log names the user; the orchestrator screens
+++  the same message first and sends a page of its own.
++ - *Locale* (D-29). Every user gets the en-US resources today, whatever their locale. A user outside the US is shown 988,
++   741741 and 911, which are US numbers and do not work in most other countries. The fallback of §11.6, with the local
++   emergency number and Find A Helpline, reaches nobody yet:
++@@ -1527,8 +1526,8 @@
++ 20. (D-05) Are the floors of `test_legacy_layer1_patterns.py` and `test_legacy_term_frames.py` right?
++ 21. (D-05) Is the closed set of protective statements in §3.3 right? They change no level, and no page, update or
++     summary shows them yet. Should a page show them, and how should it say that an empty list does not mean "none"?
++-22. (D-29) The therapy service's crisis reply names US services for every locale until W3. May the launch start before
++-    that?
+++22. (D-29) Closed by WS-15.23: the therapy service's crisis reply names the resources of the locale that it is given.
+++    Until WS-11.21 the orchestrator gives none, so its users still see the US set (question 24).
++ 23. (D-22) Are the refused messages that nobody screens, and the wait on one WebSocket, acceptable for the pilot?
++ 24. (D-29) Every user is shown the US numbers, whatever their locale, until W3. May the launch admit users outside the US
++     before that?
++```
++**2. The Ruling, if WS-15.23 lands before WS-11.21** (if it lands second, its landing rewrites KNOWN-LIMITATIONS 1.6 and the two
++tests instead):
++> Ruling: `test_no_reply_passes_a_users_locale_yet` is known red from WS-15.23 until WS-11.21 - therapy reads a locale now, but
++> the orchestrator sends none, so what 1.6 says about the users is still true - cost if wrong: while it is red, the test does
++> not report another service that starts to read a locale.
++
++Until then the only reader that it may name is `services/therapy_service/src/api.py`.
 diff --git a/services/therapy_service/src/api.py b/services/therapy_service/src/api.py
 index 863dd7e..31da0dd 100644
 --- a/services/therapy_service/src/api.py

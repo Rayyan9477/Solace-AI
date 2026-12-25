@@ -1,0 +1,276 @@
+diff --git a/src/solace_security/phi_protection.py b/src/solace_security/phi_protection.py
+index 23bf705..3624a61 100644
+--- a/src/solace_security/phi_protection.py
++++ b/src/solace_security/phi_protection.py
+@@ -850,6 +850,12 @@ TRACEBACK_KEYS = frozenset(
+ SENSITIVE_KEY_TOKENS = frozenset(
+     {"ssn", "social", "phone", "email", "address", "dob", "birth", "birthdate", "mrn"}
+ )
++# The short reference of a crisis alert: the first eight characters of its random UUID, which a page
++# shows and the person on call looks for in the log. One in seventy reads like a licence number
++# ("b6907068"), so this value stays, as a whole UUID does (WS-09.F5). Only as a field of the event
++# itself, under exactly this key: no user or provider may ever choose what is logged there.
++_ALERT_REF_KEY = "alert_ref"
++_ALERT_REF = re.compile(r"[0-9a-f]{8}")
+ # Text of this many words or more under a key without a rule is prose.
+ PROSE_MIN_WORDS = 4
+ # A list or a mapping nested deeper than this is not rendered.
+@@ -963,6 +969,10 @@ def _is_sensitive_name(tokens: list[str]) -> bool:
+     return any(f"_{phrase}_" in name for phrase in _SENSITIVE_PHRASES)
+ 
+ 
++def _is_alert_ref(value: Any) -> bool:
++    return isinstance(value, str) and _ALERT_REF.fullmatch(value) is not None
++
++
+ def _cut_quoting_text(text: str) -> str:
+     """``text`` up to the point where it starts to quote a row, an argument or an input."""
+     match = _QUOTING_TEXT.search(text)
+@@ -1177,6 +1187,9 @@ class LogEventSanitizer:
+                 # Only the event's own fields are known to be written by code.
+                 rule = _Rule.OTHER
+             name = _free_name(key, result, next_suffix)
++            if not depth and key == _ALERT_REF_KEY and _is_alert_ref(value):
++                result[name] = value
++                continue
+             below = strict or key == _DETAIL_KEY
+             try:
+                 result[name] = self._value(value, rule, depth + 1, strict=below)
+diff --git a/tests/solace_security/test_ws09_f5_alert_ref.py b/tests/solace_security/test_ws09_f5_alert_ref.py
+new file mode 100644
+index 0000000..2014a51
+--- /dev/null
++++ b/tests/solace_security/test_ws09_f5_alert_ref.py
+@@ -0,0 +1,232 @@
++"""WS-09.F5: the short reference of a crisis alert stays readable in a log line, and nothing else does with it."""
++from __future__ import annotations
++
++import ast
++import itertools
++import json
++import logging
++import random
++import re
++import uuid
++from collections.abc import Iterator
++from pathlib import Path
++from typing import Any
++
++import pytest
++import structlog
++
++from solace_infrastructure.runtime import ServiceRuntimeSpec
++from solace_infrastructure.runtime import logging as runtime_logging
++from solace_security import phi_protection
++from solace_security.phi_protection import mask_phi, phi_sanitizer_processor
++
++_REPO = Path(__file__).resolve().parents[2]
++_HIDDEN = "b6907068"  # reads like a licence number: a letter and seven digits
++_MASKED = "********"
++
++
++def _log(**fields: Any) -> dict[str, Any]:
++    return phi_sanitizer_processor(None, "info", {"event": "e", **fields})
++
++
++def _refs(n: int) -> list[str]:
++    rng = random.Random(95)  # noqa: S311 - reproducible test ids, not a secret
++    return [str(uuid.UUID(int=rng.getrandbits(128), version=4))[:8] for _ in range(n)]
++
++
++# ------------------------------------------------------------------ what the patterns do to such a reference
++def test_ws09_f5_one_shape_of_eight_hex_characters_reads_like_phi():
++    """Every order of letters and digits, eight fillings of each: only "a letter and seven digits" is masked."""
++    rng = random.Random(5)  # noqa: S311
++    hidden = set()
++    for shape in itertools.product(("abcdef", "0123456789"), repeat=8):
++        for _ in range(8):
++            value = "".join(rng.choice(chars) for chars in shape)
++            if mask_phi(value) != value:
++                hidden.add(re.sub(r"\d", "9", re.sub("[a-f]", "a", value)))
++    assert hidden == {"a9999999"}
++
++
++def test_ws09_f5_the_patterns_are_not_loosened():
++    """About 1.4 % of random references (6/16 * (10/16)^7) are still masked as plain text."""
++    refs = _refs(20000)
++    hidden = [ref for ref in refs if mask_phi(ref) != ref]
++    assert 0.010 < len(hidden) / len(refs) < 0.019
++    assert all(re.fullmatch(r"[a-f]\d{7}", ref) for ref in hidden)
++
++
++# -------------------------------------------------------------------------------------- the exemption
++def test_ws09_f5_20000_random_references_survive_the_log_processor():
++    assert [ref for ref in _refs(20000) if _log(alert_ref=ref)["alert_ref"] != ref] == []
++
++
++@pytest.mark.parametrize("letter", "abcdef")
++def test_ws09_f5_a_reference_that_reads_like_a_licence_number_stays(letter):
++    ref = f"{letter}6907068"
++    line = _log(alert_ref=ref, error_type="ConnectionError")
++    assert line == {"event": "e", "alert_ref": ref, "error_type": "ConnectionError"}
++    assert _log(**line) == line
++
++
++def test_ws09_f5_a_reference_stays_in_an_event_logged_while_another_is_sanitized():
++    token = phi_protection._phi_sanitizing.set(True)
++    try:
++        assert _log(alert_ref=_HIDDEN, other=_HIDDEN) == {"event": "e", "alert_ref": _HIDDEN, "other": _MASKED}
++    finally:
++        phi_protection._phi_sanitizing.reset(token)
++
++
++# ------------------------------------------------------------------------------ everything else is filtered
++@pytest.mark.parametrize(
++    "key",
++    ["ref", "alert_id", "alertRef", "alert-ref", "alert.ref", "ALERT_REF", "Alert_Ref", "alert_ref_", "_alert_ref",
++     "alert_refs", "patient_alert_ref", "alert_ref_email", "alert_ref ", "request_id", "turn_id", "user_id", "note",
++     "error", "message", "exception"],
++)  # fmt: skip
++def test_ws09_f5_another_key_is_filtered(key):
++    assert _HIDDEN not in repr(_log(**{key: _HIDDEN}))
++
++
++@pytest.mark.parametrize(
++    "value",
++    [
++        "B6907068",  # upper case
++        "b69070681",  # nine characters: also a licence number
++        "g6907068",  # not a hex letter
++        " b6907068", "b6907068 ", "b6907068\n", "\tb6907068", "b6907068\0",
++        "b690706\u0668", "\uff426907068",  # digits and letters of other scripts
++        "licence b6907068", "b6907068, b6907069", "b6907068-b6907068", "'b6907068'",
++        "555-867-5309", "078-05-1120", "078051120", "jane.doe@example.com", "10.1.2.3", "1990-04-17",
++        "the patient said she wants to die soon", "Key (display_name)=(Jane Roe) already exists.",
++        "b690706", "b690706-", "", "cafe", str(uuid.UUID(int=7)),  # what no pattern masks is as it was
++    ],
++)  # fmt: skip
++def test_ws09_f5_another_value_gets_what_any_key_without_a_rule_gets(value):
++    assert _log(alert_ref=value)["alert_ref"] == _log(some_ref=value)["some_ref"]
++
++
++@pytest.mark.parametrize("value", ["B6907068", "b69070681", " b6907068", "b6907068\n", "x b6907068", "b6907068@example.com"])
++def test_ws09_f5_a_licence_number_that_is_no_reference_is_masked(value):
++    assert value.strip() not in _log(alert_ref=value)["alert_ref"]
++
++
++@pytest.mark.parametrize(
++    "value",
++    [[_HIDDEN], (_HIDDEN,), {_HIDDEN}, {"alert_ref": _HIDDEN}, {_HIDDEN: 1}, [{"alert_ref": _HIDDEN}],
++     _HIDDEN.encode(), ValueError(_HIDDEN)],
++    ids=["list", "tuple", "set", "dict", "dict key", "list of dicts", "bytes", "exception"],
++)  # fmt: skip
++@pytest.mark.parametrize("key", ["alert_ref", "alert", "detail", "errors", "contact_email"])
++def test_ws09_f5_a_container_is_filtered(key, value):
++    assert _HIDDEN not in repr(_log(**{key: value}))
++
++
++def test_ws09_f5_the_same_text_in_the_message_is_filtered():
++    line = phi_sanitizer_processor(None, "info", {"event": f"page {_HIDDEN} failed", "alert_ref": _HIDDEN})
++    assert line == {"event": f"page {_MASKED} failed", "alert_ref": _HIDDEN}
++
++
++# ------------------------------------------------------------------------------------ the whole log chain
++@pytest.fixture
++def restored_logging() -> Iterator[None]:
++    """Put structlog and stdlib logging back after a test that configures the service chain."""
++    saved = structlog.get_config()
++    names = ("", "uvicorn", "uvicorn.error", "uvicorn.access", "aiokafka", "asyncpg", "httpx",
++             "httpcore", "py.warnings", "solace_security.phi_protection")  # fmt: skip
++    loggers = {
++        name: (list(lg.handlers), lg.level, lg.propagate, lg.disabled, list(lg.filters))
++        for name in names
++        for lg in [logging.getLogger(name)]
++    }
++    yield
++    structlog.configure(**saved)
++    logging.captureWarnings(False)
++    for name, (handlers, level, propagate, disabled, filters) in loggers.items():
++        lg = logging.getLogger(name)
++        lg.handlers[:], lg.filters[:] = handlers, filters
++        lg.setLevel(level)
++        lg.propagate, lg.disabled = propagate, disabled
++
++
++@pytest.mark.parametrize("environment", ["test", "production"])
++def test_ws09_f5_the_line_of_a_failed_page_names_its_alert(capsys, restored_logging, environment):
++    runtime_logging.configure_service_logging(
++        ServiceRuntimeSpec(service_name="notification-service", environment=environment)
++    )
++    capsys.readouterr()
++    structlog.get_logger("t").error("crisis_page_pending", alert_ref=_HIDDEN, licence=_HIDDEN)
++    line = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
++    assert (line["event"], line["alert_ref"], line["licence"]) == ("crisis_page_pending", _HIDDEN, _MASKED)
++
++
++# ------------------------------------------------------- the key only ever holds the start of a random id
++# The exemption is safe only while no code puts anything else under the key. A new place that logs it has to use
++# one of these forms, or it fails here.
++_REF_OF_EPISODE = re.compile(r"\w+(?:\[key\])?\.ref")
++_START_OF_ALERT_ID = "str(alert_id)[:8]"
++_PASSED_ON = "alert_ref"
++
++
++def _product_modules() -> Iterator[tuple[Path, ast.Module]]:
++    for root in ("src", "services", "scripts"):
++        for path in sorted((_REPO / root).rglob("*.py")):
++            if "tests" in path.relative_to(_REPO).parts:
++                continue
++            text = path.read_text(encoding="utf-8")
++            if "alert_ref" in text or path.name == "episodes.py":
++                yield path, ast.parse(text)
++
++
++def _annotation(function: ast.AST, name: str) -> str | None:
++    assert isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef)
++    args = [*function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs]
++    return next((ast.unparse(a.annotation) for a in args if a.arg == name and a.annotation), None)
++
++
++def _handed_over(module: ast.Module, function: ast.FunctionDef | ast.AsyncFunctionDef) -> Iterator[str]:
++    """What the calls in ``module`` pass as the parameter ``alert_ref`` of ``function``."""
++    names = [a.arg for a in function.args.args if a.arg not in ("self", "cls")]
++    for call in ast.walk(module):
++        if isinstance(call, ast.Call) and getattr(call.func, "attr", getattr(call.func, "id", None)) == function.name:
++            yield ast.unparse(call.args[names.index("alert_ref")])
++
++
++def test_ws09_f5_every_place_that_logs_an_alert_reference_takes_it_from_the_alert_id():
++    logged, wrong = 0, []
++    for path, module in _product_modules():
++        functions = [n for n in ast.walk(module) if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)]
++        for node in ast.walk(module):
++            if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store) and "'alert_ref'" in ast.unparse(node):
++                wrong.append(f"{path.name}:{node.lineno} assigned by key")
++        for function in functions:
++            values = [k.value for call in ast.walk(function) if isinstance(call, ast.Call)
++                      for k in call.keywords if k.arg == "alert_ref"]  # fmt: skip
++            values += [v for d in ast.walk(function) if isinstance(d, ast.Dict)
++                       for k, v in zip(d.keys, d.values, strict=True)
++                       if isinstance(k, ast.Constant) and k.value == "alert_ref"]  # fmt: skip
++            for value in values:
++                logged += 1
++                text = ast.unparse(value)
++                ok = bool(_REF_OF_EPISODE.fullmatch(text))
++                ok |= text == _START_OF_ALERT_ID and _annotation(function, "alert_id") == "UUID"
++                if text == _PASSED_ON:
++                    given = list(_handed_over(module, function))
++                    ok = bool(given) and all(g == _PASSED_ON or _REF_OF_EPISODE.fullmatch(g) for g in given)
++                if not ok:
++                    wrong.append(f"{path.name}:{value.lineno} {text}")
++            if _annotation(function, "alert_ref"):
++                given = list(_handed_over(module, function))
++                wrong += [f"{path.name} {function.name}({g})" for g in given
++                          if g != _PASSED_ON and not _REF_OF_EPISODE.fullmatch(g)]  # fmt: skip
++    assert wrong == []
++    assert logged >= 9
++
++
++def test_ws09_f5_the_reference_of_an_episode_is_the_start_of_a_random_uuid():
++    path = _REPO / "services/notification-service/src/domain/episodes.py"
++    module = ast.parse(path.read_text(encoding="utf-8"))
++    (ref,) = (n for n in ast.walk(module) if isinstance(n, ast.FunctionDef) and n.name == "ref")
++    assert ast.unparse(ref.body[-1]) == "return str(self.alert_id)[:8]"
++    made = [ast.unparse(k.value) for n in ast.walk(module) if isinstance(n, ast.Call)
++            and getattr(n.func, "id", None) == "CrisisEpisode" for k in n.keywords if k.arg == "alert_id"]  # fmt: skip
++    assert made == ["uuid4()"]

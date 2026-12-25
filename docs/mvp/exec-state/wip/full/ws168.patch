@@ -241,7 +241,7 @@ index 4831937..7762baf 100644
      bias_flags: list[str] = field(default_factory=list)
 +    degraded: list[str] = field(default_factory=list)
 diff --git a/services/diagnosis_service/src/domain/service.py b/services/diagnosis_service/src/domain/service.py
-index c1f5979..c5e829d 100644
+index c1f5979..198d6bb 100644
 --- a/services/diagnosis_service/src/domain/service.py
 +++ b/services/diagnosis_service/src/domain/service.py
 @@ -11,33 +11,38 @@ from contextlib import asynccontextmanager
@@ -727,7 +727,7 @@ index c1f5979..c5e829d 100644
          if extraction is not None:
              result.extracted_symptoms = extraction.symptoms
              result.updated_symptoms = existing_symptoms + extraction.symptoms
-@@ -1042,64 +1118,171 @@ class DiagnosisService(ServiceBase):
+@@ -1042,64 +1118,172 @@ class DiagnosisService(ServiceBase):
          return f"Welcome to session {session_number}. How have things been for you?"
  
      async def end_session(self, user_id: UUID, session_id: UUID, generate_summary: bool) -> SessionEndResult:
@@ -767,8 +767,9 @@ index c1f5979..c5e829d 100644
 +            # old, and the stored session could not be deleted either.
 +            session = self._checked(await self._load_session(session_id), session_id, user_id, "end_session")
 +            if (self._session_store is not None and has_unstored(session, self._history_limits)
-+                    and await self._persist_session(session)):
-+                # Read it again: only a copy that is from after the write is later than all that lack the turn.
++                    and (await self._persist_session(session) or session.removed)):
++                # Read it again: only a copy that is from after the write is later than all that lack the turn. And a
++                # session whose user was erased meanwhile is not there any more, and must not be saved.
 +                continue
 +            session = session.snapshot()
 +            # The moment that this copy is from, so that it replaces the row of an earlier end only. That is now, or the
@@ -952,7 +953,7 @@ index c1f5979..c5e829d 100644
      def _generate_session_summary(self, session: SessionState) -> str:
          """Generate session summary."""
          primary = session.differential.primary.name if session.differential and session.differential.primary else "undetermined"
-@@ -1113,8 +1296,10 @@ class DiagnosisService(ServiceBase):
+@@ -1113,8 +1297,10 @@ class DiagnosisService(ServiceBase):
          return recs
  
      def _store_session_history(self, user_id: UUID, session: SessionState) -> None:
@@ -965,7 +966,7 @@ index c1f5979..c5e829d 100644
              "session_id": str(session.session_id), "date": session.started_at.isoformat(),
              "phase": session.phase.value, "symptom_count": len(session.symptoms),
              "differential": session.differential.model_dump() if session.differential else None})
-@@ -1134,19 +1319,20 @@ class DiagnosisService(ServiceBase):
+@@ -1134,19 +1320,20 @@ class DiagnosisService(ServiceBase):
                      "symptom_count": len(r.symptom_summary),
                  } for r in records]
                  return HistoryResult(sessions=sessions)
@@ -996,7 +997,7 @@ index c1f5979..c5e829d 100644
  
      async def challenge_hypothesis(
          self, session_id: UUID, hypothesis_id: UUID, user_id: UUID | None = None
-@@ -1160,23 +1346,21 @@ class DiagnosisService(ServiceBase):
+@@ -1160,23 +1347,21 @@ class DiagnosisService(ServiceBase):
          against the session owner (REV-07 IDOR guard).
          """
          self._stats["challenges"] += 1
@@ -2901,7 +2902,7 @@ index c103117..b6e0cd7 100644
 +        await service.end_session(owner, sid, True)
 +    assert bridged == [] and [e.event_type for e in runtime.event_plane.events] == ["diagnosis.completed"]
 diff --git a/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py b/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py
-index 5fc1110..92e5176 100644
+index 5fc1110..34de765 100644
 --- a/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py
 +++ b/services/diagnosis_service/tests/test_mvp_046_lexicon_risk_screen.py
 @@ -22,7 +22,11 @@ from structlog.testing import capture_logs
@@ -3016,7 +3017,7 @@ index 5fc1110..92e5176 100644
      assert svc._active_sessions == {} and await store.get_session(sid) is None
  
  
-@@ -642,20 +649,18 @@ async def test_mvp_047_a_session_does_not_come_back_while_its_stored_copy_is_del
+@@ -642,20 +649,19 @@ async def test_mvp_047_a_session_does_not_come_back_while_its_stored_copy_is_del
  @ERASED
  async def test_mvp_047_a_deletion_that_lands_before_the_write_of_a_crisis_turn_does_not_take_its_reply(erased) -> None:
      svc, store, uid, sid, remove = await _removal(erased)
@@ -3025,6 +3026,7 @@ index 5fc1110..92e5176 100644
  
 -    async def _save_after_the_deletion(session, max_retries: int = 5):
 +    async def _save_after_the_deletion(session, max_retries: int = 5, **parts):
++        store.save_session_cas_merge = save  # only the write of the turn waits: an end writes too
          store.go.set()
 -        await removal
 -        await save(session, max_retries)
@@ -3045,7 +3047,7 @@ index 5fc1110..92e5176 100644
      assert svc._active_sessions == {} and await store.get_session(sid) is None
  
  
-@@ -666,7 +671,10 @@ async def test_mvp_047_a_deletion_that_failed_can_be_repeated(erased) -> None:
+@@ -666,7 +672,10 @@ async def test_mvp_047_a_deletion_that_failed_can_be_repeated(erased) -> None:
      svc, store, uid, sid, remove = await _removal(erased)
      store.delete_error = redis.exceptions.ConnectionError("synthetic")
      store.go.set()
@@ -3057,7 +3059,7 @@ index 5fc1110..92e5176 100644
          await asyncio.wait_for(remove(), 5)
      assert svc._active_sessions == {}
      if not erased:  # a failed Postgres delete does not keep the erasure from deleting the stored session
-@@ -698,7 +706,8 @@ async def test_mvp_047_two_calls_that_end_a_session_at_once_leave_nothing_behind
+@@ -698,7 +707,8 @@ async def test_mvp_047_two_calls_that_end_a_session_at_once_leave_nothing_behind
      first, second = remove(), remove()
      await asyncio.wait_for(asyncio.gather(store.deleting.wait(), store.answered.wait()), 5)
      store.release.set()
@@ -3067,7 +3069,7 @@ index 5fc1110..92e5176 100644
      store.go.set()
      await asyncio.wait_for(first, 5)
      assert svc._active_sessions == {} and not svc._deleting and await store.get_session(sid) is None
-@@ -731,11 +740,12 @@ async def test_mvp_046_a_foreign_crisis_whose_read_stalled_leaves_the_owners_ses
+@@ -731,11 +741,12 @@ async def test_mvp_046_a_foreign_crisis_whose_read_stalled_leaves_the_owners_ses
      while store.read:
          await asyncio.sleep(0.01)
      await asyncio.wait_for(_assess(svc, owner, start.session_id, CALM), 5)
@@ -3082,7 +3084,7 @@ index 5fc1110..92e5176 100644
  
  
  @pytest.mark.asyncio
-@@ -754,10 +764,12 @@ async def test_mvp_046_a_foreign_session_that_appears_during_the_chain_is_not_to
+@@ -754,10 +765,12 @@ async def test_mvp_046_a_foreign_session_that_appears_during_the_chain_is_not_to
      codes = ["self_harm"] if level is CrisisLevel.HIGH else []
      svc = _service(extractor=_Appearing(*codes, level=level), timeout_ms=6000 if ends else 300,
                     differential=None if ends else _Differential())
@@ -3098,7 +3100,7 @@ index 5fc1110..92e5176 100644
  
  
  @pytest.mark.asyncio
-@@ -767,12 +779,10 @@ async def test_mvp_046_a_crisis_sent_to_another_users_session_pages_and_leaves_t
+@@ -767,12 +780,10 @@ async def test_mvp_046_a_crisis_sent_to_another_users_session_pages_and_leaves_t
      session.differential = _known_differential()
      before = dataclasses.replace(session, messages=list(session.messages), safety_flags=list(session.safety_flags))
      caller = uuid4()
@@ -3114,7 +3116,7 @@ index 5fc1110..92e5176 100644
      assert session == before
  
  
-@@ -780,10 +790,10 @@ async def test_mvp_046_a_crisis_sent_to_another_users_session_pages_and_leaves_t
+@@ -780,10 +791,10 @@ async def test_mvp_046_a_crisis_sent_to_another_users_session_pages_and_leaves_t
  async def test_mvp_046_an_ordinary_message_to_another_users_session_is_refused_as_before() -> None:
      extractor = _Extractor(level=CrisisLevel.NONE)
      svc, _, start = await _started(extractor=extractor)
@@ -3243,10 +3245,10 @@ index 6c4d69c..9a525f4 100644
  @pytest.mark.asyncio
 diff --git a/services/diagnosis_service/tests/test_mvp_128_an_end_meets_a_turn.py b/services/diagnosis_service/tests/test_mvp_128_an_end_meets_a_turn.py
 new file mode 100644
-index 0000000..b2b0531
+index 0000000..4df38c4
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_128_an_end_meets_a_turn.py
-@@ -0,0 +1,1044 @@
+@@ -0,0 +1,1094 @@
 +"""MVP-128: the end of a session removes only what it has saved. A turn that is answered while the session row is being
 +written, here or on another worker, is in the row, and an older end never replaces a later one."""
 +from __future__ import annotations
@@ -3277,6 +3279,7 @@ index 0000000..b2b0531
 +from services.diagnosis_service.src.infrastructure.redis_session_repository import (
 +    DiagnosisSessionStore,
 +    SessionPersistConflict,
++    has_unstored,
 +)
 +from services.diagnosis_service.src.schemas import DiagnosisPhase
 +from services.diagnosis_service.tests.fixtures import InMemoryDiagnosisRepository
@@ -3445,9 +3448,9 @@ index 0000000..b2b0531
 +    store = here._session_store
 +    good, store.save_session_cas_merge = store.save_session_cas_merge, None  # any use fails
 +    assert (await _assess(here, uid, sid, f"{CALM} here")).degraded == ["session_persist_failed"]
-+    store.save_session_cas_merge = good
 +
 +    async def _turn() -> None:
++        store.save_session_cas_merge = good  # until now the end could not store the turn either
 +        assert (await _assess(there, uid, sid, f"{CALM} there")).degraded == []
 +
 +    store.before_delete = _turn
@@ -3463,6 +3466,7 @@ index 0000000..b2b0531
 +    save = store.try_save_session
 +
 +    async def _slow(session):
++        store.try_save_session = save  # only the write of the turn waits
 +        writes.set()
 +        await go.wait()
 +        return await save(session)
@@ -3833,8 +3837,14 @@ index 0000000..b2b0531
 +
 +
 +async def _keep_a_crisis_to_itself(worker, uid, sid, how: str) -> None:
-+    """A crisis turn that only the memory of ``worker`` has, as Redis did not take it."""
++    """A crisis turn that only the memory of ``worker`` has: Redis did not take it, or came back without it."""
 +    store = worker._session_store
++    await worker.get_session_state(sid, uid)
++    if how == "redis-went-back":
++        older = await store._client.get(store._session_key(sid))
++        assert (await _assess(worker, uid, sid, CRISIS_TEXT)).degraded == []
++        await store._client.set(store._session_key(sid), older)
++        return
 +    save, read = store.save_session_cas_merge, store.get_session
 +    store.save_session_cas_merge = None  # any use fails
 +    if how != "not-stored":
@@ -3847,7 +3857,8 @@ index 0000000..b2b0531
 +
 +
 +@pytest.mark.parametrize("how, redis_is_empty", [
-+    ("not-stored", False), ("not-read", False), ("kept-until-read", False), ("not-stored", True), ("not-read", True)])
++    ("not-stored", False), ("not-read", False), ("kept-until-read", False), ("redis-went-back", False),
++    ("not-stored", True), ("not-read", True)])
 +async def test_mvp_128_an_end_elsewhere_does_not_replace_a_row_with_a_turn_that_redis_never_got(
 +        how, redis_is_empty) -> None:
 +    """The caller repeats the end, and the second one reaches a worker that knows the session from Redis only. It reads
@@ -3885,7 +3896,7 @@ index 0000000..b2b0531
 +    assert await _nothing_left(there, sid) and here._active_sessions == {}
 +
 +
-+@pytest.mark.parametrize("how", ["not-stored", "not-read", "kept-until-read"])
++@pytest.mark.parametrize("how", ["not-stored", "not-read", "kept-until-read", "redis-went-back"])
 +async def test_mvp_128_a_copy_read_during_an_end_does_not_replace_its_row_when_the_mark_is_lost(how) -> None:
 +    here, there, repo, uid, sid = await _workers("two")
 +    await _keep_a_crisis_to_itself(there, uid, sid, how)
@@ -3960,6 +3971,29 @@ index 0000000..b2b0531
 +    row = await repo.get_session(sid)
 +    assert _texts(row) == [SYMPTOMS, CRISIS_TEXT] and row.safety_flags and len(repo.rows) == 1
 +    assert await _nothing_left(here, sid)
++
++
++@pytest.mark.parametrize("redis_takes_it", [True, False])
++async def test_mvp_128_an_erasure_while_an_end_writes_its_turn_leaves_nothing(redis_takes_it) -> None:
++    """The end does not save the copy that it still holds: its user has been told that everything is gone."""
++    publisher = CapturingPublisher()
++    here, _, repo, uid, sid = await _workers("one", event_publisher=publisher.publish)
++    await _keep_a_crisis_to_itself(here, uid, sid, "not-stored")
++    sent, save, erased = len(publisher.events), here._session_store.try_save_session, []
++
++    async def _erase(session):
++        if not erased:
++            await here.delete_user_data(uid)
++            erased.append(await repo.get_session(sid))
++        if not redis_takes_it:
++            raise ConnectionError
++        return await save(session)
++
++    here._session_store.try_save_session = _erase
++    with pytest.raises(DiagnosisSessionNotFound):
++        await here.end_session(uid, sid, True)
++    assert erased == [None] and repo.rows == [] and await repo.get_session(sid) is None
++    assert uid not in here._user_history and len(publisher.events) == sent and await _nothing_left(here, sid)
 +
 +
 +@pytest.mark.parametrize("copy_is", ["written", "read", "adopted", "merged"])
@@ -4277,12 +4311,16 @@ index 0000000..b2b0531
 +# --- 5. the snapshot ----------------------------------------------------------------------------------------
 +
 +
-+@pytest.mark.parametrize("change", [
-+    lambda s: s.messages.append({"role": "user", "content": "new"}), lambda s: s.messages[0].update(content="new"),
-+    lambda s: s.safety_flags.append("new"), lambda s: s.symptoms.append(s.symptoms[0]),
-+    lambda s: s.reasoning_history.append(s.reasoning_history[0]), lambda s: setattr(s, "phase", DiagnosisPhase.CLOSURE),
-+    lambda s: setattr(s, "crisis_watch_turns_left", 9), lambda s: setattr(s, "write_id", "new")],
-+    ids=["message", "reply", "flag", "symptom", "step", "phase", "watch", "write"])
++changes = {
++    "message": lambda s: s.messages.append({"role": "user", "content": "new"}),
++    "reply": lambda s: s.messages[0].update(content="new"),
++    "flag": lambda s: s.safety_flags.append("new"), "symptom": lambda s: s.symptoms.append(s.symptoms[0]),
++    "step": lambda s: s.reasoning_history.append(s.reasoning_history[0]),
++    "phase": lambda s: setattr(s, "phase", DiagnosisPhase.CLOSURE),
++    "watch": lambda s: setattr(s, "crisis_watch_turns_left", 9), "write": lambda s: setattr(s, "write_id", "new")}
++
++
++@pytest.mark.parametrize("change", changes.values(), ids=changes)
 +async def test_mvp_128_a_snapshot_shows_every_change_and_takes_none_over(change) -> None:
 +    here, _, _, _, sid = await _workers("one")
 +    session = here._active_sessions[sid]
@@ -4291,6 +4329,20 @@ index 0000000..b2b0531
 +    assert saved == session
 +    change(session)
 +    assert saved != session and saved == before
++
++
++@pytest.mark.parametrize("change", [c for name, c in changes.items() if name != "write"],
++                         ids=[name for name in changes if name != "write"])
++async def test_mvp_128_a_copy_knows_whether_the_store_has_all_of_it(change) -> None:
++    here, _, _, _, sid = await _workers("one")
++    store, written = here._session_store, here._active_sessions[sid]
++    for session in (written, await store.get_session(sid)):
++        assert not has_unstored(session, store.settings)
++        change(session)
++        assert has_unstored(session, store.settings)
++    await store.save_session_cas_merge(written)
++    assert not has_unstored(written, store.settings)
++    assert has_unstored(SessionState(), store.settings)  # nobody has stored it yet
 diff --git a/services/diagnosis_service/tests/test_mvp_252_session_blob_encrypted.py b/services/diagnosis_service/tests/test_mvp_252_session_blob_encrypted.py
 new file mode 100644
 index 0000000..91086fc

@@ -79,10 +79,10 @@ index 8e3b23e..c556c3e 100644
      services, and may it stay for the fallback of §11.6?
  26. (D-06) Pages that wait for the database are lost at a crash, and at a normal stop or redeploy while the database is
 diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
-index 4bc7d7a..7e5c151 100644
+index 4bc7d7a..2f141d8 100644
 --- a/docs/KNOWN-LIMITATIONS.md
 +++ b/docs/KNOWN-LIMITATIONS.md
-@@ -44,24 +44,32 @@ Hofstede-dimensional adaptation (individualism, power distance,
+@@ -44,24 +44,35 @@ Hofstede-dimensional adaptation (individualism, power distance,
  uncertainty avoidance, masculinity-femininity) was specified in the
  design but not implemented. Style adaptation is currently OCEAN-only.
  
@@ -127,18 +127,21 @@ index 4bc7d7a..7e5c151 100644
 +  is, and a change reaches the token at the next login or refresh. A
 +  profile without a region (`en`) or with another language (`es-US`) gets
 +  the fallback, not the US numbers: clients always send the region.
++- The log line of a shown fallback (`crisis_resources_locale_fallback`)
++  names the locale beside the ids of the request. Whoever reads the logs can
++  so tie a country or a language to a user who was shown crisis resources.
 +
-+**Do not admit a user from outside the US before WS-15.23 is done**, also
-+not into the pilot cohort (D-31). A country is then added with
++**Do not admit a user from outside the US before WS-15.23 is done and that
++log line is corrected**, also not into the pilot cohort (D-31). A country is then added with
  clinician-verified resources before its users join. The US texts and the
  fallback still need the clinician's sign-off.
  
 diff --git a/docs/mvp/exec-state/reports/WS-11.21-report.md b/docs/mvp/exec-state/reports/WS-11.21-report.md
 new file mode 100644
-index 0000000..7c71c37
+index 0000000..6790427
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-11.21-report.md
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,169 @@
 +# WS-11.21: the token's locale reaches every crisis resource of the edge, and therapy
 +
 +D-29, supports MVP-079. Base tree `44fc95d17e6a496605ba1599fe1e338e83198cf4`; the head tree is `WS-11.21:head` in `snapshots/snapshots.log`. No git writes.
@@ -156,7 +159,7 @@ index 0000000..7c71c37
 +
 +- Code: `services/orchestrator_service/src/{api,main}.py`, `src/agents/therapy_agent.py` of that service, `src/solace_security/rate_limit.py`, `tests/contracts/orchestrator__therapy/message.json`
 +- Docs: `docs/API-HANDOFF.md` (section 5, "Crisis resources"), `docs/CLINICAL-VALIDATION.md` (locale gap, line above the texts, question 24), `docs/KNOWN-LIMITATIONS.md` 1.6
-+- New test: `services/orchestrator_service/tests/test_mvp_079_locale_edge.py` (63)
++- New test: `services/orchestrator_service/tests/test_mvp_079_locale_edge.py` (63, and 2 of fix round 1)
 +- New cases: `test_mvp_160_refused_chat_message.py` (12), `tests/solace_security/test_mvp_101_install_rate_limiting.py` (9), `tests/clinical/test_ws12_f2_clinical_record.py`
 +- `tests/deploy/test_mvp_352_deploy_runbook.py`: the two tests that hand-off 953 names, rewritten for the new 1.6
 +- Setup only: `test_mvp_016_runtime_adoption.py` (stub principal gets `locale`), `test_mvp_160_readiness.py` and `test_mvp_160_refused_chat_message.py` (two stubs take keywords)
@@ -209,6 +212,7 @@ index 0000000..7c71c37
 +
 +## Hand-offs
 +
++- **Lexicon lane (`src/solace_clinical/resources.py`): the log line of a served fallback names the country beside the ids of the request. See "Fix round 1".**
 +- Tick `handoffs.md` 104, 569, 911 (with the line of WS-08.13 on the same record) and 953 (its WS-11.21 part).
 +- WS-15.23: read `locale` from the message body. Two-way tests then ask for: the first point of the locale gap and the sentence in the therapy gap of the clinical record, and KNOWN-LIMITATIONS 1.6 with its two tests. Question 22 ends then too; no test watches it.
 +- WS-12.12, clinician: question 24. **From this task on, a person in the US whose profile says `es-US` or `en` no longer sees 988 but the generic fallback.** This follows D-29 and `resolve_locale` as decided. Clients must always send the region.
@@ -255,7 +259,58 @@ index 0000000..7c71c37
 +
 +Ruling (proposed): drop the tag and not the ids - lines beside it in the log would still join by time, and the ids are what on-call needs - nobody sees in the log which country is missing; the counter shows only that one is.
 +
-+@@REG@@
++**Regression** (load 10 to 15; the round changes one test file and this report, no code):
++
++| Suite | Result |
++|---|---|
++| `services/orchestrator_service/tests`, in 4 parts | 8016 passed, 5 failed (below) |
++| `tests/contracts` | 132 passed, 5 xfailed |
++| `tests/solace_security` | 5198 passed |
++| `tests/integration` | 431 passed |
++| test_mvp_352, test_ws12_f2 | 214 passed, 2 skipped |
++
++The 5 failures are wall clock limits under load: `large_refused_frame_is_read_quickly` (`names`, `escaped_quotes`), `a_flood_of_long_messages[many_users]`, `fails_late_leaves_the_page`, and, not seen before, `the_search_and_a_hanging_store_share_one_time_limit[batch_item_not_valid]`. Alone, 4 of the 5 pass; `fails_late_leaves_the_page` failed once more (3.0 s, limit 2.5 s) and then passed twice, as on a copy of the base.
++
++## Fix round 2
++
++**WS-11.21-R0-MINOR-1 stays open: the log line still names the locale.** Only the lexicon lane can close it, because the line is in `src/solace_clinical/resources.py`. This round makes sure that the open leak cannot be forgotten or grow. No code changed.
++
++- **KNOWN-LIMITATIONS 1.6** now names the leak, and its stop has a second condition: no user from outside the US before WS-15.23 is done **and that log line is corrected**.
++- **New test**, `test_limitations_say_whether_the_log_ties_a_locale_to_a_request` in `test_mvp_352_deploy_runbook.py`. It runs the production logging chain with a bound `request_id` and asks for the 429 body of `fr-FR`. The text of 1.6 must say what the line does. So it fails while the leak has no record, and it fails when the leak is gone and the record is still there.
++- **The edge test** (`..._into_no_log_line`, REST and WebSocket) now asks for exactly the one known line. Before, its exception would have stayed after the correction and hidden a new leak.
++- Not covered by the stop: a user in the US with the locale `es-US`. The line then names their language beside the request id, from the first day of the pilot. So the correction should land before the pilot, not only before the first user abroad.
++
++RED: the new test failed on the text of 1.6 (`1 failed, 5 passed`). GREEN: 6 passed.
++
++Proof of the hand-off, on a copy with the patch of "Fix round 1", step 1:
++
++- The new test and both edge cases fail, because the leak is gone. So does the one test of `test_solace_clinical_core.py` that step 2 names (22 others with `d29` pass).
++- With the steps below as well, the tests of the limitations and the edge log test pass (6 passed).
++
++**Hand-off to the lexicon lane: steps 1 to 4 of "Fix round 1" stay, with these changes.**
++
++- Step 3 (the extra test) is optional now: the new test keeps watching the line after the correction.
++- Step 4: the last line of the edge test becomes `assert names == []`; take the last two sentences out of its docstring.
++- Step 5, new: in KNOWN-LIMITATIONS 1.6, take out the point "The log line of a shown fallback" and the words "and that log line is corrected". The new test asks for both.
++
++These steps go in one commit with the patch. If the patch lands first, 4 tests are red and each says why.
++
++Ruling (proposed): the two tests turn red when the leak is corrected - an open privacy finding needs a record that cannot go stale - the join of the patch has two more files to edit.
++
++**Regression** (load 9 to 15)
++
++| Suite | Result |
++|---|---|
++| `services/orchestrator_service/tests`, in 4 parts | 8017 passed, 4 failed (below) |
++| `tests/contracts` | 132 passed, 5 xfailed |
++| `tests/solace_security` | 5198 passed |
++| `tests/integration` | 431 passed |
++| test_mvp_352, test_ws12_f2 | 215 passed, 2 skipped |
++
++The 4 failures depend on wall clock time. Run without the rest of the suite, all 4 pass, three times out of three:
++
++- `a_flood_of_long_messages[many_users]` and `fails_late_leaves_the_page` (2.65 s, limit 2.5 s): known from the first round, also red on the base.
++- `a_foreign_thread_in_a_batch_is_refused_while_another_lookup_hangs` (2.07 s, limit 1.5 s) and `a_large_crisis_message_that_has_to_wait_for_its_turn` (the page was ready before the 0.3 s in which the test expects it to wait): not seen before, and not run on the base.
 diff --git a/services/orchestrator_service/src/agents/therapy_agent.py b/services/orchestrator_service/src/agents/therapy_agent.py
 index 32b0402..32a61d2 100644
 --- a/services/orchestrator_service/src/agents/therapy_agent.py
@@ -747,10 +802,10 @@ index fbeb2d9..d0be49d 100644
          assert {entry["role"] for entry in example["conversation_history"]} == {"user", "assistant"}
 diff --git a/services/orchestrator_service/tests/test_mvp_079_locale_edge.py b/services/orchestrator_service/tests/test_mvp_079_locale_edge.py
 new file mode 100644
-index 0000000..998ca98
+index 0000000..78cfc85
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_079_locale_edge.py
-@@ -0,0 +1,512 @@
+@@ -0,0 +1,513 @@
 +"""D-29: the token's locale reaches run_turn, every refusal screen, the edge fallback and therapy, with no lookup.
 +
 +The 429 is in test_mvp_160_refused_chat_message.py, because the limiter needs the real application.
@@ -1165,6 +1220,7 @@ index 0000000..998ca98
 +    """The ids of the request lead to the user, so a country beside them says where the user lives.
 +
 +    The line of ``solace_clinical`` about a served fallback still does it. Its owner has the hand-off (WS-11.21).
++    When that line is corrected this test fails: from then on no line at all may have the locale.
 +    """
 +    b = FakeBuilder(exc=RuntimeError("synthetic"), page_exc=RuntimeError("synthetic"))
 +    if channel == "rest":
@@ -1179,7 +1235,7 @@ index 0000000..998ca98
 +        ws.__exit__(None, None, None)
 +    names = [line["event"] for line in lines if "fr-fr" in repr(line).lower().replace("_", "-")]
 +    assert any("request_id" in line for line in lines)
-+    assert set(names) <= {"crisis_resources_locale_fallback"}
++    assert set(names) == {"crisis_resources_locale_fallback"}
 +
 +
 +# --- every way through the edge ---------------------------------------------------------------------------------------
@@ -1498,10 +1554,35 @@ index e72bc57..d0af8af 100644
    },
    "response": {
 diff --git a/tests/deploy/test_mvp_352_deploy_runbook.py b/tests/deploy/test_mvp_352_deploy_runbook.py
-index 8b39969..dd661da 100644
+index 8b39969..482e1fd 100644
 --- a/tests/deploy/test_mvp_352_deploy_runbook.py
 +++ b/tests/deploy/test_mvp_352_deploy_runbook.py
-@@ -456,24 +456,27 @@ def test_limitations_say_which_crisis_resources_every_user_is_shown():
+@@ -1,6 +1,7 @@
+ """MVP-352 (+ D-07, D-17): the deploy runbook ships a git-archive of the checkpoint tree, never a token in a
+ clone URL, and supplies secrets only through the SOPS render with an off-host age key that is destroyed after use."""
+ import ast
++import json
+ import os
+ import re
+ import select
+@@ -11,6 +12,7 @@ import time
+ import zipfile
+ 
+ import pytest
++import structlog
+ import yaml
+ 
+ from deploy.env.registry import (
+@@ -21,6 +23,8 @@ from deploy.env.registry import (
+ )
+ from deploy.env.scan_env_file import main as scan
+ from scripts.db.gen_certs import main as gen_certs
++from solace_infrastructure.runtime import logging as runtime_logging
++from solace_infrastructure.runtime.spec import ServiceRuntimeSpec
+ from solace_security.rate_limit import _over_limit_body
+ from tests.deploy.conftest import REPO, _scrubbed_env
+ 
+@@ -456,24 +460,51 @@ def test_limitations_say_which_crisis_resources_every_user_is_shown():
      assert supported_locales() == {"en-US"} and "en-US" in text
      assert "Find A Helpline" in text and "local emergency number" in text and "D-31" in text
      assert CRISIS_RESOURCES_FALLBACK._name in text and "clinician" in text
@@ -1543,6 +1624,30 @@ index 8b39969..dd661da 100644
 +            isinstance(node, ast.Attribute) and node.attr in ("locale", "loc") and isinstance(node.ctx, ast.Load)
 +            for file in files for node in ast.walk(ast.parse(file.read_text(encoding="utf-8"))))
 +    assert readers == {"orchestrator_service": True, "safety_service": False, "therapy_service": False}
++
++
++def test_limitations_say_whether_the_log_ties_a_locale_to_a_request(capsys, monkeypatch):
++    """The logging chain of a service adds the ids of the request, and they lead to the user (WS-11.21).
++
++    When this fails because no line has the locale any more, take the point about the log out of 1.6,
++    and the condition out of its last paragraph.
++    """
++    monkeypatch.setattr(runtime_logging, "_route_stdlib_logging", lambda *_: None)
++    monkeypatch.setattr(runtime_logging, "_capture_warnings", lambda: None)
++    before = structlog.get_config()
++    try:
++        runtime_logging.configure_service_logging(
++            ServiceRuntimeSpec(service_name="orchestrator-service", environment="production"))
++        with structlog.contextvars.bound_contextvars(request_id="0b7e2a10-0000-4000-8000-00000000000a"):
++            _over_limit_body("/api/v1/orchestrator/chat", "fr-FR")
++    finally:
++        structlog.configure(**before)
++    (line,) = (json.loads(row) for row in capsys.readouterr().out.splitlines() if "locale_fallback" in row)
++    assert line["request_id"] and line["reason"] == "unsupported_locale"
++    tied = "fr-fr" in repr(line).lower().replace("_", "-")
++    text = _limitation("(D-29)")
++    assert ("names the locale beside the ids of the request" in text) is tied
++    assert ("before WS-15.23 is done and that log line is corrected" in text) is tied
  
  
  def test_registry_example_points_at_the_tmpfs():

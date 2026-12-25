@@ -11,6 +11,16 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-25 (04:08 UTC): W2 and W3 step-2 joins ready; WS-12.3 last recall round running; ten tasks held since 00:10
+- At 04:08 UTC (tracker): 230 of 334 done (W0 65, W1 69 of 70 with WS-12.3 open, W2 55 of 77, W3 41 of 64); 33 held in review; 13 in progress; 58 not started. 148 files in `exec-state/pending/`.
+- Held since 00:10 (ledger): W2 WS-11.10, WS-11.14 with WS-11.F2, WS-15.11, WS-11.13; W3 WS-14.F4, WS-11.18, WS-11.20 with WS-05.16a, WS-05.15, WS-05.16, WS-15.15 with WS-15.23. WS-15.14 is reviewed clean; its hold check runs.
+- Known red, proposed in the ledger at 04:04 (not yet a ruling): `tests/deploy/test_mvp_352_deploy_runbook.py::test_no_reply_passes_a_users_locale_yet`, from WS-15.23 until WS-11.21.
+- WS-11.F3 (controller, 01:15): a provider's answer with risk LOW and only known categories stays LOW.
+- WS-12.3: the executing reviewer compared 433,350 texts and found nothing lower than landed; the test reviewer's three points go into the last round, `lexrev` (run `wf_a9645806-82d`), which closes 15 + 3 points.
+- Joined, not landed: `w2s2` (W2 step 2) and `w3s3` (W3 step 2, replaces `w3s2`).
+- Owner: weekly usage is no longer a limit; keep other tasks going when something needs the owner. Commits pushed hourly up to `6aae867` (03:12 UTC); the next save is at 04:13 UTC.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-25 (00:10 UTC): W3 landing step 1 pushed (756e308); W2 step 2 tree in progress; WS-15.9 redesigned
 - At 00:09 UTC (tracker): 230 of 334 tasks done (W0 65, W1 69 of 70 with WS-12.3 open, W2 55 of 77, W3 41 of 64); 23 held in review; 13 in progress; 68 not started. 138 files in `exec-state/pending/`.
 - Pushed: `756e308` (22:05 UTC, W3 landing step 1: 43 reviewed W3 tasks), `fc0de7c` (23:08 UTC) and `cb2d0ba` (00:09 UTC, the save).

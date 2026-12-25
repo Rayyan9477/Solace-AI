@@ -1,0 +1,512 @@
+diff --git a/infrastructure/api_gateway/rate_limiting.py b/infrastructure/api_gateway/rate_limiting.py
+index 0701332..7dbbcb1 100644
+--- a/infrastructure/api_gateway/rate_limiting.py
++++ b/infrastructure/api_gateway/rate_limiting.py
+@@ -5,9 +5,10 @@ Implements rate limiting policies with Redis-backed storage and sliding window a
+ from __future__ import annotations
+ from collections import OrderedDict
+ from dataclasses import dataclass, field
+-from datetime import datetime, timezone
++from datetime import datetime, timedelta, timezone
+ from enum import Enum
+ from typing import Any
++import math
+ import time
+ import hashlib
+ import structlog
+@@ -97,7 +98,7 @@ class RateLimitResult:
+     policy_name: str | None = None
+ 
+     def to_headers(self) -> dict[str, str]:
+-        headers = {"X-RateLimit-Limit": str(self.limit), "X-RateLimit-Remaining": str(max(0, self.remaining)), "X-RateLimit-Reset": str(int(self.reset_at.timestamp()))}
++        headers = {"X-RateLimit-Limit": str(self.limit), "X-RateLimit-Remaining": str(max(0, self.remaining)), "X-RateLimit-Reset": str(math.ceil(self.reset_at.timestamp()))}
+         if self.retry_after is not None:
+             headers["Retry-After"] = str(self.retry_after)
+         return headers
+@@ -235,8 +236,9 @@ class RedisRateLimitStore:
+         ttl = await self._redis.ttl(key)
+         allowed = count <= policy.limit
+         remaining = max(0, policy.limit - count)
+-        reset_at = datetime.now(timezone.utc)
+-        retry_after = None if allowed else max(1, ttl)
++        wait = max(1, ttl)  # the window can end between the two calls
++        reset_at = datetime.now(timezone.utc) + timedelta(seconds=wait)
++        retry_after = None if allowed else wait
+         return RateLimitResult(
+             allowed=allowed, remaining=remaining, limit=policy.limit,
+             reset_at=reset_at, retry_after=retry_after, policy_name=policy.name,
+diff --git a/infrastructure/api_gateway/tests/test_api_gateway.py b/infrastructure/api_gateway/tests/test_api_gateway.py
+index 245d2b4..bf77d69 100644
+--- a/infrastructure/api_gateway/tests/test_api_gateway.py
++++ b/infrastructure/api_gateway/tests/test_api_gateway.py
+@@ -322,6 +322,44 @@ class TestRateLimiting:
+         # a different identifier has its own bucket
+         assert (await b.check_request_async("s", None, "user2")).allowed is True
+ 
++    @pytest.mark.asyncio
++    async def test_redis_backed_answers_name_the_end_of_the_window(self):
++        """WS-05.F4: X-RateLimit-Reset of every answer is the end of the window, not the time of the answer, so a
++        client that waits for it does not come back too early."""
++
++        class _Redis:
++            count, left = 0, 60
++
++            async def eval(self, *_):
++                self.count += 1
++                return self.count
++
++            async def ttl(self, _key):
++                return self.left
++
++        async def ask():
++            before = time.time()
++            answer = await limiter.check_request_async("s", None, "user1")
++            return before, answer, int(answer.to_headers()["X-RateLimit-Reset"]), time.time()
++
++        redis = _Redis()
++        limiter = RateLimiter(redis_client=redis)
++        limiter.add_policy(RateLimitPolicy(name="svc", limit=2, window=RateLimitWindow.MINUTE, service_name="s"))
++        for left, allowed in ((60, True), (13, True), (12, False)):
++            redis.left = left
++            before, answer, reset, after = await ask()
++            assert answer.allowed is allowed
++            assert before + left <= reset <= after + left + 1
++        for gone in (0, -2):            # the window ended between the two calls: the next request opens a new one
++            redis.left = gone
++            before, answer, reset, after = await ask()
++            assert before <= reset <= after + 2
++
++    def test_the_reset_header_is_never_before_the_end_of_the_window(self):
++        reset_at = datetime.fromtimestamp(1_700_000_000.4, tz=timezone.utc)
++        result = RateLimitResult(allowed=True, remaining=1, limit=2, reset_at=reset_at)
++        assert result.to_headers()["X-RateLimit-Reset"] == "1700000001"
++
+ 
+ class TestJWTAuth:
+     def test_jwt_config_defaults(self):
+diff --git a/tests/solace_testing/test_mvp_039_e2e_helpers.py b/tests/solace_testing/test_mvp_039_e2e_helpers.py
+index aa69957..1fc9186 100644
+--- a/tests/solace_testing/test_mvp_039_e2e_helpers.py
++++ b/tests/solace_testing/test_mvp_039_e2e_helpers.py
+@@ -1068,6 +1068,47 @@ def test_mvp_039_the_crisis_pseudonym_is_computed_in_the_container(monkeypatch):
+     assert args[-1] == OTHER_ID
+ 
+ 
++# --------------------------------------------------------------------- the stored name of a chat thread (WS-05.F4)
++
++THREADS = [str(UUID(int=1)), "a thread: \u00e9 '\""]
++
++
++def test_mvp_039_checkpoint_keys_are_those_of_the_service(monkeypatch, tmp_path):
++    """The script of the helper runs here as it does in the container; only the keys and the salt of the run are made up."""
++    from services.orchestrator_service.src.langgraph.checkpointer import checkpoint_key
++    from solace_security.phi_codec import PHICodec
++    keys = {"ENCRYPTION_MASTER_KEY": (b"k" * 32).hex(), "ENCRYPTION_SEARCH_HASH_SALT": "s" * 32}
++    ran = []
++
++    def in_the_container(config, args, *, check=True, timeout=0.0, input=None):
++        ran.append(list(args))
++        assert args[:5] == ["exec", "-T", "orchestrator-service", "/app/docker/entrypoint.sh", "python"]
++        env = {**{name: value for name, value in os.environ.items() if not name.startswith("ENCRYPTION_")}, **keys,
++               "ENCRYPTION_KEY_ID": "t1", "PYTHONPATH": os.pathsep.join([str(REPO), str(REPO / "src")])}
++        return subprocess.run([sys.executable, *args[5:]], capture_output=True, text=True, env=env, cwd=tmp_path,  # noqa: S603
++                              check=True)
++
++    monkeypatch.setattr(e2e, "_compose", in_the_container)
++    made = e2e.checkpoint_keys(STACK, UUID(OTHER_ID), THREADS)
++    codec = PHICodec(active_key_id="t1", keys={"t1": b"k" * 32}, search_salt=b"s" * 32, allow_plaintext=False)
++    assert made == [checkpoint_key(codec, OTHER_ID, thread_id) for thread_id in THREADS]
++    assert len(ran) == 1 and not any(secret in str(ran) for secret in keys.values())
++
++
++_A, _B, _C = "a" * 64, "b" * 64, "c" * 64
++
++
++@pytest.mark.parametrize("printed", [
++    f'["{_A}:{_B}"]', f'["{_A}:{_B}", "{THREADS[0]}"]', f'["{_A}:{_B}", "{_C}:{_B}"]', f'["{_A}:{_B}", "{_A}:{_B}"]',
++    f'["{_A}:{_B}", "{_A[:63]}:{_C}"]', f'["{_A}:{_B}", null]', "7", "", "no list"],
++    ids=["one short", "a raw id", "two users", "one key twice", "cut", "null", "a number", "nothing", "a log line"])
++def test_mvp_039_what_is_no_key_for_each_thread_is_an_error(monkeypatch, printed):
++    """Something else than the stored name finds no row, which would read as an erasure."""
++    _runs(monkeypatch, (0, f"a log line\n{printed}\n", ""))
++    with pytest.raises(e2e.ComposeError, match="orchestrator-service gave no checkpoint key"):
++        e2e.checkpoint_keys(STACK, UUID(OTHER_ID), THREADS)
++
++
+ SEED_CRISIS = "a crisis message"
+ 
+ 
+@@ -1249,51 +1290,22 @@ async def test_mvp_039_google_sign_in_goes_as_a_browser_does(monkeypatch):
+     assert [call["url"] for call in stack.ran] == ["http://127.0.0.1:8090/authorize?state=st-1&scope=openid"]
+ 
+ 
+-def _left(count: int, *, status: int = 302, wait: int = 20) -> httpx.Response:
+-    """An answer of /start with ``count`` requests left in the minute of the ``auth-oauth`` limit. As the product does it,
+-    the reset time is that of the answer itself, so it says nothing."""
+-    headers = {"x-ratelimit-remaining": str(count), "x-ratelimit-reset": str(int(time.time()))}
+-    if status == 429:
+-        headers["retry-after"] = str(wait)
+-    return httpx.Response(status, headers={**headers, "location": "http://stub-oidc:8090/authorize?state=st-1",
+-                                           "set-cookie": "solace_oauth_state=browser-1"})
+-
+-
+-@pytest.mark.parametrize("starts,room,waits", [
+-    ([_left(29)], 4, []), ([_left(4)], 4, []), ([_left(3), _left(29)], 4, [15.0]), ([_left(13), _left(29)], 14, [15.0]),
+-    ([_left(0, status=429, wait=7), _left(29)], 4, [7.0]), ([_left(0, status=429, wait=500), _left(29)], 4, [60.0]),
+-    ([_left(3)] * 9, 4, [15.0] * 5)], ids=["enough", "just enough", "one short", "a long test", "limited", "limited for long",
+-                                           "never enough"])
+-async def test_mvp_039_a_google_sign_in_begins_when_the_limit_has_room_for_all_of_it(monkeypatch, starts, room, waits):
+-    """A code that waits behind the limit would run out. After the last try it goes on with what is left."""
+-    stack, slept = _GoogleStack(monkeypatch), []
+-
+-    async def start(method, path, **request):
+-        return starts[len(slept)]
+-
+-    async def sleep(seconds):
+-        slept.append(seconds)
+-
+-    stack.edge = start
+-    monkeypatch.setattr(e2e.asyncio, "sleep", sleep)
+-    back = await e2e.google_return(stack, redirect_uri=APP_URL, room=room)
+-    assert (back.state, back.code, back.cookie) == ("st-1", "g-code", "browser-1")
+-    assert slept == waits and len(stack.ran) == 1       # stub-oidc makes its code after the wait
+-
+-
+-async def test_mvp_039_a_google_sign_in_that_stays_limited_is_an_error(monkeypatch):
+-    stack = _GoogleStack(monkeypatch)
++async def test_mvp_039_a_google_sign_in_that_is_limited_is_an_error_at_once(monkeypatch):
++    """The overlay raises the limit of the Google routes (WS-05.F4), so the harness hides no 429 behind a wait."""
++    stack, asked = _GoogleStack(monkeypatch), []
+ 
+     async def limited(method, path, **request):
+-        return _left(0, status=429)
++        asked.append(path)
++        return httpx.Response(429, headers={"retry-after": "7", "x-ratelimit-remaining": "0"})
+ 
+     async def sleep(seconds):
+-        pass
++        raise AssertionError(f"the harness waits {seconds} s")
+ 
+     stack.edge = limited
+     monkeypatch.setattr(e2e.asyncio, "sleep", sleep)
+     with pytest.raises(AssertionError, match="google start: HTTP 429"):
+         await e2e.google_return(stack, redirect_uri=APP_URL)
++    assert len(asked) == 1
+ 
+ 
+ @pytest.mark.parametrize("location", [
+diff --git a/tests/solace_testing/test_mvp_039_overlay_w1_env.py b/tests/solace_testing/test_mvp_039_overlay_w1_env.py
+index 5bfabea..83e18de 100644
+--- a/tests/solace_testing/test_mvp_039_overlay_w1_env.py
++++ b/tests/solace_testing/test_mvp_039_overlay_w1_env.py
+@@ -27,7 +27,7 @@ DEV_ONLY_LLM_KEYS = ("BEDROCK_ENDPOINT_URL", "LLM_PORTKEY_API_KEY", "LLM_PORTKEY
+ NO_LLM_KEYS = ("LLM_PORTKEY_API_KEY", "LLM_PORTKEY_GATEWAY_URL", "LLM_ANTHROPIC_API_KEY",
+                "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE",
+                "AWS_BEARER_TOKEN_BEDROCK")
+-AUTH_ROUTES = ("auth-login", "auth-register", "auth-refresh", "auth-verify")
++AUTH_ROUTES = ("auth-login", "auth-register", "auth-refresh", "auth-verify", "auth-oauth")
+ STACKS = (("dev", "development"), ("strict", "staging"), ("strict", "production"))
+ 
+ 
+diff --git a/tests/solace_testing/test_mvp_039_w1_fault_suite.py b/tests/solace_testing/test_mvp_039_w1_fault_suite.py
+index e4c2759..6aad17e 100644
+--- a/tests/solace_testing/test_mvp_039_w1_fault_suite.py
++++ b/tests/solace_testing/test_mvp_039_w1_fault_suite.py
+@@ -7,7 +7,7 @@ from types import SimpleNamespace
+ 
+ import pytest
+ 
+-from solace_testing.e2e_manifest import HopFailure
++from solace_testing.e2e_manifest import DEFAULT_MANIFEST_DIR, MANIFEST_NAME, HopFailure, load_manifest
+ from tests.e2e import test_w1_crisis_faults as suite
+ 
+ LLM_CASES = {"error": (suite.test_llm_failure_still_gives_resources_and_a_page, "error"),
+@@ -99,3 +99,9 @@ async def test_the_agent_outage_is_judged_on_a_turn_that_reaches_the_agents(degr
+     stack = _stack(degraded=degraded, agents=agents)
+     assert await _failed_hop((suite.test_agents_down_are_reported_on_a_normal_turn,), stack) == hop
+     assert stack.sent_with == ("ok", set(suite.AGENTS))
++
++
++def test_no_entry_excuses_a_fault_case():
++    """WS-05.F4: the codes of the agents came with WS-11.13, the last thing that this suite waited for."""
++    entries, _ = load_manifest(DEFAULT_MANIFEST_DIR / MANIFEST_NAME)
++    assert [entry.test_id for entry in entries if "test_w1_" in entry.test_id] == []
+diff --git a/tests/solace_testing/test_mvp_039_w2_chat_suite.py b/tests/solace_testing/test_mvp_039_w2_chat_suite.py
+index 66bbdcd..58808fc 100644
+--- a/tests/solace_testing/test_mvp_039_w2_chat_suite.py
++++ b/tests/solace_testing/test_mvp_039_w2_chat_suite.py
+@@ -46,6 +46,10 @@ class _Llm:
+         return list(self.log)
+ 
+ 
++def _key(user_id, thread_id):
++    return f"key of {user_id} and {thread_id}"
++
++
+ class _World:
+     not_live = frozenset()
+ 
+@@ -132,6 +136,11 @@ class _World:
+ 
+     def sql(self, query, *params):
+         assert params[1] == suite.MARKER
++        if "checkpoint_blobs" in query:         # stored under the key of user and thread, never under the thread's id
++            stored = [thread_id if self.defect == "checkpoints_by_thread_id" else _key(owner, thread_id)
++                      for thread_id, owner in self.owners.items()]
++            if params[0] not in stored:
++                return []
+         source = next(name for name in ("checkpoint_blobs", "memory_records", "treatment_plans") if name in query)
+         store = {"checkpoint_blobs": "checkpoints", "memory_records": "memory", "treatment_plans": "therapy"}[source]
+         if self.defect == f"{store}_empty":
+@@ -213,6 +222,8 @@ def _on_the_world(monkeypatch):
+     async def sleep(seconds):
+         clock[0] += seconds
+ 
++    monkeypatch.setattr(suite, "checkpoint_keys", lambda _, user_id, threads: [_key(user_id, one) for one in threads],
++                        raising=False)
+     monkeypatch.setattr(suite, "WsClient", _Ws)
+     monkeypatch.setattr(suite, "make_user", user)
+     monkeypatch.setattr(suite, "_user_with_clinician", with_clinician)
+@@ -306,6 +317,7 @@ DEFECTS = [
+     *((f"{store}_{defect}", "ciphertext_at_rest", "dev strict", [case])
+       for store, case in (("checkpoints", CHECKPOINTS), ("memory", MEMORY), ("therapy", THERAPY))
+       for defect in ("empty", "leaks", "clear")),
++    ("checkpoints_by_thread_id", "ciphertext_at_rest", "dev strict", [CHECKPOINTS]),
+ ]
+ 
+ 
+@@ -330,9 +342,6 @@ async def test_a_failed_restart_still_restores_the_stack(monkeypatch):
+ # ------------------------------------------------------------------------------------------ the manifest entries
+ 
+ 
+-MISSING_YET = {REST: ("no_agents", "memory_empty"), WS: ("no_agents", "memory_empty")}
+-
+-
+ def _entry(case):
+     test, *args = case
+     entries, _ = load_manifest(DEFAULT_MANIFEST_DIR / MANIFEST_NAME)
+@@ -340,19 +349,10 @@ def _entry(case):
+     return next((entry for entry in entries if entry.matches(test_id)), None)
+ 
+ 
+-@pytest.mark.parametrize("profile", ["dev", "strict"])
+ @pytest.mark.parametrize("case", BOTH + DEV_ONLY)
+-async def test_an_entry_expects_what_is_not_built_yet_and_hides_no_other_defect(case, profile):
+-    entry, expected = _entry(case), MISSING_YET.get(case, ())
+-    assert (entry is not None) == bool(expected)
+-    if entry is None:
+-        return
+-    assert (entry.target_wave, entry.profiles) == (2, ("dev", "strict")) and "WS-1" in entry.reason
+-    for defect in sorted({defect for defect, _, profiles, cases in DEFECTS if case in cases and profile in profiles}):
+-        failure = await _failure(case, _World(profile, defect))
+-        cause = f"{type(failure.__cause__).__name__}: {failure.__cause__}"
+-        hidden = failure.hop == entry.expected_failing_hop and entry.cause_matches(cause)
+-        assert hidden == (defect in expected), defect
++def test_no_entry_excuses_the_chat_journey(case):
++    """Every task that an entry waited for is in (WS-05.F4), so a case that fails is a finding for the owner of the cause."""
++    assert _entry(case) is None
+ 
+ 
+ # ------------------------------------------------------------------- what the suite assumes about the services
+diff --git a/tests/solace_testing/test_mvp_039_w3_privacy_suite.py b/tests/solace_testing/test_mvp_039_w3_privacy_suite.py
+index 37b5311..3f05787 100644
+--- a/tests/solace_testing/test_mvp_039_w3_privacy_suite.py
++++ b/tests/solace_testing/test_mvp_039_w3_privacy_suite.py
+@@ -8,6 +8,7 @@ from __future__ import annotations
+ import ast
+ import asyncio
+ import base64
++import hashlib
+ import json as _json
+ import re
+ from collections import Counter
+@@ -31,7 +32,8 @@ NOT_THE_ERASURE = "event_type NOT IN ('user.deleted', 'user.erasure.completed')"
+ NO_TYPE_COUNTS = f"(event_type IS NULL OR {NOT_THE_ERASURE})"        # NULL NOT IN (...) is NULL, so the row would not count
+ # table: (the service that erases it, what its rows are found by)
+ STORES = {
+-    "orchestrator_threads": ("orchestrator-service", "user thread"), "checkpoints": ("orchestrator-service", "thread"),
++    "orchestrator_threads": ("orchestrator-service", "user thread"), "checkpoints": ("orchestrator-service", "key"),
++    "checkpoint_blobs": ("orchestrator-service", "key"), "checkpoint_writes": ("orchestrator-service", "key"),
+     "memory_records": ("memory-service", "user memory"),
+     "treatment_plans": ("therapy-service", "user therapy"), "diagnosis_sessions": ("diagnosis-service", "user diagnosis"),
+     "personality_profiles": ("personality-service", "user"), "notifications": ("notification-service", "user"),
+@@ -40,13 +42,14 @@ STORES = {
+ }
+ KEYS = {"solace:memory:session:": ("memory-service", "memory"), "solace:therapy:session:": ("therapy-service", "therapy"),
+         "solace:diagnosis:user:": ("diagnosis-service", "user")}
++CHECKPOINTS = ("checkpoints", "checkpoint_blobs", "checkpoint_writes")
+ FOREVER = -1
+ # The keys that may stay, and the seconds each may still live: the name in the defects -> (prefix, seconds).
+ SESSION_KEYS = {"ended": ("ended_sessions:", 960), "index": ("user_sessions:", 4560), "block": ("token_blacklist:sid:", 960)}
+ TOO_LONG = {"for_ever": lambda _: FOREVER, "for_a_day": lambda _: 86400, "a_minute_longer": lambda longest: longest + 60}
+-BYTES = {"event_dead_letter": ["raw_payload"], "checkpoints": ["blob"]}
++BYTES = {"event_dead_letter": ["raw_payload"], "checkpoint_blobs": ["blob"], "checkpoint_writes": ["blob"]}
+ WRITERS_OF_EVENTS = sorted({*suite.ERASING_SERVICES, "user-service"})        # each erases its own rows in the event tables
+-NOT_ERASING_YET = ("orchestrator-service", "therapy-service", "diagnosis-service")
++NOT_ERASING_YET = ("therapy-service", "diagnosis-service")
+ 
+ 
+ def _token(user_id, session_id) -> str:
+@@ -54,6 +57,15 @@ def _token(user_id, session_id) -> str:
+     return f"h.{base64.urlsafe_b64encode(claims).decode().rstrip('=')}.s"
+ 
+ 
++def _hash(value) -> str:
++    return hashlib.sha256(f"salt {value}".encode()).hexdigest()
++
++
++def _key(user_id, thread_id) -> str:
++    """The name under which the thread of the user is stored (WS-10.F1); neither id can be read in it."""
++    return f"{_hash(user_id)}:{_hash(thread_id)}"
++
++
+ class _World:
+     """One stack. ``call``, ``edge``, ``sql``, ``logs`` and ``fault`` are those of Stack; the rest stands in for helpers."""
+ 
+@@ -123,8 +135,11 @@ class _World:
+     async def seed(self, _stack, user, *, crisis_text):
+         assert crisis_text == suite.CRISIS
+         seed = {"user": str(user.id), "thread": f"th-{uuid4()}", **{what: str(uuid4()) for what in ("memory", "therapy", "diagnosis")}}
++        seed["key"] = seed["thread"] if self.defect == "checkpoints_by_thread_id" else _key(user.id, seed["thread"])
++        if self.defect == "left_checkpoint_of_an_unknown_thread":
++            self._put("checkpoints", _key(user.id, "nobody knows it"), survives=True)
+         for table, (_, ids) in STORES.items():
+-            if self.defect != f"unseeded_{table}":
++            if self.defect != f"unseeded_{table}" and table != "checkpoint_writes":     # only a failed turn writes there
+                 self._put(table, *(seed[what] for what in ids.split()))
+         for service in WRITERS_OF_EVENTS:
+             self._put("event_outbox", seed["user"], source=service, event_type="session.started")
+@@ -144,6 +159,10 @@ class _World:
+         return {"thread_id": seed["thread"], "alert_id": alert_id, "refused": [],
+                 "sessions": {"chat": str(uuid4()), "memory": seed["memory"], "therapy": seed["therapy"], "diagnosis": seed["diagnosis"]}}
+ 
++    @staticmethod
++    def checkpoint_keys(_stack, user_id, thread_ids):
++        return [_key(user_id, thread_id) for thread_id in thread_ids]
++
+     @staticmethod
+     def pseudonym(_stack, user_id):
+         return UUID(int=user_id.int ^ 1)
+@@ -151,6 +170,10 @@ class _World:
+     def _erase(self, service, user_id):
+         seed = self.seeds.get(user_id, {})
+         ids = {str(user_id), *seed.values(), *self.requests.get(user_id, {}).get("late", ())}
++
++        def is_theirs(row):
++            return ids & set(row["text"].split()) or (row["text"].startswith(_hash(user_id)) and not row.get("survives"))
++
+         for table, (owner, _) in STORES.items():
+             if owner != service:
+                 continue
+@@ -162,7 +185,7 @@ class _World:
+                         if self.defect == "episode_replaced" and "alert_id" in row:
+                             row["alert_id"] = str(uuid4())
+             elif self.defect != f"left_{table}":
+-                self.tables[table] = [row for row in self.tables.get(table, ()) if not ids & set(row["text"].split())]
++                self.tables[table] = [row for row in self.tables.get(table, ()) if not is_theirs(row)]
+         for table in suite.EVENT_TABLES:
+             self.tables[table] = [row for row in self.tables.get(table, ()) if not self._erases_event(table, row, service, ids)]
+         for key in [key for key in self.keys if any(key == p + i for p, (o, _) in KEYS.items() if o == service for i in ids)]:
+@@ -307,9 +330,12 @@ class _World:
+         if statements == suite._LATE_ROWS:
+             user_id, late = UUID(params[0]), params[1]
+             self.requests[user_id]["late"].append(late)
+-            for table in ("orchestrator_threads", "memory_records"):
++            for table in ("orchestrator_threads", "memory_records", *CHECKPOINTS):
+                 if self.defect != f"late_{table}_gone":
+-                    self._put(table, str(user_id), late)
++                    self._put(table, *((params[-1],) if table in CHECKPOINTS else (str(user_id), late)))
++        elif statements == getattr(suite, "_FAILED_TURN", None):
++            if self.defect != "no_write_of_a_failed_turn" and any(row["text"] == params[0] for row in self.tables["checkpoints"]):
++                self._put("checkpoint_writes", params[0])
+         elif statements == suite._AN_HOUR_AGO:
+             next(request for request in self.requests.values() if str(request["id"]) == params[0])["due"] = True
+         else:
+@@ -435,7 +461,11 @@ class _World:
+             self._audited(user, "phi_read", action="GET care-team", actor="service")       # the pager asks who is on the team
+         if self.defect == "user_mail_has_text":
+             self._mail(user.email, text)
+-        return {"thread_id": thread_id or f"th-{uuid4()}", "session_id": str(uuid4()), "turn_id": turn_id,
++        thread_id = thread_id or f"th-{uuid4()}"
++        for table in ("checkpoints", "checkpoint_blobs"):
++            if self.defect != f"unseeded_{table}":
++                self._put(table, _key(user.id, thread_id))
++        return {"thread_id": thread_id, "session_id": str(uuid4()), "turn_id": turn_id,
+                 "crisis": {"level": "HIGH"} if crisis else None}
+ 
+     def _events_with(self, needle):
+@@ -480,6 +510,7 @@ def world(monkeypatch):
+                                            create_task=asyncio.create_task),
+                 "httpx": SimpleNamespace(Client=lambda **_: _Mailpit(it))}.items():
+             monkeypatch.setattr(suite, name, stand_in)
++        monkeypatch.setattr(suite, "checkpoint_keys", it.checkpoint_keys, raising=False)
+         return it
+     return put
+ 
+@@ -542,13 +573,15 @@ DEFECTS = [
+         *(f"left_{table}" for table in STORES if table not in (*suite.CRISIS_TABLES, "user_preferences")),
+         *(f"left_event_outbox of {service}" for service in WRITERS_OF_EVENTS),
+         *(f"left_event_dead_letter of {service}" for service in WRITERS_OF_EVENTS if service not in NOT_ERASING_YET),
+-        "left_dead_letter_without_type", "left_dead_letter_bytes", "session_stays", "copy_of_the_session",
++        "left_checkpoint_of_an_unknown_thread", "left_dead_letter_without_type", "left_dead_letter_bytes", "session_stays", "copy_of_the_session",
+         "left_user_preferences", "left_key", *(f"{name}_{life}" for name in SESSION_KEYS for life in TOO_LONG),
+         *(f"silent_{service}" for service in ("memory-service", "personality-service", "orchestrator-service",
+                                               "therapy-service", "diagnosis-service")))),
+     *((ERASURE, defect, "erasure_reported") for defect in ("six_services", "erased_not_reported", "never_completed", "no_stores")),
+     *((ERASURE, defect, "look_before") for defect in ("avatar_url_not_saved", "bio_not_saved", "no_session_record",
+-                                                         "a_column_of_tomorrow_is_empty")),
++                                                         "a_column_of_tomorrow_is_empty", "unseeded_checkpoints",
++                                                         "unseeded_checkpoint_blobs", "no_write_of_a_failed_turn",
++                                                         "checkpoints_by_thread_id")),
+     *((ERASURE, defect, "account_anonymised") for defect in (
+         "email_hash_stays", "no_password_stays", "deleted_at_stays", "email_stays", "display_name_stays", "name_sealed_again",
+         "bio_sealed_again",
+@@ -557,7 +590,7 @@ DEFECTS = [
+     *((ERASURE, defect, "crisis_pseudonymised") for defect in (
+         "crisis_alerts_raw", "escalations_raw", "crisis_alerts_deleted", "escalations_deleted", "wrong_pseudonym", "episode_replaced")),
+     *((ERASURE, defect, "stores_seeded") for defect in (
+-        *(f"unseeded_{table}" for table in ("orchestrator_threads", "checkpoints", "memory_records", "treatment_plans",
++        *(f"unseeded_{table}" for table in ("orchestrator_threads", "memory_records", "treatment_plans",
+                                             "diagnosis_sessions", "personality_profiles", "notifications", "user_preferences")),
+         "unseeded_key")),
+     *((RETRY, defect, "erasure_waits") for defect in ("does_not_wait", "unseeded_memory_records")),
+@@ -565,11 +598,14 @@ DEFECTS = [
+         "no_retry", "says_so_only", "erased_not_reported", "left_memory_records", "silent_safety-service",
+         "silent_orchestrator-service", "silent_therapy-service", "silent_diagnosis-service")),
+     (REPEAT, "running_turn_500", "delete_account"),
++    *((REPEAT, defect, "first_turn") for defect in ("unseeded_checkpoints", "unseeded_checkpoint_blobs")),
+     *((REPEAT, defect, "late_rows") for defect in (
+-        "slow_first_erasure", "silent_memory-service", "late_memory_records_gone", "late_orchestrator_threads_gone")),
++        "slow_first_erasure", "silent_memory-service", "silent_orchestrator-service", "slow_first_orchestrator-service",
++        "late_memory_records_gone", "late_orchestrator_threads_gone", "late_checkpoints_gone", "late_checkpoint_blobs_gone",
++        "late_checkpoint_writes_gone")),
+     *((REPEAT, defect, "erasure_repeat") for defect in (
+-        "no_repeat", "repeats_twice", "left_orchestrator_threads", "left_memory_records", "silent_orchestrator-service",
+-        "slow_first_orchestrator-service")),
++        "no_repeat", "repeats_twice", "left_orchestrator_threads", "left_memory_records", "left_checkpoints",
++        "left_checkpoint_blobs", "left_checkpoint_writes")),
+     *((case, defect, hop) for case in ISOLATION for defect, hop in (
+         ("stranger_500", "isolation_http"), ("refusal_names_owner", "isolation_http"), ("no_rls", "isolation_rls"),
+         ("nobody_sees_a_row", "isolation_rls"), ("refuses_everybody", "owner_reads"))),
+@@ -601,7 +637,7 @@ async def test_a_defect_fails_at_its_hop_and_nothing_private_is_shown(world, cas
+     private = [suite.CRISIS, "Marigold", "Wexford"]
+     for person in it.people.values():
+         private += [person.email, person.password if person.password != "pw" else person.access_token, person.access_token]
+-    private += [str(user_id) for user_id in it.requests]
++    private += [str(user_id) for user_id in it.requests] + [_hash(user_id) for user_id in it.requests]
+     assert not [text for text in private if text in str(failure)]
+     assert not any(row.get("changed") for row in it.audit), "the audit row was not put back"
+     assert it.rule == (defect != "no_rule"), "the suite changed the rule of the audit trail"
+@@ -634,10 +670,9 @@ async def test_the_first_look_waits_no_longer_than_120_seconds(world):
+ _DIAGNOSIS, _UNASSIGNED = ISOLATION[3:]
+ # What W3 has not built yet, as a defect of the world. Every other defect of the test must stay visible.
+ MISSING_YET = {
+-    ERASURE: ("silent_orchestrator-service", "silent_therapy-service", "silent_diagnosis-service", "left_orchestrator_threads",
+-              "left_checkpoints", "left_treatment_plans", "left_diagnosis_sessions",
++    ERASURE: ("silent_therapy-service", "silent_diagnosis-service", "left_treatment_plans", "left_diagnosis_sessions",
+               *(f"left_event_outbox of {service}" for service in NOT_ERASING_YET)),
+-    RETRY: ("silent_orchestrator-service", "silent_therapy-service", "silent_diagnosis-service"),
++    RETRY: ("silent_therapy-service", "silent_diagnosis-service"),
+     _DIAGNOSIS: ("nobody_sees_a_row",),
+ }
+ 
