@@ -1758,10 +1758,10 @@ index 0000000..d343117
 +- The service `backup` also mounts `pg_wal_spool`, read-only.
 diff --git a/docs/mvp/exec-state/reports/WS-03.9-report.md b/docs/mvp/exec-state/reports/WS-03.9-report.md
 new file mode 100644
-index 0000000..2315bfc
+index 0000000..d944adf
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-03.9-report.md
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,275 @@
 +# WS-03.9 report: continuous WAL archiving, encrypted base backups, restore, drill
 +
 +One run with WS-03.16 (own report). Base tree `28910a4d272a516dca521354ca85fc1cd84543bc`. No git writes.
@@ -1984,6 +1984,59 @@ index 0000000..2315bfc
 +  database is then started and used, a later restore prefers the older copy of the last segment. This was so before this round, and the
 +  window is very short. The agent does not ship such a copy. After such an interruption, remove `solace_pg_wal_restore` before starting the old database.
 +- Not verified: as above (the real Alpine build, S3, BOOTSMOKE with the fragment).
++
++## Fix round 3
++
++All four findings are closed; none is disputed. SPEC-1 and CRITICAL-1 are one defect.
++
++| Finding | What changed |
++|---|---|
++| SPEC-1, CRITICAL-1, `archive_command` | A `.tail` without a number (empty, garbage, 0) is no limit: the segment is copied, and a copy that fails is a failure, so Postgres keeps the segment. Both compose files and the pinned text. Not a fallback of 16: the disk is mostly full because the spool holds more than 16 files, and then the segment would be dropped all the same. |
++| CRITICAL-1, the agent | `set_tail()` writes `.tail.part`, syncs and renames it. When that fails, `.enabled` stays, as after a crash, and the log says `error: cannot write to the volume pg_wal_spool`. There is then no gap, and the next start needs no new base backup. |
++| CRITICAL-2 | A successful restore deletes from `kept` only what is readable on the target, replayed or not. The agent ships the rest. The log line and the runbook follow; `was_followed()` had no caller any more and is gone. |
++| CRITICAL-3 | `keep_local()` and `drop_kept()` ask `on_target()`: the target has the file and it can be decrypted. That looks at the files themselves, not at what `fetch()` met, because a restore to a target time never opens the later files, and the wipe would delete their good copies too. |
++| the same class, history files | The good copy of a damaged history file was deleted too. It is kept now, found again when it is the only file in `kept`, and the agent replaces the unreadable one (as it did for the present timeline). |
++| found on the way | The history files of a data directory that the restore does not use (another cluster), and empty ones, went into `kept`, and the agent would have shipped them. |
++
++The agent still never replaces an archived segment. It logs `the archived ... differs, or needs another key` in each cycle; the runbook says to move
++that file out of `wal/`, and then the good copy is shipped (tested).
++
++### RED (scripts and compose files as after round 2, tests of tree `68038187fa20ef1c230bd267aa06a0824c4271b8`)
++
++    test_mvp_037_backup_scripts.py + _restore.py, without Docker    16 failed, 144 passed
++
++### GREEN
++
++    the same files                                 160 passed, then one more test (below)
++    test_mvp_037_backup_restore.py + _cli.py       22 passed (Docker, 21 min 46 s), with the new case: a full restore after a crash, then one
++                                                   to an earlier moment before any agent ran
++    tests/deploy with Docker                       818 passed, 2 failed (39 min 3 s): the two under Regression above that are not mine
++    tests/migrations/test_mvp_010                  15 passed (Docker)
++    tests/scripts                                  291 passed, 27 skipped
++    tests/build with the shim                      293 passed, 1 skipped, 1 failed (`.venv/x`: `.venv` is a link in this worktree)
++
++A really full disk, by hand in `postgres:16-alpine` (64 kB tmpfs as `/wal-spool`, `set_tail()` and the `archive_command` as they are in the files):
++`set_tail` 1; archive with `.enabled` 1, with an empty `.tail` 1; with space again 0 and the file is there; the limit still holds.
++14 mutations on a copy: 13 caught, 1 survived (a `kept` of another cluster); it got its own test and is caught now.
++
++### Tests that changed
++
++- `test_wipe_replays_what_only_the_old_database_has`, `test_a_failed_wipe_keeps_...` and `test_a_restore_to_a_point_in_time_keeps_...` asserted
++  an empty `/wal-restore` after a full restore, which is the defect of CRITICAL-2. They now assert that the files are kept.
++- The helper `_archive` returns the exit code, and its callers assert 0. The pinned `archive_command` follows the new one.
++
++### Rulings (proposed)
++
++18. A `.tail` that cannot be written or read means no limit, as after a crash of the agent - WAL must not be dropped in silence - the disk can fill
++    until the agent runs again; `WalArchiveStale` fires.
++19. The agent replaces a history file that it cannot decrypt, from any timeline of `kept` or the spool - `push_history` did so for the present one - a
++    history file under an older key is written again under the present key.
++
++### Open
++
++- After a key rotation, archived files under the old key count as unreadable, so a `--wipe` soon after it keeps their local copies, and the agent
++  logs each of them until the old file is moved away.
++- The open point of round 2 (a `--wipe` that is killed before the deletion) and "Not verified" stay as they are.
 diff --git a/docs/mvp/exec-state/tools/cloud/images/backup-base/Dockerfile b/docs/mvp/exec-state/tools/cloud/images/backup-base/Dockerfile
 new file mode 100644
 index 0000000..f72d073

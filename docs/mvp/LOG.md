@@ -11,6 +11,17 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-25 (11:25 UTC): WS-08.18 held for W4; WS-12.3 closing batch running; W1 trial merge green
+- At 11:23 UTC (tracker): 230 of 334 done (W0 65, W1 69 of 70 with WS-12.3 open, W2 55 of 77, W3 41 of 64); 50 held in review; 9 in progress; 45 not started. 161 files in `exec-state/pending/`. The landed counts have not changed since 10:10.
+- Pushed: `f76d37a` (10:21 UTC) and `ce0a8a5` (11:22 UTC; HEAD).
+- Held for W4: WS-08.18 with WS-08.20 (password reset and change; clean after one fix round; hold check green).
+- WS-12.3: both reviewers of the last recall round are done (7 findings, 2 important). The closing batch runs in `lexlast` (an agent, not a workflow): the last step before W1 landing step 2.
+- W1 trial merge (`w1s2`, controller): orchestrator suites green (7604 passed; integration 429, gates 185, edge 24, graph 47). The 4 earlier reds were wall-clock limits under load.
+- New lane: WS-08.F1 (reset of a lost second factor; needed before the pilot; brief `briefs/WS-08.F1-brief.md`; `wf_0bb1852a-332`, `ws08f1`).
+- WS-16.16 with WS-16.17 (W5): closing round under a new ruling (a denied purge is read by one short closed rule; `wf_423ae655-20f`, `ws1616`).
+- Still running: WS-15.13 with WS-15.16 and WS-09.15 (the last two W3 lanes, both in fix rounds); WS-03.9 with WS-03.16 (W4).
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-25 (10:10 UTC): WS-16.13 held and joined in `w3s3`; WS-08.16 held for W4; trial merge of the word list clean
 - At 10:02 UTC (tracker): 230 of 334 done (W0 65, W1 69 of 70 with WS-12.3 open, W2 55 of 77, W3 41 of 64); 48 held in review; 11 in progress; 45 not started. 160 files in `exec-state/pending/`. The landed counts have not changed since 08:20.
 - Last commit pushed: `e4b20fc` (09:20 UTC; HEAD).
