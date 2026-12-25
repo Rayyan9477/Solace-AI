@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-15.9-marker-report.md b/docs/mvp/exec-state/reports/WS-15.9-marker-report.md
 new file mode 100644
-index 0000000..0827b8b
+index 0000000..0fd06e7
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-15.9-marker-report.md
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,212 @@
 +# WS-15.9-marker report: the removal of a session is one marker in Redis (MVP-192, MVP-196)
 +
 +Base tree `968035dcca7acfb11908eda1bead4bf0524856f9`; the head tree is `WS-15.9-marker:head` in `snapshots.log`. Status: DONE_WITH_CONCERNS (orders of events that the design does not cover, below).
@@ -12,6 +12,7 @@ index 0000000..0827b8b
 +- `RedisSessionRepository.remove_session(session_id, expected_version)` is one transaction: watch key and marker, set the marker, delete the key, take the id out of the index. With another stored version it returns that copy and changes nothing.
 +- Every write watches the key and the marker. With the marker there it raises `SessionRemoved` and writes nothing. While the marker is there (2 h), no turn on any worker can bring the session back; after that see order 5.
 +- `end_session`: record in Postgres, then `remove_session` with the version that is in the record; a turn in between gives a new copy, and the end records that one and tries again (5 tries, then `SessionPersistConflict`, and the session stays live).
++- `delete_session` has the same order since fix round 1: a record that a failed end has left, then `remove_session`, with the same number of tries.
 +- A turn that the marker refuses is answered as for a session that is gone, and raises the record (never creates one, never after an erasure, at most 1 s; a failure is `session_persist_failed`).
 +- A second end succeeds with the summary, from the cached copy or the record of the owner. A second delete succeeds too.
 +- Removed: `_running_removals`, `_unstored_turns`, `_late_writes`, `_stored_safety`, `_store_unstored_turn`, `_is_above_the_store`, `_remove_session`, `_delete_and_correct`, `_save_unless_removed`, `_correct_record`, `_raise_recorded_risk` and the callback `is_removed` of the store.
@@ -118,7 +119,7 @@ index 0000000..0827b8b
 +## Hand-offs
 +1. **WS-15.13:** use `marker_key("erasure", user_id)` and add that key to `_watch` (one place for all session writes and removals). Then `_erased_users` and the last branch of `TherapyOrchestrator._save` can go. The marker of a session that ended up to 2 h before the erasure still holds a risk level and category codes, without a readable id; decide if that may stay. `_save_record` and `_raise_record` check the erasure of their own process only.
 +2. **WS-15.13 or later:** an upsert of `therapy_sessions` that never lowers the risk closes order 8 and makes the marker's value unnecessary. `safety_flags` is encrypted, so SQL alone cannot join it.
-+3. **WS-15.11:** `end_session` can raise `SessionPersistConflict` (turns overtook it 5 times; the session is live, a retry is right: 409 or 503, not 500). A second `DELETE /sessions/{id}` still answers 404, because `api.py` asks for the state first. Fake session stores need `is_removed`, and `raise_removed` and `is_owner` where a test removes the session.
++3. **WS-15.11:** `end_session`, and since fix round 1 `delete_session`, can raise `SessionPersistConflict` (turns overtook it 5 times; the session is live, a retry is right: 409 or 503, not 500). A second `DELETE /sessions/{id}` still answers 404, because `api.py` asks for the state first, and then the record correction of a delete that failed late is lost too. When the state is `None`, call `end_session(session_id, <caller>, generate_summary=False)`: it checks the owner, corrects the record and needs no new domain code; success means 204, `SESSION_NOT_FOUND` means 404 (`test_an_end_finishes_a_delete_that_failed_after_the_session_had_gone`). Fake session stores need `is_removed`, and `raise_removed` and `is_owner` where a test removes the session.
 +4. **WS-16.13 (diagnosis):** orders 1 to 4 can exist there too; `write_id` already does the work of `written_at`.
 +5. **Order 5:** a limit on the age of a cached session needs an owner (WS-15.13 or a new task).
 +
@@ -126,6 +127,95 @@ index 0000000..0827b8b
 +- Two service processes behind a load balancer; the real-infrastructure cases use two orchestrators in one process, each with its own Redis connections.
 +- A Redis failover. A deployment in which old and new workers run together: an old worker ignores the marker until it is replaced.
 +- `mypy`, an image build, a full stack.
++
++# Fix round 1
++
++Source: `service.py` only. All five findings are closed in the declared files, with one part of CRITICAL-2 left for a ruling (below).
++
++## CRITICAL-1: the screen of a refused turn was dropped when a cached copy existed
++- `_record_refused_turn` now applies the screen to the caller's cached copy before it raises the record. Another user's copy still changes nothing.
++- The class was wider than the two probes: ELEVATED messages had it too, while they wait for the read of the store.
++- New generated cases: the first worker has restarted (all pairs, with a `look`, a GET of the state that fills its cache); two requests on one worker, cached or restarted; and the page to the clinician is now a step at which a request can stop.
++
++## CRITICAL-2: the record could go down and stay down
++A write of the record that lands late can lower it, and only the look at the marker after it repairs that. The class has more members than the listed calls: the write itself with a lost answer, the read of the record after it, and the same in two **refused turns** (an ELEVATED one that lands on a crisis one).
++- `_raise_record` tries again after a broken call, at once, after 0.1 s and after 0.4 s. In a turn all of this stays in its limit of 1 s.
++- When an end fails anywhere after its first write, it corrects the record with the marker, and only without an answer from Redis with the cached copy (at most 1 s each). Before, it did this only when `remove_session` failed, and without the marker.
++- So a broken last look no longer fails the end. The probe `test_p2_...[raise_removed]` expects an error there and now stops at `DID NOT RAISE`; the record in it is right.
++- New generated cases: one broken call against "crisis, then end", "delete, then crisis" and six more; and two turns, or a turn and a removal, after an end.
++
++**Open, needs a ruling:** the worker dies, or Redis or Postgres stays away for longer than the tries (about 0.5 s), between the late write and the look; or the write is cut off by a time limit and lands later (order 8). Then the record stays too low, unless somebody ends the session again within 2 h. Only a write in `postgres_repository.py` that never lowers the risk closes this (hand-off 2: `SELECT ... FOR UPDATE`, join the flags, write, in one transaction). That file is not declared, so I did not touch it. My proposal: a small task of its own before the pilot, because nothing reports this loss to anybody.
++
++## MINOR-3: a delete took the only copy before the record
++`delete_session` reads the stored copy, raises an existing record, and then removes that very write, with the bound of the end. When Postgres fails, the session stays and the next DELETE finds it. An expired key counts as a version of its own, so a session that is stored meanwhile is not overlooked. A stored copy that cannot be read is still removed at once.
++Consequence: a delete that turns overtake five times now fails with `SessionPersistConflict` (three turns at the same time in the random test, seed 57); the session stays live.
++
++## SPEC-1
++Hand-off 3 now has the consequence and the call for `api.py`. After MINOR-3 a retry is needed only when a record changes between the removal and the last look.
++
++## SPEC-2: the other 23 names that went from `test_mvp_192_failed_removals.py`
++All names start with `test_`. With the 16 of the table "Gone" these are the 39.
++| Old name | Now |
++|---|---|
++| `a_cancelled_correction_is_written_back` | `a_cancelled_correction_leaves_a_live_session_whose_next_end_has_the_risk` |
++| `a_correction_that_fails_after_the_delete_creates_the_session_again` | `a_correction_that_fails_after_the_removal_is_made_up_for_by_the_next_end` |
++| `a_correction_that_fails_leaves_the_session_for_every_worker` | `a_correction_that_fails_leaves_the_risk_for_every_worker` |
++| `a_crisis_that_the_removal_overtakes_creates_the_session_again` | `a_crisis_that_the_removal_overtakes_is_recorded` |
++| `a_crisis_that_waits_for_its_page_when_the_removal_starts_is_written_back` | `a_crisis_that_waits_for_its_page_when_the_removal_starts_is_recorded` |
++| `a_failed_removal_reports_its_own_error_and_still_stores_the_session` | `a_failed_removal_reports_its_own_error_when_postgres_fails_too` |
++| `a_failed_removal_without_a_message_never_brings_back_what_another_worker_removed` | `a_removal_never_brings_back_what_another_worker_removed` |
++| `a_key_that_another_worker_created_again_is_newer_whatever_its_version` | `a_key_that_another_worker_created_again_during_the_end_is_not_overlooked` (a removal that fails no longer deletes the key, so the old set-up cannot occur) |
++| `a_late_write_never_deletes_what_another_worker_stored_on_top` | `a_write_never_deletes_what_another_worker_stored_on_top` |
++| `a_new_category_at_the_same_risk_creates_the_session_again` | `a_new_category_at_the_same_risk_reaches_the_record_of_a_removed_session` |
++| `a_removal_deletes_again_what_a_late_write_brought_back` | `a_write_after_the_removal_is_refused_also_when_the_key_had_expired` |
++| `a_removal_that_fails_leaves_the_other_one_in_charge` | `of_two_removals_the_one_that_fails_changes_nothing_for_the_other` |
++| `a_risk_that_another_worker_had_stored_is_no_reason_to_create_the_session` | `a_risk_that_another_worker_had_stored_goes_with_the_session` |
++| `a_risk_that_only_the_deleted_copy_had_is_stored_again_when_the_correction_fails` | `a_risk_that_another_worker_stored_during_the_end_is_recorded_before_the_session_goes` |
++| `a_risk_that_the_turn_has_stored_before_the_removal_is_no_reason_to_create_the_session` | `the_last_write_of_a_turn_never_creates_the_removed_session_again` |
++| `a_running_removal_keeps_its_mark_whatever_else_is_removed` | `a_removed_session_is_refused_whatever_this_process_still_remembers` |
++| `a_skipped_crisis_after_a_crisis_that_could_not_be_stored_creates_the_session_again` | `a_crisis_after_a_crisis_that_could_not_be_stored_never_creates_the_session_again` |
++| `a_skipped_crisis_creates_the_session_again` | `a_crisis_never_creates_a_session_again_that_another_worker_removed` |
++| `a_skipped_message_is_stored_when_nobody_else_wrote` | `a_message_during_a_failed_removal_is_stored_when_nobody_else_wrote` |
++| `a_skipped_message_never_overwrites_what_another_worker_stored` | `the_messages_of_both_workers_during_a_failed_removal_are_kept` |
++| `a_skipped_message_without_news_on_the_risk_never_creates_the_session_again` | `a_message_without_news_on_the_risk_never_creates_the_session_again` |
++| `a_turn_that_wrote_nothing_never_deletes_what_another_worker_stored` | `a_turn_whose_write_comes_last_keeps_what_another_worker_stored` |
++| `the_record_gets_the_risk_also_when_the_delete_fails` | `the_record_gets_the_risk_also_when_the_removal_fails` |
++
++This round renamed `an_end_that_other_turns_always_overtake_fails_and_leaves_a_live_session` to `a_removal_that_other_turns_...`; it runs for a delete too.
++
++## Tests changed in this round
++- `test_mvp_192_every_order.py`: the cases above and four named ones. The random test also restarts workers, puts both on one process and sends a `look`. It accepts `SessionPersistConflict` when more than two turns ran. On a worker without the session, `session_store_unavailable` counts as a report that nothing was stored (it was so before).
++- `test_mvp_192_failed_removals.py`: four new tests.
++- `test_mvp_192_removed_sessions.py`, set-up only: in one case the hook waits for the removal that succeeds also for a delete, as it did for an end.
++
++## RED
++The new tests on the old `service.py`: 51 failed (44 in the generated file, 7 in `failed_removals`). Typical: `crisis stops at 0; look+end: 0 >= 4 (NONE)`, `elevated stops at 6, (7, 'down'); crisis: 2 >= 4`, `end stops at 2, (2, 'lost'); crisis+end: 0 >= 4`, and `NONE == CRITICAL` after the failed delete. The review probes: 7 of 7 failed.
++`test_an_end_finishes_a_delete_...` was green on the old code: it shows that the call in hand-off 3 works.
++
++## GREEN
++| Suite | Result |
++|---|---|
++| services/therapy_service/tests | 1707 passed, 1 xfailed (old), 1 failed: `test_danger_to_others_is_flagged` (known, waits for the lexicon) |
++| tests/contracts | 131 passed, 6 xfailed (old) |
++| tests/integration/test_therapy_flow.py, tests/bootstrap/test_service_conformance.py | 30 passed |
++| tests/realinfra/therapy-service (`SOLACE_REQUIRE_REALINFRA=1`) | 38 passed |
++| tests/build -k "lint or import" | 40 passed |
++
++- 4000 more random histories (seeds 1000 to 4999, no part of the suite): no rule broken.
++- The review probes pass with three changes of their set-up: `cached` is a pair now; the end with one broken `raise_removed` succeeds; and P3 sends the delete again, which works because the session is still live.
++- ruff: the test files are clean, `service.py` has the same 21 findings as before.
++
++## Mutations
++16 of the changed lines, on a copy, control green; 14 were caught at once. The other two:
++- "the correction of a failed end passes the risk of the session" had no effect; I removed that argument.
++- "no look at the record when a delete finds no stored copy" is caught by `a_delete_that_cannot_correct_the_record_leaves_a_session_whose_key_had_expired`, which I added for it.
++
++## Rulings (proposed)
++9. A broken call in the correction of a record is tried again three times, within about 0.5 s - one lost connection must not leave a record without a crisis - cost if wrong: one constant.
++10. A delete has the order and the bound of an end, so it can fail with `SessionPersistConflict` - the record comes before the only live copy goes - cost if wrong: one method.
++
++## Not verified
++The outage and the death of a worker described under CRITICAL-2 have no test, because they are open. The HTTP path of hand-off 3 belongs to WS-15.11.
 diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
 index 3dc6c54..9eca01d 100644
 --- a/services/therapy_service/src/domain/service.py

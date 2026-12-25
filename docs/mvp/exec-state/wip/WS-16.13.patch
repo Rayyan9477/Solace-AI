@@ -1,3 +1,104 @@
+diff --git a/docs/mvp/exec-state/reports/WS-16.13-report.md b/docs/mvp/exec-state/reports/WS-16.13-report.md
+new file mode 100644
+index 0000000..c42f28d
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-16.13-report.md
+@@ -0,0 +1,95 @@
++# WS-16.13 report: `user.deleted` erases every diagnosis store and every copy in memory
++
++Covers MVP-121 and the diagnosis part of MVP-029. Status: DONE_WITH_CONCERNS. **Held patch.** Base tree `44043978c460a491f0aa279487c6a2b1ad28af85`; the head tree
++is the line `WS-16.13:head` of `snapshots/snapshots.log`. No git writes.
++
++## What it does
++
++On `user.deleted` (group `solace-group-erasure-diagnosis-service`), and on `DELETE /api/v1/diagnosis/user/{id}`:
++
++1. **Redis first.** `delete_user_data` sets the marker `solace:erasure-marker:diagnosis:<sha256 of the user id>` for 2 h, and only then deletes the sessions, the index and the counter.
++2. **Postgres.** Records, hypotheses, symptoms, then sessions, in one transaction. All are counted.
++3. **Consumer only:** the event rows, then `purge_user_caches`: sessions, history, counter, unread crises and the dispatcher log of this process. Then the audit row and the report (shared consumer).
++
++Nothing brings an erased user back:
++
++| Case | Now |
++|---|---|
++| A turn or a start, on any worker | the write watches the marker (`WATCH`, `SessionErased`): it commits before the marker and is deleted, or it is refused |
++| **The open race:** an end waits for its transaction during the erasure | closed inside `save_completed_session`: the end and the delete take one advisory lock per user, and the end asks for the marker under it. Either the delete waits and then finds the rows, or the end saves nothing, no event either, and answers 404 |
++| A session, history or log entry in the memory of another worker | dropped when that worker meets the marker; the call gets 404 |
++| Such a copy after the marker has expired | the erasure also marks each stored session as ended (24 h), so the copy is dropped |
++| No Redis (dev) | the process marks the user itself before the first delete (at most 10 000 users, 2 h) |
++| A crisis message of an erased user | screen and page first, once; then 404 |
++
++`/session/start` and `/extract-symptoms` now answer 404 `SESSION_NOT_FOUND` for an erased user. They would have been a 500, which makes the caller send the message, and page, again.
++Checked by reading: the diagnosis agent starts a lost session once and then ends degraded, so it does not loop.
++
++## Files
++
++- `services/diagnosis_service/src/`: `domain/service.py`, `domain/erasure.py`, `domain/models.py`, `events.py`, `main.py`, `api.py` (two small hunks), `infrastructure/redis_session_repository.py`,
++  `infrastructure/postgres_repository.py`, `infrastructure/repository.py` (one argument of the port)
++- New tests: `test_mvp_029_erasure_purges_process_state.py` (with the producer contract check), `test_mvp_029_erasure_marker.py`,
++  `tests/realinfra/diagnosis-service/test_mvp_029_diagnosis_erasure_all_stores.py`
++- `tests/contracts/expected_failures.yaml`: the entry of this service is gone
++- Set-up only: `fixtures.py`, `runtime_fakes.py`, `test_api_integration.py`, `test_batch_5_1.py`, `test_edge_cases.py` (these three get a repository, as an erasure without any store is an error now),
++  `test_end_session_persistence.py`, `test_mvp_046_...`, `test_mvp_123_...`, `test_mvp_258_...`
++- **Two assertions changed, both because of the accepted marker rulings:**
++  - `test_mvp_128_an_erasure_during_the_end_is_not_undone`: the late write raises `SessionErased`, not `SessionPersistConflict`.
++  - `test_mvp_252_the_end_and_the_erasure_find_the_encrypted_sessions`: Redis is not empty after an erasure; it holds the two marks, and the test names both.
++- `test_mvp_047_an_erasure_also_forgets_what_the_user_did_meanwhile` started a session during the deletion, which is refused now. It puts the same state into memory directly; its assertions are unchanged.
++
++## RED
++
++- Unit files: 84 failed, 4 passed (guards of what was right already). All 40 random orders of two workers left data behind.
++- Real Postgres and Redis: 6 of 6 failed, among them the open race: the erasure did not wait and the rows of the end stayed.
++- The copy that outlives the marker: found while writing the tests; 3 failed before its fix.
++- Five cases came after the code, because mutants survived; their RED is those mutants.
++
++## GREEN and regression
++
++| Suite | Result |
++|---|---|
++| `services/diagnosis_service/tests` (final code) | 3508 passed |
++| `tests/realinfra/diagnosis-service` (6 new) | 40 passed |
++| `tests/contracts` | 134 passed, 3 xfailed (other tasks) |
++| `tests/integration` | 431 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| lint gate and import roots | 18 passed |
++
++The full run before the last one had 1 failure, in the set-up of `test_mvp_123_an_unread_crisis_is_forgotten_...` (it had to remove the second mark too). Only that test file changed after the other suites ran.
++
++Mutants on a copy (deleted since), control green: 38 of 38 are caught, 34 by the unit files and 4 on real Postgres (each lock, the question under it, the two extra tables). Six survived at first: five new cases and one sharper check catch five of them, and the adapted `test_mvp_046_...` catches the sixth.
++
++## Rulings (proposed; those of the readiness file are applied)
++
++1. An advisory lock instead of "check before the write and again after it" - then no row of an erased user is ever committed and left, and nothing has to be deleted after the fact - cost if wrong: an erasure waits for an open end of the same user, normally milliseconds.
++2. If the marker cannot be read, the end fails and saves nothing - a Redis that fails after the erasure would else leave a row for good; the session is still there and can be ended again - cost if wrong: an end that would have been saved has to be repeated.
++3. A turn that is under way when its user is erased keeps its reply and says `session_persist_failed`; the next call gets 404 - so it is for a session that ends (ruling 4 of WS-16.7), and a crisis reply is not taken away - cost if wrong: one reply after the erasure, stored nowhere.
++4. An erasure also marks the stored sessions as ended for 24 h, and those keys now hold a hash of the session id - the marker ends after 2 h, a copy in memory does not; and the privacy E2E finds any key with a session id - cost if wrong: one small key per session.
++5. `/extract-symptoms` goes on if nobody can say whether the user is erased - it stores nothing, and an error would page twice - cost if wrong: none known.
++6. The consumer is registered only with an event plane and a repository; otherwise dev starts with the warning `user_erasure_unavailable` - without Postgres the report would claim too much - cost if wrong: dev only.
++7. The consumer gets `service.build_erasure()`, which is `build_user_data_erasure` with the service's own guard - the purge runs last, and without Redis an end in between would bring rows back - cost if wrong: one call.
++
++## E2E entries (`tests/e2e/expected_failures.yaml`)
++
++- `test_w3_privacy.py::test_account_deletion_erases_every_store_within_120s` and `::test_injected_store_failure_is_retried_to_completion`: the diagnosis part of both is obsolete. With WS-11.18 in, both entries can go when WS-15.13 is in; until then `diagnosis` can be struck from their causes.
++- No other entry is touched by this task.
++
++## Hand-offs
++
++- **WS-15.13:** the direct check in the save (lock and question in one transaction) does the same job for the plan and the therapy record. Mark the stored sessions as removed in the erasure too, or an old copy comes back after 2 h. Keys that outlive an erasure must not hold a session id.
++- **Join with WS-16.12/16.14:** hunks in `api.py` are the `try/except` in `extract_symptoms` and `start_session` only. A fake `save_completed_session` in a test needs `**_` (new argument `is_erased`); a fake plane needs `subscribe` and `long_running_tasks`; a fake dispatcher needs `purge_user`.
++- **To tick for WS-16.13:** 744, 806, 810, 812, 813, 1009, 1020, 1024, 1050, 1061, 1091, 1093, 1101, 1104, 1258, 1307, 1314, 1316 (its part), and 1251 stays with the last of the three.
++
++## Known limits
++
++- A worker that did not get the event keeps its copies until the user is used there again, or until its restart (accepted ruling 2; one worker per container today). A crisis page that ends after that worker has met the marker leaves one flag entry (ids, level, categories) in its bounded log.
++- A copy that another worker holds unused for more than 24 h can be stored again, as for an ended session whose row is gone. The repeated erasures of WS-14.F3 remove it only if it comes back within 23 h.
++- After the direct delete route the user has no diagnosis for 2 h (accepted ruling).
++- The direct route does not erase event rows, as before; they hold no diagnosis and go with the retention purge.
++
++## Not verified
++
++- No full stack, no strict start, no real Kafka: the consumer ran on the real event plane with a broker in memory, on the real outbox.
++- Two workers were two services in one process, on one Redis.
 diff --git a/services/diagnosis_service/src/api.py b/services/diagnosis_service/src/api.py
 index 6011e34..572304d 100644
 --- a/services/diagnosis_service/src/api.py
@@ -1009,10 +1110,10 @@ index 3d152ff..a2fc426 100644
  
 diff --git a/services/diagnosis_service/tests/test_mvp_029_erasure_marker.py b/services/diagnosis_service/tests/test_mvp_029_erasure_marker.py
 new file mode 100644
-index 0000000..987ed8b
+index 0000000..35df65c
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_029_erasure_marker.py
-@@ -0,0 +1,470 @@
+@@ -0,0 +1,472 @@
 +"""MVP-121: the erasure marker in Redis. ``user.deleted`` reaches one worker; the marker stops the writes of all of them."""
 +from __future__ import annotations
 +
@@ -1389,8 +1490,10 @@ index 0000000..987ed8b
 +        store.is_erased = _broken
 +
 +    repo.meanwhile = [_break]
-+    with pytest.raises((redis.exceptions.ConnectionError, TimeoutError)):
-+        await asyncio.wait_for(here.end_session(uid, sid, True), 10)
++    async with asyncio.timeout(10) as guard:
++        with pytest.raises((redis.exceptions.ConnectionError, TimeoutError)):
++            await here.end_session(uid, sid, True)
++    assert not guard.expired()  # the end gives up by itself: the erasure waits for its transaction
 +    assert await repo.list_user_sessions(uid) == [] and publisher.events == [] and sid in here._active_sessions
 +    store.is_erased = ask
 +    await here.end_session(uid, sid, True)
@@ -1485,10 +1588,10 @@ index 0000000..987ed8b
 +    assert (await _assess(there, other, kept, CALM)).degraded == []
 diff --git a/services/diagnosis_service/tests/test_mvp_029_erasure_purges_process_state.py b/services/diagnosis_service/tests/test_mvp_029_erasure_purges_process_state.py
 new file mode 100644
-index 0000000..3efb7e8
+index 0000000..9aa271c
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_029_erasure_purges_process_state.py
-@@ -0,0 +1,339 @@
+@@ -0,0 +1,362 @@
 +"""MVP-121 / MVP-029 (diagnosis part): erasure removes the user's in-process copies, and the consumer is registered."""
 +from __future__ import annotations
 +
@@ -1687,6 +1790,29 @@ index 0000000..3efb7e8
 +    assert seen == [str(uid)] and get_current_user_id() is None
 +
 +
++@pytest.mark.asyncio
++@pytest.mark.parametrize("by", ["route", "consumer"])
++async def test_mvp_029_without_redis_the_process_itself_refuses_the_user_from_the_first_delete_on(by) -> None:
++    """The consumer purges the process last. An end or a start in between would bring rows back."""
++    refused = []
++
++    class _Repository(InMemoryDiagnosisRepository):
++        async def delete_user_data(self, user_id):
++            await _started_is_refused()
++            return await super().delete_user_data(user_id)
++
++    async def _started_is_refused() -> None:
++        with pytest.raises(DiagnosisSessionNotFound):
++            await svc.start_session(uid, "assessment", {}, None)
++        refused.append(svc._active_sessions)
++
++    svc, uid = await _svc(repository=_Repository()), uuid4()
++    await svc.start_session(uid, "assessment", {}, None)
++    await (svc.delete_user_data(uid) if by == "route" else svc.build_erasure().erase(str(uid)))
++    await _started_is_refused()
++    assert refused == [{}, {}]
++
++
 +# --- 2. a crisis of an erased user --------------------------------------------------------------------------
 +
 +
@@ -1881,7 +2007,7 @@ index 34de765..48921a0 100644
  
  
 diff --git a/services/diagnosis_service/tests/test_mvp_123_sticky_crisis_phase.py b/services/diagnosis_service/tests/test_mvp_123_sticky_crisis_phase.py
-index 9a525f4..5591f3b 100644
+index 9a525f4..0bb0105 100644
 --- a/services/diagnosis_service/tests/test_mvp_123_sticky_crisis_phase.py
 +++ b/services/diagnosis_service/tests/test_mvp_123_sticky_crisis_phase.py
 @@ -628,9 +628,15 @@ async def test_mvp_123_an_unread_crisis_of_another_user_neither_enters_the_sessi
@@ -1894,8 +2020,8 @@ index 9a525f4..5591f3b 100644
      await _crisis_in_the_outage(svc, store, uid, sid)
 -    await svc.delete_user_data(uid)  # without a repository the stored copy stays
 +    await svc.delete_user_data(uid)
-+    # The mark of the erasure has expired, and there is such a session again (WS-16.13).
-+    await store._client.delete(store._erased_key(uid))
++    # The marks of the erasure have expired, and there is such a session again (WS-16.13).
++    await store._client.delete(store._erased_key(uid), store._ended_key(sid))
 +    svc._erased_users.clear()
 +    stored.version, stored.write_id = 0, ""
 +    await two.save_session_cas_merge(stored)

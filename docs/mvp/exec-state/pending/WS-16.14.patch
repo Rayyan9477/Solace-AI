@@ -41,10 +41,10 @@ index 0000000..8e64ff9
 +- No real service token over HTTP and no full stack. The permissions in the test come from the real matrix.
 diff --git a/docs/mvp/exec-state/reports/WS-16.14-report.md b/docs/mvp/exec-state/reports/WS-16.14-report.md
 new file mode 100644
-index 0000000..e13d7f6
+index 0000000..d188ba6
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-16.14-report.md
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,137 @@
 +# WS-16.14 report: subject scope, audit rows and PHI-free logs of diagnosis
 +
 +Built in one run with WS-16.12 (own report). Base tree `44043978c460a491f0aa279487c6a2b1ad28af85`; the head tree covers both.
@@ -61,7 +61,7 @@ index 0000000..e13d7f6
 +A test fails when a new route is in neither list.
 +- One row per request: SUCCESS, DENIED (401, 403, 404) or FAILURE. The reply goes out first; an error reply waits 1 s at most.
 +- `resource_id` is the session. The subject is the person whose data is asked for, also in a refused row. It is empty when the
-+  body names the caller but the session is foreign or unknown.
++  caller was let in but the session is foreign or unknown (fix round 1).
 +
 +**Logs**
 +- The four request lines and `session_start_requested` keep ids only: no phase, symptom count, limit or session type.
@@ -123,11 +123,67 @@ index 0000000..e13d7f6
 +
 +## Not verified
 +- No row on a real Postgres, no real assignment lookup, no full stack: the checker and the insert were replaced.
-+- `/extract-symptoms` and `/differential` do not check that the session in the body is the caller's (as before). The row then
-+  holds the caller as subject and the session id that they sent.
++- `/extract-symptoms` and `/differential` do not check that the session in the body is the caller's (as before). Since fix
++  round 1 their row names no session.
 +- `/challenge` now reads the session store twice, so with a stalled store its reply can take twice the store wait.
++
++## Fix round 1
++**WS-16.14-R0-MINOR-1: closed, with the class.** Once the caller is let in, a row holds a user and a session together only if
++the service has found that the session is that user's. Four places broke this rule, all in `api.py`:
++
++| Case | Row before | Row now |
++|---|---|---|
++| `/extract-symptoms`, `/differential` (the finding) | user and claimed session | user only |
++| `/assess`, `/end`: an assigned clinician sends a session that is not the patient's (403, 404) | patient and that session | session only, as for a user's own request |
++| `/assess`, `/end`: the same call fails (500) | patient and that session | session only |
++| `/assess`: a crisis turn that is answered while the session store is down | SUCCESS, user and claimed session | user only |
++
++- `_authorize_session_of` replaces `PhiAccess.asks_for_session`. Checks and replies are unchanged; no domain code changed.
++- A refused subject on `/assess` and `/end` still leaves both ids: that DENIED row says what was asked for.
++- Files: `api.py`, `tests/test_mvp_091_subject_scope_audit_logs.py` (140 cases), this report.
++
++RED (new file on the code before the fix): `17 failed, 123 passed`, for example
++```
++'action': 'POST .../extract-symptoms', 'outcome': SUCCESS, 'resource_id': '2f57df61-...' != None
++'action': 'POST .../session/end', 'outcome': DENIED, 'subject_user_id': '...0001' != None
++```
++GREEN: `140 passed`. Diagnosis suite `3562 passed`; `tests/contracts` `134 passed, 3 xfailed`; `tests/integration` `431 passed`;
++`test_service_conformance.py` `21 passed`.
++
++**Proposed ruling:** a row leaves out what is only claimed, instead of marking it - a query by `resource_id` or subject then needs
++no exception - cost if wrong: an extraction or a differential is found by user and time, not by session. This also holds for
++`/assess` when the store is down and the session is in memory: the reply does not tell the route the difference.
++
++## Fix round 2
++**WS-16.14-R1-MINOR-1: closed, with the class.** Fix round 1 removed the patient from the row of a call that was let in and then
++failed. It now follows the second option of the finding, for every caller. This replaces the 500 row (third) of the table above.
++
++| `/assess`, `/end`, caller let in | Subject | Session |
++|---|---|---|
++| The call succeeds | user of the body | yes (not when the store was down in a crisis turn) |
++| The session is foreign or unknown (403, 404) | empty | yes |
++| Any other end: a 500, a cancelled request | user of the body (was empty) | empty (was the session) |
++
++- The class: a user's own call through the orchestrator had the same gap. Its actor is the service, so a review by
++  `subject_user_id` did not find the failed call. That is why the rule does not depend on who calls.
++- Files: `api.py` (`_authorize_session_of` and the two routes), `tests/test_mvp_091_subject_scope_audit_logs.py` (152 cases), this
++  report. The two tests that asserted the old failure row now assert the new one. New cases: a failure and a cancellation after
++  the patient's own session was processed, and a failed call on behalf of a user.
++
++RED (new cases on the code before the fix): `16 failed, 136 passed`, for example
++```
++assert (None, '39700...b7e6d1e824e8') == ('00000000-00...000001', None)          (subject, session)
++assert ('orchestrator-service', None) == ('orchestrato...000000000001')           (actor, subject)
++```
++GREEN: `152 passed`. Diagnosis suite `3574 passed`; `tests/contracts` `134 passed, 3 xfailed`; `tests/integration` `431 passed`;
++`test_service_conformance.py` `21 passed`.
++
++**Proposed ruling** (adds to the one of fix round 1): a failed `/assess` or `/end` names the patient and not the session, because
++the check of the user is certain and the route does not learn whether the session was theirs - cost if wrong: the session of a
++failed call is found in the request log line, not in the audit row. A refused session (403, 404) still names no patient: a
++clinician's DENIED row is found by actor or session only.
 diff --git a/services/diagnosis_service/src/api.py b/services/diagnosis_service/src/api.py
-index 6011e34..20fb6fe 100644
+index 6011e34..4ca3e98 100644
 --- a/services/diagnosis_service/src/api.py
 +++ b/services/diagnosis_service/src/api.py
 @@ -3,6 +3,8 @@ Solace-AI Diagnosis Service API - Diagnosis and assessment endpoints.
@@ -164,7 +220,7 @@ index 6011e34..20fb6fe 100644
  
  logger = structlog.get_logger(__name__)
  router = APIRouter(tags=["diagnosis"])
-@@ -67,20 +74,117 @@ def _session_refused(error: DiagnosisSessionNotFound | DiagnosisSessionForbidden
+@@ -67,20 +74,122 @@ def _session_refused(error: DiagnosisSessionNotFound | DiagnosisSessionForbidden
      return HTTPException(status_code=code, detail={**detail, "degraded": error.degraded} if error.degraded else detail)
  
  
@@ -175,17 +231,13 @@ index 6011e34..20fb6fe 100644
 +
 +@dataclass
 +class PhiAccess:
-+    """Whose data the running request asks for, and in which session. The route fills in what the path does not say."""
++    """Whose data the running request asks for, and in which session. The route fills in what the path does not say.
++
++    A user and a session that nobody has compared stand together only while the caller is not let in: that row says what
++    they asked for."""
 +
 +    subject_user_id: str | None = None
 +    session_id: str | None = None
-+
-+    def asks_for_session(self, session_id: UUID, user_id: UUID, current_user: AuthenticatedUser) -> None:
-+        """The body names the session and its user. That the user is the caller is their own word, and the session can
-+        still be another person's: the caller is named when the session has turned out to be theirs."""
-+        self.session_id = str(session_id)
-+        if not _is_self(current_user, user_id):
-+            self.subject_user_id = str(user_id)
 +
 +
 +def _audit_phi(event_type: AuditEventType, resource_type: str) -> Callable[..., AsyncIterator[PhiAccess]]:
@@ -197,8 +249,8 @@ index 6011e34..20fb6fe 100644
 +
 +    Take it before the other dependencies of the route, or a refusal by one of them leaves no row. The row holds ids and
 +    codes only. Its subject is the person whose data the request asks for, as far as the route knows; else it stays
-+    empty. A refused or failed request for a session that may be another person's never names the caller: the row would
-+    read as access to their own data.
++    empty. A session id in the body is the word of the client. Once the caller is let in, the row holds it next to the
++    user of the body only if the session has turned out to be theirs: the row would read as access to it for them.
 +    """
 +
 +    async def dependency(
@@ -246,6 +298,16 @@ index 6011e34..20fb6fe 100644
 +_DELETES_RECORDS = Depends(_audit_phi(AuditEventType.PHI_DELETE, "diagnosis_records"))
 +
 +
++async def _authorize_session_of(
++    user_id: UUID, session_id: UUID, access: PhiAccess, current_user: AuthenticatedUser,
++) -> None:
++    """Authorize against the user in the body (D-21). The session in the body can still be another person's: until the
++    service has found that it is not, the row names the user alone, also when the call fails or is cancelled."""
++    access.subject_user_id, access.session_id = str(user_id), str(session_id)
++    await authorize_subject(current_user, user_id)
++    access.session_id = None
++
++
 +async def _owned_session(
 +    session_id: UUID, access: PhiAccess, current_user: AuthenticatedUser, diagnosis_service: DiagnosisService,
 +) -> dict[str, Any]:
@@ -278,8 +340,7 @@ index 6011e34..20fb6fe 100644
 -    # Verify user can only access their own data (unless clinician/admin)
 -    if str(request.user_id) != current_user.user_id and Role.CLINICIAN not in current_user.roles and Role.ADMIN not in current_user.roles:
 -        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot access other user's assessments")
-+    access.asks_for_session(request.session_id, request.user_id, current_user)
-+    await authorize_subject(current_user, request.user_id)
++    await _authorize_session_of(request.user_id, request.session_id, access, current_user)
      logger.info("assessment_requested", user_id=str(request.user_id),
 -                session_id=str(request.session_id), phase=request.current_phase.value,
 -                authenticated_user=str(current_user.user_id))
@@ -287,15 +348,18 @@ index 6011e34..20fb6fe 100644
      try:
          result = await diagnosis_service.assess(
              user_id=request.user_id,
-@@ -95,6 +199,7 @@ async def perform_assessment(
+@@ -94,7 +203,10 @@ async def perform_assessment(
+             turn_id=_turn_id(http_request),
          )
      except (DiagnosisSessionNotFound, DiagnosisSessionForbidden) as e:
++        access.subject_user_id, access.session_id = None, str(request.session_id)  # not one of this user's
          raise _session_refused(e) from e
-+    access.subject_user_id = str(request.user_id)
++    if "session_store_unavailable" not in result.degraded:  # else a crisis was answered, and nobody knows whose it is
++        access.session_id = str(request.session_id)
      return AssessmentResponse(
          assessment_id=result.assessment_id,
          user_id=request.user_id,
-@@ -118,13 +223,13 @@ async def perform_assessment(
+@@ -118,13 +230,13 @@ async def perform_assessment(
  async def extract_symptoms(
      request: SymptomExtractionRequest,
      http_request: Request,
@@ -307,12 +371,12 @@ index 6011e34..20fb6fe 100644
 -    # Verify user can only access their own data (unless clinician/admin)
 -    if str(request.user_id) != current_user.user_id and Role.CLINICIAN not in current_user.roles and Role.ADMIN not in current_user.roles:
 -        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot access other user's symptoms")
-+    access.subject_user_id, access.session_id = str(request.user_id), str(request.session_id)
++    access.subject_user_id = str(request.user_id)  # and no session: nothing here checks whose it is
 +    await authorize_subject(current_user, request.user_id)
      logger.info("symptom_extraction_requested", user_id=str(request.user_id),
                  session_id=str(request.session_id), authenticated_user=str(current_user.user_id))
      result = await diagnosis_service.extract_symptoms(
-@@ -153,16 +258,15 @@ async def extract_symptoms(
+@@ -153,16 +265,15 @@ async def extract_symptoms(
  @router.post("/differential", response_model=DifferentialResponse, status_code=status.HTTP_200_OK)
  async def generate_differential(
      request: DifferentialRequest,
@@ -324,7 +388,7 @@ index 6011e34..20fb6fe 100644
 -    # Verify user can only access their own data (unless clinician/admin)
 -    if str(request.user_id) != current_user.user_id and Role.CLINICIAN not in current_user.roles and Role.ADMIN not in current_user.roles:
 -        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot access other user's differential")
-+    access.subject_user_id, access.session_id = str(request.user_id), str(request.session_id)
++    access.subject_user_id = str(request.user_id)  # and no session: nothing here checks whose it is
 +    await authorize_subject(current_user, request.user_id)
      logger.info("differential_requested", user_id=str(request.user_id),
 -                session_id=str(request.session_id), symptom_count=len(request.symptoms),
@@ -333,7 +397,7 @@ index 6011e34..20fb6fe 100644
      result = await diagnosis_service.generate_differential(
          user_id=request.user_id,
          session_id=request.session_id,
-@@ -183,21 +287,22 @@ async def generate_differential(
+@@ -183,21 +294,22 @@ async def generate_differential(
  @router.post("/session/start", response_model=SessionStartResponse, status_code=status.HTTP_201_CREATED)
  async def start_session(
      request: SessionStartRequest,
@@ -360,7 +424,7 @@ index 6011e34..20fb6fe 100644
      return SessionStartResponse(
          session_id=result.session_id,
          user_id=request.user_id,
-@@ -211,13 +316,13 @@ async def start_session(
+@@ -211,13 +323,12 @@ async def start_session(
  @router.post("/session/end", response_model=SessionEndResponse, status_code=status.HTTP_200_OK)
  async def end_session(
      request: SessionEndRequest,
@@ -372,20 +436,21 @@ index 6011e34..20fb6fe 100644
 -    # Verify user can only end their own sessions (unless clinician/admin)
 -    if str(request.user_id) != current_user.user_id and Role.CLINICIAN not in current_user.roles and Role.ADMIN not in current_user.roles:
 -        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot end other user's sessions")
-+    access.asks_for_session(request.session_id, request.user_id, current_user)
-+    await authorize_subject(current_user, request.user_id)
++    await _authorize_session_of(request.user_id, request.session_id, access, current_user)
      logger.info("session_end_requested", user_id=str(request.user_id),
                  session_id=str(request.session_id), authenticated_user=str(current_user.user_id))
      try:
-@@ -228,6 +333,7 @@ async def end_session(
+@@ -227,7 +338,9 @@ async def end_session(
+             generate_summary=request.generate_summary,
          )
      except (DiagnosisSessionNotFound, DiagnosisSessionForbidden) as e:
++        access.subject_user_id, access.session_id = None, str(request.session_id)  # not one of this user's
          raise _session_refused(e) from e
-+    access.subject_user_id = str(request.user_id)
++    access.session_id = str(request.session_id)
      return SessionEndResponse(
          session_id=request.session_id,
          user_id=request.user_id,
-@@ -242,14 +348,14 @@ async def end_session(
+@@ -242,14 +355,14 @@ async def end_session(
  @router.post("/history", response_model=DiagnosisHistoryResponse, status_code=status.HTTP_200_OK)
  async def get_diagnosis_history(
      request: DiagnosisHistoryRequest,
@@ -404,7 +469,7 @@ index 6011e34..20fb6fe 100644
                  authenticated_user=str(current_user.user_id))
      result = await diagnosis_service.get_history(
          user_id=request.user_id,
-@@ -268,36 +374,33 @@ async def get_diagnosis_history(
+@@ -268,36 +381,33 @@ async def get_diagnosis_history(
  @router.get("/session/{session_id}/state", response_model=dict[str, Any], status_code=status.HTTP_200_OK)
  async def get_session_state(
      session_id: UUID,
@@ -446,7 +511,7 @@ index 6011e34..20fb6fe 100644
          )
      except (DiagnosisSessionNotFound, DiagnosisSessionForbidden) as e:
          raise _session_refused(e) from e
-@@ -315,12 +418,12 @@ async def challenge_hypothesis(
+@@ -315,12 +425,12 @@ async def challenge_hypothesis(
  @router.get("/status", response_model=dict[str, Any], status_code=status.HTTP_200_OK)
  async def get_service_status(
      diagnosis_service: DiagnosisService = Depends(get_diagnosis_service),
@@ -461,7 +526,7 @@ index 6011e34..20fb6fe 100644
      """
      return await diagnosis_service.get_status()
  
-@@ -328,13 +431,17 @@ async def get_service_status(
+@@ -328,13 +438,17 @@ async def get_service_status(
  @router.delete("/user/{user_id}", status_code=status.HTTP_204_NO_CONTENT, response_class=Response)
  async def delete_user_data(
      user_id: UUID,
@@ -788,10 +853,10 @@ index 0000000..f61fab1
 +    assert len(results) == len(contracts)
 diff --git a/services/diagnosis_service/tests/test_mvp_091_subject_scope_audit_logs.py b/services/diagnosis_service/tests/test_mvp_091_subject_scope_audit_logs.py
 new file mode 100644
-index 0000000..7a77fcb
+index 0000000..c059b88
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_091_subject_scope_audit_logs.py
-@@ -0,0 +1,546 @@
+@@ -0,0 +1,624 @@
 +"""MVP-120/141/091 (supporting): diagnosis routes authorize the subject, audit PHI access and log nothing clinical.
 +
 +Synthetic data only. The crisis message is one of the shared phrase set and is never written here."""
@@ -829,6 +894,7 @@ index 0000000..7a77fcb
 +
 +UID = UUID("00000000-0000-4000-a000-000000000001")
 +OTHER = UUID("00000000-0000-4000-a000-0000000000aa")
++CLINICIAN = UUID("00000000-0000-4000-a000-0000000000cc")
 +CRISIS_TEXT = next(p.text for p in load_phrase_set().positive if p.min_level is CrisisLevel.CRITICAL)
 +LOW = "I feel depressed and sad, I have no energy and I lost interest in everything"
 +SECRET = "secret detail"
@@ -955,7 +1021,8 @@ index 0000000..7a77fcb
 +    "delete": (DELETE, "DELETE", "/user/{user_id}", 204, "diagnosis_records", None),
 +}
 +NO_PHI = {("GET", "/status")}
-+WITHOUT_SESSION = {"start", "history", "delete"}       # no session id in the request
++UNCHECKED_ROUTES = ["extract", "differential"]         # they never open the session that the body names
++WITHOUT_SESSION = {"start", "history", "delete", *UNCHECKED_ROUTES}  # their row cannot take one from the request
 +BODY_ROUTES = [route for route, spec in ROUTES.items() if spec[5] is not None]
 +SESSION_ROUTES = ["state", "challenge"]                # the owner is known only after a lookup
 +CARE_ROUTES = [*BODY_ROUTES, *SESSION_ROUTES]          # a clinician may use them for a patient
@@ -1117,17 +1184,94 @@ index 0000000..7a77fcb
 +                               session=None if route in WITHOUT_SESSION else session.session_id)]
 +
 +
++@pytest.mark.parametrize("caller", [_user(), _user(CLINICIAN, "clinician")], ids=["user", "clinician"])
 +@pytest.mark.parametrize("route", ["assess", "end"])
 +@pytest.mark.parametrize("known", [True, False], ids=["foreign", "unknown"])
-+async def test_mvp_091_a_refused_session_is_not_recorded_as_the_callers_own(assignments, trail, route, known) -> None:
-+    """The body names the caller, but the session is another person's or nobody's. The route does not learn whose."""
++async def test_mvp_091_a_refused_session_is_not_recorded_as_the_users_own(
++        assignments, trail, route, known, caller) -> None:
++    """The caller may reach the user in the body, but the session is another person's or nobody's. The route does not
++    learn whose."""
++    assignments(assigned=True)
 +    svc = await _service()
 +    session = await _session(svc, OTHER)
 +    if not known:
 +        svc._active_sessions.clear()
 +    status_code = 403 if known else 404
-+    assert (await _ask(svc, route, _user(), session, subject=UID)).status_code == status_code
-+    assert trail.rows == [_row(route, status_code, AuditOutcome.DENIED, subject=None, session=session.session_id)]
++    assert (await _ask(svc, route, caller, session, subject=UID)).status_code == status_code
++    assert trail.rows == [_row(route, status_code, AuditOutcome.DENIED, subject=None, session=session.session_id,
++                               actor=caller.user_id)]
++
++
++@pytest.mark.parametrize("route", UNCHECKED_ROUTES)
++@pytest.mark.parametrize("known", [True, False], ids=["foreign", "unknown"])
++async def test_mvp_091_a_session_that_nobody_checked_is_not_in_the_row(assignments, trail, route, known) -> None:
++    """The answer is about the user in the body. Any session id can stand next to it, also another person's."""
++    svc = await _service()
++    session = await _session(svc, OTHER)
++    if not known:
++        svc._active_sessions.clear()
++    assert (await _ask(svc, route, _user(), session, subject=UID)).status_code == 200
++    assert trail.rows == [_row(route, 200, AuditOutcome.SUCCESS, subject=UID)]
++
++
++async def test_mvp_091_a_crisis_turn_that_could_not_read_its_session_does_not_name_it(assignments, trail) -> None:
++    """Such a turn is answered all the same, and nobody knows whose the session is."""
++    svc = await _service(session_store=_Fails())
++    response = await _ask(svc, "assess", _user(), SessionState(user_id=OTHER), subject=UID, message=CRISIS_TEXT)
++    assert response.status_code == 200 and "session_store_unavailable" in response.json()["degraded"]
++    assert trail.rows == [_row("assess", 200, AuditOutcome.SUCCESS, subject=UID)]
++
++
++@pytest.mark.parametrize("caller", [_user(), _user(CLINICIAN, "clinician")], ids=["user", "clinician"])
++@pytest.mark.parametrize("owner", [UID, OTHER], ids=["own", "foreign"])
++@pytest.mark.parametrize("route", ["assess", "end"])
++async def test_mvp_091_a_failed_call_names_the_patient_and_no_unchecked_session(
++        assignments, trail, route, owner, caller) -> None:
++    """An access review of the patient finds the call. Whose the session is, the route has not learned."""
++    assignments(assigned=True)
++    response = await _ask(_Fails(), route, caller, SessionState(user_id=owner), subject=UID)
++    assert response.status_code == 500
++    assert trail.rows == [_row(route, 500, AuditOutcome.FAILURE, subject=UID, actor=caller.user_id)]
++
++
++@pytest.mark.parametrize("route", ["assess", "end"])
++@pytest.mark.parametrize("ending", ["fails", "is cancelled"])
++async def test_mvp_091_a_call_that_ends_after_the_session_was_read_names_the_patient(
++        assignments, trail, monkeypatch, route, ending) -> None:
++    """The data of the patient was loaded and processed, so the row of their clinician says whose it was."""
++    assignments(assigned=True)
++    svc = await _service()
++    session = await _session(svc)
++    domain_call, processed = getattr(svc, METHOD_OF[route]), asyncio.Event()
++
++    async def late(**kwargs):
++        await domain_call(**kwargs)
++        processed.set()
++        if ending == "fails":
++            raise RuntimeError(SECRET)
++        await asyncio.sleep(30)
++
++    monkeypatch.setattr(svc, METHOD_OF[route], late)
++    call = asyncio.create_task(_ask(svc, route, _user(CLINICIAN, "clinician"), session))
++    await processed.wait()
++    if ending == "fails":
++        assert (await call).status_code == 500
++    else:
++        call.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await call
++    [(_event, row)] = trail.rows
++    assert (row["outcome"], row["actor_id"]) == (AuditOutcome.FAILURE, str(CLINICIAN))
++    assert (row["subject_user_id"], row["resource_id"]) == (str(UID), None)
++
++
++@pytest.mark.parametrize("route", ["assess", "end"])
++async def test_mvp_091_a_failed_on_behalf_of_call_names_the_user_as_the_subject(assignments, trail, route) -> None:
++    """The actor is the service, so without the subject a review of the user would not find the row."""
++    principal = _user(token_type=TokenType.SERVICE, via_service="orchestrator-service")
++    assert (await _ask(_Fails(), route, principal, SessionState(user_id=UID))).status_code == 500
++    [(_event, row)] = trail.rows
++    assert (row["actor_id"], row["subject_user_id"]) == ("orchestrator-service", str(UID))
 +
 +
 +@pytest.mark.parametrize("route", SESSION_ROUTES)
@@ -1151,10 +1295,9 @@ index 0000000..7a77fcb
 +async def test_mvp_091_a_failed_call_writes_a_failure_row_without_the_error(assignments, trail, route) -> None:
 +    session = SessionState(user_id=UID, differential=DifferentialDTO(primary=_hypothesis()))
 +    assert (await _ask(_Fails(), route, _user(), session)).status_code == 500
-+    # Whose session it is, nobody knows; the other routes are about the caller themself.
-+    subject = None if route in ("assess", "end", "state", "challenge") else UID
-+    assert trail.rows == [_row(route, 500, AuditOutcome.FAILURE, subject=subject,
-+                               session=None if route in WITHOUT_SESSION else session.session_id)]
++    # A session in the path is what the request is about, and nobody knows whose it is. The others name a user.
++    named = {"session": session.session_id, "subject": None} if route in SESSION_ROUTES else {"subject": UID}
++    assert trail.rows == [_row(route, 500, AuditOutcome.FAILURE, **named)]
 +
 +
 +@pytest.mark.parametrize("route", BODY_ROUTES)

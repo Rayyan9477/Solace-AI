@@ -1341,3 +1341,15 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-08.15) WS-08.18: erase password_reset_tokens (store identity_reset_tokens, LATE_ROWS_SQL). The table has no RLS, so every query must name the user or the hash.
 - [ ] (from WS-08.15) WS-08.17 and WS-08.18: give the patient of tests/e2e/test_w3_privacy.py a factor and a reset token and add the tables to SEEDED_TABLES. The suite already scans every public table, but its patients have no such rows, so the erasure is unproven until then.
 - [ ] (from WS-08.15) WS-12.15: delete safety_user_risk_state as the user, and give it its own entry in SEEDED_TABLES. A row for a user without an account raises ForeignKeyViolationError: keep that state in memory and go on with the check. A level text over 16 characters is refused.
+- [ ] (controller) WS-11.15, at its join: document the degraded code auth_expired of /batch (a message that waited and whose user may not chat any more: no turn, screened) and the US resources for the territories PR, GU, VI, AS and MP.
+- [ ] (from WS-09.F5) Tick handoffs.md 1241 and 1253.
+- [ ] (from WS-09.F5) If a service starts to use observability_core.Tracer: its trace_id and span_id (16 characters of a UUID) are hidden in 1.41 % of cases, so give it whole UUIDs or mint_id. No service calls it today.
+- [ ] (from WS-05.F4) WS-15.13 and WS-16.13: the last of you removes the entries erasure_complete and erasure_retry; both accept therapy and diagnosis only now. After that, look at the live hops erasure_reported and stores_seeded.
+- [ ] (from WS-05.F4) WS-16.8 removes isolation [diagnosis_session]; WS-16.14 removes isolation [unassigned_clinician]; WS-11.16 removes the open-socket entry of the withdrawn consent.
+- [ ] (from WS-05.F4) WS-18 (small): personality-service cannot read the scenario reply and falls back without a code in degraded; only its log says llm_response_parse_failed.
+- [ ] (from WS-05.F4) Tick in handoffs.md: 312, 1187, 1251 (first half), 1275, 1278, 1279, 1280.
+- [ ] (from WS-16.14) Bookkeeper: handoffs.md lines 866, 1242, 1261 and 1267 are done, and the diagnosis part of 522, 564, 624 and 1252.
+- [ ] (from WS-16.14) WS-16.13 (merge): user_data_deleted now logs store_count in place of the store names. get_session_state(session_id, user_id=None) must keep user_id in its answer, because the state and challenge routes authorize against it.
+- [ ] (from WS-16.14) WS-09: give audit_phi_access a resource_id; then the local _audit_phi copies in therapy and diagnosis can go.
+- [ ] (from WS-16.14) No owner yet: infrastructure/postgres_repository.py unknown_severity_level logs the stored text of a severity that it does not know. severity.py (severity_assessed), clinical_codes.py (code_lookup, code_crosswalk) and entities.py (phase_transition) log clinical values too, but nothing in src calls them.
+- [ ] (from WS-16.14) None new. Those of the report stand; the obsolete entry in tests/e2e/expected_failures.yaml is still test_isolation_matrix_denies_foreign_identifiers[unassigned_clinician].

@@ -11176,10 +11176,10 @@ index c103117..a2fc426 100644
 +    assert bridged == [] and [e.event_type for e in runtime.event_plane.events] == ["diagnosis.completed"]
 diff --git a/services/diagnosis_service/tests/test_mvp_029_erasure_marker.py b/services/diagnosis_service/tests/test_mvp_029_erasure_marker.py
 new file mode 100644
-index 0000000..987ed8b
+index 0000000..35df65c
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_029_erasure_marker.py
-@@ -0,0 +1,470 @@
+@@ -0,0 +1,472 @@
 +"""MVP-121: the erasure marker in Redis. ``user.deleted`` reaches one worker; the marker stops the writes of all of them."""
 +from __future__ import annotations
 +
@@ -11556,8 +11556,10 @@ index 0000000..987ed8b
 +        store.is_erased = _broken
 +
 +    repo.meanwhile = [_break]
-+    with pytest.raises((redis.exceptions.ConnectionError, TimeoutError)):
-+        await asyncio.wait_for(here.end_session(uid, sid, True), 10)
++    async with asyncio.timeout(10) as guard:
++        with pytest.raises((redis.exceptions.ConnectionError, TimeoutError)):
++            await here.end_session(uid, sid, True)
++    assert not guard.expired()  # the end gives up by itself: the erasure waits for its transaction
 +    assert await repo.list_user_sessions(uid) == [] and publisher.events == [] and sid in here._active_sessions
 +    store.is_erased = ask
 +    await here.end_session(uid, sid, True)
@@ -11652,10 +11654,10 @@ index 0000000..987ed8b
 +    assert (await _assess(there, other, kept, CALM)).degraded == []
 diff --git a/services/diagnosis_service/tests/test_mvp_029_erasure_purges_process_state.py b/services/diagnosis_service/tests/test_mvp_029_erasure_purges_process_state.py
 new file mode 100644
-index 0000000..3efb7e8
+index 0000000..9aa271c
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_029_erasure_purges_process_state.py
-@@ -0,0 +1,339 @@
+@@ -0,0 +1,362 @@
 +"""MVP-121 / MVP-029 (diagnosis part): erasure removes the user's in-process copies, and the consumer is registered."""
 +from __future__ import annotations
 +
@@ -11852,6 +11854,29 @@ index 0000000..3efb7e8
 +    svc, uid = await _svc(repository=_Repository()), uuid4()
 +    await svc.delete_user_data(uid)
 +    assert seen == [str(uid)] and get_current_user_id() is None
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("by", ["route", "consumer"])
++async def test_mvp_029_without_redis_the_process_itself_refuses_the_user_from_the_first_delete_on(by) -> None:
++    """The consumer purges the process last. An end or a start in between would bring rows back."""
++    refused = []
++
++    class _Repository(InMemoryDiagnosisRepository):
++        async def delete_user_data(self, user_id):
++            await _started_is_refused()
++            return await super().delete_user_data(user_id)
++
++    async def _started_is_refused() -> None:
++        with pytest.raises(DiagnosisSessionNotFound):
++            await svc.start_session(uid, "assessment", {}, None)
++        refused.append(svc._active_sessions)
++
++    svc, uid = await _svc(repository=_Repository()), uuid4()
++    await svc.start_session(uid, "assessment", {}, None)
++    await (svc.delete_user_data(uid) if by == "route" else svc.build_erasure().erase(str(uid)))
++    await _started_is_refused()
++    assert refused == [{}, {}]
 +
 +
 +# --- 2. a crisis of an erased user --------------------------------------------------------------------------
@@ -12377,7 +12402,7 @@ index 2dfcbd9..e374d37 100644
  async def test_mvp_121_a_turn_id_that_is_no_uuid_is_replaced(path) -> None:
      publisher = CapturingPublisher()
 diff --git a/services/diagnosis_service/tests/test_mvp_123_sticky_crisis_phase.py b/services/diagnosis_service/tests/test_mvp_123_sticky_crisis_phase.py
-index 6c4d69c..5591f3b 100644
+index 6c4d69c..0bb0105 100644
 --- a/services/diagnosis_service/tests/test_mvp_123_sticky_crisis_phase.py
 +++ b/services/diagnosis_service/tests/test_mvp_123_sticky_crisis_phase.py
 @@ -20,7 +20,11 @@ from structlog.testing import capture_logs
@@ -12431,8 +12456,8 @@ index 6c4d69c..5591f3b 100644
      await _crisis_in_the_outage(svc, store, uid, sid)
 -    await svc.delete_user_data(uid)  # without a repository the stored copy stays
 +    await svc.delete_user_data(uid)
-+    # The mark of the erasure has expired, and there is such a session again (WS-16.13).
-+    await store._client.delete(store._erased_key(uid))
++    # The marks of the erasure have expired, and there is such a session again (WS-16.13).
++    await store._client.delete(store._erased_key(uid), store._ended_key(sid))
 +    svc._erased_users.clear()
 +    stored.version, stored.write_id = 0, ""
 +    await two.save_session_cas_merge(stored)
