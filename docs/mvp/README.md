@@ -6,15 +6,15 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 ## Current state
 
-*Edit this section by hand when the phase changes. Last updated 2026-12-25 15:36 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
+*Edit this section by hand when the phase changes. Last updated 2026-12-25 19:40 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
 
-- **Phase:** W0 to W3 are done and on the branch `claude/sleepy-bell-1va8qc`. The W2 and W3 landing is pushed as `8e17f4d` (15:28 UTC). `main` is `1a720d3` and is untouched; merging to `main` and pull requests stay with the owner.
-- **Correction:** the W3 exit criterion "every PHI access has a row in the audit trail" was **not met** at the barrier. A sweep of all 148 routes of the ten services confirmed 13 routes or cases without an audit row, 6 of them important, in notification, user, safety and orchestrator. Therapy, memory, personality, diagnosis, analytics and config are clean. The planned W3 tasks are all done (64 of 64). The gap is being closed first: WS-13.F5 (notification, user, safety; running) and WS-11.F4 (orchestrator; next).
-- **Counts (15:34 UTC, from the task rows in TRACKER.md):** 276 of 334 done (W0 65, W1 70, W2 77, W3 64); 15 held in review; 10 in progress; 33 not started. 171 files in `exec-state/pending/`.
-- **Held since 15:15:** WS-03.14 (W4) and WS-13.16 with WS-14.21. New patch `W4-JOIN-codec-list.patch` (test only) lands after WS-08.16 and WS-08.18.
-- **Running:** WS-12.F4 (in review), WS-07.10 with WS-08.19, WS-12.15, WS-16.15 with WS-16.18, WS-03.13, WS-04.12, WS-13.F5.
-- **Withdrawn:** the hand-off WS-17.F2 (the memory cache is encrypted since WS-17.F1).
-- **Next:** the PHI-audit gap first (WS-13.F5, WS-11.F4), then the next hourly save (16:29 UTC), then the W4 and W5 lanes (`exec-state/plan/W4-W5-order.md`); WS-08.F1 before the pilot.
+- **Phase:** W0 to W3 are done and on the branch `claude/sleepy-bell-1va8qc` (landing `8e17f4d`, 15:28 UTC). The last save is `45f1e23` (19:32 UTC); the next is at 20:33 UTC. `main` is `1a720d3` and is untouched; merging to `main` and pull requests stay with the owner.
+- **Open W3 point, the audit rows:** the W3 exit criterion "every PHI access has a row" was not met at the barrier: 13 routes or cases in a sweep of 148, plus a 14th found later (`POST /users/account-setup`), now closed. WS-13.F5 and WS-11.F4 are built, reviewed and merged in `w3aud`. Strict live run of `w3aud`: boot and secrets 56, chat 28, crisis 6 passed; faults still running. Left: the last round of WS-11.F4, its merge, the chat part live again, the landing.
+- **Counts (19:33 UTC, from the task rows in TRACKER.md):** 276 of 334 done (W0 65, W1 70, W2 77, W3 64); 25 held in review; 6 in progress; 27 not started. 184 files in `exec-state/pending/`.
+- **W4 (worktree `w4b`):** WS-07.9, WS-07.10 with WS-08.19, WS-03.13, WS-04.12 and WS-16.15 with WS-16.18 are held and joined. WS-12.15 is in its hold check. Seven `W4-JOIN-*` patches land with W4. The first strict live run of `w4b`: crisis 6, faults 14, chat 19 of 21, boot 55 of 60; the 7 failures were test faults and are corrected; boot and chat run again.
+- **Running:** WS-12.F4, WS-03.10, WS-04.13, WS-15.19 with WS-15.21, WS-18.16. **Next:** WS-04.14, WS-05.17, WS-17.15, WS-16.19 with WS-16.20, WS-03.12, WS-06.13.
+- **Before staging:** the `AUDIT_HMAC_KEY` rotation procedure in `docs/runbooks/secrets.md` (hand-off, after WS-03.10).
+- **Container restart at 17:31 UTC:** nothing lost. After a restart: `service docker start`, then `echo 262144 > /sys/fs/cgroup/cpu/docker/cpu.shares`.
 - **Waiting for the owner (other work continues):** WS-12.13 (deletes about 20 unused files); X-05 (named on-call clinicians; blocks go-live); AWS details and clinician names at the end of W5; X-06 (legal); X-07 (public age recipients for SOPS, now due); merge to `main`.
 - **Owner gates:** X-15 and X-04 come after the controlled launch.
 
@@ -22,7 +22,7 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 <!-- mvp:summary:start -->
 
-- Tasks done: **276 / 334** (active 27, blocked 0, deferred 0).
+- Tasks done: **276 / 334** (active 33, blocked 0, deferred 0).
 - Register entries fixed: **283 / 351**.
 - Per-wave and per-workstream counts: [TRACKER.md](TRACKER.md).
 

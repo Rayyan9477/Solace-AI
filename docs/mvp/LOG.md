@@ -11,6 +11,17 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-25 (19:40 UTC): W3 audit fix in `w3aud` (WS-13.F5, WS-11.F4); W4 lanes held and joined in `w4b`; container restart at 17:31 UTC
+- At 19:33 UTC (tracker): 276 of 334 done (W0 65, W1 70, W2 77, W3 64); 25 held in review; 6 in progress; 27 not started. 184 files in `exec-state/pending/`.
+- Container restart at 17:31 UTC; nothing lost. After a restart: `service docker start`, then `echo 262144 > /sys/fs/cgroup/cpu/docker/cpu.shares`.
+- Pushed `45f1e23` (19:32 UTC). Next save 20:33 UTC.
+- W3 audit gap: WS-13.F5 and WS-11.F4 are built, reviewed and merged onto the landed code in `w3aud`. WS-13.F5 is without its W4 parts, applied by hand and reviewed independently. A 14th gap, `POST /users/account-setup`, was found and closed. Strict live run of `w3aud`: boot and secrets 56 passed, chat 28 passed, crisis 6 passed; faults running. Left: the last round of WS-11.F4 (`wf_94cbfdc4-1ed`), its merge, the chat part live again, the landing.
+- W4 (`w4b`): WS-07.9 held (ruling 18:47: four grants of the service matrix removed); WS-07.10 with WS-08.19, WS-03.13, WS-04.12, WS-16.15 with WS-16.18 held and joined. WS-12.15 is in its hold check. Seven `W4-JOIN-*` patches (codec list, pace test, runbook keys, e2e readers, seed text, password rows, unused grants) land with W4.
+- First strict live run of `w4b`: crisis 6 passed, faults 14 passed, chat 19 of 21, boot 55 of 60. All 7 failures were test faults (cause proved for each) and are corrected; boot and chat run again.
+- Running: WS-12.F4, WS-03.10, WS-04.13, WS-15.19 with WS-15.21, WS-18.16. Next: WS-04.14, WS-05.17, WS-17.15, WS-16.19 with WS-16.20, WS-03.12, WS-06.13.
+- Open before staging: the `AUDIT_HMAC_KEY` rotation procedure in `docs/runbooks/secrets.md` (hand-off, after WS-03.10).
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-25 (15:36 UTC): W2 and W3 landed (8e17f4d); PHI-audit gap found by the 148-route sweep, stated as a correction
 - At 15:34 UTC (tracker): 276 of 334 done (W0 65, W1 70, W2 77, W3 64); 15 held in review; 10 in progress; 33 not started. 171 files in `exec-state/pending/`.
 - Landed: the W2 and W3 landing is pushed as `8e17f4d` (15:28 UTC). The next hourly save is at 16:29 UTC.

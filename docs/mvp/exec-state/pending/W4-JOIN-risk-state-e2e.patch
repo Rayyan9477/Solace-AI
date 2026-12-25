@@ -1,0 +1,26 @@
+diff --git a/tests/e2e/test_w3_privacy.py b/tests/e2e/test_w3_privacy.py
+index 80362ca..b6259aa 100644
+--- a/tests/e2e/test_w3_privacy.py
++++ b/tests/e2e/test_w3_privacy.py
+@@ -96,6 +96,7 @@ SEEDED_TABLES = {
+     "diagnosis": ("diagnosis_sessions",),
+     "personality": ("personality_profiles",),
+     "safety": ("escalations",),
++    "risk state": ("safety_user_risk_state",),
+     "notification": ("notifications",),
+     "user": ("user_preferences",),
+     "second factor": ("user_mfa_factors",),
+diff --git a/tests/solace_testing/test_mvp_039_w3_privacy_suite.py b/tests/solace_testing/test_mvp_039_w3_privacy_suite.py
+index d439303..20274cc 100644
+--- a/tests/solace_testing/test_mvp_039_w3_privacy_suite.py
++++ b/tests/solace_testing/test_mvp_039_w3_privacy_suite.py
+@@ -37,7 +37,8 @@ STORES = {
+     "memory_records": ("memory-service", "user memory"),
+     "treatment_plans": ("therapy-service", "user therapy"), "diagnosis_sessions": ("diagnosis-service", "user diagnosis"),
+     "personality_profiles": ("personality-service", "user"), "notifications": ("notification-service", "user"),
+-    "escalations": ("safety-service", "user"), "crisis_alerts": ("notification-service", "user"),
++    "escalations": ("safety-service", "user"), "safety_user_risk_state": ("safety-service", "user"),
++    "crisis_alerts": ("notification-service", "user"),
+     "user_preferences": ("user-service", "user"), "user_mfa_factors": ("user-service", "user"),
+     "mfa_recovery_codes": ("user-service", "user"), "password_reset_tokens": ("user-service", "user"), "a_table_of_tomorrow": ("safety-service", "user"),
+ }

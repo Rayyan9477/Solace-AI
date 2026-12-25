@@ -1019,10 +1019,10 @@ index cb04847..2449098 100644
    postgres-ca.crt:
 diff --git a/docs/mvp/exec-state/reports/WS-03.10-report.md b/docs/mvp/exec-state/reports/WS-03.10-report.md
 new file mode 100644
-index 0000000..34de1df
+index 0000000..6c80325
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-03.10-report.md
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,133 @@
 +# WS-03.10 report: key escrow, key ids in the backup manifests, no restore onto wrong keys
 +
 +Base tree `70754b7ce225332ee80c931811ada485b017e869` (made by an attempt that was interrupted right after it; nothing else was done then).
@@ -1122,6 +1122,40 @@ index 0000000..34de1df
 +   chat is readable through the API. WS-05.17 can take this case.
 +
 +Also not proved: the real Alpine image (as in WS-03.9), S3, and a ceremony with real custodians.
++
++## Fix round 1
++
++Every finding is closed. No git writes, no file beyond the declared ones.
++
++| Finding | What changed | Test |
++|---|---|---|
++| SPEC-1, IMPORTANT-1 (`/plain`) | The runbook has the whole `docker run` command with `--tmpfs "/plain:mode=0700,uid=$(id -u),gid=$(id -g)"`. | The escrow blocks now run in the shell that the runbook itself starts: its own `docker run` lines, on a copy of `deploy/`, as uid 1000, with no path replaced. Only the host render still runs as root, as on the host. |
++| IMPORTANT-2 (a custodian leaves) | Step 2 runs `sops rotate -i` after `updatekeys`, so no change of the list keeps the old data key. "When a custodian leaves" asks for step 2 and new values in every environment, new bundles, and the destruction of both offline media. The short way is left for a key that nobody else can have. The table says which earlier versions a custodian opens. "Re-key" sent a custodian's leak into a block that needs a new operator key; it points to step 2 now. | `test_a_custodian_who_left_cannot_open_what_is_written_later`: the attack of the finding, with the leaver's key and the `sops.age` list of the older file. |
++| SPEC-2 (abandoned timeline) | Nothing in the script. | `test_a_later_base_that_a_restore_left_behind_asks_for_no_key`; without `on_line` it fails. |
++| MINOR-1 (stop segment) | The segment in which the replay stops counts as reached: exit 3. The same gap one step earlier: a restore that ends before a later base with other keys cannot know when the rotation was, so it goes on and says so (`the later base backup ... has other keys`; in the backup runbook). | `test_the_segment_in_which_a_replay_stops_counts_too`, `test_a_restore_that_ends_before_a_base_with_other_keys_says_so` |
++| MINOR-2 (unknown recipients) | `--check` takes the deploy key from the file's rule in `.sops.yaml` and refuses every other recipient by its public key, and a file without the deploy key. Counting alone does not find the second case of the finding (a former custodian in the place of the deploy key). A pgp, kms or other key beside age is refused too. | 9 new test functions or cases of `test_mvp_350_key_escrow.py` |
++
++Existing tests adapted, setup only: `test_mvp_348` (2) and `test_mvp_352` (1) get a `.sops.yaml` beside their file.
++
++RED, on the code of before this round (the runbook with the full command, but the old option):
++
++    test_mvp_037_backup_scripts.py    2 failed (exit 0 instead of 3; no message); the abandoned timeline passed, so the mutation is its RED
++    test_mvp_350_key_escrow.py        26 failed, 50 passed. Among them:
++                                      key_escrow: Permission denied: /plain/keys.json
++                                      A: synthetic-after / the leaver opens /keys/spliced.sops.yaml
++
++GREEN and regression: @@RESULTS@@
++
++Mutations on a copy: 14, of which 13 are caught. The survivor changes nothing: without `len(others) != 1`, the pattern after it refuses two joined keys as well.
++
++Proposed rulings:
++
++11. `--check` needs `.sops.yaml` beside the SOPS file and fails without it - it is the only place that names the deploy key - the tree must hold it;
++    the runbook already writes it there.
++12. An earlier version of a file is checked by count only - it may have the deploy key of its time - a former custodian in the place of that key passes there.
++13. A restore that ends before a base with other keys only says so - refusing would break the restore to a moment before a rotation with the old
++    keys - the operator has to read one line.
++14. A custodian who leaves means new values in every environment - they could read them all - a full re-key each time.
 diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
 index 34b61c8..7e12a61 100644
 --- a/docs/runbooks/backup-restore.md

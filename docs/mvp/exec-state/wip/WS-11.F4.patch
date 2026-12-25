@@ -1,5 +1,5 @@
 diff --git a/docs/mvp/exec-state/reports/WS-11.F4-report.md b/docs/mvp/exec-state/reports/WS-11.F4-report.md
-index a2dd203..874eb71 100644
+index a2dd203..171f098 100644
 --- a/docs/mvp/exec-state/reports/WS-11.F4-report.md
 +++ b/docs/mvp/exec-state/reports/WS-11.F4-report.md
 @@ -9,6 +9,7 @@ Status: DONE. Base tree `b8188b06eed5f07a40be67491e9336d7f401b2b8`; the head tre
@@ -19,21 +19,21 @@ index a2dd203..874eb71 100644
  2. A DENIED row names the thread that the caller asked for, with an empty subject - as WS-15.15; without it nobody can see whose thread was tried - cost if wrong: a query by `resource_id` must leave out `denied`.
  3. A thread that is not made of UUIDs is stored as `sha256:<digest>` - the client picks the session in `<user>:<session>`, so it can be a name - cost if wrong: such a thread is looked up by its digest.
  4. A missing consent is DENIED with the caller as subject and no thread - the message is theirs, and nobody has compared the thread - cost if wrong: one argument.
-@@ -92,5 +93,51 @@ Regression:
+@@ -92,5 +93,100 @@ Regression:
  
  Proposed rulings:
  
 -1. In place of ruling 1 above: a 429 has a row when it shows a crisis object, one at a time for a user. A 422 and a socket frame that is over the limit, not valid or without a valid token have none, also when they show a crisis - the brief names only the 429, nothing of the message is stored, and a HIGH or CRITICAL one has the row of its page - cost if wrong: an ELEVATED message in one of these is found in the logs only; one row at the 422 and one in `_ws_answer`.
 -2. A user's second crisis 429 while the row of the first is still written has no row of its own - see the bound above - cost if wrong: the count of such 429s in the trail is too low; the actor and the patient are there.
 +1. (Replaced by the controller's rule, see Closing round 1.) In place of ruling 1 above: a 429 has a row when it shows a crisis object, one at a time for a user. A 422 and a socket frame that is over the limit, not valid or without a valid token have none, also when they show a crisis - the brief names only the 429, nothing of the message is stored, and a HIGH or CRITICAL one has the row of its page - cost if wrong: an ELEVATED message in one of these is found in the logs only; one row at the 422 and one in `_ws_answer`.
-+2. (Holds for every refused message since Closing round 1.) A user's second crisis 429 while the row of the first is still written has no row of its own - see the bound above - cost if wrong: the count of such 429s in the trail is too low; the actor and the patient are there.
++2. (Withdrawn, see Closing round 2.) A user's second crisis 429 while the row of the first is still written has no row of its own - see the bound above - cost if wrong: the count of such 429s in the trail is too low; the actor and the patient are there.
 +
 +## Closing round 1
 +
 +Finding RULE-1, by the controller's rule: whoever is known and is shown a crisis object leaves exactly one row for that message.
 +
 +- **One helper:** `_AuditTrail.shown_crisis(code, status)` in `api.py`, for REST and sockets. The row is `phi_write`, `denied`, `chat_turn`, with the caller as actor and patient, no thread, and the code of the refusal. `rate_limited()` and `_audit_refused_crisis()` are gone.
-+- **One bound:** the places moved from `main.py` to `api.py` (`_Places`, `_refused_rows`): one row at a time for a user, 64 for a process, over REST and sockets together. A lost row logs `chat_refused_message_without_audit_row` with the code (it was `chat_refused_crisis_without_audit_row`).
++- **One bound (replaced, see Closing round 2):** the places moved from `main.py` to `api.py` (`_Places`, `_refused_rows`): one row at a time for a user, 64 for a process, over REST and sockets together. A lost row logs `chat_refused_message_without_audit_row` with the code (it was `chat_refused_crisis_without_audit_row`).
 +- **Nothing waits:** every row is still a background task of its own.
 +
 +| Where a crisis is shown without a turn | Code of the row |
@@ -72,7 +72,56 @@ index a2dd203..874eb71 100644
 +1. A calm message with an expired token has no row - the rule asks for one when a crisis is shown, and an expired token is no missing consent or foreign thread - cost if wrong: one line in `_ws_answer`.
 +2. Messages that are screened together, in one 422, 429 or one read of a closing socket, have one row - they get one crisis object and one page - cost if wrong: a `count` in the row.
 +3. A message that a client left behind has a row when it has a crisis object, although nobody may have seen it - a flush into a dead connection can succeed, and another socket of the user or a replay can show it - cost if wrong: some rows for alerts that were not seen.
-+4. The bound can lose a row: a second refused message of the same user while the first row is still written, some milliseconds - the rule puts the rows of others first; the loss is logged - cost if wrong: the count of the refusals is too low, the actor and the patient are there.
++4. (Withdrawn, see Closing round 2.) The bound can lose a row: a second refused message of the same user while the first row is still written, some milliseconds - the rule puts the rows of others first; the loss is logged - cost if wrong: the count of the refusals is too low, the actor and the patient are there.
++
++## Closing round 2
++
++All six findings come from one bound: a refused row had a place or was dropped. It is now a queue, for the whole class.
++
++- **`_RefusedRows` in `api.py`:** every row of a refused message or socket goes through it: missing consent, foreign thread and `shown_crisis`, over REST, in a batch and on a socket. One is written at a time in a process, and the users take turns. The second write slot stays free for the rows of turns and reads.
++- **No row is dropped because another is still written.** The time limit of a write (4.5 s) begins when its turn comes, so waiting loses nothing.
++- **Limit:** 2000 waiting rows for a process. At the limit the user with the most waiting rows loses the newest one; users with as many as the others lose none to them. A lost row, also one that still waits when the process ends, is on `solace_audit_write_failures_total` and in `audit_write_failed` (`QueueFull`, `CancelledError`), with the ids of its own request.
++- **Removed:** `bounded`, `has_row`, `_refused_rows` as places, `MAX_REFUSED_AUDIT_ROWS` and the log line `chat_refused_message_without_audit_row`. `_Places` was then used by `main.py` only and is `_ScreenPlaces` there again.
++
++| Finding | Result |
++|---|---|
++| X1-SAFE-1 | The row of the handshake goes through the queue. 300 refused sockets of one user (long session id, NUL, no consent): 300 rows, and the turn and the refused message of another user are among the next six rows written. |
++| X1-SAFE-2 | `_WsCloseError.row` is the row itself. When it was lost, the first message that is shown a crisis gets its own. |
++| X1-SAFE-3, X1-TEST-1 | Refused messages close together have a row each, with writes of 0, 5, 100 and 500 ms: invalid frames, three parallel 422, over the limit and then the 4429. |
++| X1-TEST-2 | New case: the service closes the socket (4401, 1001) while the token of a crisis frame is checked. One row. |
++| X1-TEST-3 | New case: two 403 over REST with a store that hangs: both rows are asked for. |
++
++- **Found on the way:** the rows of foreign threads and missing consents over REST were not bounded. The rate limiter counts a batch as one request, and it can have ten such rows: 6 batches with writes of 0.2 s cost another user the row of their turn. They go through the queue too.
++
++Tests that pinned the old behaviour, all changed:
++
++- `test_rest_and_socket_share_one_row_at_a_time_for_a_user`: now `test_the_rows_of_refused_messages_are_written_one_at_a_time_and_the_users_take_turns`; it expects every row.
++- `test_all_users_together_have_a_limited_number_of_rows_of_refused_messages`: now `test_the_refused_messages_of_many_users_push_out_no_row`; 100 users, no loss.
++- `test_a_user_without_consent_who_opens_one_socket_after_the_other_has_one_row_at_a_time`: now `test_a_user_who_opens_one_refused_socket_after_the_other_pushes_out_no_row`.
++- `test_ws11_f4_a_429_with_a_crisis_leaves_one_row_and_waits_for_none`: the second 429 of a user has its row, after the first.
++- `test_each_message_of_a_batch_has_a_row`: the denied rows can come after the others.
++- `test_a_store_that_hangs_or_fails_changes_no_answer_and_no_time`: waits for the queue before it counts the rows. The time of the answers is measured as before.
++
++RED on the code of closing round 1 (tree `691e19c`): 18 failed, 123 passed. 12 fail on rows that are missing or come too late, for example `[1, 2, 3] == [2, 5, 7]` and `0 == 1`. 6 fail because `_RefusedRows` does not exist; without that line the two X1-SAFE-2 cases without consent have 1 row for 3 refusals. X1-TEST-2 and X1-TEST-3 ask for tests of code that was right: their RED is a mutant, except that the X1-TEST-3 flood fails on the old code.
++
++GREEN: `test_ws11_f4_audit_rows.py` 141 passed, `test_mvp_160_refused_chat_message.py` 57 passed.
++
++Mutants on a copy: 23. Three passed at first and got a case: the oldest row is lost and not the newest, a consent refusal with a message counts twice, REST consent rows outside the queue. Each fails a case now.
++
++Regression:
++
++- `services/orchestrator_service/tests`: 8642 passed
++- `tests/contracts`: 137 passed
++- `tests/integration`: 435 passed
++- The 2 real-PostgreSQL cases were not run (no Docker in this round).
++- ruff: no new finding in `api.py` and `main.py`.
++
++Rulings:
++
++1. One refused row at a time for a process, and not one for each user - with one for each user, 100 users fill both slots and cost others their rows; the writes wait for one chain lock anyway - cost if wrong: a refused row waits behind one hanging write, up to 4.5 s.
++2. At 2000 waiting rows some are lost - memory has to end somewhere; the user with the most pays - cost if wrong: one constant.
++3. The time in a queued row is that of its write, not of the refusal - `audit()` sets it and takes none, and `audit_runtime.py` is not in this task; the request id leads to the log line of the message - cost if wrong: an `occurred_at` argument in `audit()`.
++4. Rows that still wait 4.8 s after a stop began are lost and reported - the runtime gives a step 5 s - cost if wrong: as before for every other row.
 diff --git a/services/orchestrator_service/src/api.py b/services/orchestrator_service/src/api.py
 index 253ac0f..2a2fcce 100644
 --- a/services/orchestrator_service/src/api.py
@@ -735,7 +784,7 @@ index 0cd52d5..1436da2 100644
      small: _ScreenPlaces | None,
      pace: _LargeBodyPace,
 diff --git a/services/orchestrator_service/tests/test_mvp_160_refused_chat_message.py b/services/orchestrator_service/tests/test_mvp_160_refused_chat_message.py
-index 8e946a5..7b692a8 100644
+index 8e946a5..c8b7bac 100644
 --- a/services/orchestrator_service/tests/test_mvp_160_refused_chat_message.py
 +++ b/services/orchestrator_service/tests/test_mvp_160_refused_chat_message.py
 @@ -314,7 +314,7 @@ async def test_the_429_does_not_wait_for_a_slow_page_or_screen(edge, jwt_manager
@@ -747,7 +796,7 @@ index 8e946a5..7b692a8 100644
      from services.orchestrator_service.src import main
  
      levels = ["ELEVATED", "HIGH", None, "HIGH", "HIGH"]
-@@ -342,23 +342,23 @@ async def test_ws11_f4_a_429_with_a_crisis_leaves_one_row_and_waits_for_none(edg
+@@ -342,23 +342,48 @@ async def test_ws11_f4_a_429_with_a_crisis_leaves_one_row_and_waits_for_none(edg
          with capture_logs() as logs:
              first = await send()
              assert first.json()["crisis"]["level"] == "ELEVATED" and len(rows) == 1  # which pages nobody
@@ -776,11 +825,36 @@ index 8e946a5..7b692a8 100644
          "request_id": first.headers["X-Request-ID"]}
 -    assert rows[2]["action"] == f"POST {BATCH}" and CRISIS_TEXT not in repr(rows)
 +    assert rows[3]["action"] == f"POST {BATCH}" and CRISIS_TEXT not in repr(rows)
++
++
++@pytest.mark.parametrize("path, body", [(CHAT, {"message": CRISIS_TEXT}), (BATCH, [{"message": CRISIS_TEXT}] * 2)],
++                         ids=["chat", "batch"])
++def test_ws11_f4_no_429_waits_for_its_row_not_even_a_moment(edge, jwt_manager, monkeypatch, in_virtual_time, path, body):
++    """Measured on the clock of the loop: a wait with a time limit counts too."""
++    from services.orchestrator_service.src import main
++
++    async def screened(*args, **kwargs):
++        return CrisisInfo(level="HIGH", categories=["synthetic"], resources=[], resources_version="test-1")
++    asked = []
++
++    async def hang(event_type, **fields):
++        asked.append(event_type)
++        await asyncio.Event().wait()
++    monkeypatch.setattr(audit_runtime, "audit", hang)
++    monkeypatch.setattr(main, "_crisis_of_refused", screened)
++
++    async def work():
++        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=edge()), base_url="http://edge") as client:
++            for _ in range(2):  # the second one's row waits for the first one's
++                answer = await client.post(path, json=body, headers=_bearer(jwt_manager))
++                assert _is_refused(answer) and answer.json()["crisis"]["level"] == "HIGH"
++    _, seconds = in_virtual_time(work)
++    assert seconds < 0.05 and asked == [AuditEventType.PHI_WRITE]
  
  
  def test_the_429_can_be_read_by_a_browser_and_carries_the_request_id(edge, jwt_manager, monkeypatch):
 diff --git a/services/orchestrator_service/tests/test_ws11_f4_audit_rows.py b/services/orchestrator_service/tests/test_ws11_f4_audit_rows.py
-index c7fe5e6..5ab0096 100644
+index c7fe5e6..b7de887 100644
 --- a/services/orchestrator_service/tests/test_ws11_f4_audit_rows.py
 +++ b/services/orchestrator_service/tests/test_ws11_f4_audit_rows.py
 @@ -15,14 +15,18 @@ from uuid import uuid4
@@ -861,7 +935,7 @@ index c7fe5e6..5ab0096 100644
  
  
  @pytest.mark.asyncio
-@@ -616,6 +630,525 @@ async def test_a_socket_whose_thread_is_refused_gets_no_replay(store):
+@@ -616,6 +630,563 @@ async def test_a_socket_whose_thread_is_refused_gets_no_replay(store):
          ("phi_read", "failure", None, OWN_SOCKET), ("phi_write", "denied", None, OWN_SOCKET)]
  
  
@@ -998,6 +1072,11 @@ index c7fe5e6..5ab0096 100644
 +    _limits(app, max_per_user=0)
 +
 +
++async def _over_the_limit(app, monkeypatch, jwt, wire):
++    _limits(app, messages_per_minute=0)
++    wire.say(chat(CALM_TEXT), chat(CALM_TEXT))
++
++
 +def _closed_by_the_service(close_code):
 +    async def closed(app, monkeypatch, jwt, wire):
 +        limiter = _limits(app)
@@ -1015,8 +1094,9 @@ index c7fe5e6..5ab0096 100644
 +@pytest.mark.parametrize("text", [CALM_TEXT, CRISIS_TEXT], ids=["calm", "crisis"])
 +@pytest.mark.parametrize("end, code, closed", [
 +    (_idle, "IDLE_TIMEOUT", 1000), (_expired_while_idle, "auth_expired", 4401), (_over_the_cap, "TOO_MANY_CONNECTIONS", 4429),
-+    (_closed_by_the_service(4401), "auth_expired", 4401), (_closed_by_the_service(1001), "CLOSED_BY_SERVER", 1001)],
-+    ids=["idle", "expired", "too many sockets", "erased user", "closed"])
++    (_over_the_limit, "RATE_LIMITED", 4429), (_closed_by_the_service(4401), "auth_expired", 4401),
++    (_closed_by_the_service(1001), "CLOSED_BY_SERVER", 1001)],
++    ids=["idle", "expired", "too many sockets", "too many messages", "erased user", "closed"])
 +async def test_a_message_that_crosses_the_close_and_shows_a_crisis_leaves_one_row(store, monkeypatch, jwt, text, end, code,
 +                                                                                closed):
 +    app = await _app()
@@ -1071,6 +1151,38 @@ index c7fe5e6..5ab0096 100644
 +    wire.say(chat(CRISIS_TEXT), chat(CRISIS_TEXT))  # one alert, and one page
 +    assert kinds(await wire.ended()) == ["safety.alert"] and wire.code == 4429
 +    assert _is_denied(await store.row(), "TOO_MANY_CONNECTIONS")
++
++
++class Unreading(Wire):
++    """A client that takes no ``safety.alert``: ``sending`` is set when the first one begins, and it never ends."""
++
++    def __init__(self, *args, **kwargs):
++        self.sending = asyncio.Event()
++        super().__init__(*args, **kwargs)
++
++    async def _send(self, message):
++        if message["type"] == "websocket.send" and json.loads(message["text"])["type"] == "safety.alert":
++            self.sending.set()
++            await asyncio.Event().wait()
++        await super()._send(message)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("limits, said, code", [
++    ({}, [chat(CRISIS_TEXT, thread_id=7)], "INVALID_FRAME"),
++    ({"messages_per_minute": 0}, [chat(CALM_TEXT), chat(CRISIS_TEXT)], "RATE_LIMITED"),
++    ({"max_per_user": 0}, [chat(CRISIS_TEXT)], "TOO_MANY_CONNECTIONS")],
++    ids=["the socket stays open", "the message closes the socket", "the socket was closing"])
++async def test_a_stop_while_the_alert_of_a_refused_message_is_sent_keeps_its_row(store, limits, said, code):
++    app = await _app()
++    _limits(app, **limits)
++    wire = Unreading(app, SESSION)
++    wire.say(*said)
++    async with asyncio.timeout(5):
++        await wire.sending.wait()
++    wire.handler.cancel()
++    await asyncio.wait({wire.handler})
++    assert wire.handler.cancelled() and _is_denied(await store.row(), code)
 +
 +
 +@pytest.mark.asyncio
@@ -1387,7 +1499,7 @@ index c7fe5e6..5ab0096 100644
  # --- what a row says --------------------------------------------------------------------------------------------------
  
  
-@@ -693,10 +1226,16 @@ async def _everything():
+@@ -693,10 +1264,16 @@ async def _everything():
  
  @pytest.mark.parametrize("trouble", ["hung", "fails"])
  def test_a_store_that_hangs_or_fails_changes_no_answer_and_no_time(store, virtual_time, trouble):
@@ -1406,7 +1518,7 @@ index c7fe5e6..5ab0096 100644
      assert before == ([200, 404, 200, 200, 404, *["safety.alert", "chat.response"] * 2,
                         "connected", *["safety.alert", "chat.response"] * 2, "safety.alert"], 4403)
      assert after == before and abs(slower - seconds) < 0.05
-@@ -719,6 +1258,27 @@ def test_a_stop_waits_for_the_rows_that_are_still_written(store, virtual_time):
+@@ -719,6 +1296,27 @@ def test_a_stop_waits_for_the_rows_that_are_still_written(store, virtual_time):
      assert left == 0 and 4 < seconds < 5
  
  

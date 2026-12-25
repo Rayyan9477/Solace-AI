@@ -1,0 +1,947 @@
+diff --git a/docker-compose.observability.yml b/docker-compose.observability.yml
+index 7cc3780..dd81321 100644
+--- a/docker-compose.observability.yml
++++ b/docker-compose.observability.yml
+@@ -1,17 +1,38 @@
+ # Solace-AI alerting (MVP-036, WS-04.7): Alertmanager for the rules in infrastructure/prometheus/rules/solace.yml, and
+-# node-exporter for the disks of the host, the backups and the nightly audit check (MVP-044, WS-04.12).
++# node-exporter for the disks of the host, the backups and the nightly audit check (MVP-044, WS-04.12). And autoheal,
++# which restarts an app service whose /live check fails (MVP-119, WS-04.13): Docker itself restarts only what exits.
+ #
+ # Add it after the base files, for example:
+ #   docker compose --env-file /etc/solace/production.env -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.observability.yml -f docker-compose.backup.yml up -d
+-# Without this file Prometheus still evaluates the rules, but nobody is mailed.
++# Without this file Prometheus still evaluates the rules, but nobody is mailed, and a hung service stays hung.
+ #
+ # It adds services only and redefines no base service. The recipient and the relay have no default, so an alert
+ # can never go to a placeholder address. The alertmanager environment is exactly the six ALERTMANAGER_* rows of
+ # deploy/env/env-contract.yaml; the password is a file, like every secret (docker-compose.yml, SECRETS): in strict the
+ # file ALERTMANAGER_SMTP_PASSWORD of SOLACE_SECRETS_DIR (empty: no login), never a line of the env file.
+ # Runbook: docs/runbooks/alerting.md.
++
++# As x-hardening of docker-compose.yml (MVP-354); an anchor does not reach over files. Nothing here keeps a capability.
++# Compose refuses a pids_limit that deploy.resources.limits does not repeat.
++x-hardening: &hardening
++  cap_drop: [ALL]
++  security_opt: ["no-new-privileges:true"]
++  pids_limit: 256
++
+ services:
+   alertmanager:
++    <<: *hardening
++    # read_only: true in staging and production. Not in dev, where the password is inline in docker-compose.yml: compose
++    # does not start a read-only container with an inline config. Any other ENVIRONMENT has no such file and is refused.
++    extends:
++      file: docker/read-only/${ENVIRONMENT:-development}.yml
++      service: root-filesystem
++    deploy:
++      resources:
++        limits:
++          cpus: "0.5"
++          memory: 256M
++          pids: 256
+     image: prom/alertmanager:v0.27.0
+     # renders the config from the environment, refuses an unusable one (exit 64), then execs alertmanager
+     entrypoint: ["/bin/sh", "/etc/alertmanager-src/render-config.sh"]
+@@ -58,9 +79,14 @@ services:
+     # /host shows it every file of the host, so it runs as a user that owns none and is in no group. Not as the 65534 of
+     # its image: that uid reads the relay password (SECRET_READER_UIDS in deploy/env/registry.py).
+     user: "65533:65533"
++    <<: *hardening
+     read_only: true
+-    cap_drop: [ALL]
+-    security_opt: ["no-new-privileges:true"]
++    deploy:
++      resources:
++        limits:
++          cpus: "0.5"
++          memory: 128M
++          pids: 256
+     volumes:
+       # Docker mounts "/" as rslave by itself, so a volume that is mounted later shows up too. Do not write rslave here:
+       # Docker then refuses to start on a host whose root mount is private, instead of falling back.
+@@ -82,7 +108,93 @@ services:
+         max-size: "10m"
+         max-file: "3"
+ 
++  # The only container with the Docker socket. Our rules, not the switches of the image, decide what passes: see the file.
++  docker-socket-proxy:
++    image: tecnativa/docker-socket-proxy:0.3.0
++    <<: *hardening
++    read_only: true
++    pids_limit: 64
++    deploy:
++      resources:
++        limits:
++          cpus: "0.5"
++          memory: 64M
++          pids: 64
++    # the image's own entrypoint writes its rules over ours first
++    entrypoint: ["haproxy", "-db", "-f", "/usr/local/etc/haproxy/haproxy.cfg"]
++    # root without a capability: it owns the socket, so it needs none
++    volumes:
++      - ./infrastructure/docker-socket-proxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
++      - /var/run/docker.sock:/var/run/docker.sock:ro
++      - docker_proxy_sock:/sock
++    networks:
++      - socketproxy
++    # healthy: Docker answers through the proxy
++    healthcheck:
++      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:2375/_ping"]
++      interval: 30s
++      timeout: 5s
++      retries: 3
++      start_period: 10s
++    restart: unless-stopped
++    logging:
++      driver: json-file
++      options:
++        max-size: "10m"
++        max-file: "3"
++
++  # Restarts a container with the label solace.autoheal: "true" (the nine app services) that Docker calls unhealthy. The
++  # label has no project in it: it does so for every compose project on this host.
++  autoheal:
++    image: willfarrell/autoheal:1.2.0
++    <<: *hardening
++    read_only: true
++    pids_limit: 64
++    deploy:
++      resources:
++        limits:
++          cpus: "0.5"
++          memory: 64M
++          pids: 64
++    environment:
++      AUTOHEAL_CONTAINER_LABEL: solace.autoheal
++      AUTOHEAL_INTERVAL: "10"
++      AUTOHEAL_START_PERIOD: "90"
++      # The stop_grace_period of the app services, which a restart through the API ignores: safety-service and
++      # orchestrator-service hold crisis events in memory and write them while they stop. curl must wait longer than that.
++      AUTOHEAL_DEFAULT_STOP_TIMEOUT: "60"
++      CURL_TIMEOUT: "120"
++      # a unix socket, because 1.2.0 takes tcp:// for TLS with client certificates; so it needs no network at all
++      DOCKER_SOCK: /sock/proxy.sock
++    network_mode: none
++    volumes:
++      - docker_proxy_sock:/sock:ro
++    # it looks for the socket once, when it starts
++    depends_on:
++      docker-socket-proxy:
++        condition: service_healthy
++    # healthy: it reaches Docker. The check of the image asks for a process named autoheal and finds itself.
++    healthcheck:
++      test: ["CMD", "curl", "-fsS", "-m", "4", "-o", "/dev/null", "--unix-socket", "/sock/proxy.sock", "http://localhost/containers/json?limit=1"]
++      interval: 30s
++      timeout: 5s
++      retries: 3
++      start_period: 10s
++    restart: unless-stopped
++    logging:
++      driver: json-file
++      options:
++        max-size: "10m"
++        max-file: "3"
++
++networks:
++  # docker-socket-proxy and who reads through it, nobody else; no way out of the host
++  socketproxy:
++    internal: true
++
+ volumes:
+   alertmanager_data:
++  # the socket of docker-socket-proxy for autoheal
++  docker_proxy_sock:
+   # the same volume as in docker-compose.backup.yml, whose agent writes it (IF-18)
+   solace_textfile_metrics:
+diff --git a/docker-compose.yml b/docker-compose.yml
+index 373065d..718b652 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -165,11 +165,13 @@ x-app-service: &app-service
+   group_add: *secrets-group
+ 
+ # IF-18: app healthchecks probe /live (liveness only; /ready gates traffic, not restarts).
++# autoheal restarts an unhealthy service, and /live answers only after the start, which took up to 106 s on a loaded host.
++# So the start period is long, or a slow start would be cut off for ever. The first good probe ends it.
+ x-live-healthcheck: &live-healthcheck
+   interval: 15s
+   timeout: 5s
+   retries: 3
+-  start_period: 60s
++  start_period: 180s
+ 
+ # Shared by the five LLM services (orchestrator, safety, therapy, diagnosis, personality; D-04).
+ # Dev may choose portkey (synthetic data only) or bedrock; the strict overlay pins bedrock and removes
+diff --git a/docker/read-only/development.yml b/docker/read-only/development.yml
+new file mode 100644
+index 0000000..37c256d
+--- /dev/null
++++ b/docker/read-only/development.yml
+@@ -0,0 +1,4 @@
++# dev and test: compose refuses to start a read-only container that has an inline config (alertmanager in docker-compose.observability.yml extends this)
++services:
++  root-filesystem:
++    read_only: false
+diff --git a/docker/read-only/production.yml b/docker/read-only/production.yml
+new file mode 100644
+index 0000000..17d4a75
+--- /dev/null
++++ b/docker/read-only/production.yml
+@@ -0,0 +1,4 @@
++# strict: every config of the container is a file (alertmanager in docker-compose.observability.yml extends this)
++services:
++  root-filesystem:
++    read_only: true
+diff --git a/docker/read-only/staging.yml b/docker/read-only/staging.yml
+new file mode 100644
+index 0000000..17d4a75
+--- /dev/null
++++ b/docker/read-only/staging.yml
+@@ -0,0 +1,4 @@
++# strict: every config of the container is a file (alertmanager in docker-compose.observability.yml extends this)
++services:
++  root-filesystem:
++    read_only: true
+diff --git a/docker/read-only/test.yml b/docker/read-only/test.yml
+new file mode 100644
+index 0000000..37c256d
+--- /dev/null
++++ b/docker/read-only/test.yml
+@@ -0,0 +1,4 @@
++# dev and test: compose refuses to start a read-only container that has an inline config (alertmanager in docker-compose.observability.yml extends this)
++services:
++  root-filesystem:
++    read_only: false
+diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
+index b46c40f..f392bce 100644
+--- a/docs/runbooks/alerting.md
++++ b/docs/runbooks/alerting.md
+@@ -27,7 +27,7 @@ Start Alertmanager with the rest of the stack:
+ docker compose up -d
+ ```
+ 
+-Without `docker-compose.observability.yml` the rules still run, but nobody is mailed, and nothing measures the disks. Without `docker-compose.backup.yml` nothing is backed up ([backup runbook](backup-restore.md)), and [BackupStale](#backupstale) and [WalArchiveStale](#walarchivestale) fire.
++Without `docker-compose.observability.yml` the rules still run, but nobody is mailed, nothing measures the disks, and nothing restarts a service that hangs. Without `docker-compose.backup.yml` nothing is backed up ([backup runbook](backup-restore.md)), and [BackupStale](#backupstale) and [WalArchiveStale](#walarchivestale) fire.
+ 
+ | Variable | Meaning |
+ |---|---|
+@@ -82,6 +82,7 @@ To see when it failed, ask for the same expression over time: `docker compose ex
+ ## What alerting cannot see
+ 
+ - **Alerting itself.** Nothing reports that Prometheus, Alertmanager or the mail relay is down. After every deploy and at every shift change, check that `docker compose ps alertmanager` shows `healthy` and send the test alert.
++- **Whether autoheal works.** Nothing reports that `autoheal` or `docker-socket-proxy` is down; then a service that hangs stays hung, and [ServiceNotReady](#servicenotready) is the only mail. `docker compose ps autoheal docker-socket-proxy` must show both `healthy`.
+ - **A mail outage of more than an hour.** Alertmanager gives up on a mail after 1 minute and tries again while the alert still fires. An alert that ends before its first mail got out is never mailed. A single failure keeps its alert firing for 1 hour, so a failure that is older than that when the relay or Alertmanager comes back leaves no mail. A restart of Prometheus also ends that hour early. After such an outage, read what fired: `docker compose exec prometheus promtool query range --start=<unix time> --end=<unix time> --step=1m http://localhost:9090 'ALERTS{alertstate="firing"}'`.
+ - **A gauge that no service exports.** Its rule never fires. [CrisisMetricMissing](#crisismetricmissing) watches four crisis gauges. After a deploy, run `count(solace_service_ready)` by hand: an empty answer means the rule is blind.
+ - **A disk that node-exporter may not look at.** [HostDiskUsage](#hostdiskusage) watches only the file systems that it can measure. After a deploy, run `node_filesystem_device_error == 1`: each answer is a mount point that nobody watches. `node_filesystem_size_bytes` must list the root file system and the volume of `BACKUP_TARGET_DIR`.
+@@ -245,6 +246,30 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
+ 
+ **Escalate** to the on-call clinical lead at once if safety-service, orchestrator-service or notification-service is down: people in crisis may get no answer, or no clinician is told. Otherwise tell the owner of the service.
+ 
++## ContainerUnhealthy
++
++**Meaning.** One of two things happened to the service in the mail. Its process is a new one since at most 15 minutes: it hung and autoheal restarted it, it crashed and Docker restarted it, or somebody deployed it. Or one of its background tasks has ended, and autoheal is about to restart it. Metrics: `process_start_time_seconds` and `solace_background_task_up`.
++
++Autoheal restarts an app service after about 1 minute of failed `/live` checks. The service gets 60 seconds to finish and is then killed. Prometheus cannot scrape a hung process, so for a hang this mail comes after the restart, and [ServiceNotReady](#servicenotready) may come first.
++
++**A deploy or a restart by hand raises it too**, once for each service that was recreated, and it ends about 20 minutes later. Silence it for the planned time, before you start:
++
++```bash
++docker compose exec alertmanager amtool --alertmanager.url=http://localhost:9093 silence add alertname=ContainerUnhealthy --duration=45m --author="<your name>" --comment="planned deploy"
++```
++
++**First checks**
++
++1. Was it a deploy? Then check `docker compose ps`: every service must be `healthy`. That is all.
++2. `docker compose logs autoheal`: a line `found to be unhealthy - Restarting container now` names the container and the time. No such line: the process ended by itself, so look for the cause at the end of its log.
++3. The log of the service before the restart (`docker compose logs --since 30m <service>`): `background_task_exited` names a task that ended. If the log just stops, it hung.
++4. Is it a loop? More than one restart in the log of autoheal means that the cause is still there. If the service only needs longer than 3 minutes to start, or the loop makes things worse, stop the restarts: `docker compose stop autoheal`. Start it again afterwards with `docker compose up -d autoheal`; until then a service that hangs stays hung.
++5. safety-service and orchestrator-service hold in memory the crisis events that they could not store yet, and a process that hung or was killed lost them. For these two do step 6 of [CrisisEventPublishFailures](#crisiseventpublishfailures).
++
++Autoheal looks at the label `solace.autoheal` only, so it restarts the unhealthy app services of every compose project on the host, also those of a second stack beside this one. It never touches Postgres, Redis, Kafka or a container that is stopped.
++
++**Escalate** to the on-call clinical lead at once if safety-service, orchestrator-service or notification-service was restarted more than once, or if step 5 finds an event. Otherwise tell the owner of the service.
++
+ ## RateLimitBackendErrors
+ 
+ **Meaning.** Within about the last hour, the service in the mail could not reach Redis to count requests. It may work again by now. While Redis is away, login and the other auth routes answer 503, and all other routes, chat included, run without a limit (D-26). Metric: `solace_rate_limit_backend_errors_total`.
+diff --git a/infrastructure/docker-socket-proxy/haproxy.cfg b/infrastructure/docker-socket-proxy/haproxy.cfg
+new file mode 100644
+index 0000000..f007cb4
+--- /dev/null
++++ b/infrastructure/docker-socket-proxy/haproxy.cfg
+@@ -0,0 +1,57 @@
++# The only way to the Docker socket (MVP-119, WS-04.13; docker-compose.observability.yml, service docker-socket-proxy).
++#
++# Whoever reaches the Docker socket owns the host. This file replaces the rules of the image, whose switches cannot allow
++# a restart alone: POST=0 refuses it too, and POST=1 with CONTAINERS=1 also lets create, exec and archive through.
++#
++# Two doors, each closed by default:
++#   /sock/proxy.sock   for autoheal, which has no network: list and inspect the containers, restart one
++#   tcp 2375           for the log shipper (WS-04.14) on the internal network socketproxy: reading only
++# To add a request, add a whole path with ^ and $. Never `archive` (reads any file, the secrets too), `exec`, `create`,
++# `attach` or `stop`. The path is compared as it was sent, so an encoded one (%2F) never matches.
++# tests/bootstrap/test_mvp_119_autoheal.py sends each request, allowed and denied, through both doors.
++global
++    log stdout format raw daemon
++    maxconn 100
++    # one thread: otherwise one for each CPU, and a large host would pass pids_limit
++    nbthread 1
++    hard-stop-after 5s
++
++defaults
++    mode http
++    log global
++    option httplog
++    option http-server-close
++    timeout http-request 10s
++    timeout queue 30s
++    timeout connect 10s
++    # longer than a restart takes (60 s of grace), and long enough to follow the log of a quiet container
++    timeout client 1h
++    timeout server 1h
++
++frontend restart
++    bind /sock/proxy.sock mode 660
++    acl list path_reg ^(/v[0-9.]+)?/containers/json$
++    acl inspect path_reg ^(/v[0-9.]+)?/containers/[a-zA-Z0-9][a-zA-Z0-9_.-]*/json$
++    acl restart path_reg ^(/v[0-9.]+)?/containers/[a-zA-Z0-9][a-zA-Z0-9_.-]*/restart$
++    # Docker speaks h2c: after an upgrade the proxy only copies bytes and asks no rule again. And no request here has a body.
++    http-request deny if { req.hdr_cnt(upgrade) gt 0 } or { req.hdr_cnt(transfer-encoding) gt 0 } or { req.hdr_val(content-length) gt 0 }
++    http-request deny unless METH_GET list or METH_GET inspect or { method POST } restart
++    # there is a look at the list every few seconds; restarts and refusals stay in the log
++    http-request set-log-level silent if METH_GET
++    default_backend docker
++
++frontend read
++    bind :2375
++    acl ping path_reg ^(/v[0-9.]+)?/_ping$
++    acl version path_reg ^(/v[0-9.]+)?/version$
++    acl list path_reg ^(/v[0-9.]+)?/containers/json$
++    acl container path_reg ^(/v[0-9.]+)?/containers/[a-zA-Z0-9][a-zA-Z0-9_.-]*/(json|logs)$
++    acl networks path_reg ^(/v[0-9.]+)?/networks$
++    http-request deny if { req.hdr_cnt(upgrade) gt 0 } or { req.hdr_cnt(transfer-encoding) gt 0 } or { req.hdr_val(content-length) gt 0 }
++    # METH_GET is GET and HEAD
++    http-request deny unless METH_GET ping or METH_GET version or METH_GET list or METH_GET container or METH_GET networks
++    http-request set-log-level silent
++    default_backend docker
++
++backend docker
++    server socket /var/run/docker.sock
+diff --git a/infrastructure/prometheus/rules/solace.yml b/infrastructure/prometheus/rules/solace.yml
+index daba3d2..f12a127 100644
+--- a/infrastructure/prometheus/rules/solace.yml
++++ b/infrastructure/prometheus/rules/solace.yml
+@@ -206,6 +206,22 @@ groups:
+           summary: "{{ $labels.service }} is down or not ready"
+           runbook_url: docs/runbooks/alerting.md#servicenotready
+ 
++      # MVP-119. First arm: a background task has ended, so /live answers 503 and autoheal will restart the service. Second
++      # arm: the process is a new one. A hung process cannot be scraped, so only this arm sees it, after the restart; it
++      # also sees a crash and a deploy. The two go over into each other as one alert, and the hold covers the start.
++      - alert: ContainerUnhealthy
++        expr: |
++          (min by (service) (solace_background_task_up) == 0)
++          or
++          (max by (service) (changes(process_start_time_seconds{job="solace-services"}[15m])) > 0)
++        for: 1m
++        keep_firing_for: 5m
++        labels:
++          severity: page
++        annotations:
++          summary: "{{ $labels.service }} was restarted within the last 15 minutes, or one of its background tasks is dead"
++          runbook_url: docs/runbooks/alerting.md#containerunhealthy
++
+       # D-26: while Redis is away auth routes answer 503 and the other routes are not limited
+       - alert: RateLimitBackendErrors
+         expr: |
+diff --git a/infrastructure/prometheus/tests/solace_rules_test.yml b/infrastructure/prometheus/tests/solace_rules_test.yml
+index 8a5a81b..b60e332 100644
+--- a/infrastructure/prometheus/tests/solace_rules_test.yml
++++ b/infrastructure/prometheus/tests/solace_rules_test.yml
+@@ -470,6 +470,63 @@ tests:
+               summary: "safety-service is down or not ready"
+               runbook_url: docs/runbooks/alerting.md#servicenotready
+ 
++  # --- ContainerUnhealthy (MVP-119, WS-04.13) --------------------------------------------------------------------
++  - name: a dead background task fires, and the restart that follows keeps the one alert until 20 minutes later
++    interval: 15s
++    input_series:
++      # the consumer dies at 5m15s, autoheal restarts the service at 9m, and it answers again at 11m15s
++      - series: 'solace_background_task_up{job="solace-services",service="notification-service",task="consumer"}'
++        values: '1x20 0x14 stale _x7 1x100'
++      - series: 'solace_background_task_up{job="solace-services",service="notification-service",task="repager"}'
++        values: '1x35 stale _x7 1x100'
++      - series: 'process_start_time_seconds{job="solace-services",service="notification-service"}'
++        values: '1000x35 stale _x7 2000x100'
++      - series: 'solace_background_task_up{job="solace-services",service="user-service",task="sweeper"}'
++        values: '1x145'
++      - series: 'process_start_time_seconds{job="solace-services",service="user-service"}'
++        values: '1000x145'
++    alert_rule_test:
++      - {eval_time: 6m, alertname: ContainerUnhealthy, exp_alerts: []}
++      - eval_time: 6m30s
++        alertname: ContainerUnhealthy
++        exp_alerts:
++          - &unhealthy
++            exp_labels: {severity: page, service: notification-service}
++            exp_annotations:
++              summary: "notification-service was restarted within the last 15 minutes, or one of its background tasks is dead"
++              runbook_url: docs/runbooks/alerting.md#containerunhealthy
++      - {eval_time: 10m30s, alertname: ContainerUnhealthy, exp_alerts: [*unhealthy]}
++      - {eval_time: 12m, alertname: ContainerUnhealthy, exp_alerts: [*unhealthy]}
++      - {eval_time: 23m, alertname: ContainerUnhealthy, exp_alerts: [*unhealthy]}
++      - {eval_time: 30m, alertname: ContainerUnhealthy, exp_alerts: []}
++
++  - name: a hung service cannot be scraped, so its alert comes a minute after the restart
++    interval: 15s
++    input_series:
++      - series: 'process_start_time_seconds{job="solace-services",service="notification-service"}'
++        values: '1000x20 stale _x11 1500x60'
++    alert_rule_test:
++      - {eval_time: 8m, alertname: ContainerUnhealthy, exp_alerts: []}
++      - {eval_time: 8m45s, alertname: ContainerUnhealthy, exp_alerts: []}
++      - {eval_time: 9m30s, alertname: ContainerUnhealthy, exp_alerts: [*unhealthy]}
++
++  - name: a first start, a scrape gap without a restart, a task that is down for seconds and another job stay silent
++    interval: 15s
++    input_series:
++      - series: 'process_start_time_seconds{job="solace-services",service="user-service"}'
++        values: '_x20 1000x100'
++      - series: 'process_start_time_seconds{job="solace-services",service="safety-service"}'
++        values: '1000x20 stale _x19 1000x80'
++      - series: 'solace_background_task_up{job="solace-services",service="memory-service",task="consumer"}'
++        values: '1x20 0x2 1x97'
++      - series: 'process_start_time_seconds{job="node",instance="node-exporter:9100"}'
++        values: '1000x20 2000x100'
++    alert_rule_test:
++      - {eval_time: 6m, alertname: ContainerUnhealthy, exp_alerts: []}
++      - {eval_time: 7m, alertname: ContainerUnhealthy, exp_alerts: []}
++      - {eval_time: 11m30s, alertname: ContainerUnhealthy, exp_alerts: []}
++      - {eval_time: 20m, alertname: ContainerUnhealthy, exp_alerts: []}
++
+   # --- RateLimitBackendErrors (D-26) -------------------------------------------------------------------------
+   - name: rate-limit backend errors fire per service, on an existing counter and on one born at 1
+     interval: 15s
+diff --git a/tests/bootstrap/test_mvp_119_autoheal.py b/tests/bootstrap/test_mvp_119_autoheal.py
+new file mode 100644
+index 0000000..c69a7f2
+--- /dev/null
++++ b/tests/bootstrap/test_mvp_119_autoheal.py
+@@ -0,0 +1,368 @@
++# tests/bootstrap/test_mvp_119_autoheal.py
++"""MVP-119: a hung container is restarted and alerted; only a proxy that allows nothing but a restart sees the socket.
++
++The rule's behaviour is in infrastructure/prometheus/tests/solace_rules_test.yml (promtool); the whole way on the full
++stack is in tests/e2e/test_mvp_119_autoheal_restart.py. Here: the settings, every request the proxy may let through (against
++a stand-in for Docker, so that a hole can harm nothing), and one real restart through the real Docker. Every autoheal that
++this file starts watches a label of its own: other stacks run on the same host."""
++import json, re, secrets, shlex, subprocess, time
++from pathlib import Path
++import pytest, yaml
++
++from solace_testing.realinfra import load_compose_yaml
++
++REPO = Path(__file__).resolve().parents[2]
++PROXY, AUTOHEAL = "docker-socket-proxy", "autoheal"
++PROXY_IMAGE, AUTOHEAL_IMAGE = "tecnativa/docker-socket-proxy:0.3.0", "willfarrell/autoheal:1.2.0"
++HAPROXY_CFG = REPO / "infrastructure/docker-socket-proxy/haproxy.cfg"
++CFG_TARGET = "/usr/local/etc/haproxy/haproxy.cfg"
++COMPOSE_FILES = ["docker-compose.yml", "docker-compose.prod.yml", "docker-compose.observability.yml", "docker-compose.backup.yml"]
++
++def _compose(name="docker-compose.observability.yml"):
++    return load_compose_yaml((REPO / name).read_text(encoding="utf-8"))
++
++def _service(name):
++    return _compose()["services"][name]
++
++# --- autoheal -------------------------------------------------------------------------------------------------------
++
++def test_autoheal_watches_labelled_containers_through_the_proxy():
++    svc = _service(AUTOHEAL)
++    env = svc["environment"]
++    assert svc["image"] == AUTOHEAL_IMAGE and svc["restart"] == "unless-stopped"
++    assert env["AUTOHEAL_CONTAINER_LABEL"] == "solace.autoheal"
++    assert (env["AUTOHEAL_INTERVAL"], env["AUTOHEAL_START_PERIOD"]) == ("10", "90")
++    # 1.2.0 speaks TLS with client certificates to tcp://, so it gets a unix socket, and then it needs no network
++    assert env["DOCKER_SOCK"] == "/sock/proxy.sock" and svc["network_mode"] == "none" and "networks" not in svc
++    assert svc["volumes"] == ["docker_proxy_sock:/sock:ro"]
++    # it looks for the socket once, when it starts, and exits without one
++    assert svc["depends_on"] == {PROXY: {"condition": "service_healthy"}}
++
++def test_a_restart_leaves_a_service_its_whole_grace_period():
++    # safety-service and orchestrator-service hold crisis events in memory and write them while they stop. The API call
++    # carries its own timeout, which replaces stop_grace_period; autoheal's default is 10 s, and curl gives up after 30 s.
++    env = _service(AUTOHEAL)["environment"]
++    grace = [int(svc["stop_grace_period"].removesuffix("s")) for svc in _compose("docker-compose.yml")["services"].values()
++             if "solace.autoheal" in (svc.get("labels") or {})]
++    assert len(grace) == 9
++    assert int(env["AUTOHEAL_DEFAULT_STOP_TIMEOUT"]) >= max(grace)
++    assert int(env["CURL_TIMEOUT"]) >= int(env["AUTOHEAL_DEFAULT_STOP_TIMEOUT"]) + 30
++
++def test_a_slow_start_is_not_a_hang():
++    # /live answers only when the start is over, which took a loaded host up to 106 s. A container that is restarted for
++    # that starts again from nothing, for ever. A probe that succeeds ends this period at once.
++    labelled = [svc for svc in _compose("docker-compose.yml")["services"].values() if "solace.autoheal" in (svc.get("labels") or {})]
++    assert len(labelled) == 9
++    for svc in labelled:
++        assert int(svc["healthcheck"]["start_period"].removesuffix("s")) >= 180
++        assert "/live" in " ".join(svc["healthcheck"]["test"])
++
++def test_autoheal_reports_a_proxy_that_it_cannot_reach():
++    # the image's own check asks whether a process named autoheal runs, and finds itself
++    check = " ".join(_service(AUTOHEAL)["healthcheck"]["test"])
++    assert "--unix-socket /sock/proxy.sock" in check and "/containers/json" in check and "pgrep" not in check
++
++# --- the proxy ------------------------------------------------------------------------------------------------------
++
++def test_only_the_proxy_mounts_the_docker_socket():
++    holders = [n for f in COMPOSE_FILES for n, svc in _compose(f)["services"].items() if "docker.sock" in json.dumps(svc.get("volumes", []))]
++    assert holders == [PROXY]
++    svc = _service(PROXY)
++    assert "/var/run/docker.sock:/var/run/docker.sock:ro" in svc["volumes"] and svc["image"] == PROXY_IMAGE
++
++def test_the_proxy_is_on_an_internal_network_of_its_own():
++    frag = _compose()
++    assert "ports" not in frag["services"][PROXY] and frag["services"][PROXY]["networks"] == ["socketproxy"]
++    assert frag["networks"]["socketproxy"] == {"internal": True}
++    members = {n for f in COMPOSE_FILES for n, svc in _compose(f)["services"].items() if "socketproxy" in (svc.get("networks") or [])}
++    assert members <= {PROXY, "alloy"}   # alloy: WS-04.14
++
++def test_the_proxy_runs_our_rules_and_not_the_switches_of_its_image():
++    # POST=0 refuses the restart too, and POST=1 with CONTAINERS=1 also lets create and exec through: the whole host
++    svc = _service(PROXY)
++    assert f"./infrastructure/docker-socket-proxy/haproxy.cfg:{CFG_TARGET}:ro" in svc["volumes"]
++    assert "environment" not in svc
++    # the image's entrypoint writes its own rules over that file first
++    assert svc["entrypoint"] == ["haproxy", "-db", "-f", CFG_TARGET] and "command" not in svc
++
++def test_every_path_rule_is_anchored_and_each_door_is_closed_by_default():
++    text = "\n".join(line for line in HAPROXY_CFG.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("#"))
++    rules = re.findall(r"path_reg\s+(\S+)", text)
++    assert rules and all(r.startswith("^") and r.endswith("$") for r in rules), rules
++    frontends = re.split(r"^frontend ", text, flags=re.M)[1:]
++    assert len(frontends) == 2 and all("http-request deny unless" in f for f in frontends)
++    assert "http-request allow" not in text and "env(" not in text and "url_dec" not in text and " -i " not in text
++    assert len([line for line in text.splitlines() if "restart" in line and "path_reg" in line]) == 1
++
++@pytest.mark.parametrize("name", [PROXY, AUTOHEAL])
++def test_both_are_confined(name):
++    svc = _service(name)
++    assert svc["cap_drop"] == ["ALL"] and "cap_add" not in svc and "privileged" not in svc
++    assert svc["security_opt"] == ["no-new-privileges:true"] and svc["read_only"] is True
++    assert svc["pids_limit"] == svc["deploy"]["resources"]["limits"]["pids"] == 64
++
++# --- the alert and the runbook --------------------------------------------------------------------------------------
++
++def _rule():
++    doc = yaml.safe_load((REPO / "infrastructure/prometheus/rules/solace.yml").read_text(encoding="utf-8"))
++    (rule,) = [r for g in doc["groups"] for r in g["rules"] if r["alert"] == "ContainerUnhealthy"]
++    return rule
++
++def test_container_unhealthy_rule():
++    rule = _rule()
++    assert "min by (service) (solace_background_task_up) == 0" in rule["expr"]
++    assert 'changes(process_start_time_seconds{job="solace-services"}[15m])' in rule["expr"]
++    assert rule["for"] == "1m" and rule["labels"] == {"severity": "page"}
++
++def test_the_rule_uses_what_the_code_exports():
++    from prometheus_client import REGISTRY
++    from solace_infrastructure.runtime.metrics import BACKGROUND_TASK_UP
++    (family,) = BACKGROUND_TASK_UP.describe()
++    assert family.name in _rule()["expr"] and "service" in BACKGROUND_TASK_UP._labelnames
++    assert "process_start_time_seconds" in {m.name for m in REGISTRY.collect()}
++
++def _section(title):
++    doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
++    return " ".join(doc.split(f"\n## {title}\n", 1)[1].split("\n## ", 1)[0].split())
++
++def test_the_runbook_explains_a_deploy_and_whom_autoheal_touches():
++    text = _section("ContainerUnhealthy")
++    assert "deploy" in text and "silence add alertname=ContainerUnhealthy" in text
++    # Prometheus cannot scrape a hung process, so the mail comes after the restart
++    assert "after the restart" in text and "[ServiceNotReady](#servicenotready)" in text
++    assert "every compose project on the host" in text
++    assert "docker compose logs autoheal" in text and "docker compose stop autoheal" in text
++
++# --- real containers ------------------------------------------------------------------------------------------------
++
++def _project(tmp_path, override: dict, prefix):
++    from deploy.env.registry import write_synthetic_env
++    from tests.deploy.conftest import ComposeProject
++    env_file, extra = tmp_path / "compose.env", tmp_path / "override.yml"
++    write_synthetic_env(env_file, profile="dev", environment="development")
++    with env_file.open("a", encoding="utf-8") as handle:   # compose resolves alertmanager too, which no test here starts
++        handle.write("ALERTMANAGER_EMAIL_TO='ops@example.test'\nALERTMANAGER_SMTP_SMARTHOST='mailpit:1025'\n")
++    extra.write_text(yaml.safe_dump(override), encoding="utf-8")
++    return ComposeProject(f"solace-{prefix}-{secrets.token_hex(4)}", env_file,
++                          files=["docker-compose.yml", "docker-compose.observability.yml", str(extra)])
++
++def _rendered(project):
++    return json.loads(project._check("config", project._call(["config", "--format", "json"])).stdout)["services"]
++
++# A stand-in for Docker, made of the proxy's own image: it answers 200 to everything and says what reached it.
++FAKE_DOCKER = """
++defaults
++    mode http
++    timeout client 10s
++    timeout connect 10s
++    timeout server 10s
++frontend docker
++    bind /fake/docker.sock mode 666
++    http-request return status 200 content-type text/plain lf-string "reached %[method] %[path]"
++"""
++
++@pytest.fixture(scope="module")
++def doors(tmp_path_factory):
++    """(unix, tcp): each sends requests ``(method, path, *curl options)`` to its door and returns [(status, body)]."""
++    tmp_path = tmp_path_factory.mktemp("doors")
++    (tmp_path / "fake.cfg").write_text(FAKE_DOCKER, encoding="utf-8")
++    (tmp_path / "fake.cfg").chmod(0o644)
++    project = _project(tmp_path, {
++        "services": {
++            "fake-docker": {"image": PROXY_IMAGE, "entrypoint": ["haproxy", "-db", "-f", "/fake.cfg"], "network_mode": "none",
++                            "volumes": [f"{tmp_path / 'fake.cfg'}:/fake.cfg:ro", "fake_docker:/fake"]},
++            PROXY: {"volumes": ["fake_docker:/fake"], "depends_on": ["fake-docker"],
++                    # /var/run/docker.sock is mounted, and is this file: nothing here can reach the real one
++                    "entrypoint": ["sh", "-c", f"sed s#/var/run/docker.sock#/fake/docker.sock# {CFG_TARGET} >/rules/haproxy.cfg"
++                                               " && exec haproxy -db -f /rules/haproxy.cfg"], "tmpfs": ["/rules"]},
++            "client": {"image": AUTOHEAL_IMAGE, "entrypoint": ["sleep", "3600"], "init": True,
++                       "networks": ["socketproxy"], "volumes": ["docker_proxy_sock:/sock"]}},
++        "volumes": {"fake_docker": {}}}, "ws0413-doors")
++    try:
++        project.up([PROXY, "client"])
++        assert "docker.sock" not in project.call(PROXY, "cat", "/rules/haproxy.cfg").replace("/fake/docker.sock", "")
++        def door(*target):
++            def send(*requests):
++                script = "".join(shlex.join(["curl", "-sS", "--path-as-is", "-m", "10", *(["--head"] if method == "HEAD" else ["-X", method]), *extra,
++                                             "-w", "\n%{http_code}\n==\n", *target[:-1], target[-1] + path]) + "\n" for method, path, *extra in requests)
++                answers = project.call("client", "sh", "-c", script).split("\n==\n")[:-1]
++                assert len(answers) == len(requests)
++                return [(int(status), body) for body, _, status in (answer.rpartition("\n") for answer in answers)]
++            return send
++        yield door("--unix-socket", "/sock/proxy.sock", "http://localhost"), door(f"http://{PROXY}:2375")
++    finally:
++        project.down()
++
++ID = "0123456789abcdef" * 4
++RESTART = f"/containers/{ID}/restart"
++UNIX_ALLOWED = [("GET", "/containers/json"), ("GET", "/v1.45/containers/json"), ("GET", f"/containers/{ID}/json"),
++                ("POST", RESTART), ("POST", RESTART + "?t=60"), ("POST", "/v1.45/containers/solace-safety-service-1/restart")]
++TCP_ALLOWED = [("GET", "/_ping"), ("HEAD", "/_ping"), ("GET", "/version"), ("GET", "/containers/json?all=1"), ("GET", f"/v1.45/containers/{ID}/json"),
++               ("GET", f"/v1.45/containers/{ID}/logs?follow=1&stdout=1"), ("GET", "/v1.45/networks")]
++DENIED = [
++    # taking over the host or a container
++    ("POST", "/containers/create"), ("POST", "/v1.45/containers/create?name=x"), ("POST", f"/containers/{ID}/exec"),
++    ("POST", f"/exec/{ID}/start"), ("POST", f"/containers/{ID}/update"), ("POST", "/build"), ("POST", "/images/create?fromImage=x"),
++    ("PUT", f"/containers/{ID}/archive?path=/"), ("POST", "/grpc"), ("POST", "/session"), ("POST", "/swarm/init"),
++    # reading files, processes or what is typed
++    ("GET", f"/containers/{ID}/archive?path=/run/secrets"), ("HEAD", f"/containers/{ID}/archive?path=/"), ("GET", f"/containers/{ID}/export"),
++    ("GET", f"/containers/{ID}/top"), ("GET", f"/containers/{ID}/changes"), ("GET", f"/containers/{ID}/attach/ws"),
++    ("POST", f"/containers/{ID}/attach"), ("GET", "/secrets"), ("GET", "/configs"), ("GET", "/info"), ("GET", "/events"),
++    ("GET", "/images/json"), ("GET", "/volumes"),
++    # taking a service away
++    ("POST", f"/containers/{ID}/stop"), ("POST", f"/containers/{ID}/kill"), ("POST", f"/containers/{ID}/pause"),
++    ("POST", f"/containers/{ID}/start"), ("DELETE", f"/containers/{ID}?force=1"), ("POST", "/containers/prune"), ("POST", "/networks/prune"),
++    # looking like an allowed path
++    ("GET", RESTART), ("PUT", RESTART), ("DELETE", RESTART), ("POST", "/containers/json"), ("POST", f"/containers/{ID}/json"),
++    ("POST", RESTART + "/"), ("POST", RESTART + "s"), ("POST", "/x" + RESTART), ("POST", "/" + RESTART), ("POST", RESTART.upper()),
++    ("POST", f"/containers/{ID}/../create/restart/.."), ("POST", "/containers/../restart"), ("POST", "/containers//restart"),
++    ("POST", f"/containers/{ID}/exec?x=/containers/{ID}/restart"), ("POST", f"/containers/{ID}/exec;/restart"),
++    ("POST", f"/containers/{ID}%2Frestart"), ("POST", f"/containers/{ID}/%72estart"), ("GET", "/containers/json%2f..%2f..%2finfo"),
++    ("GET", "/containers/json/"), ("GET", "/v1.45/v1.45/containers/json"), ("GET", "/"), ("GET", "/_ping/x")]
++
++def _plain(request):
++    return request[0], request[1].partition("?")[0].removeprefix("/v1.45")
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_each_door_lets_only_its_own_requests_through(doors):
++    unix, tcp = doors
++    for send, allowed, others in ((unix, UNIX_ALLOWED, TCP_ALLOWED), (tcp, TCP_ALLOWED, UNIX_ALLOWED)):
++        for (method, path), (status, body) in zip(allowed, send(*allowed), strict=True):
++            assert status == 200, (method, path, status)
++            assert method == "HEAD" or body == f"reached {method} {path.partition('?')[0]}"
++        own = {("GET" if m == "HEAD" else m, p) for m, p in map(_plain, allowed)}
++        denied = DENIED + [r for r in others if ("GET" if r[0] == "HEAD" else r[0], _plain(r)[1].replace("solace-safety-service-1", ID)) not in own]
++        assert len(denied) > len(DENIED)
++        for (method, path), (status, body) in zip(denied, send(*denied), strict=True):
++            assert (status, "reached" in body) == (403, False), (method, path, status)
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_no_door_forwards_an_upgrade_or_a_body(doors):
++    # dockerd speaks h2c for gRPC: behind a 101 the proxy only copies bytes, and no rule is asked again. A body has no use
++    # in any allowed request, and is where two parsers can disagree about the end of one.
++    unix, tcp = doors
++    extras = ([], ["-H", "Connection: Upgrade, HTTP2-Settings", "-H", "Upgrade: h2c", "-H", "HTTP2-Settings: AAMAAABkAARAAAAAAAIAAAAA"],
++              ["-H", "Upgrade: tcp"], ["--data", "x=1"], ["-H", "Transfer-Encoding: chunked", "--data", "x"])
++    for send, method, path in ((unix, "POST", RESTART), (unix, "GET", "/containers/json"), (tcp, "GET", "/_ping")):
++        assert [status for status, _ in send(*((method, path, *extra) for extra in extras))] == [200, 403, 403, 403, 403], path
++    # HTTP/2 from its first byte is unpacked by the proxy, which asks the same rules
++    prior = "--http2-prior-knowledge"
++    answers = unix(("POST", RESTART, prior), ("POST", "/containers/create", prior), ("GET", f"/containers/{ID}/archive", prior))
++    assert [status for status, _ in answers] == [200, 403, 403]
++
++def _docker(*args, check=True):
++    return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=180, check=check).stdout.strip()
++
++def _state(name):
++    return json.loads(_docker("inspect", "-f", "{{json .State}}", name))
++
++def _wait(what, probe, timeout=90):
++    deadline = time.monotonic() + timeout
++    while not probe():
++        assert time.monotonic() < deadline, what
++        time.sleep(1)
++
++@pytest.fixture
++def healer(tmp_path):
++    """The real proxy and autoheal of the compose files on the real Docker; autoheal watches only this test's own label."""
++    label = f"solace.test.{secrets.token_hex(6)}"
++    project = _project(tmp_path, {"services": {AUTOHEAL: {"environment": {
++        "AUTOHEAL_CONTAINER_LABEL": label, "AUTOHEAL_START_PERIOD": "1", "AUTOHEAL_INTERVAL": "2"}}}}, "ws0413-heal")
++    env = _rendered(project)[AUTOHEAL]["environment"]
++    assert env["AUTOHEAL_CONTAINER_LABEL"] == label     # or it would restart containers of the other stacks here
++    started = []
++    def patient(name, *labels):
++        # never healthy in its first life, and well after a restart; it needs 12 s to put its work away before it stops
++        script = "trap 'sleep 12; touch /saved; exit 0' TERM; [ -e /seen ] && touch /well; touch /seen; while :; do sleep 1; done"
++        full = f"{project.name}-{name}"
++        started.append(full)
++        _docker("run", "-d", "--name", full, "--network", "none", *(x for v in labels for x in ("--label", v)), "--health-cmd", "test -e /well",
++                "--health-interval", "1s", "--health-retries", "2", "--entrypoint", "sh", AUTOHEAL_IMAGE, "-c", script)
++        return full
++    try:
++        yield project, label, patient
++    finally:
++        for name in started:
++            _docker("rm", "-f", "-v", name, check=False)
++        project.down()
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_autoheal_restarts_an_unhealthy_container_and_no_other(healer):
++    project, label, patient = healer
++    sick, stranger, stopped = patient("sick", f"{label}=true"), patient("stranger", "solace.other=true"), patient("stopped", f"{label}=true")
++    before = {}
++    for name in (sick, stranger, stopped):
++        _wait(f"{name} never became unhealthy", lambda name=name: _state(name)["Health"]["Status"] == "unhealthy")
++        before[name] = _state(name)["StartedAt"]
++    _docker("kill", stopped)
++    project.up([AUTOHEAL])              # --wait: both are healthy, so autoheal reaches Docker through the proxy
++    _wait("autoheal did not restart the sick container", lambda: _state(sick)["Health"]["Status"] == "healthy")
++    # a restart by the API does not raise RestartCount, only one by the restart policy does
++    assert _state(sick)["StartedAt"] != before[sick]
++    _docker("exec", sick, "test", "-e", "/saved")      # autoheal's default timeout would have killed it after 10 s
++    time.sleep(6)                       # three more rounds
++    assert _state(stranger)["StartedAt"] == before[stranger] and _state(stranger)["Status"] == "running"
++    assert _state(stopped)["Status"] == "exited" and _state(stopped)["StartedAt"] == before[stopped]
++    log = project._call(["logs", "--no-color", AUTOHEAL]).stdout
++    assert sick in log and stranger not in log and stopped not in log
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_the_real_docker_is_closed_behind_the_proxy(healer):
++    project, _, patient = healer
++    own = patient("target", "solace.other=true")
++    project.up([AUTOHEAL])
++    def send(method, path):
++        return project.call(AUTOHEAL, "curl", "-s", "-o", "/dev/null", "-m", "30", "-w", "%{http_code}", "-X", method, "--unix-socket",
++                            "/sock/proxy.sock", f"http://localhost{path}")
++    assert send("GET", f"/containers/{own}/json") == "200"
++    started = _state(own)["StartedAt"]
++    for method, path in (("POST", "stop"), ("POST", "kill"), ("POST", "exec"), ("GET", "archive?path=/etc"), ("POST", "pause")):
++        assert send(method, f"/containers/{own}/{path}") == "403", path
++    assert send("POST", "/containers/create") == send("GET", "/_ping") == "403"
++    assert _state(own)["Status"] == "running" and _state(own)["StartedAt"] == started
++    assert send("POST", f"/containers/{own}/restart?t=1") == "204" and _state(own)["StartedAt"] != started
++    # the restart is on record, a look at the list is not (there is one every few seconds)
++    log = project._call(["logs", "--no-color", PROXY]).stdout
++    assert f"POST /containers/{own}/restart" in log and "/exec" in log and '"GET /containers/json' not in log
++    for name in (PROXY, AUTOHEAL):
++        status = project.call(name, "cat", "/proc/1/status")
++        assert "CapEff:\t0000000000000000" in status and "CapBnd:\t0000000000000000" in status and "NoNewPrivs:\t1" in status, name
++        assert "Read-only file system" in project.exec(name, "sh", "-c", "touch /probe"), name
++    assert "Read-only file system" in project.exec(AUTOHEAL, "sh", "-c", "touch /sock/probe")
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++@pytest.mark.parametrize("profile", ["dev", "strict"])
++def test_the_confined_alertmanager_starts_and_can_write_only_its_data(tmp_path, profile):
++    # compose refuses to start a read-only container with an inline secret, and `config` accepts it: only a start shows it
++    from deploy.env.registry import SECRET_READER_UIDS, write_synthetic_env
++    from tests.deploy.conftest import PROFILES, ComposeProject, strict_env_file
++    env_file = tmp_path / "am.env"
++    if profile == "strict":
++        secrets_dir = Path(strict_env_file(env_file)["SOLACE_SECRETS_DIR"])
++        password = secrets_dir / "ALERTMANAGER_SMTP_PASSWORD"
++        subprocess.run(["docker", "run", "--rm", "--network", "none", "-v", f"{secrets_dir}:/s", "--entrypoint", "sh", AUTOHEAL_IMAGE, "-c",
++                        f"chown {SECRET_READER_UIDS['alertmanager']} /s/{password.name} && chmod 0400 /s/{password.name}"], check=True, timeout=120)
++    else:
++        write_synthetic_env(env_file, profile="dev", environment="development")
++        with env_file.open("a", encoding="utf-8") as handle:
++            handle.write("ALERTMANAGER_EMAIL_TO='ops@example.test'\nALERTMANAGER_EMAIL_FROM='alerts@example.test'\n"
++                         "ALERTMANAGER_SMTP_SMARTHOST='mailpit:1025'\nALERTMANAGER_SMTP_REQUIRE_TLS='false'\n")
++    p = ComposeProject(f"solace-ws0413-am-{secrets.token_hex(4)}", env_file, files=[*PROFILES[profile], "docker-compose.observability.yml"])
++    try:
++        p.up(["alertmanager"])
++        status = p.call("alertmanager", "cat", "/proc/1/status")
++        assert "CapEff:\t0000000000000000" in status and "CapBnd:\t0000000000000000" in status and "NoNewPrivs:\t1" in status
++        writable = p.call("alertmanager", "sh", "-c", "for d in / /etc /bin /tmp /var /home /etc/alertmanager /run/alertmanager /alertmanager; "
++                          'do [ -d "$d" ] && touch "$d/probe" 2>/dev/null && echo "$d"; done; true').split()
++        if profile == "strict":
++            assert writable == ["/run/alertmanager", "/alertmanager"]
++            assert "Read-only file system" in p.exec("alertmanager", "touch", "/etc/probe")
++        else:
++            assert {"/run/alertmanager", "/alertmanager"} <= set(writable) and not {"/", "/etc", "/bin", "/var"} & set(writable)
++    finally:
++        p.down()
+diff --git a/tests/deploy/test_mvp_354_confinement.py b/tests/deploy/test_mvp_354_confinement.py
+index 8ac5e67..7414eb9 100644
+--- a/tests/deploy/test_mvp_354_confinement.py
++++ b/tests/deploy/test_mvp_354_confinement.py
+@@ -10,16 +10,19 @@ from deploy.env.registry import APP_SERVICES
+ from tests.deploy.conftest import DEV_SECRETS_FILE, PROFILES, ComposeProject, strict_env_file
+ 
+ BACKUP = "docker-compose.backup.yml"
++OBSERVABILITY = "docker-compose.observability.yml"
++# the services of the observability file: none keeps a capability (WS-04.13)
++MONITORS = {"alertmanager", "node-exporter", "docker-socket-proxy", "autoheal"}
++ALERT_MAIL = {"ALERTMANAGER_EMAIL_TO": "ops@solace.example.invalid", "ALERTMANAGER_SMTP_SMARTHOST": "relay.invalid:587"}
+ ROOT_CAPS = {"CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"}
+-# alertmanager and the other services of docker-compose.observability.yml are WS-04's (WS-04.12 to WS-04.14)
+ ALLOWED_CAPS = {"postgres": ROOT_CAPS, "redis": ROOT_CAPS, "pg-backup": ROOT_CAPS, "pg-restore": ROOT_CAPS, "backup": ROOT_CAPS,
+                 "caddy": {"NET_BIND_SERVICE"}, "weaviate": {"DAC_OVERRIDE"}}
+ 
+ 
+ @pytest.fixture
+ def strict(render):
+-    """Every service of the strict stack: the backup file, and the ones behind any profile (dev included)."""
+-    return render("strict", fragments=[BACKUP], profiles=["*"])
++    """Every service of the strict stack: both fragments, and the ones behind any profile (dev included)."""
++    return render("strict", fragments=[OBSERVABILITY, BACKUP], profiles=["*"])
+ 
+ 
+ def _confined(name, svc):
+@@ -31,7 +34,7 @@ def _confined(name, svc):
+ 
+ 
+ def test_every_strict_container_is_confined(strict):
+-    assert set(ALLOWED_CAPS) | {"mailhog", "kafka-ui"} <= set(strict.services)   # no profile hides one
++    assert set(ALLOWED_CAPS) | MONITORS | {"mailhog", "kafka-ui"} <= set(strict.services)   # no profile hides one
+     for name, svc in strict.services.items():
+         _confined(name, svc)
+         limits = svc.get("deploy", {}).get("resources", {}).get("limits", {})
+@@ -41,8 +44,8 @@ def test_every_strict_container_is_confined(strict):
+ 
+ 
+ def test_dev_runs_with_the_same_confinement(render):
+-    r = render("dev", profiles=["*"])
+-    assert {"mailhog", "kafka-ui", "weaviate"} <= set(r.services)
++    r = render("dev", fragments=[OBSERVABILITY], profiles=["*"], overrides=ALERT_MAIL)
++    assert {"mailhog", "kafka-ui", "weaviate"} | MONITORS <= set(r.services)
+     for name, svc in r.services.items():
+         _confined(name, svc)
+ 
+@@ -58,10 +61,26 @@ def test_app_containers_are_read_only_and_autohealed(render):
+ @pytest.mark.parametrize("profile", ["dev", "strict"])
+ def test_only_the_app_services_are_restarted_by_autoheal(render, profile):
+     # a restarted postgres or a second run of migrate would do harm; their healthchecks are not /live
+-    labelled = {n for n, svc in render(profile).services.items() if "solace.autoheal" in (svc.get("labels") or {})}
++    fragments, settings = [OBSERVABILITY, BACKUP], {**ALERT_MAIL, "BACKUP_TARGET_DIR": "/srv/solace-backups"}
++    if profile == "dev":
++        fragments = [DEV_SECRETS_FILE, *fragments]
++    labelled = {n for n, svc in render(profile, fragments=fragments, profiles=["*"], overrides=settings).services.items() if "solace.autoheal" in (svc.get("labels") or {})}
+     assert labelled == set(APP_SERVICES)
+ 
+ 
++@pytest.mark.parametrize("environment", ["staging", "production"])
++def test_the_monitors_are_read_only_in_every_strict_environment(render, environment):
++    services = render("strict", environment=environment, fragments=[OBSERVABILITY]).services
++    assert {n for n in MONITORS if services[n].get("read_only") is not True} == set()
++
++
++@pytest.mark.parametrize("environment", ["development", "test"])
++def test_dev_alertmanager_is_not_read_only(render, environment):
++    # its password is inline there, and compose refuses to start a read-only container with an inline config
++    services = render("dev", environment=environment, fragments=[OBSERVABILITY], overrides=ALERT_MAIL).services
++    assert [n for n in MONITORS if not services[n].get("read_only")] == ["alertmanager"]
++
++
+ @pytest.mark.parametrize("name", ["migrate", "caddy"])
+ def test_the_schema_job_and_the_edge_are_read_only_too(render, name):
+     svc = render("strict").services[name]
+@@ -77,13 +96,14 @@ def test_root_secret_readers_keep_dac_override(strict):
+         assert "DAC_OVERRIDE" in strict.services[name].get("cap_add", []), name
+ 
+ 
+-@pytest.mark.parametrize("profile,fragments", [("strict", (BACKUP,)), ("dev", (DEV_SECRETS_FILE, BACKUP))])
++@pytest.mark.parametrize("profile,fragments", [("strict", (OBSERVABILITY, BACKUP)),
++                                                ("dev", (DEV_SECRETS_FILE, OBSERVABILITY, BACKUP))])
+ def test_a_read_only_container_mounts_no_inline_config(render, profile, fragments):
+     # compose copies an inline `content` into the container's root file system, so it refuses to start a read-only one
+     # ("`file` is the sole supported option"), although `docker compose config` accepts it
+-    r = render(profile, fragments=fragments, profiles=("*",), overrides={"BACKUP_TARGET_DIR": "/srv/solace-backups"})
++    r = render(profile, fragments=fragments, profiles=("*",), overrides={"BACKUP_TARGET_DIR": "/srv/solace-backups", **ALERT_MAIL})
+     read_only = {n: svc for n, svc in r.services.items() if svc.get("read_only")}
+-    assert "pg-backup" in read_only
++    assert {"pg-backup"} | MONITORS - ({"alertmanager"} if profile == "dev" else set()) <= set(read_only)
+     for name, svc in read_only.items():
+         for mount in svc.get("configs") or []:
+             definition = r.config["configs"][mount["source"]]
+diff --git a/tests/e2e/test_mvp_119_autoheal_restart.py b/tests/e2e/test_mvp_119_autoheal_restart.py
+new file mode 100644
+index 0000000..1507798
+--- /dev/null
++++ b/tests/e2e/test_mvp_119_autoheal_restart.py
+@@ -0,0 +1,49 @@
++"""MVP-119: a notification-service that hangs (SIGSTOP) turns unhealthy, autoheal restarts it, and the operator gets a mail
++(WS-04.13; dev and strict profiles)."""
++from __future__ import annotations
++
++import subprocess
++import time
++
++import pytest
++
++from solace_testing.e2e import wait_alert_quiet, wait_for_alert, wait_ready
++from solace_testing.e2e_manifest import hop
++
++pytestmark = [pytest.mark.e2e, pytest.mark.integration, pytest.mark.timeout(2400, func_only=True),
++              pytest.mark.profile("dev", "strict")]
++
++SERVICE = "notification-service"
++ALERT = "ContainerUnhealthy"
++# 3 failed checks (at most 20 s each) + autoheal's interval + the 60 s that a hung process does not use + a slow start
++RECOVERY_S = 360
++
++
++def _state(container: str) -> tuple[str, str]:
++    """``(StartedAt, health)``. Not RestartCount: only the restart policy raises it, a restart through the API does not."""
++    out = subprocess.run(["docker", "inspect", "-f", "{{.State.StartedAt}} {{.State.Health.Status}}", container],  # noqa: S603, S607
++                         capture_output=True, text=True, timeout=60, check=True).stdout.split()
++    return out[0], out[1]
++
++
++def test_hung_service_is_restarted(e2e_stack):
++    with hop("alert_quiet"):    # the alert of an earlier start lasts for 20 minutes
++        seen = wait_alert_quiet(e2e_stack, ALERT, 1500, service=SERVICE)
++    container = e2e_stack.compose("ps", "-q", SERVICE).stdout.strip()
++    before, health = _state(container)
++    assert health == "healthy"
++    try:
++        with hop("autoheal_restart"):
++            e2e_stack.compose("kill", "-s", "SIGSTOP", SERVICE)
++            deadline = time.monotonic() + RECOVERY_S
++            while (state := _state(container))[0] == before or state[1] != "healthy":
++                assert time.monotonic() < deadline, f"autoheal did not restart the hung container within {RECOVERY_S} s: {state}"
++                time.sleep(5)
++            wait_ready(e2e_stack, SERVICE, 120)
++        assert SERVICE in e2e_stack.logs("autoheal")
++        with hop("alert_email"):
++            mail = wait_for_alert(e2e_stack, ALERT, 420, seen=seen, service=SERVICE)
++            assert mail.subject.strip() == f"[Solace ALERT FIRING] {ALERT} {SERVICE}"
++    finally:
++        if _state(container)[0] == before:
++            e2e_stack.compose("kill", "-s", "SIGCONT", SERVICE)     # never leave it hanging for the next test

@@ -1,0 +1,559 @@
+diff --git a/.env.example b/.env.example
+index 9e0e133..c398c92 100644
+--- a/.env.example
++++ b/.env.example
+@@ -182,3 +182,7 @@ ALERTMANAGER_SMTP_REQUIRE_TLS=true
+ GRAFANA_ADMIN_USER=admin
+ # secret: yes | required in strict: as a file | format: urlsafe24 | the Grafana admin password; no committed default, and strict Grafana does not start without it.
+ GRAFANA_ADMIN_PASSWORD=
++
++# --- service ---
++# secret: no | required in strict: no | format: int | profiles each process keeps in memory, up to about 1 MB each; at least 1; raise it only with the container memory limit
++PERSONALITY_SERVICE_MAX_CACHED_PROFILES=300
+diff --git a/deploy/env/env-contract.yaml b/deploy/env/env-contract.yaml
+index 44959c2..8907737 100644
+--- a/deploy/env/env-contract.yaml
++++ b/deploy/env/env-contract.yaml
+@@ -742,6 +742,7 @@ variables:
+   - {name: SERVICE_PERSONALITY_SERVICE_URL, services: *app, format: url, dev_default: "http://personality-service:8007", strict_default: "http://personality-service:8007", group: peers}
+   - {name: SERVICE_USER_SERVICE_URL, services: *app, format: url, dev_default: "http://user-service:8001", strict_default: "http://user-service:8001", group: peers}
+   - {name: SAFETY_REPO_STORAGE_BACKEND, services: [safety-service], dev_default: postgres, strict_default: postgres, group: service}
++  - {name: PERSONALITY_SERVICE_MAX_CACHED_PROFILES, source: PERSONALITY_SERVICE_MAX_CACHED_PROFILES, services: [personality-service], format: int, dev_default: "300", strict_default: "300", group: service, notes: "profiles each process keeps in memory, up to about 1 MB each; at least 1; raise it only with the container memory limit"}
+ 
+   # --- legacy aliases (identical values until the owning lane stops reading them; IF-02) -----
+   # The compose files write each alias as a YAML alias of the IF-02 value it stands for.
+diff --git a/docker-compose.yml b/docker-compose.yml
+index 373065d..444cf84 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -783,6 +783,7 @@ services:
+       <<: [*app-env, *data-plane-env, *llm-env]
+       PERSONALITY_ENVIRONMENT: ${ENVIRONMENT:-development}
+       PERSONALITY_PORT: 8007
++      PERSONALITY_SERVICE_MAX_CACHED_PROFILES: ${PERSONALITY_SERVICE_MAX_CACHED_PROFILES:-300}
+       # legacy aliases (IF-02)
+       PERSONALITY_DB_PASSWORD_FILE: *pg-app-password-file
+       PERSONALITY_REDIS_HOST: *redis-host
+diff --git a/docs/mvp/exec-state/reports/WS-18.16-report.md b/docs/mvp/exec-state/reports/WS-18.16-report.md
+new file mode 100644
+index 0000000..58e0ff2
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-18.16-report.md
+@@ -0,0 +1,80 @@
++# WS-18.16 report: bounded profile cache, per-trait aggregates (MVP-301, MVP-307)
++
++Base tree b537299be1f00cd3468d5eb46186e73e7375b6ab. Head tree: the checkpoint "WS-18.16:head".
++
++## Files
++- services/personality_service/src/domain/service.py
++- services/personality_service/tests/test_mvp_301_profile_cache.py (new, 15 tests)
++- deploy/env/env-contract.yaml, .env.example (generated), docker-compose.yml (one line each row/variable; plan R-18-02.
++  The compose line is needed: the env contract test requires every registered variable to be set for its service)
++
++## Done
++- ProfileStore(max_profiles=2000, ttl_seconds, clock): `_profiles` is an OrderedDict in use order; `_cache_timestamps`
++  stays in save order; eviction and delete go through `_drop`; expired copies go before a live one is evicted.
++  Locks untouched (WeakValueDictionary). Sweep and timer kept (hand-offs 839, 842).
++- Setting `max_cached_profiles` (PERSONALITY_SERVICE_MAX_CACHED_PROFILES, >= 1).
++- `_aggregate_scores(current, new, *, sample_count)`: five TraitScoreDTOs, bounds from the aggregate confidence,
++  up to three distinct markers (new first), `assessed_at = new.assessed_at`.
++
++## RED (before the change)
++14 failed, 1 passed: TypeError `max_profiles`, no `max_cached_profiles`, TypeError `sample_count`, empty trait_scores.
++The one pass is `updated_at` on load (WS-18.12 already fixed it; kept as a characterization test).
++## GREEN
++15 passed.
++## Regression
++- services/personality_service/tests: 840 passed
++- tests/deploy/test_env_contract.py: 15 passed (also 15 before the change)
++- tests/contracts: 137 passed
++- tests/alignment: 17 passed
++ruff reports only style kinds already in service.py (import order, timezone.utc, quoted annotations, unused imports).
++
++## Rulings (proposed)
++- In a memory-only run an eviction loses the profile - dev only, strict refuses to run without a repository - a dev profile restarts.
++- `_erased` stays unbounded - bounding it would let an erased user back - one UUID of memory per erasure.
++- Repeated evidence markers are counted once - three copies of one marker say nothing - fewer than three markers shown.
++
++## Hand-offs
++- 839 and 842 are closed by this task.
++
++## Not verified
++- Real Postgres (trait scores are now stored inside the encrypted ocean_scores after aggregation too). No Docker daemon work
++  was done. Controller:
++  `SOLACE_REQUIRE_REALINFRA=1 PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false .venv/bin/python -m pytest tests/realinfra/personality-analytics/test_mvp_080_personality_repository.py tests/realinfra/personality-analytics/test_mvp_172_personality_erasure.py -o addopts= -p no:logging -q`
++- No running stack.
++
++# Fix round 1
++
++Base: tree 84262c6e28a62b02b135fad2029aad45225a7844 ("WS-18.16:head"). Head: the checkpoint "WS-18.16:fix1-head".
++
++## WS-18.16-R0-CACHE-1 (closed)
++- The default bound is 300 profiles instead of 2000, in every place that holds it: the setting and `ProfileStore`
++  (one constant, `_DEFAULT_MAX_CACHED_PROFILES`), `dev_default` and `strict_default` in the env contract, the compose
++  default, and `.env.example` (by its generator).
++- Measured (tracemalloc, 100 assessments, three short markers per trait, read from the stored JSON): 883 to 885 KB per profile.
++  The finding's 750 KB shares the marker strings between the copies; a real load does not. 300 x 885 KB = 253 MiB,
++  17% of the 1.5G limit; 2000 would be 1.65 GiB, more than the whole container.
++- Two new tests keep the class closed: `test_mvp_301_a_full_cache_fits_in_a_quarter_of_the_container` measures a
++  full profile and reads the limit from docker-compose.prod.yml, so a larger profile, a longer default history, a higher default
++  or a smaller container turns it red; `test_mvp_301_every_default_of_the_bound_is_the_same` compares all the places.
++
++## RED
++- Before the change: 2 failed, 15 passed: `assert 2000 == 300` and `{'settings': 2000, 'strict': 2000} == {}` (over the budget).
++- The agreement test passes there, because every place said 2000. With only the settings changed it failed:
++  `('2000', '2000') == ('300', '300')`.
++## GREEN
++17 passed.
++## Regression
++- services/personality_service/tests: 842 passed
++- tests/deploy/test_env_contract.py: 15 passed
++- tests/contracts: 137 passed
++- tests/alignment: 17 passed
++
++## Ruling (proposed)
++- 300 cached profiles, not the brief's 2000 - a full cache must leave room for the RoBERTa model in 1.5G - with more than
++  300 active users in ten minutes some profiles are read from Postgres again; the variable raises it together with the limit.
++
++## Not covered
++- Marker length has no limit in the detectors: with 300-character markers a profile measures 1.28 MB, and 300 of them 366 MiB
++  (still under the quarter, 384 MiB).
++- The memory that RoBERTa and the process really use in the container was not measured (no Docker, no model weights).
++- An operator can still set a higher value by hand; the note in the contract says to raise the memory limit with it.
+diff --git a/services/personality_service/src/domain/service.py b/services/personality_service/src/domain/service.py
+index ee98efe..5a58db2 100644
+--- a/services/personality_service/src/domain/service.py
++++ b/services/personality_service/src/domain/service.py
+@@ -6,6 +6,7 @@ from __future__ import annotations
+ import asyncio
+ import copy
+ import time
++from collections import OrderedDict
+ from collections.abc import Callable
+ from dataclasses import dataclass, field, replace
+ from datetime import datetime, timezone
+@@ -27,7 +28,7 @@ if TYPE_CHECKING:
+     from ..infrastructure.repository import PersonalityRepositoryPort
+ 
+ from ..schemas import (
+-    PersonalityTrait, AssessmentSource, EmotionCategory, OceanScoresDTO, StyleParametersDTO,
++    PersonalityTrait, AssessmentSource, EmotionCategory, OceanScoresDTO, StyleParametersDTO, TraitScoreDTO,
+     EmotionStateDTO, EmpathyComponentsDTO, ProfileSummaryDTO,
+     DetectPersonalityRequest, DetectPersonalityResponse,
+     GetStyleRequest, GetStyleResponse,
+@@ -44,6 +45,9 @@ _ERASURE_STORE = "personality_postgres"
+ _MAX_WRITE_ATTEMPTS = 5
+ # A timer of the event loop may fire a millisecond early (uvloop counts in whole ones).
+ _EXPIRY_TIMER_MARGIN_SECONDS = 1.0
++# The bound counts profiles, not bytes: one with a full history (100 assessments) takes up to about 1 MB, and the
++# production container has 1.5 GB, most of it for the RoBERTa model. Raise it only together with that limit.
++_DEFAULT_MAX_CACHED_PROFILES = 300
+ 
+ 
+ class PersonalityServiceSettings(BaseSettings):
+@@ -53,6 +57,7 @@ class PersonalityServiceSettings(BaseSettings):
+     min_assessment_interval_seconds: int = Field(default=60)
+     profile_update_threshold: float = Field(default=0.15)
+     max_profile_history: int = Field(default=100)
++    max_cached_profiles: int = Field(default=_DEFAULT_MAX_CACHED_PROFILES, ge=1)
+     enable_llm_detection: bool = Field(default=True)
+     model_config = SettingsConfigDict(env_prefix="PERSONALITY_SERVICE_", env_file=".env", extra="ignore")
+ 
+@@ -73,20 +78,27 @@ class PersonalityProfile:
+ 
+ 
+ class ProfileStore:
+-    """In-memory profile cache.
++    """In-memory profile cache of at most ``max_profiles``: the least recently read or saved one goes first.
+ 
+     ``save`` and ``delete`` do not lock: the caller holds ``user_lock`` around the whole
+     read, change, persist and cache sequence. The lock is not reentrant and covers this process only.
+ 
+     An entry older than ``ttl_seconds`` is dropped: by the next ``get`` or ``save`` of any user, or by a timer
+     about a second later if there is none. An erasure reaches only one process, and nobody asks for that user
+-    again, so the copy of another one must not live on. None is for a store that holds the only copy.
++    again, so the copy of another one must not live on. None is for a store that holds the only copy; what
++    the bound then drops is lost (a run without a repository, which strict environments refuse).
+     """
+ 
+-    def __init__(self, *, ttl_seconds: float | None = None, clock: Callable[[], float] = time.monotonic) -> None:
++    def __init__(
++        self,
++        max_profiles: int = _DEFAULT_MAX_CACHED_PROFILES,
++        ttl_seconds: float | None = None,
++        clock: Callable[[], float] = time.monotonic,
++    ) -> None:
++        self._max_profiles = max_profiles
+         self._ttl_seconds = ttl_seconds
+         self._clock = clock
+-        self._profiles: dict[UUID, PersonalityProfile] = {}
++        self._profiles: OrderedDict[UUID, PersonalityProfile] = OrderedDict()  # the longest unused first
+         self._cache_timestamps: dict[UUID, float] = {}  # the oldest first
+         # Weak: a lock lives only while a call holds it or waits for it.
+         self._locks: WeakValueDictionary[UUID, asyncio.Lock] = WeakValueDictionary()
+@@ -101,14 +113,19 @@ class ProfileStore:
+     def get(self, user_id: UUID) -> PersonalityProfile | None:
+         """Get profile by user ID, or None if there is none or it has expired."""
+         self._drop_expired()
+-        return self._profiles.get(user_id)
++        profile = self._profiles.get(user_id)
++        if profile is not None:
++            self._profiles.move_to_end(user_id)
++        return profile
+ 
+     async def save(self, profile: PersonalityProfile) -> PersonalityProfile:
+         """Save profile. The caller holds the user's lock."""
+-        self._drop(profile.user_id)  # so that its new timestamp comes last
++        self._drop(profile.user_id)  # so that it and its new timestamp come last
+         self._profiles[profile.user_id] = profile
+         self._cache_timestamps[profile.user_id] = self._clock()
+         self._drop_expired()
++        while len(self._profiles) > self._max_profiles:
++            self._drop(next(iter(self._profiles)))
+         if self._ttl_seconds is not None:
+             asyncio.get_running_loop().call_later(
+                 self._ttl_seconds + _EXPIRY_TIMER_MARGIN_SECONDS, self._drop_expired)
+@@ -185,6 +202,7 @@ class PersonalityOrchestrator(ServiceBase):
+         self._style_adapter = style_adapter or StyleAdapter()
+         self._moel_generator = moel_generator  # MoEL empathy (ml/empathy.py), optional for MVP
+         self._profile_store = ProfileStore(
++            max_profiles=self._settings.max_cached_profiles,
+             ttl_seconds=self._settings.profile_cache_ttl_seconds if repository is not None else None)
+         self._repository = repository
+         # The users whose erasure this process has seen. The store's tombstone is what lasts.
+@@ -570,8 +588,9 @@ class PersonalityOrchestrator(ServiceBase):
+             profile.ocean_scores = scores
+             profile.assessment_count = 1
+         else:
+-            profile.ocean_scores = self._aggregate_scores(profile.ocean_scores, scores)
+             profile.assessment_count += 1
++            profile.ocean_scores = self._aggregate_scores(
++                profile.ocean_scores, scores, sample_count=profile.assessment_count)
+         # B-5: record EVERY assessment (including the first). Previously the first
+         # assessment was never appended, leaving len(history) == assessment_count - 1,
+         # so stability/trend computation silently missed the earliest data point.
+@@ -584,16 +603,38 @@ class PersonalityOrchestrator(ServiceBase):
+         profile.updated_at = datetime.now(timezone.utc)
+         return profile
+ 
+-    def _aggregate_scores(self, current: OceanScoresDTO, new: OceanScoresDTO) -> OceanScoresDTO:
+-        """Aggregate scores using exponential moving average."""
++    def _aggregate_scores(
++        self, current: OceanScoresDTO, new: OceanScoresDTO, *, sample_count: int
++    ) -> OceanScoresDTO:
++        """Aggregate scores using exponential moving average, with one ``TraitScoreDTO`` per trait.
++
++        The bounds come from the aggregate confidence; up to three evidence markers, the new ones first.
++        """
+         alpha = 0.3
++        values = {
++            trait: current.get_trait(trait) * (1 - alpha) + new.get_trait(trait) * alpha
++            for trait in PersonalityTrait
++        }
++        confidence = min(0.9, current.overall_confidence * 0.7 + new.overall_confidence * 0.3)
++        margin = 0.15 * (1 - confidence)
++        markers: dict[PersonalityTrait, dict[str, None]] = {trait: {} for trait in PersonalityTrait}
++        for trait_score in (*new.trait_scores, *current.trait_scores):
++            markers[trait_score.trait].update(dict.fromkeys(trait_score.evidence_markers))
+         return OceanScoresDTO(
+-            openness=current.openness * (1 - alpha) + new.openness * alpha,
+-            conscientiousness=current.conscientiousness * (1 - alpha) + new.conscientiousness * alpha,
+-            extraversion=current.extraversion * (1 - alpha) + new.extraversion * alpha,
+-            agreeableness=current.agreeableness * (1 - alpha) + new.agreeableness * alpha,
+-            neuroticism=current.neuroticism * (1 - alpha) + new.neuroticism * alpha,
+-            overall_confidence=min(0.9, current.overall_confidence * 0.7 + new.overall_confidence * 0.3),
++            **{trait.value: value for trait, value in values.items()},
++            assessed_at=new.assessed_at,
++            overall_confidence=confidence,
++            trait_scores=[
++                TraitScoreDTO(
++                    trait=trait,
++                    value=value,
++                    confidence_lower=max(0.0, value - margin),
++                    confidence_upper=min(1.0, value + margin),
++                    sample_count=sample_count,
++                    evidence_markers=list(markers[trait])[:3],
++                )
++                for trait, value in values.items()
++            ],
+         )
+ 
+     def _compute_stability(self, profile: PersonalityProfile) -> float:
+diff --git a/services/personality_service/tests/test_mvp_301_profile_cache.py b/services/personality_service/tests/test_mvp_301_profile_cache.py
+new file mode 100644
+index 0000000..8d6aa2d
+--- /dev/null
++++ b/services/personality_service/tests/test_mvp_301_profile_cache.py
+@@ -0,0 +1,272 @@
++"""MVP-301 / MVP-307: bounded, expiring cache and honest aggregates (WS-18.16)."""
++from __future__ import annotations
++
++import gc
++import json
++import tracemalloc
++from datetime import datetime, timezone
++from pathlib import Path
++from uuid import uuid4
++
++import pytest
++import yaml
++from pydantic import ValidationError
++
++from deploy.env.registry import load_registry
++from services.personality_service.src.domain.entities import PersonalityProfile as EntityProfile
++from services.personality_service.src.domain.service import (
++    PersonalityOrchestrator,
++    PersonalityProfile,
++    PersonalityServiceSettings,
++    ProfileStore,
++)
++from services.personality_service.src.domain.value_objects import OceanScores
++from services.personality_service.src.schemas import (
++    AssessmentSource,
++    DetectPersonalityRequest,
++    OceanScoresDTO,
++    PersonalityTrait,
++    TraitScoreDTO,
++)
++from services.personality_service.tests.fixtures import InMemoryPersonalityRepository
++
++REPO = Path(__file__).resolve().parents[3]
++BOUND_VARIABLE = "PERSONALITY_SERVICE_MAX_CACHED_PROFILES"
++LONG_TEXT = ("I keep a careful plan for every week and I like to finish my work early so that I can "
++             "relax with friends and talk about the new ideas we discovered together")
++
++
++def _orch(repository=None, **settings) -> PersonalityOrchestrator:
++    return PersonalityOrchestrator(
++        settings=PersonalityServiceSettings(enable_llm_detection=False, **settings),
++        llm_client=None, repository=repository)
++
++
++def _scores(confidence: float = 0.5, markers: list[str] | None = None, **values) -> OceanScoresDTO:
++    base = dict.fromkeys(("openness", "conscientiousness", "extraversion", "agreeableness", "neuroticism"), 0.5)
++    base.update(values)
++    trait_scores = [] if markers is None else [TraitScoreDTO(
++        trait=PersonalityTrait.OPENNESS, value=base["openness"], confidence_lower=0.0, confidence_upper=1.0,
++        evidence_markers=markers)]
++    return OceanScoresDTO(**base, overall_confidence=confidence, trait_scores=trait_scores)
++
++
++async def _save(store: ProfileStore):
++    user_id = uuid4()
++    async with store.user_lock(user_id):
++        await store.save(PersonalityProfile(user_id=user_id))
++    return user_id
++
++
++# ------------------------------------------------------------------ MVP-301
++
++
++async def test_mvp_301_cache_is_bounded_and_keeps_no_lock() -> None:
++    store = ProfileStore(max_profiles=3)
++    for _ in range(5):
++        await _save(store)
++    assert (store.count(), len(store._cache_timestamps), len(store._locks)) == (3, 3, 0)
++
++
++async def test_mvp_301_the_least_recently_used_profile_goes_first() -> None:
++    store = ProfileStore(max_profiles=3)
++    first, second, third = [await _save(store) for _ in range(3)]
++    assert store.get(first) is not None  # now the second is the longest unused
++    fourth = await _save(store)
++    assert [store.exists(u) for u in (first, second, third, fourth)] == [True, False, True, True]
++    assert set(store._cache_timestamps) == {first, third, fourth}
++
++
++async def test_mvp_301_saving_again_counts_as_use() -> None:
++    store = ProfileStore(max_profiles=2)
++    first, second = await _save(store), await _save(store)
++    await store.save(PersonalityProfile(user_id=first))
++    await _save(store)
++    assert store.exists(first) and not store.exists(second)
++
++
++async def test_mvp_301_reading_does_not_keep_an_old_copy_past_its_ttl() -> None:
++    """The LRU order must not reorder the expiry order: an erasure elsewhere relies on the TTL."""
++    now = [1000.0]
++    store = ProfileStore(max_profiles=10, ttl_seconds=60, clock=lambda: now[0])
++    old = await _save(store)
++    now[0] += 30
++    young = await _save(store)
++    assert store.get(old) is not None
++    now[0] += 31
++    assert store.get(young) is not None and not store.exists(old)
++
++
++async def test_mvp_301_an_expired_profile_goes_before_a_live_one_is_evicted() -> None:
++    now = [1000.0]
++    store = ProfileStore(max_profiles=2, ttl_seconds=60, clock=lambda: now[0])
++    expired = await _save(store)
++    now[0] += 30
++    live = await _save(store)
++    assert store.get(expired) is not None  # the live one is now the longest unused
++    now[0] += 31
++    newest = await _save(store)
++    assert [store.exists(u) for u in (expired, live, newest)] == [False, True, True]
++
++
++async def test_mvp_301_entries_expire_after_the_ttl() -> None:
++    now = [1000.0]
++    store = ProfileStore(max_profiles=10, ttl_seconds=60, clock=lambda: now[0])
++    profile = PersonalityProfile(user_id=uuid4())
++    await store.save(profile)
++    now[0] += 61
++    assert store.get(profile.user_id) is None
++
++
++def test_mvp_301_settings_drive_the_cache() -> None:
++    orch = _orch(InMemoryPersonalityRepository(), max_cached_profiles=50, profile_cache_ttl_seconds=120)
++    assert (orch._profile_store._max_profiles, orch._profile_store._ttl_seconds) == (50, 120)
++
++
++def test_mvp_301_without_a_repository_the_only_copy_is_bounded_but_does_not_expire() -> None:
++    orch = _orch(None, max_cached_profiles=7)
++    assert (orch._profile_store._max_profiles, orch._profile_store._ttl_seconds) == (7, None)
++
++
++def test_mvp_301_the_environment_sets_the_bound(monkeypatch) -> None:
++    monkeypatch.delenv("PERSONALITY_SERVICE_MAX_CACHED_PROFILES", raising=False)
++    assert PersonalityServiceSettings().max_cached_profiles == 300
++    monkeypatch.setenv("PERSONALITY_SERVICE_MAX_CACHED_PROFILES", "25")
++    assert PersonalityServiceSettings().max_cached_profiles == 25
++    monkeypatch.setenv("PERSONALITY_SERVICE_MAX_CACHED_PROFILES", "0")
++    with pytest.raises(ValidationError):
++        PersonalityServiceSettings()
++
++
++class _ComposeLoader(yaml.SafeLoader):
++    """SafeLoader that reads compose's own tags (!reset, !override) as plain nodes."""
++
++
++def _tagged(loader, suffix, node):
++    if isinstance(node, yaml.MappingNode):
++        return loader.construct_mapping(node, deep=True)
++    if isinstance(node, yaml.SequenceNode):
++        return loader.construct_sequence(node, deep=True)
++    return loader.construct_scalar(node)
++
++
++_ComposeLoader.add_multi_constructor("!", _tagged)
++
++
++def _compose_service(file_name: str) -> dict:
++    text = (REPO / file_name).read_text(encoding="utf-8")
++    return yaml.load(text, Loader=_ComposeLoader)["services"]["personality-service"]  # noqa: S506  a SafeLoader
++
++
++def _bytes_per_full_profile(profiles: int = 5) -> float:
++    """The Python memory of one cached profile with a full history, read from its stored JSON."""
++    orch = _orch()
++    profile = PersonalityProfile(user_id=uuid4())
++    for number in range(orch._settings.max_profile_history):
++        value = 0.4 + number / 1000
++        orch._update_profile_with_assessment(profile, OceanScoresDTO(
++            **{trait.value: value for trait in PersonalityTrait}, trait_scores=[
++                TraitScoreDTO(trait=trait, value=value, confidence_lower=value - 0.1, confidence_upper=value + 0.1,
++                              evidence_markers=[f"a {trait.value} marker, assessment {number}, {n}" for n in range(3)])
++                for trait in PersonalityTrait]))
++    stored = json.dumps(orch._profile_to_entity(profile).to_dict(), default=str)
++    gc.collect()
++    tracemalloc.start()
++    try:
++        cached = [orch._entity_to_profile(EntityProfile.from_dict(json.loads(stored))) for _ in range(profiles)]
++        gc.collect()
++        used = tracemalloc.get_traced_memory()[0]
++    finally:
++        tracemalloc.stop()
++    assert all(len(p.assessment_history) == orch._settings.max_profile_history for p in cached)
++    return used / profiles
++
++
++def test_mvp_301_a_full_cache_fits_in_a_quarter_of_the_container(monkeypatch) -> None:
++    """The bound counts profiles, so it protects the process only if that many of the largest ones fit.
++
++    The rest of the container's limit is for the RoBERTa model and the process itself.
++    """
++    monkeypatch.delenv(BOUND_VARIABLE, raising=False)
++    limit = _compose_service("docker-compose.prod.yml")["deploy"]["resources"]["limits"]["memory"]
++    assert limit.endswith("G")
++    budget = float(limit.removesuffix("G")) * 1024**3 / 4
++    per_profile = _bytes_per_full_profile()
++    assert per_profile > 100_000  # the measurement saw the history
++    row = next(v for v in load_registry() if v.name == BOUND_VARIABLE)
++    bounds = {"settings": PersonalityServiceSettings().max_cached_profiles, "strict": int(row.strict_default)}
++    assert {name: bound for name, bound in bounds.items() if bound * per_profile > budget} == {}
++
++
++def test_mvp_301_every_default_of_the_bound_is_the_same(monkeypatch) -> None:
++    monkeypatch.delenv(BOUND_VARIABLE, raising=False)
++    bound = PersonalityServiceSettings().max_cached_profiles
++    row = next(v for v in load_registry() if v.name == BOUND_VARIABLE)
++    assert ProfileStore()._max_profiles == bound
++    assert (row.dev_default, row.strict_default) == (str(bound), str(bound))
++    assert _compose_service("docker-compose.yml")["environment"][BOUND_VARIABLE] == f"${{{BOUND_VARIABLE}:-{bound}}}"
++    assert f"{BOUND_VARIABLE}={bound}" in (REPO / ".env.example").read_text(encoding="utf-8").splitlines()
++
++
++async def test_mvp_301_an_evicted_profile_is_loaded_from_the_repository_again() -> None:
++    orch = _orch(InMemoryPersonalityRepository(), max_cached_profiles=1)
++    first, second = uuid4(), uuid4()
++    for user_id in (first, second):
++        await orch.update_profile_from_scores(user_id, _scores(), AssessmentSource.LIWC_FEATURES)
++    assert not orch._profile_store.exists(first)
++    assert (await orch.get_profile(first)).assessment_count == 1
++    assert orch._profile_store.count() == 1
++
++
++# ------------------------------------------------------------------ MVP-307
++
++
++async def test_mvp_307_aggregate_keeps_per_trait_scores() -> None:
++    orch = _orch()
++    user_id = uuid4()
++    for _ in range(2):
++        await orch.detect_personality(DetectPersonalityRequest(user_id=user_id, text=LONG_TEXT))
++    trait_scores = orch._profile_store.get(user_id).ocean_scores.trait_scores
++    assert len(trait_scores) == 5 and {t.sample_count for t in trait_scores} == {2}
++
++
++def test_mvp_307_trait_scores_carry_the_aggregate_values_bounds_and_markers() -> None:
++    new = _scores(confidence=0.8, markers=["new-a", "new-b"], openness=1.0, neuroticism=0.0)
++    current = _scores(confidence=0.4, markers=["new-a", "old-a", "old-b"], openness=1.0, neuroticism=0.0)
++    result = _orch()._aggregate_scores(current, new, sample_count=4)
++    by_trait = {t.trait: t for t in result.trait_scores}
++    assert set(by_trait) == set(PersonalityTrait) and len(result.trait_scores) == 5
++    margin = 0.15 * (1 - result.overall_confidence)
++    for trait, score in by_trait.items():
++        assert score.value == result.get_trait(trait) and score.sample_count == 4
++        assert score.confidence_lower == pytest.approx(max(0.0, score.value - margin))
++        assert score.confidence_upper == pytest.approx(min(1.0, score.value + margin))
++    assert by_trait[PersonalityTrait.OPENNESS].evidence_markers == ["new-a", "new-b", "old-a"]
++    assert by_trait[PersonalityTrait.NEUROTICISM].evidence_markers == []
++    assert result.assessed_at == new.assessed_at
++
++
++def test_mvp_307_scores_without_trait_scores_still_give_all_five() -> None:
++    result = _orch()._aggregate_scores(_scores(), _scores(openness=0.9), sample_count=2)
++    assert [t.trait for t in result.trait_scores] == list(PersonalityTrait)
++
++
++async def test_mvp_307_the_per_trait_scores_survive_the_repository() -> None:
++    orch = _orch(InMemoryPersonalityRepository())
++    user_id = uuid4()
++    for marker in ("first", "second"):
++        await orch.update_profile_from_scores(user_id, _scores(markers=[marker]), AssessmentSource.LIWC_FEATURES)
++    await orch._profile_store.delete(user_id)
++    scores = (await orch.get_profile(user_id)).ocean_scores
++    assert len(scores.trait_scores) == 5 and {t.sample_count for t in scores.trait_scores} == {2}
++    openness = next(t for t in scores.trait_scores if t.trait == PersonalityTrait.OPENNESS)
++    assert openness.evidence_markers == ["second", "first"]
++
++
++async def test_mvp_307_loading_from_the_store_keeps_updated_at() -> None:
++    repo = InMemoryPersonalityRepository()
++    user_id = uuid4()
++    await repo.save_profile(EntityProfile(user_id=user_id, ocean_scores=OceanScores.neutral(), assessment_count=1))
++    stored = await repo.get_profile_by_user(user_id)
++    stored.updated_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
++    assert (await _orch(repo).get_profile(user_id)).last_updated == datetime(2026, 1, 1, tzinfo=timezone.utc)

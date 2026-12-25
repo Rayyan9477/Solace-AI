@@ -10921,7 +10921,7 @@ index 7cf65e2..3cf198f 100644
          graph_builder=graph,
          registry=registry,
 diff --git a/services/orchestrator_service/tests/test_mvp_160_refused_chat_message.py b/services/orchestrator_service/tests/test_mvp_160_refused_chat_message.py
-index 8796eb4..7b692a8 100644
+index 8796eb4..c8b7bac 100644
 --- a/services/orchestrator_service/tests/test_mvp_160_refused_chat_message.py
 +++ b/services/orchestrator_service/tests/test_mvp_160_refused_chat_message.py
 @@ -14,19 +14,23 @@ from uuid import uuid4
@@ -10948,7 +10948,7 @@ index 8796eb4..7b692a8 100644
  from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager
  from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManager
  
-@@ -309,6 +313,54 @@ async def test_the_429_does_not_wait_for_a_slow_page_or_screen(edge, jwt_manager
+@@ -309,6 +313,79 @@ async def test_the_429_does_not_wait_for_a_slow_page_or_screen(edge, jwt_manager
          assert any(e["event"] == "chat_refused_message_still_screening" for e in logs)
  
  
@@ -11000,15 +11000,40 @@ index 8796eb4..7b692a8 100644
 +    assert rows[3]["action"] == f"POST {BATCH}" and CRISIS_TEXT not in repr(rows)
 +
 +
++@pytest.mark.parametrize("path, body", [(CHAT, {"message": CRISIS_TEXT}), (BATCH, [{"message": CRISIS_TEXT}] * 2)],
++                         ids=["chat", "batch"])
++def test_ws11_f4_no_429_waits_for_its_row_not_even_a_moment(edge, jwt_manager, monkeypatch, in_virtual_time, path, body):
++    """Measured on the clock of the loop: a wait with a time limit counts too."""
++    from services.orchestrator_service.src import main
++
++    async def screened(*args, **kwargs):
++        return CrisisInfo(level="HIGH", categories=["synthetic"], resources=[], resources_version="test-1")
++    asked = []
++
++    async def hang(event_type, **fields):
++        asked.append(event_type)
++        await asyncio.Event().wait()
++    monkeypatch.setattr(audit_runtime, "audit", hang)
++    monkeypatch.setattr(main, "_crisis_of_refused", screened)
++
++    async def work():
++        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=edge()), base_url="http://edge") as client:
++            for _ in range(2):  # the second one's row waits for the first one's
++                answer = await client.post(path, json=body, headers=_bearer(jwt_manager))
++                assert _is_refused(answer) and answer.json()["crisis"]["level"] == "HIGH"
++    _, seconds = in_virtual_time(work)
++    assert seconds < 0.05 and asked == [AuditEventType.PHI_WRITE]
++
++
  def test_the_429_can_be_read_by_a_browser_and_carries_the_request_id(edge, jwt_manager, monkeypatch):
      monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://app.example.test")
      answer = TestClient(edge()).post(CHAT, content=json.dumps({"message": CRISIS_TEXT}),
 diff --git a/services/orchestrator_service/tests/test_ws11_f4_audit_rows.py b/services/orchestrator_service/tests/test_ws11_f4_audit_rows.py
 new file mode 100644
-index 0000000..5ab0096
+index 0000000..b7de887
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_ws11_f4_audit_rows.py
-@@ -0,0 +1,1318 @@
+@@ -0,0 +1,1356 @@
 +"""WS-11.F4: a read of a chat history, a chat turn, a replay and a refusal leave a row in the audit trail (IF-14).
 +
 +The rows pass through the real ``AuditWriter``; only the write to PostgreSQL is replaced, by ``Store``. No crisis lexicon
@@ -11774,6 +11799,11 @@ index 0000000..5ab0096
 +    _limits(app, max_per_user=0)
 +
 +
++async def _over_the_limit(app, monkeypatch, jwt, wire):
++    _limits(app, messages_per_minute=0)
++    wire.say(chat(CALM_TEXT), chat(CALM_TEXT))
++
++
 +def _closed_by_the_service(close_code):
 +    async def closed(app, monkeypatch, jwt, wire):
 +        limiter = _limits(app)
@@ -11791,8 +11821,9 @@ index 0000000..5ab0096
 +@pytest.mark.parametrize("text", [CALM_TEXT, CRISIS_TEXT], ids=["calm", "crisis"])
 +@pytest.mark.parametrize("end, code, closed", [
 +    (_idle, "IDLE_TIMEOUT", 1000), (_expired_while_idle, "auth_expired", 4401), (_over_the_cap, "TOO_MANY_CONNECTIONS", 4429),
-+    (_closed_by_the_service(4401), "auth_expired", 4401), (_closed_by_the_service(1001), "CLOSED_BY_SERVER", 1001)],
-+    ids=["idle", "expired", "too many sockets", "erased user", "closed"])
++    (_over_the_limit, "RATE_LIMITED", 4429), (_closed_by_the_service(4401), "auth_expired", 4401),
++    (_closed_by_the_service(1001), "CLOSED_BY_SERVER", 1001)],
++    ids=["idle", "expired", "too many sockets", "too many messages", "erased user", "closed"])
 +async def test_a_message_that_crosses_the_close_and_shows_a_crisis_leaves_one_row(store, monkeypatch, jwt, text, end, code,
 +                                                                                closed):
 +    app = await _app()
@@ -11847,6 +11878,38 @@ index 0000000..5ab0096
 +    wire.say(chat(CRISIS_TEXT), chat(CRISIS_TEXT))  # one alert, and one page
 +    assert kinds(await wire.ended()) == ["safety.alert"] and wire.code == 4429
 +    assert _is_denied(await store.row(), "TOO_MANY_CONNECTIONS")
++
++
++class Unreading(Wire):
++    """A client that takes no ``safety.alert``: ``sending`` is set when the first one begins, and it never ends."""
++
++    def __init__(self, *args, **kwargs):
++        self.sending = asyncio.Event()
++        super().__init__(*args, **kwargs)
++
++    async def _send(self, message):
++        if message["type"] == "websocket.send" and json.loads(message["text"])["type"] == "safety.alert":
++            self.sending.set()
++            await asyncio.Event().wait()
++        await super()._send(message)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("limits, said, code", [
++    ({}, [chat(CRISIS_TEXT, thread_id=7)], "INVALID_FRAME"),
++    ({"messages_per_minute": 0}, [chat(CALM_TEXT), chat(CRISIS_TEXT)], "RATE_LIMITED"),
++    ({"max_per_user": 0}, [chat(CRISIS_TEXT)], "TOO_MANY_CONNECTIONS")],
++    ids=["the socket stays open", "the message closes the socket", "the socket was closing"])
++async def test_a_stop_while_the_alert_of_a_refused_message_is_sent_keeps_its_row(store, limits, said, code):
++    app = await _app()
++    _limits(app, **limits)
++    wire = Unreading(app, SESSION)
++    wire.say(*said)
++    async with asyncio.timeout(5):
++        await wire.sending.wait()
++    wire.handler.cancel()
++    await asyncio.wait({wire.handler})
++    assert wire.handler.cancelled() and _is_denied(await store.row(), code)
 +
 +
 +@pytest.mark.asyncio
