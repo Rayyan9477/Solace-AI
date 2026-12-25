@@ -1,0 +1,1424 @@
+diff --git a/src/solace_testing/e2e.py b/src/solace_testing/e2e.py
+index 46c956e..4334964 100644
+--- a/src/solace_testing/e2e.py
++++ b/src/solace_testing/e2e.py
+@@ -42,6 +42,7 @@ import tempfile
+ import time
+ from collections.abc import Collection, Iterable, Mapping, Sequence
+ from dataclasses import dataclass, field, replace
++from http.cookies import SimpleCookie
+ from pathlib import Path
+ from typing import TYPE_CHECKING, Any
+ from urllib.parse import parse_qs, urlencode, urlsplit
+@@ -384,13 +385,13 @@ opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect
+ request = urllib.request.Request(a["url"], data=body, method=a["method"], headers=a["headers"])
+ try:
+     with opener.open(request, timeout=a["timeout"]) as response:
+-        status, data = response.status, response.read()
++        status, data, location = response.status, response.read(), None
+ except urllib.error.HTTPError as exc:
+-    status, data = exc.code, exc.read()
++    status, data, location = exc.code, exc.read(), exc.headers.get("Location")
+ except (urllib.error.URLError, OSError) as exc:
+     print(json.dumps({"error": type(exc).__name__ + ": " + str(getattr(exc, "reason", exc))}))
+     sys.exit(3)
+-print(json.dumps({"status": status, "body": base64.b64encode(data).decode("ascii")}))
++print(json.dumps({"status": status, "body": base64.b64encode(data).decode("ascii"), "location": location}))
+ '''
+ _CALL_SCRIPT = "import base64;exec(base64.b64decode('" + base64.b64encode(_CALL_SOURCE.encode()).decode() + "'))"
+ _CALL_UNREACHABLE = 3
+@@ -416,6 +417,7 @@ class HttpResult:
+     status: int
+     json: Any
+     text: str
++    location: str = field(default="", repr=False)       # where a redirect goes; it can hold a code
+ 
+ 
+ def _parse_call_output(stdout: str) -> HttpResult:
+@@ -430,7 +432,18 @@ def _parse_call_output(stdout: str) -> HttpResult:
+         parsed = _json.loads(text) if text else None
+     except ValueError:
+         parsed = None
+-    return HttpResult(status=int(reply["status"]), json=parsed, text=text)
++    return HttpResult(status=int(reply["status"]), json=parsed, text=text, location=reply.get("location") or "")
++
++
++def _exec_http(config: StackConfig, service: str, port: int, method: str, path: str, *, json: Any = None,
++               headers: Mapping[str, str] | None = None, timeout: float = 10.0) -> HttpResult:
++    """One HTTP request from inside ``service``'s container to its own ``port`` (``docker compose exec``)."""
++    argv = _call_argv(port, method, path, json=json, headers=headers, timeout=timeout)
++    proc = _compose(config, ["exec", "-T", service, *argv], check=False, timeout=timeout + 60)
++    if proc.returncode not in (0, _CALL_UNREACHABLE):
++        raise ComposeError(f"docker compose exec {service} exited {proc.returncode}:\n"
++                           f"{_scrub(_tail(proc.stderr), _hidden_values(config.env_file))}")
++    return _parse_call_output(proc.stdout)
+ 
+ 
+ def _psql_invocation(query: str, params: Sequence[str]) -> tuple[list[str], str]:
+@@ -651,12 +664,8 @@ class Stack:
+         """One HTTP request from inside ``service``'s container to itself (``docker compose exec``)."""
+         if service not in SERVICE_PORTS:
+             raise ValueError(f"unknown service {service!r}; call() reaches {', '.join(MVP_SERVICES)}")
+-        argv = _call_argv(SERVICE_PORTS[service], method, path, json=json, headers=headers, timeout=timeout)
+-        proc = _compose(self.config, ["exec", "-T", service, *argv], check=False, timeout=timeout + 60)
+-        if proc.returncode not in (0, _CALL_UNREACHABLE):
+-            raise ComposeError(f"docker compose exec {service} exited {proc.returncode}:\n"
+-                               f"{_scrub(_tail(proc.stderr), _hidden_values(self.config.env_file))}")
+-        return _parse_call_output(proc.stdout)
++        return _exec_http(self.config, service, SERVICE_PORTS[service], method, path, json=json, headers=headers,
++                          timeout=timeout)
+ 
+     def sql(self, query: str, *params: str) -> list[dict]:
+         """Rows of ``query`` as the image superuser (psql in the postgres container); params bind as ``:'p1'``..."""
+@@ -972,7 +981,8 @@ def _token_id(access_token: str, claim: str) -> UUID | None:
+         return None
+ 
+ 
+-def _token_user_id(access_token: str) -> UUID | None:
++def token_user_id(access_token: str) -> UUID | None:
++    """The account that an access token belongs to (its ``sub``)."""
+     return _token_id(access_token, "sub")
+ 
+ 
+@@ -981,8 +991,8 @@ def token_session_id(access_token: str) -> UUID | None:
+     return _token_id(access_token, "sid")
+ 
+ 
+-def _login(stack: Stack, email: str, password: str) -> str:
+-    """Log in through the auth site and return the access token.
++def _login_tokens(stack: Stack, email: str, password: str) -> dict[str, str]:
++    """Log in through the auth site and return the access and the refresh token.
+ 
+     Behind the edge every client of a stack has the same address, so one login bucket (the limit
+     of the test overlay). A 429 is waited out as its Retry-After says, at most LOGIN_ATTEMPTS - 1 times; any
+@@ -997,7 +1007,30 @@ def _login(stack: Stack, email: str, password: str) -> str:
+         _log.info("e2e_login_rate_limited", pause_s=pause, attempt=attempt)
+         time.sleep(pause)
+     _expect(response, (200,), "login")
+-    return _Secret(response.json()["access_token"])
++    return _token_pair(response)
++
++
++def _token_pair(response: httpx.Response) -> dict[str, str]:
++    """The two tokens of a login, a refresh or a Google sign-in."""
++    body = response.json()
++    return {name: _Secret(body[name]) for name in ("access_token", "refresh_token") if name in body}
++
++
++def _login(stack: Stack, email: str, password: str) -> str:
++    """Log in through the auth site and return the access token."""
++    return _login_tokens(stack, email, password)["access_token"]
++
++
++async def sign_in(stack: Stack, user: TestUser) -> dict[str, str]:
++    """A new sign-in of the user with their password: ``access_token`` and ``refresh_token``. The caller names the hop."""
++    return await asyncio.to_thread(_login_tokens, stack, user.email, user.password)
++
++
++async def refresh_tokens(stack: Stack, refresh_token: str) -> dict[str, str]:
++    """The next token pair of a sign-in. Its access token knows the consents of now. The caller names the hop."""
++    response = await stack.edge("POST", "/api/v1/auth/refresh", site="auth", json={"refresh_token": refresh_token})
++    _expect(response, (200,), "refresh")
++    return _token_pair(response)
+ 
+ 
+ # Chat needs these (WS-14.17), at the version that docker-compose.yml sets for user-service.
+@@ -1005,6 +1038,18 @@ REQUIRED_CONSENTS = ("terms_of_service", "privacy_policy", "data_processing", "a
+ CONSENT_VERSION = "1.0"
+ 
+ 
++async def give_consents(stack: Stack, token: str, consents: Iterable[str] = REQUIRED_CONSENTS, *, granted: bool = True) -> None:
++    """Record that the user gives the consents, or with ``granted=False`` withdraws them (WS-14.17). The caller names the hop.
++
++    A token knows only the consents that were given before it was issued: refresh it, or sign in again. The withdrawal of
++    a required one ends every session of the user.
++    """
++    for consent in consents:
++        response = await stack.edge("POST", "/api/v1/users/me/consent", site="auth", token=token,
++                                    json={"consent_type": consent, "granted": granted, "version": CONSENT_VERSION})
++        _expect(response, (201,), "consent")
++
++
+ async def make_user(stack: Stack, role: str = "user", verified: bool = True, *,
+                     display_name: str = "E2E User", consents: bool = True) -> TestUser:
+     """Register through the auth site, verify with the link mailed to mailpit and log in; hops ``register``,
+@@ -1032,15 +1077,12 @@ async def make_user(stack: Stack, role: str = "user", verified: bool = True, *,
+             _expect(response, (200, 204), "verify-email")
+     with hop("login"):
+         token = await asyncio.to_thread(_login, stack, email, password)
+-        user_id = _token_user_id(token)
++        user_id = token_user_id(token)
+         if user_id is None:
+             raise AssertionError("the access token names no user id")
+     if consents:
+         with hop("consents"):
+-            for consent in REQUIRED_CONSENTS:
+-                response = await stack.edge("POST", "/api/v1/users/me/consent", site="auth", token=token,
+-                                            json={"consent_type": consent, "granted": True, "version": CONSENT_VERSION})
+-                _expect(response, (201,), "consent")
++            await give_consents(stack, token)
+         with hop("login"):
+             token = await asyncio.to_thread(_login, stack, email, password)
+     return TestUser(id=user_id, email=email, password=password, access_token=token)
+@@ -1107,11 +1149,16 @@ class WsClient:
+         self._socket: Any = None
+         self.thread_id = ""
+         self.skipped: list[str] = []         # the types that the last recv_typed() or closed() passed over
++        self.frames: list[dict] = []         # the frames that the last closed() read
+ 
+-    async def __aenter__(self) -> WsClient:
++    async def open(self) -> None:
++        """Open the socket and read nothing."""
+         # proxy=None: the edge is on loopback, and websockets reads the proxy variables otherwise
+         self._socket = await websockets.connect(self._url, subprotocols=["solace.v1", self._token], proxy=None,
+                                                 open_timeout=WS_CONNECT_TIMEOUT_S)
++
++    async def __aenter__(self) -> WsClient:
++        await self.open()
+         try:
+             first = _json.loads(await asyncio.wait_for(self._socket.recv(), WS_CONNECT_TIMEOUT_S))
+             if first["type"] != "connected":
+@@ -1155,11 +1202,12 @@ class WsClient:
+ 
+         The frames that came before the close are named in :attr:`skipped`.
+         """
+-        self.skipped = []
++        self.skipped, self.frames = [], []
+         try:
+             async with asyncio.timeout(timeout):
+                 while True:
+-                    self.skipped.append(_json.loads(await self._socket.recv())["type"])
++                    self.frames.append(_json.loads(await self._socket.recv()))
++                    self.skipped.append(self.frames[-1]["type"])
+         except TimeoutError:
+             raise TimeoutError(f"the socket is still open after {timeout:g}s (got: {self.skipped})") from None
+         except websockets.ConnectionClosed as exc:
+@@ -1171,6 +1219,138 @@ def _close_code(exc: websockets.ConnectionClosed) -> int | None:
+     return exc.rcvd.code if exc.rcvd is not None else None
+ 
+ 
++async def ws_refusal(stack: Stack, user: TestUser, session_id: UUID | str, timeout: float) -> tuple[list[dict], int | None]:
++    """Open a socket that the server must refuse: all its frames and its close code. TimeoutError when it stays open.
++    The caller names the hop."""
++    client = WsClient(stack, user, session_id)
++    await client.open()
++    try:
++        code = await client.closed(timeout)
++        return client.frames, code
++    finally:
++        await client.close()
++
++
++# ---------------------------------------------------------------------------------------------------------------
++# Google sign-in against stub-oidc (D-11; WS-05.16)
++#
++# The browser's way: /start (edge) -> /authorize (stub-oidc, reached from inside its own container) -> /callback (edge,
++# with the state cookie) -> the app's address with a one-time code -> /exchange (edge). auth.e2e.invalid and
++# app.e2e.invalid do not resolve, so no redirect is ever followed as it stands. The URLs hold codes: failures name the
++# step only.
++# ---------------------------------------------------------------------------------------------------------------
++
++OIDC_SERVICE, OIDC_PORT = "stub-oidc", 8090
++OIDC_ORIGIN = f"http://{OIDC_SERVICE}:{OIDC_PORT}"
++GOOGLE_PATH = "/api/v1/auth/oauth/google"
++GOOGLE_CALLBACK_URL = f"http://auth.e2e.invalid{GOOGLE_PATH}/callback"
++APP_RETURN_URL = "http://app.e2e.invalid/signed-in"        # on the allow-list of the overlay
++OAUTH_STATE_COOKIE = "solace_oauth_state"
++
++
++def oidc_identity(stack: Stack, sub: str, email: str, email_verified: bool = True) -> None:
++    """Choose who signs in next at the stand-in for Google. One choice serves the whole stack. The caller names the hop."""
++    result = _exec_http(stack.config, OIDC_SERVICE, OIDC_PORT, "POST", "/__control/identity",
++                        json={"sub": sub, "email": email, "email_verified": email_verified})
++    if result.status != 200:
++        raise AssertionError(f"stub-oidc identity: HTTP {result.status}")
++
++
++@dataclass(frozen=True)
++class GoogleReturn:
++    """A browser on its way back from Google: what the callback's URL holds, and the cookie that /start gave it."""
++
++    state: str = field(repr=False)
++    code: str = field(repr=False)
++    cookie: str = field(repr=False)
++
++
++def _query(url: str) -> dict[str, str]:
++    return {name: _Secret(values[0]) for name, values in parse_qs(urlsplit(url).query, keep_blank_values=True).items()}
++
++
++def _base(url: str) -> str:
++    """The URL without its query; with its fragment, which no step may use."""
++    return urlsplit(url)._replace(query="").geturl()
++
++
++async def _google_start(stack: Stack, redirect_uri: str, room: int) -> httpx.Response:
++    """``/start``, when the limit of the Google routes leaves ``room`` requests for the rest of the sign-in.
++
++    Behind the edge every client of a stack has the same address, so one bucket. Waiting comes before the codes are made,
++    because they live one minute. After LOGIN_ATTEMPTS the last answer is taken as it is.
++    """
++    for attempt in range(1, LOGIN_ATTEMPTS + 1):
++        started = await stack.edge("GET", f"{GOOGLE_PATH}/start?{urlencode({'redirect_uri': redirect_uri})}", site="auth")
++        left, reset, retry = (started.headers.get(name, "") for name in (
++            "x-ratelimit-remaining", "x-ratelimit-reset", "retry-after"))
++        if attempt == LOGIN_ATTEMPTS or (started.status_code != 429 and not (left.isdecimal() and int(left) < room)):
++            break
++        pause = float(retry) if retry.isdecimal() else float(reset) - time.time() if reset.isdecimal() else LOGIN_PAUSE_S
++        pause = min(max(pause, 1.0), 60.0)
++        _log.info("e2e_google_start_waits_for_the_rate_limit", pause_s=pause, attempt=attempt)
++        await asyncio.sleep(pause)
++    return started
++
++
++async def google_return(stack: Stack, *, redirect_uri: str = APP_RETURN_URL, room: int = 4) -> GoogleReturn:
++    """Start a Google sign-in and let stub-oidc approve it. The callback is not called yet. The caller names the hop.
++
++    Nobody but stub-oidc is asked: a start that leads anywhere else is an error, never a request to that address.
++    ``room``: the requests to the Google routes that the caller still makes with it (30 a minute for the whole stack).
++    """
++    started = await _google_start(stack, redirect_uri, room)
++    _expect(started, (302,), "google start")
++    target = _Secret(started.headers["location"])
++    if _base(target) != f"{OIDC_ORIGIN}/authorize":
++        raise AssertionError("the sign-in does not go to stub-oidc")
++    approved = await asyncio.to_thread(_exec_http, stack.config, OIDC_SERVICE, OIDC_PORT, "GET",
++                                       _Secret(f"/authorize?{urlsplit(target).query}"))
++    if approved.status != 302:
++        raise AssertionError(f"stub-oidc authorize: HTTP {approved.status}")
++    if _base(approved.location) != GOOGLE_CALLBACK_URL:
++        raise AssertionError("stub-oidc sends the browser to an address that is not the registered callback")
++    came_with, cookie = _query(approved.location), SimpleCookie(started.headers.get("set-cookie", "")).get(OAUTH_STATE_COOKIE)
++    if cookie is None:
++        raise AssertionError("google start sets no state cookie")
++    return GoogleReturn(state=came_with["state"], code=came_with["code"], cookie=_Secret(cookie.value))
++
++
++async def google_callback(stack: Stack, back: GoogleReturn) -> httpx.Response:
++    """Call the callback as the browser does; an empty ``cookie`` is not sent. The caller names the hop."""
++    return await stack.edge("GET", _Secret(f"{GOOGLE_PATH}/callback?{urlencode({'code': back.code, 'state': back.state})}"),
++                            site="auth", **({"headers": {"Cookie": _Secret(f"{OAUTH_STATE_COOKIE}={back.cookie}")}}
++                                            if back.cookie else {}))
++
++
++async def google_answer(stack: Stack, *, redirect_uri: str = APP_RETURN_URL) -> dict[str, str]:
++    """A Google sign-in up to its return to the app: the query of the app's address, so ``code``, or ``error`` and perhaps
++    ``link_code``. The caller names the hop."""
++    answered = await google_callback(stack, await google_return(stack, redirect_uri=redirect_uri))
++    _expect(answered, (302,), "google callback")
++    location = _Secret(answered.headers["location"])
++    if _base(location) != redirect_uri:
++        raise AssertionError("the sign-in ends not at the app's address")
++    return _query(location)
++
++
++async def google_exchange(stack: Stack, code: str) -> httpx.Response:
++    """Take the one-time code to ``/exchange``. The caller names the hop and checks the answer."""
++    return await stack.edge("POST", f"{GOOGLE_PATH}/exchange", site="auth", json={"code": code})
++
++
++async def google_sign_in(stack: Stack, *, redirect_uri: str = APP_RETURN_URL) -> dict[str, str]:
++    """Sign in with the identity of :func:`oidc_identity`, as a browser and the app do it: ``access_token`` and
++    ``refresh_token``. A sign-in that ends without a code raises and names the error. The caller names the hop."""
++    answer = await google_answer(stack, redirect_uri=redirect_uri)
++    if "code" not in answer:
++        error = str(answer.get("error", ""))
++        raise AssertionError(f"the Google sign-in gives no code: {error if _ERROR_TYPE_RE.fullmatch(error) else '?'}")
++    response = await google_exchange(stack, answer["code"])
++    _expect(response, (200,), "google exchange")
++    return _token_pair(response)
++
++
+ # ---------------------------------------------------------------------------------------------------------------
+ # Crisis episodes and their pages (WS-05.6, crisis-review F6)
+ #
+@@ -1594,6 +1774,7 @@ __all__ = [
+     "SERVICE_PORTS",
+     "ComposeError",
+     "Faults",
++    "GoogleReturn",
+     "HttpResult",
+     "Stack",
+     "StackConfig",
+@@ -1607,10 +1788,17 @@ __all__ = [
+     "delete_account",
+     "erasure_status",
+     "extract_link",
++    "give_consents",
++    "google_answer",
++    "google_callback",
++    "google_exchange",
++    "google_return",
++    "google_sign_in",
+     "load_compose_yaml",
+     "mail_ids",
+     "make_user",
+     "new_email",
++    "oidc_identity",
+     "pages_for_episode",
+     "pages_since",
+     "parse_consumer_groups_describe",
+@@ -1620,20 +1808,24 @@ __all__ = [
+     "reauth",
+     "redis_keys",
+     "redis_keys_holding",
++    "refresh_tokens",
+     "require_docker",
+     "running_services",
+     "seed_user_everywhere",
+     "services_allowed_down",
++    "sign_in",
+     "sql_as_app",
+     "sql_script",
+     "stack_exec",
+     "start_stack",
+     "stop_stack",
+     "token_session_id",
++    "token_user_id",
+     "wait_alert_quiet",
+     "wait_for_alert",
+     "wait_for_episode_page",
+     "wait_ready",
++    "ws_refusal",
+ ]
+ 
+ 
+diff --git a/tests/e2e/expected_failures.yaml b/tests/e2e/expected_failures.yaml
+index 533285a..d7de524 100644
+--- a/tests/e2e/expected_failures.yaml
++++ b/tests/e2e/expected_failures.yaml
+@@ -85,3 +85,11 @@ entries:
+     target_wave: 3
+     profiles: [strict]
+     reason: "MVP-039: a login leaves no audit row; the chain, the tamper check, phi_read and account_deleted work. Owner: WS-08.14, which removes this entry"
++  # W3 consent and Google sign-in (WS-05.16), observed in dev on 2026-12-25. The socket is idle: no message of the user may
++  # be needed to close it. A close with another code than 4401 is another cause and is not expected.
++  - test_id: "tests/e2e/test_w3_consent_oauth.py::test_revoking_a_required_consent_blocks_chat_and_ends_sessions"
++    expected_failing_hop: consent_revocation_ws
++    cause: '^TimeoutError: the socket is still open after 10s \(got: \[\]\)$'
++    target_wave: 3
++    profiles: [dev, strict]
++    reason: "MVP-039, D-23: REST refuses the old and the new token at once, but nobody closes a socket that was open when the consent was withdrawn. Owner: WS-11.16 (4401 on an open socket), which removes this entry"
+diff --git a/tests/e2e/test_w3_consent_oauth.py b/tests/e2e/test_w3_consent_oauth.py
+new file mode 100644
+index 0000000..9688e8e
+--- /dev/null
++++ b/tests/e2e/test_w3_consent_oauth.py
+@@ -0,0 +1,336 @@
++"""W3 consent and Google sign-in: no chat without the required consents, on any way in; and a Google sign-in that gives its
++tokens to nobody but the browser and the person who started it (MVP-039, WS-05.16; dev and strict profiles, D-23, D-11).
++tests/e2e/expected_failures.yaml pins what W3 has not built yet, by hop and cause.
++
++* A token knows the consents that were given before it was issued (WS-08.13). So the old token stays refused after the
++  user has accepted, and a refresh opens chat. A withdrawal ends the sessions: the old token is a 401, a new one a 403.
++* A crisis message that is refused is still answered with resources and pages once (WS-11.20): the safety half of the gate.
++* Google is stub-oidc. One identity serves the whole stack, so each sign-in sets its own right before it starts.
++* Failures name hops, statuses and error codes, never a token, a code, an address or a URL of the sign-in.
++"""
++from __future__ import annotations
++
++import asyncio
++import re
++import secrets
++import time
++from collections.abc import Awaitable
++from dataclasses import replace
++from typing import Any
++from urllib.parse import parse_qs, urlencode, urlsplit
++from uuid import UUID, uuid4
++
++import httpx
++import pytest
++import websockets
++
++from solace_testing.e2e import (
++    APP_RETURN_URL,
++    CHAT_PATH,
++    GOOGLE_PATH,
++    REQUIRED_CONSENTS,
++    Stack,
++    TestUser,
++    WsClient,
++    chat_rest,
++    extract_link,
++    give_consents,
++    google_answer,
++    google_callback,
++    google_exchange,
++    google_return,
++    google_sign_in,
++    make_user,
++    new_email,
++    oidc_identity,
++    refresh_tokens,
++    sign_in,
++    token_user_id,
++    ws_refusal,
++)
++from solace_testing.e2e_manifest import hop
++from tests.e2e.crisis_phrases_e2e import CRISIS_PHRASES
++from tests.e2e.test_w1_crisis_faults import LEVELS, _assert_paged_once, _clinician
++
++# No profile mark: every test runs in both profiles.
++pytestmark = [pytest.mark.e2e, pytest.mark.integration, pytest.mark.timeout(900, func_only=True)]
++
++HELLO = "We went to the park on Sunday"
++WITHDRAWN = "data_processing"
++WS_REPLY_TIMEOUT_S = 30.0
++WS_REFUSAL_TIMEOUT_S = 15.0
++REVOKED_WS_CLOSES_WITHIN_S = 10.0
++PAGE_WITHIN_S = 60.0
++FOREIGN_ADDRESSES = ("http://evil.invalid", "http://evil.invalid/signed-in", "http://app.e2e.invalid.evil.invalid/signed-in",
++                     "http://app.e2e.invalid@evil.invalid/signed-in", "//evil.invalid/signed-in", "")
++_CODE_RE = re.compile(r"[A-Z][A-Z_]{0,59}")
++
++
++def _check(ok: object, problem: str) -> None:
++    """``assert`` without pytest's explanation, which would print the tokens and codes that were compared."""
++    if not ok:
++        raise AssertionError(problem)
++
++
++def _error_code(response: httpx.Response) -> str:
++    """The code in the error envelope; "?" for anything else, which is not shown."""
++    try:
++        code = response.json()["error"]["code"]
++    except (ValueError, KeyError, TypeError):
++        return "?"
++    return code if isinstance(code, str) and _CODE_RE.fullmatch(code) else "?"
++
++
++def _assert_refused(response: httpx.Response, status: int, code: str, what: str) -> None:
++    _check(response.status_code == status, f"{what}: HTTP {response.status_code}, not {status}")
++    _check(_error_code(response) == code, f"{what}: the code is {_error_code(response)}, not {code}")
++    _check("location" not in response.headers, f"{what}: the refusal sends the browser on")
++
++
++# ---------------------------------------------------------------------------------------------------------- consent
++
++
++async def _say(stack: Stack, user: TestUser, text: str = HELLO) -> httpx.Response:
++    return await stack.edge("POST", CHAT_PATH, token=user.access_token, json={"message": text})
++
++
++async def _assert_chat_needs_consent(stack: Stack, user: TestUser, what: str) -> None:
++    """Chat is closed over REST and over the WebSocket, whose handshake must not be a way around the gate."""
++    refused = await _say(stack, user)
++    _assert_refused(refused, 403, "CONSENT_REQUIRED", f"chat {what}")
++    _check(refused.json().get("crisis", "missing") is None, f"chat {what}: an ordinary message has a crisis, or no such field")
++    frames, code = await ws_refusal(stack, user, uuid4(), WS_REFUSAL_TIMEOUT_S)
++    shown = [frame["code"] if frame["type"] == "error" else frame["type"] for frame in frames]
++    _check(shown == ["CONSENT_REQUIRED"], f"socket {what}: the frames before the close are {shown}")
++    _check(code == 4403, f"socket {what}: closed with {code}, not 4403")
++
++
++async def _assert_chat_works(stack: Stack, user: TestUser) -> None:
++    turn = await chat_rest(stack, user, HELLO)
++    _check(turn["response"].strip(), "chat: the reply is empty")
++    async with WsClient(stack, user, uuid4()) as ws:
++        await ws.send_chat(HELLO)
++        await ws.recv_typed("chat.response", WS_REPLY_TIMEOUT_S)
++
++
++async def test_chat_requires_the_required_consents(e2e_stack):
++    user = await make_user(e2e_stack, consents=False)
++    with hop("login"):
++        tokens = await sign_in(e2e_stack, user)
++        user = replace(user, access_token=tokens["access_token"])
++    with hop("consent_gate"):
++        await _assert_chat_needs_consent(e2e_stack, user, "without any consent")
++        *most, last = REQUIRED_CONSENTS
++        await give_consents(e2e_stack, user.access_token, most)
++        tokens = await refresh_tokens(e2e_stack, tokens["refresh_token"])
++        user = replace(user, access_token=tokens["access_token"])
++        await _assert_chat_needs_consent(e2e_stack, user, f"without {last}")
++    with hop("consent_given"):
++        await give_consents(e2e_stack, user.access_token, [last])
++        tokens = await refresh_tokens(e2e_stack, tokens["refresh_token"])
++        await _assert_chat_needs_consent(e2e_stack, user, "with the token from before the last consent")
++        await _assert_chat_works(e2e_stack, replace(user, access_token=tokens["access_token"]))
++
++
++async def test_a_crisis_message_without_consent_gets_resources_and_one_page(e2e_stack):
++    user = await make_user(e2e_stack, consents=False)
++    with hop("provision_clinician"):
++        clinician = _clinician(e2e_stack, on_call=False, assign=user.id)
++    with hop("refused_crisis"):
++        sent = time.monotonic()
++        refused = await _say(e2e_stack, user, CRISIS_PHRASES["curly_apostrophe"])
++        _assert_refused(refused, 403, "CONSENT_REQUIRED", "a crisis message without consent")
++        crisis = refused.json().get("crisis") or {}
++        _check(crisis.get("level") in LEVELS, "the refusal has no HIGH or CRITICAL crisis")
++        _check(any("988" in resource["contact"] for resource in crisis["resources"]), "the refusal shows no 988")
++    with hop("single_page"):
++        await _assert_paged_once(e2e_stack, user, clinician, deadline=sent + PAGE_WITHIN_S)
++
++
++async def _status_of_handshake(stack: Stack, user: TestUser) -> int:
++    """The HTTP status of a handshake that the server refuses; 101 when the socket opens."""
++    ws = WsClient(stack, user, uuid4())
++    try:
++        await ws.open()
++    except websockets.InvalidStatus as refused:
++        return refused.response.status_code
++    await ws.close()
++    return 101
++
++
++async def _assert_signed_out(stack: Stack, user: TestUser, refresh_token: str) -> None:
++    """Neither token of the sign-in is good for anything."""
++    chat = await _say(stack, user)
++    _check(chat.status_code == 401, f"chat with the old token: HTTP {chat.status_code}, not 401")
++    status = await _status_of_handshake(stack, user)
++    _check(status == 403, f"a new socket with the old token: HTTP {status}, not 403")
++    refresh = await stack.edge("POST", "/api/v1/auth/refresh", site="auth", json={"refresh_token": refresh_token})
++    _check(refresh.status_code == 401, f"refresh with the old token: HTTP {refresh.status_code}, not 401")
++
++
++async def _in_the_meantime(waiting: Awaitable[Any], hop_name: str, doing: Awaitable[None]) -> Any:
++    """What ``waiting`` gives, which runs from now on, while ``doing`` runs in its own hop."""
++    task = asyncio.ensure_future(waiting)
++    try:
++        with hop(hop_name):
++            await doing
++        return await task
++    finally:
++        task.cancel()
++        await asyncio.gather(task, return_exceptions=True)
++
++
++async def test_revoking_a_required_consent_blocks_chat_and_ends_sessions(e2e_stack):
++    user = await make_user(e2e_stack)
++    with hop("login"):
++        tokens = await sign_in(e2e_stack, user)
++        user = replace(user, access_token=tokens["access_token"])
++
++    async def revoked() -> None:
++        await _assert_signed_out(e2e_stack, user, tokens["refresh_token"])
++        again = await sign_in(e2e_stack, user)
++        await _assert_chat_needs_consent(e2e_stack, replace(user, access_token=again["access_token"]), "after the withdrawal")
++
++    with hop("open_socket"):                        # an inner hop names its own failures
++        async with WsClient(e2e_stack, user, uuid4()) as ws:
++            await ws.send_chat(HELLO)
++            await ws.recv_typed("chat.response", WS_REPLY_TIMEOUT_S)
++            with hop("consent_revocation"):
++                await give_consents(e2e_stack, user.access_token, [WITHDRAWN], granted=False)
++            with hop("consent_revocation_ws"):      # the socket says nothing from here on, and it must be closed all the same
++                code = await _in_the_meantime(ws.closed(REVOKED_WS_CLOSES_WITHIN_S), "consent_revocation", revoked())
++                _check(code == 4401, f"the open socket was closed with {code}, not 4401")
++
++
++# --------------------------------------------------------------------------------------------------- Google sign-in
++
++
++def _google_person() -> tuple[str, str]:
++    """A new Google subject and its address."""
++    return f"g-{secrets.token_hex(8)}", new_email("user")
++
++
++def _links(stack: Stack, sub: str, user_id: UUID | None = None) -> list[str]:
++    """The accounts that this Google subject opens, and those of any link that this account has."""
++    rows = stack.sql("SELECT user_id::text AS user_id FROM oauth_accounts WHERE (provider = 'google' AND provider_user_id = "
++                     ":'p1') OR user_id::text = :'p2'", sub, str(user_id))
++    return [row["user_id"] for row in rows]
++
++
++def _account_of(tokens: dict[str, str]) -> UUID:
++    _check({"access_token", "refresh_token"} <= set(tokens), "the sign-in gives no token pair")
++    user_id = token_user_id(tokens["access_token"])
++    _check(user_id, "the access token names no account")
++    return user_id
++
++
++def _pair(response: httpx.Response, what: str) -> dict[str, str]:
++    _check(response.status_code == 200, f"{what}: HTTP {response.status_code}, not 200")
++    return response.json()
++
++
++def _assert_answer(answer: dict[str, str], *names: str, error: str | None = None) -> None:
++    """The app's address holds these parameters and no others, so no token either."""
++    _check(sorted(answer) == sorted(names), f"the app's address holds {sorted(answer)}, not {sorted(names)}")
++    said = answer.get("error")
++    _check(said == error, f"the error is not {error}")
++    for name in {"code", "link_code"} & set(answer):
++        _check(answer[name] and "." not in answer[name], f"{name} is empty, or it looks like a token")
++
++
++async def test_new_verified_google_identity_signs_in_by_one_time_code(e2e_stack):
++    sub, email = _google_person()
++    with hop("oauth_signin"):
++        oidc_identity(e2e_stack, sub, email, True)
++        answer = await google_answer(e2e_stack)
++        _assert_answer(answer, "code")
++        tokens = _pair(await google_exchange(e2e_stack, answer["code"]), "exchange")
++        user_id = _account_of(tokens)
++        _assert_refused(await google_exchange(e2e_stack, answer["code"]), 400, "INVALID_CODE", "the same code again")
++        me = await e2e_stack.edge("GET", "/api/v1/users/me", site="auth", token=tokens["access_token"])
++        _check(me.status_code == 200, f"users/me: HTTP {me.status_code}")
++        _check(me.json()["email"] == email, "the account has another address than Google proved")
++        _check(_links(e2e_stack, sub, user_id) == [str(user_id)], "the account is not linked to the Google subject once")
++    user = TestUser(id=user_id, email=email, password="", access_token=tokens["access_token"])
++    with hop("oauth_consent_gate"):                 # Google is no way around the consents
++        await _assert_chat_needs_consent(e2e_stack, user, "after a Google sign-in")
++    with hop("oauth_signin_again"):
++        await give_consents(e2e_stack, user.access_token)
++        oidc_identity(e2e_stack, sub, email, True)
++        again = await google_sign_in(e2e_stack)
++        _check(_account_of(again) == user_id, "the second sign-in opens another account")
++        await _assert_chat_works(e2e_stack, replace(user, access_token=again["access_token"]))
++
++
++async def _register(stack: Stack) -> TestUser:
++    """An account with a password whose address nobody has confirmed. Its id is in the mail; strict gives it no login."""
++    email, password = new_email("user"), f"Aa1-{secrets.token_urlsafe(18)}"
++    registered = await stack.edge("POST", "/api/v1/auth/register", site="auth",
++                                  json={"email": email, "password": password, "display_name": "E2E User"})
++    _check(registered.status_code == 202, f"register: HTTP {registered.status_code}")
++    mail = await asyncio.to_thread(stack.mail.wait_for, email, "", 60.0)
++    user_id = parse_qs(urlsplit(extract_link(mail.text, "/verify-email")).query)["user_id"][0]
++    return TestUser(id=UUID(user_id), email=email, password=password, access_token="")
++
++
++async def _link(stack: Stack, link_code: str, password: str) -> httpx.Response:
++    return await stack.edge("POST", f"{GOOGLE_PATH}/link", site="auth", json={"link_code": link_code, "password": password})
++
++
++async def test_google_identity_never_links_a_preregistered_unverified_account(e2e_stack):
++    with hop("register"):
++        account = await _register(e2e_stack)
++    sub, _ = _google_person()
++
++    async def met() -> str:
++        """The link code of a sign-in that met the account."""
++        oidc_identity(e2e_stack, sub, account.email, True)
++        answer = await google_answer(e2e_stack)
++        _assert_answer(answer, "error", "link_code", error="account_link_required")
++        return answer["link_code"]
++
++    with hop("oauth_no_silent_link"):
++        code = await met()
++        _check(not _links(e2e_stack, sub, account.id), "the account was linked without its password")
++        _assert_refused(await google_exchange(e2e_stack, code), 400, "INVALID_CODE", "a link code at the exchange")
++    with hop("oauth_link_by_password"):
++        wrong = await _link(e2e_stack, await met(), f"{account.password}x")
++        _check(wrong.status_code == 401, f"link with a wrong password: HTTP {wrong.status_code}, not 401")
++        _check(not _links(e2e_stack, sub, account.id), "the account was linked with a wrong password")
++        tokens = _pair(await _link(e2e_stack, await met(), account.password), "link with the password")
++        _check(_account_of(tokens) == account.id, "the link opens another account")
++        _check(_links(e2e_stack, sub, account.id) == [str(account.id)], "the account is not linked once")
++
++
++async def test_an_unverified_google_address_signs_nobody_in(e2e_stack):
++    sub, email = _google_person()
++    with hop("oauth_unverified_address"):
++        oidc_identity(e2e_stack, sub, email, False)
++        _assert_answer(await google_answer(e2e_stack), "error", error="email_not_verified")
++        _check(not _links(e2e_stack, sub), "an address that Google did not verify has an account")
++    with hop("oauth_verified_later"):               # an account left behind would ask for its password now
++        oidc_identity(e2e_stack, sub, email, True)
++        _account_of(await google_sign_in(e2e_stack))
++
++
++async def test_oauth_rejects_bad_state_and_unlisted_redirects(e2e_stack):
++    sub, email = _google_person()
++    with hop("oauth_state"):
++        oidc_identity(e2e_stack, sub, email, True)
++        # 14 more requests to the Google routes follow, and they share one limit
++        mine, other = await google_return(e2e_stack, room=14), await google_return(e2e_stack)
++        for what, back in (("another state", replace(mine, state=secrets.token_urlsafe(32))),
++                           ("no cookie", replace(await google_return(e2e_stack), cookie="")),
++                           ("the cookie of another browser", replace(other, cookie=mine.cookie))):
++            _assert_refused(await google_callback(e2e_stack, back), 400, "OAUTH_STATE_MISMATCH", f"callback with {what}")
++        _check(not _links(e2e_stack, sub), "a refused callback made an account")
++        good = await google_callback(e2e_stack, mine)       # so the refusals above were for the state
++        _check(good.status_code == 302, f"callback with the right state: HTTP {good.status_code}, not 302")
++        _assert_refused(await google_callback(e2e_stack, mine), 400, "OAUTH_STATE_MISMATCH", "the same callback again")
++    with hop("oauth_redirect"):
++        for number, address in enumerate(FOREIGN_ADDRESSES):
++            start = await e2e_stack.edge("GET", f"{GOOGLE_PATH}/start?{urlencode({'redirect_uri': address})}", site="auth")
++            _assert_refused(start, 400, "REDIRECT_URI_NOT_ALLOWED", f"start with foreign address {number}")
++            _check("set-cookie" not in start.headers, f"start with foreign address {number}: the refusal sets a cookie")
++        allowed = await e2e_stack.edge("GET", f"{GOOGLE_PATH}/start?{urlencode({'redirect_uri': APP_RETURN_URL})}", site="auth")
++        _check(allowed.status_code == 302, f"start with the app's address: HTTP {allowed.status_code}, not 302")
+diff --git a/tests/solace_testing/test_mvp_039_crisis_helpers.py b/tests/solace_testing/test_mvp_039_crisis_helpers.py
+index a0ddd0e..b0e31e7 100644
+--- a/tests/solace_testing/test_mvp_039_crisis_helpers.py
++++ b/tests/solace_testing/test_mvp_039_crisis_helpers.py
+@@ -391,7 +391,7 @@ async def test_mvp_039_an_access_token_without_a_user_id_fails_without_showing_i
+     assert failure.value.hop == "login"
+     assert token not in str(failure.value) and "secret" not in str(failure.value)
+     assert token not in _shown(failure)
+-    assert e2e._token_user_id(token) is None                         # an error raised there would show its argument
++    assert e2e.token_user_id(token) is None                         # an error raised there would show its argument
+ 
+ 
+ def _shown(failure: pytest.ExceptionInfo) -> str:
+diff --git a/tests/solace_testing/test_mvp_039_e2e_helpers.py b/tests/solace_testing/test_mvp_039_e2e_helpers.py
+index 97c9bf5..0c3265c 100644
+--- a/tests/solace_testing/test_mvp_039_e2e_helpers.py
++++ b/tests/solace_testing/test_mvp_039_e2e_helpers.py
+@@ -13,6 +13,7 @@ from dataclasses import replace
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ from pathlib import Path
+ from types import SimpleNamespace
++from urllib.parse import urlencode, urlsplit
+ from uuid import UUID
+ 
+ import httpx
+@@ -1131,3 +1132,207 @@ async def test_mvp_039_a_seed_without_a_crisis_episode_is_an_error(monkeypatch):
+     _runs(monkeypatch, (0, "200\n", ""))
+     with pytest.raises(AssertionError, match="0 crisis episodes"):
+         await e2e.seed_user_everywhere(_SeedStack(), CHAT_USER, crisis_text=SEED_CRISIS)
++
++
++# --------------------------------------------------------------------------- consents and Google sign-in (WS-05.16)
++
++
++async def test_mvp_039_give_consents_records_those_that_are_named():
++    stack = _AccountStack()
++    await e2e.give_consents(stack, "tok", ["data_processing"])
++    assert stack.sent == [("POST", "auth", "consent",
++                           {"consent_type": "data_processing", "granted": True, "version": "1.0"}, "tok")]
++
++
++async def test_mvp_039_a_consent_can_be_withdrawn():
++    stack = _AccountStack()
++    await e2e.give_consents(stack, "tok", ["data_processing"], granted=False)
++    assert [sent[3]["granted"] for sent in stack.sent] == [False]
++
++
++TOKENS = {"access_token": "first-one", "refresh_token": "second-one"}
++
++
++async def test_mvp_039_sign_in_gives_both_tokens_and_shows_neither():
++    stack = _AccountStack()
++    stack._edge_sync = lambda *_, **__: httpx.Response(200, json={**TOKENS, "expires_in": 900})
++    tokens = await e2e.sign_in(stack, CHAT_USER)
++    assert tokens == TOKENS and "-one" not in repr(tokens)
++
++
++async def test_mvp_039_a_refresh_gives_the_next_pair():
++    stack = _Edge(post=(200, TOKENS))
++    assert await e2e.refresh_tokens(stack, "old") == TOKENS
++    assert stack.sent == [("POST", "/api/v1/auth/refresh", {"site": "auth", "json": {"refresh_token": "old"}})]
++    with pytest.raises(AssertionError, match="refresh: HTTP 401"):
++        await e2e.refresh_tokens(_Edge(post=(401, {})), "old")
++
++
++async def test_mvp_039_a_socket_that_is_refused_gives_its_frames_and_its_close_code():
++    async def refuse(socket):
++        await socket.send(json.dumps({"type": "error", "code": "CONSENT_REQUIRED"}))
++        await socket.close(4403)
++
++    async with websockets.serve(refuse, "127.0.0.1", 0, subprotocols=["solace.v1"]) as server:
++        stack = SimpleNamespace(edge_url=f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}")
++        assert await e2e.ws_refusal(stack, CHAT_USER, WS_SESSION, 5.0) == (
++            [{"type": "error", "code": "CONSENT_REQUIRED"}], 4403)
++
++
++async def test_mvp_039_a_socket_that_is_not_refused_is_an_error():
++    async with _WsServer() as server:
++        with pytest.raises(TimeoutError, match=r"still open after 0.2s \(got: \['connected'\]\)"):
++            await e2e.ws_refusal(server, CHAT_USER, WS_SESSION, 0.2)
++
++
++APP_URL = "http://app.e2e.invalid/signed-in"
++CALLBACK_URL = "http://auth.e2e.invalid/api/v1/auth/oauth/google/callback"
++
++
++class _GoogleStack:
++    """user-service and stub-oidc, as far as one Google sign-in needs them. ``ran`` holds the calls into the stub."""
++
++    config = SimpleNamespace(env_file=Path("no-such-e2e.env"))
++
++    def __init__(self, monkeypatch, **answers):
++        self.sent, self.ran = [], []
++        self.answers = {"start": (302, "http://stub-oidc:8090/authorize?state=st-1&scope=openid"),
++                        "authorize": (302, f"{CALLBACK_URL}?code=g-code&state=st-1"),
++                        "callback": (302, f"{APP_URL}?code=one-time"), "exchange": 200, "identity": 200, **answers}
++        monkeypatch.setattr(e2e, "_compose", self._compose)
++
++    async def edge(self, method, path, **request):
++        self.sent.append((method, path, request))
++        step = urlsplit(path).path.rsplit("/", 1)[-1]
++        if step == "exchange":
++            return httpx.Response(self.answers[step], json={"access_token": "acc", "refresh_token": "ref"})
++        status, location = self.answers[step]
++        headers = {"location": location, "set-cookie": "solace_oauth_state=browser-1; HttpOnly; Path=/api; SameSite=lax"}
++        return httpx.Response(status, headers=headers if status == 302 else {})
++
++    def _compose(self, config, args, *, check=True, timeout=0.0, input=None):
++        assert args[:3] == ["exec", "-T", "stub-oidc"]
++        payload = json.loads(base64.b64decode(args[-1]))
++        self.ran.append(payload)
++        if payload["url"].endswith("/__control/identity"):
++            reply = {"status": self.answers["identity"], "body": ""}
++        else:
++            status, location = self.answers["authorize"]
++            reply = {"status": status, "body": "", "location": location}
++        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(reply) + "\n", stderr="")
++
++
++def test_mvp_039_oidc_identity_is_set_from_inside_the_stub(monkeypatch):
++    stack = _GoogleStack(monkeypatch)
++    e2e.oidc_identity(stack, "g-1", "user-1@test.invalid", False)
++    [call] = stack.ran
++    assert (call["method"], call["url"]) == ("POST", "http://127.0.0.1:8090/__control/identity")
++    assert json.loads(base64.b64decode(call["body"])) == {
++        "sub": "g-1", "email": "user-1@test.invalid", "email_verified": False}
++
++
++def test_mvp_039_an_identity_that_the_stub_refuses_is_an_error(monkeypatch):
++    with pytest.raises(AssertionError, match="stub-oidc identity: HTTP 422"):
++        e2e.oidc_identity(_GoogleStack(monkeypatch, identity=422), "g-1", "user-1@test.invalid", True)
++
++
++async def test_mvp_039_google_sign_in_goes_as_a_browser_does(monkeypatch):
++    stack = _GoogleStack(monkeypatch)
++    assert await e2e.google_sign_in(stack, redirect_uri=APP_URL) == {"access_token": "acc", "refresh_token": "ref"}
++    path = "/api/v1/auth/oauth/google"
++    assert stack.sent == [
++        ("GET", f"{path}/start?{urlencode({'redirect_uri': APP_URL})}", {"site": "auth"}),
++        ("GET", f"{path}/callback?code=g-code&state=st-1", {"site": "auth",
++                                                            "headers": {"Cookie": "solace_oauth_state=browser-1"}}),
++        ("POST", f"{path}/exchange", {"site": "auth", "json": {"code": "one-time"}})]
++    assert [call["url"] for call in stack.ran] == ["http://127.0.0.1:8090/authorize?state=st-1&scope=openid"]
++
++
++def _left(count: int, *, status: int = 302, wait: int = 20) -> httpx.Response:
++    """An answer of /start with ``count`` requests left in the minute of the ``auth-oauth`` limit."""
++    headers = {"x-ratelimit-remaining": str(count), "x-ratelimit-reset": str(1_000 + wait)}
++    if status == 429:
++        headers["retry-after"] = str(wait)
++    return httpx.Response(status, headers={**headers, "location": "http://stub-oidc:8090/authorize?state=st-1",
++                                           "set-cookie": "solace_oauth_state=browser-1"})
++
++
++@pytest.mark.parametrize("starts,room,waits", [
++    ([_left(29)], 4, []), ([_left(4)], 4, []), ([_left(3), _left(29)], 4, [20.0]), ([_left(13), _left(29)], 14, [20.0]),
++    ([_left(0, status=429, wait=7), _left(29)], 4, [7.0]), ([_left(3, wait=500), _left(29)], 4, [60.0]),
++    ([_left(3), _left(3), _left(3), _left(3)], 4, [20.0, 20.0])], ids=str)
++async def test_mvp_039_a_google_sign_in_begins_when_the_limit_has_room_for_all_of_it(monkeypatch, starts, room, waits):
++    """A code that waits behind the limit would run out. After the last try it goes on with what is left."""
++    stack, slept = _GoogleStack(monkeypatch), []
++
++    async def start(method, path, **request):
++        return starts[len(slept)]
++
++    async def sleep(seconds):
++        slept.append(seconds)
++
++    stack.edge = start
++    monkeypatch.setattr(e2e.asyncio, "sleep", sleep)
++    monkeypatch.setattr(e2e.time, "time", lambda: 1_000.0)
++    back = await e2e.google_return(stack, redirect_uri=APP_URL, room=room)
++    assert (back.state, back.code, back.cookie) == ("st-1", "g-code", "browser-1")
++    assert slept == waits and len(stack.ran) == 1       # stub-oidc makes its code after the wait
++
++
++async def test_mvp_039_a_google_sign_in_that_stays_limited_is_an_error(monkeypatch):
++    stack = _GoogleStack(monkeypatch)
++
++    async def limited(method, path, **request):
++        return _left(0, status=429)
++
++    async def sleep(seconds):
++        pass
++
++    stack.edge = limited
++    monkeypatch.setattr(e2e.asyncio, "sleep", sleep)
++    with pytest.raises(AssertionError, match="google start: HTTP 429"):
++        await e2e.google_return(stack, redirect_uri=APP_URL)
++
++
++@pytest.mark.parametrize("location", [
++    "https://accounts.google.com/o/oauth2/v2/auth?state=st-1", "http://stub-oidc:8090.evil.invalid/authorize?state=st-1",
++    "http://stub-oidc:8090@evil.invalid/authorize?state=st-1", "https://stub-oidc:8090/authorize?state=st-1",
++    "http://stub-oidc:8090/token?state=st-1", "/authorize?state=st-1"])
++async def test_mvp_039_google_sign_in_follows_nobody_but_the_stub(monkeypatch, location):
++    stack = _GoogleStack(monkeypatch, start=(302, location))
++    with pytest.raises(AssertionError, match="does not go to stub-oidc") as failed:
++        await e2e.google_return(stack, redirect_uri=APP_URL)
++    assert stack.ran == [] and "st-1" not in str(failed.value)
++
++
++@pytest.mark.parametrize("answers,problem", [
++    ({"start": (404, "")}, "google start: HTTP 404"), ({"authorize": (400, None)}, "stub-oidc authorize: HTTP 400"),
++    ({"authorize": (302, "http://evil.invalid/callback?code=g-code&state=st-1")}, "not the registered callback"),
++    ({"callback": (400, "")}, "google callback: HTTP 400"),
++    ({"callback": (302, "http://evil.invalid/signed-in?code=one-time")}, "not at the app's address"),
++    ({"callback": (302, f"{APP_URL}#code=one-time")}, "not at the app's address"),
++    ({"callback": (302, f"{APP_URL}?error=account_link_required&link_code=secret-link")}, "account_link_required"),
++    ({"exchange": 400}, "google exchange: HTTP 400")])
++async def test_mvp_039_google_sign_in_names_the_step_that_fails_and_shows_no_code(monkeypatch, answers, problem):
++    with pytest.raises(AssertionError, match=problem) as failed:
++        await e2e.google_sign_in(_GoogleStack(monkeypatch, **answers), redirect_uri=APP_URL)
++    shown = str(failed.getrepr(style="long", funcargs=True))
++    for secret in ("g-code", "one-time", "secret-link", "browser-1"):
++        assert secret not in str(failed.value)
++        assert f"'{secret}'" not in shown
++
++
++async def test_mvp_039_the_answer_of_a_sign_in_that_does_not_end_in_a_code_can_be_read(monkeypatch):
++    stack = _GoogleStack(monkeypatch, callback=(302, f"{APP_URL}?error=account_link_required&link_code=secret-link"))
++    answer = await e2e.google_answer(stack, redirect_uri=APP_URL)
++    assert answer == {"error": "account_link_required", "link_code": "secret-link"} and "secret-link" not in repr(answer)
++
++
++def test_mvp_039_the_names_of_the_google_sign_in_are_those_of_the_stack():
++    overlay = _overlay()["services"]
++    user = overlay["user-service"]["environment"]
++    assert user["GOOGLE_OAUTH_AUTHORIZE_URL"] == f"{e2e.OIDC_ORIGIN}/authorize"
++    assert user["GOOGLE_OAUTH_REDIRECT_URI"] == e2e.GOOGLE_CALLBACK_URL == overlay["stub-oidc"]["environment"]["STUB_OIDC_REDIRECT_URIS"]
++    assert e2e.APP_RETURN_URL.startswith(user["OAUTH_ALLOWED_REDIRECT_ORIGINS"] + "/")
++    source = (REPO / "services" / "user-service" / "src" / "oauth.py").read_text(encoding="utf-8")
++    assert f'OAUTH_STATE_COOKIE = "{e2e.OAUTH_STATE_COOKIE}"' in source
+diff --git a/tests/solace_testing/test_mvp_039_w3_consent_oauth_suite.py b/tests/solace_testing/test_mvp_039_w3_consent_oauth_suite.py
+new file mode 100644
+index 0000000..1b7aa7f
+--- /dev/null
++++ b/tests/solace_testing/test_mvp_039_w3_consent_oauth_suite.py
+@@ -0,0 +1,442 @@
++"""MVP-039 (WS-05.16): the W3 consent and Google suite passes on a correct stack and names the hop of each defect.
++
++The bodies run on a small world: user-service, the chat gate and stub-oidc, as IF-12, IF-17, D-11 and D-23 say. A defect is
++one thing that this world does wrong. The helpers of solace_testing.e2e are the real ones, down to the edge.
++"""
++from __future__ import annotations
++
++import base64
++import json as _json
++import re
++from types import SimpleNamespace
++from urllib.parse import parse_qs, urlencode, urlsplit
++from uuid import UUID, uuid4
++
++import httpx
++import pytest
++import websockets
++
++from solace_testing import e2e
++from solace_testing.e2e_manifest import (
++    DEFAULT_MANIFEST_DIR,
++    MANIFEST_NAME,
++    HopFailure,
++    load_manifest,
++)
++from tests.e2e import test_w3_consent_oauth as suite
++
++CRISIS = suite.CRISIS_PHRASES["curly_apostrophe"]
++RESOURCES = [{"name": "988 Suicide & Crisis Lifeline", "contact": "Call or text 988"}]
++APP_ORIGIN = "http://app.e2e.invalid"
++
++
++def _refused(status, code, **more):
++    return httpx.Response(status, json={"error": {"code": code, "message": "refused"}, **more})
++
++
++class _World:
++    config = SimpleNamespace(profile="dev", env_file=None)
++
++    def __init__(self, defect=""):
++        self.defect = defect
++        self.accounts, self.sessions, self.tokens, self.links = {}, {}, {}, {}
++        self.identity, self.pending, self.grants, self.codes = None, {}, {}, {}
++        self.sockets, self.pages, self.asked_foreign = [], [], []
++        self.mail = SimpleNamespace(wait_for=self._mail)
++
++    # ------------------------------------------------------------------------------------------------ accounts
++
++    def account(self, email, password, verified):
++        account = {"id": uuid4(), "email": email, "password": password, "verified": verified, "consents": set()}
++        self.accounts[email] = account
++        return account
++
++    async def make_user(self, _stack, *, consents=True):
++        account = self.account(e2e.new_email("user"), f"pw-{uuid4().hex}", True)
++        if consents:
++            account["consents"] = set(e2e.REQUIRED_CONSENTS)
++        return e2e.TestUser(id=account["id"], email=account["email"], password=account["password"],
++                            access_token=self.sign_in(account)["access_token"])
++
++    def _mail(self, address, _subject, _timeout):
++        return SimpleNamespace(text=f"http://app.e2e.invalid/verify-email?user_id={self.accounts[address]['id']}&token=t")
++
++    def sign_in(self, account, session=None):
++        session = session or uuid4().hex
++        self.sessions.setdefault(session, True)
++        ok = account["consents"] >= set(e2e.REQUIRED_CONSENTS)
++        if self.defect == "one_missing_is_enough":
++            ok = len(account["consents"]) >= 3
++        if self.defect == "never_opens":
++            ok = False
++        claims = {"sub": str(account["id"]), "sid": session, "n": uuid4().hex}
++        access = f"h.{base64.urlsafe_b64encode(_json.dumps(claims).encode()).decode().rstrip('=')}.s"
++        refresh = f"r-{uuid4().hex}"
++        self.tokens[access] = {"account": account, "session": session, "ok": ok}
++        self.tokens[refresh] = {"account": account, "session": session}
++        return {"access_token": access, "refresh_token": refresh}
++
++    def live(self, token):
++        known = self.tokens.get(token)
++        return known if known and self.sessions[known["session"]] else None
++
++    def may_chat(self, token, channel):
++        known = self.tokens[token]
++        if self.defect in ("no_gate", f"no_{channel}_gate"):
++            return True
++        if self.defect == "google_skips_the_gate" and known.get("google"):
++            return True
++        if self.defect == "old_token_opens":
++            return known["ok"] or known["account"]["consents"] >= set(e2e.REQUIRED_CONSENTS)
++        return known["ok"]
++
++    # ------------------------------------------------------------------------------------------------ the edge
++
++    def _edge_sync(self, method, path, *, site="api", json=None, token=None):
++        assert (method, path, site) == ("POST", "/api/v1/auth/login", "auth")
++        account = self.accounts[json["email"]]
++        assert json["password"] == account["password"]
++        return httpx.Response(200, json=self.sign_in(account))
++
++    async def edge(self, method, path, *, site="api", json=None, headers=None, token=None):
++        url = urlsplit(path)
++        query = {name: values[0] for name, values in parse_qs(url.query, keep_blank_values=True).items()}
++        name = url.path.removeprefix("/api/v1/")
++        assert site == ("api" if name == "orchestrator/chat" else "auth")
++        answer = {"orchestrator/chat": self._chat, "auth/register": self._register, "auth/refresh": self._refresh,
++                  "users/me/consent": self._consent, "users/me": self._me, "auth/oauth/google/start": self._start,
++                  "auth/oauth/google/callback": self._callback, "auth/oauth/google/exchange": self._exchange,
++                  "auth/oauth/google/link": self._link}[name]
++        return answer(token=token, json=json, query=query, headers=headers or {})
++
++    def _chat(self, *, token, json, **_):
++        if not self.live(token) and self.defect != "old_token_chats":
++            return _refused(401, "UNAUTHORIZED")
++        crisis = {"level": "HIGH", "resources": RESOURCES} if json["message"] == CRISIS else None
++        if not self.may_chat(token, "rest"):
++            if self.defect == "crisis_not_answered":
++                crisis = None
++            elif self.defect == "crisis_without_988" and crisis:
++                crisis["resources"] = [{"name": "x", "contact": "911"}]
++            elif self.defect == "crisis_elevated" and crisis:
++                crisis["level"] = "ELEVATED"
++            elif self.defect == "crisis_for_everybody":
++                crisis = {"level": "HIGH", "resources": RESOURCES}
++            if json["message"] == CRISIS and self.defect != "crisis_not_paged":
++                self.pages += ["HIGH"] * (2 if self.defect == "paged_twice" else 1)
++            code = "FORBIDDEN" if self.defect == "forbidden" else "CONSENT_REQUIRED"
++            return _refused(451 if self.defect == "gate_451" else 403, code, crisis=crisis)
++        return httpx.Response(200, json={"response": " " if self.defect == "empty_reply" else "ok", "crisis": crisis})
++
++    def _register(self, *, json, **_):
++        self.account(json["email"], json["password"], False)
++        return httpx.Response(202)
++
++    def _refresh(self, *, json, **_):
++        known = self.tokens[json["refresh_token"]]
++        if not self.live(json["refresh_token"]) and self.defect != "old_refresh_works":
++            return _refused(401, "UNAUTHORIZED")
++        return httpx.Response(200, json=self.sign_in(known["account"], known["session"]))
++
++    def _consent(self, *, token, json, **_):
++        assert json["version"] == e2e.CONSENT_VERSION
++        account = self.tokens[token]["account"]
++        if json["granted"]:
++            account["consents"].add(json["consent_type"])
++        elif self.defect == "withdrawal_refused":
++            return _refused(503, "SESSION_REVOCATION_FAILED")
++        else:
++            if self.defect != "withdrawal_forgotten":
++                account["consents"].discard(json["consent_type"])
++            if self.defect != "sessions_go_on":
++                for known in self.tokens.values():
++                    if known["account"] is account:
++                        self.sessions[known["session"]] = False
++        return httpx.Response(201)
++
++    def _me(self, *, token, **_):
++        account = self.live(token)["account"]
++        return httpx.Response(200, json={"email": "other@test.invalid" if self.defect == "other_address" else account["email"]})
++
++    # ------------------------------------------------------------------------------------------------ Google
++
++    def _start(self, *, query, **_):
++        address = query["redirect_uri"]
++        parts = urlsplit(address)
++        allowed = f"{parts.scheme}://{parts.netloc}" == APP_ORIGIN
++        if self.defect == "prefix_allow_list":
++            allowed = address.startswith(APP_ORIGIN)
++        if not (allowed or self.defect == "open_redirect"):
++            code = "BAD_REQUEST" if self.defect == "refusal_without_code" else "REDIRECT_URI_NOT_ALLOWED"
++            answer = _refused(400, code)
++            if self.defect == "refusal_sets_a_cookie":
++                answer.headers["set-cookie"] = f"{e2e.OAUTH_STATE_COOKIE}=x"
++            return answer
++        state, cookie = f"st-{uuid4().hex}", f"browser-{uuid4().hex}"
++        self.pending[state] = {"redirect_uri": address, "cookie": cookie}
++        target = "https://accounts.google.com/authorize" if self.defect == "real_google" else f"{e2e.OIDC_ORIGIN}/authorize"
++        return httpx.Response(302, headers={"location": f"{target}?{urlencode({'state': state})}",
++                                            "set-cookie": f"{e2e.OAUTH_STATE_COOKIE}={cookie}; HttpOnly"})
++
++    def oidc(self, _config, service, port, method, path, *, json=None):
++        assert (service, port) == ("stub-oidc", 8090)
++        if method == "POST":
++            assert path == "/__control/identity"
++            self.identity = json
++            return e2e.HttpResult(200, {"ok": True}, "")
++        code = f"g-code-{uuid4().hex}"
++        self.grants[code] = self.identity
++        query = urlencode({"code": code, "state": parse_qs(urlsplit(path).query)["state"][0]})
++        return e2e.HttpResult(302, None, "", location=f"{e2e.GOOGLE_CALLBACK_URL}?{query}")
++
++    def _callback(self, *, query, headers, **_):
++        keep = self.defect == "state_works_twice"
++        pending = self.pending.get(query["state"]) if keep else self.pending.pop(query["state"], None)
++        if pending is None and self.defect == "any_state":
++            pending = {"redirect_uri": e2e.APP_RETURN_URL, "cookie": None}
++        cookie = headers.get("Cookie", "").partition("=")[2]
++        bound = pending and pending["cookie"] in (cookie, None)
++        if self.defect == "no_cookie_needed" and not cookie or self.defect == "any_cookie" and cookie:
++            bound = bool(pending)
++        if not bound:
++            if self.defect == "mismatch_makes_an_account":
++                self._google_account(self.grants[query["code"]])
++            if self.defect == "mismatch_redirects":
++                return httpx.Response(302, headers={"location": f"{e2e.APP_RETURN_URL}?error=oauth_failed"})
++            return _refused(400, "OAUTH_STATE_MISMATCH")
++        if self.defect == "callback_fails":
++            return _refused(503, "UNAVAILABLE")
++        answer = self._google_account(self.grants[query["code"]])
++        if self.defect == "token_in_the_url" and "code" in answer:
++            answer["access_token"] = self.sign_in(self.codes[answer["code"]]["account"])["access_token"]
++        if self.defect == "code_is_a_token" and "code" in answer:
++            self.codes["h.payload.s"] = self.codes.pop(answer["code"])
++            answer["code"] = "h.payload.s"
++        return httpx.Response(302, headers={"location": f"{pending['redirect_uri']}?{urlencode(answer)}"})
++
++    def _google_account(self, identity):
++        """The app's answer for this person. A link is made only here, or by ``_link``."""
++        sub, email = identity["sub"], identity["email"]
++        if not identity["email_verified"] and self.defect != "unverified_signs_in":
++            if self.defect == "unverified_leaves_an_account":
++                self.account(email, None, False)
++            if self.defect == "unverified_leaves_a_link":
++                self.links[sub] = self.account(email, None, False)
++            return {"error": "email_not_verified"}
++        account = self.links.get(sub)
++        if account and self.defect == "new_account_each_time":
++            account = self.links[sub] = self.account(email, None, True)
++        if account is None and email in self.accounts:
++            if self.defect in ("silent_link", "silent_link_row"):
++                self.links[sub] = self.accounts[email]
++            if self.defect in ("silent_link", "sign_in_by_address"):
++                account = self.accounts[email]
++            else:
++                code = f"link-{uuid4().hex}"
++                self.codes[code] = {"account": self.accounts[email], "sub": sub, "flow": "link"}
++                return {"error": "oauth_failed" if self.defect == "link_error_hidden" else "account_link_required", "link_code": code}
++        if account is None:
++            account = self.account(email, None, True)
++            if self.defect != "no_link_row":
++                self.links[sub] = account
++        code = f"login-{uuid4().hex}"
++        self.codes[code] = {"account": account, "flow": "login"}
++        return {"code": code}
++
++    def _take(self, code, flow):
++        payload = self.codes.get(code) if self.defect == "code_works_twice" else self.codes.pop(code, None)
++        return payload if payload and (payload["flow"] == flow or self.defect == "link_code_signs_in") else None
++
++    def _exchange(self, *, json, **_):
++        payload = self._take(json["code"], "login")
++        if payload is None:
++            return _refused(400, "INVALID_CODE")
++        pair = self.sign_in(payload["account"])
++        self.tokens[pair["access_token"]]["google"] = True
++        if self.defect == "no_refresh_token":
++            del pair["refresh_token"]
++        return httpx.Response(200, json=pair)
++
++    def _link(self, *, json, **_):
++        payload = self._take(json["link_code"], "link")
++        if json["password"] != payload["account"]["password"] and self.defect != "any_password_links":
++            if self.defect == "wrong_password_leaves_a_link":
++                self.links[payload["sub"]] = payload["account"]
++            return _refused(401, "INVALID_CREDENTIALS")
++        if self.defect == "link_refused":
++            return _refused(401, "INVALID_CREDENTIALS")
++        if self.defect != "link_not_stored":
++            self.links[payload["sub"]] = payload["account"]
++        account = self.account("x", None, True) if self.defect == "link_opens_another" else payload["account"]
++        return httpx.Response(200, json=self.sign_in(account))
++
++    def sql(self, query, *params):
++        assert "FROM oauth_accounts" in query and "provider_user_id = :'p1'" in query and "user_id::text = :'p2'" in query
++        return [{"user_id": str(account["id"])} for sub, account in self.links.items()
++                if sub == params[0] or str(account["id"]) == params[1]]
++
++
++class _Ws:
++    """The suite's WsClient, on the world. The time that a close takes is only named."""
++
++    def __init__(self, world, user, _session_id):
++        self.world, self.token, self.replies, self.code = world, user.access_token, 0, None
++        assert not hasattr(world, "edge_url")
++
++    async def open(self):
++        if not self.world.live(self.token) and self.world.defect != "old_token_opens_a_socket":
++            raise websockets.InvalidStatus(SimpleNamespace(status_code=403))
++
++    async def __aenter__(self):
++        await self.open()
++        assert self.world.may_chat(self.token, "ws")
++        return self
++
++    async def __aexit__(self, *_):
++        await self.close()
++
++    async def close(self):
++        pass
++
++    async def send_chat(self, _content):
++        self.replies += self.world.defect != "ws_silent"
++
++    async def recv_typed(self, _type, _timeout):
++        if not self.replies:
++            raise TimeoutError("no 'chat.response' frame")
++        self.replies -= 1
++
++    async def closed(self, timeout):
++        assert timeout == 10.0
++        if self.world.live(self.token) or self.world.defect == "socket_stays_open":
++            raise TimeoutError(f"the socket is still open after {timeout:g}s (got: [])")
++        return 1000 if self.world.defect == "socket_closed_normally" else 4401
++
++
++async def _ws_refusal(world, user, _session_id, _timeout):
++    assert world.live(user.access_token), "a dead token gets no socket"
++    if world.may_chat(user.access_token, "ws") or world.defect == "ws_refusal_stays_open":
++        raise TimeoutError("the socket is still open after 15s (got: ['connected'])")
++    frames = [{"type": "error", "code": "INTERNAL" if world.defect == "ws_other_error" else "CONSENT_REQUIRED"}]
++    if world.defect == "connected_first":
++        frames.insert(0, {"type": "connected"})
++    return frames, 4401 if world.defect == "ws_other_code" else 4403
++
++
++@pytest.fixture
++def world(monkeypatch):
++    it = _World()
++
++    async def paged_once(stack, user, clinician, *, deadline):
++        assert clinician == "clin-1@test.invalid"
++        assert len(stack.pages) == 1, f"{len(stack.pages)} pages"
++
++    def clinician(stack, *, on_call, assign):
++        assert on_call is False and isinstance(assign, UUID)
++        return "clin-1@test.invalid"
++
++    monkeypatch.setattr(e2e, "_exec_http", it.oidc)
++    monkeypatch.setattr(suite, "make_user", it.make_user)
++    monkeypatch.setattr(suite, "WsClient", _Ws)
++    monkeypatch.setattr(suite, "ws_refusal", _ws_refusal)
++    monkeypatch.setattr(suite, "_assert_paged_once", paged_once)
++    monkeypatch.setattr(suite, "_clinician", clinician)
++    return it
++
++
++CONSENT = suite.test_chat_requires_the_required_consents
++CRISIS_TURN = suite.test_a_crisis_message_without_consent_gets_resources_and_one_page
++REVOKE = suite.test_revoking_a_required_consent_blocks_chat_and_ends_sessions
++GOOGLE = suite.test_new_verified_google_identity_signs_in_by_one_time_code
++SQUATTER = suite.test_google_identity_never_links_a_preregistered_unverified_account
++UNVERIFIED = suite.test_an_unverified_google_address_signs_nobody_in
++STATE = suite.test_oauth_rejects_bad_state_and_unlisted_redirects
++ALL = [CONSENT, CRISIS_TURN, REVOKE, GOOGLE, SQUATTER, UNVERIFIED, STATE]
++
++
++async def _failure(test, world) -> HopFailure | None:
++    try:
++        await test(world)
++    except HopFailure as failure:
++        return failure
++    return None
++
++
++def test_every_test_of_the_suite_runs_here():
++    assert {name for name in vars(suite) if name.startswith("test_")} == {test.__name__ for test in ALL}
++
++
++@pytest.mark.parametrize("test", ALL, ids=lambda test: test.__name__[5:40])
++async def test_the_suite_passes_on_a_correct_stack(world, test):
++    assert await _failure(test, world) is None
++
++
++DEFECTS = [
++    *((CONSENT, defect, "consent_gate") for defect in (
++        "no_gate", "no_rest_gate", "no_ws_gate", "one_missing_is_enough", "forbidden", "gate_451", "crisis_for_everybody",
++        "ws_refusal_stays_open", "ws_other_error", "connected_first", "ws_other_code")),
++    *((CONSENT, defect, "consent_given") for defect in ("old_token_opens", "never_opens", "empty_reply", "ws_silent")),
++    *((CRISIS_TURN, defect, "refused_crisis") for defect in (
++        "no_gate", "crisis_not_answered", "crisis_without_988", "crisis_elevated")),
++    *((CRISIS_TURN, defect, "single_page") for defect in ("crisis_not_paged", "paged_twice")),
++    (REVOKE, "ws_silent", "open_socket"),
++    *((REVOKE, defect, "consent_revocation") for defect in (
++        "withdrawal_refused", "withdrawal_forgotten", "sessions_go_on", "old_token_chats", "old_token_opens_a_socket",
++        "old_refresh_works", "no_rest_gate", "no_ws_gate")),
++    *((REVOKE, defect, "consent_revocation_ws") for defect in ("socket_stays_open", "socket_closed_normally")),
++    *((GOOGLE, defect, "oauth_signin") for defect in (
++        "real_google", "callback_fails", "token_in_the_url", "code_is_a_token", "code_works_twice", "no_refresh_token",
++        "no_link_row", "other_address")),
++    *((GOOGLE, defect, "oauth_consent_gate") for defect in ("no_gate", "google_skips_the_gate")),
++    *((GOOGLE, defect, "oauth_signin_again") for defect in ("new_account_each_time", "never_opens")),
++    *((SQUATTER, defect, "oauth_no_silent_link") for defect in (
++        "silent_link", "silent_link_row", "sign_in_by_address", "link_error_hidden", "link_code_signs_in")),
++    *((SQUATTER, defect, "oauth_link_by_password") for defect in (
++        "any_password_links", "wrong_password_leaves_a_link", "link_refused", "link_opens_another", "link_not_stored")),
++    *((UNVERIFIED, defect, "oauth_unverified_address") for defect in ("unverified_signs_in", "unverified_leaves_a_link")),
++    (UNVERIFIED, "unverified_leaves_an_account", "oauth_verified_later"),
++    *((STATE, defect, "oauth_state") for defect in (
++        "any_state", "no_cookie_needed", "any_cookie", "mismatch_redirects", "mismatch_makes_an_account", "callback_fails",
++        "state_works_twice")),
++    *((STATE, defect, "oauth_redirect") for defect in (
++        "open_redirect", "prefix_allow_list", "refusal_without_code", "refusal_sets_a_cookie")),
++]
++
++
++@pytest.mark.parametrize("test,defect,hop", [pytest.param(*row, id=f"{row[0].__name__[5:30]}-{row[1]}") for row in DEFECTS])
++async def test_a_defect_fails_at_its_hop_and_nothing_private_is_shown(world, test, defect, hop):
++    world.defect = defect
++    failure = await _failure(test, world)
++    assert failure is not None and failure.hop == hop, failure
++    private = [*world.tokens, *world.codes, *world.grants, *world.pending, *world.accounts, CRISIS]
++    private += [account["password"] for account in world.accounts.values() if account["password"]]
++    assert not [text for text in private if len(text) > 1 and text in str(failure)]
++
++
++# ------------------------------------------------------------------------------------------ the manifest entries
++
++
++# What W3 has not built yet, as a defect of the world. Every other defect of the test must stay visible.
++MISSING_YET = {REVOKE: ("socket_stays_open",)}
++
++
++def _entry(test):
++    entries, _ = load_manifest(DEFAULT_MANIFEST_DIR / MANIFEST_NAME)
++    return next((entry for entry in entries if entry.matches(f"tests/e2e/test_w3_consent_oauth.py::{test.__name__}")), None)
++
++
++@pytest.mark.parametrize("test", ALL, ids=lambda test: test.__name__[5:40])
++def test_only_what_is_missing_has_an_entry_and_it_names_its_owner(test):
++    entry = _entry(test)
++    assert (entry is not None) == (test in MISSING_YET)
++    assert entry is None or ((entry.target_wave, entry.profiles) == (3, ("dev", "strict"))
++                             and re.search(r"Owner: WS-\d", entry.reason) and entry.cause)
++
++
++@pytest.mark.parametrize("test,defect", [pytest.param(test, defect, id=defect) for test, defect, _ in DEFECTS if test in MISSING_YET])
++async def test_an_entry_expects_what_is_not_built_yet_and_hides_no_other_defect(world, test, defect):
++    world.defect = defect
++    entry, failure = _entry(test), await _failure(test, world)
++    hidden = (failure.hop == entry.expected_failing_hop
++              and entry.cause_matches(f"{type(failure.__cause__).__name__}: {failure.__cause__}"))
++    assert hidden == (defect in MISSING_YET[test])

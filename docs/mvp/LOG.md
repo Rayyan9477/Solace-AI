@@ -11,6 +11,16 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-25 (00:10 UTC): W3 landing step 1 pushed (756e308); W2 step 2 tree in progress; WS-15.9 redesigned
+- At 00:09 UTC (tracker): 230 of 334 tasks done (W0 65, W1 69 of 70 with WS-12.3 open, W2 55 of 77, W3 41 of 64); 23 held in review; 13 in progress; 68 not started. 138 files in `exec-state/pending/`.
+- Pushed: `756e308` (22:05 UTC, W3 landing step 1: 43 reviewed W3 tasks), `fc0de7c` (23:08 UTC) and `cb2d0ba` (00:09 UTC, the save).
+- Held since 23:08: WS-05.11, WS-11.9, WS-15.10, WS-17.17 with WS-17.18, the WS-16.7 and WS-16.10 join, WS-10.F1 (W2); WS-08.14 and WS-09.F4 (W3). WS-14.F4 is in its hold check.
+- WS-15.9: no further patch round; redesigned with a removal marker in Redis (`briefs/WS-15.9-marker-brief.md`, lane `WS-15.9-marker`, worktree `ws159m`). WS-15.13, WS-15.14 and WS-15.16 wait for it.
+- Running side by side since 22:10 UTC (ledger ruling, not after WS-11.15): WS-11.16 with WS-11.17 and WS-11.19, WS-11.18, WS-11.20 with WS-05.16a. Also running: WS-12.3 final (all 22 points closed; 432,046-text comparison done), WS-16.8 with WS-16.9, WS-05.15, WS-11.10, WS-11.14 with WS-11.F2, WS-15.11.
+- Joined W2 step 2 tree: worktree `w2s2`. Plan: add WS-16.8, WS-11.14, WS-11.10, WS-15.11 and WS-15.9 when clean; joint run; landing.
+- Owner (22:29 UTC): keep going; pause only an item that needs the owner. Dates given: W1 on 25 December (evening, Pakistan time), W2 on 26, W3 on 27.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-24 (21:35 UTC): W3 landing step 1 on the working tree; usage-limit stop and resume; estimate for W1 to W3
 - At 21:35 UTC (tracker 21:29): 230 of 334 tasks done (W0 65, W1 69 of 70 with WS-12.3 open, W2 55 of 77, W3 41 of 64); 17 held in `exec-state/pending/` (130 files); 12 in progress; 75 not started. The controller's 219 counts without the F tasks.
 - W3 landing step 1 (41 tracker tasks plus WS-14.F3 and WS-18.F1) is on the working tree; the commit follows at about 22:05 UTC.

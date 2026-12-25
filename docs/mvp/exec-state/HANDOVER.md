@@ -27,19 +27,18 @@ The lane arguments are in the ledger, in `tools/cloud/controller/lanes.txt` and 
 
 Written by the scribe agent, documentation only. Updated for 2026-12-24 at about 01:15 UTC. Each fact names its source in brackets. Anything I could not confirm is marked **not confirmed**.
 
-## 1. Where things stand (21:35 UTC, 2026-12-24)
+## 1. Where things stand (00:10 UTC, 2026-12-25)
 
-- **Branch:** `claude/sleepy-bell-1va8qc`. HEAD is `91cc373` (21:03 UTC, urgent save). The W3 landing step 1 commit follows at about 22:05 UTC (41 tracker tasks plus WS-14.F3 and WS-18.F1). `main` is `1a720d3`; do not touch it without the owner. [git log; controller]
-- **Usage limit:** new agents were refused by the weekly usage limit from about 20:57 to 21:05 UTC. They work again. It resets 2026-12-29 02:00 UTC and can come back. [controller]
+- **Branch:** `claude/sleepy-bell-1va8qc`. Pushed: `756e308` (22:05 UTC, W3 landing step 1: 43 reviewed W3 tasks), `fc0de7c` (23:08 UTC) and `cb2d0ba` (00:09 UTC, the save; HEAD). `main` is `1a720d3`; do not touch it without the owner. [git log; controller]
+- **Counts (tracker, 00:09 UTC):** done 230 of 334 (W0 65, W1 69 of 70 with WS-12.3 open, W2 55 of 77, W3 41 of 64); held (review) 23; in progress 13; not started 68. Pending patches: 138 files in `exec-state/pending/`. [tracker; ls pending]
+- **Open:** WS-12.3 (all 22 points closed; the comparison over 432,046 texts is done; final reviews next; then W1 landing step 2, the live runs and the W1 barrier). W2 22 open, W3 23 open, W4 and W5 after W3.
+- **Usage limit:** no longer a problem (owner, 22:29 UTC). The limit resets 2026-12-29 02:00 UTC if it comes back. [controller; owner]
 - **Resuming:** `wip/full/` holds self-contained patches of every running lane. A lane result with lenses 0 or impl null is not a review. [controller]
-- **Counts (tracker, 21:29 UTC):** done 230 of 334 (W0 65, W1 69 of 70, W2 55 of 77, W3 41 of 64); held 17; in progress 12; not started 75. The controller's 219 is the same count without the F tasks (W0 55, W1 68 of 69). [tracker; controller]
-- **Open:** WS-12.3 (the last word-list round, then W1 landing step 2, the live runs and the W1 barrier). W2 22 open, W3 23 open, W4 and W5 after W3.
-- **Estimate (given to the owner):** W1 on 25 December (evening, Pakistan time), W2 on 26 December, W3 on 27 December; about 31 December if the usage limit blocks until its reset. [controller]
-- **Held, 17 in review:** see the tracker; W2 and W3 items are listed in section 4. The newest held: WS-11.8 and WS-11.12 (W2), WS-18.15, WS-18.18, WS-18.19 (W5). In hold checks: WS-05.11, WS-17.17 with WS-17.18, WS-08.14. [controller]
+- **Owner, 22:29 UTC:** keep going; if something needs the owner, pause only that item. Dates given: W1 on 25 December (evening, Pakistan time), W2 on 26, W3 on 27. [owner, via controller]
+- **Clinical-record correction** (`250c5e9`, fixed in `dc654d7`): kept on the record. [controller]
 - **Lesson recorded:** three tests of the real chat start (`test_mvp_160_ready_and_refused_chat.py`) had been called "red from load" since W1; the cause was a missing audit key in the test environment. Fixed. [controller]
-- **Owner:** clinician names and AWS details come at the end of W5. Full speed without compromise on quality. Use a swarm of Opus and Sonnet agents (17:20 UTC). [owner, via controller]
+- **Owner:** clinician names and AWS details come at the end of W5. Full speed without compromise on quality. Use a swarm of Opus and Sonnet agents. [owner, via controller]
 - **Commit rule:** at most one commit an hour unless urgent. [owner rule]
-- **Pending patches:** 130 files in `exec-state/pending/`. Patches of landed tasks stay there as history (section 4). [ls pending]
 
 ## 2. How to resume in a new session
 
@@ -73,15 +72,22 @@ Written by the scribe agent, documentation only. Updated for 2026-12-24 at about
 
 ## 3. What is running now
 
-The live list is `docs/mvp/exec-state/tools/cloud/controller/lanes.txt` (saved at each commit). The lanes running at 21:29 UTC, from the controller's list, were: WS-12.3 final (`lexfin`, workflow `wc5leu8bd`); the W1 live runs (`w1final`, under `stack.lock`); WS-15.9 closing round, WS-15.10 (`ws159`, `ws1510`); WS-11.8, WS-11.12 (held), WS-11.9 and WS-11.14 with WS-11.F2 (`ws118`, `ws1112`, `ws119`, `ws1114`); WS-05.11 and WS-05.15 (`ws0511`, `ws0515`); WS-08.14 (`ws0814`); WS-10.F1 (`ws10f1`); WS-16.8 with WS-16.9 (`ws168`); the join of WS-16.7 and WS-16.10 (`w2join`); WS-17.17 with WS-17.18 (`ws1717`); the W3 joint run (`w3final`, then W3 landing step 1). New in the controller's note: WS-14.F4 and WS-09.F4 (W3). [controller]
+The live list is `docs/mvp/exec-state/tools/cloud/controller/lanes.txt` (saved at each commit). At 00:10 UTC (controller's list):
+- **Held since 23:08 (W2):** WS-05.11, WS-11.9, WS-15.10, WS-17.17 with WS-17.18, the join of WS-16.7 with WS-16.10 (reviewed), WS-10.F1. **W3:** WS-08.14 and WS-09.F4. **In its hold check:** WS-14.F4 (W3).
+- **WS-15.9:** no further patch round. Redesigned with a removal marker in Redis (`briefs/WS-15.9-marker-brief.md`, lane `WS-15.9-marker`, worktree `ws159m`). WS-15.13, WS-15.14 and WS-15.16 wait for it.
+- **Running since 22:10 UTC, side by side (not after WS-11.15, per the ledger ruling):** WS-11.16 with WS-11.17 and WS-11.19; WS-11.18; WS-11.20 with WS-05.16a.
+- **Also running:** WS-12.3 final (final reviews next); WS-16.8 with WS-16.9; WS-05.15; WS-11.10; WS-11.14 with WS-11.F2; WS-15.11.
+- **Joined W2 step 2 tree:** worktree `w2s2`. Plan: add WS-16.8, WS-11.14, WS-11.10, WS-15.11 and WS-15.9 when they are clean; joint run; landing.
 
-Not in the tracker: WS-12.F4 (after W3, faster lexicon load), WS-12.F5 (lexicon v1.1 before launch), WS-15.F1 (D-06 watch window), WS-10.F1 (checkpoint node names and the user id), WS-14.F4 and WS-09.F4 (new in `ledger/handoffs.md`).
+Not in the tracker: WS-12.F4 (after W3, faster lexicon load), WS-12.F5 (lexicon v1.1 before launch), WS-15.F1 (D-06 watch window), WS-10.F1 (checkpoint node names and the user id; held), WS-14.F4 and WS-09.F4 (new in `ledger/handoffs.md`).
 
 ## 4. Held patches (built and reviewed, not on the branch)
 
 Sources: tracker notes, `plan/W2-order.md` section 5, `plan/W3-order.md` section 6, readiness files, ledger.
 
 **Landed patches kept as history (do not apply them again):** `pending/` still holds the patches of tasks now on the branch. W1 (27 files): WS-05.22, WS-05.F2, WS-10.2, WS-10.3, WS-10.4, WS-10.5, WS-10.6, WS-10.7, WS-10.8, WS-10.16, WS-11.2, WS-11.3, WS-11.4, WS-11.5, WS-12.6, WS-12.7, WS-12.8, WS-12.9, WS-12.10, WS-12.11, WS-12.F2, WS-12.F3, WS-13.F3, WS-16.F2, WS-12.3-A, WS-12.3-B, WS-12.3-C. W2 (53 files, from the tracker's done rows that still have a pending file): WS-02.8, WS-02.9, WS-04.8, WS-04.9, WS-05.10, WS-08.1, WS-08.2, WS-08.3, WS-08.4, WS-08.5, WS-08.6, WS-08.7, WS-09.6, WS-09.7, WS-09.8, WS-10.10, WS-10.11, WS-10.12, WS-10.13, WS-10.14, WS-10.16, WS-11.6, WS-11.7, WS-14.10, WS-14.11, WS-14.12, WS-15.12, WS-15.3, WS-15.4, WS-15.5, WS-15.6, WS-15.7, WS-15.8, WS-16.2, WS-16.3, WS-16.4, WS-16.5, WS-16.6, WS-17.3, WS-17.4, WS-17.5, WS-17.6, WS-17.7, WS-17.8, WS-17.9, WS-18.10, WS-18.11, WS-18.3, WS-18.4, WS-18.5, WS-18.6, WS-18.7, WS-18.9. Only WS-12.3 part D (`wip/WS-12.3-D.patch`, round 3) and the lexicon batch E1 and E2 are still to land.
+
+**Held since 21:35 (controller, 00:10 UTC):** W2: WS-05.11, WS-11.9, WS-15.10, WS-17.17 with WS-17.18, the WS-16.7 and WS-16.10 join (reviewed), WS-10.F1. W3: WS-08.14, WS-09.F4. The W3 landing step 1 commit is `756e308` (43 reviewed W3 tasks).
 
 **Held since 17:39:** W2: WS-10.15, WS-16.7, WS-16.10 (with WS-16.11), WS-11.11. W3: WS-06.12, WS-14.F3. W5: WS-18.15, WS-18.18, WS-18.19.
 

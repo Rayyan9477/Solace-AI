@@ -1,0 +1,1393 @@
+diff --git a/docs/API-HANDOFF.md b/docs/API-HANDOFF.md
+index 763b380..b4933a6 100644
+--- a/docs/API-HANDOFF.md
++++ b/docs/API-HANDOFF.md
+@@ -181,6 +181,27 @@ plus the domain codes `AUTHENTICATION_ERROR`, `AUTHORIZATION_ERROR`,
+ `SAFETY_ERROR`, `INFRASTRUCTURE_ERROR`, `LLM_SERVICE_ERROR` defined in
+ [`src/solace_common/exceptions.py`](../src/solace_common/exceptions.py).
+ 
++### Crisis resources
++
++A crisis reply carries what to show the user: `crisis` of `POST /chat`,
++of `/batch` and of a refused message, the `safety.alert` frame, and
++`crisis_resources` of a 429 on those routes. Each has the list of resources
++and a `resources_version`.
++
++- **They follow the locale of the user's profile**, which the access token
++  carries as `loc` ([auth.md](api/auth.md)). No request field, query
++  parameter or header changes them. After a change of the profile locale,
++  refresh the token once.
++- A locale without resources of its own gets the generic fallback, with
++  `resources_version` `fallback-1.0.0`. Today only `en-US` has its own.
++  `es-US` and `en` get the fallback too. A token without `loc`, and a 429
++  without a valid token, get the `en-US` ones.
++- **Render the list exactly as it is sent**: every entry, in this order. Do
++  not add, translate or replace a number, and keep no copy in the app. Each
++  entry has a `name`, a `contact` and a `kind`. `contact` is a text to show
++  and not always a number. With `kind` `url` it is a web address: show it as
++  a link. The fallback has such an entry.
++
+ ---
+ 
+ ## 6. Rate limits
+diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
+index 8e3b23e..c556c3e 100644
+--- a/docs/CLINICAL-VALIDATION.md
++++ b/docs/CLINICAL-VALIDATION.md
+@@ -1276,8 +1276,8 @@ the risk. Otherwise the lexicon and the keywords decide. No answer, or none in t
+ lexicon. A risk told in words outside the list, in an answer that cannot be read, is not found.
+ 
+ **The texts (`response/safety_copy.py`), word for word, with the en-US resources.** The user reads them as they stand
+-here; `**` is bold. Today every user gets these en-US lines, whatever their locale (known gaps, below). The code can use
+-the lines of §11.6 for another locale, but nothing tells it the locale yet.
++here; `**` is bold. A user whose access token has another locale gets the same texts with the lines of §11.6 for that
++locale: today that is always the generic fallback, because only en-US has resources of its own.
+ 
+ The crisis reply at HIGH and CRITICAL (the same text):
+ 
+@@ -1442,12 +1442,15 @@ Alert id: <alert id>
+   hours. No task changes that sentence: it waits for the clinician (question 25). The therapy service tries a page
+   once, for 2 s. When that fails, only its log names the user; the orchestrator screens the same message first and
+   sends a page of its own.
+-- *Locale* (D-29). Every user gets the en-US resources today, whatever their locale. A user outside the US is shown 988,
+-  741741 and 911, which are US numbers and do not work in most other countries. The fallback of §11.6, with the local
+-  emergency number and Find A Helpline, reaches nobody yet:
+-  - the access token carries the locale of the user's profile (WS-08.21), but the orchestrator does not use it yet,
+-    neither for a turn nor for the screen of a refused message. This ends with WS-11.21, in wave W3. A profile whose
+-    locale names no country gets the fallback then, not the US list;
++- *Locale* (D-29). The orchestrator shows the crisis resources of the locale in the user's access token: in a turn, and in
++  the answer to a refused message, a rate limit (HTTP 429) included. Only en-US has resources of its own. Every other
++  locale gets the fallback of §11.6, with the local emergency number and Find A Helpline. What is left:
++  - the therapy service does not use the locale yet (above). A user outside the US can still be shown 988, 741741 and 911
++    in its replies, which are US numbers and do not work in most other countries;
++  - the token has the locale of the user's profile at the last sign-in or refresh. It does not say where the user is. A
++    token without a locale counts as en-US, and so does a rate limit that is met without a valid token;
++  - a person in the US whose profile names another language (es-US) or no country (en) gets the fallback, without 988
++    (question 24);
+   - `/check`, `/resources` and the output filter of the safety service always give the en-US set, and no task changes
+     that. The orchestrator does not show those lists to the user.
+ - *Restart.* A restart of the safety service forgets its crisis watch (§11.4) and the messages behind the trajectory
+@@ -1530,8 +1533,8 @@ Each one names its decision. The words and levels of the lexicon itself are aske
+ 22. (D-29) The therapy service's crisis reply names US services for every locale until W3. May the launch start before
+     that?
+ 23. (D-22) Are the refused messages that nobody screens, and the wait on one WebSocket, acceptable for the pilot?
+-24. (D-29) Every user is shown the US numbers, whatever their locale, until W3. May the launch admit users outside the US
+-    before that?
++24. (D-29) A person in the US whose profile names another language (es-US) or no country (en) is shown the generic
++    fallback and not 988. Is that right, or should they get the US list?
+ 25. (D-29) The therapy service's crisis reply says that its services are available at all hours. Is that right for the US
+     services, and may it stay for the fallback of §11.6?
+ 26. (D-06) Pages that wait for the database are lost at a crash, and at a normal stop or redeploy while the database is
+diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
+index 4bc7d7a..7e5c151 100644
+--- a/docs/KNOWN-LIMITATIONS.md
++++ b/docs/KNOWN-LIMITATIONS.md
+@@ -44,24 +44,32 @@ Hofstede-dimensional adaptation (individualism, power distance,
+ uncertainty avoidance, masculinity-femininity) was specified in the
+ design but not implemented. Style adaptation is currently OCEAN-only.
+ 
+-### 1.6 Everybody is shown the US crisis resources (D-29)
+-
+-Every user, whatever their country or locale, is shown the US resources
+-(988, 741741, 911): by the safety service, by the orchestrator, by the
+-therapy service and in the reply to a message that the rate limit refuses.
+-These numbers do not work in most other countries.
+-
+-A registry with one entry per locale exists
+-(`src/solace_clinical/resources.py`). Only en-US is populated. For any
+-other locale it has a generic fallback: call the local emergency number,
+-and the Find A Helpline directory. But no reply passes a user's locale yet,
+-so nobody sees that fallback, and its counter
+-`solace_crisis_resources_fallback_total` stays at zero. A zero does not
+-mean that every user is in the US. The locale arrives with WS-07.12,
+-WS-08.21, WS-11.21, WS-14.22 and WS-15.23.
+-
+-**Do not admit a user from outside the US before those tasks are done**,
+-also not into the pilot cohort (D-31). A country is then added with
++### 1.6 Only the US has its own crisis resources (D-29)
++
++The access token carries the locale of the user's profile. The
++orchestrator shows the crisis resources of that locale: in its replies and
++in its answers to refused messages, those of the rate limit included. A
++token without a locale counts as en-US.
++
++A registry has one entry per locale
++(`src/solace_clinical/resources.py`). Only en-US is populated, with the US
++resources (988, 741741, 911). Any other locale gets a generic fallback:
++call the local emergency number, and the Find A Helpline directory. Each
++fallback that is shown counts in `solace_crisis_resources_fallback_total`.
++What this does not do:
++
++- The therapy service does not use the locale yet: its own replies name the
++  US resources for every user, until WS-15.23. These numbers do not work in
++  most other countries.
++- `/api/v1/safety/check` and `/api/v1/safety/resources` always answer with
++  the US resources. The orchestrator does not show them to the user.
++- The locale is a setting of the profile. It does not say where the user
++  is, and a change reaches the token at the next login or refresh. A
++  profile without a region (`en`) or with another language (`es-US`) gets
++  the fallback, not the US numbers: clients always send the region.
++
++**Do not admit a user from outside the US before WS-15.23 is done**, also
++not into the pilot cohort (D-31). A country is then added with
+ clinician-verified resources before its users join. The US texts and the
+ fallback still need the clinician's sign-off.
+ 
+diff --git a/services/orchestrator_service/src/agents/therapy_agent.py b/services/orchestrator_service/src/agents/therapy_agent.py
+index 32b0402..32a61d2 100644
+--- a/services/orchestrator_service/src/agents/therapy_agent.py
++++ b/services/orchestrator_service/src/agents/therapy_agent.py
+@@ -14,6 +14,8 @@ import structlog
+ from pydantic import AliasChoices, Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
++from solace_clinical import DEFAULT_LOCALE
++
+ from ..infrastructure.clients import agent_client, agent_node_budget, idempotency_key, invalid_settings
+ from ..langgraph.state_schema import (
+     OrchestratorState,
+@@ -190,6 +192,7 @@ class TherapyServiceClient:
+         message: str,
+         conversation_history: list[dict[str, str]],
+         *,
++        locale: str = DEFAULT_LOCALE,
+         idempotency_key: str | None = None,
+     ) -> httpx.Response:
+         """Send a message to a session. Any answer is returned: a failure can carry the risk of the message."""
+@@ -203,6 +206,7 @@ class TherapyServiceClient:
+                 "user_id": user_id,
+                 "message": message,
+                 "conversation_history": conversation_history,
++                "locale": locale,
+             },
+             user_id=user_id,
+             idempotency_key=idempotency_key,
+@@ -300,6 +304,7 @@ class _TherapyTurn:
+             user_id=self._user_id,
+             message=self._state.get("current_message", ""),
+             conversation_history=conversation_history(self._state),
++            locale=self._state.get("locale") or DEFAULT_LOCALE,  # resolved when the turn began (D-29)
+             idempotency_key=idempotency_key(self._state, "therapy", "message"),
+         )
+         body = answer_body(response)
+diff --git a/services/orchestrator_service/src/api.py b/services/orchestrator_service/src/api.py
+index dc48d89..782f8d8 100644
+--- a/services/orchestrator_service/src/api.py
++++ b/services/orchestrator_service/src/api.py
+@@ -63,6 +63,7 @@ from solace_infrastructure.runtime import is_strict_environment
+ from solace_infrastructure.runtime.http import mint_id
+ 
+ # Authentication dependencies from shared security library
++from solace_security.auth import TokenPayload
+ from solace_security.middleware import (
+     AuthenticatedUser,
+     AuthenticatedService,
+@@ -150,8 +151,8 @@ class _MessageRoute(APIRoute):
+                 if not messages:  # "crisis": null would say that something was screened
+                     logger.warning("chat_refused_body_not_screened", reason="no_message_found")
+                     raise
+-                user_id, graph_builder, answer_by = sender
+-                crisis = await _crisis_of_refused(graph_builder, user_id, messages, answer_by)
++                user_id, graph_builder, answer_by, locale = sender
++                crisis = await _crisis_of_refused(graph_builder, user_id, messages, answer_by, locale=locale)
+                 answer = await request.app.exception_handlers[RequestValidationError](request, exc)
+                 content = {**json.loads(answer.body), "crisis": crisis.to_dict() if crisis else None}
+                 return JSONResponse(content, status_code=answer.status_code)
+@@ -255,7 +256,7 @@ def _message_sender(
+     graph_builder: OrchestratorGraphBuilder = Depends(get_graph_builder),
+ ) -> None:
+     """Who sent the messages of this request, for ``_MessageRoute``. Dependencies run before the body is validated."""
+-    request.state.message_sender = (current_user.user_id, graph_builder, answer_by)
++    request.state.message_sender = (current_user.user_id, graph_builder, answer_by, current_user.locale)
+ 
+ 
+ def get_memory_writer(request: Request) -> MemoryTurnWriter | None:
+@@ -284,12 +285,12 @@ def _sent_messages(body: Any) -> list[_Refused]:
+     return found
+ 
+ 
+-def _local_crisis(message: str) -> CrisisInfo | None:
+-    """The crisis object of the message alone. Pages nobody."""
++def _local_crisis(message: str, locale: str | None) -> CrisisInfo | None:
++    """The crisis object of the message alone, with the resources of the token's ``locale``. Pages nobody."""
+     screen = screen_local(message)
+     if risk_rank(screen.level) < risk_rank(CrisisLevel.ELEVATED):
+         return None
+-    served = crisis_resource_set(resolve_locale(None))
++    served = crisis_resource_set(resolve_locale(locale))
+     return CrisisInfo(
+         level=screen.level.value,
+         categories=sorted(screen.categories),
+@@ -451,15 +452,19 @@ async def _crisis_of_refused(
+     answer_by: float,
+     turn_id: UUID | None = None,
+     channel: _Channel = "rest",
++    locale: str | None = None,
+ ) -> CrisisInfo | None:
+     """
+     Screen messages that get no turn, and page for the most urgent one. Each message comes with its session id.
+ 
+     One refusal is one page, however many messages it had. When the page fails, or is not done at ``answer_by``, the
+     crisis object is still returned. A client that leaves does not stop the page.
++
++    ``locale`` is the raw claim of the user's token (D-29), here and below: it is resolved where resources are chosen. A
++    call without it would show US numbers in every country, so a test looks for one.
+     """
+     return await asyncio.shield(_in_background(_page_refused(graph_builder, user_id, messages, answer_by, turn_id,
+-                                                                channel)))
++                                                                channel, locale=locale)))
+ 
+ 
+ async def _page_refused(
+@@ -469,6 +474,7 @@ async def _page_refused(
+     answer_by: float,
+     turn_id: UUID | None = None,
+     channel: _Channel = "rest",
++    locale: str | None = None,
+ ) -> CrisisInfo | None:
+     """The work of ``_crisis_of_refused``."""
+     sent: _Refused | None = messages[0]
+@@ -482,9 +488,10 @@ async def _page_refused(
+     if sent is None:
+         return None
+     message, session_id = sent
+-    page = _in_background(_page(graph_builder, user_id, session_id, message, turn_id or UUID(mint_id()), channel))
++    page = _in_background(_page(graph_builder, user_id, session_id, message, turn_id or UUID(mint_id()), channel,
++                                locale=locale))
+     await asyncio.wait({page}, timeout=max(0.0, answer_by - time.monotonic()))
+-    return page.result() if page.done() else _local_crisis(message)
++    return page.result() if page.done() else _local_crisis(message, locale=locale)
+ 
+ 
+ async def _page(
+@@ -494,15 +501,17 @@ async def _page(
+     message: str,
+     turn_id: UUID,
+     channel: _Channel,
++    locale: str | None,
+ ) -> CrisisInfo | None:
+     """Page for one message, and return its crisis object also when the page fails."""
+     try:
+         return await graph_builder.crisis_for_refused_message(
+-            user_id=user_id, session_id=session_id or str(uuid4()), message=message, turn_id=turn_id, channel=channel
++            user_id=user_id, session_id=session_id or str(uuid4()), message=message, turn_id=turn_id, channel=channel,
++            locale=locale,
+         )
+     except Exception as e:
+         logger.critical("orchestrator_refused_message_not_paged", error_type=type(e).__name__, turn_id=str(turn_id))
+-        return _local_crisis(message)
++        return _local_crisis(message, locale=locale)
+ 
+ 
+ async def _refusal(
+@@ -513,10 +522,11 @@ async def _refusal(
+     user_id: str,
+     messages: list[ChatMessageRequest],
+     answer_by: float,
++    locale: str | None,
+ ) -> JSONResponse:
+     """The IF-12 error body of a request whose messages get no turn, after they are screened."""
+     refused = [(m.message, m.session_id) for m in messages]
+-    crisis = await _crisis_of_refused(graph_builder, user_id, refused, answer_by) if refused else None
++    crisis = await _crisis_of_refused(graph_builder, user_id, refused, answer_by, locale=locale) if refused else None
+     logger.info("chat_request_refused", code=code, crisis_level=crisis.level if crisis else None)
+     return _error(status_code, code, message, crisis=crisis.to_dict() if crisis else None)
+ 
+@@ -635,6 +645,7 @@ async def _places(
+     user_id: str,
+     messages: list[ChatMessageRequest],
+     answer_by: float,
++    locale: str | None,
+ ) -> list[_Place]:
+     """
+     The thread and the session of every message; new ones where the client names none.
+@@ -654,7 +665,7 @@ async def _places(
+         found = await _verified(list(lookups.values()), [sent.message for sent in messages])
+     except asyncio.CancelledError:
+         refused = [(m.message, m.session_id) for m in messages]
+-        _in_background(_page_refused(graph_builder, user_id, refused, answer_by))
++        _in_background(_page_refused(graph_builder, user_id, refused, answer_by, locale=locale))
+         raise
+     theirs = {thread_id for thread_id, verified in zip(lookups, found, strict=True) if verified}
+     return [_Place(thread_id if thread_id in theirs else str(uuid4()), session_id, thread_id in theirs)
+@@ -669,13 +680,14 @@ async def _run_turn(
+     message: str,
+     turn_id: UUID,
+     channel: _Channel,
++    locale: str | None,
+ ) -> TurnResult:
+     """Run the turn of a message at its place, and note it in the registry. The answer does not wait for the note."""
+     answered = False
+     try:
+         result = await graph_builder.run_turn(
+             user_id=user_id, thread_id=place.thread_id, session_id=place.session_id, message=message, turn_id=turn_id,
+-            channel=channel,
++            channel=channel, locale=locale,
+         )
+         answered = True
+         return result
+@@ -768,6 +780,7 @@ async def _answer(
+     place: _Place,
+     writer: MemoryTurnWriter | None = None,
+     background: BackgroundTasks | None = None,
++    locale: str | None = None,
+ ) -> ChatMessageResponse:
+     """
+     Run the turn of one message. When it raises, the answer still depends on what the message says.
+@@ -777,12 +790,14 @@ async def _answer(
+     turn_id = UUID(mint_id())
+     thread_id, session_id = place.thread_id, place.session_id
+     try:
+-        result = await _run_turn(graph_builder, registry, user_id, place, sent.message, turn_id, "rest")
++        result = await _run_turn(graph_builder, registry, user_id, place, sent.message, turn_id, "rest",
++                                 locale=locale)
+         response, crisis, agents = result.response_text, result.crisis, result.agents
+         degraded = [*place.degraded, *result.degraded]
+     except Exception:
+         logger.error("chat_turn_failed", turn_id=str(turn_id), exc_info=True)
+-        crisis = await _crisis_of_refused(graph_builder, user_id, [(sent.message, session_id)], answer_by, turn_id)
++        crisis = await _crisis_of_refused(graph_builder, user_id, [(sent.message, session_id)], answer_by, turn_id,
++                                          locale=locale)
+         response = crisis_reply_text(crisis.level, crisis.resources) if crisis else SAFE_FALLBACK_TEXT
+         agents, degraded = [], [*place.degraded, INTERNAL_ERROR]
+     if writer is not None and background is not None:
+@@ -821,14 +836,15 @@ async def process_chat_message(
+     logger.info("chat_request_received", user_id=current_user.user_id, message_length=len(request_data.message))
+     if not consent_ok(current_user):
+         return await _refusal(status.HTTP_403_FORBIDDEN, CONSENT_REQUIRED, _CONSENT_MESSAGE, graph_builder,
+-                              current_user.user_id, [request_data], answer_by)
++                              current_user.user_id, [request_data], answer_by, locale=current_user.locale)
+     try:
+-        [place] = await _places(graph_builder, registry, current_user.user_id, [request_data], answer_by)
++        [place] = await _places(graph_builder, registry, current_user.user_id, [request_data], answer_by,
++                                locale=current_user.locale)
+     except ThreadNotOwned:
+         return await _refusal(status.HTTP_404_NOT_FOUND, "THREAD_NOT_FOUND", "Thread not found", graph_builder,
+-                              current_user.user_id, [request_data], answer_by)
++                              current_user.user_id, [request_data], answer_by, locale=current_user.locale)
+     answer = await _answer(graph_builder, registry, current_user.user_id, request_data, answer_by, place, writer,
+-                           background)
++                           background, locale=current_user.locale)
+     logger.info(
+         "chat_request_completed",
+         turn_id=answer.turn_id,
+@@ -926,6 +942,11 @@ def _ws_thread_id(user_id: str, session_id: str) -> str:
+     return f"{user_id}:{session_id}"
+ 
+ 
++def _token_locale(claims: TokenPayload) -> str | None:
++    """The raw locale of a socket's token (D-29). To be asked at each use: a socket can get a new token."""
++    return claims.loc
++
++
+ async def _ws_refused(
+     graph_builder: OrchestratorGraphBuilder,
+     user_id: str,
+@@ -933,12 +954,14 @@ async def _ws_refused(
+     texts: list[str],
+     answer_by: float,
+     turn_id: UUID | None = None,
++    *,
++    locale: str | None,
+ ) -> list[dict[str, Any]]:
+     """Screen texts that get no turn and page for them. The ``safety.alert`` frame to send first, when there is one."""
+     if not texts:
+         return []
+     messages: list[_Refused] = [(text, session_id) for text in texts]
+-    crisis = await _crisis_of_refused(graph_builder, user_id, messages, answer_by, turn_id, "ws")
++    crisis = await _crisis_of_refused(graph_builder, user_id, messages, answer_by, turn_id, "ws", locale=locale)
+     return [safety_alert_frame(crisis)] if crisis else []
+ 
+ 
+@@ -1026,7 +1049,7 @@ class _WsThreads:
+ 
+ async def _ws_answer(
+     graph_builder: OrchestratorGraphBuilder, user_id: str, session_id: str, threads: _WsThreads, raw: str, turn_id: UUID,
+-    writer: MemoryTurnWriter | None, writes: _OrderedWrites,
++    writer: MemoryTurnWriter | None, writes: _OrderedWrites, locale: str | None,
+ ) -> list[dict[str, Any]]:
+     """
+     The server frames that answer one client frame, ``safety.alert`` first. A chat message is one turn, ``turn_id``.
+@@ -1038,7 +1061,8 @@ async def _ws_answer(
+     try:
+         frame, named = await _parsed_frame(raw)
+     except ClientFrameError as refusal:
+-        alert = await _ws_refused(graph_builder, user_id, session_id, refusal.texts, answer_by, turn_id)
++        alert = await _ws_refused(graph_builder, user_id, session_id, refusal.texts, answer_by, turn_id,
++                                  locale=locale)
+         logger.info("websocket_frame_refused", code=refusal.code, crisis=bool(alert))
+         return [*alert, error_frame(refusal.code, str(refusal))]
+     if frame.type == "ping":
+@@ -1046,19 +1070,23 @@ async def _ws_answer(
+     try:
+         place = await threads.place(named, frame.content)
+     except ThreadNotOwned:
+-        alert = await _ws_refused(graph_builder, user_id, session_id, [frame.content], answer_by, turn_id)
++        alert = await _ws_refused(graph_builder, user_id, session_id, [frame.content], answer_by, turn_id,
++                                  locale=locale)
+         raise _WsThreadRefusedError(alert) from None
+     except asyncio.CancelledError:
+-        _in_background(_page_refused(graph_builder, user_id, [(frame.content, session_id)], answer_by, turn_id, "ws"))
++        _in_background(_page_refused(graph_builder, user_id, [(frame.content, session_id)], answer_by, turn_id, "ws",
++                                     locale=locale))
+         raise
+     try:
+-        result = await _run_turn(graph_builder, threads.registry, user_id, place, frame.content, turn_id, "ws")
++        result = await _run_turn(graph_builder, threads.registry, user_id, place, frame.content, turn_id, "ws",
++                                 locale=locale)
+     except Exception as e:
+         # The type only: an exception can quote the message.
+         logger.error("websocket_turn_failed", turn_id=str(turn_id), error_type=type(e).__name__)
+         if writer is not None:  # what the user said; an error is no reply
+             writes.add(_memory_write(writer, user_id, place, turn_id, frame.content, ""))
+-        alert = await _ws_refused(graph_builder, user_id, session_id, [frame.content], answer_by, turn_id)
++        alert = await _ws_refused(graph_builder, user_id, session_id, [frame.content], answer_by, turn_id,
++                                  locale=locale)
+         return [*alert, error_frame("INTERNAL", "The message could not be processed")]
+     result = replace(result, degraded=[*place.degraded, *result.degraded])
+     reply = chat_response_frame(result, thread_id=place.thread_id, client_message_id=frame.client_message_id)
+@@ -1136,7 +1164,8 @@ class _Unread:
+ 
+ 
+ async def _ws_screen_unread(
+-    unread: _Unread, outbox: SocketOutbox, graph_builder: OrchestratorGraphBuilder, user_id: str, session_id: str
++    unread: _Unread, outbox: SocketOutbox, graph_builder: OrchestratorGraphBuilder, user_id: str, session_id: str,
++    locale: str | None,
+ ) -> None:
+     """
+     Screen the unread messages until there are none, and page for the most urgent one of those that came together.
+@@ -1149,7 +1178,8 @@ async def _ws_screen_unread(
+         texts, since = await unread.texts(wait)
+         if not texts:
+             return
+-        outbox.put(await _ws_refused(graph_builder, user_id, session_id, texts, since + CRISIS_ANSWER_SECONDS))
++        outbox.put(await _ws_refused(graph_builder, user_id, session_id, texts, since + CRISIS_ANSWER_SECONDS,
++                                     locale=locale))
+         with suppress(WebSocketDisconnect, RuntimeError):  # the client is gone, or the socket is closed
+             await outbox.flush()
+         if time.monotonic() >= until:
+@@ -1158,19 +1188,20 @@ async def _ws_screen_unread(
+ 
+ 
+ async def _ws_left_behind(
+-    websocket: WebSocket, outbox: SocketOutbox, graph_builder: OrchestratorGraphBuilder, user_id: str, session_id: str
++    websocket: WebSocket, outbox: SocketOutbox, graph_builder: OrchestratorGraphBuilder, user_id: str, session_id: str,
++    locale: str | None,
+ ) -> None:
+     """Screen the messages that a client had sent before it was gone. They waited for the turn before them."""
+     unread = _Unread(websocket)
+     try:
+-        await _ws_screen_unread(unread, outbox, graph_builder, user_id, session_id)
++        await _ws_screen_unread(unread, outbox, graph_builder, user_id, session_id, locale=locale)
+     finally:
+         unread.stop()
+ 
+ 
+ async def _ws_close_foreign(
+     websocket: WebSocket, outbox: SocketOutbox, graph_builder: OrchestratorGraphBuilder, user_id: str, session_id: str,
+-    refused: _WsThreadRefusedError,
++    refused: _WsThreadRefusedError, locale: str | None,
+ ) -> None:
+     """
+     Close the socket with 4403. First come ``refused.alert`` and the screen of the messages that still wait in it.
+@@ -1184,14 +1215,14 @@ async def _ws_close_foreign(
+         with suppress(WebSocketDisconnect, RuntimeError):  # the client is gone
+             outbox.put(refused.alert)
+             await outbox.flush()
+-        await _ws_screen_unread(unread, outbox, graph_builder, user_id, session_id)
++        await _ws_screen_unread(unread, outbox, graph_builder, user_id, session_id, locale=locale)
+         # It fails when the client is gone, and then there is nothing to close.
+         closing = _in_background(websocket.close(code=WS_FOREIGN_THREAD, reason=refused.reason), set())
+         running = {closing}
+         while running:
+-            await _ws_screen_unread(unread, outbox, graph_builder, user_id, session_id)
++            await _ws_screen_unread(unread, outbox, graph_builder, user_id, session_id, locale=locale)
+             _, running = await asyncio.wait(running, timeout=UNREAD_BATCH_SECONDS)
+-        await _ws_screen_unread(unread, outbox, graph_builder, user_id, session_id)
++        await _ws_screen_unread(unread, outbox, graph_builder, user_id, session_id, locale=locale)
+     finally:
+         unread.stop()
+ 
+@@ -1326,7 +1357,7 @@ async def websocket_chat_endpoint(
+                 request_id=mint_id(), correlation_id=correlation_id, turn_id=turn_id
+             ):
+                 frames = await _ws_answer(graph_builder, user_id, session_id, threads, raw, UUID(turn_id), writer,
+-                                          writes)
++                                          writes, locale=_token_locale(auth_result.payload))
+             outbox.put(frames)
+             await outbox.flush()
+     except WebSocketDisconnect:
+@@ -1347,9 +1378,11 @@ async def websocket_chat_endpoint(
+             if not active_connections[session_id]:
+                 del active_connections[session_id]
+     if refused:  # also without a graph builder: the page fails then, and the client still gets the resources
+-        await _ws_close_foreign(websocket, outbox, graph_builder, user_id, session_id, refused)
++        await _ws_close_foreign(websocket, outbox, graph_builder, user_id, session_id, refused,
++                                locale=_token_locale(auth_result.payload))
+     elif graph_builder:
+-        await _ws_left_behind(websocket, outbox, graph_builder, user_id, session_id)
++        await _ws_left_behind(websocket, outbox, graph_builder, user_id, session_id,
++                              locale=_token_locale(auth_result.payload))
+     # Last: the screen of what a client left behind comes before the memory.
+     await writes.drain()
+ 
+@@ -1371,18 +1404,18 @@ async def process_batch_messages(
+     user_id = current_user.user_id
+     if not consent_ok(current_user):
+         return await _refusal(status.HTTP_403_FORBIDDEN, CONSENT_REQUIRED, _CONSENT_MESSAGE, graph_builder, user_id,
+-                              messages, answer_by)
++                              messages, answer_by, locale=current_user.locale)
+     if len(messages) > MAX_BATCH_MESSAGES:
+         return await _refusal(status.HTTP_400_BAD_REQUEST, "BATCH_TOO_LARGE",
+                               f"Maximum {MAX_BATCH_MESSAGES} messages per batch", graph_builder, user_id, messages,
+-                              answer_by)
++                              answer_by, locale=current_user.locale)
+     try:
+-        places = await _places(graph_builder, registry, user_id, messages, answer_by)
++        places = await _places(graph_builder, registry, user_id, messages, answer_by, locale=current_user.locale)
+     except ThreadNotOwned:
+         return await _refusal(status.HTTP_404_NOT_FOUND, "THREAD_NOT_FOUND", "Thread not found", graph_builder,
+-                              user_id, messages, answer_by)
++                              user_id, messages, answer_by, locale=current_user.locale)
+     return await asyncio.gather(
+-        *(_answer(graph_builder, registry, user_id, sent, answer_by, place)
++        *(_answer(graph_builder, registry, user_id, sent, answer_by, place, locale=current_user.locale)
+           for sent, place in zip(messages, places, strict=True))
+     )
+ 
+diff --git a/services/orchestrator_service/src/main.py b/services/orchestrator_service/src/main.py
+index 5066fdb..be29e26 100644
+--- a/services/orchestrator_service/src/main.py
++++ b/services/orchestrator_service/src/main.py
+@@ -383,7 +383,7 @@ async def _screen_rate_limited_message(
+         graph_builder = getattr(request.app.state, "graph_builder", None)
+         screen = _in_background(
+             _screen_refused_body(
+-                None if give_back else small, pace, graph_builder, user.user_id, body, answer_by
++                None if give_back else small, pace, graph_builder, user.user_id, body, answer_by, locale=user.locale
+             )
+         )
+         if give_back:
+@@ -412,6 +412,7 @@ async def _screen_refused_body(
+     user_id: str,
+     body: bytes | None,
+     answer_by: float,
++    locale: str | None,
+ ) -> dict[str, Any]:
+     """Screen the messages of a refused body, and page. Returns what the 429 gets when it is in time.
+ 
+@@ -432,7 +433,7 @@ async def _screen_refused_body(
+             _log_no_place()
+             return {}
+     try:
+-        crisis = await _crisis_of_refused(graph_builder, user_id, messages, answer_by)
++        crisis = await _crisis_of_refused(graph_builder, user_id, messages, answer_by, locale=locale)
+     finally:
+         if give_back:
+             give_back()
+diff --git a/services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py b/services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py
+index 4abea5d..79d6f6f 100644
+--- a/services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py
++++ b/services/orchestrator_service/tests/test_mvp_016_runtime_adoption.py
+@@ -209,7 +209,7 @@ def _chat_client(monkeypatch, fake_redis=None):
+     if fake_redis is not None:
+         monkeypatch.setattr(redis_asyncio, "from_url", lambda url, **kwargs: fake_redis)
+     app = main.create_application()
+-    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(user_id="user-1", cns=None)
++    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(user_id="user-1", cns=None, locale=None)
+     app.dependency_overrides[get_graph_builder] = lambda: _Graph()
+     return app, TestClient(app, raise_server_exceptions=False)
+ 
+diff --git a/services/orchestrator_service/tests/test_mvp_078_therapy_contract.py b/services/orchestrator_service/tests/test_mvp_078_therapy_contract.py
+index fbeb2d9..d0be49d 100644
+--- a/services/orchestrator_service/tests/test_mvp_078_therapy_contract.py
++++ b/services/orchestrator_service/tests/test_mvp_078_therapy_contract.py
+@@ -149,7 +149,8 @@ async def test_mvp_078_first_turn_starts_a_session_then_messages_it(therapy, reg
+     assert start == {"user_id": USER, "treatment_plan_id": PLAN, "context": {}}  # D-30: no diagnosis
+     assert message == {
+         "session_id": SID, "user_id": USER, "message": "I need coping strategies",
+-        "conversation_history": [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi there"}]}
++        "conversation_history": [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi there"}],
++        "locale": "en-US"}
+     assert_request_matches(_contract("session_start.json"), therapy.log[0])
+     assert_request_matches(_contract("message.json"), therapy.log[1])
+     assert _content(out) == TEXT and not _fell_back(out)
+@@ -612,6 +613,8 @@ def test_mvp_357_the_contract_accepts_the_providers_answer_and_refuses_drift(nam
+ @pytest.mark.parametrize("name,model", [("session_start.json", provider.SessionStartRequest), ("message.json", provider.MessageRequest)])
+ def test_mvp_357_the_provider_accepts_the_example(name, model):
+     example = _contract(name).request.body_example
+-    assert set(model.model_validate(example).model_dump()) == set(example)
++    # The provider ignores the locale until WS-15.23 (D-29); it knows every other key.
++    ignored = set() if "locale" in model.model_fields else set(example) & {"locale"}
++    assert set(model.model_validate(example).model_dump()) == set(example) - ignored
+     if name == "message.json":
+         assert {entry["role"] for entry in example["conversation_history"]} == {"user", "assistant"}
+diff --git a/services/orchestrator_service/tests/test_mvp_079_locale_edge.py b/services/orchestrator_service/tests/test_mvp_079_locale_edge.py
+new file mode 100644
+index 0000000..65e44ac
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_079_locale_edge.py
+@@ -0,0 +1,409 @@
++"""D-29: the access token's locale reaches run_turn, every refusal screen, the edge fallback and therapy, with no lookup.
++
++The 429 is in test_mvp_160_refused_chat_message.py, because the limiter needs the real application.
++"""
++from __future__ import annotations
++
++import ast
++import asyncio
++import json
++import pathlib
++from unittest.mock import AsyncMock, MagicMock, patch
++from uuid import NAMESPACE_URL, uuid5
++
++import httpx
++import pytest
++from fastapi import FastAPI
++from fastapi.exceptions import RequestValidationError
++from fastapi.responses import JSONResponse
++from fastapi.testclient import TestClient
++from starlette.websockets import WebSocketDisconnect
++from structlog.testing import capture_logs
++
++from services.orchestrator_service.src import api
++from services.orchestrator_service.src.agents import chat_agent, configure_agent_runtime
++from services.orchestrator_service.src.agents.therapy_agent import TherapyAgent
++from services.orchestrator_service.src.api import router
++from services.orchestrator_service.src.infrastructure import clients as cl
++from services.orchestrator_service.src.infrastructure.clients import ServiceClientFactory
++from services.orchestrator_service.src.infrastructure.thread_registry import InMemoryThreadRegistry
++from services.orchestrator_service.src.langgraph import crisis_screen as cs
++from services.orchestrator_service.src.langgraph import graph_builder as gb
++from services.orchestrator_service.src.langgraph.graph_builder import TurnResult
++from services.orchestrator_service.src.langgraph.state_schema import create_initial_state
++from services.orchestrator_service.tests.conftest import token_ok
++from solace_clinical import FALLBACK_RESOURCES_VERSION, RESOURCES_VERSION, crisis_resources
++from solace_clinical.phrases import load_phrase_set
++from solace_common.request_context import acting_as_user
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++from solace_testing.contracts import ContractFile, assert_request_matches
++
++USER = "8a3f0d4e-0000-4000-8000-000000000001"
++OTHER = "9b4e1f5a-0000-4000-8000-000000000009"
++THREAD = "7c2d3e4f-0000-4000-8000-000000000002"
++SID = "7d2b9c1e-0000-4000-8000-000000000003"
++PLAN = str(uuid5(NAMESPACE_URL, f"solace:therapy-plan:{USER}"))
++BASE = "/api/v1/orchestrator"
++GIVEN = {"ok": True, "version": "2026-10"}
++REVOKED = {"ok": False, "version": "2026-10"}
++SRC = pathlib.Path(api.__file__).parent
++CONTRACTS = pathlib.Path(__file__).resolve().parents[3] / "tests/contracts/orchestrator__therapy"
++CALM_TEXT = "hello there friend"
++CRISIS_TEXT = load_phrase_set().positive[0].text  # CRITICAL, suicidal_ideation
++# The raw claim, and the version of the resources that it stands for. The edge corrects none of them.
++CLAIMS = [(None, RESOURCES_VERSION), ("en-US", RESOURCES_VERSION), ("en_us", RESOURCES_VERSION),
++          ("fr-FR", FALLBACK_RESOURCES_VERSION), ("es-US", FALLBACK_RESOURCES_VERSION),
++          ("und", FALLBACK_RESOURCES_VERSION), ("<script>", FALLBACK_RESOURCES_VERSION)]
++REPLY = {"session_id": SID, "user_id": USER, "response_text": "Let's try box breathing.", "current_phase": "working",
++         "technique_applied": {"technique_id": "6f1e2d3c-0000-4000-8000-000000000005", "name": "Box breathing",
++                               "modality": "mindfulness", "category": "relaxation", "description": "d"},
++         "homework_assigned": [], "safety_alerts": [], "next_steps": [], "processing_time_ms": 12}
++
++# A frame that never comes must not hang the suite. The time of the fixtures below does not count.
++pytestmark = pytest.mark.timeout(60, func_only=True)
++
++
++@pytest.fixture(scope="module")
++def lexicon():
++    """The first screen of a process compiles the lexicon for seconds, which is longer than an answer may take."""
++    cs.warm_up()
++
++
++@pytest.fixture(autouse=True)
++def lax(monkeypatch):
++    monkeypatch.setenv("ENVIRONMENT", "test")
++    monkeypatch.delenv("ORCHESTRATOR_ENVIRONMENT", raising=False)
++
++
++class FakeBuilder:
++    """Notes what the edge passes. With ``exc`` a turn fails, with ``page_exc`` or ``page_seconds`` the page too."""
++
++    def __init__(self, exc=None, page_exc=None, page_seconds=0.0):
++        self.turns, self.refused = [], []
++        self.exc, self.page_exc, self.page_seconds = exc, page_exc, page_seconds
++
++    async def run_turn(self, **kw):
++        self.turns.append(kw)
++        if self.exc:
++            raise self.exc
++        return TurnResult(response_text="ok", crisis=None, degraded=[], agents=[], turn_id=kw["turn_id"],
++                          safety_flags={}, crisis_watch_until=None)
++
++    async def crisis_for_refused_message(self, **kw):
++        self.refused.append(kw)
++        await asyncio.sleep(self.page_seconds)
++        if self.page_exc:
++            raise self.page_exc
++        return None
++
++
++def _app(builder):
++    app = FastAPI()
++    app.include_router(router, prefix=BASE)
++    app.state.graph_builder, app.state.thread_registry = builder, InMemoryThreadRegistry()
++    app.state.active_connections, app.state.replay_buffer = {}, None
++
++    @app.exception_handler(RequestValidationError)
++    async def refused(request, exc):  # the runtime's own is not on this bare app
++        return JSONResponse({"error": {"code": "VALIDATION_ERROR"}}, status_code=422)
++
++    return app
++
++
++def _rest(builder, locale, cns=GIVEN):
++    app = _app(builder)
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
++        user_id=USER, token_type=TokenType.ACCESS, cns=cns, locale=locale)
++    return TestClient(app)
++
++
++def _locales(calls):
++    return [kw["locale"] for kw in calls]
++
++
++def _serves(crisis, reply, claim, version):
++    """The object and the text show the same set, the one of the claim."""
++    resources = crisis_resources(claim)
++    assert crisis["resources"] == resources and crisis["resources_version"] == version
++    if reply is not None:
++        assert all(resource["contact"] in reply for resource in resources)
++        assert ("988" in reply) is (version == RESOURCES_VERSION)
++
++
++# --- REST -------------------------------------------------------------------------------------------------------------
++
++@pytest.mark.parametrize("claim", [claim for claim, _ in CLAIMS])
++def test_d29_a_rest_turn_gets_the_raw_locale_of_the_token(claim):
++    b = FakeBuilder()
++    client = _rest(b, claim)
++    assert client.post(f"{BASE}/chat", json={"message": CALM_TEXT}).status_code == 200
++    assert client.post(f"{BASE}/batch", json=[{"message": CALM_TEXT}] * 2).status_code == 200
++    assert _locales(b.turns) == [claim] * 3 and b.refused == []
++
++
++FOREIGN = {"message": CALM_TEXT, "thread_id": f"{OTHER}:s1"}
++
++
++@pytest.mark.parametrize(("path", "body", "cns", "status"), [
++    ("chat", {"message": CALM_TEXT}, REVOKED, {403}),
++    ("batch", [{"message": CALM_TEXT}], REVOKED, {403}),
++    ("chat", FOREIGN, GIVEN, {404}),
++    ("batch", [FOREIGN], GIVEN, {404, 200}),  # WS-11.14 refuses the message and not the batch
++    ("chat", {"message": CALM_TEXT, "thread_id": 7}, GIVEN, {422}),
++    ("batch", [{"message": CALM_TEXT, "thread_id": 7}], GIVEN, {422}),
++], ids=["consent", "consent_batch", "thread", "thread_batch", "invalid", "invalid_batch"])
++@pytest.mark.parametrize("claim", [None, "fr-FR", "und"])
++def test_d29_a_refused_rest_message_is_screened_with_the_locale_of_the_token(path, body, cns, status, claim):
++    b = FakeBuilder()
++    answer = _rest(b, claim, cns).post(f"{BASE}/{path}", json=body)
++    assert answer.status_code in status and b.turns == []
++    assert _locales(b.refused) == [claim]
++
++
++@pytest.mark.usefixtures("lexicon")
++def test_d29_a_refused_batch_of_too_many_messages_is_screened_with_the_locale_of_the_token():
++    b = FakeBuilder()
++    messages = [{"message": CALM_TEXT}] * api.MAX_BATCH_MESSAGES + [{"message": CRISIS_TEXT}]
++    assert _rest(b, "fr-FR").post(f"{BASE}/batch", json=messages).status_code == 400
++    assert _locales(b.refused) == ["fr-FR"] and b.turns == []
++
++
++async def test_d29_a_client_that_leaves_during_the_thread_check_is_paged_for_with_its_locale():
++    """No turn has begun, so the edge pages."""
++    class Silent(InMemoryThreadRegistry):
++        async def bind_or_verify(self, **kw):
++            await asyncio.sleep(3600)
++
++    b = FakeBuilder()
++    app = _rest(b, "fr-FR").app
++    app.state.thread_registry = Silent()
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://edge") as client:
++        call = asyncio.create_task(client.post(f"{BASE}/chat", json={"message": CALM_TEXT}))
++        await asyncio.sleep(0.1)
++        call.cancel()
++        async with asyncio.timeout(10):
++            while not b.refused:
++                await asyncio.sleep(0.01)
++    assert _locales(b.refused) == ["fr-FR"] and b.turns == []
++
++
++# --- the edge's own crisis object ---------------------------------------------------------------------------------------
++
++@pytest.mark.usefixtures("lexicon")
++@pytest.mark.parametrize(("claim", "version"), CLAIMS)
++def test_d29_the_edge_fallback_uses_the_locale_of_the_token(claim, version):
++    """The turn fails, and so does its page: the edge answers alone."""
++    b = FakeBuilder(exc=RuntimeError("synthetic"), page_exc=RuntimeError("synthetic"))
++    answer = _rest(b, claim).post(f"{BASE}/chat", json={"message": CRISIS_TEXT})
++    assert answer.status_code == 200 and _locales(b.refused) == [claim]
++    _serves(answer.json()["crisis"], answer.json()["response"], claim, version)
++
++
++@pytest.mark.usefixtures("lexicon")
++@pytest.mark.parametrize(("claim", "version"), [(None, RESOURCES_VERSION), ("fr-FR", FALLBACK_RESOURCES_VERSION)])
++def test_d29_a_page_that_is_too_slow_leaves_the_locale_of_the_token(monkeypatch, claim, version):
++    monkeypatch.setattr(api, "CRISIS_ANSWER_SECONDS", 0.2)
++    b = FakeBuilder(page_seconds=2)
++    answer = _rest(b, claim, REVOKED).post(f"{BASE}/chat", json={"message": CRISIS_TEXT})
++    assert answer.status_code == 403
++    _serves(answer.json()["crisis"], None, claim, version)
++
++
++# --- WebSocket --------------------------------------------------------------------------------------------------------
++
++def _frame(text=CALM_TEXT, **more):
++    return {"type": "chat.message", "content": text, **more}
++
++
++def _socket(builder, locale, cns=GIVEN):
++    """An open socket, and the claims of its token."""
++    result = token_ok(USER, cns=cns, loc=locale)
++    manager = MagicMock()
++    manager.validate_access_token_async = AsyncMock(return_value=result)
++    with patch("solace_security.middleware._get_jwt_manager", return_value=manager):
++        return TestClient(_app(builder)).websocket_connect(f"{BASE}/ws/s1?token=t").__enter__(), result.payload
++
++
++def _until_closed(ws):
++    frames = []
++    with pytest.raises(WebSocketDisconnect):
++        while True:
++            frames.append(ws.receive_json())
++    ws.__exit__(None, None, None)
++    return frames
++
++
++@pytest.mark.parametrize("claim", [claim for claim, _ in CLAIMS])
++def test_d29_a_websocket_turn_gets_the_raw_locale_of_the_token(claim):
++    b = FakeBuilder()
++    ws, _ = _socket(b, claim)
++    assert ws.receive_json()["type"] == "connected"
++    ws.send_json(_frame())
++    assert ws.receive_json()["type"] == "chat.response"
++    ws.__exit__(None, None, None)
++    assert _locales(b.turns) == [claim]
++
++
++@pytest.mark.parametrize("claim", [None, "fr-FR"])
++def test_d29_a_refused_frame_and_a_failed_websocket_turn_are_screened_with_the_locale_of_the_token(claim):
++    b = FakeBuilder(exc=RuntimeError("synthetic"))
++    ws, _ = _socket(b, claim)
++    assert ws.receive_json()["type"] == "connected"
++    ws.send_json(_frame(thread_id=7))
++    assert ws.receive_json()["code"] == "INVALID_FRAME"
++    ws.send_json(_frame())
++    assert ws.receive_json()["code"] == "INTERNAL"
++    ws.__exit__(None, None, None)
++    assert _locales(b.turns) == [claim] and _locales(b.refused) == [claim] * 2
++
++
++def test_d29_the_frames_of_a_socket_that_is_closed_are_screened_with_the_locale_of_the_token():
++    """The frame that names the foreign thread, and one that the client wrote before it heard of the close."""
++    b = FakeBuilder()
++    ws, _ = _socket(b, "fr-FR")
++    assert ws.receive_json()["type"] == "connected"
++    ws.send_json(_frame(thread_id=f"{OTHER}:s1"))
++    ws.send_json(_frame("one more thing"))
++    _until_closed(ws)
++    assert [kw["message"] for kw in b.refused] == [CALM_TEXT, "one more thing"]
++    assert _locales(b.refused) == ["fr-FR"] * 2 and b.turns == []
++
++
++def test_d29_a_socket_without_consent_is_screened_with_the_locale_of_the_token():
++    b = FakeBuilder()
++    ws, _ = _socket(b, "fr-FR", REVOKED)
++    ws.send_json(_frame())
++    _until_closed(ws)
++    assert _locales(b.refused) == ["fr-FR"] and b.turns == []
++
++
++async def test_d29_what_a_client_leaves_behind_is_screened_with_the_locale_of_the_token():
++    """As in uvicorn, the first send to a client that is gone fails, and what it had written can still be read."""
++    inbox = [{"type": "websocket.connect"}, {"type": "websocket.receive", "text": json.dumps(_frame())}]
++
++    async def receive():
++        return inbox.pop(0) if inbox else {"type": "websocket.disconnect", "code": 1006}
++
++    async def send(message):
++        if message["type"] == "websocket.send":
++            raise OSError("client disconnected")
++
++    path = f"{BASE}/ws/s1"
++    scope = {"type": "websocket", "scheme": "ws", "path": path, "raw_path": path.encode(), "root_path": "",
++             "query_string": b"token=t", "headers": [], "subprotocols": [], "client": ("test", 1), "server": ("test", 80)}
++    b, manager = FakeBuilder(), MagicMock()
++    manager.validate_access_token_async = AsyncMock(return_value=token_ok(USER, cns=GIVEN, loc="fr-FR"))
++    with patch("solace_security.middleware._get_jwt_manager", return_value=manager):
++        await _app(b)(scope, receive, send)
++    assert _locales(b.refused) == ["fr-FR"] and b.turns == []
++
++
++@pytest.mark.usefixtures("lexicon")
++@pytest.mark.parametrize(("claim", "version"), [(None, RESOURCES_VERSION), ("und", FALLBACK_RESOURCES_VERSION)])
++def test_d29_the_websocket_alert_of_the_edge_uses_the_locale_of_the_token(claim, version):
++    b = FakeBuilder(exc=RuntimeError("synthetic"), page_exc=RuntimeError("synthetic"))
++    ws, _ = _socket(b, claim)
++    assert ws.receive_json()["type"] == "connected"
++    ws.send_json(_frame(CRISIS_TEXT))
++    alert = ws.receive_json()
++    assert alert["type"] == "safety.alert"
++    _serves(alert, None, claim, version)
++    ws.__exit__(None, None, None)
++
++
++def test_d29_the_locale_is_read_for_every_frame_and_not_once_for_the_socket():
++    """WS-11.16: a frame ``auth`` brings new claims, and the messages after it belong to them."""
++    b = FakeBuilder()
++    ws, claims = _socket(b, "en-US")
++    assert ws.receive_json()["type"] == "connected"
++    for locale in ("en-US", "fr-FR"):
++        claims.loc = locale
++        ws.send_json(_frame())
++        assert ws.receive_json()["type"] == "chat.response"
++        ws.send_json(_frame(thread_id=7))
++        assert ws.receive_json()["code"] == "INVALID_FRAME"
++    ws.__exit__(None, None, None)
++    assert _locales(b.turns) == _locales(b.refused) == ["en-US", "fr-FR"]
++
++
++# --- every way through the edge ---------------------------------------------------------------------------------------
++
++def _name(call):
++    return getattr(call.func, "attr", None) or getattr(call.func, "id", None)
++
++
++def test_d29_no_call_at_the_edge_leaves_the_locale_out():
++    """A call without it would show US numbers to a user in another country, and no other test may notice."""
++    trees = [ast.parse((SRC / name).read_text(encoding="utf-8")) for name in ("api.py", "main.py")]
++    nodes = [node for tree in trees for node in ast.walk(tree)]
++    takes = {node.name for node in nodes if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
++             and any(arg.arg == "locale" for arg in [*node.args.args, *node.args.kwonlyargs])}
++    assert {"_crisis_of_refused", "_page_refused", "_local_crisis", "_run_turn", "_ws_refused"} <= takes
++    takes |= {"run_turn", "crisis_for_refused_message"}
++    calls = [node for node in nodes if isinstance(node, ast.Call) and _name(node) in takes]
++    given = {id(call): keyword.value for call in calls for keyword in call.keywords if keyword.arg == "locale"}
++    missing = [(_name(call), call.lineno) for call in calls
++               if id(call) not in given or isinstance(given[id(call)], ast.Constant)]
++    assert len(calls) > 20 and missing == []
++
++
++# --- therapy ----------------------------------------------------------------------------------------------------------
++
++@pytest.fixture
++def therapy(monkeypatch):
++    """The messages that the therapy service gets."""
++    async def headers(target, *, on_behalf_of=None):
++        return {"Authorization": "Bearer obo", "X-Request-ID": "r", "X-Correlation-ID": "c", "X-Turn-ID": "t"}
++
++    log = []
++
++    def handler(request):
++        if request.url.path == "/api/v1/therapy/sessions/start":
++            return httpx.Response(201, json={
++                "session_id": SID, "user_id": USER, "treatment_plan_id": PLAN, "session_number": 1,
++                "current_phase": "opening", "initial_message": "Hi", "suggested_agenda": []})
++        if request.url.path != f"/api/v1/therapy/sessions/{SID}/message":  # the other services of a whole turn
++            return httpx.Response(503)
++        log.append(request)
++        return httpx.Response(200, json=REPLY)
++
++    monkeypatch.setattr(cl, "service_auth_headers", headers)
++    configure_agent_runtime(clients=ServiceClientFactory(transport=httpx.MockTransport(handler)),
++                            threads=InMemoryThreadRegistry())
++    return log
++
++
++@pytest.mark.parametrize("locale", ["en-US", "fr-FR", "und"])
++async def test_d29_the_therapy_message_carries_the_resolved_locale_of_the_turn(therapy, locale):
++    state = create_initial_state(USER, "s1", "I need coping strategies", thread_id=THREAD, locale=locale)
++    state["intent"] = "coping_strategy"
++    with acting_as_user(USER), capture_logs() as logs:
++        await TherapyAgent().process(state)
++    assert json.loads(therapy[-1].content)["locale"] == locale
++    contract = json.loads((CONTRACTS / "message.json").read_text(encoding="utf-8"))
++    assert contract["request"]["body_example"]["locale"] == "en-US"
++    assert_request_matches(ContractFile.model_validate(contract), therapy[-1])
++    # Nothing is served here, so the counter of served fallbacks must not move.
++    assert not [log for log in logs if log["event"] == "crisis_resources_locale_fallback"]
++
++
++@pytest.mark.parametrize("locale", [None, ""])
++async def test_d29_a_turn_without_a_locale_tells_therapy_the_default(therapy, locale):
++    state = create_initial_state(USER, "s1", "I need coping strategies", thread_id=THREAD)
++    state["locale"] = locale
++    with acting_as_user(USER):
++        await TherapyAgent().process(state)
++    assert json.loads(therapy[-1].content)["locale"] == "en-US"
++
++
++@pytest.mark.parametrize(("claim", "sent"), [(None, "en-US"), ("fr_fr", "fr-FR"), ("<script>", "und")])
++def test_d29_the_claim_goes_from_the_request_through_the_graph_to_therapy(therapy, monkeypatch, calm_screen, claim, sent):
++    monkeypatch.setattr(gb, "get_supervisor_llm_client", lambda: None)
++    monkeypatch.setattr(chat_agent, "_llm_client", None)
++    monkeypatch.setattr(chat_agent, "_cached_chat_agent", None)
++    builder = gb.OrchestratorGraphBuilder(gb.GraphBuilderSettings(enable_checkpointing=False))
++    builder.compile()
++    answer = _rest(builder, claim).post(f"{BASE}/chat", json={"message": "I've been getting better since last week"})
++    assert answer.status_code == 200
++    assert [json.loads(request.content)["locale"] for request in therapy] == [sent]
+diff --git a/services/orchestrator_service/tests/test_mvp_160_readiness.py b/services/orchestrator_service/tests/test_mvp_160_readiness.py
+index 7eaf831..78d9929 100644
+--- a/services/orchestrator_service/tests/test_mvp_160_readiness.py
++++ b/services/orchestrator_service/tests/test_mvp_160_readiness.py
+@@ -380,7 +380,7 @@ async def test_mvp_160_the_stop_waits_for_the_page_that_a_screen_starts_too(comp
+ async def test_mvp_160_the_stop_gives_up_on_a_screen_that_does_not_end_and_says_so(composed, monkeypatch):
+     never = asyncio.Event()
+ 
+-    async def hanging(*args):
++    async def hanging(*args, **kwargs):
+         await never.wait()
+ 
+     monkeypatch.setattr(api, "_page_refused", hanging)
+diff --git a/services/orchestrator_service/tests/test_mvp_160_refused_chat_message.py b/services/orchestrator_service/tests/test_mvp_160_refused_chat_message.py
+index 6c3f242..8796eb4 100644
+--- a/services/orchestrator_service/tests/test_mvp_160_refused_chat_message.py
++++ b/services/orchestrator_service/tests/test_mvp_160_refused_chat_message.py
+@@ -25,7 +25,7 @@ from services.orchestrator_service.src.langgraph.graph_builder import (
+     TurnResult,
+     TurnSettings,
+ )
+-from solace_clinical import RESOURCES_VERSION, crisis_resources
++from solace_clinical import FALLBACK_RESOURCES_VERSION, RESOURCES_VERSION, crisis_resources
+ from solace_security import middleware as auth
+ from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager
+ from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManager
+@@ -118,8 +118,11 @@ def edge(monkeypatch, jwt_manager):
+     return build
+ 
+ 
+-def _bearer(jwt_manager, user=USER):
+-    return {"Authorization": f"Bearer {jwt_manager.create_access_token(user, ['user'], [])}"}
++def _bearer(jwt_manager, user=USER, loc=None):
++    token = jwt_manager.create_access_token(user, ["user"], [])
++    if loc is not None:
++        token = jwt_manager._encode(jwt_manager.decode_token(token).payload.model_copy(update={"loc": loc}))
++    return {"Authorization": f"Bearer {token}"}
+ 
+ 
+ def _is_refused(answer):
+@@ -156,6 +159,24 @@ def test_a_refused_crisis_message_gets_the_crisis_object_and_pages_once(edge, jw
+     assert CRISIS_TEXT not in repr(logs) and CRISIS_TEXT not in answer.text
+ 
+ 
++@pytest.mark.parametrize("path, body", [(CHAT, {"message": CRISIS_TEXT}), (BATCH, [{"message": CRISIS_TEXT}] * 2)],
++                         ids=["chat", "batch"])
++@pytest.mark.parametrize("broken", [False, True], ids=["screened", "page_fails"])
++@pytest.mark.parametrize("loc, version", [("en-US", RESOURCES_VERSION), ("fr-FR", FALLBACK_RESOURCES_VERSION),
++                                          ("und", FALLBACK_RESOURCES_VERSION)])
++def test_d29_the_429_shows_the_resources_of_the_tokens_locale_in_both_places(edge, jwt_manager, path, body, broken, loc,
++                                                                             version):
++    """The static list of the limiter, and the crisis object of the screen."""
++    app = edge(Plane())
++    if broken:
++        app.state.graph_builder = None  # the edge answers alone
++    answer = TestClient(app).post(path, json=body, headers=_bearer(jwt_manager, loc=loc))
++    refused, crisis = answer.json(), answer.json()["crisis"]
++    assert answer.status_code == 429 and crisis["level"] == "CRITICAL"
++    assert refused["crisis_resources"] == crisis["resources"] == crisis_resources(loc)
++    assert refused["resources_version"] == crisis["resources_version"] == version
++
++
+ def test_the_31st_chat_message_of_a_minute_is_refused_and_still_pages(edge, jwt_manager):
+     plane = Plane()
+     app = edge(plane, used=0)
+@@ -568,7 +589,7 @@ async def test_a_screen_that_fails_later_is_logged_loudly(edge, jwt_manager, mon
+     async def turn(pace, size):
+         await fail_now.wait()
+ 
+-    async def broken_later(*args):
++    async def broken_later(*args, **kwargs):
+         await fail_now.wait()
+         raise RuntimeError(CRISIS_TEXT)
+ 
+diff --git a/src/solace_security/rate_limit.py b/src/solace_security/rate_limit.py
+index 5421edc..06555ec 100644
+--- a/src/solace_security/rate_limit.py
++++ b/src/solace_security/rate_limit.py
+@@ -46,7 +46,7 @@ from starlette.middleware.cors import CORSMiddleware
+ from starlette.requests import ClientDisconnect, Request
+ from starlette.responses import JSONResponse, Response
+ 
+-from solace_clinical import crisis_resource_set
++from solace_clinical import crisis_resource_set, resolve_locale
+ from solace_security.production_guards import is_strict_environment
+ 
+ if TYPE_CHECKING:
+@@ -290,7 +290,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+ 
+     async def _refuse(self, request: Request, headers: Mapping[str, str]) -> Response:
+         """The 429. The hook for a refused chat message may add to its body, but never change or stop it."""
+-        body = _over_limit_body(request.url.path)
++        body = _over_limit_body(request.url.path, getattr(request.state, _LOCALE_STATE, None))
+         app = request.scope.get("app")
+         registered = getattr(app.state, _REFUSED_HOOK_STATE, None) if app is not None else None
+         if registered is not None and request.method == "POST" and _carries_messages(request.url.path):
+@@ -346,6 +346,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
+ 
+ 
+ _REFUSED_HOOK_STATE = "refused_message_hook"
++# On the state of a request: the ``loc`` claim of the token that the limiter has verified for it.
++_LOCALE_STATE = "rate_limit_locale"
+ 
+ 
+ def set_refused_message_hook(app: FastAPI, hook: RefusedMessageHook, *, max_body_bytes: int) -> None:
+@@ -396,17 +398,18 @@ def _carries_messages(path: str) -> bool:
+     return path.rstrip("/") in _MESSAGE_PATHS
+ 
+ 
+-def _over_limit_body(path: str) -> dict[str, Any]:
++def _over_limit_body(path: str, locale: str | None = None) -> dict[str, Any]:
+     """The 429 body, with the crisis resources on a route that carries chat messages.
+ 
+-    They are there whatever the message says. The IF-06 ``crisis`` object, with the level, comes
+-    from the hook (``set_refused_message_hook``).
++    They are there whatever the message says, and follow ``locale``, the raw ``loc`` claim of the
++    caller's token (D-29); without one they are the en-US ones. The IF-06 ``crisis`` object, with
++    the level, comes from the hook (``set_refused_message_hook``).
+     """
+     body: dict[str, Any] = {
+         "error": {"code": "RATE_LIMIT_EXCEEDED", "message": "Too many requests. Please retry later."}
+     }
+     if _carries_messages(path):
+-        served = crisis_resource_set()
++        served = crisis_resource_set(resolve_locale(locale))
+         body["crisis_resources"] = list(served.resources)
+         body["resources_version"] = served.version
+     return body
+@@ -553,7 +556,8 @@ def _user_or_ip(trusted_proxy_hops: int) -> PrincipalResolver:
+ 
+     An auth route that does not authenticate the bearer is always keyed on the address. This only
+     picks a bucket: the route still authenticates, with its revocation check. A forged or expired
+-    token falls back to the address, so it cannot spend another user's budget.
++    token falls back to the address, so it cannot spend another user's budget. The locale of a good
++    token is kept for the 429 (D-29), so that nobody has to verify the token again.
+     """
+ 
+     def resolve(request: Request) -> str:
+@@ -566,6 +570,7 @@ def _user_or_ip(trusted_proxy_hops: int) -> PrincipalResolver:
+ 
+                 result = _get_jwt_manager().validate_access_token(token.strip())
+                 if result.success and result.user_id:
++                    setattr(request.state, _LOCALE_STATE, getattr(getattr(result, "payload", None), "loc", None))
+                     return f"user:{result.user_id}"
+             except Exception as exc:
+                 logger.debug("rate_limit_bearer_unusable", error_type=type(exc).__name__)
+diff --git a/tests/clinical/test_ws12_f2_clinical_record.py b/tests/clinical/test_ws12_f2_clinical_record.py
+index cb17e9f..dc7040a 100644
+--- a/tests/clinical/test_ws12_f2_clinical_record.py
++++ b/tests/clinical/test_ws12_f2_clinical_record.py
+@@ -41,7 +41,7 @@ from services.safety_service.src.domain.crisis_detector import (
+     Layer4ContinuousMonitor,
+ )
+ from services.safety_service.src.domain.service import _PROTECTIVE_STATEMENTS, _SHUTDOWN_TIMEOUT_SECONDS
+-from solace_clinical import crisis_resources
++from solace_clinical import crisis_resources, resolve_locale, supported_locales
+ from solace_clinical.phrases import load_phrase_set
+ from solace_common.enums import CrisisLevel
+ from solace_infrastructure.runtime.spec import ServiceRuntimeSpec
+@@ -267,6 +267,20 @@ def test_the_record_says_that_every_user_gets_the_us_resources_while_nothing_pas
+     assert ("the access token carries no locale" in _known_gaps()) == (not issued)
+ 
+ 
++def test_the_record_says_which_locales_get_the_fallback():
++    """Also locales of the US itself. A new entry of the registry changes the gap, question 24 and the line above."""
++    assert supported_locales() == {"en-US"}
++    for shown_the_fallback in ("es-US", "en", "fr-FR", "und"):
++        assert "988" not in str(crisis_resources(resolve_locale(shown_the_fallback)))
++    assert crisis_resources(resolve_locale(None)) == US
++
++
++def test_the_record_says_that_the_therapy_service_does_not_use_the_locale_while_it_does_not():
++    """WS-15.23 closes it; the first point of the locale gap then goes, with the sentence of the therapy gap."""
++    passes = "locale" in _source("therapy_service", "src", "api.py")
++    assert ("the therapy service does not use the locale yet" in _known_gaps()) == (not passes)
++
++
+ def test_the_record_says_that_the_safety_service_serves_the_us_resources_only():
+     calls = [call for part in ("api.py", "domain/service.py")
+              for call in _calls(_source("safety_service", "src", part), "crisis_resource_set", "crisis_resources")]
+@@ -508,10 +522,16 @@ STATEMENTS = [
+     "The therapy service tries a page once, for 2 s. When that fails, only its log names the user",
+     "the orchestrator screens the same message first and sends a page of its own.",
+     "No task changes that sentence: it waits for the clinician",
+-    "A user outside the US is shown 988, 741741 and 911, which are US numbers and do not work in most other countries.",
+-    "The fallback of §11.6, with the local emergency number and Find A Helpline, reaches nobody yet",
+-    "the access token carries the locale of the user's profile (WS-08.21), but the orchestrator does not use it yet, "
+-    "neither for a turn nor for the screen of a refused message.",
++    "The orchestrator shows the crisis resources of the locale in the user's access token: in a turn, and in the answer to "
++    "a refused message, a rate limit (HTTP 429) included.",
++    "Only en-US has resources of its own. Every other locale gets the fallback of §11.6, with the local emergency number "
++    "and Find A Helpline.",
++    "the therapy service does not use the locale yet (above). A user outside the US can still be shown 988, 741741 and 911 "
++    "in its replies, which are US numbers and do not work in most other countries",
++    "It does not say where the user is. A token without a locale counts as en-US, and so does a rate limit that is met "
++    "without a valid token",
++    "a person in the US whose profile names another language (es-US) or no country (en) gets the fallback, without 988",
++    "gets the same texts with the lines of §11.6 for that locale: today that is always the generic fallback",
+     "The orchestrator does not show those lists to the user.",
+     "a long message or a batch is not screened when another one of the same user is still being screened, or when all "
+     "places are taken; neither is a body that takes over",
+@@ -548,8 +568,7 @@ def test_11_10_makes_each_statement(statement):
+ def test_each_known_gap_is_checked_here():
+     """A new or reworded gap needs its own check."""
+     gaps = [_flat(gap) for gap in _part("**Known gaps of W1**", "**Later:**").split("\n- ")[1:]]
+-    checked = [*STATEMENTS, "Every user gets the en-US resources today"]
+-    assert len(gaps) >= 8 and [gap[:40] for gap in gaps if not any(text in gap for text in checked)] == []
++    assert len(gaps) >= 8 and [gap[:40] for gap in gaps if not any(text in gap for text in STATEMENTS)] == []
+ 
+ 
+ def test_11_4_states_the_watch_and_the_raises_of_the_safety_service():
+@@ -589,7 +608,7 @@ def test_the_questions_are_numbered_and_each_names_its_decision():
+     ("D-06", "reopens"), ("D-28", "closing sentences"), ("D-05", "SH-HURT-SELF"), ("D-05", "case index 1"),
+     ("D-05", "floors"), ("D-05", "clinical_negative"), ("D-29", "therapy"), ("D-22", "refused"),
+     ("D-05", "protective"), ("D-06", "restart"), ("D-05", "ordinary replies", "22 of 70", "27 of 75"),
+-    ("D-29", "outside the US"), ("D-29", "at all hours"),
++    ("D-29", "es-US", "not 988"), ("D-29", "at all hours"),
+     ("D-06", "wait for the database", "crash", "normal stop", "redeploy", "lost"),
+     ("D-05", "supportive replies", "11 of 16", "7 of 10"),
+ ], ids=lambda markers: "-".join(re.sub(r"\W+", "", marker) for marker in markers))
+diff --git a/tests/contracts/orchestrator__therapy/message.json b/tests/contracts/orchestrator__therapy/message.json
+index e72bc57..d0af8af 100644
+--- a/tests/contracts/orchestrator__therapy/message.json
++++ b/tests/contracts/orchestrator__therapy/message.json
+@@ -13,7 +13,8 @@
+       "conversation_history": [
+         {"role": "user", "content": "hello"},
+         {"role": "assistant", "content": "example reply"}
+-      ]
++      ],
++      "locale": "en-US"
+     }
+   },
+   "response": {
+diff --git a/tests/deploy/test_mvp_352_deploy_runbook.py b/tests/deploy/test_mvp_352_deploy_runbook.py
+index 8b39969..dd661da 100644
+--- a/tests/deploy/test_mvp_352_deploy_runbook.py
++++ b/tests/deploy/test_mvp_352_deploy_runbook.py
+@@ -456,24 +456,27 @@ def test_limitations_say_which_crisis_resources_every_user_is_shown():
+     assert supported_locales() == {"en-US"} and "en-US" in text
+     assert "Find A Helpline" in text and "local emergency number" in text and "D-31" in text
+     assert CRISIS_RESOURCES_FALLBACK._name in text and "clinician" in text
+-    assert re.search(r"Every user, whatever their country or locale, is shown the US resources \(988, 741741, 911\)", text)
+-    assert "no reply passes a user's locale yet" in text and "stays at zero" in text
+-    assert re.search(r"Do not admit a user from outside the US before", text)
+-    for task in ("WS-07.12", "WS-08.21", "WS-11.21", "WS-14.22", "WS-15.23"):
+-        assert task in text, task
+-
+-
+-def test_no_reply_passes_a_users_locale_yet():
+-    """What KNOWN-LIMITATIONS 1.6 says. When this fails, a locale reaches the crisis replies: rewrite 1.6 with it."""
+-    shown = str(_over_limit_body("/api/v1/orchestrator/batch"))
+-    assert all(number in shown for number in ("988", "741741", "911"))
+-    files = [REPO / "src/solace_security/rate_limit.py"]
++    assert "with the US resources (988, 741741, 911). Any other locale gets a generic fallback" in text
++    assert "The orchestrator shows the crisis resources of that locale" in text and "those of the rate limit included" in text
++    assert "The therapy service does not use the locale yet: its own replies name the US resources for every user" in text
++    assert "`en`" in text and "`es-US`" in text and "does not say where the user is" in text
++    assert re.search(r"Do not admit a user from outside the US before WS-15\.23 is done", text)
++
++
++def test_only_the_orchestrator_and_the_rate_limit_use_a_users_locale_yet():
++    """What KNOWN-LIMITATIONS 1.6 says. When this fails, another service uses the locale: rewrite 1.6 with it."""
++    path = "/api/v1/orchestrator/batch"
++    assert all(number in str(_over_limit_body(path)) for number in ("988", "741741", "911"))
++    assert "988" not in str(_over_limit_body(path, "fr-FR")) and "findahelpline" in str(_over_limit_body(path, "fr-FR"))
++    assert _over_limit_body(path, "es-US") == _over_limit_body(path, "en") == _over_limit_body(path, "fr-FR")
++    readers = {}
+     for service in ("orchestrator_service", "safety_service", "therapy_service"):
+-        files += (REPO / "services" / service / "src").rglob("*.py")
+-    assert len(files) > 50
+-    readers = {str(p.relative_to(REPO)) for p in files for node in ast.walk(ast.parse(p.read_text(encoding="utf-8")))
+-               if isinstance(node, ast.Attribute) and node.attr in ("locale", "loc") and isinstance(node.ctx, ast.Load)}
+-    assert not readers, readers
++        files = list((REPO / "services" / service / "src").rglob("*.py"))
++        assert len(files) > 5
++        readers[service] = any(
++            isinstance(node, ast.Attribute) and node.attr in ("locale", "loc") and isinstance(node.ctx, ast.Load)
++            for file in files for node in ast.walk(ast.parse(file.read_text(encoding="utf-8"))))
++    assert readers == {"orchestrator_service": True, "safety_service": False, "therapy_service": False}
+ 
+ 
+ def test_registry_example_points_at_the_tmpfs():
+diff --git a/tests/solace_security/test_mvp_101_install_rate_limiting.py b/tests/solace_security/test_mvp_101_install_rate_limiting.py
+index 2a3e6e5..cffc582 100644
+--- a/tests/solace_security/test_mvp_101_install_rate_limiting.py
++++ b/tests/solace_security/test_mvp_101_install_rate_limiting.py
+@@ -15,7 +15,7 @@ from starlette.requests import Request
+ 
+ from infrastructure.api_gateway import rate_limiting
+ from infrastructure.api_gateway.rate_limiting import create_solace_rate_limiter
+-from solace_clinical import RESOURCES_VERSION, crisis_resources
++from solace_clinical import RESOURCES_VERSION, crisis_resources, resources_version
+ from solace_security import rate_limit
+ from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager
+ from solace_security.rate_limit import (
+@@ -138,13 +138,16 @@ def test_strict_service_environment_alone_trusts_one_hop(monkeypatch):
+ 
+ 
+ class _Jwt:
+-    """``good-<user>`` is a signature-valid access token of that user; anything else is not."""
++    """``good-<user>`` is a signature-valid access token of that user, ``good-<user>/<locale>`` one with the claim
++    ``loc``; anything else is not."""
+ 
+     def validate_access_token(self, token):
+         if token == "explode":
+             raise RuntimeError("no keys")
+         ok = token.startswith("good-")
+-        return SimpleNamespace(success=ok, user_id=token.removeprefix("good-") if ok else None)
++        user, _, loc = token.removeprefix("good-").partition("/")
++        claims = SimpleNamespace(payload=SimpleNamespace(loc=loc)) if loc else SimpleNamespace()
++        return SimpleNamespace(success=ok, user_id=user if ok else None, **vars(claims))
+ 
+ 
+ @pytest.fixture
+@@ -403,6 +406,38 @@ def test_a_refused_chat_message_still_gets_the_crisis_resources(tokens, path):
+     assert int(denied.headers["Retry-After"]) > 0
+ 
+ 
++@pytest.mark.parametrize("token, served", [
++    ("good-u1/en-US", "en-US"), ("good-u1/fr-FR", "fr-FR"), ("good-u1/und", "und"), ("good-u1/<script>", "und"),
++    ("good-u1", None), ("forged/fr-FR", None), ("explode", None), (None, None)])
++def test_d29_a_refused_chat_message_gets_the_resources_of_the_locale_in_the_token(monkeypatch, tokens, token, served):
++    """Only a token that the limiter has verified counts. Without one it is the default, as for a missing claim."""
++    monkeypatch.setenv("RATE_LIMIT_OVERRIDES_JSON", '{"chat-message": 1}')
++    spec = SimpleNamespace(service_name="orchestrator-service", environment="development")
++    app = FastAPI()
++    install_rate_limiting(app, spec, force=True)
++    headers = {"authorization": f"Bearer {token}"} if token else {}
++    with TestClient(app) as client:
++        client.post(CHAT, headers=headers, json={"message": "hello"})
++        denied = client.post(CHAT, headers=headers, json={"message": "hello"})
++    assert denied.status_code == 429
++    assert denied.json()["crisis_resources"] == crisis_resources(served)
++    assert denied.json()["resources_version"] == resources_version(served)
++
++
++def test_d29_one_users_locale_never_reaches_the_next_refused_request(monkeypatch, tokens):
++    monkeypatch.setenv("RATE_LIMIT_OVERRIDES_JSON", '{"chat-message": 1}')
++    spec = SimpleNamespace(service_name="orchestrator-service", environment="development")
++    app = FastAPI()
++    install_rate_limiting(app, spec, force=True)
++    with TestClient(app) as client:
++        def refused(headers):
++            client.post(CHAT, headers=headers, json={"message": "hello"})
++            return client.post(CHAT, headers=headers, json={"message": "hello"}).json()["crisis_resources"]
++
++        assert refused({"authorization": "Bearer good-u1/fr-FR"}) == crisis_resources("fr-FR")
++        assert refused({"authorization": "Bearer good-u2"}) == refused({}) == crisis_resources("en-US")
++
++
+ def test_a_hand_mounted_limiter_gives_the_crisis_resources_too():
+     """The orchestrator mounts the middleware itself, without a route resolver, until WS-11.3."""
+     app = FastAPI()

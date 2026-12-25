@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-11.10-report.md b/docs/mvp/exec-state/reports/WS-11.10-report.md
 new file mode 100644
-index 0000000..a3844ac
+index 0000000..fa7b2d1
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-11.10-report.md
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,158 @@
 +# WS-11.10: diagnosis provider contract and session lifecycle (signals only)
 +
 +Covers MVP-170 and MVP-022 (diagnosis). Trees `WS-11.10:base` (`4185b153`) and `WS-11.10:head` in `snapshots.log`. No git writes. Held patch, built on the local WS-11.9.
@@ -92,7 +92,7 @@ index 0000000..a3844ac
 +## Not verified
 +
 +- No full stack, no HTTP between two processes, no Postgres registry from this agent (the in-memory one and broken ones), no LLM in the provider.
-+- Sockets are counted in one process. With several workers, the last socket of one worker ends the session although another one has the thread open; the next message starts a new session. The provider does not
++- Sockets are counted in one process, and so is what is known to be calm (see fix round 2). With several workers, the last socket of one worker ends the session although another one has the thread open; the next message starts a new session. The provider does not
 +  put the known symptoms that we send into that session: it uses them to recognise names only, and reasons from the new messages.
 +- While the registry is down, every diagnosis turn starts a session of its own: the checkpoint does not hold the id.
 +
@@ -104,7 +104,8 @@ index 0000000..a3844ac
 +
 +- When the last socket of a thread closes, a timer of 60 s starts (`api.RECONNECT_SECONDS`), and the handler returns at once. The end comes only if no socket is open then. Each drop starts the wait again.
 +- For an absent user, a session is ended only when this process knows that its last message was assessed calm. `diagnosis_agent._calm_after` holds the session id and the number of assessments, and the number must match the binding. So a session stays, until the
-+  user is back or the provider's TTL (24 h), when its last answer was in phase `crisis` or HIGH and above; when it failed, timed out or could not be read; while a message is assessed; after a restart of this service; and when another process assessed since.
++  user is back or the provider's TTL (24 h), when its last answer was in phase `crisis` or HIGH and above; when it failed, timed out or could not be read; while a message is assessed; after a restart of this service; and when another process has had a message
++  assessed since (corrected in fix round 2: not while that process still assesses it, or when that failed).
 +- The same class at the other end: closure and the turn limit do not end a session either when the answer names HIGH or above with a phase that is not `crisis`.
 +
 +**CRITICAL-2, a milder entry replaced a known symptom.** `_restated` merges by name as the provider's `restate()`: the known entry stays, with the higher severity and with the details that it lacked.
@@ -120,7 +121,8 @@ index 0000000..a3844ac
 +**Tests of this task that changed:** the merge test now keeps the known spelling of the name ("low mood", SEVERE). The socket tests set the grace to 0 or use the virtual clock, and those of the handler's own wait now say that no socket waits.
 +`conftest.py` resets `_calm_after`.
 +
-+REGRESSION
++**Regression:** `services/orchestrator_service/tests` in 4 parts: 7952 passed, 12 failed at a load of 12 to 20 (wall-clock cases of `test_mvp_072`, `test_mvp_160`, `test_mvp_297` and `test_mvp_018`); those 12 run again alone: 12 passed.
++`tests/integration` 431 passed. `tests/contracts`, `tests/alignment` and import roots: 162 passed, 6 xfailed (the manifest). Conformance `-k orchestrator`: 2 passed. Lint gate: passed.
 +
 +**Rulings (proposed)**
 +
@@ -132,6 +134,34 @@ index 0000000..a3844ac
 +
 +- A user who goes on over REST within the 60 s after the last socket closed still loses the session when the timer runs out, if no message is being assessed at that moment. Only sockets count, as before (ruling 6).
 +- The bound of `_calm_after` is 10,000 sessions; the oldest ones are then left to the TTL.
++
++## Fix round 2
++
++Trees `WS-11.10:fix1-head` (before) and `WS-11.10:fix2-head` in `snapshots.log`.
++
++**SPEC-1 (minor), the calm mark is local to one process: true, recorded as a known limit, and its condition is now a test.**
++
++- Reproduced with a probe on a copy, one process that plays two workers: worker A had a calm answer, then worker B got a 500 with HIGH, or still waited for its answer. In both cases A sent `/session/end` when it should not. The probe is not in the suite: it
++  fails until more than one process is supported.
++- No registry mark, the option that the finding gives for a pilot with one orchestrator process. That is settled: W2-readiness, WS-10.1 ("one worker and one replica", `handoffs.md:120`), and the image and the compose files start one.
++- New: `test_mvp_170_one_orchestrator_process_is_deployed`. It fails when the Dockerfile or a compose file gives the orchestrator `--workers`, `WEB_CONCURRENCY`, `UVICORN_WORKERS`, `scale`, `replicas` or a deploy mode, and it says what must come first. W2-readiness asks
++  for such a pin ("Work no task owns"); this is the part for the orchestrator.
++- The docstring of `end_provider_sessions`, the comment at `_calm_after` and one sentence of fix round 1 claimed too much; they now name the limit.
++
++**RED:** there is none on the current code, because its behaviour does not change. The new test was shown to fail on a `cp -r` copy (removed) with five mutations, one at a time: `--workers` in the Dockerfile and in the production command, `replicas`, `scale`, `WEB_CONCURRENCY`.
++
++**GREEN:** the new file, 125 passed. **Regression:** `services/orchestrator_service/tests` in 4 parts: 7959 passed, 6 failed (time limits in `test_mvp_160_refused_chat_message.py` and `test_mvp_297_rest_chat_contract.py`). Run again alone at a load of 15 to 18, the 6 passed;
++one other time limit of `test_mvp_297` (`a_turn_that_fails_late...`, 3.1 s for 2.5 s) passed in the first run, then failed in this one and in 4 single runs (2.7 to 3.5 s).
++It is **not green in the last run here**, but it fails in the same way on the base without this task (`git archive HEAD`: 3.7 s and 2.5 s, at the same load of 18), so it is the machine; repeat it on a quiet one. `tests/integration`: 431 passed. `tests/contracts` and
++`tests/alignment`: 148 passed, 6 xfailed (the manifest). Conformance `-k orchestrator`: 2 passed. Lint gate: 4 passed.
++
++**Ruling (proposed)**
++
++11. The calm mark stays in the process as long as one orchestrator process runs - a mark in the registry costs a database write (up to 1 s) before each assessment, also in a crisis, and `diagnosis_turns` counts successful assessments only (accepted ruling) - cost if wrong: with
++    a second worker, a session whose crisis watch has just begun can be ended; the orchestrator's own screen and crisis watch are not affected.
++
++**Hand-off, owner of `handoffs.md:120` (more than one worker or replica):** before the pin goes, count the open sockets over all processes, and store a mark for the thread before each `/assess`, cleared by a calm answer, that `end_provider_sessions` reads.
++Not covered by the pin: `docker compose up --scale`, a value set in the host's own environment files, and a deploy that is not compose.
 diff --git a/services/orchestrator_service/src/agents/assessment_agent.py b/services/orchestrator_service/src/agents/assessment_agent.py
 index af80f78..210039c 100644
 --- a/services/orchestrator_service/src/agents/assessment_agent.py
@@ -294,10 +324,10 @@ index af80f78..210039c 100644
 +        **update,
      }
 diff --git a/services/orchestrator_service/src/agents/diagnosis_agent.py b/services/orchestrator_service/src/agents/diagnosis_agent.py
-index 8012fa1..3d17b69 100644
+index 8012fa1..a81e27b 100644
 --- a/services/orchestrator_service/src/agents/diagnosis_agent.py
 +++ b/services/orchestrator_service/src/agents/diagnosis_agent.py
-@@ -1,48 +1,70 @@
+@@ -1,48 +1,72 @@
  """
  Solace-AI Orchestrator Service - Diagnosis Agent.
 -Coordinates with the Diagnosis Service for symptom assessment and differential diagnosis.
@@ -343,6 +373,8 @@ index 8012fa1..3d17b69 100644
 +
 +# The sessions whose last message was assessed without a crisis, with their number of assessments, oldest first. Only
 +# these are ended for an absent user: the provider's crisis watch lives in the session, and the binding has no phase.
++# This works in one orchestrator process only: a message that another one still assesses, or that failed there, does not
++# change the binding. Before a second worker or replica runs, the registry must hold a mark from before each assessment.
 +_calm_after: dict[UUID, int] = {}
 +
 +
@@ -384,7 +416,7 @@ index 8012fa1..3d17b69 100644
  
  
  from solace_common.enums import SeverityLevel  # noqa: E402
-@@ -59,6 +81,11 @@ class DiagnosisAgentSettings(BaseSettings):
+@@ -59,6 +83,11 @@ class DiagnosisAgentSettings(BaseSettings):
      enable_reasoning_chain: bool = Field(default=True)
      fallback_on_service_error: bool = Field(default=True)
      min_confidence_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
@@ -396,7 +428,7 @@ index 8012fa1..3d17b69 100644
      model_config = SettingsConfigDict(
          env_prefix="ORCHESTRATOR_DIAGNOSIS_AGENT_",
          env_file=".env",
-@@ -82,7 +109,7 @@ class SymptomDTO:
+@@ -82,7 +111,7 @@ class SymptomDTO:
  
      @classmethod
      def from_dict(cls, data: dict[str, Any]) -> SymptomDTO:
@@ -405,7 +437,7 @@ index 8012fa1..3d17b69 100644
  
      def to_dict(self) -> dict[str, Any]:
          return {"symptom_id": self.symptom_id, "name": self.name, "description": self.description, "symptom_type": self.symptom_type.value, "severity": self.severity.value, "confidence": self.confidence, "onset": self.onset, "duration": self.duration, "frequency": self.frequency, "triggers": self.triggers}
-@@ -127,41 +154,82 @@ class DifferentialDTO:
+@@ -127,41 +156,82 @@ class DifferentialDTO:
          return {"primary": self.primary.to_dict() if self.primary else None, "alternatives": [h.to_dict() for h in self.alternatives], "ruled_out": self.ruled_out, "missing_info": self.missing_info}
  
  
@@ -501,7 +533,7 @@ index 8012fa1..3d17b69 100644
              "/api/v1/diagnosis/assess",
              {
                  "user_id": user_id,
-@@ -174,8 +242,15 @@ class DiagnosisServiceClient:
+@@ -174,8 +244,15 @@ class DiagnosisServiceClient:
              user_id=user_id,
              idempotency_key=idempotency_key,
          )
@@ -519,7 +551,7 @@ index 8012fa1..3d17b69 100644
  
      async def extract_symptoms(
          self,
-@@ -193,15 +268,181 @@ class DiagnosisServiceClient:
+@@ -193,15 +270,182 @@ class DiagnosisServiceClient:
          return [SymptomDTO.from_dict(s) for s in response.json().get("symptoms", [])]
  
  
@@ -545,8 +577,9 @@ index 8012fa1..3d17b69 100644
 +    """
 +    End the diagnosis session of a thread that its user has left. Never raises, and takes ``END_SECONDS`` at most.
 +
-+    A session stays, until its user comes back or the provider drops it, unless this process knows that its last message
-+    was calm. The therapy session goes on too: the active treatment stays with the thread.
++    A session stays, until its user comes back or the provider drops it, unless this process knows that the last message
++    that it sent there was calm, and no other process has had one assessed since (see ``_calm_after`` for what that
++    misses). The therapy session goes on too: the active treatment stays with the thread.
 +    """
 +    state = OrchestratorState(thread_id=thread_id, user_id=user_id)
 +    try:
@@ -703,7 +736,7 @@ index 8012fa1..3d17b69 100644
          self._assessment_count = 0
  
      async def process(self, state: OrchestratorState) -> dict[str, Any]:
-@@ -216,89 +457,47 @@ class DiagnosisAgent:
+@@ -216,89 +460,47 @@ class DiagnosisAgent:
              State updates dictionary
          """
          self._assessment_count += 1
@@ -1174,10 +1207,10 @@ index a909b6f..a686c22 100644
      async def many_hops(*args, **kwargs):
 diff --git a/services/orchestrator_service/tests/test_mvp_170_diagnosis_lifecycle.py b/services/orchestrator_service/tests/test_mvp_170_diagnosis_lifecycle.py
 new file mode 100644
-index 0000000..6307c31
+index 0000000..1cdb821
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_170_diagnosis_lifecycle.py
-@@ -0,0 +1,1055 @@
+@@ -0,0 +1,1078 @@
 +"""MVP-170 / MVP-022 (diagnosis): a real diagnosis session per thread, the provider's schema, signals only (D-30).
 +
 +Synthetic data only.
@@ -1194,6 +1227,7 @@ index 0000000..6307c31
 +import httpx
 +import pytest
 +import structlog
++import yaml
 +from fastapi import FastAPI
 +from fastapi.testclient import TestClient
 +from jsonschema import Draft202012Validator
@@ -1232,7 +1266,8 @@ index 0000000..6307c31
 +DSID2 = "3e4f5a6b-0000-4000-8000-000000000007"
 +START, ASSESS, END = (f"/api/v1/diagnosis/{path}" for path in ("session/start", "assess", "session/end"))
 +SEED_USER = "00000000-0000-4000-a000-000000000001"
-+CONTRACTS = pathlib.Path(__file__).resolve().parents[3] / "tests/contracts/orchestrator__diagnosis"
++REPO = pathlib.Path(__file__).resolve().parents[3]
++CONTRACTS = REPO / "tests/contracts/orchestrator__diagnosis"
 +LOW_MOOD = {"symptom_id": "2b3c4d5e-0000-4000-8000-000000000008", "name": "low mood", "description": "d",
 +            "symptom_type": "emotional", "severity": "MILD", "confidence": "0.7"}
 +INSOMNIA = {**LOW_MOOD, "symptom_id": "2b3c4d5e-0000-4000-8000-000000000009", "name": "insomnia", "symptom_type": "somatic"}
@@ -1661,6 +1696,27 @@ index 0000000..6307c31
 +        await end_provider_sessions(thread, USER)
 +    assert not diagnosis_agent._calm_after
 +    assert [r.url.path for r in diagnosis.log].count(END) == 2  # the oldest one is left to the provider
++
++
++class _ComposeLoader(yaml.SafeLoader):
++    """Reads ``!reset`` and ``!override`` as the value that they are put on."""
++
++
++_ComposeLoader.add_multi_constructor("!", lambda loader, _tag, node: getattr(
++    loader, f"construct_{node.id}")(node, **({} if node.id == "scalar" else {"deep": True})))
++
++
++def test_mvp_170_one_orchestrator_process_is_deployed():
++    # What is known to be calm, and the open sockets, are kept in the process. With a second one, a session whose message
++    # is still assessed there, or failed there, would be ended. Put a mark in the registry before you change this test.
++    files = {name: yaml.load((REPO / name).read_text(encoding="utf-8"), Loader=_ComposeLoader)["services"]["orchestrator-service"]  # noqa: S506 (a SafeLoader)
++             for name in ("docker-compose.yml", "docker-compose.prod.yml", "docker-compose.test.yml")}
++    for service in files.values():
++        assert "scale" not in service and not {"replicas", "mode"} & set(service.get("deploy") or {})
++        assert not [name for name in ("--workers", "WEB_CONCURRENCY", "UVICORN_WORKERS") if name in str(service)]
++    image = (REPO / "services/orchestrator_service/Dockerfile").read_text(encoding="utf-8")
++    assert '"uvicorn"' in image and '"uvicorn"' in json.dumps(files["docker-compose.prod.yml"]["command"])
++    assert not [name for name in ("--workers", "WEB_CONCURRENCY", "UVICORN_WORKERS") if name in image]
 +
 +
 +async def test_mvp_170_nobody_ends_the_session_of_another_user(diagnosis, reg):

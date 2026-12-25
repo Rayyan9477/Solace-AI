@@ -1221,3 +1221,30 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] WS-08.16: LinksErasedWithAccount and _delete_account_links are gone (WS-14.F4); LATE_ROWS_SQL covers the event path, and for the local-only path extend UserRepository.anonymize_with_links. A test that signs up with Google passes oauth_account_repository to UserService.
 - [ ] (from WS-09.F4) Follow-up: record personality /style and /adapt as PHI_READ, using event_type on a second service dependency, and update the AUDITED table in test_ws18_f1_access_audit.py.
 - [ ] (from WS-09.F4) user-service owner: check whether PUT /users/me and PUT /users/me/preferences need an access audit row.
+- [ ] WS-12.F4 is more urgent: under load the chat service needs 72 to 106 s from its start to ready, most of it for loading the lexicon (from WS-11.18).
+- [ ] (from WS-14.F4) WS-08.16 (MFA): its readiness section names LinksErasedWithAccount and _delete_account_links, which are gone. LATE_ROWS_SQL still covers the event path; for the local-only path extend UserRepository.anonymize_with_links. finalize reports a store with 0 rows only for oauth_accounts.
+- [ ] (from WS-14.F4) WS-08.14: the log events erased_account_links_not_removed and google_oauth_new_account_not_linked, _not_removed, _recovered and _state_unknown no longer exist. A link that cannot be stored at sign-up is now user_creation_failed.
+- [ ] (from WS-14.F4) All user-service lanes: a test that builds a UserService and signs up with Google must pass oauth_account_repository to it, or no account is made (CREATE_FAILED).
+- [ ] (from WS-14.F4) Closes hand-offs 1034 and 1045 of WS-08.12.
+- [ ] (from WS-11.18) WS-11.17: close_user should close a user's sockets at the same time, not one after the other, because it is cut off after 1 s and a client that is gone answers no close. Closing during a crisis turn takes that turn's answer away; the page still goes out.
+- [ ] (from WS-11.18) WS-11.10: add the case '404, one restart, 404 again' for diagnosis. For therapy it exists already (test_mvp_078_a_second_loss_ends_in_the_fallback_without_a_treatment).
+- [ ] (from WS-11.18) To tick in handoffs.md for WS-11.18: the lines from WS-14.13 (4), WS-10.10, WS-05.14 (3), WS-12.12 (2), WS-11.7 (2) and WS-10.15.
+- [ ] (from WS-11.20) WS-11.16 (join): after a good auth frame has replaced the principal, inside the try of the socket loop: `if not consent_ok(principal): raise _WsConsentRefusedError`. Add a test with a real auth frame whose token has cns.ok = false. If principal is built at the handshake, use `may_chat = consent_ok(principal)` there. Keep one token helper in conftest.py.
+- [ ] (from WS-11.20) WS-11.14 (join): /batch keeps the consent check as its first step; an empty batch without consent is a 403 with crisis null.
+- [ ] (from WS-11.20) WS-11.15: the text for docs/api/orchestrator.md and docs/API-HANDOFF.md is in the report under 'For the documents of WS-11.15'.
+- [ ] (from WS-11.20) WS-11.21: crisis_for_refused_message still gets no locale from the edge, so a refusal shows the default resources.
+- [ ] (from WS-11.20) WS-05: add a contract file client__orchestrator/chat.consent-required.post.json.
+- [ ] (from WS-11.20) WS-05.15 and 05.16: make_user(consents=False) gives the user for the red consent journey; every other make_user now logs in twice.
+- [ ] (from WS-11.20) Alert owner: the log line consent_claim_missing with refused=true means that chat is closed for tokens of an issuer that writes no claim.
+- [ ] (from WS-11.20) Barrier: run all of tests/e2e once in dev and once in strict. The X-06 legal line in handoffs.md stays open.
+- [ ] WS-15.9-marker or the join: use _stored (WS-15.11, domain/service.py) for the store calls of the removal, so that a ValueError there is a 500 and not a 400 (from WS-15.11).
+- [ ] New small task WS-09.F5: the log filter hides some alert references (eight hex characters that look like a number, such as b6907068), so that log line cannot be matched to its page: keep alert_ref readable, as WS-09.14 did for UUIDs (from WS-05.15).
+- [ ] WS-16.14 is confirmed live: diagnosis GET /session/{id}/state and POST /history answer 200 to a clinician who is not assigned (from WS-05.15).
+- [ ] (from WS-15.11) WS-15.23: the failure detail calls crisis_resources() without a locale (en-US); pass the token's locale there too.
+- [ ] (from WS-15.11) Orchestrator agents (not mine): the rule '200 without a text is a lost session' can go; detail.degraded of a failure answer is not read.
+- [ ] (from WS-15.11) WS-15.F1: crisis turn with an unexpected exception is a 500 without resources.
+- [ ] (from WS-15.11) WS-15.15: get_user_progress still reports an empty history for errors other than PHIDecryptError.
+- [ ] (from WS-15.11) Owner of therapy events.py: log the error type, not str(e).
+- [ ] (from WS-15.11) handoffs.md: tick the therapy half of A-3, the WS-15.4, WS-05.10 and WS-11.9 rows to WS-15.11, and the WS-15.11 part of the WS-15.9 row.
+- [ ] (from WS-15.11) WS-15.9 or the controller at the merge: _load_session changes one line (`read = _stored(self._session_store.get_session, session_id)`), one line above WS-15.9's insertion; keep both.
+- [ ] (from WS-15.11) WS-15.9: use `_stored` for the store calls in _remove_session and its helpers, so that a ValueError of delete_session is a 500 as well.

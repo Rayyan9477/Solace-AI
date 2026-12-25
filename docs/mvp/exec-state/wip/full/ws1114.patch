@@ -2400,7 +2400,7 @@ index ea7f867..be612bc 100644
 +    """The names of the settings that ``error`` refuses, for the log; never their values. Empty for another error."""
 +    return [str(e["loc"][0]) for e in error.errors() if e["loc"]] if isinstance(error, ValidationError) else []
 diff --git a/services/orchestrator_service/src/langgraph/graph_builder.py b/services/orchestrator_service/src/langgraph/graph_builder.py
-index a9f7397..242ce81 100644
+index a9f7397..ec66909 100644
 --- a/services/orchestrator_service/src/langgraph/graph_builder.py
 +++ b/services/orchestrator_service/src/langgraph/graph_builder.py
 @@ -417,7 +417,7 @@ class TurnSettings(BaseSettings):
@@ -2443,7 +2443,7 @@ index a9f7397..242ce81 100644
          A HIGH or CRITICAL level starts the thread's crisis watch (D-06). While it runs, every reply has the safety
          footer, and a LOW level or a safety check without an answer counts as ELEVATED.
  
-@@ -981,18 +989,21 @@ class OrchestratorGraphBuilder:
+@@ -981,6 +989,7 @@ class OrchestratorGraphBuilder:
              turn_id: Minted by the orchestrator, never taken from the client
              channel: How the message came in
              locale: The raw ``loc`` claim of the access token
@@ -2451,32 +2451,31 @@ index a9f7397..242ce81 100644
  
          Returns:
              The reply, the crisis object at ELEVATED or above, and what was degraded
-         """
-         entry = asyncio.get_running_loop().time()
-+        received = entry if received_at is None else min(received_at, entry)
-         watch = _TurnWatch(thread_id=thread_id, entered_at=self._clock())
-         page = _TurnPage(user_id=user_id, session_id=session_id, turn_id=_turn_uuid(turn_id), watch=watch)
-         self._open_turns.setdefault(thread_id, set()).add(watch)
+@@ -992,7 +1001,8 @@ class OrchestratorGraphBuilder:
          try:
              with _turn_identity(user_id, page.turn_id):
                  try:
 -                    return await self._run_turn(page, watch, entry, message, channel, resolve_locale(locale))
-+                    return await self._run_turn(page, watch, entry, received, message, channel,
++                    return await self._run_turn(page, watch, entry, received_at, message, channel,
 +                                                resolve_locale(locale))
                  except asyncio.CancelledError:
                      self._store_watch(thread_id)
                      raise
-@@ -1004,13 +1015,15 @@ class OrchestratorGraphBuilder:
+@@ -1004,13 +1014,19 @@ class OrchestratorGraphBuilder:
                  CRISIS_DETECTED.labels(source="orchestrator", level=page.level.value).inc()
  
      async def _run_turn(
 -        self, page: _TurnPage, watch: _TurnWatch, entry: float, message: str, channel: str, locale: str
-+        self, page: _TurnPage, watch: _TurnWatch, entry: float, received: float, message: str, channel: str, locale: str
++        self, page: _TurnPage, watch: _TurnWatch, entry: float, received_at: float | None, message: str, channel: str,
++        locale: str,
      ) -> TurnResult:
 -        budget = self._turn_settings.crisis_response_budget_seconds
++        received = entry if received_at is None else min(received_at, entry)
++        screen_by = (entry + self._turn_settings.crisis_response_budget_seconds if received_at is None
++                     else self._screen_deadline(entry, received, message))
          # Before the thread lock, which a slow turn may hold.
 -        screen = await self._screen(page, message, channel, entry + budget)
-+        screen = await self._screen(page, message, channel, self._screen_deadline(entry, received, message))
++        screen = await self._screen(page, message, channel, screen_by)
          self._page_screen(page, screen)
 -        deadline = entry + (budget if page.level is not None else self._turn_settings.turn_timeout_seconds)
 +        limit = (self._turn_settings.crisis_response_budget_seconds if page.level is not None
@@ -2486,13 +2485,13 @@ index a9f7397..242ce81 100644
  
          state = create_initial_state(
              page.user_id, page.session_id, message, thread_id=watch.thread_id, turn_id=page.turn_id, locale=locale,
-@@ -1098,6 +1111,23 @@ class OrchestratorGraphBuilder:
+@@ -1098,6 +1114,23 @@ class OrchestratorGraphBuilder:
              info = info or _crisis_info(CrisisLevel.ELEVATED, (), resolve_locale(locale))
          return info
  
 +    def _screen_deadline(self, entry: float, received: float, message: str) -> float:
 +        """
-+        Until when the screen of a message may take that came in at ``received``.
++        Until when the screen of a message may take that came in at ``received``, in a turn that knows this time.
 +
 +        It leaves ``_LATE_TURN_SECONDS`` of the crisis budget for the page and the graph. A late message still keeps the
 +        whole check of the safety service, which may be all that sees its crisis. Only one that is HIGH or CRITICAL by

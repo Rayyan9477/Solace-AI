@@ -17696,7 +17696,7 @@ index 130e54b..210039c 100644
 +        **update,
      }
 diff --git a/services/orchestrator_service/src/agents/diagnosis_agent.py b/services/orchestrator_service/src/agents/diagnosis_agent.py
-index 2d0b41a..3d17b69 100644
+index 2d0b41a..a81e27b 100644
 --- a/services/orchestrator_service/src/agents/diagnosis_agent.py
 +++ b/services/orchestrator_service/src/agents/diagnosis_agent.py
 @@ -1,9 +1,11 @@
@@ -17713,7 +17713,7 @@ index 2d0b41a..3d17b69 100644
  from datetime import datetime, timezone
  from decimal import Decimal
  from enum import Enum
-@@ -13,37 +15,56 @@ import httpx
+@@ -13,37 +15,58 @@ import httpx
  import structlog
  from pydantic import AliasChoices, Field
  from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -17744,6 +17744,8 @@ index 2d0b41a..3d17b69 100644
 +
 +# The sessions whose last message was assessed without a crisis, with their number of assessments, oldest first. Only
 +# these are ended for an absent user: the provider's crisis watch lives in the session, and the binding has no phase.
++# This works in one orchestrator process only: a message that another one still assesses, or that failed there, does not
++# change the binding. Before a second worker or replica runs, the registry must hold a mark from before each assessment.
 +_calm_after: dict[UUID, int] = {}
 +
 +
@@ -17785,7 +17787,7 @@ index 2d0b41a..3d17b69 100644
  
  
  from solace_common.enums import SeverityLevel  # noqa: E402
-@@ -56,12 +77,15 @@ class DiagnosisAgentSettings(BaseSettings):
+@@ -56,12 +79,15 @@ class DiagnosisAgentSettings(BaseSettings):
          default="http://localhost:8004",
          validation_alias=AliasChoices("SERVICE_DIAGNOSIS_SERVICE_URL", "service_url"),
      )
@@ -17803,7 +17805,7 @@ index 2d0b41a..3d17b69 100644
      model_config = SettingsConfigDict(
          env_prefix="ORCHESTRATOR_DIAGNOSIS_AGENT_",
          env_file=".env",
-@@ -85,7 +109,7 @@ class SymptomDTO:
+@@ -85,7 +111,7 @@ class SymptomDTO:
  
      @classmethod
      def from_dict(cls, data: dict[str, Any]) -> SymptomDTO:
@@ -17812,7 +17814,7 @@ index 2d0b41a..3d17b69 100644
  
      def to_dict(self) -> dict[str, Any]:
          return {"symptom_id": self.symptom_id, "name": self.name, "description": self.description, "symptom_type": self.symptom_type.value, "severity": self.severity.value, "confidence": self.confidence, "onset": self.onset, "duration": self.duration, "frequency": self.frequency, "triggers": self.triggers}
-@@ -130,75 +154,103 @@ class DifferentialDTO:
+@@ -130,75 +156,103 @@ class DifferentialDTO:
          return {"primary": self.primary.to_dict() if self.primary else None, "alternatives": [h.to_dict() for h in self.alternatives], "ruled_out": self.ruled_out, "missing_info": self.missing_info}
  
  
@@ -17965,7 +17967,7 @@ index 2d0b41a..3d17b69 100644
  
      async def extract_symptoms(
          self,
-@@ -207,28 +259,190 @@ class DiagnosisServiceClient:
+@@ -207,28 +261,191 @@ class DiagnosisServiceClient:
          user_id: str | None = None,
      ) -> list[SymptomDTO]:
          """Extract symptoms from message without full assessment, on behalf of ``user_id`` when given."""
@@ -18011,8 +18013,9 @@ index 2d0b41a..3d17b69 100644
 +    """
 +    End the diagnosis session of a thread that its user has left. Never raises, and takes ``END_SECONDS`` at most.
 +
-+    A session stays, until its user comes back or the provider drops it, unless this process knows that its last message
-+    was calm. The therapy session goes on too: the active treatment stays with the thread.
++    A session stays, until its user comes back or the provider drops it, unless this process knows that the last message
++    that it sent there was calm, and no other process has had one assessed since (see ``_calm_after`` for what that
++    misses). The therapy session goes on too: the active treatment stays with the thread.
 +    """
 +    state = OrchestratorState(thread_id=thread_id, user_id=user_id)
 +    try:
@@ -18169,7 +18172,7 @@ index 2d0b41a..3d17b69 100644
          self._assessment_count = 0
  
      async def process(self, state: OrchestratorState) -> dict[str, Any]:
-@@ -243,85 +457,47 @@ class DiagnosisAgent:
+@@ -243,85 +460,47 @@ class DiagnosisAgent:
              State updates dictionary
          """
          self._assessment_count += 1
@@ -18285,7 +18288,7 @@ index 2d0b41a..3d17b69 100644
  
      def _build_fallback_response(self, message: str) -> dict[str, Any]:
          """Build fallback response when Diagnosis Service is unavailable."""
-@@ -373,6 +549,9 @@ async def diagnosis_agent_node(state: OrchestratorState) -> dict[str, Any]:
+@@ -373,6 +552,9 @@ async def diagnosis_agent_node(state: OrchestratorState) -> dict[str, Any]:
      """
      LangGraph node function for diagnosis agent processing.
  
@@ -18295,7 +18298,7 @@ index 2d0b41a..3d17b69 100644
      Args:
          state: Current orchestrator state
  
-@@ -380,6 +559,12 @@ async def diagnosis_agent_node(state: OrchestratorState) -> dict[str, Any]:
+@@ -380,6 +562,12 @@ async def diagnosis_agent_node(state: OrchestratorState) -> dict[str, Any]:
          State updates dictionary
      """
      global _cached_diagnosis_agent
@@ -23881,10 +23884,10 @@ index 0000000..c151739
 +    assert set(done) == {"event", "log_level"}
 diff --git a/services/orchestrator_service/tests/test_mvp_170_diagnosis_lifecycle.py b/services/orchestrator_service/tests/test_mvp_170_diagnosis_lifecycle.py
 new file mode 100644
-index 0000000..6307c31
+index 0000000..1cdb821
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_170_diagnosis_lifecycle.py
-@@ -0,0 +1,1055 @@
+@@ -0,0 +1,1078 @@
 +"""MVP-170 / MVP-022 (diagnosis): a real diagnosis session per thread, the provider's schema, signals only (D-30).
 +
 +Synthetic data only.
@@ -23901,6 +23904,7 @@ index 0000000..6307c31
 +import httpx
 +import pytest
 +import structlog
++import yaml
 +from fastapi import FastAPI
 +from fastapi.testclient import TestClient
 +from jsonschema import Draft202012Validator
@@ -23939,7 +23943,8 @@ index 0000000..6307c31
 +DSID2 = "3e4f5a6b-0000-4000-8000-000000000007"
 +START, ASSESS, END = (f"/api/v1/diagnosis/{path}" for path in ("session/start", "assess", "session/end"))
 +SEED_USER = "00000000-0000-4000-a000-000000000001"
-+CONTRACTS = pathlib.Path(__file__).resolve().parents[3] / "tests/contracts/orchestrator__diagnosis"
++REPO = pathlib.Path(__file__).resolve().parents[3]
++CONTRACTS = REPO / "tests/contracts/orchestrator__diagnosis"
 +LOW_MOOD = {"symptom_id": "2b3c4d5e-0000-4000-8000-000000000008", "name": "low mood", "description": "d",
 +            "symptom_type": "emotional", "severity": "MILD", "confidence": "0.7"}
 +INSOMNIA = {**LOW_MOOD, "symptom_id": "2b3c4d5e-0000-4000-8000-000000000009", "name": "insomnia", "symptom_type": "somatic"}
@@ -24368,6 +24373,27 @@ index 0000000..6307c31
 +        await end_provider_sessions(thread, USER)
 +    assert not diagnosis_agent._calm_after
 +    assert [r.url.path for r in diagnosis.log].count(END) == 2  # the oldest one is left to the provider
++
++
++class _ComposeLoader(yaml.SafeLoader):
++    """Reads ``!reset`` and ``!override`` as the value that they are put on."""
++
++
++_ComposeLoader.add_multi_constructor("!", lambda loader, _tag, node: getattr(
++    loader, f"construct_{node.id}")(node, **({} if node.id == "scalar" else {"deep": True})))
++
++
++def test_mvp_170_one_orchestrator_process_is_deployed():
++    # What is known to be calm, and the open sockets, are kept in the process. With a second one, a session whose message
++    # is still assessed there, or failed there, would be ended. Put a mark in the registry before you change this test.
++    files = {name: yaml.load((REPO / name).read_text(encoding="utf-8"), Loader=_ComposeLoader)["services"]["orchestrator-service"]  # noqa: S506 (a SafeLoader)
++             for name in ("docker-compose.yml", "docker-compose.prod.yml", "docker-compose.test.yml")}
++    for service in files.values():
++        assert "scale" not in service and not {"replicas", "mode"} & set(service.get("deploy") or {})
++        assert not [name for name in ("--workers", "WEB_CONCURRENCY", "UVICORN_WORKERS") if name in str(service)]
++    image = (REPO / "services/orchestrator_service/Dockerfile").read_text(encoding="utf-8")
++    assert '"uvicorn"' in image and '"uvicorn"' in json.dumps(files["docker-compose.prod.yml"]["command"])
++    assert not [name for name in ("--workers", "WEB_CONCURRENCY", "UVICORN_WORKERS") if name in image]
 +
 +
 +async def test_mvp_170_nobody_ends_the_session_of_another_user(diagnosis, reg):

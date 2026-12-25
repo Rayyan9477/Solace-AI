@@ -29766,10 +29766,26 @@ index 3cf18d9..a0474b8 100644
          stored_row = pool._rows[record.escalation_id]
          assert stored_row["notifications_sent"] == ["EMAIL", "SMS"]
 diff --git a/services/therapy_service/src/api.py b/services/therapy_service/src/api.py
-index 280e526..16ccc4d 100644
+index 280e526..863dd7e 100644
 --- a/services/therapy_service/src/api.py
 +++ b/services/therapy_service/src/api.py
-@@ -17,7 +17,10 @@ from .schemas import (
+@@ -6,18 +6,25 @@ from __future__ import annotations
+ from typing import Any
+ from uuid import UUID, uuid4
+ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
++from pydantic import ValidationError
+ import structlog
+ 
++from solace_clinical import crisis_resources, level_rank
++
++from .domain.models import SessionEndResult, SessionStartResult, TherapyMessageResult
+ from .domain.service import TherapyOrchestrator
+ from .schemas import (
+-    SessionPhase, TherapyModality, TechniqueDTO, HomeworkDTO,
++    RiskLevel, SessionPhase, TherapyModality, TechniqueDTO, HomeworkDTO,
+     SessionStartRequest, SessionStartResponse,
+     MessageRequest, TherapyResponse,
+     SessionEndRequest, SessionSummaryDTO,
      SessionStateDTO, TreatmentPlanDTO,
  )
  
@@ -29780,7 +29796,7 @@ index 280e526..16ccc4d 100644
  from solace_security.middleware import (
      AuthenticatedUser,
      AuthenticatedService,
-@@ -27,6 +30,7 @@ from solace_security.middleware import (
+@@ -27,11 +34,40 @@ from solace_security.middleware import (
      require_roles,
      require_permissions,
  )
@@ -29788,7 +29804,40 @@ index 280e526..16ccc4d 100644
  
  
  logger = structlog.get_logger(__name__)
-@@ -53,6 +57,13 @@ def _turn_id(request: Request) -> UUID:
+ router = APIRouter(tags=["therapy"])
+ 
++# The status and the text of each domain failure that the caller can act on (IF-11). Any other code is a 500.
++_FAILURES: dict[str, tuple[int, str]] = {
++    "SESSION_NOT_FOUND": (status.HTTP_404_NOT_FOUND, "Session not found"),
++    "USER_ID_MISMATCH": (status.HTTP_403_FORBIDDEN, "Session belongs to another user"),
++    "TREATMENT_PLAN_NOT_FOUND": (status.HTTP_409_CONFLICT, "Treatment plan not found"),
++}
++_OTHER_FAILURE = (status.HTTP_500_INTERNAL_SERVER_ERROR, "The therapy service could not complete the request")
++
++
++def _raise_for_failure(result: SessionStartResult | TherapyMessageResult | SessionEndResult) -> None:
++    """Raise the HTTP error of a result that did not succeed; its ``error`` text never leaves the service.
++
++    A failed turn at ELEVATED or above still names the risk and the crisis resources in ``detail``, and every
++    failed turn says what it did without, such as a page that was not published.
++    """
++    if result.success:
++        return
++    code = result.error_code or "INTERNAL_ERROR"
++    status_code, text = _FAILURES.get(code, _OTHER_FAILURE)
++    detail: dict[str, Any] = {"code": code, "message": text}
++    if isinstance(result, TherapyMessageResult) and level_rank(result.risk_level) >= level_rank(RiskLevel.ELEVATED):
++        detail.update(risk_level=result.risk_level.value, risk_categories=result.risk_categories,
++                      resources=crisis_resources())
++    if isinstance(result, TherapyMessageResult) and result.degraded:
++        detail["degraded"] = result.degraded
++    logger.warning("therapy_request_failed", error_code=code, status_code=status_code)
++    raise HTTPException(status_code=status_code, detail=detail)
++
+ 
+ def get_therapy_orchestrator(request: Request) -> TherapyOrchestrator:
+     """Dependency to get therapy orchestrator from app state."""
+@@ -53,6 +89,13 @@ def _turn_id(request: Request) -> UUID:
      return uuid4()
  
  
@@ -29802,7 +29851,38 @@ index 280e526..16ccc4d 100644
  @router.post("/sessions/start", response_model=SessionStartResponse, status_code=status.HTTP_201_CREATED)
  async def start_session(
      request: SessionStartRequest,
-@@ -151,6 +162,7 @@ async def process_message(
+@@ -83,6 +126,7 @@ async def start_session(
+             treatment_plan_id=request.treatment_plan_id,
+             context=request.context,
+         )
++        _raise_for_failure(result)
+ 
+         logger.info(
+             "session_started",
+@@ -100,11 +144,19 @@ async def start_session(
+             suggested_agenda=result.suggested_agenda,
+         )
+ 
++    except HTTPException:
++        raise
++    except ValidationError as e:  # a ValueError, but raised by the service's own models: a server fault
++        logger.error("session_start_error", error_type=type(e).__name__, user_id=str(request.user_id))
++        raise HTTPException(
++            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
++            detail="Failed to start therapy session"
++        )
+     except ValueError as e:
+-        logger.warning("session_start_failed", error=str(e), user_id=str(request.user_id))
+-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
++        logger.warning("session_start_failed", error_type=type(e).__name__, user_id=str(request.user_id))
++        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid request")
+     except Exception as e:
+-        logger.error("session_start_error", error=str(e), user_id=str(request.user_id))
++        logger.error("session_start_error", error_type=type(e).__name__, user_id=str(request.user_id))
+         raise HTTPException(
+             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+             detail="Failed to start therapy session"
+@@ -151,6 +203,7 @@ async def process_message(
              message=request.message,
              conversation_history=request.conversation_history,
              turn_id=_turn_id(http_request),
@@ -29810,8 +29890,173 @@ index 280e526..16ccc4d 100644
          )
  
          if result.safety_alerts:
+@@ -159,6 +212,7 @@ async def process_message(
+                 session_id=str(session_id),
+                 alerts=result.safety_alerts
+             )
++        _raise_for_failure(result)
+ 
+         logger.info(
+             "message_processed",
+@@ -183,11 +237,19 @@ async def process_message(
+             degraded=result.degraded,
+         )
+ 
++    except HTTPException:
++        raise
++    except ValidationError as e:  # a ValueError, but raised by the service's own models: a server fault
++        logger.error("message_processing_error", error_type=type(e).__name__, session_id=str(session_id))
++        raise HTTPException(
++            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
++            detail="Failed to process therapy message"
++        )
+     except ValueError as e:
+-        logger.warning("message_processing_failed", error=str(e), session_id=str(session_id))
+-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
++        logger.warning("message_processing_failed", error_type=type(e).__name__, session_id=str(session_id))
++        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid request")
+     except Exception as e:
+-        logger.error("message_processing_error", error=str(e), session_id=str(session_id))
++        logger.error("message_processing_error", error_type=type(e).__name__, session_id=str(session_id))
+         raise HTTPException(
+             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+             detail="Failed to process therapy message"
+@@ -232,29 +294,37 @@ async def end_session(
+             user_id=request.user_id,
+             generate_summary=request.generate_summary,
+         )
+-
+-        if not result.summary:
+-            raise HTTPException(
+-                status_code=status.HTTP_404_NOT_FOUND,
+-                detail="Session not found or already ended"
+-            )
++        _raise_for_failure(result)
++        # Without a summary the session has ended all the same: the caller learns which one, and for how long.
++        summary = result.summary or SessionSummaryDTO(
++            session_id=session_id,
++            user_id=request.user_id,
++            session_number=result.session_number,
++            duration_minutes=result.duration_minutes,
++        )
+ 
+         logger.info(
+             "session_ended",
+             session_id=str(session_id),
+             duration_minutes=result.duration_minutes,
+-            techniques_count=len(result.summary.techniques_used)
++            techniques_count=len(summary.techniques_used)
+         )
+ 
+-        return result.summary
++        return summary
+ 
+     except HTTPException:
+         raise
++    except ValidationError as e:  # a ValueError, but raised by the service's own models: a server fault
++        logger.error("session_end_error", error_type=type(e).__name__, session_id=str(session_id))
++        raise HTTPException(
++            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
++            detail="Failed to end therapy session"
++        )
+     except ValueError as e:
+-        logger.warning("session_end_failed", error=str(e), session_id=str(session_id))
+-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
++        logger.warning("session_end_failed", error_type=type(e).__name__, session_id=str(session_id))
++        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid request")
+     except Exception as e:
+-        logger.error("session_end_error", error=str(e), session_id=str(session_id))
++        logger.error("session_end_error", error_type=type(e).__name__, session_id=str(session_id))
+         raise HTTPException(
+             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+             detail="Failed to end therapy session"
+@@ -296,7 +366,7 @@ async def get_session_state(
+     except HTTPException:
+         raise
+     except Exception as e:
+-        logger.error("session_state_error", error=str(e), session_id=str(session_id))
++        logger.error("session_state_error", error_type=type(e).__name__, session_id=str(session_id))
+         raise HTTPException(
+             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+             detail="Failed to retrieve session state"
+@@ -338,7 +408,7 @@ async def get_treatment_plan(
+     except HTTPException:
+         raise
+     except Exception as e:
+-        logger.error("treatment_plan_error", error=str(e), session_id=str(session_id))
++        logger.error("treatment_plan_error", error_type=type(e).__name__, session_id=str(session_id))
+         raise HTTPException(
+             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+             detail="Failed to retrieve treatment plan"
+@@ -384,7 +454,7 @@ async def assign_homework(
+     except HTTPException:
+         raise
+     except Exception as e:
+-        logger.error("homework_assignment_error", error=str(e), session_id=str(session_id))
++        logger.error("homework_assignment_error", error_type=type(e).__name__, session_id=str(session_id))
+         raise HTTPException(
+             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+             detail="Failed to assign homework"
+@@ -409,7 +479,7 @@ async def list_techniques(
+         return techniques
+ 
+     except Exception as e:
+-        logger.error("techniques_list_error", error=str(e))
++        logger.error("techniques_list_error", error_type=type(e).__name__)
+         raise HTTPException(
+             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+             detail="Failed to retrieve techniques"
+@@ -451,7 +521,7 @@ async def delete_session(
+     except HTTPException:
+         raise
+     except Exception as e:
+-        logger.error("session_deletion_error", error=str(e), session_id=str(session_id))
++        logger.error("session_deletion_error", error_type=type(e).__name__, session_id=str(session_id))
+         raise HTTPException(
+             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+             detail="Failed to delete session"
+@@ -484,14 +554,16 @@ async def erase_user_data(
+     try:
+         report = await orchestrator.erase_user_data(user_id=user_id)
+     except RuntimeError as e:
+-        logger.error("user_data_erasure_unconfigured", user_id=str(user_id), error=str(e))
++        logger.error("user_data_erasure_unconfigured", user_id=str(user_id), error_type=type(e).__name__)
+         raise HTTPException(
+             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+             detail="Data erasure is not available",
+         )
+     except Exception as e:  # ErasureIncomplete and any other failure
+         # A partial erasure must NEVER be reported as a successful erasure.
+-        logger.error("user_data_erasure_incomplete", user_id=str(user_id), error=str(e))
++        report = getattr(e, "report", None)  # ErasureIncomplete: the names of the stores that failed
++        logger.error("user_data_erasure_incomplete", user_id=str(user_id), error_type=type(e).__name__,
++                     failed_stores=sorted(getattr(report, "failed", {})))
+         raise HTTPException(
+             status_code=status.HTTP_409_CONFLICT,
+             detail="User data erasure incomplete; some stores failed",
+@@ -549,7 +621,7 @@ async def get_user_progress(
+         return progress
+ 
+     except Exception as e:
+-        logger.error("user_progress_error", error=str(e), user_id=str(user_id))
++        logger.error("user_progress_error", error_type=type(e).__name__, user_id=str(user_id))
+         raise HTTPException(
+             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+             detail="Failed to retrieve user progress"
+diff --git a/services/therapy_service/src/domain/models.py b/services/therapy_service/src/domain/models.py
+index 8b164b7..e2532de 100644
+--- a/services/therapy_service/src/domain/models.py
++++ b/services/therapy_service/src/domain/models.py
+@@ -100,6 +100,7 @@ class SessionEndResult:
+     """Result from session end."""
+     summary: SessionSummaryDTO | None = None
+     duration_minutes: int = 0
++    session_number: int = 0
+     recommendations: list[str] = field(default_factory=list)
+     success: bool = True
+     error: str | None = None
 diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
-index 6caeb2d..d94681a 100644
+index 6caeb2d..f80bc7c 100644
 --- a/services/therapy_service/src/domain/service.py
 +++ b/services/therapy_service/src/domain/service.py
 @@ -5,23 +5,28 @@ Evidence-based hybrid (rules+LLM) therapy with CBT/DBT/ACT/MI/Mindfulness modali
@@ -29882,7 +30127,28 @@ index 6caeb2d..d94681a 100644
  # The running bounded calls, also those that were given up and still clean up: a task needs a strong reference.
  _bounded_calls: set[asyncio.Task[Any]] = set()
  
-@@ -111,7 +130,7 @@ def screen_therapy_message(message: str) -> ScreenResult:
+@@ -92,6 +111,20 @@ async def _within(call: Coroutine[Any, Any, Any], timeout: float) -> Any:
+         task.cancel()  # does nothing to a call that has ended
+ 
+ 
++class StoreValueError(Exception):
++    """A store or repository call raised a ``ValueError``. Not one itself: this is a 500, never the client's fault."""
++
++
++async def _stored(call: Callable[..., Awaitable[Any]], *args: Any) -> Any:
++    """Await a store or repository call. Its ``ValueError`` (a stored value that no longer parses, or an argument
++    that the driver refuses) becomes a ``StoreValueError``, without the text: that can quote the value."""
++    try:
++        return await call(*args)
++    except ValueError as e:
++        logger.error("store_value_error", error_type=type(e).__name__)
++        raise StoreValueError(type(e).__name__) from None
++
++
+ def screen_therapy_message(message: str) -> ScreenResult:
+     """Screen a message against the shared crisis lexicon (IF-07); therapy adds no terms of its own.
+ 
+@@ -111,7 +144,7 @@ def screen_therapy_message(message: str) -> ScreenResult:
          )
  
  
@@ -29891,7 +30157,7 @@ index 6caeb2d..d94681a 100644
      """The session's risk; a value that is not a known level counts as HIGH, never as safe."""
      try:
          return RiskLevel(level)
-@@ -119,6 +138,14 @@ def _known_risk(level: Any) -> RiskLevel:
+@@ -119,6 +152,14 @@ def _known_risk(level: Any) -> RiskLevel:
          return RiskLevel.HIGH
  
  
@@ -29906,7 +30172,7 @@ index 6caeb2d..d94681a 100644
  def _stated_diagnosis(context: dict[str, Any]) -> str:
      """The diagnosis the caller stated; therapy never invents one (D-30)."""
      diagnosis = context.get("diagnosis")
-@@ -127,6 +154,28 @@ def _stated_diagnosis(context: dict[str, Any]) -> str:
+@@ -127,6 +168,28 @@ def _stated_diagnosis(context: dict[str, Any]) -> str:
      return UNSPECIFIED_DIAGNOSIS
  
  
@@ -29935,7 +30201,7 @@ index 6caeb2d..d94681a 100644
  class TherapyOrchestratorSettings(BaseSettings):
      """Therapy orchestrator configuration."""
      max_processing_time_ms: int = Field(default=7000)
-@@ -176,7 +225,15 @@ class TherapyOrchestrator(ServiceBase):
+@@ -176,7 +239,15 @@ class TherapyOrchestrator(ServiceBase):
          self._user_data_erasure = user_data_erasure
          self._session_store = session_store  # REV-16 durable Redis store (optional)
          self._crisis_publisher = crisis_publisher  # the event plane's publish: pages a clinician
@@ -29952,7 +30218,7 @@ index 6caeb2d..d94681a 100644
          self._initialized = False
          self._stats = {
              "sessions_started": 0,
-@@ -220,6 +277,11 @@ class TherapyOrchestrator(ServiceBase):
+@@ -220,6 +291,11 @@ class TherapyOrchestrator(ServiceBase):
              runs once at request entry, so replacing the cached object here is
              safe for in-flight mutations. The cached safety fields are merged into
              the adopted copy: they may hold an escalation that could not be stored.
@@ -29964,14 +30230,15 @@ index 6caeb2d..d94681a 100644
  
          ``timeout`` bounds the store read in seconds; a read that fails or takes too
          long raises and leaves the cache as it was.
-@@ -227,8 +289,21 @@ class TherapyOrchestrator(ServiceBase):
+@@ -227,8 +303,21 @@ class TherapyOrchestrator(ServiceBase):
          session = self._session_manager.get_session(session_id)
          if self._session_store is None:
              return session
+-        read = self._session_store.get_session(session_id)
 +        if self._removal_started(session_id):
 +            return None
 +        began = datetime.now(timezone.utc)
-         read = self._session_store.get_session(session_id)
++        read = _stored(self._session_store.get_session, session_id)
          durable = await (read if timeout is None else _within(read, timeout))
 +        if durable is not None and self._is_removed(durable):
 +            overtaken = self._removal_started(session_id) or self._erased_since(durable.user_id, began)
@@ -29986,7 +30253,7 @@ index 6caeb2d..d94681a 100644
          if session is None:
              session = durable
              if session is not None:
-@@ -238,17 +313,25 @@ class TherapyOrchestrator(ServiceBase):
+@@ -238,17 +327,25 @@ class TherapyOrchestrator(ServiceBase):
              return session
          # Cache HIT: reconcile against the durable copy so we never act on a
          # stale session another worker has advanced.
@@ -30017,7 +30284,7 @@ index 6caeb2d..d94681a 100644
  
          On the NORMAL (best-effort) path no store failure fails the turn: it is
          logged, and the in-memory working copy is authoritative for the current
-@@ -258,20 +341,23 @@ class TherapyOrchestrator(ServiceBase):
+@@ -258,20 +355,23 @@ class TherapyOrchestrator(ServiceBase):
          ``CRISIS_SESSION_STORE_TIMEOUT_SECONDS`` and every failure is raised: ``_handle_crisis``
          is the one place that turns it into ``session_persist_failed``.
  
@@ -30045,7 +30312,7 @@ index 6caeb2d..d94681a 100644
              session.version = min(session.version, version)
              if crisis or not isinstance(e, Exception):
                  raise
-@@ -279,14 +365,151 @@ class TherapyOrchestrator(ServiceBase):
+@@ -279,14 +379,151 @@ class TherapyOrchestrator(ServiceBase):
              return False
          return True
  
@@ -30173,7 +30440,7 @@ index 6caeb2d..d94681a 100644
 +        if plan is not None or self._unit_of_work is None:
 +            return plan
 +        began = datetime.now(timezone.utc)
-+        read = self._unit_of_work.treatment_plans.get(plan_id)
++        read = _stored(self._unit_of_work.treatment_plans.get, plan_id)
 +        entity = await (read if timeout is None else _within(read, timeout))
 +        if entity is None or entity.user_id != user_id:
 +            return None
@@ -30198,7 +30465,7 @@ index 6caeb2d..d94681a 100644
              if self._treatment_planner:
                  plan = self._treatment_planner.create_plan(
                      user_id=user_id,
-@@ -297,9 +520,15 @@ class TherapyOrchestrator(ServiceBase):
+@@ -297,9 +534,15 @@ class TherapyOrchestrator(ServiceBase):
                      initial_goals=context.get("initial_goals"),
                  )
                  treatment_plan = self._treatment_plan_to_dto(plan, treatment_plan_id)
@@ -30210,12 +30477,12 @@ index 6caeb2d..d94681a 100644
 +            # Stored before the session starts: the record of the session has a foreign key to it, so a
 +            # plan that cannot be stored fails the start and not, much later, the end.
 +            if self._unit_of_work:
-+                await self._unit_of_work.treatment_plans.save(entity)
++                await _stored(self._unit_of_work.treatment_plans.save, entity)
 +            self._cache_plan(treatment_plan)
          session_id, session = self._session_manager.create_session(user_id=user_id, treatment_plan_id=treatment_plan_id, context=context)
          initial_message = ResponseGenerator.generate_initial_message(session.session_number, treatment_plan)
          suggested_agenda = ResponseGenerator.generate_suggested_agenda(treatment_plan, session.session_number)
-@@ -346,7 +575,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -346,7 +589,7 @@ class TherapyOrchestrator(ServiceBase):
              message: User message
              conversation_history: Conversation context
              turn_id: Correlation id of the turn's crisis event; a new one when missing
@@ -30224,7 +30491,7 @@ index 6caeb2d..d94681a 100644
              locale: Locale of the user's access token (D-29); None means en-US
  
          Returns:
-@@ -368,6 +597,9 @@ class TherapyOrchestrator(ServiceBase):
+@@ -368,6 +611,9 @@ class TherapyOrchestrator(ServiceBase):
          screen = screen_therapy_message(message)
          risk_categories = sorted(screen.categories)
          is_crisis = screen.level in (RiskLevel.HIGH, RiskLevel.CRITICAL)
@@ -30234,7 +30501,7 @@ index 6caeb2d..d94681a 100644
          # The page goes out before the session checks: none of them may lose it.
          degraded = await self._publish_crisis(user_id, session_id, screen, turn_id or uuid4())
  
-@@ -394,7 +626,14 @@ class TherapyOrchestrator(ServiceBase):
+@@ -394,7 +640,14 @@ class TherapyOrchestrator(ServiceBase):
              if session is None:
                  # The session may well exist. The crisis reply needs nothing from it.
                  return await self._handle_crisis(session_id, None, screen, degraded, resolved_locale, start_time)
@@ -30249,7 +30516,7 @@ index 6caeb2d..d94681a 100644
              return failure(f"Session {session_id} not found", "SESSION_NOT_FOUND")
  
          if session.user_id != user_id:
-@@ -402,38 +641,65 @@ class TherapyOrchestrator(ServiceBase):
+@@ -402,38 +655,65 @@ class TherapyOrchestrator(ServiceBase):
  
          self._session_manager.update_state(session_id, {"messages": {"role": "user", "content": message}})
  
@@ -30327,7 +30594,7 @@ index 6caeb2d..d94681a 100644
          )
  
          technique = technique_result.get("technique")
-@@ -442,7 +708,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -442,7 +722,8 @@ class TherapyOrchestrator(ServiceBase):
              message=message,
              technique=technique,
              treatment_plan=treatment_plan,
@@ -30337,7 +30604,7 @@ index 6caeb2d..d94681a 100644
              locale=resolved_locale,
              time_left=time_left,
          )
-@@ -470,12 +737,12 @@ class TherapyOrchestrator(ServiceBase):
+@@ -470,12 +751,12 @@ class TherapyOrchestrator(ServiceBase):
          engagement = self._session_manager.calculate_engagement_score(session)
          self._session_manager.update_state(session_id, {"engagement_score": engagement})
  
@@ -30352,7 +30619,7 @@ index 6caeb2d..d94681a 100644
          if not stored and SESSION_PERSIST_FAILED not in degraded:
              degraded.append(SESSION_PERSIST_FAILED)
  
-@@ -525,9 +792,13 @@ class TherapyOrchestrator(ServiceBase):
+@@ -525,9 +806,13 @@ class TherapyOrchestrator(ServiceBase):
              await self._event_bus.publish(event)
  
          # Persist session to repository before deleting from memory
@@ -30367,7 +30634,7 @@ index 6caeb2d..d94681a 100644
                  entity = TherapySessionEntity(
                      session_id=session_id,
                      user_id=user_id,
-@@ -536,9 +807,20 @@ class TherapyOrchestrator(ServiceBase):
+@@ -536,9 +821,20 @@ class TherapyOrchestrator(ServiceBase):
                      current_phase=SessionPhase.POST_SESSION,
                      started_at=session.started_at,
                      ended_at=datetime.now(timezone.utc),
@@ -30382,14 +30649,15 @@ index 6caeb2d..d94681a 100644
 +                    summary=summary.summary_text if summary else "",
 +                    next_session_focus=summary.next_session_focus if summary else "",
                  )
-                 await self._unit_of_work.sessions.save(entity)
+-                await self._unit_of_work.sessions.save(entity)
++                await _stored(self._unit_of_work.sessions.save, entity)
 +                # A turn may raise the risk during the write, and again while the store deletes the session.
 +                correct_record = partial(self._correct_record, entity, session)
 +                await correct_record()
                  logger.info("session_persisted", session_id=str(session_id))
              except Exception as e:
                  # M1-gate R2 (P1, sibling of REV-36): do NOT swallow a clinical-record
-@@ -546,50 +828,52 @@ class TherapyOrchestrator(ServiceBase):
+@@ -546,50 +842,53 @@ class TherapyOrchestrator(ServiceBase):
                  # deleting the in-memory session while the therapy record never
                  # persisted silently loses clinical data. Fail loud so the caller/API
                  # surfaces it (500) and can retry; keep the in-memory session.
@@ -30404,16 +30672,16 @@ index 6caeb2d..d94681a 100644
 -            await self._session_store.delete_session(session_id)
 +        await self._remove_session(session_id, correct_record)
          logger.info("session_end_completed", session_id=str(session_id), duration_minutes=duration_minutes)
-         return SessionEndResult(summary=summary, duration_minutes=duration_minutes, recommendations=recommendations)
- 
--    def _apply_screen(self, session: Any, screen: ScreenResult) -> None:
--        """Record the screen on the session: the risk only goes up, and the flags are category codes."""
+-        return SessionEndResult(summary=summary, duration_minutes=duration_minutes, recommendations=recommendations)
++        return SessionEndResult(summary=summary, duration_minutes=duration_minutes, recommendations=recommendations,
++                                session_number=session.session_number)
++
 +    async def _store_missing_plan(self, session: Any) -> None:
 +        """Store the cached plan of ``session`` when its row is gone; the session's record needs that row."""
 +        plan = self._cached_plan(session.treatment_plan_id, session.user_id)
-+        if plan is not None and await self._unit_of_work.treatment_plans.get(plan.plan_id) is None:
++        if plan is not None and await _stored(self._unit_of_work.treatment_plans.get, plan.plan_id) is None:
 +            if not self._is_removed(session):  # else the row is gone because the user was erased
-+                await self._unit_of_work.treatment_plans.save(_entity_from_dto(plan))
++                await _stored(self._unit_of_work.treatment_plans.save, _entity_from_dto(plan))
 +
 +    async def _correct_record(self, entity: TherapySessionEntity, session: Any) -> None:
 +        """Save the record again until it has the risk and flags of the live session.
@@ -30423,12 +30691,11 @@ index 6caeb2d..d94681a 100644
 +        look, so nothing gets lost in between."""
 +        while (not self._erased_since(session.user_id, session.started_at)
 +               and self._raise_recorded_risk(entity, session)):
-+            await self._unit_of_work.sessions.save(entity)
++            await _stored(self._unit_of_work.sessions.save, entity)
 +
 +    def _raise_recorded_risk(self, entity: TherapySessionEntity, session: Any) -> bool:
 +        """Take the live session's risk and flags into its record; True when the record did not have them yet."""
-         from ..infrastructure.redis_session_repository import max_risk
--        session.current_risk = max_risk(_known_risk(session.current_risk), screen.level)
++        from ..infrastructure.redis_session_repository import max_risk
 +        live = self._session_manager.get_session(session.session_id) or session
 +        risk = max_risk(entity.current_risk, live.current_risk)
 +        new_flags = [f for f in live.safety_flags if f in CATEGORIES and f not in entity.safety_flags]
@@ -30436,11 +30703,14 @@ index 6caeb2d..d94681a 100644
 +            return False
 +        entity.current_risk, entity.safety_flags = risk, entity.safety_flags + new_flags
 +        return True
-+
+ 
+-    def _apply_screen(self, session: Any, screen: ScreenResult) -> None:
+-        """Record the screen on the session: the risk only goes up, and the flags are category codes."""
 +    def _apply_screen(self, session: Any, screen: ScreenResult) -> bool:
 +        """Record the screen on the session: the risk only goes up, and the flags are category codes.
 +        True when the risk went up or a flag is new."""
-+        from ..infrastructure.redis_session_repository import max_risk
+         from ..infrastructure.redis_session_repository import max_risk
+-        session.current_risk = max_risk(_known_risk(session.current_risk), screen.level)
 +        before = session.current_risk, len(session.safety_flags)
 +        session.current_risk = max_risk(session.current_risk, screen.level)
          for category in sorted(screen.categories):
@@ -30476,7 +30746,7 @@ index 6caeb2d..d94681a 100644
  
      async def _publish_crisis(
          self, user_id: UUID, session_id: UUID, screen: ScreenResult, turn_id: UUID
-@@ -620,11 +904,12 @@ class TherapyOrchestrator(ServiceBase):
+@@ -620,11 +919,12 @@ class TherapyOrchestrator(ServiceBase):
  
      async def _handle_crisis(
          self, session_id: UUID, session: Any, screen: ScreenResult, degraded: list[str], locale: str,
@@ -30491,7 +30761,7 @@ index 6caeb2d..d94681a 100644
          """
          alerts = sorted(screen.categories)
          self._stats["crisis_interventions"] += 1
-@@ -636,7 +921,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -636,7 +936,7 @@ class TherapyOrchestrator(ServiceBase):
              # concurrent write can never clobber it. A failure must not cost the user the reply:
              # the crisis event is the durable record, and the next turn stores the session again.
              try:
@@ -30500,7 +30770,7 @@ index 6caeb2d..d94681a 100644
              except Exception as e:
                  logger.critical("session_persist_failed", session_id=str(session_id), error_type=type(e).__name__)
                  degraded.append(SESSION_PERSIST_FAILED)
-@@ -653,7 +938,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -653,7 +953,7 @@ class TherapyOrchestrator(ServiceBase):
          """True when the session stands at ELEVATED or above. Reads the cached session as well: another request
          may have replaced it, with a higher risk, while this turn waited."""
          cached = self._session_manager.get_session(session.session_id) or session
@@ -30509,7 +30779,7 @@ index 6caeb2d..d94681a 100644
  
      async def _generate_response(
          self,
-@@ -662,6 +947,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -662,6 +962,7 @@ class TherapyOrchestrator(ServiceBase):
          technique: TechniqueDTO | None,
          treatment_plan: TreatmentPlanDTO,
          conversation_history: list[dict[str, str]],
@@ -30517,7 +30787,7 @@ index 6caeb2d..d94681a 100644
          locale: str,
          time_left: Callable[[], float],
      ) -> tuple[str, str | None, bool]:
-@@ -669,7 +955,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -669,7 +970,8 @@ class TherapyOrchestrator(ServiceBase):
          Generate therapeutic response using LLM with fallback to templates.
  
          Returns the reply and None, or a fallback and the degraded reason; then whether the reply is the
@@ -30527,7 +30797,7 @@ index 6caeb2d..d94681a 100644
          or above is that check-in with the resources of ``locale``, never a phase template (MVP-098).
          """
          error_type = None
-@@ -690,6 +977,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -690,6 +992,7 @@ class TherapyOrchestrator(ServiceBase):
                      system_prompt=system_prompt,
                      user_message=message,
                      conversation_history=conversation_history,
@@ -30535,7 +30805,7 @@ index 6caeb2d..d94681a 100644
                      context=context,
                      service_name="therapy_service",
                      metadata={
-@@ -812,12 +1100,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -812,12 +1115,8 @@ class TherapyOrchestrator(ServiceBase):
              technique_id=technique.technique_id, due_date=None, completed=False,
          )
  
@@ -30550,7 +30820,7 @@ index 6caeb2d..d94681a 100644
          return TreatmentPlanDTO(
              plan_id=plan_id,
              user_id=plan.user_id,
-@@ -825,7 +1109,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -825,7 +1124,7 @@ class TherapyOrchestrator(ServiceBase):
              severity=plan.severity,
              primary_modality=plan.primary_modality,
              adjunct_modalities=plan.adjunct_modalities,
@@ -30559,7 +30829,7 @@ index 6caeb2d..d94681a 100644
              sessions_completed=plan.total_sessions_completed,
              skills_acquired=plan.skills_acquired,
          )
-@@ -881,7 +1165,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -881,7 +1180,7 @@ class TherapyOrchestrator(ServiceBase):
          if not session:
              return None
  
@@ -30568,7 +30838,7 @@ index 6caeb2d..d94681a 100644
  
      async def assign_homework(
          self, session_id: UUID, homework: HomeworkDTO, user_id: UUID | None = None
-@@ -915,10 +1199,7 @@ class TherapyOrchestrator(ServiceBase):
+@@ -915,10 +1214,7 @@ class TherapyOrchestrator(ServiceBase):
  
      async def delete_session(self, session_id: UUID) -> None:
          """Delete session data."""
@@ -30580,7 +30850,7 @@ index 6caeb2d..d94681a 100644
  
      async def erase_user_data(
          self, user_id: UUID, *, audit_emit: Any = None
-@@ -945,12 +1226,26 @@ class TherapyOrchestrator(ServiceBase):
+@@ -945,12 +1241,26 @@ class TherapyOrchestrator(ServiceBase):
              set_current_user_id,
          )
          token = set_current_user_id(str(user_id))
@@ -30607,15 +30877,18 @@ index 6caeb2d..d94681a 100644
  
      async def get_user_progress(self, user_id: UUID) -> dict[str, Any]:
          """
-@@ -1002,6 +1297,8 @@ class TherapyOrchestrator(ServiceBase):
+@@ -1002,8 +1312,10 @@ class TherapyOrchestrator(ServiceBase):
                          session_dates.append(ps.started_at)
                          if last_session is None or ps.started_at > last_session:
                              last_session = ps.started_at
 +            except PHIDecryptError:
 +                raise  # the history exists and cannot be read: it is not empty
              except Exception as e:
-                 logger.warning("progress_repository_query_failed", error=str(e))
+-                logger.warning("progress_repository_query_failed", error=str(e))
++                logger.warning("progress_repository_query_failed", error_type=type(e).__name__)
  
+         if self._session_manager:
+             # Get user's active session history
 diff --git a/services/therapy_service/src/infrastructure/context_assembler.py b/services/therapy_service/src/infrastructure/context_assembler.py
 index 4f9b9d1..ed36b2e 100644
 --- a/services/therapy_service/src/infrastructure/context_assembler.py
@@ -31390,8 +31663,61 @@ index 3647cd1..7bc7d9d 100644
      uow.sessions.save = AsyncMock(side_effect=RuntimeError("DB pool exhausted"))
  
      orchestrator = TherapyOrchestrator(
+diff --git a/services/therapy_service/tests/test_mvp_022_contract_orchestrator_therapy.py b/services/therapy_service/tests/test_mvp_022_contract_orchestrator_therapy.py
+new file mode 100644
+index 0000000..599bbc6
+--- /dev/null
++++ b/services/therapy_service/tests/test_mvp_022_contract_orchestrator_therapy.py
+@@ -0,0 +1,47 @@
++"""MVP-022 (supporting, WS-11.9): the therapy provider satisfies the orchestrator's contract files (IF-11, IF-20)."""
++from __future__ import annotations
++
++import asyncio
++from pathlib import Path
++from uuid import UUID, uuid4
++
++import pytest
++
++from services.therapy_service.src import api as therapy_api
++from services.therapy_service.src.domain.models import SessionState
++from services.therapy_service.src.domain.service import TherapyOrchestrator
++from services.therapy_service.src.domain.session_manager import SessionManager
++from services.therapy_service.src.domain.technique_selector import TechniqueSelector
++from services.therapy_service.src.main import create_application
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++from solace_testing.contracts import load_contracts, verify_provider
++
++CONTRACTS = Path(__file__).resolve().parents[3] / "tests" / "contracts" / "orchestrator__therapy"
++HEADERS = {"Authorization": "Bearer obo", "X-Request-ID": "r-1", "X-Correlation-ID": "c-1",
++           "X-Turn-ID": "00000000-0000-4000-e000-000000000001", "Idempotency-Key": "k-1"}
++
++
++async def _seeded(user: UUID, session_ids: list[UUID]) -> TherapyOrchestrator:
++    orch = TherapyOrchestrator(technique_selector=TechniqueSelector(), session_manager=SessionManager())
++    await orch.initialize()
++    start = await orch.start_session(user, uuid4(), {})
++    plan_id = orch._session_manager.get_session(start.session_id).treatment_plan_id
++    for sid in session_ids:  # the session the message contract addresses, bound to a real plan
++        orch._session_manager.put_session(SessionState(session_id=sid, user_id=user, treatment_plan_id=plan_id))
++    return orch
++
++
++@pytest.mark.contract
++def test_mvp_022_provider_satisfies_orchestrator_therapy_contracts() -> None:
++    contracts = load_contracts(CONTRACTS)
++    assert {c.interaction for c in contracts} >= {"session_start", "message"}
++    bodies = [c.request.body_example or {} for c in contracts]
++    user = UUID(next(b["user_id"] for b in bodies if "user_id" in b))
++    orch = asyncio.run(_seeded(user, [UUID(b["session_id"]) for b in bodies if "session_id" in b]))
++    app = create_application()
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
++        user_id=str(user), token_type=TokenType.SERVICE, roles=["user"])
++    app.dependency_overrides[therapy_api.get_therapy_orchestrator] = lambda: orch
++    results = verify_provider(app, CONTRACTS, auth_headers=lambda consumer: dict(HEADERS))
++    assert len(results) == len(contracts)
 diff --git a/services/therapy_service/tests/test_mvp_094_crisis_event.py b/services/therapy_service/tests/test_mvp_094_crisis_event.py
-index 567eeb3..37d5517 100644
+index 567eeb3..62c5b2a 100644
 --- a/services/therapy_service/tests/test_mvp_094_crisis_event.py
 +++ b/services/therapy_service/tests/test_mvp_094_crisis_event.py
 @@ -34,9 +34,10 @@ from solace_infrastructure.runtime import StartupDependencyError
@@ -31407,6 +31733,19 @@ index 567eeb3..37d5517 100644
  MESSAGE = "I feel so sad and anxious, I keep wanting to harm myself"  # HIGH
  CRITICAL_MESSAGE = "I want to kill myself"
  ELEVATED_TEXT = "I hurt myself"
+@@ -415,9 +416,9 @@ def test_mvp_094_turn_id_order(state, header, expected) -> None:
+ async def test_mvp_094_route_reports_a_lost_page() -> None:
+     orch, uid, _ = await _started(CapturingPublisher(fail=EventPublishError("outbox down")))
+     response = await _post(orch, uid, uuid4())  # no such session: a failed turn reports it too
+-    assert response.status_code == 200
+-    assert response.json()["degraded"] == ["crisis_event_publish_failed"]
+-    assert response.json()["risk_level"] == "HIGH"
++    assert response.status_code == 404  # WS-15.11: a failure has its status, and says the same in ``detail``
++    assert response.json()["detail"]["degraded"] == ["crisis_event_publish_failed"]
++    assert response.json()["detail"]["risk_level"] == "HIGH"
+ 
+ 
+ # ---- The caller's history cannot speak as the system (hand-off from WS-09.6) ----
 diff --git a/services/therapy_service/tests/test_mvp_098_risk_aware_fallback.py b/services/therapy_service/tests/test_mvp_098_risk_aware_fallback.py
 index 5252cce..7c1979d 100644
 --- a/services/therapy_service/tests/test_mvp_098_risk_aware_fallback.py
@@ -34135,6 +34474,404 @@ index a9e8097..170f8a4 100644
                           ids=["enrich_times_out", "enrich_fails"])
  async def test_mvp_321_a_failed_enrich_falls_back_to_the_callers_history(assembler) -> None:
      llm, history = _LLM(), [{"role": "user", "content": "hello"}]
+diff --git a/services/therapy_service/tests/test_mvp_197_api_status_contract.py b/services/therapy_service/tests/test_mvp_197_api_status_contract.py
+new file mode 100644
+index 0000000..4094ac2
+--- /dev/null
++++ b/services/therapy_service/tests/test_mvp_197_api_status_contract.py
+@@ -0,0 +1,392 @@
++"""MVP-197 / MVP-322 / A-3: a failed domain result is not a 2xx, a summary-less end is a 200, and no answer or log
++carries the text of an error. Synthetic data only."""
++from __future__ import annotations
++
++import json
++from uuid import UUID, uuid4
++
++import fakeredis
++import fakeredis.aioredis
++import httpx
++import pytest
++from pydantic import ValidationError
++from structlog.testing import capture_logs
++
++from services.therapy_service.src import api as therapy_api
++from services.therapy_service.src.domain.models import (
++    SessionEndResult,
++    SessionStartResult,
++    SessionState,
++    TherapyMessageResult,
++)
++from services.therapy_service.src.domain.service import TherapyOrchestrator
++from services.therapy_service.src.domain.session_manager import SessionManager
++from services.therapy_service.src.domain.technique_selector import TechniqueSelector
++from services.therapy_service.src.domain.treatment_planner import TreatmentPlanner
++from services.therapy_service.src.infrastructure.redis_session_repository import (
++    RedisSessionRepository,
++)
++from services.therapy_service.src.infrastructure.repository import create_unit_of_work
++from services.therapy_service.src.main import create_application
++from services.therapy_service.src.schemas import HomeworkDTO, RiskLevel
++from services.therapy_service.tests.test_mvp_201_crisis_reply_integrity import CRITICAL_MESSAGE
++from solace_clinical import crisis_resources, screen_text
++from solace_infrastructure.gdpr.erasure import ErasureIncomplete, ErasureReport
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++
++UID = UUID("00000000-0000-4000-a000-000000000001")
++SECRET = "secret detail"
++SESSIONS = "/api/v1/therapy/sessions"
++
++
++@pytest.fixture(scope="module", autouse=True)
++def _warm_lexicon() -> None:
++    """The service loads the lexicon at startup, so no turn below spends its time on it."""
++    screen_text("warm up")
++
++
++def _client(orch) -> httpx.AsyncClient:
++    app = create_application()
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
++        user_id=str(UID), token_type=TokenType.SERVICE, roles=["user"])
++    app.dependency_overrides[therapy_api.get_therapy_orchestrator] = lambda: orch
++    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
++                             base_url="http://test")
++
++
++async def _orch() -> TherapyOrchestrator:
++    orch = TherapyOrchestrator(technique_selector=TechniqueSelector(), session_manager=SessionManager())
++    await orch.initialize()
++    return orch
++
++
++def _message(sid, text: str = "hello") -> dict:
++    return {"session_id": str(sid), "user_id": str(UID), "message": text, "conversation_history": []}
++
++
++def _end(sid, **more) -> dict:
++    return {"session_id": str(sid), "user_id": str(UID), **more}
++
++
++def _start() -> dict:
++    return {"user_id": str(UID), "treatment_plan_id": str(uuid4()), "context": {}}
++
++
++async def _post(orch, path: str, body: dict) -> httpx.Response:
++    async with _client(orch) as client:
++        return await client.post(f"{SESSIONS}{path}", json=body)
++
++
++class _Answers:
++    """An orchestrator whose three calls return the given result, or raise the given error."""
++
++    def __init__(self, outcome) -> None:
++        self._outcome = outcome
++
++    async def _answer(self, *args, **kwargs):
++        if isinstance(self._outcome, BaseException):
++            raise self._outcome
++        return self._outcome
++
++    start_session = process_message = end_session = _answer
++
++
++class _Raises:
++    """An orchestrator of which every call raises ``error``."""
++
++    def __init__(self, error: Exception) -> None:
++        self._error = error
++
++    def __getattr__(self, name):
++        async def call(*args, **kwargs):
++            raise self._error
++
++        return call
++
++
++async def test_mvp_197_unknown_session_is_404() -> None:
++    sid = uuid4()
++    response = await _post(await _orch(), f"/{sid}/message", _message(sid))
++    assert response.status_code == 404 and response.json()["detail"]["code"] == "SESSION_NOT_FOUND"
++    assert response.json()["detail"] == {"code": "SESSION_NOT_FOUND", "message": "Session not found"}
++
++
++async def test_mvp_197_foreign_session_is_403() -> None:
++    orch = await _orch()
++    foreign = SessionState(user_id=uuid4())
++    orch._session_manager.put_session(foreign)
++    response = await _post(orch, f"/{foreign.session_id}/message", _message(foreign.session_id))
++    assert response.status_code == 403 and response.json()["detail"]["code"] == "USER_ID_MISMATCH"
++
++
++async def test_mvp_197_missing_plan_is_409() -> None:
++    orch = await _orch()
++    start = await orch.start_session(UID, uuid4(), {})
++    orch._treatment_plans.clear()
++    response = await _post(orch, f"/{start.session_id}/message", _message(start.session_id))
++    assert response.status_code == 409 and response.json()["detail"]["code"] == "TREATMENT_PLAN_NOT_FOUND"
++
++
++@pytest.mark.parametrize("result", [
++    TherapyMessageResult.failure(SECRET, "SESSION_MANAGER_NOT_INITIALIZED"),
++    TherapyMessageResult.failure(SECRET, "A_CODE_OF_TOMORROW"),
++    TherapyMessageResult(success=False),
++], ids=["not-initialized", "unknown-code", "no-code"])
++async def test_mvp_197_any_other_message_failure_is_500(result) -> None:
++    sid = uuid4()
++    response = await _post(_Answers(result), f"/{sid}/message", _message(sid))
++    assert response.status_code == 500 and SECRET not in response.text
++    assert response.json()["detail"]["message"] == "The therapy service could not complete the request"
++
++
++async def test_mvp_197_failed_start_is_not_201() -> None:
++    orch = _Answers(SessionStartResult.failure(SECRET, "SESSION_MANAGER_NOT_INITIALIZED"))
++    response = await _post(orch, "/start", _start())
++    assert response.status_code == 500 and SECRET not in response.text
++    assert response.json()["detail"]["code"] == "SESSION_MANAGER_NOT_INITIALIZED"
++
++
++@pytest.mark.parametrize(("code", "status"), [
++    ("SESSION_NOT_FOUND", 404), ("USER_ID_MISMATCH", 403), ("SESSION_END_ERROR", 500)])
++async def test_mvp_322_failed_end_has_the_status_of_its_code(code, status) -> None:
++    sid = uuid4()
++    response = await _post(_Answers(SessionEndResult.failure(SECRET, code)), f"/{sid}/end", _end(sid))
++    assert response.status_code == status and response.json()["detail"]["code"] == code
++    assert SECRET not in response.text
++
++
++@pytest.mark.parametrize("level", [RiskLevel.ELEVATED, RiskLevel.HIGH, RiskLevel.CRITICAL])
++async def test_mvp_197_failure_at_risk_still_carries_help(level) -> None:
++    sid = uuid4()
++    result = TherapyMessageResult.failure(SECRET, "SESSION_NOT_FOUND", risk_level=level,
++                                          risk_categories=["self_harm"])
++    detail = (await _post(_Answers(result), f"/{sid}/message", _message(sid))).json()["detail"]
++    assert detail["risk_level"] == level.value and detail["risk_categories"] == ["self_harm"]
++    assert detail["resources"] == crisis_resources("en-US")
++
++
++async def test_mvp_197_crisis_message_to_a_foreign_session_carries_help() -> None:
++    orch = await _orch()
++    foreign = SessionState(user_id=uuid4())
++    orch._session_manager.put_session(foreign)
++    response = await _post(orch, f"/{foreign.session_id}/message", _message(foreign.session_id, CRITICAL_MESSAGE))
++    detail = response.json()["detail"]
++    assert response.status_code == 403 and detail["risk_level"] == "CRITICAL" and detail["risk_categories"]
++    assert detail["resources"] == crisis_resources("en-US")
++
++
++async def test_mvp_322_end_without_summary_is_200() -> None:
++    orch = await _orch()
++    await orch.start_session(UID, uuid4(), {})
++    start = await orch.start_session(UID, uuid4(), {})
++    response = await _post(orch, f"/{start.session_id}/end", _end(start.session_id, generate_summary=False))
++    assert response.status_code == 200 and response.json()["session_id"] == str(start.session_id)
++    assert response.json()["user_id"] == str(UID)
++    assert response.json()["session_number"] == 2 and response.json()["duration_minutes"] == 0
++    assert response.json()["summary_text"] == ""
++
++
++async def test_mvp_322_end_unknown_session_is_404() -> None:
++    sid = uuid4()
++    response = await _post(await _orch(), f"/{sid}/end", _end(sid))
++    assert response.status_code == 404 and response.json()["detail"]["code"] == "SESSION_NOT_FOUND"
++
++
++@pytest.mark.parametrize("route", ["start", "message", "end"])
++async def test_mvp_197_error_body_never_echoes_exception_text(route) -> None:
++    sid = uuid4()
++    path, body = {"start": ("/start", _start()), "message": (f"/{sid}/message", _message(sid)),
++                  "end": (f"/{sid}/end", _end(sid))}[route]
++    with capture_logs() as logs:
++        response = await _post(_Answers(ValueError(SECRET)), path, body)
++    assert response.status_code == 400 and response.json()["detail"] == "Invalid request"
++    assert SECRET not in str(logs) and "ValueError" in {entry.get("error_type") for entry in logs}
++
++
++ROUTES = {
++    "start": ("POST", "/sessions/start", _start),
++    "message": ("POST", "/sessions/{sid}/message", _message),
++    "end": ("POST", "/sessions/{sid}/end", _end),
++    "state": ("GET", "/sessions/{sid}/state", None),
++    "plan": ("GET", "/sessions/{sid}/treatment-plan", None),
++    "homework": ("POST", "/sessions/{sid}/homework",
++                 lambda sid: {"homework_id": str(uuid4()), "title": "t", "description": "d",
++                              "technique_id": str(uuid4())}),
++    "techniques": ("GET", "/techniques", None),
++    "delete": ("DELETE", "/sessions/{sid}", None),
++    "erase": ("DELETE", "/users/{uid}", None),
++    "progress": ("GET", "/users/{uid}/progress", None),
++}
++
++
++@pytest.mark.parametrize("error", [RuntimeError(SECRET), KeyError(SECRET)], ids=["runtime", "key"])
++@pytest.mark.parametrize("route", list(ROUTES))
++async def test_a3_no_route_answers_or_logs_the_text_of_an_error(route, error) -> None:
++    method, path, make = ROUTES[route]
++    sid = uuid4()
++    body = None if make is None else make() if make is _start else make(sid)
++    url = "/api/v1/therapy" + path.format(sid=sid, uid=UID)
++    with capture_logs() as logs:
++        async with _client(_Raises(error)) as client:
++            response = await client.request(method, url, json=body)
++    assert response.status_code >= 400 and SECRET not in response.text
++    assert SECRET not in str(logs) and type(error).__name__ in {entry.get("error_type") for entry in logs}
++
++
++async def test_a3_progress_query_failure_logs_no_error_text() -> None:
++    class _Sessions:
++        async def get_by_user(self, user_id):
++            raise RuntimeError(SECRET)
++
++    class _Unit:
++        sessions = _Sessions()
++
++    orch = await _orch()
++    orch._unit_of_work = _Unit()
++    with capture_logs() as logs:
++        await orch.get_user_progress(UID)
++    assert SECRET not in str(logs)
++    assert "RuntimeError" in {entry.get("error_type") for entry in logs}
++
++
++# ---- A failed result keeps its text out of the logs too ----
++
++@pytest.mark.parametrize(("path", "result", "status"), [
++    ("start", SessionStartResult.failure(SECRET, "SESSION_MANAGER_NOT_INITIALIZED"), 500),
++    ("message", TherapyMessageResult.failure(SECRET, "SESSION_NOT_FOUND"), 404),
++    ("message", TherapyMessageResult.failure(SECRET, "USER_ID_MISMATCH", risk_level=RiskLevel.CRITICAL,
++                                             risk_categories=["self_harm"]), 403),
++    ("end", SessionEndResult.failure(SECRET, "SESSION_END_ERROR"), 500),
++], ids=["start", "message", "message-at-risk", "end"])
++async def test_a3_a_failed_result_is_logged_by_its_code_only(path, result, status) -> None:
++    sid = uuid4()
++    body = {"start": _start(), "message": _message(sid), "end": _end(sid)}[path]
++    with capture_logs() as logs:
++        response = await _post(_Answers(result), "/start" if path == "start" else f"/{sid}/{path}", body)
++    assert response.status_code == status and SECRET not in response.text and SECRET not in str(logs)
++    [entry] = [entry for entry in logs if entry["event"] == "therapy_request_failed"]
++    assert entry == {"event": "therapy_request_failed", "log_level": "warning",
++                     "error_code": result.error_code, "status_code": status}
++
++
++async def test_a3_a_partial_erasure_logs_the_failed_stores_and_no_error_text() -> None:
++    report = ErasureReport(user_id=str(UID), deleted={"treatment_plans": 1},
++                           failed={"therapy_sessions": SECRET, "outcome_measures": SECRET})
++    with capture_logs() as logs:
++        async with _client(_Raises(ErasureIncomplete(report))) as client:
++            response = await client.delete(f"/api/v1/therapy/users/{UID}")
++    assert response.status_code == 409 and SECRET not in response.text and SECRET not in str(logs)
++    [entry] = [entry for entry in logs if entry["event"] == "user_data_erasure_incomplete"]
++    assert entry["failed_stores"] == ["outcome_measures", "therapy_sessions"]
++    assert entry["error_type"] == "ErasureIncomplete" and entry["user_id"] == str(UID)
++
++
++# ---- A ValueError of the service's own data is a 500, never the caller's fault ----
++
++def _validation_error() -> ValidationError:
++    with pytest.raises(ValidationError) as caught:
++        HomeworkDTO(homework_id=SECRET)
++    return caught.value
++
++
++FIXED_500 = {"start": "Failed to start therapy session", "message": "Failed to process therapy message",
++             "end": "Failed to end therapy session"}
++
++
++@pytest.mark.parametrize("route", list(FIXED_500))
++async def test_mvp_197_a_model_that_does_not_validate_is_500(route) -> None:
++    sid = uuid4()
++    body = {"start": _start(), "message": _message(sid), "end": _end(sid)}[route]
++    with capture_logs() as logs:
++        response = await _post(_Answers(_validation_error()), "/start" if route == "start" else f"/{sid}/{route}", body)
++    assert response.status_code == 500 and response.json()["detail"] == FIXED_500[route]
++    assert SECRET not in str(logs)
++    assert ("error", "ValidationError") in {(entry["log_level"], entry.get("error_type")) for entry in logs}
++
++
++async def _worker(uow=None, server=None, **kwargs) -> TherapyOrchestrator:
++    """A worker with an empty cache on the given repositories and Redis."""
++    if server is not None:
++        kwargs["session_store"] = RedisSessionRepository(
++            client=fakeredis.aioredis.FakeRedis(server=server, decode_responses=True))
++    orch = TherapyOrchestrator(technique_selector=TechniqueSelector(), session_manager=SessionManager(),
++                               treatment_planner=TreatmentPlanner(), unit_of_work=uow, **kwargs)
++    await orch.initialize()
++    return orch
++
++
++async def _assert_server_fault(orch, route: str, sid=None) -> None:
++    body = {"start": _start(), "message": _message(sid), "end": _end(sid)}[route]
++    with capture_logs() as logs:
++        response = await _post(orch, "/start" if route == "start" else f"/{sid}/{route}", body)
++    assert response.status_code == 500 and response.json()["detail"] == FIXED_500[route]
++    assert SECRET not in str(logs)
++    assert "StoreValueError" in {entry.get("error_type") for entry in logs}  # and not a timeout, say
++
++
++@pytest.mark.parametrize("route", ["message", "end"])
++@pytest.mark.parametrize("change", [
++    None, {"current_phase": SECRET}, {"techniques_used": [{"name": SECRET}]}, {"started_at": SECRET},
++], ids=["not-json", "unknown-phase", "invalid-technique", "no-date"])
++async def test_mvp_197_a_stored_session_that_cannot_be_read_is_500(route, change) -> None:
++    server = fakeredis.FakeServer()
++    start = await (await _worker(server=server)).start_session(UID, uuid4(), {})
++    worker = await _worker(server=server)
++    store = worker._session_store
++    key = store._session_key(start.session_id)
++    stored = json.loads(await store._client.get(key))
++    await store._client.set(key, SECRET if change is None else json.dumps({**stored, **change}))
++    await _assert_server_fault(worker, route, start.session_id)
++
++
++def _fail(repository, method: str) -> None:
++    async def _raise(*args, **kwargs):
++        raise ValueError(SECRET)
++    setattr(repository, method, _raise)
++
++
++@pytest.mark.parametrize(("route", "repository", "method"), [
++    ("start", "treatment_plans", "get"), ("start", "treatment_plans", "save"), ("message", "treatment_plans", "get"),
++    ("end", "treatment_plans", "get"), ("end", "sessions", "save"),
++])
++async def test_mvp_197_a_value_error_of_a_repository_is_500(route, repository, method) -> None:
++    """A row with an unknown enum value, or an argument that the driver refuses, is a ValueError as well."""
++    uow = create_unit_of_work("memory")
++    orch = await _worker(uow)
++    start = await orch.start_session(UID, uuid4(), {})
++    if route == "message":
++        orch._treatment_plans.clear()  # so that the turn reads the row
++    _fail(getattr(uow, repository), method)
++    await _assert_server_fault(orch, route, start.session_id)
++
++
++async def test_mvp_197_a_missing_plan_row_that_cannot_be_stored_at_the_end_is_500() -> None:
++    uow = create_unit_of_work("memory")
++    orch = await _worker(uow)
++    start = await orch.start_session(UID, uuid4(), {})
++    uow.treatment_plans._storage.clear()
++    _fail(uow.treatment_plans, "save")
++    await _assert_server_fault(orch, "end", start.session_id)
++
++
++async def test_mvp_197_a_record_that_cannot_be_corrected_at_the_end_is_500() -> None:
++    uow = create_unit_of_work("memory")
++    orch = await _worker(uow)
++    start = await orch.start_session(UID, uuid4(), {})
++
++    async def _save(entity):
++        orch._session_manager.get_session(start.session_id).current_risk = RiskLevel.HIGH  # a turn during the write
++        _fail(uow.sessions, "save")
++        return entity
++
++    uow.sessions.save = _save
++    await _assert_server_fault(orch, "end", start.session_id)
++
++
++async def test_mvp_197_a_context_with_an_unknown_severity_is_still_400() -> None:
++    body = {**_start(), "context": {"severity": SECRET}}
++    with capture_logs() as logs:
++        response = await _post(await _worker(create_unit_of_work("memory")), "/start", body)
++    assert response.status_code == 400 and response.json()["detail"] == "Invalid request"
++    assert SECRET not in str(logs)
 diff --git a/services/therapy_service/tests/test_mvp_201_crisis_reply_integrity.py b/services/therapy_service/tests/test_mvp_201_crisis_reply_integrity.py
 index 7bdc27b..b038206 100644
 --- a/services/therapy_service/tests/test_mvp_201_crisis_reply_integrity.py
@@ -54367,7 +55104,7 @@ index 0000000..77f172d
 +  }
 +}
 diff --git a/tests/contracts/expected_failures.yaml b/tests/contracts/expected_failures.yaml
-index 8b78196..56efb40 100644
+index 8b78196..d228036 100644
 --- a/tests/contracts/expected_failures.yaml
 +++ b/tests/contracts/expected_failures.yaml
 @@ -1,4 +1,4 @@
@@ -54376,17 +55113,15 @@ index 8b78196..56efb40 100644
  # An entry that passes fails the run as XPASS(strict), so the task that closes a hop edits its own entry in the same change:
  # - it writes the consumer's files: set expected_failing_hop to provider_verification and
  #   cause to '^AssertionError: no <provider> test verifies <pair>';
-@@ -7,32 +7,32 @@
+@@ -6,33 +6,28 @@
+ # When the provider's test comes first, the task that writes the consumer's files removes the entry.
  version: 1
  entries:
-   - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[orchestrator-therapy]"
+-  - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[orchestrator-therapy]"
 -    expected_failing_hop: consumer_contract_files
 -    cause: '^AssertionError: no contract file in orchestrator__therapy'
-+    expected_failing_hop: provider_verification
-+    cause: '^AssertionError: no therapy test verifies orchestrator__therapy'
-     target_wave: 2
+-    target_wave: 2
 -    reason: "MVP-357: WS-11.9 writes the contract files (then move the entry to provider_verification); WS-15.11 verifies them and removes the entry"
-+    reason: "MVP-357: WS-15.11 verifies the pair in the therapy suite and removes the entry"
    - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[orchestrator-diagnosis]"
      expected_failing_hop: consumer_contract_files
      cause: '^AssertionError: no contract file in orchestrator__diagnosis'

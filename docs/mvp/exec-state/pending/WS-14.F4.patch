@@ -1,0 +1,1814 @@
+diff --git a/docs/mvp/exec-state/reports/WS-14.F4-report.md b/docs/mvp/exec-state/reports/WS-14.F4-report.md
+new file mode 100644
+index 0000000..3edf01f
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-14.F4-report.md
+@@ -0,0 +1,72 @@
++# WS-14.F4: the links to Google begin and end in the transaction of their account
++
++Base tree `f0125c53d48cdc4b4b506f235cb4e930cde53c35`; the head tree is the `WS-14.F4:head` checkpoint. No schema change.
++
++## What changed
++- **End of an account, with an erasure request:** `finalize` anonymises first and then runs `LATE_ROWS_SQL`, which holds `oauth_accounts`. It adds what it
++  deletes to the caller's `local_stores`, so the request, the audit row and `gdpr_erasure_audit` show the same counts, 0 links included.
++- **Without a request (development):** new `UserRepository.anonymize_with_links`, one transaction: anonymise, then delete the links.
++- A failing link delete rolls all of it back: `DELETE_FAILED`, the account is live, its link is there, no request, no event.
++- **Start of an account:** `create_user(..., external_identity=ExternalIdentity(provider, subject))` stores user, preferences and link together. A subject
++  that has an account is `IDENTITY_LINKED`; the callback then finds that account and signs in to it (it answered `oauth_failed` before).
++- `link` and `delete_for_user` take an optional `conn`.
++- **Gone:** `LinksErasedWithAccount`, `_delete_account_links`, `_unconfirmed_new_account`, the store registration in `build_user_data_erasure`, and the events
++  `erased_account_links_not_removed` and `google_oauth_new_account_{not_linked,not_removed,recovered,state_unknown}`.
++  A lost reply after the commit needs no recovery: the next read finds the link.
++
++## Files
++- `services/user-service/src/`: `main.py`, `api_auth.py`, `oauth.py`, `domain/{service,erasure}.py`,
++  `infrastructure/{oauth_account_repository,postgres_repository,repository}.py`.
++- New: `services/user-service/tests/test_ws14_f4_links_with_the_account.py` (22),
++  `tests/realinfra/accounts-roster-consent-erasure/test_ws14_f4_account_links_pg.py` (19).
++- Set-up only, every assertion kept: `tests/fixtures.py`, `identity_testkit.py`, `test_mvp_105_audit_events.py`, `test_mvp_212_session_bound_refresh.py`,
++  `test_oauth_endpoints.py`; in `tests/realinfra/identity-auth-mfa`: `test_mvp_102_oauth_accounts_real_pg.py`, `test_mvp_347_auth_audit_rows.py`.
++- **Assertions changed, please review** (they pinned what the brief removes):
++  - `test_mvp_029_erasure_fanout.py`: the store test no longer lists `oauth_accounts`. `test_mvp_107_runtime_adoption.py`: the service holds the store of
++    identity, instead of a registered eraser of that name.
++  - `test_mvp_102_oauth_link_by_subject.py`: two tests dropped (`..._cannot_be_removed_either_is_named_in_the_log`,
++    `..._link_that_outlives_a_local_deletion_is_logged...`; both states are impossible now, the rollback tests replace them). Three lost an assertion on a
++    removed log event; `..._cannot_be_checked...` now proves that the next sign-in works. The wiring test expects `oauth_accounts` *not* among the stores.
++
++## RED
++- Unit: 12 failed, 10 passed: links deleted while the account was live, `DELETE_FAILED` for a call with `conn`, no `ExternalIdentity`, `KeyError: 'code'`.
++- Postgres: 7 failed, 10 passed. `the_deletion_waits_for_a_link_in_flight[local]`: `assert 1 == 0`, a link outlived its account.
++- The event path was right on Postgres already; those cases passed at once and pin it. Two Postgres checks (the count in the audit log line, a failure after
++  the link delete) were added after the code; mutants show that they can fail.
++
++## GREEN and regression
++| Suite | Result |
++|---|---|
++| new unit file / new Postgres file | 22 / 19 passed |
++| `services/user-service/tests` | 1983 passed |
++| `tests/realinfra/identity-auth-mfa` | 31 passed (first run 1 failed: the set-up of `test_mvp_347_auth_audit_rows.py` gave the service no link store) |
++| `tests/realinfra/accounts-roster-consent-erasure` | 216 passed |
++| `tests/contracts` | 129 passed, 8 xfailed |
++| `tests/bootstrap/test_service_conformance.py -k user` | 2 passed |
++| `tests/build -k "lint or src_root"` | 19 passed |
++
++14 mutants on a copy (6 unit, 8 Postgres), deleted since: each failed a test; the control run passed. Ruff: no new finding in `src`.
++
++## Rulings (proposed)
++1. `finalize` and `_finish_local_erasure` write the counts into the caller's dict - `finalize` returns a bool that tests pin, and the audit row needs the real
++   numbers - cost if wrong: one return type.
++2. `finalize` deletes the links with `LATE_ROWS_SQL` also when it gets no link store - a caller that forgets the store must not leave a link - cost if wrong: none.
++3. A sign-up that finds its subject taken is `IDENTITY_LINKED` without an error line - two sign-ins of one person at once are no fault - cost if wrong: one branch.
++4. A failing link delete is reported as a failed deletion, not as a failed store inside a stored request - the rollback removes the request too - cost if wrong:
++   one log field.
++5. The repeats after 1 and 23 hours do not delete links - a link insert needs the live account, so none can appear - cost if wrong: one line.
++
++## Hand-offs
++- WS-08.16 (MFA): its readiness section names `LinksErasedWithAccount` and `_delete_account_links`, which are gone. `LATE_ROWS_SQL` still covers the event path;
++  for the local path extend `anonymize_with_links`. `finalize` lists a store with 0 rows only for the links.
++- WS-08.14: five log events less (above); a link that cannot be stored at sign-up is now `user_creation_failed`.
++- Tests that build a `UserService` and sign up with Google must give it `oauth_account_repository`, or no account is made.
++- Closes hand-offs 1034 and 1045 of WS-08.12.
++
++## Not verified
++- No Google, no full stack, no browser. No process was killed between two statements; the rollback was forced by revoked grants and raised errors.
++- Development that started without Postgres keeps links in memory. If Postgres comes back and the event path runs, `finalize` does not delete that link; it is
++  gone at the next restart. Before this change it was the same.
++- `tests/realinfra/identity-auth-mfa` and `accounts-roster-consent-erasure` named together in one pytest call fail at collection (`from conftest import
++  build_repo` finds the other directory's file). I ran them one by one; this task did not touch either `conftest.py`.
++- mypy is not installed.
+diff --git a/services/user-service/src/api_auth.py b/services/user-service/src/api_auth.py
+index 5d88b6b..a9b4591 100644
+--- a/services/user-service/src/api_auth.py
++++ b/services/user-service/src/api_auth.py
+@@ -258,21 +258,6 @@ async def _is_password_now(
+     return user is not None and (await password_service.verify_password_async(password, user.password_hash)).is_valid
+ 
+ 
+-async def _delete_account_links(request: Request, user_id: UUID) -> None:
+-    """Delete the links to external accounts of an account that has ended. Never call it on a guess.
+-
+-    An erasure with a request has deleted them: the transaction that ends the account does it. One without a request
+-    (development) has not. A failure is only logged, because the deletion cannot be repeated.
+-    """
+-    links = getattr(request.app.state.service, "oauth_account_repository", None)
+-    if links is None:
+-        return
+-    try:
+-        await links.delete_for_user(user_id)
+-    except Exception as exc:
+-        logger.error("erased_account_links_not_removed", user_id=str(user_id), error_type=type(exc).__name__)
+-
+-
+ async def _is_account_gone(user_repository: UserRepository, user_id: UUID) -> bool | None:
+     """Whether the account no longer exists; None if the store fails, so that nobody knows."""
+     try:
+@@ -1103,8 +1088,8 @@ async def delete_current_user(
+     fails, the answer stays the same: the erasure cannot be repeated, and its id is the user's only receipt. A refresh
+     of such a session is refused, because the account is read again there.
+ 
+-    After a failed erasure the account is read again. If that fails too, the sessions end, because an owner who still
+-    has the account can sign in again, but the links to external accounts stay: one can be the owner's only way in.
++    After a failed erasure the account is read again. If that fails too, the sessions end: an owner who still has the
++    account can sign in again, also with Google, because the links to external accounts end only with the account.
+     """
+     user_id = current_user.user_id
+     if not x_reauth_token or current_user.session_id is None:
+@@ -1137,8 +1122,6 @@ async def delete_current_user(
+     result = await user_service.delete_user(user_id=user_id, reason="user_request")
+ 
+     gone = result.success or await _is_account_gone(user_repository, user_id)
+-    if gone and result.erasure_request_id is None:
+-        await _delete_account_links(request, user_id)
+     if gone is not False:
+         ended = AuditOutcome.SUCCESS
+         try:
+diff --git a/services/user-service/src/domain/erasure.py b/services/user-service/src/domain/erasure.py
+index 1160fe1..ea518d7 100644
+--- a/services/user-service/src/domain/erasure.py
++++ b/services/user-service/src/domain/erasure.py
+@@ -29,8 +29,10 @@ Stores:
+     reason.
+   - ``event_tables``, when ``erase_events`` is given: this service's outbox and dead-letter
+     rows about the user (``solace_events.erase_user_events``).
+-  - ``oauth_accounts``, when its repository is given: HARD delete of the links to external
+-    accounts (migration 004), explicit for the same reason.
++
++The links to external accounts (``oauth_accounts``) are deleted with the users row, in one transaction, and not as a
++store: for a user who signed up with Google the link is the only way in, so it must stay while the account is live
++(WS-14.F4). The report of the erasure still counts them.
+ 
+ This service's own erasure is the first half. The seven services in
+ ``EXPECTED_ERASURE_SERVICES`` erase their data on ``user.deleted`` and each answers with
+@@ -143,7 +145,6 @@ def build_user_data_erasure(
+     *,
+     account_token_repository: AccountTokenRepository | None = None,
+     erase_events: Callable[[UUID], Awaitable[int]] | None = None,
+-    oauth_account_repository: Any = None,
+ ) -> UserDataErasure:
+     """Build a :class:`UserDataErasure` with the user-service PHI stores registered.
+ 
+@@ -152,7 +153,6 @@ def build_user_data_erasure(
+         preferences_repository: Repository owning the ``user_preferences`` table.
+         account_token_repository: Repository owning the ``account_tokens`` table.
+         erase_events: Deletes this service's event rows about the user.
+-        oauth_account_repository: Repository owning the ``oauth_accounts`` table (WS-08.12).
+ 
+     Returns:
+         A configured orchestrator; drive it via ``erase(user_id)`` inside ``acting_as_user(user_id)``.
+@@ -167,8 +167,6 @@ def build_user_data_erasure(
+     erasure.register("clinician_assignments", _by_uuid(user_repository.delete_assignments_for_user))
+     if account_token_repository is not None:
+         erasure.register("account_tokens", _by_uuid(account_token_repository.delete_for_user))
+-    if oauth_account_repository is not None:
+-        erasure.register("oauth_accounts", _by_uuid(oauth_account_repository.delete_for_user))
+     if erase_events is not None:
+         erasure.register("event_tables", _by_uuid(erase_events))
+     return erasure
+diff --git a/services/user-service/src/domain/service.py b/services/user-service/src/domain/service.py
+index 3e3be80..81a5be8 100644
+--- a/services/user-service/src/domain/service.py
++++ b/services/user-service/src/domain/service.py
+@@ -48,10 +48,12 @@ if TYPE_CHECKING:
+     from solace_events.service_plane import ServiceEventPlane
+     from solace_infrastructure.gdpr.erasure import UserDataErasure
+ 
++    from ..infrastructure.oauth_account_repository import OAuthAccountRepository
+     from ..infrastructure.repository import (
+         AccountTokenRepository,
+         ConsentRepository,
+         ErasureRequestRepository,
++        ExternalIdentity,
+         UserPreferencesRepository,
+         UserRepository,
+     )
+@@ -282,7 +284,7 @@ class UserService:
+         erasure_request_repository: ErasureRequestRepository | None = None,
+         event_plane: ServiceEventPlane | None = None,
+         erase_events: Callable[[UUID], Awaitable[int]] | None = None,
+-        oauth_account_repository: Any = None,
++        oauth_account_repository: OAuthAccountRepository | None = None,
+         strict: bool = False,
+         consent_policy: ConsentPolicySettings | None = None,
+     ) -> None:
+@@ -305,7 +307,7 @@ class UserService:
+             event_plane: Publishes ``user.deleted`` in the transaction of the erasure request, and
+                 ``user.consent_changed``
+             erase_events: Deletes this service's event rows about a user
+-            oauth_account_repository: The links to external accounts, erased with the user
++            oauth_account_repository: The links to external accounts, which begin and end with the account
+             strict: Refuse an erasure that the other services would not hear of
+             consent_policy: The document version that the required consents must have
+         """
+@@ -351,6 +353,7 @@ class UserService:
+         role: UserRole = UserRole.USER,
+         *,
+         send_verification_email: bool = True,
++        external_identity: ExternalIdentity | None = None,
+     ) -> CreateUserResult:
+         """
+         Create a new user account.
+@@ -358,7 +361,8 @@ class UserService:
+         Business Rules:
+         - Email must be unique; the insert alone decides it, so that a store which only reads, or cannot decrypt the
+           stored row, gives a known address the same result as a new one (MVP-217)
+-        - The user and the default preferences are saved together or not at all (MVP-106)
++        - The user, the default preferences and the link to an external identity are saved together or not at all
++          (MVP-106, WS-14.F4)
+         - Password must already be hashed by caller
+         - Initial status is PENDING_VERIFICATION
+         - A one-time verification token is issued and emailed once the account is saved
+@@ -372,14 +376,18 @@ class UserService:
+             locale: User locale (ll or ll-CC)
+             role: Initial user role
+             send_verification_email: False if the caller sends it itself, with ``send_verification_email``
++            external_identity: The identity that signs in to the account; IDENTITY_LINKED if it has an account already
+ 
+         Returns:
+             CreateUserResult with user or error
+         """
+         # Imported here: infrastructure.repository imports this package.
++        from ..infrastructure.oauth_account_repository import OAuthSubjectAlreadyLinked
+         from ..infrastructure.repository import DuplicateEntityError
+ 
+         try:
++            if external_identity is not None and self._oauth_accounts is None:
++                raise RuntimeError("there is no store for the link")
+             # Create user entity. Before the insert: an invalid value must fail alike for a known address.
+             user = User(
+                 email=email.lower().strip(),
+@@ -391,14 +399,17 @@ class UserService:
+                 status=AccountStatus.PENDING_VERIFICATION,
+             )
+ 
+-            # Persist the user with default preferences, in one transaction. Registration has no
+-            # authenticated request, and user_preferences is under per-user RLS, so both rows are
++            # Persist the user with default preferences and the link, in one transaction. Registration has
++            # no authenticated request, and user_preferences is under per-user RLS, so the rows are
+             # written as the new user (MVP-034, MVP-106).
++            link = {} if external_identity is None else {
++                "external_identity": external_identity, "oauth_account_repository": self._oauth_accounts}
+             with acting_as_user(user.user_id):
+                 saved_user = await self._user_repo.save_with_preferences(
+                     user,
+                     UserPreferences(user_id=user.user_id),
+                     preferences_repository=self._prefs_repo,
++                    **link,
+                 )
+ 
+             # Update statistics
+@@ -429,6 +440,12 @@ class UserService:
+                 error="Email already registered",
+                 error_code="EMAIL_EXISTS",
+             )
++        except OAuthSubjectAlreadyLinked:
++            # Another sign-up of the same person was first, perhaps under another address.
++            return CreateUserResult(
++                error=REGISTRATION_FAILED,
++                error_code="IDENTITY_LINKED",
++            )
+         except Exception as e:
+             logger.error("user_creation_failed", error_type=type(e).__name__)
+             return CreateUserResult(
+@@ -648,7 +665,6 @@ class UserService:
+                 self._prefs_repo,
+                 account_token_repository=self._account_tokens,
+                 erase_events=self._erase_events,
+-                oauth_account_repository=self._oauth_accounts,
+             )
+         return self._user_data_erasure
+ 
+@@ -679,6 +695,8 @@ class UserService:
+         - The users row is anonymized last, and only after every store succeeded
+           (RETAINED for FK integrity + legal/audit retention). After a failure the
+           account is therefore still live, and the same call again finishes the job.
++        - The links to external accounts go in that last step as well: one can be the
++          user's only way in, so it stays while the account does (WS-14.F4).
+         - That last step, the erasure request and ``user.deleted``, which tells the
+           other services to erase, commit together or not at all (MVP-029).
+         - Without a request repository or an event plane no other service would hear
+@@ -714,12 +732,13 @@ class UserService:
+             with acting_as_user(user_id):
+                 report = await self._get_user_data_erasure().erase(str(user_id))
+ 
++            stores = dict(report.deleted)  # the last step adds the rows that it deletes
+             request_id = uuid4() if fanout else None
+             if request_id is not None:
+-                erased = await self._finalize_erasure(user_id, request_id, reason, report.deleted)
++                erased = await self._finalize_erasure(user_id, request_id, reason, stores)
+             else:
+                 logger.warning("erasure_fanout_unavailable", user_id=str(user_id))
+-                erased = await self._user_repo.anonymize(user_id)
++                erased = await self._finish_local_erasure(user_id, stores)
+             if not erased:
+                 return DeleteUserResult(
+                     error="User not found",
+@@ -732,8 +751,8 @@ class UserService:
+                 user_id=str(user_id),
+                 request_id=str(request_id) if request_id else None,
+                 reason=reason,
+-                stores={**report.deleted, "user_profile": 1},
+-                total_deleted=report.total_deleted + 1,
++                stores={**stores, "user_profile": 1},
++                total_deleted=sum(stores.values()) + 1,
+             )
+ 
+             # Update statistics
+@@ -753,7 +772,7 @@ class UserService:
+             )
+ 
+         # The row of the users table is not in "stores": it is anonymised, not erased.
+-        details: dict[str, str | int] = {"stores": ",".join(sorted(report.deleted)), "count": report.total_deleted}
++        details: dict[str, str | int] = {"stores": ",".join(sorted(stores)), "count": sum(stores.values())}
+         if request_id is not None:
+             details["erasure_request_id"] = str(request_id)
+         by_user = reason == "user_request"
+@@ -765,10 +784,21 @@ class UserService:
+         ))
+         return DeleteUserResult(success=True, erasure_request_id=request_id)
+ 
++    async def _finish_local_erasure(self, user_id: UUID, stores: dict[str, int]) -> bool:
++        """Anonymise the user and delete the links together, without a request; False if the user is gone."""
++        if self._oauth_accounts is None:
++            return await self._user_repo.anonymize(user_id)
++        links = await self._user_repo.anonymize_with_links(user_id, oauth_account_repository=self._oauth_accounts)
++        if links is None:
++            return False
++        stores["oauth_accounts"] = links
++        return True
++
+     async def _finalize_erasure(
+         self, user_id: UUID, request_id: UUID, reason: str, local_stores: dict[str, int],
+     ) -> bool:
+-        """Anonymise the user, store the request and publish ``user.deleted`` together; False if the user is gone."""
++        """Anonymise the user, delete the links, store the request and publish ``user.deleted`` together; False if the
++        user is gone."""
+         event = UserDeletedKafkaEvent(
+             user_id=user_id,
+             reason=reason,
+@@ -786,6 +816,7 @@ class UserService:
+             expected_services=EXPECTED_ERASURE_SERVICES,
+             publish=_publish,
+             user_repository=self._user_repo,
++            oauth_account_repository=self._oauth_accounts,
+         )
+ 
+     async def handle_erasure_completed(self, event: BaseEvent) -> None:
+diff --git a/services/user-service/src/infrastructure/oauth_account_repository.py b/services/user-service/src/infrastructure/oauth_account_repository.py
+index 3a55e35..515a214 100644
+--- a/services/user-service/src/infrastructure/oauth_account_repository.py
++++ b/services/user-service/src/infrastructure/oauth_account_repository.py
+@@ -5,11 +5,15 @@ An external identity is named by its provider and the provider's subject, which
+ it is not stored: ``email`` stays NULL. The table has no row level security (migration 004): a link is read before
+ anyone is authenticated.
+ 
++A link begins and ends with its account (WS-14.F4): a sign-up stores both in one transaction, and the transaction that
++anonymises the account deletes its links. Deleting them earlier would shut out a user whose deletion then fails.
++
+ Architecture Layer: Infrastructure
+ """
+ from __future__ import annotations
+ 
+-from typing import Protocol
++from contextlib import AbstractAsyncContextManager, nullcontext
++from typing import TYPE_CHECKING, Any, Protocol
+ from uuid import UUID, uuid4
+ 
+ import structlog
+@@ -18,6 +22,9 @@ from solace_infrastructure.database import ConnectionPoolManager
+ 
+ from .repository import EntityNotFoundError, RepositoryError
+ 
++if TYPE_CHECKING:
++    import asyncpg
++
+ logger = structlog.get_logger(__name__)
+ 
+ 
+@@ -35,12 +42,16 @@ class OAuthAccountRepository(Protocol):
+         """The account of this identity, or None. The account itself can have ended."""
+         ...
+ 
+-    async def link(self, user_id: UUID, provider: str, subject: str, *, password_hash: str | None = None) -> None:
++    async def link(
++        self, user_id: UUID, provider: str, subject: str, *, password_hash: str | None = None,
++        conn: asyncpg.Connection | None = None,
++    ) -> None:
+         """Link the identity to the account; linking the same pair again changes nothing.
+ 
+         Args:
+             password_hash: link only while this is still the account's hash. A password change that is stored first
+                 wins over a link that the old password proved.
++            conn: joins the open transaction of the caller.
+ 
+         Raises:
+             OAuthSubjectAlreadyLinked: the identity belongs to another account.
+@@ -48,8 +59,8 @@ class OAuthAccountRepository(Protocol):
+         """
+         ...
+ 
+-    async def delete_for_user(self, user_id: UUID) -> int:
+-        """Delete every link of the account; the number of links deleted."""
++    async def delete_for_user(self, user_id: UUID, *, conn: asyncpg.Connection | None = None) -> int:
++        """Delete every link of the account; the number of links deleted. ``conn`` joins the caller's transaction."""
+         ...
+ 
+ 
+@@ -63,12 +74,14 @@ class InMemoryOAuthAccountRepository:
+         """The account of this identity, or None."""
+         return self._links.get((provider, subject))
+ 
+-    async def link(self, user_id: UUID, provider: str, subject: str, *, password_hash: str | None = None) -> None:
+-        """Link the identity to the account. ``password_hash`` is not checked here."""
++    async def link(
++        self, user_id: UUID, provider: str, subject: str, *, password_hash: str | None = None, conn: Any = None,
++    ) -> None:
++        """Link the identity to the account. ``password_hash`` is not checked here, and no transaction is joined."""
+         if self._links.setdefault((provider, subject), user_id) != user_id:
+             raise OAuthSubjectAlreadyLinked
+ 
+-    async def delete_for_user(self, user_id: UUID) -> int:
++    async def delete_for_user(self, user_id: UUID, *, conn: Any = None) -> int:
+         """Delete every link of the account."""
+         links = [identity for identity, owner in self._links.items() if owner == user_id]
+         for identity in links:
+@@ -76,26 +89,16 @@ class InMemoryOAuthAccountRepository:
+         return len(links)
+ 
+ 
+-class LinksErasedWithAccount:
+-    """The erasure store ``oauth_accounts`` of ``UserService``: it deletes nothing, and so reports 0.
+-
+-    A store is erased while the account is still live, and the account stays live when a later step fails. Its link must
+-    then stay as well: a user who signed up with Google has no other way in, not even to repeat the deletion. The
+-    transaction that ends the account deletes and counts the links (``LATE_ROWS_SQL``). An erasure without that
+-    transaction, which only development allows, leaves them to ``DELETE /users/me``.
+-    """
+-
+-    async def delete_for_user(self, user_id: UUID) -> int:
+-        """The links stay until the account ends."""
+-        return 0
+-
+-
+ class PostgresOAuthAccountRepository:
+     """PostgreSQL implementation on the service's default pool."""
+ 
+     def __init__(self, pool_name: str = "default") -> None:
+         self._pool_name = pool_name
+ 
++    def _connection(self, conn: asyncpg.Connection | None) -> AbstractAsyncContextManager[asyncpg.Connection]:
++        """The caller's connection, or one of the pool."""
++        return ConnectionPoolManager.acquire(self._pool_name) if conn is None else nullcontext(conn)
++
+     _OWNER_SQL = "SELECT user_id FROM public.oauth_accounts WHERE provider = $1 AND provider_user_id = $2"
+ 
+     # Reads the live account in the same statement and share-locks it, like the inserts in ``postgres_repository``: the
+@@ -113,20 +116,23 @@ class PostgresOAuthAccountRepository:
+         async with ConnectionPoolManager.acquire(self._pool_name) as conn:
+             return await conn.fetchval(self._OWNER_SQL, provider, subject)
+ 
+-    async def link(self, user_id: UUID, provider: str, subject: str, *, password_hash: str | None = None) -> None:
++    async def link(
++        self, user_id: UUID, provider: str, subject: str, *, password_hash: str | None = None,
++        conn: asyncpg.Connection | None = None,
++    ) -> None:
+         """Link the identity to the account; the row names no address."""
+-        async with ConnectionPoolManager.acquire(self._pool_name) as conn:
+-            stored = await conn.execute(self._LINK_SQL, uuid4(), user_id, provider, subject, password_hash)
++        async with self._connection(conn) as db:
++            stored = await db.execute(self._LINK_SQL, uuid4(), user_id, provider, subject, password_hash)
+             # Nothing stored: the identity has an owner, or the account was refused.
+-            owner = user_id if stored == "INSERT 0 1" else await conn.fetchval(self._OWNER_SQL, provider, subject)
++            owner = user_id if stored == "INSERT 0 1" else await db.fetchval(self._OWNER_SQL, provider, subject)
+         if owner is None:
+             raise EntityNotFoundError("User", user_id)
+         if owner != user_id:
+             raise OAuthSubjectAlreadyLinked
+         logger.debug("oauth_account_linked_postgres", user_id=str(user_id), provider=provider)
+ 
+-    async def delete_for_user(self, user_id: UUID) -> int:
++    async def delete_for_user(self, user_id: UUID, *, conn: asyncpg.Connection | None = None) -> int:
+         """Delete every link of the account."""
+-        async with ConnectionPoolManager.acquire(self._pool_name) as conn:
+-            result = await conn.execute("DELETE FROM public.oauth_accounts WHERE user_id = $1", user_id)
++        async with self._connection(conn) as db:
++            result = await db.execute("DELETE FROM public.oauth_accounts WHERE user_id = $1", user_id)
+         return int(result.split()[-1])
+diff --git a/services/user-service/src/infrastructure/postgres_repository.py b/services/user-service/src/infrastructure/postgres_repository.py
+index 6664967..6bca11b 100644
+--- a/services/user-service/src/infrastructure/postgres_repository.py
++++ b/services/user-service/src/infrastructure/postgres_repository.py
+@@ -53,6 +53,7 @@ from ..domain.value_objects import (
+     ConsentType,
+     UserRole,
+ )
++from .oauth_account_repository import OAuthAccountRepository
+ from .repository import (
+     AccountTokenPurpose,
+     AccountTokenRepository,
+@@ -60,6 +61,7 @@ from .repository import (
+     DuplicateEntityError,
+     EntityNotFoundError,
+     ErasureRequestRepository,
++    ExternalIdentity,
+     RepositoryError,
+     UserPreferencesRepository,
+     UserRepository,
+@@ -268,8 +270,10 @@ class PostgresUserRepository(UserRepository):
+         preferences: UserPreferences,
+         *,
+         preferences_repository: UserPreferencesRepository,
++        external_identity: ExternalIdentity | None = None,
++        oauth_account_repository: OAuthAccountRepository | None = None,
+     ) -> User:
+-        """Save a new user and their preferences in one transaction; ``preferences_repository`` is not used."""
++        """Save a new user, their preferences and their link in one transaction; ``preferences_repository`` is not used."""
+         values = _user_insert_args(user)
+         try:
+             async with ConnectionPoolManager.transaction(self._pool_name) as conn:
+@@ -278,6 +282,9 @@ class PostgresUserRepository(UserRepository):
+                     PREFERENCES_INSERT_SQL.format(schema=self._schema),
+                     *_preferences_insert_args(preferences),
+                 )
++                if external_identity is not None:
++                    await oauth_account_repository.link(
++                        user.user_id, external_identity.provider, external_identity.subject, conn=conn)
+         except asyncpg.UniqueViolationError:
+             # ``from None``: asyncpg's detail quotes the colliding value.
+             raise DuplicateEntityError("User", user.email) from None
+@@ -442,6 +449,16 @@ class PostgresUserRepository(UserRepository):
+             query, user_id, AccountStatus.INACTIVE.value, scrubbed["email"], scrubbed["email_hash"],
+             scrubbed["display_name"], codec.active_key_id) is not None
+ 
++    async def anonymize_with_links(
++        self, user_id: UUID, *, oauth_account_repository: OAuthAccountRepository,
++    ) -> int | None:
++        """Scrub the user and delete their links in one PostgreSQL transaction."""
++        async with self._changes(ConnectionPoolManager.transaction(self._pool_name)) as conn:
++            # The update waits for a link whose insert holds the account's lock; the delete after it sees that row.
++            if not await self.anonymize(user_id, conn=conn):
++                return None
++            return await oauth_account_repository.delete_for_user(user_id, conn=conn)
++
+     async def delete(self, user_id: UUID) -> bool:
+         """Delete a user by ID (hard delete) from PostgreSQL."""
+         query = f"DELETE FROM {self._table} WHERE id = $1"
+@@ -1054,8 +1071,10 @@ class PostgresAccountTokenRepository(AccountTokenRepository):
+         return int(result.split()[-1])
+ 
+ 
+-# What a request still running can have stored since the store erase, by store name. A new table of the user's rows that
+-# has an insert like the ones above belongs here too.
++# What the transaction that ends an account deletes, by store name: the rows that a request still running can have stored
++# since the store erase, and the links to external accounts, which are no store of ``UserDataErasure``: the only way in
++# must stay for as long as the account does. A new table of the user's rows that has an insert like the ones above belongs
++# here too.
+ LATE_ROWS_SQL = {
+     "user_preferences": "DELETE FROM public.user_preferences WHERE user_id = $1",
+     "clinician_assignments": "DELETE FROM public.clinician_patient_assignments WHERE patient_id = $1 OR clinician_id = $1",
+@@ -1091,12 +1110,13 @@ class PostgresErasureRequestRepository(ErasureRequestRepository):
+         *,
+         request_id: UUID,
+         reason: str,
+-        local_stores: Mapping[str, int],
++        local_stores: dict[str, int],
+         expected_services: Sequence[str],
+         publish: Callable[[Any], Awaitable[None]],
+         user_repository: UserRepository,
++        oauth_account_repository: OAuthAccountRepository | None = None,
+     ) -> bool:
+-        """Anonymise the user, store the request and publish on one connection, in one transaction."""
++        """Anonymise the user, delete ``LATE_ROWS_SQL``, store the request and publish, in one transaction."""
+         lock_sql = "SELECT id FROM public.users WHERE id = $1 AND deleted_at IS NULL FOR NO KEY UPDATE"
+         request_sql = """
+             INSERT INTO public.erasure_requests
+@@ -1104,19 +1124,20 @@ class PostgresErasureRequestRepository(ErasureRequestRepository):
+             SELECT $1, $2, $3, $4, $5, CASE WHEN done THEN 'complete' ELSE 'fanout' END, CASE WHEN done THEN now() END
+             FROM (SELECT cardinality($4::text[]) = 0 AS done) AS request
+         """
+-        stores = dict(local_stores)
++        if oauth_account_repository is not None:
++            local_stores.setdefault("oauth_accounts", 0)
+         # As the user: user_preferences is under row level security, and a delete as anyone else removes nothing.
+         with acting_as_user(user_id):
+             async with self._transaction() as conn:
+                 # First, so that the deletes below see every row whose insert held the account's lock.
+                 if await conn.fetchval(lock_sql, user_id) is None:
+                     return False
+-                for store, delete_sql in LATE_ROWS_SQL.items():
+-                    if late := int((await conn.execute(delete_sql, user_id)).split()[-1]):
+-                        stores[store] = stores.get(store, 0) + late
+                 if not await user_repository.anonymize(user_id, conn=conn):
+                     raise EntityNotFoundError("User", user_id)  # cannot happen under the lock; rolls back
+-                await conn.execute(request_sql, request_id, user_id, reason, list(expected_services), stores)
++                for store, delete_sql in LATE_ROWS_SQL.items():
++                    if late := int((await conn.execute(delete_sql, user_id)).split()[-1]):
++                        local_stores[store] = local_stores.get(store, 0) + late
++                await conn.execute(request_sql, request_id, user_id, reason, list(expected_services), local_stores)
+                 await publish(conn)
+         return True
+ 
+diff --git a/services/user-service/src/infrastructure/repository.py b/services/user-service/src/infrastructure/repository.py
+index 9ed3f65..8eed2ae 100644
+--- a/services/user-service/src/infrastructure/repository.py
++++ b/services/user-service/src/infrastructure/repository.py
+@@ -11,6 +11,7 @@ from __future__ import annotations
+ 
+ from abc import ABC, abstractmethod
+ from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
++from dataclasses import dataclass, field
+ from datetime import datetime, timedelta, timezone
+ from typing import TYPE_CHECKING, Any, Literal
+ from uuid import UUID
+@@ -26,6 +27,8 @@ from ..domain.value_objects import ClinicianContact, ConsentRecord, ConsentType,
+ if TYPE_CHECKING:
+     import asyncpg
+ 
++    from .oauth_account_repository import OAuthAccountRepository
++
+ logger = structlog.get_logger(__name__)
+ 
+ 
+@@ -104,6 +107,14 @@ class ConcurrencyError(RepositoryError):
+ # --- Abstract Repositories ---
+ 
+ 
++@dataclass(frozen=True)
++class ExternalIdentity:
++    """An account at another provider that signs in to one of ours. ``subject`` names a person: it is not printed."""
++
++    provider: str
++    subject: str = field(repr=False)
++
++
+ class UserRepository(ABC):
+     """
+     Abstract repository for user persistence.
+@@ -136,9 +147,11 @@ class UserRepository(ABC):
+         preferences: UserPreferences,
+         *,
+         preferences_repository: UserPreferencesRepository,
++        external_identity: ExternalIdentity | None = None,
++        oauth_account_repository: OAuthAccountRepository | None = None,
+     ) -> User:
+         """
+-        Save a new user and their preferences: both are stored, or neither (MVP-106).
++        Save a new user, their preferences and their link to an external identity: all are stored, or nothing (MVP-106).
+ 
+         Call it inside ``acting_as_user(user.user_id)``: preferences are under per-user RLS.
+ 
+@@ -147,12 +160,15 @@ class UserRepository(ABC):
+             preferences: The new user's preferences
+             preferences_repository: Where an in-memory implementation stores the preferences.
+                 SQL implementations write both rows in one transaction and ignore it.
++            external_identity: The identity that signs in to the new account, if there is one
++            oauth_account_repository: Stores that link; needed with ``external_identity``
+ 
+         Returns:
+             Saved user
+ 
+         Raises:
+             DuplicateEntityError: If email already exists
++            OAuthSubjectAlreadyLinked: If the external identity has an account
+         """
+         pass
+ 
+@@ -272,6 +288,23 @@ class UserRepository(ABC):
+         """
+         pass
+ 
++    @abstractmethod
++    async def anonymize_with_links(
++        self, user_id: UUID, *, oauth_account_repository: OAuthAccountRepository,
++    ) -> int | None:
++        """
++        ``anonymize``, and then delete the user's links to external accounts: both or neither.
++
++        For an erasure without a request; ``ErasureRequestRepository.finalize`` does the same for one with a request.
++
++        Returns:
++            Number of links deleted, or None if the row does not exist
++
++        Raises:
++            RepositoryError: The database refused a statement. The text quotes nothing.
++        """
++        pass
++
+     @abstractmethod
+     async def delete(self, user_id: UUID) -> bool:
+         """
+@@ -682,26 +715,30 @@ class ErasureRequestRepository(ABC):
+         *,
+         request_id: UUID,
+         reason: str,
+-        local_stores: Mapping[str, int],
++        local_stores: dict[str, int],
+         expected_services: Sequence[str],
+         publish: Callable[[Any], Awaitable[None]],
+         user_repository: UserRepository,
++        oauth_account_repository: OAuthAccountRepository | None = None,
+     ) -> bool:
+         """
+-        The last step of an erasure: anonymise the user, store the request and publish ``user.deleted``, all or none.
++        The last step of an erasure: anonymise the user, delete the links to external accounts, store the request and
++        publish ``user.deleted``, all or none.
+ 
+         A database implementation locks the account first, and erases once more what a request that was still running
+-        stored after the store erase; ``local_stores`` then counts those rows too. Without expected services the
+-        request is complete at once.
++        stored after the store erase. Without expected services the request is complete at once.
+ 
+         Args:
+             user_id: The user
+             request_id: Id of the new request
+             reason: A reason code of at most 32 characters
+-            local_stores: Rows that this service erased, per store
++            local_stores: Rows that this service erased, per store. The rows that are erased here are added to it, so
++                it is right only after a success
+             expected_services: The services that must report
+             publish: Captures the event on the connection it gets; its error undoes everything
+             user_repository: Store of the account
++            oauth_account_repository: When given, ``local_stores`` gets ``oauth_accounts``, also for 0 links. An
++                in-memory implementation deletes the links there; SQL implementations delete the rows themselves
+ 
+         Returns:
+             False if the user does not exist or is deleted; nothing is written or published then
+diff --git a/services/user-service/src/main.py b/services/user-service/src/main.py
+index 76a70f1..f1c3493 100644
+--- a/services/user-service/src/main.py
++++ b/services/user-service/src/main.py
+@@ -44,7 +44,6 @@ from .api_auth import auth_router
+ from .internal_api import internal_router
+ from .identity_wiring import _is_strict, start_identity, stop_identity
+ from .infrastructure.jwt_service import JWTService, TokenBlacklist
+-from .infrastructure.oauth_account_repository import LinksErasedWithAccount
+ from .infrastructure.password_service import PasswordService
+ from .infrastructure.token_service import TokenService, create_token_service
+ from .infrastructure.postgres_repository import PostgresAccountTokenRepository, PostgresErasureRequestRepository
+@@ -248,7 +247,6 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
+     consent_repository = repository_factory.get_consent_repository()
+ 
+     # --- 4. Domain Layer ---
+-    has_account_links = getattr(state, "oauth_account_repository", None) is not None  # set by identity (WS-08.12)
+     user_service = UserService(
+         user_repository=user_repository,
+         preferences_repository=preferences_repository,
+@@ -262,7 +260,7 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
+         erasure_request_repository=PostgresErasureRequestRepository(),
+         event_plane=runtime.event_plane,
+         erase_events=erase_user_events if runtime.event_plane is not None else None,
+-        oauth_account_repository=LinksErasedWithAccount() if has_account_links else None,
++        oauth_account_repository=state.oauth_account_repository,  # set by identity (WS-08.12)
+         strict=_is_strict(SPEC.environment),
+         consent_policy=ConsentPolicySettings(),  # an invalid document version refuses the start
+     )
+diff --git a/services/user-service/src/oauth.py b/services/user-service/src/oauth.py
+index ba6aabb..5c8db44 100644
+--- a/services/user-service/src/oauth.py
++++ b/services/user-service/src/oauth.py
+@@ -81,7 +81,7 @@ from .infrastructure.oauth_google import (
+     exchange_code_for_tokens,
+     verify_id_token_async,
+ )
+-from .infrastructure.repository import EntityNotFoundError
++from .infrastructure.repository import EntityNotFoundError, ExternalIdentity
+ 
+ logger = structlog.get_logger(__name__)
+ 
+@@ -869,7 +869,8 @@ async def resolve_google_user(svc: Any, identity: GoogleIdentity) -> GoogleResol
+         user = await _create_google_user(svc, identity, address)
+         if user is not None:
+             return GoogleResolution("user", user, user.user_id)
+-        # Perhaps the address was taken since the read above, even by another sign-in of the same person.
++        # Perhaps another sign-in of the same person was first, or the address was taken since the read above. Or the
++        # account was stored after all: a lost reply can follow the commit, and its link then leads to it.
+         linked = await _linked_account(svc, identity, address)
+         if linked is not None:
+             return linked
+@@ -907,7 +908,8 @@ async def _linked_account(svc: Any, identity: GoogleIdentity, address: str) -> G
+ async def _create_google_user(svc: Any, identity: GoogleIdentity, address: str) -> Any | None:
+     """A new verified and ACTIVE account, linked to the subject; None if it was refused, for example for a taken address.
+ 
+-    It gets a random password that nobody knows: login is via Google.
++    Account and link are stored together: without the link nobody could use the account, and it would keep the address
++    from its owner. It gets a random password that nobody knows: login is via Google.
+     """
+     password_hash = await svc.password_service.hash_password_async(secrets.token_urlsafe(32))
+     result = await svc.user_service.create_user(
+@@ -915,40 +917,9 @@ async def _create_google_user(svc: Any, identity: GoogleIdentity, address: str)
+         password_hash=password_hash,
+         display_name=identity.name or address.split("@", 1)[0],
+         send_verification_email=False,  # Google has proved the address
++        external_identity=ExternalIdentity(_GOOGLE, identity.provider_user_id),
+     )
+-    user = result.user if result.success else await _unconfirmed_new_account(svc, address, password_hash)
+-    if user is None:
+-        return None
+-
+-    user_id = user.user_id
+-    try:
+-        await svc.oauth_account_repository.link(user_id, _GOOGLE, identity.provider_user_id)
+-    except Exception as exc:
+-        # Without the link nobody can use the account, and it would keep the address from its owner.
+-        logger.error("google_oauth_new_account_not_linked", user_id=str(user_id), error_type=type(exc).__name__)
+-        try:
+-            await svc.user_repository.delete(user_id)
+-        except Exception as cleanup:
+-            logger.error("google_oauth_new_account_not_removed", user_id=str(user_id), error_type=type(cleanup).__name__)
+-        raise _account_not_created() from None
+-    return await _mark_email_verified(svc, user)
+-
+-
+-async def _unconfirmed_new_account(svc: Any, address: str, password_hash: str) -> Any | None:
+-    """The account that a refused ``create_user`` stored after all, or None: a lost reply can follow the commit.
+-
+-    Only this sign-in knows the salted hash of its random password, so an account that has it is its own and nobody
+-    else's. Left behind, it would keep the address from its owner.
+-    """
+-    try:
+-        user = await svc.user_repository.get_by_email(address)
+-    except Exception as exc:
+-        logger.error("google_oauth_new_account_state_unknown", error_type=type(exc).__name__)
+-        raise _account_not_created() from None
+-    if user is None or user.password_hash != password_hash:
+-        return None
+-    logger.warning("google_oauth_new_account_recovered", user_id=str(user.user_id))
+-    return user
++    return await _mark_email_verified(svc, result.user) if result.success else None
+ 
+ 
+ def _account_not_created() -> HTTPException:
+diff --git a/services/user-service/tests/fixtures.py b/services/user-service/tests/fixtures.py
+index 16c675a..e65dd0e 100644
+--- a/services/user-service/tests/fixtures.py
++++ b/services/user-service/tests/fixtures.py
+@@ -9,7 +9,8 @@ from __future__ import annotations
+ import asyncio
+ import hashlib
+ import secrets
+-from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
++from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
++from contextlib import asynccontextmanager
+ from dataclasses import replace
+ from datetime import datetime, timedelta, timezone
+ from typing import Any
+@@ -79,12 +80,18 @@ class InMemoryUserRepository(UserRepository):
+         preferences: UserPreferences,
+         *,
+         preferences_repository: UserPreferencesRepository,
++        external_identity: Any = None,
++        oauth_account_repository: Any = None,
+     ) -> User:
+-        """Save a new user and their preferences; a preferences failure removes the user again."""
++        """Save a new user, their preferences and their link; a failure of a later part removes the others again."""
+         saved = await self.save(user)
+         try:
+             await preferences_repository.save(preferences)
++            if external_identity is not None:
++                await oauth_account_repository.link(
++                    user.user_id, external_identity.provider, external_identity.subject, conn=object())
+         except BaseException:
++            await preferences_repository.delete(user.user_id)
+             await self.delete(user.user_id)
+             raise
+         return saved
+@@ -197,6 +204,29 @@ class InMemoryUserRepository(UserRepository):
+             self._backup.discard(user_id)
+             return True
+ 
++    @asynccontextmanager
++    async def all_or_nothing(self, user_id: UUID, oauth_accounts: Any) -> AsyncIterator[None]:
++        """If the block fails, put the user's row and the links back, as the rollback of a transaction does."""
++        row, on_backup = self._users[user_id].model_copy(), user_id in self._backup
++        links = dict(getattr(oauth_accounts, "_links", {}))
++        try:
++            yield
++        except BaseException:
++            await self.overwrite(row)
++            if on_backup:
++                self._backup.add(user_id)
++            if links:
++                oauth_accounts._links = links
++            raise
++
++    async def anonymize_with_links(self, user_id: UUID, *, oauth_account_repository: Any) -> int | None:
++        """Scrub the user, then delete the links; both or neither."""
++        if user_id not in self._users:
++            return None
++        async with self.all_or_nothing(user_id, oauth_account_repository):
++            await self.anonymize(user_id)
++            return await oauth_account_repository.delete_for_user(user_id, conn=object())
++
+     async def delete(self, user_id: UUID) -> bool:
+         """Delete a user by ID (hard delete)."""
+         async with self._lock:
+@@ -652,17 +682,22 @@ class InMemoryErasureRequestRepository(ErasureRequestRepository):
+         *,
+         request_id: UUID,
+         reason: str,
+-        local_stores: Mapping[str, int],
++        local_stores: dict[str, int],
+         expected_services: Sequence[str],
+         publish: Callable[[Any], Awaitable[None]],
+         user_repository: InMemoryUserRepository,
++        oauth_account_repository: Any = None,
+     ) -> bool:
+-        """Anonymise the user and store the request, but only once ``publish`` has succeeded."""
++        """Anonymise the user, delete the links, publish and store the request; a failure undoes what came before."""
+         if user_repository._live(user_id) is None:
+             return False
+         self.last_conn = object()
+-        await publish(self.last_conn)
+-        await user_repository.anonymize(user_id, conn=self.last_conn)
++        async with user_repository.all_or_nothing(user_id, oauth_account_repository):
++            await user_repository.anonymize(user_id, conn=self.last_conn)
++            if oauth_account_repository is not None:
++                local_stores["oauth_accounts"] = await oauth_account_repository.delete_for_user(
++                    user_id, conn=self.last_conn)
++            await publish(self.last_conn)
+         now = self.now()
+         self.reasons[request_id], self.local_stores[request_id] = reason, dict(local_stores)
+         self.sent_at[request_id] = now
+diff --git a/services/user-service/tests/identity_testkit.py b/services/user-service/tests/identity_testkit.py
+index 6cc07c1..5ccbbd9 100644
+--- a/services/user-service/tests/identity_testkit.py
++++ b/services/user-service/tests/identity_testkit.py
+@@ -37,7 +37,6 @@ from src.domain.value_objects import AccountStatus, UserRole
+ from src.infrastructure.jwt_service import InMemoryTokenBlacklist, JWTConfig, JWTService
+ from src.infrastructure.oauth_account_repository import (
+     InMemoryOAuthAccountRepository,
+-    LinksErasedWithAccount,
+     OAuthSubjectAlreadyLinked,  # noqa: F401 - for tests/realinfra, like the Postgres repositories below
+     PostgresOAuthAccountRepository,  # noqa: F401
+ )
+@@ -120,7 +119,7 @@ def build_identity_state(**overrides: Any) -> IdentityTestState:
+         account_token_repository=account_tokens,
+         user_service=UserService(user_repository=users, preferences_repository=prefs,
+                                  consent_repository=consents, password_service=passwords,
+-                                 account_token_repository=account_tokens, oauth_account_repository=LinksErasedWithAccount()),
++                                 account_token_repository=account_tokens, oauth_account_repository=oauth_accounts),
+         session_manager=sessions,
+         session_revoker=revoker,
+         rotation_store=InMemoryRefreshRotationStore(),
+diff --git a/services/user-service/tests/test_mvp_029_erasure_fanout.py b/services/user-service/tests/test_mvp_029_erasure_fanout.py
+index 49ad6a6..c1d9a01 100644
+--- a/services/user-service/tests/test_mvp_029_erasure_fanout.py
++++ b/services/user-service/tests/test_mvp_029_erasure_fanout.py
+@@ -118,26 +118,20 @@ def test_mvp_029_the_expected_services_are_the_seven_that_hold_phi() -> None:
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_mvp_029_event_rows_and_oauth_accounts_are_stores_when_given() -> None:
+-    seen: list[tuple[str, UUID]] = []
+-
+-    class _OAuthAccounts:
+-        async def delete_for_user(self, user_id: UUID) -> int:
+-            seen.append(("oauth", user_id))
+-            return 1
++async def test_mvp_029_event_rows_are_a_store_when_given() -> None:
++    """The links to external accounts are none: they end with the account (WS-14.F4)."""
++    seen: list[UUID] = []
+ 
+     async def _erase_events(user_id: UUID) -> int:
+-        seen.append(("events", user_id))
++        seen.append(user_id)
+         return 2
+ 
+     uid = uuid4()
+     erasure = build_user_data_erasure(InMemoryUserRepository(), InMemoryUserPreferencesRepository(),
+-                                      erase_events=_erase_events, oauth_account_repository=_OAuthAccounts())
+-    assert set(erasure.store_names) == {
+-        "user_preferences", "clinician_assignments", "event_tables", "oauth_accounts"}
++                                      erase_events=_erase_events)
++    assert set(erasure.store_names) == {"user_preferences", "clinician_assignments", "event_tables"}
+     report = await erasure.erase(str(uid))
+-    assert (report.deleted["event_tables"], report.deleted["oauth_accounts"]) == (2, 1)
+-    assert sorted(seen, key=lambda call: call[0]) == [("events", uid), ("oauth", uid)]
++    assert report.deleted["event_tables"] == 2 and seen == [uid]
+ 
+ 
+ @pytest.mark.asyncio
+@@ -145,7 +139,7 @@ async def test_mvp_029_the_service_erases_events_and_oauth_accounts_before_it_pu
+     steps: list[str] = []
+ 
+     class _OAuthAccounts:
+-        async def delete_for_user(self, user_id: UUID) -> int:
++        async def delete_for_user(self, user_id: UUID, *, conn=None) -> int:
+             steps.append("oauth")
+             return 1
+ 
+diff --git a/services/user-service/tests/test_mvp_102_oauth_link_by_subject.py b/services/user-service/tests/test_mvp_102_oauth_link_by_subject.py
+index e10ef26..6473611 100644
+--- a/services/user-service/tests/test_mvp_102_oauth_link_by_subject.py
++++ b/services/user-service/tests/test_mvp_102_oauth_link_by_subject.py
+@@ -231,7 +231,7 @@ async def test_mvp_102_a_new_account_gets_no_verification_email(monkeypatch):
+         assert set(_params(await google_round_trip(c))) == {"code"}
+ 
+ 
+-async def test_mvp_102_an_account_that_cannot_be_linked_is_removed_again(monkeypatch):
++async def test_mvp_102_an_account_that_cannot_be_linked_is_not_made(monkeypatch):
+     """Nobody knows its password, so it would block the address for its owner."""
+     app, state = build_identity_app()
+     enable_google_oauth(state, identity=_identity())
+@@ -240,24 +240,11 @@ async def test_mvp_102_an_account_that_cannot_be_linked_is_removed_again(monkeyp
+             outage.setattr(state.oauth_account_repository, "link", _down)
+             assert _params(await google_round_trip(c)) == {"error": ["oauth_failed"]}
+         [line] = [e for e in logs if e["log_level"] == "error"]
+-        assert (line["event"], line["error_type"]) == ("google_oauth_new_account_not_linked", "ConnectionError")
++        assert (line["event"], line["error_type"]) == ("user_creation_failed", "ConnectionError")
+         assert "synthetic-secret" not in repr(logs) and await state.user_repository.count() == 0
+         assert set(_params(await google_round_trip(c))) == {"code"}
+ 
+ 
+-async def test_mvp_102_an_account_that_cannot_be_removed_either_is_named_in_the_log(monkeypatch):
+-    app, state = build_identity_app()
+-    enable_google_oauth(state, identity=_identity())
+-    monkeypatch.setattr(state.oauth_account_repository, "link", _down)
+-    monkeypatch.setattr(state.user_repository, "delete", _down)
+-    async with client_for(app) as c:
+-        with capture_logs() as logs:
+-            assert _params(await google_round_trip(c)) == {"error": ["oauth_failed"]}
+-    left = await state.user_repository.get_by_email("owner@example.com")
+-    [line] = [e for e in logs if e["event"] == "google_oauth_new_account_not_removed"]
+-    assert (line["log_level"], line["user_id"]) == ("error", str(left.user_id)) and "synthetic-secret" not in repr(logs)
+-
+-
+ async def test_mvp_102_an_account_left_unverified_is_repaired_at_the_next_sign_in(monkeypatch):
+     app, state = build_identity_app()
+     enable_google_oauth(state, identity=_identity())
+@@ -296,18 +283,16 @@ async def test_mvp_102_a_sign_up_whose_commit_was_not_confirmed_is_finished(monk
+     app, state = build_identity_app()
+     enable_google_oauth(state, identity=_identity())
+     async with client_for(app) as c:
+-        with monkeypatch.context() as outage, capture_logs() as logs:
++        with monkeypatch.context() as outage:
+             _lose_the_reply(state, outage)
+             assert set(_params(await google_round_trip(c))) == {"code"}
+         assert set(_params(await google_round_trip(c))) == {"code"}
+     user = await state.user_repository.get_by_email("owner@example.com")
+     assert (user.status, user.email_verified) == (AccountStatus.ACTIVE, True) and await state.user_repository.count() == 1
+     assert await state.oauth_account_repository.get_user_id("google", "g-own") == user.user_id
+-    [line] = [e for e in logs if e["event"] == "google_oauth_new_account_recovered"]
+-    assert (line["log_level"], line["user_id"]) == ("warning", str(user.user_id)) and "synthetic-secret" not in repr(logs)
+ 
+ 
+-async def test_mvp_102_an_unconfirmed_sign_up_that_cannot_be_linked_is_removed(monkeypatch):
++async def test_mvp_102_an_unconfirmed_sign_up_that_cannot_be_linked_leaves_no_account(monkeypatch):
+     app, state = build_identity_app()
+     enable_google_oauth(state, identity=_identity())
+     async with client_for(app) as c:
+@@ -319,22 +304,26 @@ async def test_mvp_102_an_unconfirmed_sign_up_that_cannot_be_linked_is_removed(m
+         assert set(_params(await google_round_trip(c))) == {"code"}
+ 
+ 
+-async def test_mvp_102_an_unconfirmed_sign_up_that_cannot_be_checked_is_logged(monkeypatch):
++async def test_mvp_102_an_unconfirmed_sign_up_that_cannot_be_checked_is_finished_by_the_next_one(monkeypatch):
++    """Its link was stored with it, so nothing is left half-made."""
+     app, state = build_identity_app()
+     enable_google_oauth(state, identity=_identity())
+-    read, reads = state.user_repository.get_by_email, []
++    read, reads = state.oauth_account_repository.get_user_id, []
+ 
+-    async def down_after_the_first(email: str) -> Any:
+-        reads.append(email)
+-        return await read(email) if len(reads) == 1 else await _down()
++    async def down_after_the_first(provider: str, subject: str) -> Any:
++        reads.append(subject)
++        return await read(provider, subject) if len(reads) == 1 else await _down()
+ 
+-    _lose_the_reply(state, monkeypatch)
+-    monkeypatch.setattr(state.user_repository, "get_by_email", down_after_the_first)
+     async with client_for(app) as c:
+-        with capture_logs() as logs:
++        with monkeypatch.context() as outage, capture_logs() as logs:
++            _lose_the_reply(state, outage)
++            outage.setattr(state.oauth_account_repository, "get_user_id", down_after_the_first)
+             assert _params(await google_round_trip(c)) == {"error": ["oauth_failed"]}
+-    [line] = [e for e in logs if e["event"] == "google_oauth_new_account_state_unknown"]
+-    assert (line["log_level"], line["error_type"]) == ("error", "ConnectionError") and "synthetic-secret" not in repr(logs)
++        [line] = [e for e in logs if e["event"] == "google_oauth_callback_failed"]
++        assert (line["log_level"], line["error_type"]) == ("error", "ConnectionError")
++        assert "synthetic-secret" not in repr(logs)
++        assert set(_params(await google_round_trip(c))) == {"code"}
++    assert await state.user_repository.count() == 1
+ 
+ 
+ @pytest.mark.parametrize("linked", [True, False])
+@@ -691,33 +680,22 @@ async def test_mvp_102_a_failed_deletion_that_cannot_be_checked_either_keeps_the
+ 
+ 
+ async def test_mvp_102_a_local_deletion_whose_commit_was_not_confirmed_leaves_no_link(monkeypatch):
+-    """The read after it shows that the account has ended, so its link goes and the person can start again."""
++    """The account ended together with its link, so the person can start again."""
+     app, state = build_identity_app()
+     enable_google_oauth(state, identity=_identity())
+-    anonymize = state.user_repository.anonymize
++    last_step = state.user_repository.anonymize_with_links
+ 
+     async def lost(*args: Any, **kwargs: Any) -> Any:
+-        await anonymize(*args, **kwargs)
++        await last_step(*args, **kwargs)
+         raise ConnectionError("synthetic-secret")
+ 
+-    monkeypatch.setattr(state.user_repository, "anonymize", lost)
++    monkeypatch.setattr(state.user_repository, "anonymize_with_links", lost)
+     async with client_for(app) as c:
+         assert _error(await _delete_account(c)) == (503, "ERASURE_INCOMPLETE")
+         assert await state.oauth_account_repository.get_user_id("google", "g-own") is None
+         assert set(_params(await google_round_trip(c))) == {"code"}
+ 
+ 
+-async def test_mvp_102_a_link_that_outlives_a_local_deletion_is_logged_and_does_not_change_the_answer(monkeypatch):
+-    app, state = build_identity_app()
+-    enable_google_oauth(state, identity=_identity())
+-    monkeypatch.setattr(state.oauth_account_repository, "delete_for_user", _down)
+-    async with client_for(app) as c:
+-        with capture_logs() as logs:
+-            assert (await _delete_account(c)).status_code == 202
+-    [line] = [e for e in logs if e["event"] == "erased_account_links_not_removed"]
+-    assert (line["log_level"], line["error_type"]) == ("error", "ConnectionError") and "synthetic-secret" not in repr(logs)
+-
+-
+ async def test_mvp_102_the_service_keeps_the_links_while_an_erasure_is_not_finished():
+     """The wiring of ``main``: without a database every other store fails here."""
+     state = await main.build_user_service_state(fake_runtime(redis=None), FastAPI())
+@@ -725,7 +703,7 @@ async def test_mvp_102_the_service_keeps_the_links_while_an_erasure_is_not_finis
+     await state.oauth_account_repository.link(owner, "google", "g-own")
+     with pytest.raises(ErasureIncomplete) as failed:
+         await state.user_service._get_user_data_erasure().erase(str(owner))
+-    assert "oauth_accounts" in failed.value.report.deleted
++    assert "oauth_accounts" not in failed.value.report.deleted
+     assert await state.oauth_account_repository.get_user_id("google", "g-own") == owner
+ 
+ 
+diff --git a/services/user-service/tests/test_mvp_105_audit_events.py b/services/user-service/tests/test_mvp_105_audit_events.py
+index 57cea56..df91559 100644
+--- a/services/user-service/tests/test_mvp_105_audit_events.py
++++ b/services/user-service/tests/test_mvp_105_audit_events.py
+@@ -575,7 +575,7 @@ async def test_mvp_105_a_deletion_the_user_did_not_ask_for_is_not_put_down_to_th
+ 
+ async def test_mvp_105_a_local_erasure_and_every_store_name_reach_the_row_whole(audits) -> None:
+     """Outside strict there may be no fan-out, so no request id. A text over 128 characters would be redacted."""
+-    async def _none(user_id) -> int:
++    async def _none(user_id, *, conn=None) -> int:
+         return 0
+ 
+     svc = _svc(event_plane=None, erase_events=_none, oauth_account_repository=SimpleNamespace(delete_for_user=_none))
+diff --git a/services/user-service/tests/test_mvp_107_runtime_adoption.py b/services/user-service/tests/test_mvp_107_runtime_adoption.py
+index 46ad5f2..f116599 100644
+--- a/services/user-service/tests/test_mvp_107_runtime_adoption.py
++++ b/services/user-service/tests/test_mvp_107_runtime_adoption.py
+@@ -216,9 +216,9 @@ async def test_mvp_029_dev_without_an_event_plane_boots_without_a_tracker(monkey
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_mvp_029_the_oauth_account_store_is_erased_once_identity_provides_it(monkeypatch) -> None:
++async def test_mvp_029_the_deletion_gets_the_oauth_account_store_that_identity_provides(monkeypatch) -> None:
+     class _OAuthAccounts:
+-        async def delete_for_user(self, user_id) -> int:
++        async def delete_for_user(self, user_id, *, conn=None) -> int:
+             return 0
+ 
+     start_identity = main.start_identity
+@@ -229,7 +229,8 @@ async def test_mvp_029_the_oauth_account_store_is_erased_once_identity_provides_
+ 
+     monkeypatch.setattr(main, "start_identity", _with_oauth_accounts)
+     state = await main.build_user_service_state(fake_runtime(redis=None), FastAPI())
+-    assert "oauth_accounts" in state.user_service._get_user_data_erasure().store_names
++    # Not one of the stores, which are erased while the account is still live (WS-14.F4).
++    assert isinstance(state.user_service._oauth_accounts, _OAuthAccounts)
+ 
+ 
+ @pytest.mark.asyncio
+diff --git a/services/user-service/tests/test_mvp_212_session_bound_refresh.py b/services/user-service/tests/test_mvp_212_session_bound_refresh.py
+index acfa27e..b00b5a0 100644
+--- a/services/user-service/tests/test_mvp_212_session_bound_refresh.py
++++ b/services/user-service/tests/test_mvp_212_session_bound_refresh.py
+@@ -486,13 +486,13 @@ async def test_mvp_212_a_wrong_current_password_ends_nothing():
+ 
+ def _lose_the_answer(monkeypatch, state) -> None:
+     """The last step of the erasure is stored, but its answer never arrives: the service reports a failure."""
+-    anonymize = state.user_repository.anonymize
++    last_step = state.user_repository.anonymize_with_links
+ 
+     async def stored_but_unanswered(*args, **kwargs):
+-        await anonymize(*args, **kwargs)
++        await last_step(*args, **kwargs)
+         raise ConnectionError("synthetic-secret")
+ 
+-    monkeypatch.setattr(state.user_repository, "anonymize", stored_but_unanswered)
++    monkeypatch.setattr(state.user_repository, "anonymize_with_links", stored_but_unanswered)
+ 
+ 
+ @pytest.mark.parametrize("failing, answer", [
+diff --git a/services/user-service/tests/test_oauth_endpoints.py b/services/user-service/tests/test_oauth_endpoints.py
+index 55ff3fb..17101bd 100644
+--- a/services/user-service/tests/test_oauth_endpoints.py
++++ b/services/user-service/tests/test_oauth_endpoints.py
+@@ -106,11 +106,13 @@ def _build_oauth_app(
+         state.user_repository = InMemoryUserRepository()
+         state.preferences_repository = InMemoryUserPreferencesRepository()
+         state.consent_repository = InMemoryConsentRepository()
++        state.oauth_account_repository = InMemoryOAuthAccountRepository()
+         state.user_service = UserService(
+             user_repository=state.user_repository,
+             preferences_repository=state.preferences_repository,
+             consent_repository=state.consent_repository,
+             password_service=state.password_service,
++            oauth_account_repository=state.oauth_account_repository,
+         )
+         state.session_manager = SessionManager(SessionConfig(
+             secret_key="test_secret_key_for_pytest_only_not_for_production_use_minimum_32_chars",
+@@ -124,7 +126,6 @@ def _build_oauth_app(
+         state.oauth_settings = _TEST_SETTINGS if configured else None
+         state.oauth_state_store = _store
+         state.oauth_code_store = InMemoryOneTimeCodeStore()
+-        state.oauth_account_repository = InMemoryOAuthAccountRepository()
+         state.oauth_allowed_origins = parse_allowed_origins("https://app.example")
+         state.oauth_http_client_factory = lambda: _client
+         state.oauth_id_token_verifier = verifier or _stub_verifier_for("someone@example.com")
+diff --git a/services/user-service/tests/test_ws14_f4_links_with_the_account.py b/services/user-service/tests/test_ws14_f4_links_with_the_account.py
+new file mode 100644
+index 0000000..818e24f
+--- /dev/null
++++ b/services/user-service/tests/test_ws14_f4_links_with_the_account.py
+@@ -0,0 +1,300 @@
++"""WS-14.F4: the links to external accounts begin and end in the transaction of their account."""
++from __future__ import annotations
++
++from types import SimpleNamespace
++from typing import Any
++from urllib.parse import parse_qs, urlsplit
++from uuid import UUID, uuid4
++
++import pytest
++from fastapi import FastAPI
++from fixtures import InMemoryErasureRequestRepository
++from identity_testkit import (
++    bearer,
++    build_identity_app,
++    build_identity_state,
++    claims,
++    client_for,
++    enable_google_oauth,
++    google_round_trip,
++    google_sign_in,
++    install_audit_spy,
++    seed_user,
++)
++from runtime_fakes import fake_runtime
++from structlog.testing import capture_logs
++
++from src import main
++from src.infrastructure.oauth_google import GoogleIdentity
++
++GOOGLE = GoogleIdentity(provider_user_id="g-own", email="owner@example.com", email_verified=True)
++
++
++class _Plane:
++    """The event plane; while ``down`` it cannot take an event."""
++
++    def __init__(self) -> None:
++        self.published: list[Any] = []
++        self.down = False
++
++    async def publish(self, event: Any, *, conn: Any = None) -> None:
++        if self.down:
++            raise ConnectionError("synthetic-secret")
++        self.published.append(event)
++
++
++async def _down(*args: Any, **kwargs: Any) -> Any:
++    raise ConnectionError("synthetic-secret")
++
++
++def _state(path: str = "fanout"):
++    """The identity stack, whose deletions reach the other services (``fanout``) or, as in development, do not."""
++    state = build_identity_state()
++    if path == "fanout":
++        state.user_service._erasure_requests, state.user_service._event_plane = InMemoryErasureRequestRepository(), _Plane()
++    return state
++
++
++async def _linked_user(state, subjects=("g-own",)) -> UUID:
++    user = await seed_user(state, email="owner@example.com")
++    for subject in subjects:
++        await state.oauth_account_repository.link(user.user_id, "google", subject)
++    return user.user_id
++
++
++def _answer(response) -> dict[str, list[str]]:
++    return parse_qs(urlsplit(response.headers["location"]).query)
++
++
++BOTH_PATHS = pytest.mark.parametrize("path", ["fanout", "local"])
++
++
++# --- The end of an account ---
++
++
++@BOTH_PATHS
++@pytest.mark.parametrize("subjects", [(), ("g-own",), ("g-own", "g-second")], ids=["none", "one", "two"])
++async def test_ws14_f4_a_deletion_erases_the_links_and_reports_how_many(monkeypatch, path, subjects) -> None:
++    spy, state = install_audit_spy(monkeypatch), _state(path)
++    user_id, other = await _linked_user(state, subjects), uuid4()
++    await state.oauth_account_repository.link(other, "google", "g-other")
++    with capture_logs() as logs:
++        result = await state.user_service.delete_user(user_id)
++    assert result.success is True
++    assert [await state.oauth_account_repository.get_user_id("google", s) for s in subjects] == [None] * len(subjects)
++    assert await state.oauth_account_repository.get_user_id("google", "g-other") == other
++    [row] = spy.calls
++    assert row["details"]["stores"].split(",").count("oauth_accounts") == 1 and row["details"]["count"] == len(subjects)
++    [line] = [e for e in logs if e["event"] == "gdpr_erasure_audit"]
++    assert line["stores"]["oauth_accounts"] == len(subjects)
++    assert line["total_deleted"] == sum(line["stores"].values())
++    if path == "fanout":
++        stored = state.user_service._erasure_requests.local_stores[result.erasure_request_id]
++        assert stored["oauth_accounts"] == len(subjects)
++
++
++@BOTH_PATHS
++async def test_ws14_f4_the_links_go_only_after_the_account_has_ended(monkeypatch, path) -> None:
++    """A callback that waits for the account must find that it has ended, not a live account without its link."""
++    state, seen = _state(path), []
++    user_id = await _linked_user(state)
++    delete = state.oauth_account_repository.delete_for_user
++
++    async def spy(erased_id: UUID, *, conn: Any = None) -> int:
++        seen.append((await state.user_repository.get_by_id(erased_id), conn is not None))
++        return await delete(erased_id, conn=conn)
++
++    monkeypatch.setattr(state.oauth_account_repository, "delete_for_user", spy)
++    assert (await state.user_service.delete_user(user_id)).success is True
++    assert seen == [(None, True)]  # once, and on the connection of the transaction
++
++
++@BOTH_PATHS
++async def test_ws14_f4_links_that_cannot_be_deleted_undo_the_deletion(monkeypatch, path) -> None:
++    spy, state = install_audit_spy(monkeypatch), _state(path)
++    user_id = await _linked_user(state)
++    before = await state.user_repository.get_by_id(user_id)
++    with monkeypatch.context() as outage, capture_logs() as logs:
++        outage.setattr(state.oauth_account_repository, "delete_for_user", _down)
++        result = await state.user_service.delete_user(user_id)
++    assert (result.success, result.error_code, result.erasure_request_id) == (False, "DELETE_FAILED", None)
++    assert await state.user_repository.get_by_id(user_id) == before
++    assert await state.oauth_account_repository.get_user_id("google", "g-own") == user_id
++    assert not [e for e in logs if e["event"] in ("gdpr_erasure_audit", "user_deleted")]
++    assert spy.calls == [] and "synthetic-secret" not in repr(logs)
++    if path == "fanout":
++        assert state.user_service._event_plane.published == [] and state.user_service._erasure_requests._requests == {}
++    assert (await state.user_service.delete_user(user_id)).success is True
++    assert await state.oauth_account_repository.get_user_id("google", "g-own") is None
++
++
++async def test_ws14_f4_an_event_that_cannot_be_published_keeps_the_link() -> None:
++    state = _state()
++    user_id, state.user_service._event_plane.down = await _linked_user(state), True
++    assert (await state.user_service.delete_user(user_id)).error_code == "DELETE_FAILED"
++    assert await state.oauth_account_repository.get_user_id("google", "g-own") == user_id
++    assert await state.user_repository.get_by_id(user_id) is not None
++
++
++async def test_ws14_f4_the_links_are_no_store_that_is_erased_while_the_account_is_live() -> None:
++    """The wiring of ``main``: the service has the real links, and its stores do not name them."""
++    state = await main.build_user_service_state(fake_runtime(redis=None), FastAPI())
++    assert state.user_service._oauth_accounts is state.oauth_account_repository is not None
++    assert "oauth_accounts" not in state.user_service._get_user_data_erasure().store_names
++
++
++@BOTH_PATHS
++async def test_ws14_f4_a_link_of_an_erased_account_opens_nothing_and_its_owner_can_start_again(path) -> None:
++    app, state = build_identity_app(_state(path))
++    enable_google_oauth(state, identity=GOOGLE)
++    async with client_for(app) as c:
++        old_code = _answer(await google_round_trip(c))["code"][0]
++        tokens = (await google_sign_in(c)).json()
++        first = UUID(claims(tokens["access_token"])["sub"])
++        reauth = await c.post("/api/v1/auth/reauth", json={"purpose": "account_delete"},
++                              headers=bearer(tokens["access_token"]))
++        gone = await c.delete("/api/v1/users/me", headers={
++            **bearer(tokens["access_token"]), "X-Reauth-Token": reauth.json()["reauth_token"]})
++        assert gone.status_code == 202 and (gone.json()["erasure_request_id"] is not None) is (path == "fanout")
++        refused = await c.post("/api/v1/auth/oauth/google/exchange", json={"code": old_code})
++        assert refused.status_code == 401 and "access_token" not in refused.text
++        second = UUID(claims((await google_sign_in(c)).json()["access_token"])["sub"])
++    assert second != first and await state.user_repository.get_by_id(first) is None
++    assert await state.oauth_account_repository.get_user_id("google", "g-own") == second
++
++
++async def test_ws14_f4_a_callback_that_read_the_link_just_before_the_deletion_opens_nothing(monkeypatch) -> None:
++    app, state = build_identity_app(_state())
++    user_id = await _linked_user(state)
++    enable_google_oauth(state, identity=GOOGLE)
++    read = state.oauth_account_repository.get_user_id
++
++    async def deleted_after_the_read(provider: str, subject: str) -> UUID | None:
++        owner = await read(provider, subject)
++        assert (await state.user_service.delete_user(user_id)).success
++        return owner
++
++    async with client_for(app) as c:
++        with monkeypatch.context() as patch:
++            patch.setattr(state.oauth_account_repository, "get_user_id", deleted_after_the_read)
++            assert _answer(await google_round_trip(c)) == {"error": ["account_unavailable"]}
++        assert await state.user_repository.count() == 0
++        assert set(_answer(await google_round_trip(c))) == {"code"}
++
++
++# --- The start of an account ---
++
++
++def _external(subject: str = "g-own"):
++    from src.infrastructure.repository import ExternalIdentity
++
++    return ExternalIdentity("google", subject)
++
++
++async def _sign_up(state, **fields: Any):
++    return await state.user_service.create_user(
++        email="owner@example.com", password_hash="synthetic", display_name="Pat", send_verification_email=False, **fields)
++
++
++def _published(state) -> list[Any]:
++    """Collects what ``create_user`` publishes."""
++    events: list[Any] = []
++
++    async def publish_user_created(user: Any) -> None:
++        events.append(user.user_id)
++
++    state.user_service._event_publisher = SimpleNamespace(publish_user_created=publish_user_created)
++    return events
++
++
++async def test_ws14_f4_create_user_stores_the_link_with_the_account(monkeypatch) -> None:
++    state, conns = build_identity_state(), []
++    events, link = _published(state), state.oauth_account_repository.link
++
++    async def spy(*args: Any, conn: Any = None, **kwargs: Any) -> None:
++        conns.append(conn)
++        await link(*args, conn=conn, **kwargs)
++
++    monkeypatch.setattr(state.oauth_account_repository, "link", spy)
++    result = await _sign_up(state, external_identity=_external())
++    assert result.success is True and events == [result.user.user_id]
++    assert await state.oauth_account_repository.get_user_id("google", "g-own") == result.user.user_id
++    assert len(conns) == 1 and conns[0] is not None
++
++
++async def test_ws14_f4_create_user_without_an_external_identity_stores_no_link(monkeypatch) -> None:
++    state = build_identity_state()
++    monkeypatch.setattr(state.oauth_account_repository, "link", _down)
++    assert (await _sign_up(state)).success is True
++
++
++async def test_ws14_f4_a_link_that_cannot_be_stored_leaves_no_account_and_no_event(monkeypatch) -> None:
++    state = build_identity_state()
++    events = _published(state)
++    with monkeypatch.context() as outage, capture_logs() as logs:
++        outage.setattr(state.oauth_account_repository, "link", _down)
++        result = await _sign_up(state, external_identity=_external())
++    assert (result.success, result.user, result.error_code) == (False, None, "CREATE_FAILED")
++    assert await state.user_repository.count(include_deleted=True) == 0 and state.preferences_repository._preferences == {}
++    assert events == [] and state.user_service.get_statistics()["users_created"] == 0
++    assert "synthetic-secret" not in repr(logs) and "g-own" not in repr(logs)
++    assert (await _sign_up(state, external_identity=_external())).success is True
++
++
++async def test_ws14_f4_an_identity_that_has_an_account_already_gets_no_second_one() -> None:
++    state, owner = build_identity_state(), uuid4()
++    events = _published(state)
++    await state.oauth_account_repository.link(owner, "google", "g-own")
++    with capture_logs() as logs:
++        result = await _sign_up(state, external_identity=_external())
++    assert (result.success, result.error_code, events) == (False, "IDENTITY_LINKED", [])
++    assert await state.user_repository.count(include_deleted=True) == 0
++    assert await state.oauth_account_repository.get_user_id("google", "g-own") == owner
++    assert "g-own" not in repr(logs) + repr(result) + repr(_external())
++    assert [e for e in logs if e["log_level"] == "error"] == []  # two sign-ins at once are no fault
++
++
++async def test_ws14_f4_without_a_store_for_links_no_account_is_made_that_nobody_can_enter() -> None:
++    state = build_identity_state()
++    state.user_service._oauth_accounts = None
++    assert (await _sign_up(state, external_identity=_external())).error_code == "CREATE_FAILED"
++    assert await state.user_repository.count(include_deleted=True) == 0
++
++
++# --- The Google callback ---
++
++
++async def test_ws14_f4_the_callback_makes_account_and_link_in_one_step(monkeypatch) -> None:
++    app, state = build_identity_app()
++    enable_google_oauth(state, identity=GOOGLE)
++    create, given = state.user_service.create_user, []
++
++    async def spy(**kwargs: Any) -> Any:
++        given.append(kwargs["external_identity"])
++        result = await create(**kwargs)
++        assert await state.oauth_account_repository.get_user_id("google", "g-own") == result.user.user_id
++        monkeypatch.setattr(state.oauth_account_repository, "link", _down)  # no second write
++        return result
++
++    monkeypatch.setattr(state.user_service, "create_user", spy)
++    async with client_for(app) as c:
++        assert set(_answer(await google_round_trip(c))) == {"code"}
++    assert given == [_external()]
++
++
++async def test_ws14_f4_a_callback_that_another_one_overtook_signs_in_to_its_account(monkeypatch) -> None:
++    """The same Google identity under two addresses at once: the address is free, but the subject has an account."""
++    app, state = build_identity_app()
++    enable_google_oauth(state, identity=GOOGLE)
++    other = await seed_user(state, email="same-person@example.com")
++    link = state.oauth_account_repository.link
++
++    async def overtaken(*args: Any, **kwargs: Any) -> None:
++        monkeypatch.setattr(state.oauth_account_repository, "link", link)
++        await link(other.user_id, "google", "g-own")
++        await link(*args, **kwargs)
++
++    monkeypatch.setattr(state.oauth_account_repository, "link", overtaken)
++    async with client_for(app) as c:
++        assert claims((await google_sign_in(c)).json()["access_token"])["sub"] == str(other.user_id)
++    assert await state.user_repository.count(include_deleted=True) == 1
+diff --git a/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f4_account_links_pg.py b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f4_account_links_pg.py
+new file mode 100644
+index 0000000..1a0eb59
+--- /dev/null
++++ b/tests/realinfra/accounts-roster-consent-erasure/test_ws14_f4_account_links_pg.py
+@@ -0,0 +1,239 @@
++"""WS-14.F4 on Postgres as solace_app: the links to external accounts begin and end in the transaction of their account."""
++from __future__ import annotations
++
++import asyncio
++from collections import Counter
++from types import SimpleNamespace
++from uuid import uuid4
++
++import pytest
++import pytest_asyncio
++from structlog.testing import capture_logs
++
++from solace_common.request_context import acting_as_user, get_current_user_id
++from solace_events.service_plane import (
++    erase_user_events,
++    shutdown_service_event_plane,
++    start_service_event_plane,
++)
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def plane(cpm_default):
++    yield await start_service_event_plane("user-service", pool=cpm_default, strict=False, use_mock=True)
++    await shutdown_service_event_plane("user-service")
++
++
++def _build(us, path: str, plane):
++    """The service as ``main`` wires it; ``local`` has no event plane, which only development allows."""
++    repo, svc_mod = us.mod("infrastructure.postgres_repository"), us.mod("domain.service")
++    events: list = []
++
++    async def publish_user_created(user) -> None:
++        events.append(user.user_id)
++
++    svc = svc_mod.UserService(
++        user_repository=repo.PostgresUserRepository(), preferences_repository=repo.PostgresUserPreferencesRepository(),
++        account_token_repository=repo.PostgresAccountTokenRepository(),
++        erasure_request_repository=repo.PostgresErasureRequestRepository(),
++        event_plane=plane if path == "fanout" else None, erase_events=erase_user_events,
++        event_publisher=SimpleNamespace(publish_user_created=publish_user_created),
++        oauth_account_repository=us.mod("infrastructure.oauth_account_repository").PostgresOAuthAccountRepository(),
++        integration_settings=svc_mod.ServiceIntegrationSettings(notification_service_url="http://127.0.0.1:9"))
++    return svc, events
++
++
++@pytest.fixture(params=["fanout", "local"])
++def path(request) -> str:
++    return request.param
++
++
++@pytest.fixture
++def svc(us, path, plane):
++    return _build(us, path, plane)[0]
++
++
++async def _account(svc, *subjects: str):
++    created = await svc.create_user(email=f"f4-{uuid4().hex[:8]}@test.invalid", password_hash="argon2-synthetic",
++                                    display_name="F4", send_verification_email=False)
++    for subject in subjects:
++        await svc._oauth_accounts.link(created.user.user_id, "google", subject)
++    return created.user.user_id
++
++
++def _subject() -> str:
++    return f"g-{uuid4()}"
++
++
++async def _links(conn, uid) -> int:
++    return await conn.fetchval("SELECT count(*) FROM oauth_accounts WHERE user_id = $1", uid)
++
++
++async def _is_waiting(task: asyncio.Task) -> bool:
++    done, _ = await asyncio.wait({task}, timeout=1.0)
++    return not done
++
++
++# --- The end of an account ---
++
++
++async def test_ws14_f4_a_deletion_erases_and_counts_the_links_of_this_user_only(cpm_default, svc, path, superuser_conn) -> None:
++    role = await cpm_default.fetchrow("SELECT rolname, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user")
++    assert tuple(role) == ("solace_app", False, False)
++    uid, other = await _account(svc, _subject(), _subject()), await _account(svc, _subject())
++    assert get_current_user_id() is None
++    with capture_logs() as logs:
++        result = await svc.delete_user(uid)
++    assert [e["stores"]["oauth_accounts"] for e in logs if e["event"] == "gdpr_erasure_audit"] == [2]
++    assert result.success is True and (result.erasure_request_id is not None) is (path == "fanout")
++    assert (await _links(superuser_conn, uid), await _links(superuser_conn, other)) == (0, 1)
++    if path == "fanout":
++        assert await superuser_conn.fetchval("SELECT local_stores FROM erasure_requests WHERE id = $1",
++                                             result.erasure_request_id) == {
++            "user_preferences": 1, "clinician_assignments": 0, "account_tokens": 0, "event_tables": 0, "oauth_accounts": 2}
++
++
++async def test_ws14_f4_an_account_without_a_link_is_reported_with_none(svc, path, superuser_conn) -> None:
++    result = await svc.delete_user(await _account(svc))
++    assert result.success is True
++    if path == "fanout":
++        assert await superuser_conn.fetchval("SELECT local_stores -> 'oauth_accounts' FROM erasure_requests WHERE id = $1",
++                                             result.erasure_request_id) == 0
++
++
++async def test_ws14_f4_a_caller_with_another_users_context_erases_the_links_too(svc, superuser_conn) -> None:
++    """An admin deletes the account: row level security must not hide a row from a delete, which then reports success."""
++    uid, admin = await _account(svc, _subject()), await _account(svc)
++    with acting_as_user(admin):
++        assert (await svc.delete_user(uid, reason="admin_request")).success is True
++    assert await _links(superuser_conn, uid) == 0
++    assert await superuser_conn.fetchval("SELECT count(*) FROM user_preferences WHERE user_id = $1", uid) == 0
++
++
++async def test_ws14_f4_the_deletion_waits_for_a_link_in_flight_and_erases_it(svc, superuser_conn) -> None:
++    uid = await _account(svc)
++    async with superuser_conn.transaction():
++        await superuser_conn.execute("SELECT 1 FROM users WHERE id = $1 FOR SHARE", uid)
++        await superuser_conn.execute("INSERT INTO oauth_accounts (id, user_id, provider, provider_user_id) "
++                                     "VALUES ($1, $2, 'google', $3)", uuid4(), uid, _subject())
++        deletion = asyncio.create_task(svc.delete_user(uid))
++        assert await _is_waiting(deletion)
++    assert (await asyncio.wait_for(deletion, 10)).success is True
++    assert await _links(superuser_conn, uid) == 0
++
++
++async def test_ws14_f4_a_link_during_the_deletion_waits_and_then_writes_nothing(
++        us, svc, path, plane, superuser_conn, monkeypatch) -> None:
++    uid, late = await _account(svc, _subject()), []
++
++    async def _start_a_late_link() -> None:  # the account is anonymised here, and not committed
++        late.append(asyncio.create_task(svc._oauth_accounts.link(uid, "google", _subject())))
++        assert await _is_waiting(late[0])
++
++    if path == "fanout":
++        publish = plane.publish
++
++        async def _publish(event, *, conn=None):
++            await _start_a_late_link()
++            return await publish(event, conn=conn)
++
++        monkeypatch.setattr(plane, "publish", _publish)
++    else:
++        delete = svc._oauth_accounts.delete_for_user
++
++        async def _delete(user_id, *, conn=None) -> int:
++            deleted = await delete(user_id, conn=conn)
++            await _start_a_late_link()
++            return deleted
++
++        monkeypatch.setattr(svc._oauth_accounts, "delete_for_user", _delete)
++    assert (await svc.delete_user(uid)).success is True
++    with pytest.raises(us.mod("infrastructure.repository").EntityNotFoundError):
++        await asyncio.wait_for(late[0], 10)
++    assert await _links(superuser_conn, uid) == 0
++
++
++async def test_ws14_f4_a_failing_link_delete_rolls_everything_back(svc, superuser_conn) -> None:
++    uid = await _account(svc, _subject())
++    before = dict(await superuser_conn.fetchrow("SELECT * FROM users WHERE id = $1", uid))
++    await superuser_conn.execute("REVOKE DELETE ON oauth_accounts FROM solace_app")
++    try:
++        failed = await svc.delete_user(uid)
++    finally:
++        await superuser_conn.execute("GRANT DELETE ON oauth_accounts TO solace_app")
++    assert (failed.success, failed.error_code, failed.erasure_request_id) == (False, "DELETE_FAILED", None)
++    assert dict(await superuser_conn.fetchrow("SELECT * FROM users WHERE id = $1", uid)) == before
++    assert await _links(superuser_conn, uid) == 1
++    assert await superuser_conn.fetchval("SELECT count(*) FROM erasure_requests WHERE user_id = $1", uid) == 0
++    assert await superuser_conn.fetchval("SELECT count(*) FROM event_outbox WHERE aggregate_id = $1", uid) == 0
++    assert (await svc.delete_user(uid)).success is True and await _links(superuser_conn, uid) == 0
++
++
++async def test_ws14_f4_a_failure_after_the_link_delete_brings_account_and_link_back(
++        svc, path, plane, superuser_conn, monkeypatch) -> None:
++    uid, delete = await _account(svc, _subject()), svc._oauth_accounts.delete_for_user
++
++    async def _broken(*args, **kwargs):
++        if path == "local":
++            assert await delete(*args, **kwargs) == 1
++        raise ConnectionError("synthetic")
++
++    owner, name = (plane, "publish") if path == "fanout" else (svc._oauth_accounts, "delete_for_user")
++    with monkeypatch.context() as outage:
++        outage.setattr(owner, name, _broken)
++        assert (await svc.delete_user(uid)).error_code == "DELETE_FAILED"
++    assert await _links(superuser_conn, uid) == 1
++    assert await superuser_conn.fetchval("SELECT deleted_at FROM users WHERE id = $1", uid) is None
++
++
++# --- The start of an account ---
++
++
++async def _sign_up(us, svc, subject: str, *, email: str | None = None):
++    external = us.mod("infrastructure.repository").ExternalIdentity("google", subject)
++    return await svc.create_user(email=email or f"f4-{uuid4().hex[:8]}@test.invalid", password_hash="argon2-synthetic",
++                                 display_name="F4", send_verification_email=False, external_identity=external)
++
++
++async def _counts(conn) -> list[int]:
++    return [await conn.fetchval(f"SELECT count(*) FROM {table}")  # noqa: S608
++            for table in ("users", "user_preferences", "oauth_accounts")]
++
++
++async def test_ws14_f4_a_sign_up_stores_all_three_rows_and_the_identity_can_come_back(us, svc, superuser_conn) -> None:
++    subject, email = _subject(), f"f4-{uuid4().hex[:8]}@test.invalid"
++    before = await _counts(superuser_conn)
++    first = (await _sign_up(us, svc, subject, email=email)).user.user_id
++    assert await _counts(superuser_conn) == [n + 1 for n in before]
++    row = await superuser_conn.fetchrow("SELECT user_id, provider, email FROM oauth_accounts WHERE provider_user_id = $1", subject)
++    assert tuple(row) == (first, "google", None)
++    assert (await svc.delete_user(first)).success is True
++    second = (await _sign_up(us, svc, subject, email=email)).user.user_id
++    assert second != first and await svc._oauth_accounts.get_user_id("google", subject) == second
++
++
++async def test_ws14_f4_a_failing_link_insert_leaves_no_row_and_no_event(us, plane, superuser_conn) -> None:
++    (svc, events), subject, email = _build(us, "fanout", plane), _subject(), f"f4-{uuid4().hex[:8]}@test.invalid"
++    before = await _counts(superuser_conn)
++    await superuser_conn.execute("REVOKE INSERT ON oauth_accounts FROM solace_app")
++    try:
++        failed = await _sign_up(us, svc, subject, email=email)
++    finally:
++        await superuser_conn.execute("GRANT INSERT ON oauth_accounts TO solace_app")
++    assert (failed.success, failed.error_code, events) == (False, "CREATE_FAILED", [])
++    assert await _counts(superuser_conn) == before
++    done = await _sign_up(us, svc, subject, email=email)
++    assert done.success is True and events == [done.user.user_id]
++
++
++@pytest.mark.parametrize(("same", "error"), [("subject", "IDENTITY_LINKED"), ("subject and address", "EMAIL_EXISTS")])
++async def test_ws14_f4_of_several_sign_ups_with_one_identity_one_gets_an_account(us, plane, superuser_conn, same, error) -> None:
++    (svc, events), subject = _build(us, "fanout", plane), _subject()
++    email = f"f4-{uuid4().hex[:8]}@test.invalid" if same == "subject and address" else None
++    before = await _counts(superuser_conn)
++    results = await asyncio.gather(*(_sign_up(us, svc, subject, email=email) for _ in range(4)))
++    assert Counter(r.error_code for r in results) == {None: 1, error: 3}
++    assert await _counts(superuser_conn) == [n + 1 for n in before] and len(events) == 1
++    assert await svc._oauth_accounts.get_user_id("google", subject) == events[0]
+diff --git a/tests/realinfra/identity-auth-mfa/test_mvp_102_oauth_accounts_real_pg.py b/tests/realinfra/identity-auth-mfa/test_mvp_102_oauth_accounts_real_pg.py
+index b0a74ea..896650c 100644
+--- a/tests/realinfra/identity-auth-mfa/test_mvp_102_oauth_accounts_real_pg.py
++++ b/tests/realinfra/identity-auth-mfa/test_mvp_102_oauth_accounts_real_pg.py
+@@ -14,7 +14,6 @@ from identity_testkit import (
+     PASSWORD,
+     EntityNotFoundError,
+     GoogleIdentity,
+-    LinksErasedWithAccount,
+     OAuthSubjectAlreadyLinked,
+     PostgresAccountTokenRepository,
+     PostgresErasureRequestRepository,
+@@ -181,7 +180,7 @@ def _pg_app(**service):
+     state.user_service = type(state.user_service)(
+         user_repository=users, preferences_repository=prefs, password_service=state.password_service,
+         account_token_repository=PostgresAccountTokenRepository(),
+-        oauth_account_repository=LinksErasedWithAccount(),  # as in ``main``
++        oauth_account_repository=accounts,  # as in ``main``
+         erasure_request_repository=PostgresErasureRequestRepository(), event_plane=_Plane(), **service)
+     identity = GoogleIdentity(f"g-{uuid4()}", f"pat-{uuid4().hex[:12]}@example.com", True)
+     enable_google_oauth(state, identity=identity)
+diff --git a/tests/realinfra/identity-auth-mfa/test_mvp_347_auth_audit_rows.py b/tests/realinfra/identity-auth-mfa/test_mvp_347_auth_audit_rows.py
+index 07f951d..9f2c3a6 100644
+--- a/tests/realinfra/identity-auth-mfa/test_mvp_347_auth_audit_rows.py
++++ b/tests/realinfra/identity-auth-mfa/test_mvp_347_auth_audit_rows.py
+@@ -129,7 +129,8 @@ async def test_mvp_347_the_life_of_an_account_on_postgres_is_one_verifiable_stor
+     state.user_service = type(state.user_service)(
+         user_repository=users, preferences_repository=PostgresUserPreferencesRepository(),
+         password_service=state.password_service, account_token_repository=PostgresAccountTokenRepository(),
+-        erasure_request_repository=PostgresErasureRequestRepository(), event_plane=Plane())
++        erasure_request_repository=PostgresErasureRequestRepository(), event_plane=Plane(),
++        oauth_account_repository=state.oauth_account_repository)  # the callback's own store, as in ``main``
+     enable_google_oauth(state, identity=GoogleIdentity(f"g-{uuid4()}", f"g-{uuid4().hex[:8]}@example.com", True))
+     email = f"pat-{uuid4().hex[:8]}@example.com"
+     created = await state.user_service.create_user(

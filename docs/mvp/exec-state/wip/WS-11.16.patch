@@ -171,7 +171,7 @@ index 0000000..204d9bc
 +## Not verified
 +- The value from a real Postgres through the socket (the registry's own tests cover `last_turn_id`).
 diff --git a/services/orchestrator_service/src/api.py b/services/orchestrator_service/src/api.py
-index c68c08f..ebf4f5b 100644
+index c68c08f..8d0845f 100644
 --- a/services/orchestrator_service/src/api.py
 +++ b/services/orchestrator_service/src/api.py
 @@ -44,9 +44,14 @@ from .response.safety_copy import SAFE_FALLBACK_TEXT, crisis_reply_text
@@ -292,20 +292,21 @@ index c68c08f..ebf4f5b 100644
      async def handshake(self) -> None:
          """
          Give the registry a moment for the socket's own thread. Its first frame takes over a lookup that needs longer.
-@@ -988,40 +1042,70 @@ class _WsThreads:
+@@ -988,40 +1042,73 @@ class _WsThreads:
  
  async def _ws_answer(
      graph_builder: OrchestratorGraphBuilder, user_id: str, session_id: str, threads: _WsThreads, raw: str, turn_id: UUID,
 -    writer: MemoryTurnWriter | None, writes: _OrderedWrites,
 +    writer: MemoryTurnWriter | None, writes: _OrderedWrites, token: WsToken, limits: SocketLimits,
++    asked: _WsCloseRequest,
  ) -> list[dict[str, Any]]:
      """
      The server frames that answer one client frame, ``safety.alert`` first. A chat message is one turn, ``turn_id``.
  
      Raises:
 -        _WsThreadRefusedError: The frame names a thread that is not the user's. Its text has been screened.
-+        _WsCloseError: The socket ends: its token is not valid any more, it sends too much, or the frame names a thread
-+            that is not the user's. The text of the frame has been screened.
++        _WsCloseError: The socket ends: its token is not valid any more, it sends too much, the frame names a thread
++            that is not the user's, or ``asked`` says so before the turn begins. The text of the frame has been screened.
      """
      answer_by = time.monotonic() + CRISIS_ANSWER_SECONDS
 +    frame: ClientFrame | None = None
@@ -339,7 +340,7 @@ index c68c08f..ebf4f5b 100644
 +        # A new token is checked instead of the old one, which may have expired.
 +        check = token.replace(frame.token, shows_risk) if frame and frame.type == "auth" else token.holds(shows_risk)
 +        valid, admitted = await asyncio.gather(check, limits.admit(message=message))
-+        if valid and admitted == "ok" and frame and frame.content:
++        if valid and admitted == "ok" and frame and frame.content and not asked.code.done():
 +            place = await threads.place(named, frame.content)
      except ThreadNotOwned:
 -        alert = await _ws_refused(graph_builder, user_id, session_id, [frame.content], answer_by, turn_id)
@@ -353,6 +354,8 @@ index c68c08f..ebf4f5b 100644
          raise
 +    if not valid:
 +        raise _WsTokenExpiredError(await alert())
++    if asked.code.done():  # nothing is awaited between here and the turn
++        raise asked.error(await alert())
 +    if admitted == "close":
 +        raise _WsCloseError(WS_TOO_MANY, "Too many messages", await alert())
 +    if admitted == "refuse":
@@ -378,7 +381,7 @@ index c68c08f..ebf4f5b 100644
      result = replace(result, degraded=[*place.degraded, *result.degraded])
      reply = chat_response_frame(result, thread_id=place.thread_id, client_message_id=frame.client_message_id)
      # Started here, while the frame's ids are bound; it runs while the reply is sent, which does not wait for it.
-@@ -1030,6 +1114,63 @@ async def _ws_answer(
+@@ -1030,6 +1117,64 @@ async def _ws_answer(
      return [*([safety_alert_frame(result.crisis)] if result.crisis else []), reply]
  
  
@@ -397,10 +400,11 @@ index c68c08f..ebf4f5b 100644
 +        if self._handler:
 +            await asyncio.wait({self._handler}, timeout=CLOSE_USER_SECONDS)
 +
-+    def error(self) -> _WsCloseError:
++    def error(self, alert: list[dict[str, Any]]) -> _WsCloseError:
 +        """What ends the socket, once it was asked for."""
-+        code = self.code.result()
-+        return _WsTokenExpiredError([]) if code == WS_TOKEN_EXPIRED else _WsCloseError(code, "Closed by the server", [])
++        if (code := self.code.result()) == WS_TOKEN_EXPIRED:
++            return _WsTokenExpiredError(alert)
++        return _WsCloseError(code, "Closed by the server", alert)
 +
 +
 +async def _ws_next_frame(receiving: asyncio.Task[str], token: WsToken, asked: _WsCloseRequest) -> str:
@@ -423,7 +427,7 @@ index c68c08f..ebf4f5b 100644
 +        if wait > 0:
 +            await asyncio.wait({receiving, asked.code}, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
 +        if asked.code.done():
-+            raise asked.error()
++            raise asked.error([])
 +        if receiving.done():
 +            return receiving.result()
 +        if time.monotonic() >= idle_until:
@@ -442,7 +446,7 @@ index c68c08f..ebf4f5b 100644
  async def _texts_of(raw: str) -> list[str]:
      """What the user may have written in a frame that gets no answer."""
      try:
-@@ -1047,14 +1188,17 @@ class _Unread:
+@@ -1047,14 +1192,17 @@ class _Unread:
      the server drops what nobody has read.
      """
  
@@ -463,7 +467,7 @@ index c68c08f..ebf4f5b 100644
              while websocket.client_state is WebSocketState.CONNECTED:
                  raw = await receive_frame(websocket)
                  await self._frames.put((raw, time.monotonic()))
-@@ -1130,25 +1274,29 @@ async def _ws_left_behind(
+@@ -1130,25 +1278,29 @@ async def _ws_left_behind(
          unread.stop()
  
  
@@ -500,7 +504,7 @@ index c68c08f..ebf4f5b 100644
          running = {closing}
          while running:
              await _ws_screen_unread(unread, outbox, graph_builder, user_id, session_id)
-@@ -1176,13 +1324,19 @@ async def websocket_chat_endpoint(
+@@ -1176,13 +1328,19 @@ async def websocket_chat_endpoint(
  
      The access token comes as the subprotocol ``bearer.<token>`` next to ``solace.v1``, or as the deprecated query
      parameter (D-27); without a valid one the socket is closed with 4401. ``connected`` is always the first server
@@ -522,7 +526,7 @@ index c68c08f..ebf4f5b 100644
      REV-23 (message-tail replay): if a replay buffer is configured on
      ``app.state.replay_buffer`` and the client presents a cursor (``?last_seq=<n>``
      or a ``Last-Event-ID`` header), any buffered OUTBOUND messages the client
-@@ -1197,6 +1351,7 @@ async def websocket_chat_endpoint(
+@@ -1197,6 +1355,7 @@ async def websocket_chat_endpoint(
      from solace_security.middleware import _get_jwt_manager
  
      user_id: str | None = None
@@ -530,7 +534,7 @@ index c68c08f..ebf4f5b 100644
      if access_token := bearer_token(websocket) or token:
          # REV-06 (M1 gate): async validator so a revoked/logged-out token (Redis
          # blacklist) is rejected here too — the sync path silently misses revocations.
-@@ -1213,6 +1368,16 @@ async def websocket_chat_endpoint(
+@@ -1213,6 +1372,16 @@ async def websocket_chat_endpoint(
      # API-1: stable per (user, session) so reconnects resume the same conversation.
      thread_id = _ws_thread_id(str(user_id), str(session_id))
      connection_id = str(uuid4())
@@ -547,7 +551,7 @@ index c68c08f..ebf4f5b 100644
      active_connections: dict[str, set] = getattr(websocket.app.state, "active_connections", {})
      if session_id not in active_connections:
          active_connections[session_id] = set()
-@@ -1224,9 +1389,6 @@ async def websocket_chat_endpoint(
+@@ -1224,9 +1393,6 @@ async def websocket_chat_endpoint(
          connection_id=connection_id,
          thread_id=thread_id,
      )
@@ -557,7 +561,7 @@ index c68c08f..ebf4f5b 100644
      # REV-23: the cursor comes from ?last_seq or the Last-Event-ID header
      # (SSE-style). Absent cursor => normal live behaviour (no replay).
      cursor = last_seq
-@@ -1246,47 +1408,44 @@ async def websocket_chat_endpoint(
+@@ -1246,47 +1412,45 @@ async def websocket_chat_endpoint(
      writes = _OrderedWrites()
      # MVP-356: one for the connection, so that its frames can be found together. The runtime's when it bound one.
      correlation_id = structlog.contextvars.get_contextvars().get("correlation_id") or mint_id()
@@ -565,6 +569,7 @@ index c68c08f..ebf4f5b 100644
 +    auth, limits = WsToken(access_token, user_id, auth_result.payload), SocketLimits(limiter, user_id)
 +    refused: _WsCloseError | None = None
 +    receiving: asyncio.Task[str] | None = None
++    released: asyncio.Task[None] | None = None
      try:
 +        threads = _WsThreads(getattr(websocket.app.state, "thread_registry", None), str(user_id), session_id, thread_id)
          await websocket.send_json({
@@ -606,7 +611,7 @@ index c68c08f..ebf4f5b 100644
              ):
                  frames = await _ws_answer(graph_builder, user_id, session_id, threads, raw, UUID(turn_id), writer,
 -                                          writes)
-+                                          writes, auth, limits)
++                                          writes, auth, limits, asked)
              outbox.put(frames)
              await outbox.flush()
 +            await threads.noted()
@@ -617,7 +622,7 @@ index c68c08f..ebf4f5b 100644
          refused = e
      except Exception as e:
          # The type only: an exception can quote a message.
-@@ -1297,12 +1456,16 @@ async def websocket_chat_endpoint(
+@@ -1297,16 +1461,22 @@ async def websocket_chat_endpoint(
              follower.cancel()
          if threads:
              threads.close()
@@ -627,14 +632,20 @@ index c68c08f..ebf4f5b 100644
              active_connections[session_id].discard(connection_id)
              if not active_connections[session_id]:
                  del active_connections[session_id]
-+        if limiter:
-+            await limiter.release(user_id, connection_id)
++        if limiter:  # next to the close: a Redis that hangs must not hold up the alert of the last message
++            released = _in_background(limiter.release(user_id, connection_id))
      if graph_builder and refused:
 -        await _ws_close_foreign(websocket, outbox, graph_builder, user_id, session_id, refused.alert)
 +        await _ws_close(websocket, outbox, graph_builder, user_id, session_id, refused, receiving)
      elif graph_builder:
          await _ws_left_behind(websocket, outbox, graph_builder, user_id, session_id)
      # Last: the screen of what a client left behind comes before the memory.
+     await writes.drain()
++    if released:
++        await asyncio.wait({released})
+ 
+ 
+ @router.post("/batch", response_model=list[ChatMessageResponse], summary="Process batch of messages",
 diff --git a/services/orchestrator_service/src/config.py b/services/orchestrator_service/src/config.py
 index 3edc743..83ecb66 100644
 --- a/services/orchestrator_service/src/config.py
@@ -811,7 +822,7 @@ index ee89f3e..513aada 100644
  from __future__ import annotations
  
 diff --git a/services/orchestrator_service/src/websocket.py b/services/orchestrator_service/src/websocket.py
-index fe3cbd4..62ac762 100644
+index fe3cbd4..1f6a3ff 100644
 --- a/services/orchestrator_service/src/websocket.py
 +++ b/services/orchestrator_service/src/websocket.py
 @@ -1,24 +1,21 @@
@@ -919,7 +930,7 @@ index fe3cbd4..62ac762 100644
      if message_id is not None and not is_text(message_id):
          raise refused("INVALID_FRAME", "client_message_id must be a text")
      return ClientFrame("chat.message", content, message_id)
-@@ -257,6 +287,206 @@ def bearer_token(websocket: WebSocket) -> str | None:
+@@ -257,6 +287,213 @@ def bearer_token(websocket: WebSocket) -> str | None:
      return None
  
  
@@ -1000,6 +1011,7 @@ index fe3cbd4..62ac762 100644
 +        self._max_per_user, self._max_frame_bytes, self._max_messages = max_per_user, max_frame_bytes, messages_per_minute
 +        self._sockets: dict[str, dict[str, Closer | None]] = {}  # those of this process
 +        self._counts: dict[str, _Count] = {}
++        self._releases: set[asyncio.Task[None]] = set()
 +        self._down = False
 +
 +    @staticmethod
@@ -1011,7 +1023,10 @@ index fe3cbd4..62ac762 100644
 +        return len(raw) > self._max_frame_bytes or len(raw.encode(errors="surrogatepass")) > self._max_frame_bytes
 +
 +    async def register(self, user_id: str, connection_id: str, *, closer: Closer | None = None) -> bool:
-+        """Count a socket that opens. False when the user has too many. ``closer`` is for ``close_user``."""
++        """
++        Count a socket that opens, with an id that was never used before. False when the user has too many. ``closer`` is
++        for ``close_user``.
++        """
 +        user = str(user_id).lower()
 +        if self._redis is None and len(self._sockets.get(user, {})) >= self._max_per_user:
 +            return False
@@ -1027,7 +1042,10 @@ index fe3cbd4..62ac762 100644
 +        found = await self._ask(pipe.execute())
 +        if found is None or found[2] <= self._max_per_user:
 +            return True
-+        await self.release(user, connection_id)
++        # Nobody waits for it: a message that the socket has sent is still to be screened.
++        release = asyncio.create_task(self.release(user, connection_id))
++        self._releases.add(release)
++        release.add_done_callback(self._releases.discard)
 +        return False
 +
 +    async def release(self, user_id: str, connection_id: str) -> None:
@@ -1126,7 +1144,7 @@ index fe3cbd4..62ac762 100644
  async def receive_frame(websocket: WebSocket) -> str:
      """
      The text of the next client frame, also of a binary one.
-@@ -341,332 +571,3 @@ class SocketOutbox:
+@@ -341,332 +578,3 @@ class SocketOutbox:
          sockets.discard(self)
          if not sockets:
              self._open.pop(self._thread_id, None)
@@ -1622,10 +1640,10 @@ index bdedd33..1957859 100644
  def test_mvp_072_a_refused_frame_without_text_is_logged_as_not_screened(frame, unscreened):
 diff --git a/services/orchestrator_service/tests/test_mvp_158_ws_limits.py b/services/orchestrator_service/tests/test_mvp_158_ws_limits.py
 new file mode 100644
-index 0000000..c5565ce
+index 0000000..c365e21
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_158_ws_limits.py
-@@ -0,0 +1,458 @@
+@@ -0,0 +1,585 @@
 +"""MVP-158: one user cannot open unbounded sockets, send multi-megabyte frames or flood turns."""
 +from __future__ import annotations
 +
@@ -1657,18 +1675,25 @@ index 0000000..c5565ce
 +    chat,
 +    kinds,
 +    make_app,
++    refused,
 +    stub_screen,
 +)
 +from solace_infrastructure.runtime import StartupDependencyError
 +
 +pytestmark = pytest.mark.timeout(20)
 +
++REDIS_SECONDS = websocket.LIMITER_REDIS_SECONDS
++
 +
 +@pytest.fixture(autouse=True)
 +def quick(monkeypatch):
-+    """The wait for messages that cross a close is shorter, and no test loads the lexicon."""
++    """
++    The wait for messages that cross a close is shorter, and no test loads the lexicon. A Redis that answers is waited for,
++    also on a busy machine: otherwise nothing is limited.
++    """
 +    monkeypatch.setattr(api, "UNREAD_FRAMES_SECONDS", 0.05)
 +    monkeypatch.setattr(api, "screen_local", stub_screen)
++    monkeypatch.setattr(websocket, "LIMITER_REDIS_SECONDS", 10.0)
 +
 +
 +def _limiter(redis=None, *, sockets=3, size=8192, rate=30):
@@ -1813,6 +1838,15 @@ index 0000000..c5565ce
 +    assert wire.code == 4429 and b.turns == [] and len(b.refused) <= 4  # what waits behind the close is one page
 +
 +
++async def test_mvp_158_a_message_over_the_limit_asks_for_no_thread(signed_in, monkeypatch):
++    place = AsyncMock()
++    monkeypatch.setattr(api._WsThreads, "place", place)
++    wire = await _connected(make_app(FakeBuilder(), limiter=_limiter(rate=0)))
++    wire.say(chat(CALM_TEXT, thread_id=f"{OTHER}:s1"))
++    assert kinds(await wire.hear()) == ["RATE_LIMITED"] and not place.called
++    await _leave(wire)
++
++
 +@pytest.mark.parametrize("frame", [{"type": "ping"}, {"type": "bogus"}, {"type": "auth", "token": "t"}],
 +                         ids=["ping", "unknown", "auth"])
 +async def test_mvp_158_other_frames_have_a_limit_of_their_own(signed_in, monkeypatch, frame):
@@ -1856,8 +1890,15 @@ index 0000000..c5565ce
 +    assert [await one.register(USER, "a"), await two.register(USER.upper(), "b"), await two.register(USER, "c")] == [True, True, False]
 +    assert await two.register(OTHER, "d")
 +    assert not await one.register(USER, "e")
++    for limiter in two_processes:
++        await _refused_are_gone(limiter)
 +    await one.release(USER, "a")
 +    assert await two.register(USER, "f")  # those that were refused do not count
++
++
++async def _refused_are_gone(limiter):
++    """A socket that is refused is taken out of the count next to the answer."""
++    await asyncio.gather(*limiter._releases)
 +
 +
 +async def test_mvp_158_a_socket_that_nobody_renews_stops_counting(monkeypatch):
@@ -1870,9 +1911,11 @@ index 0000000..c5565ce
 +    assert await crashed.register(USER, "old")
 +    clock.now = now + 40
 +    assert not await live.register(USER, "new")
++    await _refused_are_gone(live)
 +    await crashed.renew()
 +    clock.now = now + 70
 +    assert not await live.register(USER, "new")
++    await _refused_are_gone(live)
 +    clock.now = now + 101
 +    assert await live.register(USER, "new")
 +    [key] = await redis.keys("*")
@@ -1953,8 +1996,9 @@ index 0000000..c5565ce
 +
 +
 +@pytest.mark.parametrize("execute", [_raises, _hangs])
-+async def test_mvp_158_without_redis_the_chat_stays_open(signed_in, execute):
++async def test_mvp_158_without_redis_the_chat_stays_open(signed_in, monkeypatch, execute):
 +    """D-26. One warning for the outage, and a count for each call."""
++    monkeypatch.setattr(websocket, "LIMITER_REDIS_SECONDS", REDIS_SECONDS)
 +    redis = MagicMock(pipeline=lambda *a, **kw: _Pipeline(execute), zrem=execute)
 +    counted = WS_LIMITER_ERRORS._value.get()
 +    limiter = _limiter(redis, sockets=1, rate=1)
@@ -1970,6 +2014,72 @@ index 0000000..c5565ce
 +        await _leave(first, second)
 +    assert [log["log_level"] for log in logs if log["event"] == "ws_limiter_unavailable"] == ["warning"]
 +    assert WS_LIMITER_ERRORS._value.get() - counted == 7 and "secret" not in repr(logs)
++
++
++def test_mvp_158_redis_is_not_waited_for_longer_than_a_crisis_answer_can_bear():
++    """The turn after it may take 2.8 s of the 3 s."""
++    assert REDIS_SECONDS == 0.2
++
++
++async def test_mvp_158_a_crisis_message_that_ends_the_socket_waits_for_redis_only_once(signed_in, monkeypatch):
++    """The count of the message may take its time. To give the place back must not hold up the alert as well."""
++    monkeypatch.setattr(websocket, "LIMITER_REDIS_SECONDS", 1.0)
++    redis = MagicMock(pipeline=lambda *a, **kw: _Pipeline(_hangs), zrem=_hangs)
++    wire = await _connected(make_app(FakeBuilder(), limiter=_limiter(redis)))
++    started = time.monotonic()
++    wire.say(chat(CRISIS_TEXT, thread_id=f"{OTHER}:s1"))
++    assert kinds(await wire.hear()) == ["safety.alert"] and time.monotonic() - started < 1.7
++    await wire.ended()
++    assert wire.code == 4403
++
++
++@pytest.mark.parametrize("end", ["token", "thread", "rate", "cap", "client"])
++async def test_mvp_158_a_place_that_cannot_be_given_back_holds_up_no_screen(signed_in, monkeypatch, end):
++    """However the socket ends, the message is paged for and its alert is sent before Redis has answered."""
++    sockets, messages = (9, 1) if end == "cap" else (1, 99) if end == "rate" else (1, 1)
++
++    class Counting(_Pipeline):
++        def __init__(self):
++            self.of_messages = False
++
++        def incr(self, _):
++            self.of_messages = True
++
++        async def execute(self):
++            return [True, messages] if self.of_messages else [0, 1, sockets, True]
++
++    asked, answers = asyncio.Event(), asyncio.Event()
++
++    async def zrem(*_):
++        asked.set()
++        await answers.wait()
++
++    b = FakeBuilder()
++    app = make_app(b, limiter=_limiter(MagicMock(pipeline=lambda *a, **kw: Counting(), zrem=zrem)))
++    wire = Wire(app)
++    if end != "cap":
++        await wire.hear()
++    if end == "client":
++        wire.say(chat(CALM_TEXT), chat(CRISIS_TEXT))
++        wire.leave()
++    elif end == "rate":
++        wire.say(chat(CALM_TEXT), chat(CRISIS_TEXT))
++    elif end == "token":
++        manager = MagicMock(validate_access_token_async=AsyncMock(return_value=refused()))
++        monkeypatch.setattr("solace_security.middleware._get_jwt_manager", lambda: manager)
++        wire.say(chat(CRISIS_TEXT))
++    else:
++        wire.say(chat(CRISIS_TEXT, thread_id=f"{OTHER}:s1"))
++    async with asyncio.timeout(5):
++        if end != "client":
++            while (await wire.hear())[0]["type"] != "safety.alert":
++                pass
++        await asked.wait()
++        while not b.paged:
++            await asyncio.sleep(0.005)
++    assert not answers.is_set() and b.paged == [CRISIS_TEXT]
++    answers.set()
++    await wire.ended()
 +
 +
 +async def test_mvp_158_the_sockets_of_an_outage_are_counted_after_it():
@@ -2022,6 +2132,41 @@ index 0000000..c5565ce
 +        assert kinds(await wire.ended()) == ["safety.alert", "chat.response", "safety.alert"]
 +    assert wire.code == 4429 and b.turns == [CRISIS_TEXT] and b.paged == [CRISIS_TEXT + " today"]
 +    assert not [log for log in logs if log["log_level"] in ("error", "critical")]
++
++
++@pytest.mark.parametrize("held", ["token", "thread"])
++@pytest.mark.parametrize("code", [4401, 4429])
++async def test_mvp_158_no_turn_begins_for_a_message_that_close_user_finds_in_its_checks(signed_in, monkeypatch, held, code):
++    """The user may be erased (WS-11.18): a turn would write their thread again."""
++    go, checking = asyncio.Event(), asyncio.Event()
++    b, limiter = FakeBuilder(), _limiter()
++    wire = await _connected(make_app(b, limiter=limiter))
++
++    async def slow(*_, **__):
++        checking.set()
++        await go.wait()
++        return True
++
++    async def slow_place(*args):
++        await slow()
++        return await place(*args)
++
++    place = api._WsThreads.place
++    if held == "token":
++        monkeypatch.setattr(websocket.WsToken, "holds", slow)
++        monkeypatch.setattr(api._WsThreads, "place", unasked := AsyncMock())  # it would bind a new thread to the user
++    else:
++        monkeypatch.setattr(api._WsThreads, "place", slow_place)
++    wire.say(chat(CRISIS_TEXT))
++    async with asyncio.timeout(5):
++        await checking.wait()
++        closing = asyncio.create_task(limiter.close_user(USER, code))
++        await asyncio.sleep(0.05)
++        go.set()
++        await closing
++    assert kinds(await wire.ended()) == ["safety.alert", *(["AUTH_EXPIRED"] if code == 4401 else [])]
++    assert wire.code == code and b.turns == [] and b.paged == [CRISIS_TEXT]
++    assert held != "token" or not unasked.called
 +
 +
 +async def test_mvp_158_a_socket_that_cannot_be_closed_does_not_keep_the_others_open():
@@ -2086,10 +2231,10 @@ index 0000000..c5565ce
 +        task.cancel()
 diff --git a/services/orchestrator_service/tests/test_mvp_163_ws_token_lifecycle.py b/services/orchestrator_service/tests/test_mvp_163_ws_token_lifecycle.py
 new file mode 100644
-index 0000000..a194749
+index 0000000..1351dcd
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_163_ws_token_lifecycle.py
-@@ -0,0 +1,381 @@
+@@ -0,0 +1,420 @@
 +"""MVP-163: an expired, revoked or swapped token ends the socket instead of being trusted for its lifetime."""
 +from __future__ import annotations
 +
@@ -2106,6 +2251,7 @@ index 0000000..a194749
 +from structlog.testing import capture_logs
 +
 +from services.orchestrator_service.src import api
++from services.orchestrator_service.src.infrastructure.thread_registry import InMemoryThreadRegistry
 +from services.orchestrator_service.tests.ws_wire import (
 +    BASE,
 +    CALM_TEXT,
@@ -2161,8 +2307,8 @@ index 0000000..a194749
 +        yield manager
 +
 +
-+async def _connected(builder, **kw):
-+    wire = Wire(make_app(builder), **kw)
++async def _connected(builder, registry=None, **kw):
++    wire = Wire(make_app(builder, registry), **kw)
 +    assert kinds(await wire.hear()) == ["connected"]
 +    return wire
 +
@@ -2246,6 +2392,30 @@ index 0000000..a194749
 +    assert wire.code == 4401 and b.paged == [CRISIS_TEXT]
 +
 +
++async def test_mvp_163_a_dead_token_learns_nothing_about_the_thread_that_its_frame_names(tokens):
++    """The close is 4401 and not 4403, and the registry is not asked."""
++    class Registry(InMemoryThreadRegistry):
++        def __init__(self):
++            super().__init__()
++            self.asked = []
++
++        async def bind_or_verify(self, **kw):
++            self.asked.append(kw["thread_id"])
++            return await super().bind_or_verify(**kw)
++
++    registry, b, foreign = Registry(), FakeBuilder(), "5c1d2e3f-0000-4000-8000-000000000005"
++    await registry.bind_or_verify(thread_id=foreign, user_id=OTHER, session_id="s1", channel="ws")
++    for kill in (False, True):  # first with a good token: the registry knows that the thread is another user's
++        wire = await _connected(b, registry)
++        if kill:
++            tokens.subjects.clear()
++        registry.asked.clear()
++        wire.say(chat(CRISIS_TEXT, thread_id=foreign))
++        assert kinds(await wire.ended()) == (["safety.alert", "AUTH_EXPIRED"] if kill else ["safety.alert"])
++        assert (wire.code, registry.asked) == ((4401, []) if kill else (4403, [foreign]))
++    assert b.turns == [] and b.paged == [CRISIS_TEXT] * 2
++
++
 +async def test_mvp_163_a_turn_that_has_started_gets_its_answer_when_the_token_ends(tokens):
 +    class Revoking(FakeBuilder):
 +        async def run_turn(self, **kw):
@@ -2272,6 +2442,8 @@ index 0000000..a194749
 +    wire.say(chat(CRISIS_TEXT))
 +    assert kinds(await wire.hear(2)) == ["safety.alert", "chat.response"]
 +    assert 0.15 < time.monotonic() - started < 1.0 and b.turns == [CRISIS_TEXT]
++    # The time itself is too short to be measured on a busy machine. The turn after it may take 2.8 s of the 3 s.
++    assert websocket.TOKEN_CHECK_URGENT_SECONDS == 0.2
 +    wire.leave()
 +    await wire.ended()
 +
@@ -2320,11 +2492,23 @@ index 0000000..a194749
 +
 +async def test_mvp_163_an_idle_socket_closes_when_its_token_ends(tokens, monkeypatch):
 +    monkeypatch.setattr(api, "WS_TOKEN_RECHECK_SECONDS", 0.05)
++    started = time.monotonic()
 +    wire = await _connected(FakeBuilder())
 +    await asyncio.sleep(0.2)
-+    assert wire.code is None and len(tokens.asked) >= 3
++    # One check for each interval, and the one of the handshake: a check costs two reads of the revocation store.
++    assert wire.code is None and 3 <= len(tokens.asked) <= 2 + (time.monotonic() - started) / 0.05
 +    tokens.subjects.clear()
 +    assert kinds(await wire.ended()) == ["AUTH_EXPIRED"] and wire.code == 4401
++
++
++async def test_mvp_163_the_checks_do_not_put_off_the_idle_close(tokens, monkeypatch):
++    """In production there are 60 of them before it."""
++    monkeypatch.setattr(api, "WS_TOKEN_RECHECK_SECONDS", 0.02)
++    monkeypatch.setattr(api, "WS_IDLE_SECONDS", 0.3)
++    started = time.monotonic()
++    wire = await _connected(FakeBuilder())
++    assert await wire.ended() == [] and wire.code == 1000
++    assert time.monotonic() - started >= 0.3 and len(tokens.asked) >= 4
 +
 +
 +def test_mvp_163_an_idle_socket_is_checked_often_enough_for_a_withdrawn_consent():
@@ -2910,10 +3094,10 @@ index 5e65aa6..ec36c43 100644
 +    assert closed.value.code == 4401
 diff --git a/tests/realinfra/orchestrator-edge-contracts/test_mvp_158_ws_limiter_redis.py b/tests/realinfra/orchestrator-edge-contracts/test_mvp_158_ws_limiter_redis.py
 new file mode 100644
-index 0000000..80ddddc
+index 0000000..18dbb7e
 --- /dev/null
 +++ b/tests/realinfra/orchestrator-edge-contracts/test_mvp_158_ws_limiter_redis.py
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,98 @@
 +"""WS-11.17 on a real Redis: two processes share the limits of the WebSocket, and a Redis that hangs lets chat through."""
 +from __future__ import annotations
 +
@@ -2926,16 +3110,25 @@ index 0000000..80ddddc
 +import redis.asyncio as redis_asyncio
 +
 +from services.orchestrator_service.src import websocket
-+from services.orchestrator_service.src.websocket import WsLimiter
++from services.orchestrator_service.src.websocket import WS_LIMITER_ERRORS, WsLimiter
 +
 +pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
 +
 +USER = "8a3f0d4e-0000-4000-8000-000000000001"
++OTHER = "9b4e1f5a-0000-4000-8000-000000000009"
++REDIS_SECONDS = websocket.LIMITER_REDIS_SECONDS
 +
 +
 +@pytest_asyncio.fixture(loop_scope="session")
-+async def limiters(redis_url: str) -> AsyncIterator[tuple[WsLimiter, WsLimiter]]:
-+    """Two processes, each with a client like the one of the runtime."""
++async def limiters(redis_url: str, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[tuple[WsLimiter, WsLimiter]]:
++    """
++    Two processes, each with a client like the one of the runtime.
++
++    They wait longer for Redis than in production: to open a connection can take more than 0.2 s on a busy machine, and
++    then nothing would be limited.
++    """
++    monkeypatch.setattr(websocket, "LIMITER_REDIS_SECONDS", 10.0)
++    monkeypatch.setattr(websocket, "_RENEW_LIMIT_SECONDS", 10.0)
 +    clients = [redis_asyncio.from_url(redis_url, decode_responses=True, socket_timeout=5.0) for _ in range(2)]
 +    try:
 +        yield tuple(WsLimiter(c, max_per_user=2, max_frame_bytes=8192, messages_per_minute=3) for c in clients)
@@ -2944,37 +3137,57 @@ index 0000000..80ddddc
 +            await client.aclose()
 +
 +
-+async def test_mvp_158_two_processes_share_the_cap(limiters):
++@pytest.fixture
++def answered():
++    """Redis answers every call of the test: a limit that is not applied is a fault of the limiter."""
++    before = WS_LIMITER_ERRORS._value.get()
++    yield
++    assert WS_LIMITER_ERRORS._value.get() == before
++
++
++async def _refused_are_gone(*limiters):
++    """A socket that is refused is taken out of the count next to the answer."""
++    for limiter in limiters:
++        await asyncio.gather(*limiter._releases)
++
++
++async def test_mvp_158_two_processes_share_the_cap(limiters, answered):
 +    one, two = limiters
 +    # At the same moment: the cap holds also when both ask before either has an answer.
 +    taken = await asyncio.gather(*(limiter.register(USER, f"c{n}") for n, limiter in enumerate([one, two] * 3)))
 +    assert sum(taken) <= 2
++    await _refused_are_gone(one, two)
 +    for n, limiter in enumerate([one, two] * 3):
 +        await limiter.release(USER, f"c{n}")
 +    assert [await one.register(USER, "a"), await two.register(USER, "b"), await two.register(USER, "c")] == [True, True, False]
 +    await one.renew()
 +    await one.release(USER, "a")
-+    assert await two.register(USER, "c")
++    await _refused_are_gone(two)
++    assert await two.register(USER, "d")
 +
 +
-+async def test_mvp_158_two_processes_share_the_rate(limiters, monkeypatch):
-+    monkeypatch.setattr(websocket, "LIMIT_WINDOW_SECONDS", 1)
++async def test_mvp_158_two_processes_share_the_rate(limiters, answered, monkeypatch):
 +    allowed = await asyncio.gather(*(limiter.allow_message(USER) for limiter in limiters * 4))
 +    assert sum(allowed) == 3
-+    await asyncio.sleep(1.1)
-+    assert await limiters[0].allow_message(USER)
++    # The connections are open now, so these calls are fast.
++    monkeypatch.setattr(websocket, "LIMIT_WINDOW_SECONDS", 3)
++    assert [await limiters[n % 2].allow_message(OTHER) for n in range(4)] == [True, True, True, False]
++    await asyncio.sleep(3.1)
++    assert await limiters[0].allow_message(OTHER) and not await limiters[0].allow_message(USER)
 +
 +
-+async def test_mvp_158_a_redis_that_hangs_is_not_waited_for_and_the_counts_are_right_after_it(limiters, redis_url):
++async def test_mvp_158_a_redis_that_hangs_is_not_waited_for_and_the_counts_are_right_after_it(limiters, redis_url, monkeypatch):
 +    """A call that is given up must not leave its answer to the next one on the same connection."""
 +    one, _ = limiters
 +    assert await one.register(USER, "a") and await one.allow_message(USER)
 +    control = redis_asyncio.from_url(redis_url)
 +    try:
 +        await control.execute_command("CLIENT", "PAUSE", "1500", "ALL")
++        monkeypatch.setattr(websocket, "LIMITER_REDIS_SECONDS", REDIS_SECONDS)
 +        started = time.monotonic()
 +        assert await one.allow_message(USER) and await one.register(USER, "b")
 +        assert time.monotonic() - started < 1.2
++        monkeypatch.setattr(websocket, "LIMITER_REDIS_SECONDS", 10.0)
 +        await control.ping()  # answered when the pause is over
 +        await one.renew()
 +        assert not await one.register(USER, "c")

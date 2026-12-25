@@ -1,0 +1,498 @@
+diff --git a/services/therapy_service/src/api.py b/services/therapy_service/src/api.py
+index 863dd7e..2a56096 100644
+--- a/services/therapy_service/src/api.py
++++ b/services/therapy_service/src/api.py
+@@ -137,7 +137,7 @@ async def start_session(
+         return SessionStartResponse(
+             session_id=result.session_id,
+             user_id=request.user_id,
+-            treatment_plan_id=request.treatment_plan_id,
++            treatment_plan_id=result.treatment_plan_id,
+             session_number=result.session_number,
+             current_phase=SessionPhase.OPENING,
+             initial_message=result.initial_message,
+diff --git a/services/therapy_service/src/domain/models.py b/services/therapy_service/src/domain/models.py
+index e2532de..4629c48 100644
+--- a/services/therapy_service/src/domain/models.py
++++ b/services/therapy_service/src/domain/models.py
+@@ -48,6 +48,7 @@ class SessionState:
+ class SessionStartResult:
+     """Result from session start."""
+     session_id: UUID = field(default_factory=uuid4)
++    treatment_plan_id: UUID | None = None  # the plan the session is bound to, not always the requested one
+     session_number: int = 1
+     initial_message: str = ""
+     suggested_agenda: list[str] = field(default_factory=list)
+diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
+index f80bc7c..cceb1ab 100644
+--- a/services/therapy_service/src/domain/service.py
++++ b/services/therapy_service/src/domain/service.py
+@@ -6,11 +6,12 @@ from __future__ import annotations
+ import asyncio
+ import time
+ from collections import OrderedDict
+-from dataclasses import asdict
++from dataclasses import asdict, replace
+ from datetime import datetime, timezone, timedelta
+ from functools import partial
+ from typing import Any, Awaitable, Callable, Coroutine, Mapping, TYPE_CHECKING
+ from uuid import UUID, uuid4
++from asyncpg import InsufficientPrivilegeError, UniqueViolationError
+ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ import structlog
+@@ -169,7 +170,7 @@ def _stated_diagnosis(context: dict[str, Any]) -> str:
+ 
+ 
+ def _entity_from_planner(plan: TreatmentPlan, plan_id: UUID) -> TreatmentPlanEntity:
+-    """The planner's plan as the row to store, under the id that the caller asked for."""
++    """The planner's plan as the row to store, under ``plan_id`` and not under the planner's own id."""
+     values = asdict(plan)
+     values.update(plan_id=plan_id, goals=[TreatmentGoalEntity(**goal) for goal in values["goals"]])
+     return TreatmentPlanEntity(**values)
+@@ -505,25 +506,59 @@ class TherapyOrchestrator(ServiceBase):
+         began = datetime.now(timezone.utc)
+         read = _stored(self._unit_of_work.treatment_plans.get, plan_id)
+         entity = await (read if timeout is None else _within(read, timeout))
+-        if entity is None or entity.user_id != user_id:
++        if entity is None:
+             return None
+         plan = self._treatment_plan_to_dto(entity, plan_id)
++        if not self._erased_since(plan.user_id, began):
++            self._cache_plan(plan)
++        # Only the dev store, without row level security, returns another user's plan: cached, its id is taken.
++        return plan if plan.user_id == user_id else None
++
++    async def _newest_plan(self, user_id: UUID) -> TreatmentPlanDTO | None:
++        """The user's newest active plan in the repository."""
++        if self._unit_of_work is None:
++            return None
++        began = datetime.now(timezone.utc)
++        entities = await _stored(self._unit_of_work.treatment_plans.get_active_by_user, user_id)
++        if not entities:
++            return None
++        newest = max(entities, key=lambda entity: entity.created_at)
++        plan = self._treatment_plan_to_dto(newest, newest.plan_id)
+         if not self._erased_since(user_id, began):
+             self._cache_plan(plan)
+         return plan
+ 
++    async def _store_new_plan(self, plan: TreatmentPlanDTO, entity: TreatmentPlanEntity) -> TreatmentPlanDTO:
++        """Store a new plan and return the user's plan to use: another one when the id is taken (MVP-193).
++
++        Row level security hides another user's row, so only the refused insert shows that its id is taken. The
++        same refusal under a new id has another cause (no RLS user, no grant), and raises.
++        """
++        try:
++            await _stored(self._unit_of_work.treatment_plans.save, entity)
++            return plan
++        except (InsufficientPrivilegeError, UniqueViolationError):
++            pass
++        own = await self._newest_plan(entity.user_id)
++        if own is None:
++            own = plan.model_copy(update={"plan_id": uuid4()})
++            await _stored(self._unit_of_work.treatment_plans.save, replace(entity, plan_id=own.plan_id))
++        return own
++
+     async def start_session(self, user_id: UUID, treatment_plan_id: UUID, context: dict[str, Any]) -> SessionStartResult:
+-        """Start new therapy session."""
++        """Start new therapy session, on the requested treatment plan or, when that id is another user's, on a plan
++        of the caller's own: the result carries the id of the plan in use."""
+         self._stats["sessions_started"] += 1
+         start_time = time.perf_counter()
+         if not self._session_manager:
+             return SessionStartResult.failure("Session manager not initialized", "SESSION_MANAGER_NOT_INITIALIZED")
+-        treatment_plan = await self._get_plan(treatment_plan_id, user_id)
++        plan_id = treatment_plan_id
++        treatment_plan = await self._get_plan(plan_id, user_id)
++        cached = self._treatment_plans.get(plan_id)
++        if not treatment_plan and cached is not None and cached.user_id != user_id:
++            # Another user's plan: a new one under this id would replace it.
++            treatment_plan, plan_id = await self._newest_plan(user_id), uuid4()
+         if not treatment_plan:
+-            cached = self._treatment_plans.get(treatment_plan_id)
+-            if cached is not None and cached.user_id != user_id:
+-                # Another user's plan: a new one under this id would replace it. WS-15.14 gives the caller a new id.
+-                raise PermissionError("treatment plan id is not available")
+             if self._treatment_planner:
+                 plan = self._treatment_planner.create_plan(
+                     user_id=user_id,
+@@ -533,17 +568,19 @@ class TherapyOrchestrator(ServiceBase):
+                     phq9_score=context.get("phq9_score"),
+                     initial_goals=context.get("initial_goals"),
+                 )
+-                treatment_plan = self._treatment_plan_to_dto(plan, treatment_plan_id)
+-                entity = _entity_from_planner(plan, treatment_plan_id)
++                treatment_plan = self._treatment_plan_to_dto(plan, plan_id)
++                entity = _entity_from_planner(plan, plan_id)
+             else:
+-                treatment_plan = self._create_mock_treatment_plan(user_id, treatment_plan_id, context)
++                treatment_plan = self._create_mock_treatment_plan(user_id, plan_id, context)
+                 entity = _entity_from_dto(treatment_plan)
+             # Stored before the session starts: the record of the session has a foreign key to it, so a
+             # plan that cannot be stored fails the start and not, much later, the end.
+             if self._unit_of_work:
+-                await _stored(self._unit_of_work.treatment_plans.save, entity)
++                treatment_plan = await self._store_new_plan(treatment_plan, entity)
+             self._cache_plan(treatment_plan)
+-        session_id, session = self._session_manager.create_session(user_id=user_id, treatment_plan_id=treatment_plan_id, context=context)
++        session_id, session = self._session_manager.create_session(user_id=user_id, treatment_plan_id=treatment_plan.plan_id, context=context)
++        if treatment_plan.plan_id != treatment_plan_id:
++            logger.warning("treatment_plan_id_taken", session_id=str(session_id))
+         initial_message = ResponseGenerator.generate_initial_message(session.session_number, treatment_plan)
+         suggested_agenda = ResponseGenerator.generate_suggested_agenda(treatment_plan, session.session_number)
+         self._session_manager.transition_phase(session_id=session_id, target_phase=SessionPhase.OPENING, trigger="session_start")
+@@ -559,14 +596,14 @@ class TherapyOrchestrator(ServiceBase):
+             event = SessionStartedEvent.create(
+                 session_id=session_id,
+                 user_id=user_id,
+-                treatment_plan_id=treatment_plan_id,
++                treatment_plan_id=treatment_plan.plan_id,
+                 session_number=session.session_number,
+             )
+             await self._event_bus.publish(event)
+ 
+         return SessionStartResult(
+-            session_id=session_id, session_number=session.session_number, initial_message=initial_message,
+-            suggested_agenda=suggested_agenda, loaded_context=True,
++            session_id=session_id, treatment_plan_id=treatment_plan.plan_id, session_number=session.session_number,
++            initial_message=initial_message, suggested_agenda=suggested_agenda, loaded_context=True,
+         )
+ 
+     async def process_message(
+diff --git a/services/therapy_service/tests/test_mvp_190_durable_plans_and_risk.py b/services/therapy_service/tests/test_mvp_190_durable_plans_and_risk.py
+index 25728f7..f9cebc7 100644
+--- a/services/therapy_service/tests/test_mvp_190_durable_plans_and_risk.py
++++ b/services/therapy_service/tests/test_mvp_190_durable_plans_and_risk.py
+@@ -167,11 +167,12 @@ async def test_mvp_190_a_start_with_another_users_plan_id_leaves_their_plan_alon
+     orch = _orch(uow, fakeredis.FakeServer())
+     await orch.start_session(uid, plan_id, {"diagnosis": "Panic disorder"})
+     intruder = uuid4()
+-    with pytest.raises(PermissionError):
+-        await orch.start_session(intruder, plan_id, {})
++    start = await orch.start_session(intruder, plan_id, {})  # on a plan of their own (WS-15.14)
++    assert (await orch.get_treatment_plan(start.session_id)).user_id == intruder
+     assert (await orch._get_plan(plan_id, uid)).primary_diagnosis == "Panic disorder"
+     assert (await uow.treatment_plans.get(plan_id)).user_id == uid
+-    assert orch._session_manager.get_user_sessions(intruder) == []
++    assert [s.treatment_plan_id for s in orch._session_manager.get_user_sessions(intruder)] == [start.treatment_plan_id]
++    assert start.treatment_plan_id != plan_id
+ 
+ 
+ async def test_mvp_190_two_starts_of_one_user_at_the_same_time_both_succeed() -> None:
+diff --git a/services/therapy_service/tests/test_mvp_193_plan_ownership.py b/services/therapy_service/tests/test_mvp_193_plan_ownership.py
+new file mode 100644
+index 0000000..1bb8764
+--- /dev/null
++++ b/services/therapy_service/tests/test_mvp_193_plan_ownership.py
+@@ -0,0 +1,201 @@
++"""MVP-193: a treatment plan id owned by another user never binds to the caller's session. Synthetic data only."""
++from __future__ import annotations
++
++from dataclasses import replace
++from datetime import timedelta
++from uuid import UUID, uuid4
++
++import asyncpg
++import httpx
++import pytest
++from structlog.testing import capture_logs
++
++from services.therapy_service.src import api as therapy_api
++from services.therapy_service.src.domain.entities import TreatmentPlanEntity
++from services.therapy_service.src.domain.service import TherapyOrchestrator
++from services.therapy_service.src.domain.session_manager import SessionManager
++from services.therapy_service.src.domain.technique_selector import TechniqueSelector
++from services.therapy_service.src.domain.treatment_planner import TreatmentPlanner
++from services.therapy_service.src.events import EventBus, EventType
++from services.therapy_service.src.infrastructure.repository import UnitOfWork, create_unit_of_work
++from services.therapy_service.src.main import create_application
++from services.therapy_service.tests.runtime_fakes import AnsweringLLM
++from solace_clinical import screen_text
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++from solace_security.phi_codec import PHIDecryptError
++
++
++@pytest.fixture(scope="module", autouse=True)
++def _warm_lexicon() -> None:
++    """The service loads the lexicon at startup, so no turn below spends its time on it."""
++    screen_text("warm up")
++
++
++async def _orch(uow: UnitOfWork | None = None, **kwargs) -> TherapyOrchestrator:
++    orch = TherapyOrchestrator(technique_selector=TechniqueSelector(), session_manager=SessionManager(),
++                               treatment_planner=TreatmentPlanner(), unit_of_work=uow, **kwargs)
++    await orch.initialize()
++    return orch
++
++
++def _refuse_foreign_rows(uow: UnitOfWork, owners: dict[UUID, UUID], error: type[Exception]) -> None:
++    """Behave like Postgres under row level security: another user's row cannot be read, nor its id be used."""
++    get, save = uow.treatment_plans.get, uow.treatment_plans.save
++
++    async def _get(plan_id):
++        return None if plan_id in owners else await get(plan_id)
++
++    async def _save(plan):
++        if owners.get(plan.plan_id, plan.user_id) != plan.user_id:
++            raise error("refused")
++        return await save(plan)
++
++    uow.treatment_plans.get, uow.treatment_plans.save = _get, _save
++
++
++REFUSALS = [asyncpg.InsufficientPrivilegeError, asyncpg.UniqueViolationError]
++
++
++async def test_mvp_193_foreign_plan_id_never_binds() -> None:
++    orch, plan_id, user_a, user_b = await _orch(), uuid4(), uuid4(), uuid4()
++    a_start = await orch.start_session(user_a, plan_id, {"diagnosis": "Panic disorder"})
++    b_start = await orch.start_session(user_b, plan_id, {})
++    b_plan = await orch.get_treatment_plan(b_start.session_id)
++    assert b_start.treatment_plan_id != plan_id and b_plan.user_id == user_b
++    assert b_plan.plan_id == b_start.treatment_plan_id
++    assert "Panic" not in b_plan.primary_diagnosis and "Panic" not in b_start.initial_message
++    a_plan = await orch.get_treatment_plan(a_start.session_id)
++    assert (a_plan.plan_id, a_plan.user_id, a_plan.primary_diagnosis) == (plan_id, user_a, "Panic disorder")
++
++
++async def test_mvp_193_own_plan_id_is_reused() -> None:
++    orch, plan_id, user_a = await _orch(), uuid4(), uuid4()
++    first = await orch.start_session(user_a, plan_id, {})
++    second = await orch.start_session(user_a, plan_id, {})
++    assert first.treatment_plan_id == second.treatment_plan_id == plan_id  # a free id is kept
++
++
++async def test_mvp_193_api_returns_the_bound_plan_id() -> None:
++    orch, plan_id, user_b = await _orch(), uuid4(), uuid4()
++    await orch.start_session(uuid4(), plan_id, {"diagnosis": "Panic disorder"})
++    app = create_application()
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
++        user_id=str(user_b), token_type=TokenType.SERVICE, roles=["user"])
++    app.dependency_overrides[therapy_api.get_therapy_orchestrator] = lambda: orch
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
++        response = await client.post("/api/v1/therapy/sessions/start", json={
++            "user_id": str(user_b), "treatment_plan_id": str(plan_id), "context": {}})
++    assert response.status_code == 201 and response.json()["treatment_plan_id"] != str(plan_id)
++    bound = await orch.get_treatment_plan(UUID(response.json()["session_id"]))
++    assert (str(bound.plan_id), bound.user_id) == (response.json()["treatment_plan_id"], user_b)
++
++
++async def test_mvp_193_an_uncached_foreign_row_of_the_dev_store_is_not_overwritten() -> None:
++    """The in-memory store has no row level security: the row is readable, and a save would replace it."""
++    uow, plan_id, user_a, user_b = create_unit_of_work("memory"), uuid4(), uuid4(), uuid4()
++    await (await _orch(uow)).start_session(user_a, plan_id, {"diagnosis": "Panic disorder"})
++    start = await (await _orch(uow)).start_session(user_b, plan_id, {})
++    kept = await uow.treatment_plans.get(plan_id)
++    assert (kept.user_id, kept.primary_diagnosis) == (user_a, "Panic disorder")
++    assert start.treatment_plan_id != plan_id
++    assert (await uow.treatment_plans.get(start.treatment_plan_id)).user_id == user_b
++
++
++@pytest.mark.parametrize("error", REFUSALS)
++async def test_mvp_193_a_refused_insert_gives_the_session_its_own_plan(error) -> None:
++    uow, plan_id, user_b = create_unit_of_work("memory"), uuid4(), uuid4()
++    _refuse_foreign_rows(uow, {plan_id: uuid4()}, error)
++    orch = await _orch(uow, llm_client=AnsweringLLM())
++    start = await orch.start_session(user_b, plan_id, {"diagnosis": "Insomnia"})
++    assert start.success and start.treatment_plan_id != plan_id and plan_id not in orch._treatment_plans
++    [stored] = await uow.treatment_plans.get_by_user(user_b)
++    assert (stored.plan_id, stored.primary_diagnosis) == (start.treatment_plan_id, "Insomnia")
++    assert (await orch.get_session_state(start.session_id)).treatment_plan_id == start.treatment_plan_id
++    turn = await orch.process_message(start.session_id, user_b, "Work was stressful this week", [])
++    assert turn.success and turn.degraded == []
++
++
++@pytest.mark.parametrize("cached", [True, False], ids=["cached", "refused-insert"])
++async def test_mvp_193_a_taken_id_falls_back_to_the_callers_newest_active_plan(cached) -> None:
++    """The orchestrator sends the same id each time; the plan must not be a new, empty one at each start."""
++    uow, plan_id, user_a, user_b = create_unit_of_work("memory"), uuid4(), uuid4(), uuid4()
++    old = TreatmentPlanEntity(user_id=user_b, primary_diagnosis="Old")
++    newest = replace(old, plan_id=uuid4(), primary_diagnosis="Newest", total_sessions_completed=4,
++                     created_at=old.created_at + timedelta(days=2))
++    ended = replace(old, plan_id=uuid4(), primary_diagnosis="Ended", is_active=False,
++                    created_at=old.created_at + timedelta(days=3))
++    middle = replace(old, plan_id=uuid4(), primary_diagnosis="Middle", created_at=old.created_at + timedelta(days=1))
++    for plan in (old, newest, ended, middle):
++        await uow.treatment_plans.save(plan)
++    orch = await _orch(uow)
++    if cached:
++        await orch.start_session(user_a, plan_id, {})
++    else:
++        _refuse_foreign_rows(uow, {plan_id: user_a}, asyncpg.InsufficientPrivilegeError)
++    for _ in range(2):
++        start = await orch.start_session(user_b, plan_id, {"diagnosis": "Other"})
++        assert start.treatment_plan_id == newest.plan_id
++        plan = await orch.get_treatment_plan(start.session_id)
++        assert (plan.primary_diagnosis, plan.sessions_completed) == ("Newest", 4)
++    assert len(await uow.treatment_plans.get_by_user(user_b)) == 4
++
++
++async def test_mvp_193_unreadable_own_plans_are_not_replaced_by_an_empty_one() -> None:
++    uow, plan_id, user_b = create_unit_of_work("memory"), uuid4(), uuid4()
++    orch = await _orch(uow)
++    await orch.start_session(uuid4(), plan_id, {})
++
++    async def _unreadable(user_id):
++        raise PHIDecryptError("bad key")
++
++    uow.treatment_plans.get_active_by_user = _unreadable
++    with pytest.raises(PHIDecryptError):
++        await orch.start_session(user_b, plan_id, {})
++    assert await uow.treatment_plans.get_by_user(user_b) == []
++    assert orch._session_manager.get_user_sessions(user_b) == []
++
++
++async def test_mvp_193_a_store_that_refuses_every_plan_fails_the_start() -> None:
++    """A missing grant or a missing RLS user is refused under the new id too: that is an outage, not a taken id."""
++    uow, user_b, tried = create_unit_of_work("memory"), uuid4(), []
++
++    async def _refuse(plan):
++        tried.append(plan.plan_id)
++        raise asyncpg.InsufficientPrivilegeError("refused")
++
++    uow.treatment_plans.save = _refuse
++    orch = await _orch(uow)
++    with pytest.raises(asyncpg.InsufficientPrivilegeError):
++        await orch.start_session(user_b, uuid4(), {})
++    assert len(set(tried)) == len(tried) == 2
++    assert orch._session_manager.get_user_sessions(user_b) == [] and not orch._treatment_plans
++
++
++async def test_mvp_193_the_event_and_the_log_of_a_taken_id() -> None:
++    bus, plan_id, user_a, user_b = EventBus(), uuid4(), uuid4(), uuid4()
++    orch = await _orch(event_bus=bus)
++    with capture_logs() as logs:
++        await orch.start_session(user_a, plan_id, {})
++    assert "treatment_plan_id_taken" not in [entry["event"] for entry in logs]
++    with capture_logs() as logs:
++        start = await orch.start_session(user_b, plan_id, {})
++    [entry] = [entry for entry in logs if entry["event"] == "treatment_plan_id_taken"]
++    assert entry == {"event": "treatment_plan_id_taken", "log_level": "warning", "session_id": str(start.session_id)}
++    [event] = [e for e in bus.get_published_events() if e.event_type == EventType.SESSION_STARTED and e.user_id == user_b]
++    assert event.payload["treatment_plan_id"] == str(start.treatment_plan_id) != str(plan_id)
++
++
++async def test_mvp_193_an_erasure_during_the_fallback_leaves_no_plan_in_the_cache() -> None:
++    uow, plan_id, user_b = create_unit_of_work("memory"), uuid4(), uuid4()
++    own = await uow.treatment_plans.save(TreatmentPlanEntity(user_id=user_b))
++    orch = await _orch(uow)
++    await orch.start_session(uuid4(), plan_id, {})
++
++    async def _erased_meanwhile(user_id):
++        orch._drop_cached_user_data(user_id)
++        return [own]
++
++    uow.treatment_plans.get_active_by_user = _erased_meanwhile
++    await orch.start_session(user_b, plan_id, {})
++    assert own.plan_id not in orch._treatment_plans
+diff --git a/tests/realinfra/therapy-service/test_mvp_096_end_session_real_pg.py b/tests/realinfra/therapy-service/test_mvp_096_end_session_real_pg.py
+index 709165e..d255321 100644
+--- a/tests/realinfra/therapy-service/test_mvp_096_end_session_real_pg.py
++++ b/tests/realinfra/therapy-service/test_mvp_096_end_session_real_pg.py
+@@ -101,9 +101,8 @@ async def test_mvp_190_another_users_plan_row_is_neither_used_nor_overwritten(pg
+         plan = await uow.treatment_plans.get(plan_id)
+     fresh = _orch(uow, server)  # nothing cached, and RLS hides the row
+     with acting_as_user(str(intruder)):
+-        with pytest.raises(asyncpg.InsufficientPrivilegeError):
+-            await fresh.start_session(intruder, plan_id, {})
+-        assert fresh._session_manager.get_user_sessions(intruder) == [] and not fresh._treatment_plans
++        start = await fresh.start_session(intruder, plan_id, {})  # on a plan of their own (WS-15.14)
++        assert start.treatment_plan_id != plan_id and list(fresh._treatment_plans) == [start.treatment_plan_id]
+     with acting_as_user(str(owner)):
+         assert await uow.treatment_plans.get(plan_id) == plan
+ 
+diff --git a/tests/realinfra/therapy-service/test_mvp_193_plan_ownership_pg.py b/tests/realinfra/therapy-service/test_mvp_193_plan_ownership_pg.py
+new file mode 100644
+index 0000000..b557a4b
+--- /dev/null
++++ b/tests/realinfra/therapy-service/test_mvp_193_plan_ownership_pg.py
+@@ -0,0 +1,87 @@
++"""MVP-193: row level security hides another user's plan row, so its id shows as taken only when the insert is refused."""
++from __future__ import annotations
++
++from collections.abc import Iterator
++from uuid import UUID, uuid4
++
++import asyncpg
++import fakeredis
++import fakeredis.aioredis
++import pytest
++
++from services.therapy_service.src.domain.service import TherapyOrchestrator
++from services.therapy_service.src.domain.session_manager import SessionManager
++from services.therapy_service.src.domain.technique_selector import TechniqueSelector
++from services.therapy_service.src.domain.treatment_planner import TreatmentPlanner
++from services.therapy_service.src.infrastructure.redis_session_repository import (
++    RedisSessionRepository,
++)
++from services.therapy_service.src.infrastructure.repository import create_unit_of_work
++from solace_common.request_context import acting_as_user
++from solace_security.phi_codec import PHICodec, get_phi_codec, reset_phi_codec
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++
++
++@pytest.fixture
++def phi_codec(monkeypatch) -> Iterator[PHICodec]:
++    monkeypatch.setenv("ENCRYPTION_MASTER_KEY", "ab" * 32)
++    monkeypatch.setenv("ENCRYPTION_KEY_ID", "test-k1")
++    monkeypatch.setenv("ENCRYPTION_SEARCH_HASH_SALT", "cd" * 16)
++    reset_phi_codec()
++    yield get_phi_codec()
++    reset_phi_codec()
++
++
++async def _insert_user(dsn_superuser: str) -> UUID:
++    uid = uuid4()
++    conn = await asyncpg.connect(dsn_superuser)
++    try:
++        await conn.execute(
++            "INSERT INTO users (id, created_at, updated_at, encryption_key_id, email, password_hash, display_name) "
++            "VALUES ($1, now(), now(), 'test-key', $2, 'x', 'Test User')", uid, f"{uid}@test.invalid")
++    finally:
++        await conn.close()
++    return uid
++
++
++def _worker(uow, server) -> TherapyOrchestrator:
++    """A worker with nothing cached: it shares only the database and the session store with the others."""
++    store = RedisSessionRepository(client=fakeredis.aioredis.FakeRedis(server=server, decode_responses=True))
++    return TherapyOrchestrator(technique_selector=TechniqueSelector(), session_manager=SessionManager(),
++                               unit_of_work=uow, treatment_planner=TreatmentPlanner(), session_store=store)
++
++
++async def test_mvp_193_a_foreign_plan_row_gives_the_caller_their_own_durable_plan(pg_migrated, phi_codec) -> None:
++    owner, caller = await _insert_user(pg_migrated.dsn_superuser), await _insert_user(pg_migrated.dsn_superuser)
++    uow, server, plan_id = create_unit_of_work("postgres", codec=phi_codec), fakeredis.FakeServer(), uuid4()
++    with acting_as_user(str(owner)):
++        kept = await _worker(uow, server).start_session(owner, plan_id, {"diagnosis": "Panic disorder"})
++        before = await uow.treatment_plans.get(plan_id)
++    assert kept.treatment_plan_id == plan_id
++    with acting_as_user(str(caller)):
++        first_worker = _worker(uow, server)
++        first = await first_worker.start_session(caller, plan_id, {"diagnosis": "Insomnia"})
++        assert first.treatment_plan_id != plan_id
++        # The same id again after a restart: the caller's plan, not one more empty one.
++        second = await _worker(uow, server).start_session(caller, plan_id, {})
++        assert second.treatment_plan_id == first.treatment_plan_id
++        plan = await _worker(uow, server).get_treatment_plan(second.session_id)
++        assert (plan.user_id, plan.primary_diagnosis) == (caller, "Insomnia")
++        await first_worker.end_session(first.session_id, caller)  # its record has a foreign key to the plan
++    rows = await pg_migrated.superuser_fetch(
++        "SELECT id, user_id FROM treatment_plans WHERE user_id = ANY($1::uuid[])", [owner, caller])
++    assert {(row["id"], row["user_id"]) for row in rows} == {(plan_id, owner), (first.treatment_plan_id, caller)}
++    [record] = await pg_migrated.superuser_fetch(
++        "SELECT treatment_plan_id FROM therapy_sessions WHERE id = $1", first.session_id)
++    assert record["treatment_plan_id"] == first.treatment_plan_id
++    with acting_as_user(str(owner)):
++        assert await uow.treatment_plans.get(plan_id) == before
++
++
++async def test_mvp_193_a_write_without_an_rls_user_still_fails_the_start(pg_migrated, phi_codec) -> None:
++    user = await _insert_user(pg_migrated.dsn_superuser)
++    orch = _worker(create_unit_of_work("postgres", codec=phi_codec), fakeredis.FakeServer())
++    with acting_as_user(None), pytest.raises(asyncpg.InsufficientPrivilegeError):
++        await orch.start_session(user, uuid4(), {})
++    assert orch._session_manager.get_user_sessions(user) == [] and not orch._treatment_plans

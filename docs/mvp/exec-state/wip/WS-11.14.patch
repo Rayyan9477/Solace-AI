@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-11.14-report.md b/docs/mvp/exec-state/reports/WS-11.14-report.md
 new file mode 100644
-index 0000000..6c3486d
+index 0000000..04bcf81
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-11.14-report.md
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,111 @@
 +# WS-11.14 and WS-11.F2: /batch is bounded (MVP-168, MVP-296), and a turn counts its time from the arrival of the message
 +
 +Trees `WS-11.14:base` (`a798f3a9`, which already holds the first drafts of the two new test files) and `WS-11.14:head` in `snapshots.log`. No git writes. Status: DONE_WITH_CONCERNS.
@@ -72,6 +72,49 @@ index 0000000..6c3486d
 +- The live test `test_postgres_outage_during_a_crisis_turn_still_pages_once_after_recovery[pause]` was not run: it needs the full stack with new images, and the stack that is up belongs to another lane.
 +- No Docker, Postgres or E2E run.
 +- A turn that finished before the client of its batch left is not written to memory, as in `/chat`. No test.
++
++## Fix round 1
++Trees `WS-11.14:fix1-start` and `WS-11.14:fix1-head`. All six findings are closed. Where this section differs from the text above, this section holds.
++
++| Finding | Change |
++|---|---|
++| CRITICAL-1 | A HIGH or CRITICAL message waits for a slot until 1.8 s after the arrival (`BATCH_CRISIS_TURN_SECONDS` before the 2.8 s). Without a slot by then it gets no turn, but its page and its crisis reply at once, with its turn id and `turn_timeout`. |
++| CRITICAL-2 | A batch with a HIGH or CRITICAL message is answered 2.9 s after the arrival at the latest (2.8 s and 0.1 s of grace). This also holds when the message has a foreign thread. When only a turn finds the crisis, the answer goes out as soon as that turn is done, but not before the 2.9 s. An item that is not done gets the safe reply (or the resources that its text calls for) and `turn_timeout`; a refused item keeps its error object. |
++| CRITICAL-3 | The 0.5 s for page and graph is now inside the budget. A late HIGH or CRITICAL text gets at least 0.3 s for the screen (was 0.5 s), so a turn that starts up to 2.0 s late ends within the 2.8 s. |
++| SPEC-1 | The marked screen knows HIGH too; the tests of the two rules run for both levels. |
++| SPEC-2 | New test: a client leaves after its foreign crisis item was paged. |
++| SPEC-3 | No code. `tests/test_mvp_070_thread_ownership.py` belongs to the declared files of this task (three /batch cases, and one argument in a call of `api._answer`). The ledger is the controller's. |
++
++The turn of an item that was cut goes on after the answer, two at a time, so the safety service still sees every message and a crisis is paged. Memory gets the reply that the user was shown, once. When the client leaves, the turns are cancelled as before.
++
++**RED** (code of `fix1-start`): 42 failed, 53 passed. Among them: answers after 3.3 to 6.9 s for 3 and 10 crisis items, 100 s for one crisis with nine calm items, 3.0 to 3.3 s for a late crisis turn. Two later tests had their own RED: a crisis turn that starts too late (3.1 s), and the set in which a stop waits for it. The test of SPEC-2 is green on the old code, as the finding says; its RED is the mutant.
++
++**GREEN:** `test_ws11_f2_turn_clock.py` 79 passed (virtual time), `test_mvp_168` 20 passed, `test_mvp_070` 148 passed.
++
++**Mutants** on a `cp -r` copy (removed): 22, all killed. "Found crisis only CRITICAL" and "no grace" survived at first; the tests were made sharper. "Limited calls not awaited" survived too, and that code is gone: the limit now holds for every item.
++
++**Regression**
++| Suite | Result |
++|---|---|
++| `services/orchestrator_service/tests`, four parts | 7796 passed, 3 failed |
++| `tests/integration` | 429 passed |
++| `tests/contracts`, `tests/alignment`, `test_service_conformance.py` | 129 passed, 6 xfailed |
++
++- One of the 3 failures was a real one: `test_mvp_079 ..._a_check_that_overruns_its_own_timeout_ends_at_the_budget`. The first form of the CRITICAL-3 fix changed the turn of a caller that passes no `received_at`. That caller now has exactly the old limit.
++- The other 2 are wall-clock cases (297 `a_turn_that_fails_late_...`, 160 `a_flood_of_long_messages...`). Each passed twice alone. The one of 297 also fails with the sources of HEAD under load (1 of 2 runs).
++- After that last change in `graph_builder.py`: the 26 orchestrator test files that use the builder or a turn ran again, 6853 and 168 passed, 0 failed. `tests/integration` and `tests/contracts` were not run again.
++
++**Changed tests:** `test_ws11_f2_the_wait_for_a_slot_counts_...` has turns of 1.4 s (was 2.5 s), because the third crisis item no longer waits that long. What it checks is the same.
++
++**Rulings, proposed**
++1. A crisis item waits up to 1.8 s for a slot before it is paged without a turn - a normal crisis turn is over by then, and only a turn starts the crisis watch of the thread and keeps the message in its history - cost if wrong: in an outage the pages from the third item on go out at 1.8 s, not at 0 s.
++2. An item that got no turn has no crisis watch (D-06) and is not in the thread's history; it is written to memory - the page and the reply matter first - cost if wrong: the next message on that thread is not watched, unless another item of the batch started the watch.
++3. In a batch with a crisis, calm items that need longer than 2.9 s are cut, also when nothing is broken - the crisis reply comes first - cost if wrong: such a user sees the safe reply for them, while the real reply is in the history of the thread. A client that sends the message again has it there twice.
++4. A stop of the service waits for the turns of HIGH and CRITICAL texts, not for calm turns that were cut - they can take 20 s each - cost if wrong: a crisis that only the safety service sees is missed when the service stops just then.
++5. A batch without a crisis can still take 5 x 20 s (ruling 1 above, unchanged). A crisis that only the safety service sees is found when its turn starts, not at once as before this task.
++
++**Seen, not changed**
++- `/chat` writes the traceback of a failed turn (`exc_info=True`) before it pages. The development renderer needed 0.4 s of CPU, and 3.5 s on the loaded machine, for it. This is why `test_mvp_297_a_turn_that_fails_late_...` is red under load. It is older than this task.
 diff --git a/services/orchestrator_service/src/api.py b/services/orchestrator_service/src/api.py
 index c68c08f..5ee969d 100644
 --- a/services/orchestrator_service/src/api.py
@@ -777,7 +820,7 @@ index c68c08f..5ee969d 100644
  
  @router.get("/agents", summary="List available agents")
 diff --git a/services/orchestrator_service/src/langgraph/graph_builder.py b/services/orchestrator_service/src/langgraph/graph_builder.py
-index a9f7397..242ce81 100644
+index a9f7397..ec66909 100644
 --- a/services/orchestrator_service/src/langgraph/graph_builder.py
 +++ b/services/orchestrator_service/src/langgraph/graph_builder.py
 @@ -417,7 +417,7 @@ class TurnSettings(BaseSettings):
@@ -820,7 +863,7 @@ index a9f7397..242ce81 100644
          A HIGH or CRITICAL level starts the thread's crisis watch (D-06). While it runs, every reply has the safety
          footer, and a LOW level or a safety check without an answer counts as ELEVATED.
  
-@@ -981,18 +989,21 @@ class OrchestratorGraphBuilder:
+@@ -981,6 +989,7 @@ class OrchestratorGraphBuilder:
              turn_id: Minted by the orchestrator, never taken from the client
              channel: How the message came in
              locale: The raw ``loc`` claim of the access token
@@ -828,32 +871,31 @@ index a9f7397..242ce81 100644
  
          Returns:
              The reply, the crisis object at ELEVATED or above, and what was degraded
-         """
-         entry = asyncio.get_running_loop().time()
-+        received = entry if received_at is None else min(received_at, entry)
-         watch = _TurnWatch(thread_id=thread_id, entered_at=self._clock())
-         page = _TurnPage(user_id=user_id, session_id=session_id, turn_id=_turn_uuid(turn_id), watch=watch)
-         self._open_turns.setdefault(thread_id, set()).add(watch)
+@@ -992,7 +1001,8 @@ class OrchestratorGraphBuilder:
          try:
              with _turn_identity(user_id, page.turn_id):
                  try:
 -                    return await self._run_turn(page, watch, entry, message, channel, resolve_locale(locale))
-+                    return await self._run_turn(page, watch, entry, received, message, channel,
++                    return await self._run_turn(page, watch, entry, received_at, message, channel,
 +                                                resolve_locale(locale))
                  except asyncio.CancelledError:
                      self._store_watch(thread_id)
                      raise
-@@ -1004,13 +1015,15 @@ class OrchestratorGraphBuilder:
+@@ -1004,13 +1014,19 @@ class OrchestratorGraphBuilder:
                  CRISIS_DETECTED.labels(source="orchestrator", level=page.level.value).inc()
  
      async def _run_turn(
 -        self, page: _TurnPage, watch: _TurnWatch, entry: float, message: str, channel: str, locale: str
-+        self, page: _TurnPage, watch: _TurnWatch, entry: float, received: float, message: str, channel: str, locale: str
++        self, page: _TurnPage, watch: _TurnWatch, entry: float, received_at: float | None, message: str, channel: str,
++        locale: str,
      ) -> TurnResult:
 -        budget = self._turn_settings.crisis_response_budget_seconds
++        received = entry if received_at is None else min(received_at, entry)
++        screen_by = (entry + self._turn_settings.crisis_response_budget_seconds if received_at is None
++                     else self._screen_deadline(entry, received, message))
          # Before the thread lock, which a slow turn may hold.
 -        screen = await self._screen(page, message, channel, entry + budget)
-+        screen = await self._screen(page, message, channel, self._screen_deadline(entry, received, message))
++        screen = await self._screen(page, message, channel, screen_by)
          self._page_screen(page, screen)
 -        deadline = entry + (budget if page.level is not None else self._turn_settings.turn_timeout_seconds)
 +        limit = (self._turn_settings.crisis_response_budget_seconds if page.level is not None
@@ -863,13 +905,13 @@ index a9f7397..242ce81 100644
  
          state = create_initial_state(
              page.user_id, page.session_id, message, thread_id=watch.thread_id, turn_id=page.turn_id, locale=locale,
-@@ -1098,6 +1111,23 @@ class OrchestratorGraphBuilder:
+@@ -1098,6 +1114,23 @@ class OrchestratorGraphBuilder:
              info = info or _crisis_info(CrisisLevel.ELEVATED, (), resolve_locale(locale))
          return info
  
 +    def _screen_deadline(self, entry: float, received: float, message: str) -> float:
 +        """
-+        Until when the screen of a message may take that came in at ``received``.
++        Until when the screen of a message may take that came in at ``received``, in a turn that knows this time.
 +
 +        It leaves ``_LATE_TURN_SECONDS`` of the crisis budget for the page and the graph. A late message still keeps the
 +        whole check of the safety service, which may be all that sees its crisis. Only one that is HIGH or CRITICAL by

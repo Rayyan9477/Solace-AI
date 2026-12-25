@@ -1,0 +1,1166 @@
+diff --git a/services/therapy_service/src/api.py b/services/therapy_service/src/api.py
+index 863dd7e..7dc2a93 100644
+--- a/services/therapy_service/src/api.py
++++ b/services/therapy_service/src/api.py
+@@ -3,13 +3,15 @@ Solace-AI Therapy Service API - Therapy session and intervention endpoints.
+ Provides endpoints for evidence-based therapeutic interventions with CBT/DBT/ACT/MI modalities.
+ """
+ from __future__ import annotations
++from collections.abc import AsyncIterator, Callable
++from dataclasses import dataclass
+ from typing import Any
+ from uuid import UUID, uuid4
+ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+-from pydantic import ValidationError
++from pydantic import TypeAdapter, ValidationError
+ import structlog
+ 
+-from solace_clinical import crisis_resources, level_rank
++from solace_clinical import crisis_resources, level_rank, resolve_locale
+ 
+ from .domain.models import SessionEndResult, SessionStartResult, TherapyMessageResult
+ from .domain.service import TherapyOrchestrator
+@@ -23,6 +25,9 @@ from .schemas import (
+ 
+ from solace_common.request_context import get_correlation_headers
+ 
++from solace_security import audit_runtime
++from solace_security.audit import AuditEventType
++from solace_security.audit_runtime import audit, bounded
+ # Authentication dependencies from shared security library
+ from solace_security.auth import TokenType
+ from solace_security.middleware import (
+@@ -49,11 +54,13 @@ _FAILURES: dict[str, tuple[int, str]] = {
+ _OTHER_FAILURE = (status.HTTP_500_INTERNAL_SERVER_ERROR, "The therapy service could not complete the request")
+ 
+ 
+-def _raise_for_failure(result: SessionStartResult | TherapyMessageResult | SessionEndResult) -> None:
++def _raise_for_failure(
++    result: SessionStartResult | TherapyMessageResult | SessionEndResult, *, locale: str | None = None,
++) -> None:
+     """Raise the HTTP error of a result that did not succeed; its ``error`` text never leaves the service.
+ 
+-    A failed turn at ELEVATED or above still names the risk and the crisis resources in ``detail``, and every
+-    failed turn says what it did without, such as a page that was not published.
++    A failed turn at ELEVATED or above still names the risk and the crisis resources of ``locale`` in ``detail``,
++    and every failed turn says what it did without, such as a page that was not published.
+     """
+     if result.success:
+         return
+@@ -62,7 +69,7 @@ def _raise_for_failure(result: SessionStartResult | TherapyMessageResult | Sessi
+     detail: dict[str, Any] = {"code": code, "message": text}
+     if isinstance(result, TherapyMessageResult) and level_rank(result.risk_level) >= level_rank(RiskLevel.ELEVATED):
+         detail.update(risk_level=result.risk_level.value, risk_categories=result.risk_categories,
+-                      resources=crisis_resources())
++                      resources=crisis_resources(locale))
+     if isinstance(result, TherapyMessageResult) and result.degraded:
+         detail["degraded"] = result.degraded
+     logger.warning("therapy_request_failed", error_code=code, status_code=status_code)
+@@ -96,9 +103,97 @@ def _outbound_headers(request: Request, current_user: AuthenticatedUser) -> dict
+     return get_correlation_headers()
+ 
+ 
++def message_locale(current_user: AuthenticatedUser, request: MessageRequest) -> str:
++    """The locale whose crisis resources the user is shown (D-29).
++
++    A service that acts for the user relays the claim of the user's own token, which its token does not carry; without
++    one it is en-US. A direct caller has the claim, and its request only refines it: never to another country.
++    """
++    if current_user.via_service:
++        return resolve_locale(request.locale)
++    return resolve_locale(current_user.locale, requested=request.locale)
++
++
++_PATH_ID = TypeAdapter(UUID)  # the parser that FastAPI uses for an id in a path
++
++
++def _path_id(request: Request, name: str) -> str | None:
++    """The canonical id in the path. None for a text that is no id: it could say anything, and the trail holds ids only."""
++    try:
++        return str(_PATH_ID.validate_python(request.path_params.get(name)))
++    except ValidationError:
++        return None
++
++
++@dataclass
++class PhiAccess:
++    """Whose data the running request asks for, and in which session. The route fills in what the path does not say."""
++
++    subject_user_id: str | None = None
++    session_id: str | None = None
++
++
++def _audit_phi(event_type: AuditEventType, resource_type: str) -> Callable[..., AsyncIterator[PhiAccess]]:
++    """A dependency that writes one audit row for each request to a PHI route (MVP-091, IF-14).
++
++    It follows ``solace_security.audit_runtime.audit_phi_access``: the same actor, outcome and details, and a reply is
++    sent before the row is written (an error reply waits a second at most). That one cannot name the session, and the
++    row of a refused request for a foreign session is of no use without it.
++
++    Take it before the other dependencies of the route, or a refusal by one of them leaves no row. The row holds ids and
++    codes only. Its subject is the user whom the request names, or the owner once the route has read the session; it
++    stays empty while neither is known.
++    """
++
++    async def dependency(
++        request: Request, response: Response, current_user: AuthenticatedUser = Depends(get_current_user),
++    ) -> AsyncIterator[PhiAccess]:
++        access = PhiAccess(_path_id(request, "user_id"), _path_id(request, "session_id"))
++        route = request.scope["route"]
++        status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
++        try:
++            yield access
++            status_code = response.status_code or route.status_code
++        except BaseException as e:  # a cancelled request too: the data may have been read
++            status_code = audit_runtime._status_of(e)
++            raise
++        finally:
++            details: dict[str, str | int | bool] = {
++                "method": request.method, "route": route.path, "status_code": status_code,
++            }
++            via_service = None
++            if current_user.is_service_token:  # a user token can carry this name in its own claims
++                via_service = current_user.via_service or current_user.metadata.get("via_service")
++            if via_service:
++                details["via_service"] = via_service
++                if access.subject_user_id != current_user.user_id:  # else the subject column names the user
++                    details["on_behalf_of"] = current_user.user_id
++            await bounded(audit(
++                event_type,
++                actor_id=via_service or current_user.user_id,
++                actor_type="service" if via_service else "user",
++                action=f"{request.method} {route.path}",
++                outcome=audit_runtime._outcome_of(status_code),
++                resource_type=resource_type,
++                resource_id=access.session_id,
++                subject_user_id=access.subject_user_id,
++                details=details,
++            ))
++
++    return dependency
++
++
++_READS_SESSION = Depends(_audit_phi(AuditEventType.PHI_READ, "therapy_session"))
++_WRITES_SESSION = Depends(_audit_phi(AuditEventType.PHI_WRITE, "therapy_session"))
++_DELETES_SESSION = Depends(_audit_phi(AuditEventType.PHI_DELETE, "therapy_session"))
++_READS_RECORDS = Depends(_audit_phi(AuditEventType.PHI_READ, "therapy_records"))
++_DELETES_RECORDS = Depends(_audit_phi(AuditEventType.PHI_DELETE, "therapy_records"))
++
++
+ @router.post("/sessions/start", response_model=SessionStartResponse, status_code=status.HTTP_201_CREATED)
+ async def start_session(
+     request: SessionStartRequest,
++    access: PhiAccess = _WRITES_SESSION,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     orchestrator: TherapyOrchestrator = Depends(get_therapy_orchestrator),
+ ) -> SessionStartResponse:
+@@ -108,6 +203,7 @@ async def start_session(
+     Initializes session state, loads treatment plan, performs safety checks,
+     and generates initial greeting with suggested agenda.
+     """
++    access.subject_user_id = str(request.user_id)
+     logger.info(
+         "session_start_requested",
+         user_id=str(request.user_id),
+@@ -127,6 +223,7 @@ async def start_session(
+             context=request.context,
+         )
+         _raise_for_failure(result)
++        access.session_id = str(result.session_id)
+ 
+         logger.info(
+             "session_started",
+@@ -168,6 +265,7 @@ async def process_message(
+     session_id: UUID,
+     request: MessageRequest,
+     http_request: Request,
++    access: PhiAccess = _WRITES_SESSION,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     orchestrator: TherapyOrchestrator = Depends(get_therapy_orchestrator),
+ ) -> TherapyResponse:
+@@ -177,6 +275,7 @@ async def process_message(
+     Executes full therapeutic intervention pipeline: safety check, technique selection,
+     intervention delivery, and response generation with appropriate modality.
+     """
++    access.subject_user_id = str(request.user_id)
+     if session_id != request.session_id:
+         raise HTTPException(
+             status_code=status.HTTP_400_BAD_REQUEST,
+@@ -192,9 +291,9 @@ async def process_message(
+     logger.info(
+         "message_received",
+         session_id=str(session_id),
+-        user_id=str(request.user_id),
+         message_length=len(request.message)
+     )
++    locale = message_locale(current_user, request)
+ 
+     try:
+         result = await orchestrator.process_message(
+@@ -204,15 +303,16 @@ async def process_message(
+             conversation_history=request.conversation_history,
+             turn_id=_turn_id(http_request),
+             outbound_headers=_outbound_headers(http_request, current_user),
++            locale=locale,
+         )
+ 
+         if result.safety_alerts:
+             logger.warning(
+                 "safety_alerts_triggered",
+                 session_id=str(session_id),
+-                alerts=result.safety_alerts
++                alert_count=len(result.safety_alerts)
+             )
+-        _raise_for_failure(result)
++        _raise_for_failure(result, locale=locale)
+ 
+         logger.info(
+             "message_processed",
+@@ -260,6 +360,7 @@ async def process_message(
+ async def end_session(
+     session_id: UUID,
+     request: SessionEndRequest,
++    access: PhiAccess = _WRITES_SESSION,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     orchestrator: TherapyOrchestrator = Depends(get_therapy_orchestrator),
+ ) -> SessionSummaryDTO:
+@@ -269,6 +370,7 @@ async def end_session(
+     Transitions to post-session phase, generates session summary with techniques used,
+     skills practiced, insights, and homework assignments.
+     """
++    access.subject_user_id = str(request.user_id)
+     if session_id != request.session_id:
+         raise HTTPException(
+             status_code=status.HTTP_400_BAD_REQUEST,
+@@ -334,6 +436,7 @@ async def end_session(
+ @router.get("/sessions/{session_id}/state", response_model=SessionStateDTO, status_code=status.HTTP_200_OK)
+ async def get_session_state(
+     session_id: UUID,
++    access: PhiAccess = _READS_SESSION,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     orchestrator: TherapyOrchestrator = Depends(get_therapy_orchestrator),
+ ) -> SessionStateDTO:
+@@ -354,6 +457,7 @@ async def get_session_state(
+                 detail="Session not found"
+             )
+ 
++        access.subject_user_id = str(state.user_id)
+         # Enforce ownership: user can only view their own session state
+         if str(state.user_id) != current_user.user_id:
+             raise HTTPException(
+@@ -376,6 +480,7 @@ async def get_session_state(
+ @router.get("/sessions/{session_id}/treatment-plan", response_model=TreatmentPlanDTO, status_code=status.HTTP_200_OK)
+ async def get_treatment_plan(
+     session_id: UUID,
++    access: PhiAccess = _READS_SESSION,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     orchestrator: TherapyOrchestrator = Depends(get_therapy_orchestrator),
+ ) -> TreatmentPlanDTO:
+@@ -396,6 +501,7 @@ async def get_treatment_plan(
+                 detail="Treatment plan not found for session"
+             )
+ 
++        access.subject_user_id = str(plan.user_id)
+         # Enforce ownership: user can only view their own treatment plan
+         if str(plan.user_id) != current_user.user_id:
+             raise HTTPException(
+@@ -419,6 +525,7 @@ async def get_treatment_plan(
+ async def assign_homework(
+     session_id: UUID,
+     homework: HomeworkDTO,
++    access: PhiAccess = _WRITES_SESSION,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     orchestrator: TherapyOrchestrator = Depends(get_therapy_orchestrator),
+ ) -> dict[str, Any]:
+@@ -443,6 +550,7 @@ async def assign_homework(
+                 detail="Session not found"
+             )
+ 
++        access.subject_user_id = current_user.user_id  # only the owner gets this far
+         logger.info("homework_assigned", session_id=str(session_id), homework_id=str(homework.homework_id))
+ 
+         return {
+@@ -489,6 +597,7 @@ async def list_techniques(
+ @router.delete("/sessions/{session_id}", status_code=status.HTTP_204_NO_CONTENT, response_class=Response)
+ async def delete_session(
+     session_id: UUID,
++    access: PhiAccess = _DELETES_SESSION,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     orchestrator: TherapyOrchestrator = Depends(get_therapy_orchestrator),
+ ) -> Response:
+@@ -508,6 +617,7 @@ async def delete_session(
+                 status_code=status.HTTP_404_NOT_FOUND,
+                 detail="Session not found",
+             )
++        access.subject_user_id = str(state.user_id)
+         if str(state.user_id) != current_user.user_id:
+             raise HTTPException(
+                 status_code=status.HTTP_403_FORBIDDEN,
+@@ -531,6 +641,7 @@ async def delete_session(
+ @router.delete("/users/{user_id}", response_model=dict[str, Any], status_code=status.HTTP_200_OK)
+ async def erase_user_data(
+     user_id: UUID,
++    _access: PhiAccess = _DELETES_RECORDS,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     orchestrator: TherapyOrchestrator = Depends(get_therapy_orchestrator),
+ ) -> dict[str, Any]:
+@@ -599,6 +710,7 @@ async def get_service_status(
+ @router.get("/users/{user_id}/progress", response_model=dict[str, Any], status_code=status.HTTP_200_OK)
+ async def get_user_progress(
+     user_id: UUID,
++    _access: PhiAccess = _READS_RECORDS,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     orchestrator: TherapyOrchestrator = Depends(get_therapy_orchestrator),
+ ) -> dict[str, Any]:
+diff --git a/services/therapy_service/src/domain/homework.py b/services/therapy_service/src/domain/homework.py
+index dd81e0d..d960732 100644
+--- a/services/therapy_service/src/domain/homework.py
++++ b/services/therapy_service/src/domain/homework.py
+@@ -231,8 +231,7 @@ class HomeworkManager:
+             self._user_assignments[user_id] = []
+         self._user_assignments[user_id].append(assignment.homework_id)
+         self._stats["assigned"] += 1
+-        logger.info("homework_assigned", homework_id=str(assignment.homework_id),
+-                    user_id=str(user_id), template=template_name)
++        logger.info("homework_assigned", homework_id=str(assignment.homework_id), template=template_name)
+         return assignment
+ 
+     def create_custom_homework(
+@@ -260,7 +259,7 @@ class HomeworkManager:
+             self._user_assignments[user_id] = []
+         self._user_assignments[user_id].append(assignment.homework_id)
+         self._stats["assigned"] += 1
+-        logger.info("custom_homework_created", homework_id=str(assignment.homework_id), title=title)
++        logger.info("custom_homework_created", homework_id=str(assignment.homework_id))
+         return assignment
+ 
+     def get_assignment(self, homework_id: UUID) -> HomeworkAssignment | None:
+diff --git a/services/therapy_service/src/domain/progress.py b/services/therapy_service/src/domain/progress.py
+index dd1b53d..7d422ee 100644
+--- a/services/therapy_service/src/domain/progress.py
++++ b/services/therapy_service/src/domain/progress.py
+@@ -222,7 +222,7 @@ class ProgressTracker:
+         self._scores[user_id].append(score)
+         self._stats["scores_recorded"] += 1
+         self._update_progress_metric(user_id, score)
+-        logger.debug("score_recorded", user_id=str(user_id), instrument=instrument.value, score=clamped_score, severity=severity)
++        logger.debug("score_recorded", instrument=instrument.value, score=clamped_score, severity=severity)
+         return score
+ 
+     def _update_progress_metric(self, user_id: UUID, score: MeasureScore) -> None:
+@@ -313,7 +313,7 @@ class ProgressTracker:
+                 alerts.append(alert)
+                 if self._settings.enable_automated_alerts:
+                     self._stats["alerts_generated"] += 1
+-                    logger.warning("deterioration_detected", user_id=str(user_id), measure=measure_type.value, change=metric.percent_change)
++                    logger.warning("deterioration_detected", measure=measure_type.value, change=metric.percent_change)
+         return alerts
+ 
+     def check_measurement_due(self, user_id: UUID, instrument: InstrumentType) -> bool:
+@@ -360,7 +360,7 @@ class ProgressTracker:
+             overall_change=overall, recommendations=recommendations, risk_flags=risk_flags,
+         )
+         self._stats["reports_generated"] += 1
+-        logger.info("outcome_report_generated", user_id=str(user_id), overall_change=overall.value)
++        logger.info("outcome_report_generated", overall_change=overall.value)
+         return report
+ 
+     def _generate_recommendations(
+diff --git a/services/therapy_service/src/domain/service.py b/services/therapy_service/src/domain/service.py
+index f80bc7c..9a2f87c 100644
+--- a/services/therapy_service/src/domain/service.py
++++ b/services/therapy_service/src/domain/service.py
+@@ -15,7 +15,8 @@ from pydantic import Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ import structlog
+ from solace_clinical import (
+-    CATEGORIES, LEXICON_VERSION, ScreenResult, crisis_resources, level_rank, resolve_locale, screen_text,
++    CATEGORIES, DEFAULT_LOCALE, LEXICON_VERSION, ScreenResult, crisis_resources, level_rank, resolve_locale,
++    screen_text,
+ )
+ from solace_events.service_plane import record_publish_failure
+ from solace_infrastructure.runtime.metrics import CRISIS_DETECTED, LLM_FALLBACK
+@@ -928,7 +929,7 @@ class TherapyOrchestrator(ServiceBase):
+         """
+         alerts = sorted(screen.categories)
+         self._stats["crisis_interventions"] += 1
+-        logger.warning("crisis_intervention_triggered", session_id=str(session_id), alerts=alerts)
++        logger.warning("crisis_intervention_triggered", session_id=str(session_id), alert_count=len(alerts))
+         if session is not None:
+             self._session_manager.transition_phase(session_id, SessionPhase.CLOSING, trigger="crisis_protocol")
+             # REV-16: durably persist the crisis escalation (safety_flags + current_risk
+@@ -979,8 +980,11 @@ class TherapyOrchestrator(ServiceBase):
+             if self._llm_client is None or not self._llm_client.is_available:
+                 raise LLMUnavailableError("not_configured", SERVICE_NAME)
+             from ..infrastructure import get_therapy_prompt
++            at_risk = self._is_at_risk(session)
+             system_prompt = get_therapy_prompt(
+-                treatment_plan.primary_modality.value, is_crisis=self._is_at_risk(session)
++                treatment_plan.primary_modality.value, is_crisis=at_risk,
++                # The shared prompt names the US line: any other locale gives its own resources.
++                resources=crisis_resources(locale) if at_risk and locale != DEFAULT_LOCALE else None,
+             )
+             context = None
+             if technique:
+diff --git a/services/therapy_service/src/domain/technique_selector.py b/services/therapy_service/src/domain/technique_selector.py
+index dc4e0db..bc8fd64 100644
+--- a/services/therapy_service/src/domain/technique_selector.py
++++ b/services/therapy_service/src/domain/technique_selector.py
+@@ -95,11 +95,11 @@ class TechniqueSelector:
+         Returns:
+             Dictionary with selected technique, alternatives, and reasoning
+         """
+-        logger.debug("technique_selection_started", user_id=str(user_id), modality=modality.value)
++        logger.debug("technique_selection_started", modality=modality.value)
+ 
+         stage1_candidates = self._stage1_clinical_filter(diagnosis, severity, modality)
+         if not stage1_candidates:
+-            logger.warning("no_clinical_candidates", diagnosis=diagnosis, severity=severity.value)
++            logger.warning("no_clinical_candidates", severity=severity.value)
+             return {"selected": None, "alternatives": [], "reasoning": "No suitable techniques for criteria"}
+ 
+         stage2_scores = self._stage2_personalization(stage1_candidates, user_id, user_context)
+@@ -126,7 +126,6 @@ class TechniqueSelector:
+ 
+         logger.info(
+             "technique_selected",
+-            user_id=str(user_id),
+             technique=stage4_result["selected"].name if stage4_result["selected"] else None,
+             alternatives_count=len(stage4_result["alternatives"])
+         )
+diff --git a/services/therapy_service/src/domain/treatment_planner.py b/services/therapy_service/src/domain/treatment_planner.py
+index f235ced..f7e7290 100644
+--- a/services/therapy_service/src/domain/treatment_planner.py
++++ b/services/therapy_service/src/domain/treatment_planner.py
+@@ -250,8 +250,7 @@ class TreatmentPlanner:
+ 
+         self._plans[plan.plan_id] = plan
+         logger.info(
+-            "treatment_plan_created", plan_id=str(plan.plan_id), user_id=str(user_id),
+-            diagnosis=diagnosis, severity=severity.value, modality=modality.value,
++            "treatment_plan_created", plan_id=str(plan.plan_id), severity=severity.value, modality=modality.value,
+             stepped_care_level=stepped_care_level.value,
+         )
+         return plan
+diff --git a/services/therapy_service/src/events.py b/services/therapy_service/src/events.py
+index 35c63f2..81df283 100644
+--- a/services/therapy_service/src/events.py
++++ b/services/therapy_service/src/events.py
+@@ -382,7 +382,8 @@ class EventBus:
+             try:
+                 await handler(event)
+             except Exception as e:
+-                logger.error("event_handler_error", event_type=event.event_type.value, error=str(e))
++                logger.error("event_handler_error", event_type=event.event_type.value,
++                             error_type=type(e).__name__)
+ 
+     async def publish_batch(self, events: list[DomainEvent]) -> None:
+         """Publish multiple events."""
+diff --git a/services/therapy_service/src/infrastructure/__init__.py b/services/therapy_service/src/infrastructure/__init__.py
+index daf2a0b..880affa 100644
+--- a/services/therapy_service/src/infrastructure/__init__.py
++++ b/services/therapy_service/src/infrastructure/__init__.py
+@@ -33,19 +33,32 @@ THERAPY_MODALITY_PROMPTS = {
+ }
+ 
+ 
+-def get_therapy_prompt(modality: str, is_crisis: bool = False) -> str:
++# What the shared crisis prompt can name of the US resources; a user elsewhere cannot reach any of them.
++_US_CRISIS_NUMBERS = ("988", "741741", "911")
++
++
++def get_therapy_prompt(
++    modality: str, is_crisis: bool = False, resources: list[dict[str, str]] | None = None
++) -> str:
+     """
+     Get the appropriate therapy system prompt.
+ 
+     Args:
+         modality: Therapy modality (cbt, dbt, act, mi, mindfulness)
+         is_crisis: Whether this is a crisis situation
++        resources: ``crisis_resources`` of the user's locale. The crisis prompt then names these in place of
++            the US line; without them it is the shared text
+ 
+     Returns:
+         System prompt string for the specified modality
+     """
+     if is_crisis:
+-        return get_llm_prompt("therapy_crisis")
++        prompt = get_llm_prompt("therapy_crisis")
++        if resources is None:
++            return prompt
++        kept = [line for line in prompt.splitlines() if not any(number in line for number in _US_CRISIS_NUMBERS)]
++        listed = [f"  - {resource['name']}: {resource['contact']}" for resource in resources]
++        return "\n".join([*kept, "- Provide these crisis resources, and name no other phone number:", *listed])
+     prompt_key = THERAPY_MODALITY_PROMPTS.get(modality.lower(), "therapy_general")
+     return get_llm_prompt(prompt_key)
+ 
+diff --git a/services/therapy_service/src/schemas.py b/services/therapy_service/src/schemas.py
+index b299ca8..cff8aa5 100644
+--- a/services/therapy_service/src/schemas.py
++++ b/services/therapy_service/src/schemas.py
+@@ -204,6 +204,10 @@ class MessageRequest(BaseModel):
+     user_id: UUID
+     message: str
+     conversation_history: list[dict[str, str]] = Field(default_factory=list)
++    locale: str | None = Field(
++        default=None, max_length=35,
++        description="The user's locale: the relayed token claim from a service, a wish from a direct caller (D-29)",
++    )
+ 
+     @field_validator("conversation_history")
+     @classmethod
+diff --git a/services/therapy_service/tests/test_mvp_201_message_locale.py b/services/therapy_service/tests/test_mvp_201_message_locale.py
+new file mode 100644
+index 0000000..5658c31
+--- /dev/null
++++ b/services/therapy_service/tests/test_mvp_201_message_locale.py
+@@ -0,0 +1,168 @@
++"""D-29: therapy uses the orchestrator's relayed locale; a direct caller's body locale only refines its own claim."""
++from __future__ import annotations
++
++from uuid import UUID, uuid4
++
++import httpx
++import pytest
++from pydantic import ValidationError
++from structlog.testing import capture_logs
++
++from services.therapy_service.src import api as therapy_api
++from services.therapy_service.src.domain.models import SessionState
++from services.therapy_service.src.domain.service import TherapyOrchestrator
++from services.therapy_service.src.domain.session_manager import SessionManager
++from services.therapy_service.src.domain.technique_selector import TechniqueSelector
++from services.therapy_service.src.infrastructure import get_llm_prompt, get_therapy_prompt
++from services.therapy_service.src.main import create_application
++from services.therapy_service.src.schemas import MessageRequest, RiskLevel
++from services.therapy_service.tests.test_mvp_201_crisis_reply_integrity import (
++    CRITICAL_MESSAGE,
++    NORMAL,
++)
++from solace_clinical import crisis_resources, screen_text
++from solace_clinical.resources import FALLBACK_RESOURCES
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++
++UID = UUID("00000000-0000-4000-a000-000000000001")
++US_NUMBERS = ("988", "741741", "911")
++
++
++@pytest.fixture(scope="module", autouse=True)
++def _warm_lexicon() -> None:
++    """The service loads the lexicon at startup, so no turn below spends its time on it."""
++    screen_text("warm up")
++
++
++def _principal(kind: str, claim: str | None) -> AuthenticatedUser:
++    if kind == "obo":
++        return AuthenticatedUser(user_id=str(UID), token_type=TokenType.SERVICE, roles=["user"],
++                                 via_service="orchestrator-service")
++    return AuthenticatedUser(user_id=str(UID), token_type=TokenType.ACCESS, roles=["user"], locale=claim)
++
++
++class _Llm:
++    is_available = True
++
++    def __init__(self) -> None:
++        self.system_prompts: list[str] = []
++
++    async def generate(self, **kwargs) -> str:
++        self.system_prompts.append(kwargs["system_prompt"])
++        return "a reply"
++
++
++async def _orch(llm=None) -> TherapyOrchestrator:
++    orch = TherapyOrchestrator(technique_selector=TechniqueSelector(), session_manager=SessionManager(), llm_client=llm)
++    await orch.initialize()
++    return orch
++
++
++async def _send(orch, sid, principal, locale: object, text: str = CRITICAL_MESSAGE) -> httpx.Response:
++    app = create_application()
++    app.dependency_overrides[get_current_user] = lambda: principal
++    app.dependency_overrides[therapy_api.get_therapy_orchestrator] = lambda: orch
++    body = {"session_id": str(sid), "user_id": str(UID), "message": text, "conversation_history": [],
++            **({"locale": locale} if locale else {})}
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
++        return await client.post(f"/api/v1/therapy/sessions/{sid}/message", json=body)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("kind,claim,body_locale,expected", [
++    ("obo", None, "fr-FR", "fr-FR"),         # the orchestrator relays the user's claim
++    ("obo", None, None, "en-US"),            # nothing relayed means en-US
++    ("obo", None, "no locale", "und"),       # a relayed text that is no locale never means the US
++    ("direct", None, "fr-FR", "en-US"),      # a direct caller's request cannot leave the supported set
++    ("direct", "fr-FR", "en-US", "fr-FR"),   # nor move the caller to another country's numbers
++    ("direct", "fr-FR", None, "fr-FR"),      # its own claim counts without a request
++])
++async def test_d29_crisis_reply_follows_the_claim(kind, claim, body_locale, expected) -> None:
++    orch = await _orch()
++    start = await orch.start_session(UID, uuid4(), {})
++    response = await _send(orch, start.session_id, _principal(kind, claim), body_locale)
++    assert response.status_code == 200
++    text = response.json()["response_text"]
++    for resource in crisis_resources(expected):
++        assert resource["contact"] in text
++    assert ("988" in text) is (expected == "en-US")
++
++
++def test_d29_message_request_locale_is_optional_and_bounded() -> None:
++    assert MessageRequest(session_id=uuid4(), user_id=UID, message="x").locale is None
++    assert MessageRequest(session_id=uuid4(), user_id=UID, message="x", locale="x" * 35).locale == "x" * 35
++    with pytest.raises(ValidationError):
++        MessageRequest(session_id=uuid4(), user_id=UID, message="x", locale="x" * 36)
++
++
++@pytest.mark.parametrize("foreign", [False, True], ids=["unknown-session", "foreign-session"])
++@pytest.mark.parametrize("locale", ["fr-FR", None])
++async def test_d29_a_failed_crisis_turn_lists_the_resources_of_the_users_locale(locale, foreign) -> None:
++    orch, sid = await _orch(), uuid4()
++    if foreign:
++        orch._session_manager.put_session(SessionState(session_id=sid, user_id=uuid4()))
++    response = await _send(orch, sid, _principal("obo", None), locale)
++    assert response.status_code == (403 if foreign else 404)
++    detail = response.json()["detail"]
++    assert detail["resources"] == crisis_resources(locale)
++    assert any(number in str(detail) for number in US_NUMBERS) is (locale is None)
++
++
++@pytest.mark.parametrize("risk", [RiskLevel.ELEVATED, RiskLevel.HIGH, RiskLevel.CRITICAL])
++async def test_d29_the_llm_of_a_session_at_risk_is_not_told_a_us_number(risk) -> None:
++    llm = _Llm()
++    orch = await _orch(llm)
++    start = await orch.start_session(UID, uuid4(), {})
++    orch._session_manager.get_session(start.session_id).current_risk = risk
++    assert (await _send(orch, start.session_id, _principal("obo", None), "fr-FR", NORMAL)).status_code == 200
++    [prompt] = llm.system_prompts
++    assert not any(number in prompt for number in US_NUMBERS)
++    assert "SAFETY PRIORITY" in prompt and all(resource["contact"] in prompt for resource in crisis_resources("und"))
++
++
++async def test_d29_a_calm_session_keeps_its_prompt_and_asks_for_no_resources() -> None:
++    llm = _Llm()
++    orch = await _orch(llm)
++    start = await orch.start_session(UID, uuid4(), {})
++    with capture_logs() as logs:
++        await _send(orch, start.session_id, _principal("obo", None), "fr-FR", NORMAL)
++    assert llm.system_prompts == [get_therapy_prompt("cbt")]
++    assert "crisis_resources_locale_fallback" not in {entry["event"] for entry in logs}  # it counts what is shown
++
++
++def test_d29_the_crisis_prompt_takes_the_given_resources_in_place_of_the_us_line() -> None:
++    shared = get_llm_prompt("therapy_crisis")
++    assert get_therapy_prompt("cbt", is_crisis=True) == shared and "988" in shared
++    prompt = get_therapy_prompt("cbt", is_crisis=True, resources=[{"name": "Line A", "contact": "Call 000 0000"},
++                                                                  {"name": "Line B", "contact": "https://b.test"}])
++    assert not any(number in prompt for number in US_NUMBERS)
++    assert "Line A: Call 000 0000" in prompt and "Line B: https://b.test" in prompt
++    assert "name no other phone number" in prompt.lower()
++    kept = [line for line in shared.splitlines() if "988" not in line]
++    assert len(kept) == len(shared.splitlines()) - 1 and all(line in prompt for line in kept)
++
++
++@pytest.mark.parametrize("shared", ["SAFETY PRIORITY\n- Be warm", "Call 988.\n- Provide crisis resources (988, 911)"])
++def test_d29_a_reworded_shared_prompt_still_gives_the_resources_and_no_us_number(monkeypatch, shared) -> None:
++    """The shared prompt belongs to another package: rewording it must not bring the US line back unseen."""
++    from services.therapy_service.src import infrastructure
++    monkeypatch.setattr(infrastructure, "get_llm_prompt", lambda _key: shared)
++    prompt = get_therapy_prompt("cbt", is_crisis=True, resources=[dict(entry) for entry in FALLBACK_RESOURCES])
++    assert not any(number in prompt for number in US_NUMBERS)
++    assert all(entry["contact"] in prompt for entry in FALLBACK_RESOURCES)
++
++
++@pytest.mark.parametrize("text", [CRITICAL_MESSAGE, NORMAL], ids=["crisis", "calm"])
++async def test_d29_no_log_entry_of_the_service_holds_the_locale(text) -> None:
++    orch = await _orch()
++    start = await orch.start_session(UID, uuid4(), {})
++    with capture_logs() as logs:
++        await _send(orch, start.session_id, _principal("obo", None), "fr-FR", text)
++    # solace_clinical warns that it has no resources for a country. That line holds nothing else (WS-12.2).
++    fallback = [entry for entry in logs if entry["event"] == "crisis_resources_locale_fallback"]
++    assert all(set(entry) == {"event", "log_level", "reason", "locale_tag"} for entry in fallback)
++    others = [entry for entry in logs if entry not in fallback]
++    assert "message_received" in {entry["event"] for entry in others}
++    assert not any("fr" in str(value).lower().replace("_", "-").split("-") or "fr-FR" in str(value)
++                   for entry in others for value in entry.values())
+diff --git a/services/therapy_service/tests/test_mvp_207_phi_free_logs.py b/services/therapy_service/tests/test_mvp_207_phi_free_logs.py
+new file mode 100644
+index 0000000..7fac94d
+--- /dev/null
++++ b/services/therapy_service/tests/test_mvp_207_phi_free_logs.py
+@@ -0,0 +1,474 @@
++"""MVP-207: therapy logs never carry a diagnosis, crisis text or category codes, and PHI routes are audited.
++
++Synthetic data only."""
++from __future__ import annotations
++
++import ast
++import asyncio
++import json
++import time
++from pathlib import Path
++from uuid import UUID, uuid4
++
++import httpx
++import pytest
++import structlog
++
++from services.therapy_service.src import api as therapy_api
++from services.therapy_service.src import events
++from services.therapy_service.src.domain.homework import HomeworkManager, HomeworkType
++from services.therapy_service.src.domain.models import SessionState
++from services.therapy_service.src.domain.progress import InstrumentType, ProgressTracker
++from services.therapy_service.src.domain.service import TherapyOrchestrator
++from services.therapy_service.src.domain.session_manager import SessionManager
++from services.therapy_service.src.domain.technique_selector import TechniqueSelector
++from services.therapy_service.src.domain.treatment_planner import TreatmentPlanner
++from services.therapy_service.src.main import create_application
++from services.therapy_service.src.schemas import SessionPhase, SeverityLevel, TherapyModality
++from services.therapy_service.tests.test_mvp_201_crisis_reply_integrity import CRITICAL_MESSAGE
++from solace_clinical import CATEGORIES, crisis_resources, screen_text
++from solace_infrastructure.gdpr.erasure import ErasureReport
++from solace_security import audit_runtime
++from solace_security.audit import AuditEventType, AuditOutcome
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++
++UID = UUID("00000000-0000-4000-a000-000000000001")
++OTHER = UUID("00000000-0000-4000-a000-0000000000aa")
++DIAGNOSIS = "Bipolar disorder"
++NORMAL = "Work was stressful this week"
++TITLE = "Write a letter to Synthetic Sam"
++SECRET = "secret detail"
++BASE = "/api/v1/therapy"
++SRC = Path(therapy_api.__file__).parent
++
++FORBIDDEN_TEXT = ("Bipolar", CRITICAL_MESSAGE, "Work was stressful", TITLE, SECRET, *sorted(CATEGORIES))
++CLINICAL_KEYS = {"diagnosis", "alerts", "categories", "safety_flags"}
++# Attributes that say how a person is: none of them stands next to the person's id.
++STATE_KEYS = {"level", "risk", "risk_level", "severity", "score", "change", "overall_change", "measure", "instrument",
++              "technique", "template", "modality"}
++
++
++@pytest.fixture(scope="module", autouse=True)
++def _warm_lexicon() -> None:
++    """The service loads the lexicon at startup, so no timed case below pays for it."""
++    screen_text("warm up")
++
++
++async def _orch() -> TherapyOrchestrator:
++    orch = TherapyOrchestrator(technique_selector=TechniqueSelector(), session_manager=SessionManager(),
++                               treatment_planner=TreatmentPlanner(), homework_manager=HomeworkManager())
++    await orch.initialize()
++    return orch
++
++
++def _assert_phi_free(logs: list[dict]) -> None:
++    assert logs
++    for entry in logs:
++        blob = json.dumps(entry, default=str)
++        assert not CLINICAL_KEYS & set(entry), entry["event"]
++        assert not any(text in blob for text in FORBIDDEN_TEXT), entry["event"]
++        if STATE_KEYS & set(entry):
++            assert "user_id" not in entry, entry["event"]
++
++
++# ---- The logs ----
++
++
++async def test_mvp_207_no_diagnosis_or_crisis_text_in_logs() -> None:
++    orch, uid = await _orch(), uuid4()
++    with structlog.testing.capture_logs() as logs:
++        start = await orch.start_session(uid, uuid4(), {"diagnosis": DIAGNOSIS})
++        await orch.process_message(start.session_id, uid, CRITICAL_MESSAGE, [])
++        await orch.process_message(start.session_id, uid, NORMAL, [])
++        await orch.end_session(start.session_id, uid)
++    _assert_phi_free(logs)
++    [crisis] = [entry for entry in logs if entry["event"] == "crisis_intervention_triggered"]
++    assert crisis["alert_count"] >= 1 and crisis["session_id"] == str(start.session_id)
++
++
++async def test_mvp_207_a_technique_selection_names_neither_the_user_nor_the_diagnosis() -> None:
++    selector = TechniqueSelector()
++    ask = {"user_id": uuid4(), "diagnosis": DIAGNOSIS, "severity": SeverityLevel.MODERATE,
++           "modality": TherapyModality.CBT, "session_phase": SessionPhase.WORKING, "user_context": {},
++           "treatment_plan": {}}
++    with structlog.testing.capture_logs() as logs:
++        assert (await selector.select_technique(**ask))["selected"] is not None
++        selector._stage1_clinical_filter = lambda *_args: []
++        assert (await selector.select_technique(**ask))["selected"] is None
++    assert {"technique_selected", "no_clinical_candidates"} <= {entry["event"] for entry in logs}
++    _assert_phi_free(logs)
++
++
++def test_mvp_207_homework_and_progress_logs_do_not_tell_whose_they_are() -> None:
++    uid, homework, progress = uuid4(), HomeworkManager(), ProgressTracker()
++    with structlog.testing.capture_logs() as logs:
++        homework.assign_homework(uid, "thought_record")
++        homework.create_custom_homework(uid, TITLE, "synthetic", HomeworkType.BEHAVIORAL, ["one step"])
++        progress.record_score(uid, InstrumentType.PHQ9, 5)
++        progress.record_score(uid, InstrumentType.PHQ9, 24)
++        progress.check_deterioration(uid)
++        progress.generate_outcome_report(uid)
++    assert {"homework_assigned", "custom_homework_created", "score_recorded", "deterioration_detected",
++            "outcome_report_generated"} <= {entry["event"] for entry in logs}
++    _assert_phi_free(logs)
++
++
++async def test_mvp_207_a_failed_event_handler_is_logged_by_type() -> None:
++    async def broken(_event) -> None:
++        raise ValueError(SECRET)
++
++    bus = events.EventBus()
++    bus.subscribe(events.EventType.SESSION_STARTED, broken)
++    with structlog.testing.capture_logs() as logs:
++        await bus.publish(events.SessionStartedEvent.create(
++            session_id=uuid4(), user_id=UID, treatment_plan_id=uuid4(), session_number=1))
++    [entry] = [entry for entry in logs if entry["event"] == "event_handler_error"]
++    assert entry["error_type"] == "ValueError"
++    _assert_phi_free(logs)
++
++
++def _log_calls() -> list[tuple[str, int, set[str]]]:
++    """File, line and keywords of every log call of the service."""
++    return [(path.name, node.lineno, {word.arg for word in node.keywords})
++            for path in sorted(SRC.rglob("*.py")) for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
++            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
++            and isinstance(node.func.value, ast.Name) and node.func.value.id == "logger"]
++
++
++def test_mvp_207_no_log_call_of_the_service_takes_a_clinical_or_free_text_field() -> None:
++    calls = _log_calls()
++    assert len(calls) > 100
++    refused = CLINICAL_KEYS | {"title", "message", "error", "exc_info", "locale"}
++    bad = [call for call in calls if refused & call[2] or ("user_id" in call[2] and STATE_KEYS & call[2])]
++    assert not bad
++
++
++# ---- The audit row of a PHI route ----
++
++
++class _Trail:
++    """Records the rows; ``hang`` keeps every write waiting."""
++
++    def __init__(self) -> None:
++        self.rows: list[tuple[AuditEventType, dict]] = []
++        self.order: list[str] = []
++        self.hang = False
++
++    async def __call__(self, event_type, **kwargs) -> None:
++        self.rows.append((event_type, kwargs))
++        self.order.append("row")
++        if self.hang:
++            await asyncio.sleep(30)
++
++
++@pytest.fixture
++def trail(monkeypatch) -> _Trail:
++    trail = _Trail()
++    monkeypatch.setattr(therapy_api, "audit", trail)
++    return trail
++
++
++def _user(user_id: UUID = UID, **fields) -> AuthenticatedUser:
++    return AuthenticatedUser(user_id=str(user_id), token_type=TokenType.ACCESS, **{"roles": ["user"], **fields})
++
++
++def _app(orch, principal: AuthenticatedUser | None = None):
++    app = create_application()
++    app.dependency_overrides[get_current_user] = lambda: principal or _user()
++    if orch is not None:
++        app.dependency_overrides[therapy_api.get_therapy_orchestrator] = lambda: orch
++    return app
++
++
++async def _call(orch, method: str, path: str, body: dict | None = None, principal=None, app=None) -> httpx.Response:
++    transport = httpx.ASGITransport(app=app or _app(orch, principal), raise_app_exceptions=False)
++    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
++        return await client.request(method, BASE + path, json=body)
++
++
++class _Fails:
++    """An orchestrator of which every call raises."""
++
++    def __getattr__(self, name):
++        async def call(*_args, **_kwargs):
++            raise RuntimeError(SECRET)
++
++        return call
++
++
++class _Erases:
++    async def erase_user_data(self, user_id):
++        return ErasureReport(user_id=str(user_id), deleted={"therapy_sessions": 1}, complete=True)
++
++
++def _start(uid: UUID = UID) -> dict:
++    return {"user_id": str(uid), "treatment_plan_id": str(uuid4()), "context": {"diagnosis": DIAGNOSIS}}
++
++
++def _message(sid, uid: UUID = UID, text: str = NORMAL) -> dict:
++    return {"session_id": str(sid), "user_id": str(uid), "message": text, "conversation_history": []}
++
++
++def _end(sid, uid: UUID = UID) -> dict:
++    return {"session_id": str(sid), "user_id": str(uid)}
++
++
++def _homework(_sid, _uid: UUID = UID) -> dict:
++    return {"homework_id": str(uuid4()), "title": TITLE, "description": "synthetic", "technique_id": str(uuid4())}
++
++
++READ, WRITE, DELETE = AuditEventType.PHI_READ, AuditEventType.PHI_WRITE, AuditEventType.PHI_DELETE
++# route: event type, method, path template, body of a session and a user
++SESSION_ROUTES = {
++    "message": (WRITE, "POST", "/sessions/{session_id}/message", _message),
++    "end": (WRITE, "POST", "/sessions/{session_id}/end", _end),
++    "homework": (WRITE, "POST", "/sessions/{session_id}/homework", _homework),
++    "state": (READ, "GET", "/sessions/{session_id}/state", None),
++    "plan": (READ, "GET", "/sessions/{session_id}/treatment-plan", None),
++    "delete": (DELETE, "DELETE", "/sessions/{session_id}", None),
++}
++USER_ROUTES = {
++    "progress": (READ, "GET", "/users/{user_id}/progress", None),
++    "erase": (DELETE, "DELETE", "/users/{user_id}", None),
++}
++NO_PHI = {("GET", "/techniques"), ("GET", "/status")}
++each_session_route = pytest.mark.parametrize("route", list(SESSION_ROUTES))
++each_user_route = pytest.mark.parametrize("route", list(USER_ROUTES))
++
++
++async def _call_session_route(orch, route: str, sid, uid: UUID = UID, **kwargs) -> httpx.Response:
++    _event, method, path, make = SESSION_ROUTES[route]
++    body = make(sid, uid) if make else None
++    return await _call(orch, method, path.replace("{session_id}", str(sid)), body, **kwargs)
++
++
++async def _call_user_route(orch, route: str, uid, **kwargs) -> httpx.Response:
++    _event, method, path, _make = USER_ROUTES[route]
++    return await _call(orch, method, path.replace("{user_id}", str(uid)), **kwargs)
++
++
++def _row(route: str, status_code: int, outcome: AuditOutcome, *, subject, session=None, actor=UID) -> tuple:
++    event, method, path, _make = {**SESSION_ROUTES, **USER_ROUTES,
++                                  "start": (WRITE, "POST", "/sessions/start", _start)}[route]
++    return event, {
++        "actor_id": str(actor), "actor_type": "user", "action": f"{method} {BASE}{path}", "outcome": outcome,
++        "resource_type": "therapy_records" if route in USER_ROUTES else "therapy_session",
++        "resource_id": session and str(session), "subject_user_id": subject and str(subject),
++        "details": {"method": method, "route": BASE + path, "status_code": status_code},
++    }
++
++
++def test_mvp_091_the_cases_below_cover_every_route_of_the_service() -> None:
++    routes = {(method, route.path) for route in therapy_api.router.routes for method in route.methods}
++    covered = {(method, path) for _event, method, path, _make in (*SESSION_ROUTES.values(), *USER_ROUTES.values())}
++    assert routes == covered | {("POST", "/sessions/start")} | NO_PHI
++
++
++async def test_mvp_091_a_started_session_writes_one_row(trail) -> None:
++    response = await _call(await _orch(), "POST", "/sessions/start", _start())
++    assert response.status_code == 201
++    assert trail.rows == [_row("start", 201, AuditOutcome.SUCCESS, subject=UID, session=response.json()["session_id"])]
++
++
++@each_session_route
++async def test_mvp_091_phi_routes_write_audit_rows(trail, route) -> None:
++    orch = await _orch()
++    sid = (await orch.start_session(UID, uuid4(), {"diagnosis": DIAGNOSIS})).session_id
++    response = await _call_session_route(orch, route, sid)
++    assert response.is_success, response.text
++    assert trail.rows == [_row(route, response.status_code, AuditOutcome.SUCCESS, subject=UID, session=sid)]
++    details = trail.rows[0][1]["details"]
++    assert audit_runtime.sanitize_details(details) == details  # the writer keeps all of them
++
++
++@each_user_route
++async def test_mvp_091_routes_of_a_user_write_audit_rows(trail, route) -> None:
++    orch = _Erases() if route == "erase" else await _orch()
++    assert (await _call_user_route(orch, route, UID)).status_code == 200
++    assert trail.rows == [_row(route, 200, AuditOutcome.SUCCESS, subject=UID)]
++
++
++async def test_mvp_091_an_erasure_by_an_admin_names_the_erased_user(trail) -> None:
++    admin = _user(OTHER, roles=["admin"])
++    assert (await _call_user_route(_Erases(), "erase", UID, principal=admin)).status_code == 200
++    assert trail.rows == [_row("erase", 200, AuditOutcome.SUCCESS, subject=UID, actor=OTHER)]
++
++
++@pytest.mark.parametrize("path", sorted(path for _method, path in NO_PHI))
++async def test_mvp_091_a_route_without_phi_writes_no_row(trail, path) -> None:
++    await _call(await _orch(), "GET", path)
++    assert trail.rows == []
++
++
++# The status and the person of a request for the session of another user. The route knows the owner only where it reads
++# the session; the text of the two others names the caller. Homework answers 404 for any session that is not the caller's.
++FOREIGN = {"message": (403, UID), "end": (403, UID), "homework": (404, None), "state": (403, OTHER),
++           "plan": (403, OTHER), "delete": (403, OTHER)}
++
++
++@each_session_route
++async def test_mvp_091_a_request_for_a_foreign_session_writes_one_denied_row(trail, route) -> None:
++    orch = await _orch()
++    sid = (await orch.start_session(OTHER, uuid4(), {})).session_id
++    status_code, subject = FOREIGN[route]
++    assert (await _call_session_route(orch, route, sid)).status_code == status_code
++    assert trail.rows == [_row(route, status_code, AuditOutcome.DENIED, subject=subject, session=sid)]
++
++
++@pytest.mark.parametrize("route", ["start", "message", "end"])
++async def test_mvp_091_a_body_that_names_another_user_writes_a_denied_row_with_that_user(trail, route) -> None:
++    sid = None if route == "start" else uuid4()
++    if route == "start":
++        response = await _call(await _orch(), "POST", "/sessions/start", _start(OTHER))
++    else:
++        response = await _call_session_route(await _orch(), route, sid, OTHER)
++    assert response.status_code == 403
++    assert trail.rows == [_row(route, 403, AuditOutcome.DENIED, subject=OTHER, session=sid)]
++
++
++@each_user_route
++async def test_mvp_091_a_refused_request_for_another_user_writes_a_denied_row(trail, route) -> None:
++    assert (await _call_user_route(await _orch(), route, OTHER)).status_code == 403
++    assert trail.rows == [_row(route, 403, AuditOutcome.DENIED, subject=OTHER)]
++
++
++@each_session_route
++async def test_mvp_091_a_session_that_does_not_exist_names_no_owner(trail, route) -> None:
++    sid = uuid4()
++    assert (await _call_session_route(await _orch(), route, sid)).status_code == 404
++    subject = UID if route in ("message", "end") else None  # their body names the caller
++    assert trail.rows == [_row(route, 404, AuditOutcome.DENIED, subject=subject, session=sid)]
++
++
++@each_session_route
++async def test_mvp_091_a_failed_call_writes_a_failure_row_without_the_error(trail, route) -> None:
++    sid = uuid4()
++    assert (await _call_session_route(_Fails(), route, sid)).status_code == 500
++    [(event, row)] = trail.rows
++    assert (event, row["outcome"], row["resource_id"]) == (SESSION_ROUTES[route][0], AuditOutcome.FAILURE, str(sid))
++    assert row["details"]["status_code"] == 500 and SECRET not in repr(row)
++
++
++@each_user_route
++async def test_mvp_091_a_failed_user_route_writes_a_failure_row(trail, route) -> None:
++    response = await _call_user_route(_Fails(), route, UID)
++    assert trail.rows == [_row(route, response.status_code, AuditOutcome.FAILURE, subject=UID)]
++    assert response.status_code == {"progress": 500, "erase": 503}[route]
++
++
++async def test_mvp_091_a_body_that_is_not_valid_writes_a_row_without_its_text(trail) -> None:
++    sid = uuid4()
++    response = await _call(await _orch(), "POST", f"/sessions/{sid}/message", {"message": CRITICAL_MESSAGE})
++    assert response.status_code == 422
++    assert trail.rows == [_row("message", 422, AuditOutcome.FAILURE, subject=None, session=sid)]
++
++
++async def test_mvp_091_a_path_that_is_no_id_never_reaches_the_row(trail) -> None:
++    assert (await _call(await _orch(), "GET", "/sessions/Synthetic-Sam/state")).status_code == 422
++    assert (await _call(await _orch(), "GET", "/users/Synthetic-Sam/progress")).status_code == 422
++    assert trail.rows == [_row("state", 422, AuditOutcome.FAILURE, subject=None),
++                          _row("progress", 422, AuditOutcome.FAILURE, subject=None)]
++
++
++async def test_mvp_091_every_spelling_of_an_id_that_a_route_takes_names_the_person(trail) -> None:
++    assert (await _call_user_route(await _orch(), "progress", f"urn:uuid:{OTHER}")).status_code == 403
++    assert trail.rows == [_row("progress", 403, AuditOutcome.DENIED, subject=OTHER)]
++
++
++async def test_mvp_091_a_service_that_is_not_ready_still_leaves_a_row(trail) -> None:
++    sid = uuid4()
++    assert (await _call_session_route(None, "state", sid)).status_code == 503
++    assert trail.rows == [_row("state", 503, AuditOutcome.FAILURE, subject=None, session=sid)]
++
++
++@pytest.mark.parametrize("form", [{"via_service": "orchestrator-service"},
++                                  {"metadata": {"via_service": "orchestrator-service"}}], ids=["field", "metadata"])
++async def test_mvp_091_an_on_behalf_of_call_names_the_service_and_the_user(trail, form) -> None:
++    principal = AuthenticatedUser(user_id=str(UID), token_type=TokenType.SERVICE, roles=["user"], **form)
++    orch = await _orch()
++    sid = (await orch.start_session(UID, uuid4(), {})).session_id
++    foreign = (await orch.start_session(OTHER, uuid4(), {})).session_id
++    for session in (sid, foreign, uuid4()):
++        await _call_session_route(orch, "state", session, principal=principal)
++    rows = [row for _event, row in trail.rows]
++    assert {(row["actor_id"], row["actor_type"]) for row in rows} == {("orchestrator-service", "service")}
++    assert [row["subject_user_id"] for row in rows] == [str(UID), str(OTHER), None]
++    assert {row["details"]["via_service"] for row in rows} == {"orchestrator-service"}
++    # The user behind the service is named where the subject column does not name them.
++    assert [row["details"].get("on_behalf_of") for row in rows] == [None, str(UID), str(UID)]
++
++
++async def test_mvp_091_a_user_token_cannot_name_a_service_as_the_actor(trail) -> None:
++    principal = _user(metadata={"via_service": "orchestrator-service"})
++    await _call_user_route(await _orch(), "progress", UID, principal=principal)
++    assert trail.rows == [_row("progress", 200, AuditOutcome.SUCCESS, subject=UID)]
++
++
++async def test_mvp_091_the_real_trail_stores_ids_and_codes_of_a_crisis_turn_only(monkeypatch) -> None:
++    """Through the shared writer, up to the insert: every column takes what the route gives it."""
++    stored: list[dict] = []
++
++    async def append(_writer, record) -> int:
++        stored.append(dict(record))
++        return 1
++
++    monkeypatch.setenv("AUDIT_HMAC_KEY", "synthetic-" + "a" * 32)
++    monkeypatch.setattr(audit_runtime.AuditWriter, "_append", append)
++    orch = await _orch()
++    sid = (await orch.start_session(UID, uuid4(), {})).session_id
++    try:
++        await audit_runtime.configure_service_audit("therapy-service", object())
++        await _call_session_route(orch, "state", sid)
++        await _call(orch, "POST", f"/sessions/{sid}/message", _message(sid, text=CRITICAL_MESSAGE))
++    finally:
++        audit_runtime.reset_audit_runtime()
++    assert [row["event_type"] for row in stored] == ["phi_read", "phi_write"]
++    assert {(row["subject_user_id"], row["resource_id"], row["outcome"]) for row in stored} == {
++        (str(UID), str(sid), "success")}
++    assert not any(text in str(stored) for text in FORBIDDEN_TEXT) and "REDACTED" not in str(stored)
++
++
++async def test_mvp_091_a_hanging_trail_does_not_hold_back_a_crisis_reply(trail) -> None:
++    """The reply goes out first. The row is written after it, and the request ends a second later at most."""
++    trail.hang = True
++    orch = await _orch()
++    sid = (await orch.start_session(UID, uuid4(), {})).session_id
++    app = _app(orch)
++
++    async def watched(scope, receive, send):
++        async def watched_send(message):
++            if message["type"] == "http.response.body" and not message.get("more_body"):
++                trail.order.append("reply")
++            await send(message)
++
++        await app(scope, receive, watched_send)
++
++    began = time.perf_counter()
++    response = await _call(None, "POST", f"/sessions/{sid}/message", _message(sid, text=CRITICAL_MESSAGE), app=watched)
++    assert time.perf_counter() - began < 2
++    assert response.status_code == 200 and trail.order == ["reply", "row"]
++    assert all(resource["contact"] in response.json()["response_text"] for resource in crisis_resources())
++
++
++async def test_mvp_091_a_hanging_trail_does_not_lose_the_help_of_a_failed_crisis_turn(trail) -> None:
++    trail.hang = True
++    orch, foreign = await _orch(), SessionState(user_id=OTHER)
++    orch._session_manager.put_session(foreign)
++    sid = foreign.session_id
++    began = time.perf_counter()
++    response = await _call(orch, "POST", f"/sessions/{sid}/message", _message(sid, text=CRITICAL_MESSAGE))
++    assert time.perf_counter() - began < 2
++    assert response.status_code == 403 and response.json()["detail"]["resources"] == crisis_resources()
++
++
++async def test_mvp_207_a_crisis_turn_over_http_logs_no_text_category_or_user_with_the_level(trail) -> None:
++    orch = await _orch()
++    with structlog.testing.capture_logs() as logs:
++        sid = (await _call(orch, "POST", "/sessions/start", _start())).json()["session_id"]
++        response = await _call(orch, "POST", f"/sessions/{sid}/message", _message(sid, text=CRITICAL_MESSAGE))
++        await _call(orch, "POST", f"/sessions/{sid}/end", _end(sid))
++    entries = {entry["event"]: entry for entry in logs}
++    _assert_phi_free(logs)
++    assert "user_id" not in entries["message_received"]
++    assert entries["safety_alerts_triggered"]["alert_count"] == len(response.json()["safety_alerts"]) >= 1
