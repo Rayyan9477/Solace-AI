@@ -1,0 +1,3181 @@
+diff --git a/docs/runbooks/crisis-escalation.md b/docs/runbooks/crisis-escalation.md
+index 83f3589..8e3f9ba 100644
+--- a/docs/runbooks/crisis-escalation.md
++++ b/docs/runbooks/crisis-escalation.md
+@@ -53,9 +53,11 @@ With a clinician or admin login (`Authorization: Bearer <token>`):
+ Without the list, an operator finds the open alerts, oldest first, as below. For every `docker compose` command, first do [Set up](alerting.md#set-up) in alerting.md.
+ 
+ ```bash
+-docker compose exec postgres psql -U postgres -d solace -c "SELECT alert_id, user_id, max_level, opened_at, last_paged_at, page_count, pages_requested, repage_count FROM crisis_alerts WHERE status = 'open' ORDER BY opened_at"
++docker compose exec -T notification-service /app/docker/entrypoint.sh python -m src.crisis_lookup open-alerts --operator "<your login>"
+ ```
+ 
++The command writes one row into the audit trail for each patient it shows, with your login, before it prints. Give your own work login, such as `j.doe`: no full name and no address. When the trail cannot be written it prints nothing and says why. Try again; if a person may be in danger, add `--emergency`: it then prints all the same. If its last line says that rows are missing, write your name, the time and the alert ids into the incident record.
++
+ The reference in a page is the first 8 characters of `alert_id`. A page about a patient without crisis-contact consent names nobody, so the clinician may need the `user_id` from here to find the record: give it by phone. `page_count` 0 means that no clinician has had any page yet.
+ 
+ ## Re-paging and the fallback mailbox
+@@ -84,9 +86,11 @@ An accepted mail is not a read mail: a mailbox can bounce it later. Only an ackn
+ **The event cannot be handled**, for example because of a database error. The consumer tries it 5 times and then stores it in `event_dead_letter`. notification-service handles it again by itself (the re-drive), first within about a minute and then with growing pauses of up to an hour. The page goes out as soon as it works. After 10 failed re-drives, or at once for an event that it cannot read, the row is parked: it is not tried again. [DLQUnresolved](alerting.md#dlqunresolved) fires while a row is unresolved, parked or not.
+ 
+ ```bash
+-docker compose exec postgres psql -U postgres -d solace -c "SELECT id, event_type, user_id, dlq_entry_at, redrive_count, is_retriable, error_type FROM event_dead_letter WHERE consumer_group = 'solace-group-notifications' AND NOT resolved ORDER BY dlq_entry_at"
++docker compose exec -T notification-service /app/docker/entrypoint.sh python -m src.crisis_lookup dead-letters --operator "<your login>"
+ ```
+ 
++It leaves the same rows in the audit trail as the list of the open alerts, and takes `--emergency` too.
++
+ - `is_retriable` is `t`: fix the cause; the row is handled at its next turn.
+ - `is_retriable` is `f` (parked): assume a crisis that nobody was told about. Give the user id to the on-call clinician by phone, then give the row to the engineering team. No command re-drives a parked row yet. Never delete it.
+ - Do not print `original_event` or `raw_payload`: they can hold what the patient wrote.
+@@ -98,6 +102,15 @@ docker compose exec postgres psql -U postgres -d solace -c "SELECT id, event_typ
+ 1. Tell everyone on call and whoever watches the fallback mailbox, with the time of the deploy.
+ 2. Compare `Detected at` in each page with the time of the deploy. An older one may already have been handled. Check the patient record, then acknowledge it. Do not ignore it: it may be a page that nobody ever got.
+ 
++### When no notification container runs
++
++Only then read the same two lists with `psql`. The audit trail cannot see this, so write into the incident record at once: your name, the time and the alert ids (or the ids of the dead letters) that you saw.
++
++```bash
++docker compose exec postgres psql -U postgres -d solace -c "SELECT alert_id, user_id, max_level, opened_at, last_paged_at, page_count, pages_requested, repage_count FROM crisis_alerts WHERE status = 'open' ORDER BY opened_at"
++docker compose exec postgres psql -U postgres -d solace -c "SELECT id, event_type, user_id, dlq_entry_at, redrive_count, is_retriable, error_type FROM event_dead_letter WHERE consumer_group = 'solace-group-notifications' AND NOT resolved ORDER BY dlq_entry_at"
++```
++
+ ## Configuration
+ 
+ | Variable | Default | Meaning |
+diff --git a/scripts/provision_clinician.py b/scripts/provision_clinician.py
+index 7d09a9d..fa4e32a 100644
+--- a/scripts/provision_clinician.py
++++ b/scripts/provision_clinician.py
+@@ -156,11 +156,11 @@ def _left_behind(user_id: UUID | None) -> str:
+     return f"account {user_id} may have been left behind without a link"
+ 
+ 
+-async def _audit(event_type: AuditEventType, **fields: Any) -> bool:
++async def _audit(event_type: AuditEventType, *, outcome: AuditOutcome = AuditOutcome.SUCCESS, **fields: Any) -> bool:
+     """Write one audit row, which takes 5 s at most, and wait for it also when interrupted; False when it was."""
+     write = asyncio.ensure_future(audit_runtime.audit(
+         event_type, actor_id="provision_clinician_cli", actor_type="system", action="provision_clinician",
+-        outcome=AuditOutcome.SUCCESS, **fields))
++        outcome=outcome, **fields))
+     try:
+         await asyncio.shield(write)
+     except asyncio.CancelledError:
+@@ -169,6 +169,16 @@ async def _audit(event_type: AuditEventType, **fields: Any) -> bool:
+     return True
+ 
+ 
++async def _audit_left_behind(args: argparse.Namespace, user_id: UUID | None) -> None:
++    """The row of an account that an unfinished run may have left (WS-13.F6); one that was removed again needs none."""
++    if user_id is not None:
++        await _audit(
++            AuditEventType.ADMIN_CLINICIAN_PROVISIONED, outcome=AuditOutcome.ERROR, resource_type="user_account",
++            resource_id=str(user_id), subject_user_id=str(user_id),
++            details={"role": args.role.value, "on_call": args.on_call, "backup": args.backup,
++                     "reason_code": "account_left_behind"})
++
++
+ async def provision(args: argparse.Namespace, service: UserService, *, frontend_url: str) -> tuple[UUID, str]:
+     """Create the account; its id and one-time set-password URL.
+ 
+@@ -186,10 +196,12 @@ async def provision(args: argparse.Namespace, service: UserService, *, frontend_
+             on_call=args.on_call, backup=args.backup,
+         )
+     except ProvisioningCancelled as exc:  # Ctrl-C: asyncio.run cancels this task
++        await _audit_left_behind(args, exc.user_id)
+         raise ProvisionCliError(EXIT_ERROR, f"interrupted; {_left_behind(exc.user_id)}") from None
+     if result.error_code == "EMAIL_EXISTS":
+         raise ProvisionCliError(EXIT_EXISTS, "this email already has an account")
+     if not result.success or result.user_id is None or result.setup_token is None:
++        await _audit_left_behind(args, result.user_id)
+         raise ProvisionCliError(
+             EXIT_ERROR, f"the account could not be created ({result.error_code}); {_left_behind(result.user_id)}")
+ 
+@@ -200,19 +212,22 @@ async def provision(args: argparse.Namespace, service: UserService, *, frontend_
+         subject_user_id=str(result.user_id),
+         details={"role": args.role.value, "on_call": args.on_call, "backup": args.backup})
+     if args.assign is not None:
+-        assigned = False
++        assigned, doubt = False, ""
++        assignment = {"resource_type": "clinician", "resource_id": str(result.user_id), "subject_user_id": str(args.assign)}
+         try:
+             # The operator has no user id of their own; "system" is the role for work outside a request.
+             assigned = uninterrupted and (await service.assign_patient(
+                 result.user_id, args.assign, requesting_user_id=result.user_id, requesting_role="system")).success
+         except (Exception, asyncio.CancelledError) as exc:  # interrupted or not, the link must still be printed
+             logger.error("provision_assignment_failed", user_id=str(result.user_id), error_type=type(exc).__name__)
++            doubt = " as far as is known: the store did not answer, and the assignment may exist"
++            await _audit(AuditEventType.ADMIN_ASSIGNMENT_CHANGED, outcome=AuditOutcome.ERROR, **assignment,
++                         details={"role": "clinician", "reason_code": "assignment_unconfirmed"})
+         if not assigned:
+             raise ProvisionCliError(
+-                EXIT_ERROR, "the account was created, but the patient was not assigned; use POST /api/v1/admin/assignments",
+-                created=created)
+-        await _audit(AuditEventType.ADMIN_ASSIGNMENT_CHANGED, resource_type="clinician",
+-                     resource_id=str(result.user_id), subject_user_id=str(args.assign), details={"role": "clinician"})
++                EXIT_ERROR, f"the account was created, but the patient was not assigned{doubt}; "
++                            "use POST /api/v1/admin/assignments", created=created)
++        await _audit(AuditEventType.ADMIN_ASSIGNMENT_CHANGED, **assignment, details={"role": "clinician"})
+     return created
+ 
+ 
+diff --git a/services/memory_service/src/api.py b/services/memory_service/src/api.py
+index edba7f3..7296c86 100644
+--- a/services/memory_service/src/api.py
++++ b/services/memory_service/src/api.py
+@@ -48,6 +48,9 @@ router = APIRouter(tags=["memory"])
+ # Whose memory the running request asked for, as the access check saw it: that is the id the audit names.
+ _requested_subject: ContextVar[str | None] = ContextVar("memory_requested_subject", default=None)
+ 
++# The session of somebody else that the running request named and was refused (WS-13.F6)
++_foreign_session: ContextVar[str | None] = ContextVar("memory_foreign_session", default=None)
++
+ 
+ def _audited_subject(request: Request) -> str | None:
+     """The patient of the request, also when it was refused; None when it never named one.
+@@ -64,11 +67,18 @@ def _audited_subject(request: Request) -> str | None:
+     return route_uuid(request.path_params.get("user_id"))
+ 
+ 
++def _audited_session(_request: Request) -> str | None:
++    """The session of somebody else that the request named, else None. Taken, not read, as in ``_audited_subject``."""
++    session_id = _foreign_session.get()
++    _foreign_session.set(None)
++    return session_id
++
++
+ # Metadata that only this API writes, on what staff store about a patient
+ _STAFF_MARKS = frozenset({"author", "about_session"})
+ 
+ # On every route with a subject, first in its list: a refusal by an earlier dependency would leave no row.
+-_AUDITED = [Depends(audit_phi_access("memory", subject=_audited_subject))]
++_AUDITED = [Depends(audit_phi_access("memory", subject=_audited_subject, resource_id=_audited_session))]
+ # A read that is sent as a POST: the method alone would record a write.
+ _AUDITED_READ = [Depends(audit_phi_access("memory", subject=_audited_subject, event_type=AuditEventType.PHI_READ))]
+ 
+@@ -162,11 +172,17 @@ def _require_service_for_assistant_role(current_user: AuthenticatedUser, role: s
+ 
+ 
+ @contextmanager
+-def _foreign_session_as_404() -> Iterator[None]:
+-    """Answer 404 for another user's session: a 403 would confirm that it exists."""
++def _foreign_session_as_404(session_id: UUID) -> Iterator[None]:
++    """Answer 404 for another user's session: a 403 would confirm that it exists.
++
++    Its audit row names the session and no patient (WS-13.F6, as in therapy and diagnosis): with the user of the body it
++    would read as a refusal of that person's own memory. These routes have no user in the path, so None is nobody.
++    """
+     try:
+         yield
+     except SessionOwnershipError:
++        _requested_subject.set(None)
++        _foreign_session.set(str(session_id))
+         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found") from None
+ 
+ 
+@@ -301,7 +317,7 @@ async def end_session(
+     await _authorize(current_user, request.user_id)
+     logger.info("session_end_requested", user_id=str(request.user_id),
+                 session_id=str(request.session_id), authenticated_user=str(current_user.user_id))
+-    with _store_unavailable_as_503(), _foreign_session_as_404():
++    with _store_unavailable_as_503(), _foreign_session_as_404(request.session_id):
+         result = await memory_service.end_session(
+             user_id=request.user_id, session_id=request.session_id,
+             trigger_consolidation=request.trigger_consolidation,
+@@ -329,7 +345,7 @@ async def add_message(
+     logger.info("add_message_requested", user_id=str(request.user_id),
+                 session_id=str(request.session_id), role=request.role,
+                 authenticated_user=str(current_user.user_id))
+-    with _store_unavailable_as_503(), _foreign_session_as_404():
++    with _store_unavailable_as_503(), _foreign_session_as_404(request.session_id):
+         result = await memory_service.add_message(
+             user_id=request.user_id, session_id=request.session_id,
+             role=request.role, content=request.content,
+@@ -355,7 +371,7 @@ async def trigger_consolidation(
+     await _authorize(current_user, request.user_id)
+     logger.info("consolidation_requested", user_id=str(request.user_id),
+                 session_id=str(request.session_id), authenticated_user=str(current_user.user_id))
+-    with _store_unavailable_as_503(), _foreign_session_as_404():
++    with _store_unavailable_as_503(), _foreign_session_as_404(request.session_id):
+         result = await memory_service.consolidate(
+             user_id=request.user_id, session_id=request.session_id,
+             extract_facts=request.extract_facts, generate_summary=request.generate_summary,
+diff --git a/services/memory_service/tests/test_mvp_091_memory_phi_audit.py b/services/memory_service/tests/test_mvp_091_memory_phi_audit.py
+index 6429438..03d21a0 100644
+--- a/services/memory_service/tests/test_mvp_091_memory_phi_audit.py
++++ b/services/memory_service/tests/test_mvp_091_memory_phi_audit.py
+@@ -5,12 +5,13 @@ from uuid import UUID, uuid4
+ 
+ import httpx
+ import pytest
+-from fastapi import FastAPI
++from fastapi import FastAPI, HTTPException
+ from fastapi.testclient import TestClient
+ 
++from services.memory_service.src import api as memory_routes
+ from services.memory_service.src.api import router
+ from services.memory_service.src.domain import service as service_module
+-from services.memory_service.src.domain.models import MemoryPersistenceError
++from services.memory_service.src.domain.models import MemoryPersistenceError, SessionOwnershipError
+ from services.memory_service.tests.test_mvp_059_api_ownership import (
+     FREE_TEXT,
+     SESSION_IDS,
+@@ -195,15 +196,71 @@ def test_supports_mvp_091_an_admin_deletion_names_the_erased_user(memory_api, ro
+     assert _who_whose_how(rows) == ("user", admin, patient, AuditOutcome.SUCCESS)
+ 
+ 
++def _session_of(memory_api, owner: str) -> str:
++    return memory_api(owner).post(f"{BASE}/session/start", json={"user_id": owner}).json()["session_id"]
++
++
++# WS-13.F6, as WS-15.15 and WS-16.14 decided for therapy and diagnosis: the row of somebody else's session names the
++# session, and no patient. With the caller, or their own patient, it would read as a refusal of that person's memory.
+ @pytest.mark.parametrize("path,extra", SESSION_ROUTES, ids=SESSION_IDS)
+ def test_supports_mvp_091_another_users_session_is_a_denied_row(memory_api, rows, path, extra) -> None:
+     owner, other = str(uuid4()), str(uuid4())
+-    session_id = memory_api(owner).post(f"{BASE}/session/start", json={"user_id": owner}).json()["session_id"]
++    session_id = _session_of(memory_api, owner)
+     rows.clear()
+     response = memory_api(other).post(path, json={"user_id": other, "session_id": session_id, **extra})
++    assert (response.status_code, response.json()) == (404, {"detail": "Session not found"})
++    assert _who_whose_how(rows) == ("user", other, None, AuditOutcome.DENIED)
++    assert rows[0][1]["resource_id"] == session_id
++    assert owner not in repr(rows)
++
++
++@pytest.mark.parametrize("path,extra", SESSION_ROUTES, ids=SESSION_IDS)
++def test_ws13_f6_a_service_that_sends_another_users_session_names_who_it_acts_for(
++    memory_api, token_client, rows, path, extra
++) -> None:
++    owner, other = str(uuid4()), str(uuid4())
++    session_id = _session_of(memory_api, owner)
++    rows.clear()
++    body = {"user_id": other, "session_id": session_id, **extra}
++    assert token_client.post(path, json=body, headers=_service_headers("orchestrator-service", other)).status_code == 404
++    assert _who_whose_how(rows) == ("service", "orchestrator-service", None, AuditOutcome.DENIED)
++    assert rows[0][1]["resource_id"] == session_id
++    assert (rows[0][1]["details"]["via_service"], rows[0][1]["details"]["on_behalf_of"]) == ("orchestrator-service", other)
++    assert owner not in repr(rows)
++
++
++@pytest.mark.parametrize("path", [f"{BASE}/session/end", f"{BASE}/consolidate"])
++def test_ws13_f6_a_clinician_who_sends_another_patients_session_does_not_blame_their_own(
++    memory_api, roster, rows, path
++) -> None:
++    owner, clinician, patient = str(uuid4()), str(uuid4()), str(uuid4())
++    roster.assigned.add((clinician, patient))
++    session_id = _session_of(memory_api, owner)
++    rows.clear()
++    response = memory_api(clinician, ["clinician"]).post(path, json={"user_id": patient, "session_id": session_id})
+     assert response.status_code == 404
+-    assert _who_whose_how(rows) == ("user", other, other, AuditOutcome.DENIED)
+-    assert session_id not in repr(rows) and owner not in repr(rows)
++    assert _who_whose_how(rows) == ("user", clinician, None, AuditOutcome.DENIED)
++    assert rows[0][1]["resource_id"] == session_id
++    assert owner not in repr(rows) and patient not in repr(rows)
++
++
++def test_ws13_f6_the_session_of_one_refusal_is_not_in_the_row_of_the_next_request(memory_api, rows) -> None:
++    owner, other = str(uuid4()), str(uuid4())
++    session_id, client = _session_of(memory_api, owner), memory_api(other)
++    client.post(f"{BASE}/session/end", json={"user_id": other, "session_id": session_id})
++    rows.clear()
++    assert client.get(f"{BASE}/profile/{other}").status_code == 200
++    assert _who_whose_how(rows) == ("user", other, other, AuditOutcome.SUCCESS)
++    assert "resource_id" not in rows[0][1]
++
++
++async def test_ws13_f6_what_a_refusal_noted_is_taken_and_not_only_read(rows) -> None:
++    """Two requests in one task, as with a client that calls the app itself: the context is the same for both."""
++    session_id = uuid4()
++    with pytest.raises(HTTPException), memory_routes._foreign_session_as_404(session_id):
++        raise SessionOwnershipError
++    assert memory_routes._audited_session(None) == str(session_id)
++    assert memory_routes._audited_session(None) is None
+ 
+ 
+ def test_supports_mvp_091_a_failed_access_check_is_a_row_about_the_patient(memory_api, roster, rows) -> None:
+diff --git a/services/notification-service/src/api.py b/services/notification-service/src/api.py
+index b0c4c05..2bfb441 100644
+--- a/services/notification-service/src/api.py
++++ b/services/notification-service/src/api.py
+@@ -9,7 +9,8 @@ Principles: REST, Input Validation, Structured Responses
+ from __future__ import annotations
+ 
+ import asyncio
+-from collections.abc import AsyncIterator, Sequence
++from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
++from contextlib import asynccontextmanager
+ from datetime import datetime, timezone
+ from enum import Enum
+ from typing import Annotated, Any, Literal, Optional
+@@ -94,6 +95,7 @@ except ImportError:
+     class AuditOutcome(str, Enum):
+         SUCCESS = "success"
+         DENIED = "denied"
++        ERROR = "error"
+ 
+     async def audit(event_type, **fields):
+         logger.error("audit_not_installed", event_type=event_type.value)
+@@ -562,16 +564,34 @@ def _log_acknowledged(alert_id: UUID, via: Literal["link", "api"]) -> None:
+ 
+ 
+ async def _audit_change(action: Literal["acknowledge", "resolve"], alert_id: UUID, *, actor_id: str,
+-                        actor_type: Literal["user", "system"], subject: UUID | None) -> None:
+-    """One audit row (IF-14) for a change that was made. Ids only: the link itself is never written."""
++                        actor_type: Literal["user", "system"], subject: UUID | None, confirmed: bool = True) -> None:
++    """One audit row (IF-14) for a change that was made. Ids only: the link itself is never written.
++
++    A change that is not ``confirmed`` may have been made. Its row is a write and not an acknowledgement, so that the
++    count of those stays right.
++    """
+     await audit(
+-        AuditEventType.CRISIS_ALERT_ACKNOWLEDGED, actor_id=actor_id, actor_type=actor_type, action=action,
+-        outcome=AuditOutcome.SUCCESS, resource_type="crisis_alert", resource_id=str(alert_id),
+-        subject_user_id=None if subject is None else str(subject))
++        AuditEventType.CRISIS_ALERT_ACKNOWLEDGED if confirmed else AuditEventType.PHI_WRITE,
++        actor_id=actor_id, actor_type=actor_type, action=action,
++        outcome=AuditOutcome.SUCCESS if confirmed else AuditOutcome.ERROR, resource_type="crisis_alert",
++        resource_id=str(alert_id), subject_user_id=None if subject is None else str(subject),
++        **({} if confirmed else {"details": {"reason_code": "change_unconfirmed"}}))
++
++
++@asynccontextmanager
++async def _audited_if_unconfirmed(row: Callable[[], Awaitable[None]]) -> AsyncIterator[None]:
++    """Around the store call of a change, and nothing else: when it raises, or the request is cancelled in it, the change
++    may be stored and no later request tells so. ``row`` is then written, before the error goes on and for a second at
++    most (WS-13.F6)."""
++    try:
++        yield
++    except BaseException:
++        await bounded(row())
++        raise
+ 
+ 
+ async def _audit_clinician_change(action: Literal["acknowledge", "resolve"], alert_id: UUID, *, clinician_id: UUID,
+-                                  alerts: CrisisAlertRepository) -> None:
++                                  alerts: CrisisAlertRepository, confirmed: bool = True) -> None:
+     """As ``_audit_change``, for a route that knows only the alert. Without an answer the row names no patient."""
+     subject = None
+     try:
+@@ -580,7 +600,8 @@ async def _audit_clinician_change(action: Literal["acknowledge", "resolve"], ale
+         subject = episode.user_id if episode is not None else None
+     except Exception as exc:
+         logger.warning("crisis_alert_audit_subject_unknown", alert_ref=str(alert_id)[:8], error_type=type(exc).__name__)
+-    await _audit_change(action, alert_id, actor_id=str(clinician_id), actor_type="user", subject=subject)
++    await _audit_change(action, alert_id, actor_id=str(clinician_id), actor_type="user", subject=subject,
++                        confirmed=confirmed)
+ 
+ 
+ def _audit_actor(caller: AuthenticatedUser) -> tuple[dict[str, str], dict[str, str]]:
+@@ -719,7 +740,10 @@ async def acknowledge_by_link(token: str, request: Request) -> HTMLResponse:
+         if episode is None:
+             return _link_not_valid()
+         shown_level = _shown_level(await request.body(), episode)
+-        result = await alerts.acknowledge_with_token(token, now=now, shown_level=shown_level)
++        async with _audited_if_unconfirmed(lambda: _audit_change(
++                "acknowledge", episode.alert_id, actor_id="ack_link", actor_type="system", subject=episode.user_id,
++                confirmed=False)):
++            result = await alerts.acknowledge_with_token(token, now=now, shown_level=shown_level)
+         if result.outcome in (AckOutcome.EXPIRED, AckOutcome.INVALID):
+             # A link that still opens was refused only because of the level.
+             episode = await alerts.peek_ack_token(token, now=now)
+@@ -761,7 +785,9 @@ async def acknowledge_crisis_alert(
+     now: datetime = Depends(_now),
+ ) -> dict[str, Any]:
+     """Acknowledge an alert by id. Requires clinician or admin role."""
+-    result = await alerts.acknowledge(alert_id, clinician_id=clinician_id, now=now)
++    async with _audited_if_unconfirmed(lambda: _audit_clinician_change(
++            "acknowledge", alert_id, clinician_id=clinician_id, alerts=alerts, confirmed=False)):
++        result = await alerts.acknowledge(alert_id, clinician_id=clinician_id, now=now)
+     if result.outcome is AckOutcome.NOT_FOUND:
+         raise HTTPException(status.HTTP_404_NOT_FOUND, "ALERT_NOT_FOUND")
+     if result.outcome is AckOutcome.ALREADY_RESOLVED:
+@@ -780,7 +806,9 @@ async def resolve_crisis_alert(
+     now: datetime = Depends(_now),
+ ) -> dict[str, Any]:
+     """Resolve an alert by id. Requires clinician or admin role."""
+-    result = await alerts.resolve(alert_id, clinician_id=clinician_id, now=now)
++    async with _audited_if_unconfirmed(lambda: _audit_clinician_change(
++            "resolve", alert_id, clinician_id=clinician_id, alerts=alerts, confirmed=False)):
++        result = await alerts.resolve(alert_id, clinician_id=clinician_id, now=now)
+     if result.outcome is AckOutcome.NOT_FOUND:
+         raise HTTPException(status.HTTP_404_NOT_FOUND, "ALERT_NOT_FOUND")
+     if result.outcome is AckOutcome.RESOLVED:
+diff --git a/services/notification-service/src/crisis_lookup.py b/services/notification-service/src/crisis_lookup.py
+new file mode 100644
+index 0000000..f7024c3
+--- /dev/null
++++ b/services/notification-service/src/crisis_lookup.py
+@@ -0,0 +1,238 @@
++"""Show an operator the open crisis alerts or the unresolved dead letters, with a row in the audit trail (WS-13.F6).
++
++    python -m src.crisis_lookup {open-alerts,dead-letters} --operator LOGIN [--emergency]
++
++An operator runs it inside the notification-service container. It writes one PHI_READ row for each patient it is about to
++show, then prints the table. When a row cannot be written it prints nothing and says why; ``--emergency`` prints all the
++same, and logs every row that is missing. Stdout is the table only. Everything else goes to stderr: JSON logs, and on
++failure one last ``crisis_lookup: ...`` line.
++
++Exit codes: 0 shown; 1 failed or interrupted, nothing is shown; 2 bad arguments; 3 shown in an emergency without all rows.
++See docs/runbooks/crisis-escalation.md.
++"""
++from __future__ import annotations
++
++import argparse
++import asyncio
++import contextlib
++import os
++import re
++import sys
++from collections import Counter
++from collections.abc import Awaitable, Callable, Mapping, Sequence
++from dataclasses import dataclass
++from datetime import UTC, datetime
++from typing import Any, NoReturn
++from uuid import UUID
++
++import structlog
++
++from solace_infrastructure.database import ConnectionPoolManager
++from solace_infrastructure.postgres import DatabaseConfigError
++from solace_infrastructure.runtime import ServiceRuntimeSpec, StartupDependencyError
++from solace_infrastructure.runtime.logging import configure_service_logging
++from solace_security import audit_runtime
++from solace_security.audit import AuditEventType, AuditOutcome
++from solace_security.production_guards import ProductionGuards, ProductionSecurityError, is_strict_environment
++
++logger = structlog.get_logger(__name__)
++
++PoolFactory = Callable[[], Awaitable[tuple[Any, Callable[[], Awaitable[None]]]]]
++
++EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_UNAUDITED = 0, 1, 2, 3
++SERVICE_NAME = "notification-service"
++ROW_LIMIT_SECONDS = 5.0  # for one row; in an emergency for all of them together
++# A login, and not a full name or an address: the trail holds neither.
++_LOGIN = re.compile(r"[A-Za-z][A-Za-z0-9._-]{1,63}")
++
++
++@dataclass(frozen=True)
++class View:
++    """What can be shown: the query, whose ``user_id`` is the patient, and what a row of the trail calls it."""
++
++    sql: str
++    columns: tuple[str, ...]
++    resource_type: str
++
++
++def _view(columns: str, source: str, resource_type: str) -> View:
++    return View(f"SELECT {columns} FROM {source}", tuple(columns.split(", ")), resource_type)
++
++
++# Neither table is under row level security, and neither query reads what a patient wrote.
++VIEWS = {
++    "open-alerts": _view(
++        "alert_id, user_id, max_level, opened_at, last_paged_at, page_count, pages_requested, repage_count",
++        "crisis_alerts WHERE status = 'open' ORDER BY opened_at", "crisis_alert"),
++    "dead-letters": _view(
++        "id, event_type, user_id, dlq_entry_at, redrive_count, is_retriable, error_type",
++        "event_dead_letter WHERE consumer_group = 'solace-group-notifications' AND NOT resolved ORDER BY dlq_entry_at",
++        "event_dead_letter"),
++}
++
++# Errors whose text names settings only, never their values.
++_SAFE_ERRORS = (DatabaseConfigError, ProductionSecurityError, StartupDependencyError)
++
++
++class LookupCliError(Exception):
++    """A refused or failed run: the exit code and a message safe to print."""
++
++    def __init__(self, exit_code: int, message: str) -> None:
++        super().__init__(message)
++        self.exit_code = exit_code
++
++
++class _Parser(argparse.ArgumentParser):
++    """An argument parser whose errors never repeat what the operator typed."""
++
++    def error(self, message: str) -> NoReturn:
++        raise LookupCliError(EXIT_USAGE, "usage: {open-alerts,dead-letters} --operator LOGIN [--emergency]; the login is 2 "
++                                         "to 64 letters, digits, dots, hyphens or underscores, and starts with a letter")
++
++
++def _login(value: str) -> str:
++    if not _LOGIN.fullmatch(value):
++        raise ValueError
++    return value
++
++
++def build_parser() -> argparse.ArgumentParser:
++    """The command line."""
++    parser = _Parser(prog="crisis_lookup", allow_abbrev=False,
++                     description="Show the open crisis alerts or the unresolved dead letters; the audit trail names you.")
++    parser.add_argument("view", choices=sorted(VIEWS))
++    parser.add_argument("--operator", required=True, type=_login, help="your own work login, for example j.doe")
++    parser.add_argument("--emergency", action="store_true", help="show the patients also when the trail cannot be written")
++    return parser
++
++
++async def _write_rows(args: argparse.Namespace, patients: Mapping[UUID, int], pool: Any) -> str | None:
++    """Write one row for each of ``patients``, with the number of lines about them; what stopped it, or None.
++
++    In an emergency each row that is missing is logged, and all rows together get the time of one: somebody is waiting.
++    """
++    view, stopped, written = VIEWS[args.view], None, 0
++    details: dict[str, str | int] = {"reason_code": "emergency"} if args.emergency else {}
++    try:
++        await audit_runtime.configure_service_audit(SERVICE_NAME, pool, strict=_is_strict())
++        trail = audit_runtime._runtime
++        # ``audit()`` never says that a row was lost, so the writer is asked itself.
++        async with asyncio.timeout(ROW_LIMIT_SECONDS if args.emergency else None):
++            for user_id, count in patients.items():
++                async with asyncio.timeout(ROW_LIMIT_SECONDS):
++                    await trail.writer.write(
++                        AuditEventType.PHI_READ, actor_id=f"operator:{args.operator}", actor_type="user",
++                        action=f"crisis_lookup {args.view}", outcome=AuditOutcome.SUCCESS,
++                        resource_type=view.resource_type, subject_user_id=str(user_id),
++                        details={"count": count, **details})
++                written += 1
++    except audit_runtime.AuditConfigError as exc:
++        stopped = str(exc)  # it names a variable, never a value
++    except Exception as exc:
++        stopped = type(exc).__name__
++    if stopped is not None and args.emergency:
++        for user_id in list(patients)[written:]:
++            logger.critical("audit_write_failed", service=SERVICE_NAME, event_type=AuditEventType.PHI_READ.value,
++                            error_type=stopped, operator=args.operator, view=args.view, user_id=str(user_id))
++    return stopped
++
++
++async def look_up(args: argparse.Namespace, pool: Any) -> tuple[str, bool]:
++    """The table of ``args.view``, once every patient in it has a row, and whether all of them have.
++
++    Raises:
++        LookupCliError: a row could not be written, and this is no emergency.
++    """
++    rows = await pool.fetch(VIEWS[args.view].sql, timeout=30)
++    patients = Counter(row["user_id"] for row in rows if row["user_id"] is not None)
++    stopped = await _write_rows(args, patients, pool) if patients else None
++    if stopped is not None and not args.emergency:
++        raise LookupCliError(
++            EXIT_ERROR, f"the audit trail could not be written ({stopped}), so nothing is shown; try again, or add "
++                        "--emergency when a person may be in danger")
++    return _table(VIEWS[args.view].columns, rows), stopped is None
++
++
++def _cell(value: Any) -> str:
++    if value is None:
++        return ""
++    if isinstance(value, bool):
++        return "t" if value else "f"
++    text = value.astimezone(UTC).isoformat() if isinstance(value, datetime) else str(value)
++    return "".join(c if c.isprintable() else "?" for c in text)  # the type of an event is the word of its sender
++
++
++def _table(columns: Sequence[str], rows: Sequence[Mapping[str, Any]]) -> str:
++    """The rows as ``psql`` shows them."""
++    cells = [tuple(columns), *(tuple(_cell(row[name]) for name in columns) for row in rows)]
++    widths = [max(map(len, column)) for column in zip(*cells, strict=True)]
++    head, *lines = (" | ".join(cell.ljust(width) for cell, width in zip(line, widths, strict=True)) for line in cells)
++    count = f"({len(rows)} row{'' if len(rows) == 1 else 's'})"
++    return "\n".join((head, "-+-".join("-" * width for width in widths), *lines, count))
++
++
++def _environment() -> str:
++    return os.environ.get("NOTIFICATION_SERVICE_ENV") or "development"
++
++
++def _is_strict() -> bool:
++    return is_strict_environment(_environment()) or is_strict_environment()
++
++
++async def _run(args: argparse.Namespace, pool_factory: PoolFactory | None) -> tuple[str, bool]:
++    if pool_factory is not None:
++        pool, close = await pool_factory()
++    else:
++        # As service start-up does. In an emergency a bad key of the trail only costs the rows.
++        ProductionGuards.assert_startup(
++            _environment(), service_name=SERVICE_NAME,
++            required_vars=("POSTGRES_PASSWORD",) if args.emergency else ("POSTGRES_PASSWORD", "AUDIT_HMAC_KEY"))
++        pool, close = await ConnectionPoolManager.get_pool("default"), ConnectionPoolManager.close_all_pools
++    try:
++        return await look_up(args, pool)
++    finally:
++        try:
++            await close()
++        except (Exception, asyncio.CancelledError) as exc:  # the table must still be printed
++            logger.warning("crisis_lookup_pool_close_failed", error_type=type(exc).__name__)
++
++
++def _configure_stderr_logging() -> None:
++    """The services' JSON logging, on stderr."""
++    configure_service_logging(ServiceRuntimeSpec(service_name=SERVICE_NAME, environment=_environment(), handles_phi=True))
++    # structlog's default factory keeps the process's original stdout; main() redirects sys.stdout for the rest.
++    structlog.configure(logger_factory=structlog.PrintLoggerFactory(sys.stderr))
++
++
++def main(argv: Sequence[str] | None = None, *, pool_factory: PoolFactory | None = None,
++         configure_logging: bool = False) -> int:
++    """Run the command and return its exit code (``--help`` exits instead)."""
++    stdout = sys.stdout
++    code, table, message = EXIT_OK, None, None
++    try:
++        args = build_parser().parse_args(argv)
++        # Nothing a library prints may join the table.
++        with contextlib.redirect_stdout(sys.stderr):
++            if configure_logging:
++                _configure_stderr_logging()
++            table, audited = asyncio.run(_run(args, pool_factory))
++        if not audited:
++            code, message = EXIT_UNAUDITED, ("shown without a row in the audit trail for every patient: write your name, the "
++                                             "time and the ids above into the incident record")
++    except LookupCliError as exc:
++        code, message = exc.exit_code, str(exc)
++    except _SAFE_ERRORS as exc:
++        code, message = EXIT_ERROR, " ".join(str(exc).split())
++    except (KeyboardInterrupt, asyncio.CancelledError):
++        code, message = EXIT_ERROR, "interrupted; nothing is shown"
++    except Exception as exc:  # the text can quote a connection string: class name only
++        code, message = EXIT_ERROR, f"failed ({type(exc).__name__}); nothing is shown"
++    if table is not None:
++        print(table, file=stdout, flush=True)
++    if message is not None:
++        print(f"crisis_lookup: {message}", file=sys.stderr)
++    return code
++
++
++if __name__ == "__main__":
++    raise SystemExit(main(configure_logging=True))
+diff --git a/services/notification-service/tests/test_ws13_f6_crisis_lookup.py b/services/notification-service/tests/test_ws13_f6_crisis_lookup.py
+new file mode 100644
+index 0000000..d1655af
+--- /dev/null
++++ b/services/notification-service/tests/test_ws13_f6_crisis_lookup.py
+@@ -0,0 +1,292 @@
++"""WS-13.F6: the operator's look at open alerts and dead letters names every patient in the audit trail first."""
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import io
++import re
++import time
++from datetime import UTC, datetime
++from pathlib import Path
++from types import SimpleNamespace
++from uuid import uuid4
++
++import pytest
++
++from solace_infrastructure.database import ConnectionPoolManager
++from solace_security import audit_runtime
++from src import crisis_lookup as cli
++
++P1, P2 = uuid4(), uuid4()
++A1, A2, A3 = uuid4(), uuid4(), uuid4()
++AT = datetime(2026, 12, 25, 10, 30, tzinfo=UTC)
++OPERATOR = ("--operator", "j.doe")
++RUNBOOK = Path(__file__).resolve().parents[3] / "docs" / "runbooks" / "crisis-escalation.md"
++
++
++def _alert(alert_id, user_id) -> dict:
++    return {"alert_id": alert_id, "user_id": user_id, "max_level": "CRITICAL", "opened_at": AT, "last_paged_at": None,
++            "page_count": 0, "pages_requested": 1, "repage_count": 0}
++
++
++def _letter(user_id, **changed) -> dict:
++    return {"id": uuid4(), "event_type": "safety.crisis.detected", "user_id": user_id, "dlq_entry_at": AT,
++            "redrive_count": 10, "is_retriable": False, "error_type": "ValueError"} | changed
++
++
++@pytest.fixture(autouse=True)
++def _own_event_loop_policy():
++    """``asyncio.run`` leaves the policy without a loop; other tests still need theirs."""
++    policy = asyncio.get_event_loop_policy()
++    asyncio.set_event_loop_policy(asyncio.DefaultEventLoopPolicy())
++    yield
++    asyncio.set_event_loop_policy(policy)
++
++
++@pytest.fixture
++def env(monkeypatch, tmp_path):
++    """A pool with ``rows`` and a trail that keeps what it gets, or fails with ``trail_error`` from row ``fails_at`` on."""
++    monkeypatch.chdir(tmp_path)  # the audit settings read a .env from the working directory
++    monkeypatch.setenv("AUDIT_HMAC_KEY", "k" * 40)
++    monkeypatch.setenv("AUDIT_HMAC_RETIRED_KEYS_JSON", "[]")
++    monkeypatch.setenv("ENVIRONMENT", "test")
++    monkeypatch.delenv("NOTIFICATION_SERVICE_ENV", raising=False)
++    env = SimpleNamespace(rows=[_alert(A1, P1), _alert(A2, P2)], written=[], queries=[], out=io.StringIO(),
++                          trail_error=None, fails_at=0, closed=0, seen_at_write=[])
++
++    async def fetch(sql, *args, **kwargs):
++        env.queries.append(sql)
++        return env.rows
++
++    async def append(self, record):
++        env.seen_at_write.append(env.out.getvalue())
++        if env.trail_error is not None and len(env.written) >= env.fails_at:
++            await env.trail_error()
++        env.written.append(record)
++        return len(env.written)
++
++    async def pool_factory():
++        async def close() -> None:
++            env.closed += 1
++        return SimpleNamespace(fetch=fetch), close
++
++    monkeypatch.setattr(audit_runtime.AuditWriter, "_append", append)
++    env.pool_factory = pool_factory
++    yield env
++    audit_runtime.reset_audit_runtime()
++
++
++def _run(env, *argv) -> tuple[int, str, str]:
++    err = io.StringIO()
++    env.out = io.StringIO()
++    with contextlib.redirect_stdout(env.out), contextlib.redirect_stderr(err):
++        code = cli.main(list(argv), pool_factory=env.pool_factory)
++    return code, env.out.getvalue(), err.getvalue()
++
++
++async def _down() -> None:
++    raise ConnectionError("synthetic")
++
++
++async def _hangs() -> None:
++    await asyncio.sleep(60)
++
++
++def _rows(env) -> list[tuple]:
++    return [(r["event_type"], r["outcome"], r["actor_id"], r["subject_user_id"], r["details"]) for r in env.written]
++
++
++# --- What is shown and written --------------------------------------------------------------------------------------------
++
++
++def test_the_open_alerts_are_shown_after_one_row_for_each_patient(env) -> None:
++    env.rows.append(_alert(A3, P1))
++    code, out, err = _run(env, "open-alerts", *OPERATOR)
++    assert code == 0, err
++    head, _, *lines, last = out.splitlines()
++    assert [name.strip() for name in head.split("|")] == [
++        "alert_id", "user_id", "max_level", "opened_at", "last_paged_at", "page_count", "pages_requested", "repage_count"]
++    assert [[cell.strip() for cell in line.split("|")] for line in lines] == [
++        [str(alert), str(user), "CRITICAL", "2026-12-25T10:30:00+00:00", "", "0", "1", "0"]
++        for alert, user in ((A1, P1), (A2, P2), (A3, P1))]
++    assert last == "(3 rows)"
++    assert _rows(env) == [("phi_read", "success", "operator:j.doe", str(P1), '{"count":2}'),
++                          ("phi_read", "success", "operator:j.doe", str(P2), '{"count":1}')]
++    assert {(r["actor_type"], r["action"], r["resource_type"], r["writer_service"]) for r in env.written} == {
++        ("user", "crisis_lookup open-alerts", "crisis_alert", "notification-service")}
++    assert set(env.seen_at_write) == {""} and env.closed == 1  # nothing was out while the rows were written
++
++
++def test_the_dead_letters_are_shown_and_one_that_names_nobody_needs_no_row(env) -> None:
++    env.rows = [_letter(P1), _letter(None, is_retriable=True, event_type=None)]
++    code, out, err = _run(env, "dead-letters", *OPERATOR)
++    assert code == 0, err
++    head, _, first, second, last = out.splitlines()
++    assert [name.strip() for name in head.split("|")] == [
++        "id", "event_type", "user_id", "dlq_entry_at", "redrive_count", "is_retriable", "error_type"]
++    assert [cell.strip() for cell in first.split("|")][5] == "f" and [cell.strip() for cell in second.split("|")][5] == "t"
++    assert [(r["subject_user_id"], r["resource_type"], r["action"]) for r in env.written] == [
++        (str(P1), "event_dead_letter", "crisis_lookup dead-letters")]
++    assert last == "(2 rows)"
++
++
++def test_an_empty_answer_says_so_and_names_nobody(env) -> None:
++    env.rows = []
++    code, out, _ = _run(env, "open-alerts", *OPERATOR)
++    assert (code, out.splitlines()[-1], env.written) == (0, "(0 rows)", [])
++
++
++def test_a_value_cannot_move_the_cursor_of_the_terminal(env) -> None:
++    env.rows = [_letter(P1, error_type="Bad\x1b[2J\nError")]
++    _, out, _ = _run(env, "dead-letters", *OPERATOR)
++    assert "\x1b" not in out and len(out.splitlines()) == 4
++
++
++# --- Without a row there is no answer --------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("fails_at", [0, 1], ids=["first-row", "second-row"])
++def test_without_a_row_for_every_patient_nothing_is_shown(env, fails_at) -> None:
++    env.trail_error, env.fails_at = _down, fails_at
++    code, out, err = _run(env, "open-alerts", *OPERATOR)
++    assert (code, out) == (1, "")
++    last = err.splitlines()[-1]
++    assert last.startswith("crisis_lookup: ") and "nothing is shown" in last and "--emergency" in last
++    assert "ConnectionError" in last and "synthetic" not in err
++    assert str(P1) not in err and str(P2) not in err and env.closed == 1
++
++
++def test_a_trail_that_hangs_ends_the_command_without_an_answer(env, monkeypatch) -> None:
++    monkeypatch.setattr(cli, "ROW_LIMIT_SECONDS", 0.05)
++    env.trail_error = _hangs
++    code, out, err = _run(env, "open-alerts", *OPERATOR)
++    assert (code, out) == (1, "") and "TimeoutError" in err.splitlines()[-1]
++
++
++def test_without_the_key_of_the_trail_nothing_is_shown(env, monkeypatch) -> None:
++    monkeypatch.setenv("AUDIT_HMAC_KEY", "short")
++    code, out, err = _run(env, "open-alerts", *OPERATOR)
++    assert (code, out) == (1, "") and "AUDIT_HMAC_KEY" in err and "nothing is shown" in err.splitlines()[-1]
++
++
++# --- An emergency ---------------------------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("cause", ["down", "hangs", "no-key"])
++def test_an_emergency_shows_the_patients_and_logs_each_row_that_is_missing(env, monkeypatch, cause) -> None:
++    from structlog.testing import capture_logs
++
++    env.fails_at = 1
++    if cause == "no-key":
++        monkeypatch.setenv("AUDIT_HMAC_KEY", "short")
++    else:
++        monkeypatch.setattr(cli, "ROW_LIMIT_SECONDS", 0.05)
++        env.trail_error = _down if cause == "down" else _hangs
++    with capture_logs() as logs:
++        code, out, err = _run(env, "open-alerts", *OPERATOR, "--emergency")
++    assert code == 3 and str(P1) in out and str(P2) in out and out.splitlines()[-1] == "(2 rows)"
++    lost = [(entry["log_level"], entry["user_id"], entry["operator"], entry["view"]) for entry in logs
++            if entry["event"] == "audit_write_failed"]
++    assert lost == [("critical", str(p), "j.doe", "open-alerts") for p in ((P1, P2) if cause == "no-key" else (P2,))]
++    assert "incident record" in err.splitlines()[-1]
++
++
++async def _is_slow() -> None:
++    await asyncio.sleep(0.15)
++
++
++@pytest.mark.parametrize("trail", [_hangs, _is_slow], ids=["hangs", "slow"])
++def test_an_emergency_waits_for_the_trail_once_and_not_for_each_patient(env, monkeypatch, trail) -> None:
++    monkeypatch.setattr(cli, "ROW_LIMIT_SECONDS", 0.4)
++    env.rows, env.trail_error = [_alert(uuid4(), uuid4()) for _ in range(20)], trail
++    started = time.monotonic()
++    code, out, _ = _run(env, "open-alerts", *OPERATOR, "--emergency")
++    assert code == 3 and out.splitlines()[-1] == "(20 rows)" and time.monotonic() - started < 2
++
++
++def test_an_emergency_with_a_trail_that_works_leaves_the_same_rows_marked_as_one(env) -> None:
++    code, _, _ = _run(env, "open-alerts", *OPERATOR, "--emergency")
++    assert code == 0 and [r["details"] for r in env.written] == ['{"count":1,"reason_code":"emergency"}'] * 2
++
++
++# --- Bad input, an outage, Ctrl-C ----------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("argv", [
++    ("open-alerts",), ("open-alerts", "--operator", ""), ("open-alerts", "--operator", "Dr Jane Doe"),
++    ("open-alerts", "--operator", "jane@test.invalid"), ("open-alerts", "--operator", "x" * 65),
++    ("everything", *OPERATOR), (*OPERATOR,), ("open-alerts", *OPERATOR, "secret-leftover"),
++], ids=["no-operator", "blank", "spaces", "address", "too-long", "unknown-view", "no-view", "leftover"])
++def test_bad_input_is_one_line_that_repeats_nothing_and_reads_nothing(env, argv) -> None:
++    code, out, err = _run(env, *argv)
++    assert (code, out, len(err.splitlines()), env.queries) == (2, "", 1, [])
++    assert not [text for text in ("Jane", "jane", "everything", "secret-leftover", "xxx") if text in err]
++
++
++def test_a_database_that_does_not_answer_is_one_plain_line(env) -> None:
++    async def no_pool():
++        raise OSError("host=secret-host")
++
++    env.pool_factory = no_pool
++    code, out, err = _run(env, "open-alerts", *OPERATOR)
++    assert (code, out) == (1, "") and "secret-host" not in err and "OSError" in err.splitlines()[-1]
++
++
++def test_an_interrupted_look_shows_nothing(env) -> None:
++    async def interrupted() -> None:
++        asyncio.current_task().cancel()
++        await asyncio.sleep(0)
++
++    env.trail_error = interrupted
++    code, out, err = _run(env, "open-alerts", *OPERATOR, "--emergency")
++    assert (code, out) == (1, "") and "interrupted" in err.splitlines()[-1] and env.closed == 1
++
++
++@pytest.mark.parametrize("emergency", [(), ("--emergency",)], ids=["normal", "emergency"])
++@pytest.mark.parametrize("missing", [None, "POSTGRES_PASSWORD", "AUDIT_HMAC_KEY", "NOTIFICATION_SERVICE_ENV"])
++def test_an_unsafe_strict_shell_is_refused_before_the_database_is_reached(
++        env, monkeypatch, capsys, tmp_path, missing, emergency) -> None:
++    """Only a key of the trail may be missing, and only in an emergency: the rows are then logged as lost."""
++    reached = []
++    for name, value in {
++        "ENVIRONMENT": "production", "NOTIFICATION_SERVICE_ENV": "production", "POSTGRES_USER": "solace_app",
++        "POSTGRES_PASSWORD": "qZ7-synthetic-9f3b7c1d-Kx42mW", "POSTGRES_SSL_MODE": "verify-full",
++        "AUDIT_HMAC_KEY": "synthetic-only-Vq8Lr2Tz6Yw1Bn5Hd9Jc3Mk7",
++    }.items():
++        monkeypatch.setenv(name, value)
++        if name in ("POSTGRES_PASSWORD", "AUDIT_HMAC_KEY"):  # as the entrypoint of the container leaves them
++            (tmp_path / name).write_text(value)
++            monkeypatch.setenv(f"{name}_FILE", str(tmp_path / name))
++    if missing is not None:
++        monkeypatch.delenv(missing)
++        monkeypatch.delenv(f"{missing}_FILE", raising=False)
++
++    async def get_pool(*args, **kwargs):
++        reached.append(args)
++        raise RuntimeError("the database was reached")
++
++    monkeypatch.setattr(ConnectionPoolManager, "get_pool", get_pool)
++    code = cli.main(["open-alerts", *OPERATOR, *emergency])
++    captured = capsys.readouterr()
++    safe = missing is None or (missing == "AUDIT_HMAC_KEY" and bool(emergency))
++    assert (code, captured.out, bool(reached)) == (1, "", safe)
++    assert captured.err.splitlines()[-1].startswith("crisis_lookup: ")
++
++
++# --- The runbook ---------------------------------------------------------------------------------------------------------
++
++
++def test_the_runbook_uses_the_command_and_keeps_psql_for_a_service_that_does_not_run() -> None:
++    text = RUNBOOK.read_text(encoding="utf-8")
++    commands = re.findall(r"^docker compose exec -T notification-service /app/docker/entrypoint.sh "
++                          r"python -m src\.crisis_lookup (.+)$", text, re.MULTILINE)
++    parsed = [cli.build_parser().parse_args(command.replace('"<your login>"', "j.doe").split()) for command in commands]
++    assert {args.view for args in parsed} == set(cli.VIEWS)
++    # The same reads by psql leave no row: both are under the one heading that says when, and what to write down.
++    before, after = text.split("### When no notification container runs", 1)
++    section = after.split("\n## ", 1)[0]
++    assert "psql" not in before and re.findall(r'-d solace -c "([^"]+)"', section) == [
++        cli.VIEWS["open-alerts"].sql, cli.VIEWS["dead-letters"].sql]
++    for word in ("name", "time", "alert ids", "incident record"):
++        assert word in section
++    assert "psql -U" not in after.split("\n## ", 1)[1]
+diff --git a/services/notification-service/tests/test_ws13_f6_unconfirmed_changes_audit.py b/services/notification-service/tests/test_ws13_f6_unconfirmed_changes_audit.py
+new file mode 100644
+index 0000000..d0fac9a
+--- /dev/null
++++ b/services/notification-service/tests/test_ws13_f6_unconfirmed_changes_audit.py
+@@ -0,0 +1,167 @@
++"""WS-13.F6: a change of a crisis alert that may be stored without an answer names who made it and for whom."""
++from __future__ import annotations
++
++import asyncio
++import sys
++import time
++from pathlib import Path
++from types import SimpleNamespace
++from uuid import uuid4
++
++import httpx
++import pytest
++from fastapi import FastAPI
++
++sys.path.insert(0, str(Path(__file__).parent))  # the shared helpers, also under the repository's importlib import mode
++
++import notification_repo_contract as contract
++from notification_fakes import FixedClock
++from solace_security import audit_runtime
++from solace_security.audit import AuditEventType, AuditOutcome
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++from src import api
++from src.infrastructure.crisis_alert_repository import InMemoryCrisisAlertRepository
++
++CLINICIAN = str(uuid4())
++ALERTS = "/api/v1/notifications/crisis-alerts"
++# The way of each change: the store's method, the action of its row, who acts, and the answer when the store fails.
++WAYS = {
++    "acknowledge": ("acknowledge", "acknowledge", ("user", CLINICIAN), 500),
++    "resolve": ("resolve", "resolve", ("user", CLINICIAN), 500),
++    "link": ("acknowledge_with_token", "acknowledge", ("system", "ack_link"), 503),
++}
++
++
++@pytest.fixture
++def h(monkeypatch):
++    clock, repo, calls = FixedClock(), InMemoryCrisisAlertRepository(), []
++    app = FastAPI()
++    app.include_router(api.crisis_router)
++    app.state.crisis_alerts, app.state.clock = repo, clock
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
++        user_id=CLINICIAN, roles=["clinician"], permissions=[], mfa=True, token_type=TokenType.ACCESS)
++
++    async def record(event_type, **kw):
++        calls.append((event_type, kw))
++
++    for module in (api, audit_runtime):
++        monkeypatch.setattr(module, "audit", record)
++    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
++    return SimpleNamespace(app=app, repo=repo, clock=clock, calls=calls,
++                           client=httpx.AsyncClient(transport=transport, base_url="http://test"))
++
++
++async def _alert(h, way: str) -> tuple:
++    """An open alert, and the path that changes it."""
++    episode = await contract.open_episode(h.repo, h.clock)
++    if way != "link":
++        return episode, f"{ALERTS}/{episode.alert_id}/{way}"
++    token = await h.repo.issue_ack_token(episode.alert_id, recipient_hash="a" * 64, now=h.clock(), ttl_seconds=86_400)
++    return episode, f"{ALERTS}/ack/{token}"
++
++
++def _loses_the_answer(monkeypatch, repo, method: str, *, stores: bool = True) -> None:
++    """The next call of ``method`` makes the change, and then the connection is lost: what an error at COMMIT leaves."""
++    original = getattr(repo, method)
++
++    async def lost(*args, **kw):
++        monkeypatch.setattr(repo, method, original)
++        if stores:
++            await original(*args, **kw)
++        raise ConnectionError("synthetic")
++
++    monkeypatch.setattr(repo, method, lost)
++
++
++@pytest.mark.parametrize("way", WAYS)
++async def test_a_change_without_an_answer_leaves_one_error_row(h, monkeypatch, way) -> None:
++    method, action, actor, status = WAYS[way]
++    episode, path = await _alert(h, way)
++    _loses_the_answer(monkeypatch, h.repo, method)
++    assert (await h.client.post(path)).status_code == status
++    assert (await h.repo.get(episode.alert_id)).status == ("resolved" if way == "resolve" else "acknowledged")
++    [(event_type, kw)] = h.calls
++    # A write and not an acknowledgement: only confirmed ones count.
++    assert (event_type, kw["outcome"], kw["action"]) == (AuditEventType.PHI_WRITE, AuditOutcome.ERROR, action)
++    assert (kw["actor_type"], kw["actor_id"]) == actor
++    assert (kw["resource_type"], kw["resource_id"], kw["subject_user_id"]) == (
++        "crisis_alert", str(episode.alert_id), str(episode.user_id))
++    assert audit_runtime.sanitize_details(kw["details"]) == kw["details"] == {"reason_code": "change_unconfirmed"}
++    assert path.rsplit("/", 1)[1] not in repr(h.calls) or way != "link"
++
++    h.calls.clear()  # the repeat finds the alert taken over, and has no row (WS-13.15)
++    assert (await h.client.post(path)).status_code == 200
++    assert h.calls == []
++
++
++@pytest.mark.parametrize("way", WAYS)
++async def test_a_confirmed_change_still_has_its_one_row(h, way) -> None:
++    episode, path = await _alert(h, way)
++    assert (await h.client.post(path)).status_code == 200
++    [(event_type, kw)] = h.calls
++    assert (event_type, kw["outcome"]) == (AuditEventType.CRISIS_ALERT_ACKNOWLEDGED, AuditOutcome.SUCCESS)
++    assert kw["subject_user_id"] == str(episode.user_id)
++
++
++async def test_without_the_patient_the_error_row_still_names_the_alert_and_the_clinician(h, monkeypatch) -> None:
++    episode, path = await _alert(h, "acknowledge")
++    _loses_the_answer(monkeypatch, h.repo, "acknowledge")
++
++    async def down(alert_id):
++        raise ConnectionError("synthetic")
++
++    monkeypatch.setattr(h.repo, "get", down)
++    assert (await h.client.post(path)).status_code == 500
++    [(_, kw)] = h.calls
++    assert (kw["actor_id"], kw["resource_id"], kw["subject_user_id"], kw["outcome"]) == (
++        CLINICIAN, str(episode.alert_id), None, AuditOutcome.ERROR)
++
++
++@pytest.mark.parametrize("way", WAYS)
++async def test_a_trail_that_hangs_holds_the_error_answer_back_a_second_at_most(h, monkeypatch, way) -> None:
++    method, _, _, status = WAYS[way]
++    _, path = await _alert(h, way)
++    _loses_the_answer(monkeypatch, h.repo, method)
++    release, written = asyncio.Event(), []
++
++    async def hangs(event_type, **kw):
++        await release.wait()
++        written.append(kw["outcome"])
++
++    monkeypatch.setattr(api, "audit", hangs)
++    started = time.monotonic()
++    assert (await asyncio.wait_for(h.client.post(path), 10)).status_code == status
++    assert time.monotonic() - started < 1.8
++    release.set()
++    await asyncio.sleep(0.05)
++    assert written == [AuditOutcome.ERROR]
++
++
++@pytest.mark.parametrize("way", WAYS)
++async def test_a_request_that_is_cancelled_during_the_change_leaves_the_error_row(h, monkeypatch, way) -> None:
++    method, action, actor, _ = WAYS[way]
++    episode, path = await _alert(h, way)
++    original, stored = getattr(h.repo, method), asyncio.Event()
++
++    async def stored_but_slow(*args, **kw):
++        await original(*args, **kw)
++        stored.set()
++        await asyncio.sleep(30)
++
++    monkeypatch.setattr(h.repo, method, stored_but_slow)
++    request = asyncio.create_task(h.client.post(path))
++    await stored.wait()
++    request.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await request
++    [(event_type, kw)] = h.calls
++    assert (event_type, kw["outcome"], kw["action"], kw["actor_id"], kw["subject_user_id"]) == (
++        AuditEventType.PHI_WRITE, AuditOutcome.ERROR, action, actor[1], str(episode.user_id))
++
++
++async def test_a_link_that_cannot_be_read_has_no_row_because_nothing_was_changed(h, monkeypatch) -> None:
++    _, path = await _alert(h, "link")
++    _loses_the_answer(monkeypatch, h.repo, "peek_ack_token", stores=False)
++    assert (await h.client.post(path)).status_code == 503
++    assert h.calls == []
+diff --git a/services/user-service/src/api.py b/services/user-service/src/api.py
+index c5d103f..a7ef079 100644
+--- a/services/user-service/src/api.py
++++ b/services/user-service/src/api.py
+@@ -11,9 +11,10 @@ Principles: Clean API Design, Dependency Injection, DTOs
+ from __future__ import annotations
+ 
+ import unicodedata
+-from collections.abc import AsyncIterator
++from collections.abc import AsyncIterator, Awaitable, Callable
+ from datetime import datetime
+-from typing import Literal
++from functools import partial
++from typing import Literal, TypeVar
+ from urllib.parse import urlsplit
+ from uuid import UUID
+ 
+@@ -51,6 +52,7 @@ from .api_deps import (  # noqa: F401
+ 
+ logger = structlog.get_logger(__name__)
+ router = APIRouter()
++R = TypeVar("R")
+ 
+ _ACCOUNT_SETUP = "POST /api/v1/users/account-setup"  # the ``action`` of its audit rows (MVP-347)
+ 
+@@ -211,18 +213,44 @@ async def _audit_change(
+     *,
+     actor_id: str,
+     resource_type: str,
+-    resource_id: UUID,
++    resource_id: UUID | None,
+     subject_user_id: UUID,
+     details: dict[str, str | bool],
++    unconfirmed: str | None = None,
+ ) -> None:
+-    """Write the audit row of a stored change that a user made. A slow trail holds the answer back a second at most."""
++    """Write the audit row of a stored change that a user made. A slow trail holds the answer back a second at most.
++
++    ``unconfirmed`` is the reason code of a change that may be stored, although the store did not say so (WS-13.F6).
++    """
+     await audit_runtime.bounded(audit_runtime.audit(
+-        event_type, actor_id=actor_id, actor_type="user", action=action, outcome=AuditOutcome.SUCCESS,
+-        resource_type=resource_type, resource_id=str(resource_id), subject_user_id=str(subject_user_id),
+-        details=details,
++        event_type, actor_id=actor_id, actor_type="user", action=action,
++        outcome=AuditOutcome.SUCCESS if unconfirmed is None else AuditOutcome.ERROR,
++        resource_type=resource_type, resource_id=None if resource_id is None else str(resource_id),
++        subject_user_id=str(subject_user_id),
++        details=details if unconfirmed is None else {**details, "reason_code": unconfirmed},
+     ))
+ 
+ 
++async def _or_audit(
++    change: Awaitable[R], row: Callable[[], Awaitable[None]], *, unconfirmed: Callable[[R], bool] = lambda _result: False,
++) -> R:
++    """The result of ``change``. ``row`` is written first when the change may be stored without an answer: the call
++    raised, the request was cancelled in it, or its result is ``unconfirmed``. Nothing later would tell (WS-13.F6)."""
++    try:
++        result = await change
++    except BaseException:
++        await row()
++        raise
++    if unconfirmed(result):
++        await row()
++    return result
++
++
++def _on_call_unconfirmed(result: UpdateUserResult) -> bool:
++    """Whether the store failed. The other errors say that nothing was changed."""
++    return result.error_code == "UPDATE_FAILED"
++
++
+ async def _audit_refusal(
+     request: Request, caller: AuthenticatedUser = Depends(get_principal),
+ ) -> AsyncIterator[None]:
+@@ -474,14 +502,20 @@ async def record_consent(
+             detail=f"Invalid consent type: {request_data.consent_type}. Valid types: {[t.value for t in ConsentType]}",
+         )
+ 
+-    result = await user_service.record_consent(
++    # Without the version, which is the caller's own text when a consent is revoked.
++    unconfirmed = partial(
++        _audit_change, AuditEventType.CONSENT_CHANGED, "POST /api/v1/users/me/consent",
++        actor_id=str(current_user.user_id), resource_type="consent_record", resource_id=None,
++        subject_user_id=current_user.user_id, unconfirmed="consent_unconfirmed",
++        details={"consent_type": consent_type.value, "granted": request_data.granted})
++    result = await _or_audit(user_service.record_consent(
+         user_id=current_user.user_id,
+         consent_type=consent_type,
+         granted=request_data.granted,
+         version=request_data.version,
+         ip_address=request_ip(request),
+         user_agent=request.headers.get("user-agent"),
+-    )
++    ), unconfirmed, unconfirmed=lambda result: result.unconfirmed)
+ 
+     if not result.success or not result.consent:
+         message = "Consent could not be recorded"
+@@ -672,18 +706,20 @@ async def set_on_call_status(
+     user_service: UserService = Depends(get_user_service),
+ ) -> None:
+     """Set a clinician's on-call status as a primary (admin only; there is no self-service, D-13)."""
+-    _raise_on_call_error(await user_service.set_on_call_status(user_id, request.is_on_call))
++    row = partial(
++        _audit_change, AuditEventType.ADMIN_ONCALL_CHANGED, "PUT /api/v1/users/{user_id}/on-call", actor_id=admin.user_id,
++        resource_type="clinician", resource_id=user_id, subject_user_id=user_id,
++        details={"on_call": request.is_on_call, "backup": False})
++    _raise_on_call_error(await _or_audit(
++        user_service.set_on_call_status(user_id, request.is_on_call),
++        partial(row, unconfirmed="on_call_unconfirmed"), unconfirmed=_on_call_unconfirmed))
+     logger.info(
+         "on_call_status_updated",
+         user_id=str(user_id),
+         is_on_call=request.is_on_call,
+         admin_id=admin.user_id,
+     )
+-    await _audit_change(
+-        AuditEventType.ADMIN_ONCALL_CHANGED, "PUT /api/v1/users/{user_id}/on-call", actor_id=admin.user_id,
+-        resource_type="clinician", resource_id=user_id, subject_user_id=user_id,
+-        details={"on_call": request.is_on_call, "backup": False},
+-    )
++    await row()
+ 
+ 
+ @router.put(
+@@ -699,7 +735,13 @@ async def set_clinician_on_call(
+     user_service: UserService = Depends(get_user_service),
+ ) -> None:
+     """Set a clinician's on-call and backup flags (admin only, MVP-105). Going off call clears the backup flag."""
+-    _raise_on_call_error(await user_service.set_on_call_status(user_id, request.on_call, backup=request.backup))
++    row = partial(
++        _audit_change, AuditEventType.ADMIN_ONCALL_CHANGED, "PUT /api/v1/admin/clinicians/{user_id}/on-call",
++        actor_id=admin.user_id, resource_type="clinician", resource_id=user_id, subject_user_id=user_id,
++        details={"on_call": request.on_call, "backup": request.on_call and request.backup})
++    _raise_on_call_error(await _or_audit(
++        user_service.set_on_call_status(user_id, request.on_call, backup=request.backup),
++        partial(row, unconfirmed="on_call_unconfirmed"), unconfirmed=_on_call_unconfirmed))
+     logger.info(
+         "on_call_status_updated",
+         user_id=str(user_id),
+@@ -707,11 +749,7 @@ async def set_clinician_on_call(
+         backup=request.on_call and request.backup,
+         admin_id=admin.user_id,
+     )
+-    await _audit_change(
+-        AuditEventType.ADMIN_ONCALL_CHANGED, "PUT /api/v1/admin/clinicians/{user_id}/on-call", actor_id=admin.user_id,
+-        resource_type="clinician", resource_id=user_id, subject_user_id=user_id,
+-        details={"on_call": request.on_call, "backup": request.on_call and request.backup},
+-    )
++    await row()
+ 
+ 
+ @router.post(
+@@ -727,20 +765,20 @@ async def create_assignment(
+     user_service: UserService = Depends(get_user_service),
+ ) -> AssignmentResponse:
+     """Assign a patient to a clinician (admin only, MVP-105)."""
+-    result = await user_service.assign_patient(
++    row = partial(
++        _audit_change, AuditEventType.ADMIN_ASSIGNMENT_CHANGED, "POST /api/v1/admin/assignments", actor_id=admin.user_id,
++        resource_type="clinician", resource_id=request.clinician_id, subject_user_id=request.user_id,
++        details={"role": "clinician"})
++    result = await _or_audit(user_service.assign_patient(
+         request.clinician_id, request.user_id, requesting_user_id=UUID(admin.user_id), requesting_role="admin",
+-    )
++    ), partial(row, unconfirmed="assignment_unconfirmed"))
+     if not result.success:
+         codes = {"NOT_FOUND": status.HTTP_404_NOT_FOUND, "CLINICIAN_NOT_ACTIVE": status.HTTP_400_BAD_REQUEST}
+         raise HTTPException(
+             status_code=codes.get(result.error_code or "", status.HTTP_500_INTERNAL_SERVER_ERROR),
+             detail=_error_detail(result.error_code, "Assignment failed"),
+         )
+-    await _audit_change(
+-        AuditEventType.ADMIN_ASSIGNMENT_CHANGED, "POST /api/v1/admin/assignments", actor_id=admin.user_id,
+-        resource_type="clinician", resource_id=request.clinician_id, subject_user_id=request.user_id,
+-        details={"role": "clinician"},
+-    )
++    await row()
+     return AssignmentResponse(clinician_id=request.clinician_id, user_id=request.user_id)
+ 
+ 
+diff --git a/services/user-service/src/domain/service.py b/services/user-service/src/domain/service.py
+index be7c9cf..8a4ba6c 100644
+--- a/services/user-service/src/domain/service.py
++++ b/services/user-service/src/domain/service.py
+@@ -175,9 +175,10 @@ class ServiceIntegrationSettings(BaseSettings):
+ 
+ @dataclass
+ class CreateUserResult:
+-    """Result of user creation operation."""
++    """Result of user creation operation. ``user_id`` names, after CREATE_FAILED, an account that may be stored all the same."""
+     success: bool = False
+     user: User | None = None
++    user_id: UUID | None = None
+     error: str | None = None
+     error_code: str | None = None
+ 
+@@ -250,12 +251,13 @@ class UpdatePreferencesResult:
+ 
+ @dataclass
+ class ConsentResult:
+-    """Result of consent recording operation."""
++    """Result of consent recording operation. ``unconfirmed``: it failed, and the decision may be stored all the same."""
+     success: bool = False
+     consent: ConsentRecord | None = None
+     error: str | None = None
+     error_code: str | None = None
+     current_version: str | None = None  # of the document, when the grant was for another one
++    unconfirmed: bool = False
+ 
+ 
+ # --- Domain Service ---
+@@ -378,6 +380,7 @@ class UserService:
+         - Initial status is PENDING_VERIFICATION
+         - A one-time verification token is issued and emailed once the account is saved
+         - A value that no account may hold is CREATE_FAILED, whether or not the address is known (MVP-217)
++        - The caller writes the audit row of the result. One that is cancelled gets none, so that row is written here
+ 
+         Args:
+             email: User email (will be normalized)
+@@ -396,6 +399,7 @@ class UserService:
+         from ..infrastructure.oauth_account_repository import OAuthSubjectAlreadyLinked
+         from ..infrastructure.repository import DuplicateEntityError
+ 
++        new_id: UUID | None = None
+         try:
+             if external_identity is not None and self._oauth_accounts is None:
+                 raise RuntimeError("there is no store for the link")
+@@ -415,6 +419,7 @@ class UserService:
+             # written as the new user (MVP-034, MVP-106).
+             link = {} if external_identity is None else {
+                 "external_identity": external_identity, "oauth_account_repository": self._oauth_accounts}
++            new_id = user.user_id  # set before the insert: a lost reply can follow a commit
+             with acting_as_user(user.user_id):
+                 saved_user = await self._user_repo.save_with_preferences(
+                     user,
+@@ -457,13 +462,29 @@ class UserService:
+                 error=REGISTRATION_FAILED,
+                 error_code="IDENTITY_LINKED",
+             )
++        except asyncio.CancelledError:
++            if new_id is not None:
++                await self._audit_cancelled(AuditEventType.SECURITY_EVENT, "create_user", new_id)
++            raise
+         except Exception as e:
+             logger.error("user_creation_failed", error_type=type(e).__name__)
+             return CreateUserResult(
++                user_id=new_id,
+                 error=REGISTRATION_FAILED,
+                 error_code="CREATE_FAILED",
+             )
+ 
++    @staticmethod
++    async def _audit_cancelled(event_type: AuditEventType, action: str, user_id: UUID | None) -> None:
++        """The row of a change of an account that was cancelled once its store call had begun: it may be stored, and the
++        route, which writes every other row, never hears of it (WS-13.F6). ``user_id`` is None when nobody knows it."""
++        account = None if user_id is None else str(user_id)
++        await audit_runtime.bounded(audit_runtime.audit(
++            event_type, actor_id=account or "anonymous", actor_type="user", action=action, outcome=AuditOutcome.ERROR,
++            resource_type="user_account", resource_id=account, subject_user_id=account,
++            details={"reason_code": "cancelled"},
++        ))
++
+     async def provision_privileged_account(
+         self,
+         *,
+@@ -497,8 +518,8 @@ class UserService:
+             ProvisionResult with the user ID and the raw setup token, or an error
+ 
+         Raises:
+-            ProvisioningCancelled: the task was cancelled; removing the new account was tried first
+-            asyncio.CancelledError: cancelled again during that removal; the account may still exist
++            ProvisioningCancelled: the task was cancelled; removing the new account was tried first. Cancelled again
++                during that removal, it names the account, which may still exist
+         """
+         # Imported here: infrastructure.repository imports this package.
+         from ..infrastructure.repository import DuplicateEntityError
+@@ -548,7 +569,10 @@ class UserService:
+         except asyncio.CancelledError:
+             logger.warning("privileged_account_provisioning_cancelled")
+             # Not protected: a second Ctrl-C abandons the removal and can leave the account (see the runbook).
+-            left = await self._remove_unfinished_account(new_id)
++            try:
++                left = await self._remove_unfinished_account(new_id)
++            except asyncio.CancelledError:
++                left = new_id
+             raise ProvisioningCancelled(left) from None
+         except Exception as e:
+             logger.error("privileged_account_provisioning_failed", error_type=type(e).__name__)
+@@ -924,6 +948,7 @@ class UserService:
+         Returns:
+             PasswordChangeResult indicating success or error
+         """
++        begun = False
+         try:
+             user = await self._user_repo.get_by_id(user_id)
+             if not user:
+@@ -951,6 +976,7 @@ class UserService:
+                 )
+ 
+             # Persist the password, unless the account or its password changed since the read
++            begun = True
+             if not await self._user_repo.replace_password_hash(
+                 user_id, old_hash=user.password_hash, new_hash=new_password_hash,
+             ):
+@@ -966,6 +992,10 @@ class UserService:
+ 
+             return PasswordChangeResult(success=True)
+ 
++        except asyncio.CancelledError:
++            if begun:
++                await self._audit_cancelled(AuditEventType.AUTH_PASSWORD_CHANGED, "change_password", user_id)
++            raise
+         except Exception as e:
+             logger.error("password_change_failed", user_id=str(user_id), error_type=type(e).__name__)
+             return PasswordChangeResult(
+@@ -1005,6 +1035,9 @@ class UserService:
+             logger.info("account_setup_completed", user_id=str(user_id))
+             return PasswordChangeResult(success=True, user_id=user_id)
+ 
++        except asyncio.CancelledError:
++            await self._audit_cancelled(AuditEventType.AUTH_PASSWORD_CHANGED, "complete_account_setup", None)
++            raise
+         except Exception as e:
+             logger.error("account_setup_failed", error_type=type(e).__name__)
+             return PasswordChangeResult(error=ACCOUNT_SETUP_FAILED, error_code="CHANGE_FAILED")
+@@ -1034,6 +1067,7 @@ class UserService:
+             EmailVerificationResult indicating success or error
+         """
+         verified_id: UUID | None = None
++        begun = False
+         invalid_token = EmailVerificationResult(error="Invalid verification token", error_code="INVALID_TOKEN")
+         already_verified = EmailVerificationResult(error="Email already verified", error_code="ALREADY_VERIFIED")
+         try:
+@@ -1048,6 +1082,7 @@ class UserService:
+             if self._account_tokens is None:
+                 logger.warning("verification_tokens_unavailable")
+                 return invalid_token
++            begun = True
+             completed = await self._account_tokens.complete_email_verification(
+                 token, user_id=user_id, user_repository=self._user_repo,
+             )
+@@ -1069,6 +1104,10 @@ class UserService:
+ 
+             return EmailVerificationResult(success=True, user_id=verified_id)
+ 
++        except asyncio.CancelledError:
++            if begun:  # not with the ``user_id`` of the request, which anybody can send
++                await self._audit_cancelled(AuditEventType.SECURITY_EVENT, "verify_email", verified_id)
++            raise
+         except Exception as e:
+             logger.error("email_verification_failed", user_id=str(user_id), error_type=type(e).__name__)
+             return EmailVerificationResult(
+@@ -1461,6 +1500,7 @@ class UserService:
+         # Imported here: infrastructure.repository imports this package.
+         from ..infrastructure.repository import EntityNotFoundError
+ 
++        begun = False
+         try:
+             if not await self._account_exists(user_id):
+                 return ConsentResult(error="User not found", error_code="USER_NOT_FOUND")
+@@ -1479,6 +1519,7 @@ class UserService:
+                 user_agent=user_agent,
+             )
+ 
++            begun = True
+             saved_consent = await self._consent_repo.save(consent)
+ 
+             logger.info(
+@@ -1499,6 +1540,7 @@ class UserService:
+             return ConsentResult(
+                 error=CONSENT_RECORD_FAILED,
+                 error_code="RECORD_FAILED",
++                unconfirmed=begun,
+             )
+ 
+     async def _publish_consent_changed(self, consent: ConsentRecord) -> None:
+diff --git a/services/user-service/src/internal_api.py b/services/user-service/src/internal_api.py
+index dcb603c..f02ca7f 100644
+--- a/services/user-service/src/internal_api.py
++++ b/services/user-service/src/internal_api.py
+@@ -6,10 +6,11 @@ whose service is granted ``service:read:oncall``; a user token never reaches a h
+ """
+ from __future__ import annotations
+ 
++from collections.abc import AsyncIterator
+ from dataclasses import asdict
+ from uuid import UUID
+ 
+-from fastapi import APIRouter, BackgroundTasks, Depends, status
++from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
+ from fastapi.responses import JSONResponse
+ from pydantic import BaseModel, Field
+ 
+@@ -25,9 +26,44 @@ from solace_security.service_auth import ServicePermission
+ from .api_deps import get_user_service
+ from .domain.service import UserService
+ 
++async def _audit_care_team(service: AuthenticatedService, user_id: str, outcome: AuditOutcome, status_code: int) -> None:
++    """The row of one request of ``service`` for the care team of a patient."""
++    await audit_runtime.audit(
++        AuditEventType.PHI_READ,
++        actor_id=service.service_name,
++        actor_type="service",
++        action="GET /api/v1/internal/users/{user_id}/care-team",
++        outcome=outcome,
++        resource_type="care_team",
++        subject_user_id=user_id,
++        details={"status_code": status_code},
++    )
++
++
++async def _audit_unanswered(
++    request: Request, service: AuthenticatedService = Depends(get_current_service),
++) -> AsyncIterator[None]:
++    """Dependency: a request for a patient's care team that was refused, or that failed, leaves a row as well (WS-13.F6).
++
++    It must come before the permission check. An answer has its row from ``get_care_team``, in the background; an error
++    waits for this one a second at most, which leaves the pager most of its 3 s.
++    """
++    try:
++        yield
++    except BaseException as exc:
++        # None for the on-call roster, and for an id that the route refuses.
++        patient = audit_runtime.route_uuid(request.path_params.get("user_id"))
++        refused = isinstance(exc, HTTPException) and exc.status_code == status.HTTP_403_FORBIDDEN
++        if patient is not None and not getattr(request.state, "care_team_row_begun", False):
++            await audit_runtime.bounded(_audit_care_team(
++                service, patient, AuditOutcome.DENIED if refused else AuditOutcome.ERROR,
++                exc.status_code if isinstance(exc, HTTPException) else status.HTTP_500_INTERNAL_SERVER_ERROR))
++        raise
++
++
+ internal_router = APIRouter(
+     tags=["Internal"],
+-    dependencies=[Depends(require_service_permission(ServicePermission.READ_ONCALL_ROSTER.value))],
++    dependencies=[Depends(_audit_unanswered), Depends(require_service_permission(ServicePermission.READ_ONCALL_ROSTER.value))],
+ )
+ 
+ 
+@@ -70,24 +106,22 @@ async def get_on_call_roster(user_service: UserService = Depends(get_user_servic
+ )
+ async def get_care_team(
+     user_id: UUID,
++    request: Request,
+     background_tasks: BackgroundTasks,
+     service: AuthenticatedService = Depends(get_current_service),
+     user_service: UserService = Depends(get_user_service),
+ ) -> CareTeamResponse | JSONResponse:
+     """A patient's care team. A failed read of the clinicians is a 5xx, never an empty list."""
+     team = await user_service.get_care_team(user_id)
++
++    async def write_row() -> None:
++        request.state.care_team_row_begun = True
++        await _audit_care_team(
++            service, str(user_id), AuditOutcome.DENIED if team is None else AuditOutcome.SUCCESS,
++            status.HTTP_404_NOT_FOUND if team is None else status.HTTP_200_OK)
++
+     # Written after the answer was sent: the pager gives up after 3 s, and must never wait for the audit trail.
+-    background_tasks.add_task(
+-        audit_runtime.audit,
+-        AuditEventType.PHI_READ,
+-        actor_id=service.service_name,
+-        actor_type="service",
+-        action="GET /api/v1/internal/users/{user_id}/care-team",
+-        outcome=AuditOutcome.DENIED if team is None else AuditOutcome.SUCCESS,
+-        resource_type="care_team",
+-        subject_user_id=str(user_id),
+-        details={"status_code": status.HTTP_404_NOT_FOUND if team is None else status.HTTP_200_OK},
+-    )
++    background_tasks.add_task(write_row)
+     if team is None:
+         # Not an HTTPException: that would nest the code under "detail", and the pager's contract has it at the
+         # top level, where a missing route's 404 cannot be mistaken for it.
+diff --git a/services/user-service/src/oauth.py b/services/user-service/src/oauth.py
+index 5c8db44..d7a056c 100644
+--- a/services/user-service/src/oauth.py
++++ b/services/user-service/src/oauth.py
+@@ -33,6 +33,7 @@ time; when that is ``None`` they 404, so existing suites and the frontend
+ """
+ from __future__ import annotations
+ 
++import asyncio
+ import functools
+ import hashlib
+ import hmac
+@@ -53,6 +54,7 @@ from fastapi.responses import RedirectResponse
+ from pydantic import BaseModel, Field
+ 
+ from solace_security.audit import AuditEventType, AuditOutcome
++from solace_security.audit_runtime import bounded
+ 
+ from .api import TokenResponse
+ from .api_deps import identity_backend_or_503, in_strict_environment, request_ip
+@@ -701,6 +703,7 @@ async def google_oauth_link(request_data: OAuthLinkRequest, request: Request) ->
+                     if _is_unverified(user):
+                         # If this fails, the next Google sign-in repairs it: the subject is linked now.
+                         await svc.user_repository.mark_email_verified(user_id)
++                        await _audit_account(AuditOutcome.SUCCESS, "email_verified", action=_LINK, user_id=user_id)
+                 except OAuthSubjectAlreadyLinked:
+                     reason = "oauth_subject_linked"
+                     refused = HTTPException(
+@@ -719,10 +722,14 @@ async def google_oauth_link(request_data: OAuthLinkRequest, request: Request) ->
+                 svc, request, user, amr=(_GOOGLE,), operation="google_link", refused=_invalid_credentials,
+                 action=_LINK, progress=progress, password_hash=password_hash, reason_code="account_linked",
+             )
+-        except Exception:
+-            if linked:  # for good, although no session began
+-                await audit_auth_event(AuditEventType.AUTH_OAUTH_LOGIN, outcome=AuditOutcome.PARTIAL, action=_LINK,
+-                                       user_id=user_id, reason_code="account_linked")
++        except BaseException as exc:
++            # The link is for good, although no session began. One whose store call was cancelled may be, and nobody else
++            # writes a row of that: ``audited_sign_in`` sees errors only (WS-13.F6).
++            cancelled = isinstance(exc, asyncio.CancelledError) and refused is None
++            if (linked or cancelled) and not getattr(request.state, "sign_in_row_begun", False):
++                await bounded(audit_auth_event(
++                    AuditEventType.AUTH_OAUTH_LOGIN, outcome=AuditOutcome.PARTIAL if linked else AuditOutcome.ERROR,
++                    action=_LINK, user_id=user_id, reason_code="account_linked"))
+             raise
+ 
+ 
+@@ -789,6 +796,7 @@ async def _sign_in(
+         pass
+ 
+     logger.info("google_oauth_login_succeeded", user_id=str(user.user_id))
++    request.state.sign_in_row_begun = True
+     await audit_auth_event(AuditEventType.AUTH_OAUTH_LOGIN, outcome=AuditOutcome.SUCCESS, action=action, user_id=user_id,
+                            reason_code=reason_code, session_id=session.session_id, amr=amr, mfa=False)
+     return TokenResponse(
+@@ -880,6 +888,13 @@ async def resolve_google_user(svc: Any, identity: GoogleIdentity) -> GoogleResol
+     return GoogleResolution("link_required", user_id=existing.user_id)
+ 
+ 
++async def _audit_account(outcome: AuditOutcome, reason_code: str, *, action: str, user_id: UUID) -> None:
++    """The row of an account that Google made or of an address that it confirmed, with the codes of a registration and of
++    verify-email (WS-13.F6). Waits for it a second at most: the browser is in the middle of a sign-in."""
++    await bounded(audit_auth_event(
++        AuditEventType.SECURITY_EVENT, outcome=outcome, action=action, user_id=user_id, reason_code=reason_code))
++
++
+ def _google_address(identity: GoogleIdentity) -> str:
+     """The spelling under which registration stores the address, so that an account with it is found."""
+     try:
+@@ -902,6 +917,7 @@ async def _linked_account(svc: Any, identity: GoogleIdentity, address: str) -> G
+     if user is not None and _is_unverified(user) and user.email == address:
+         # The last step of the sign-in that linked it failed.
+         user = await _mark_email_verified(svc, user)
++        await _audit_account(AuditOutcome.SUCCESS, "email_verified", action=_CALLBACK, user_id=user_id)
+     return GoogleResolution("user", user, user_id)
+ 
+ 
+@@ -910,6 +926,9 @@ async def _create_google_user(svc: Any, identity: GoogleIdentity, address: str)
+ 
+     Account and link are stored together: without the link nobody could use the account, and it would keep the address
+     from its owner. It gets a random password that nobody knows: login is via Google.
++
++    The audit row of the account is written at once: a later step can fail, and nobody need come for the code. It says
++    that the address is verified too, which has no row of its own here.
+     """
+     password_hash = await svc.password_service.hash_password_async(secrets.token_urlsafe(32))
+     result = await svc.user_service.create_user(
+@@ -919,7 +938,24 @@ async def _create_google_user(svc: Any, identity: GoogleIdentity, address: str)
+         send_verification_email=False,  # Google has proved the address
+         external_identity=ExternalIdentity(_GOOGLE, identity.provider_user_id),
+     )
+-    return await _mark_email_verified(svc, result.user) if result.success else None
++    if result.success:
++        await _audit_account(AuditOutcome.SUCCESS, "account_created", action=_CALLBACK, user_id=result.user.user_id)
++        return await _mark_email_verified(svc, result.user)
++    if result.user_id is not None:  # the insert was begun, and its answer may be all that was lost
++        await _audit_unconfirmed_account(svc, identity, result.user_id)
++    return None
++
++
++async def _audit_unconfirmed_account(svc: Any, identity: GoogleIdentity, user_id: UUID) -> None:
++    """The one row of an account whose insert failed: made when the link leads to it, else an error."""
++    outcome, reason_code = AuditOutcome.ERROR, "registration_unavailable"
++    try:
++        if await svc.oauth_account_repository.get_user_id(_GOOGLE, identity.provider_user_id) == user_id:
++            outcome, reason_code = AuditOutcome.SUCCESS, "account_created"
++    except Exception as exc:  # the caller asks again, and answers for it
++        logger.warning("google_oauth_account_unconfirmed", user_id=str(user_id), error_type=type(exc).__name__)
++    finally:
++        await _audit_account(outcome, reason_code, action=_CALLBACK, user_id=user_id)
+ 
+ 
+ def _account_not_created() -> HTTPException:
+@@ -935,3 +971,7 @@ async def _mark_email_verified(svc: Any, user: Any) -> Any:
+     except EntityNotFoundError:
+         # Not recreated here: this request overlapped the deletion. A new sign-in creates a new account.
+         raise _account_deleted(user.user_id) from None
++    except BaseException:  # a cancelled request too: the address may be verified all the same
++        await _audit_account(
++            AuditOutcome.ERROR, "email_verification_unavailable", action=_CALLBACK, user_id=user.user_id)
++        raise
+diff --git a/services/user-service/tests/test_mvp_105_audit_events.py b/services/user-service/tests/test_mvp_105_audit_events.py
+index 90a4370..3091930 100644
+--- a/services/user-service/tests/test_mvp_105_audit_events.py
++++ b/services/user-service/tests/test_mvp_105_audit_events.py
+@@ -182,9 +182,12 @@ def test_mvp_105_cli_audits_only_what_was_done(audits, monkeypatch) -> None:
+     monkeypatch.setattr(svc._user_repo, "assign_patient_to_clinician", broken)
+     rc, out, _ = _run_cli(svc, "--assign", str(patient))
+     assert rc == 1 and len(out) == 2
+-    assert [t for t, _ in audits] == [AuditEventType.ADMIN_CLINICIAN_PROVISIONED]
++    # The assignment is in doubt, which its row says (WS-13.F6): never that it was done.
++    assert [(t, row["outcome"]) for t, row in audits] == [
++        (AuditEventType.ADMIN_CLINICIAN_PROVISIONED, AuditOutcome.SUCCESS),
++        (AuditEventType.ADMIN_ASSIGNMENT_CHANGED, AuditOutcome.ERROR)]
+     assert _run_cli(svc)[0] == 3  # the address is taken now
+-    assert len(audits) == 1
++    assert len(audits) == 2
+ 
+ 
+ @pytest.mark.parametrize("interrupted", [AuditEventType.ADMIN_CLINICIAN_PROVISIONED,
+diff --git a/services/user-service/tests/test_ws13_f6_unconfirmed_changes_audit.py b/services/user-service/tests/test_ws13_f6_unconfirmed_changes_audit.py
+new file mode 100644
+index 0000000..ee6c8be
+--- /dev/null
++++ b/services/user-service/tests/test_ws13_f6_unconfirmed_changes_audit.py
+@@ -0,0 +1,730 @@
++"""WS-13.F6: a change that may be stored without an answer, an account that Google made, and a care team that was refused
++or could not be read are in the audit trail."""
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import io
++import time
++from types import SimpleNamespace
++from typing import Any
++from urllib.parse import parse_qs, urlsplit
++from uuid import UUID, uuid4
++
++import httpx
++import jwt
++import pytest
++from identity_testkit import (
++    PASSWORD,
++    SECRET,
++    bearer,
++    build_identity_app,
++    client_for,
++    enable_google_oauth,
++    google_round_trip,
++    install_audit_spy,
++    login,
++    seed_user,
++)
++
++from scripts import provision_clinician as cli
++from solace_security import audit_runtime
++from solace_security import middleware as mw
++from solace_security.audit import AuditEventType as E
++from solace_security.audit import AuditOutcome as O
++from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager
++from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManager
++from src.api import router as api_router
++from src.domain.value_objects import AccountStatus, UserRole
++from src.infrastructure.oauth_google import GoogleIdentity
++from src.internal_api import internal_router
++
++V1 = "/api/v1"
++CONSENT, ASSIGN = f"{V1}/users/me/consent", f"{V1}/admin/assignments"
++CARE_TEAM = f"{V1}/internal/users/{{user_id}}/care-team"
++CALLBACK, LINK = f"GET {V1}/auth/oauth/google/callback", f"POST {V1}/auth/oauth/google/link"
++SECRET_TEXT = "synthetic text of the store"
++
++
++@pytest.fixture
++async def world(monkeypatch):
++    manager = JWTManager(AuthSettings(secret_key=SECRET), token_blacklist=InMemoryTokenBlacklist())
++    monkeypatch.setattr(mw, "_get_jwt_manager", lambda: manager)
++    spy = install_audit_spy(monkeypatch)
++    app, state = build_identity_app()
++    app.include_router(api_router, prefix=V1)
++    app.include_router(internal_router, prefix=f"{V1}/internal")
++    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
++    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
++        yield SimpleNamespace(app=app, state=state, users=state.user_repository, spy=spy, client=client)
++    for call in spy.calls:
++        assert audit_runtime.sanitize_details(call["details"]) == call["details"], call
++        assert not any(text in repr(call) for text in ("@", "example.com", PASSWORD, SECRET_TEXT)), call
++
++
++def _admin(sub: str) -> dict[str, str]:
++    now = int(time.time())
++    return bearer(jwt.encode({"sub": sub, "type": "access", "jti": str(uuid4()), "iat": now, "exp": now + 600,
++                              "iss": "solace-ai", "aud": "solace-ai-api", "roles": ["admin"], "mfa": True,
++                              "amr": ["pwd", "otp"]}, SECRET, algorithm="HS256"))
++
++
++def _service(name: str) -> dict[str, str]:
++    manager = ServiceTokenManager(AuthSettings(secret_key=SECRET), ServiceAuthSettings(service_name=name))
++    return bearer(manager.create_service_token(name).token)
++
++
++def _loses_the_answer(monkeypatch, store: Any, method: str) -> None:
++    """The next call of ``method`` makes the change, and then the connection is lost: what an error at COMMIT leaves."""
++    original = getattr(store, method)
++
++    async def lost(*args: Any, **kwargs: Any) -> Any:
++        monkeypatch.setattr(store, method, original)
++        await original(*args, **kwargs)
++        raise ConnectionError(SECRET_TEXT)
++
++    monkeypatch.setattr(store, method, lost)
++
++
++def _stalls_after_the_change(monkeypatch, store: Any, method: str) -> asyncio.Event:
++    """``method`` makes the change, sets the event and does not return."""
++    original, stored = getattr(store, method), asyncio.Event()
++
++    async def stalls(*args: Any, **kwargs: Any) -> Any:
++        await original(*args, **kwargs)
++        stored.set()
++        await asyncio.sleep(30)
++
++    monkeypatch.setattr(store, method, stalls)
++    return stored
++
++
++async def _cancelled_once(stored: asyncio.Event, request: Any) -> None:
++    task = asyncio.create_task(request)
++    await asyncio.wait_for(stored.wait(), 10)
++    task.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await task
++
++
++def _what(call: dict[str, Any]) -> tuple:
++    return call["event_type"], call["outcome"], call["action"], call["details"].get("reason_code")
++
++
++def _whose(call: dict[str, Any]) -> tuple:
++    return call["actor_type"], call["actor_id"], call["subject_user_id"]
++
++
++# --- The changes of an admin and of a patient -----------------------------------------------------------------------------
++
++
++async def _change(world, name: str) -> SimpleNamespace:
++    """One change: its request, the store call that makes it, a look at the store, and the row it leaves unconfirmed."""
++    if name == "consent":
++        user = await seed_user(world.state)
++        headers = bearer((await login(world.client))["access_token"])
++        world.spy.calls.clear()
++
++        async def recorded() -> list:
++            return [(r.consent_type.value, r.granted) for r in world.state.consent_repository._consents_by_id.values()]
++
++        return SimpleNamespace(
++            send=lambda: world.client.post(CONSENT, headers=headers, json={
++                "consent_type": "crisis_contact", "granted": False, "version": "1.7"}),
++            store=world.state.consent_repository, method="save", stored=recorded, is_stored=[("crisis_contact", False)],
++            status=400, who=("user", str(user.user_id), str(user.user_id)), resource=("consent_record", None),
++            what=(E.CONSENT_CHANGED, O.ERROR, f"POST {CONSENT}", "consent_unconfirmed"),
++            details={"consent_type": "crisis_contact", "granted": False})
++    admin, clinician = str(uuid4()), await seed_user(world.state, email="clin@example.com", role=UserRole.CLINICIAN)
++    headers, clinician_id = _admin(admin), clinician.user_id
++    if name == "assignment":
++        patient = await seed_user(world.state)
++        return SimpleNamespace(
++            send=lambda: world.client.post(ASSIGN, headers=headers, json={
++                "clinician_id": str(clinician_id), "user_id": str(patient.user_id)}),
++            store=world.users, method="assign_patient_to_clinician",
++            stored=lambda: world.users.is_patient_assigned_to_clinician(clinician_id, patient.user_id), is_stored=True,
++            status=500, who=("user", admin, str(patient.user_id)), resource=("clinician", str(clinician_id)),
++            what=(E.ADMIN_ASSIGNMENT_CHANGED, O.ERROR, f"POST {ASSIGN}", "assignment_unconfirmed"),
++            details={"role": "clinician"})
++    path, body, flags = {
++        "on-call": (f"{V1}/users/{{user_id}}/on-call", {"is_on_call": True}, {"on_call": True, "backup": False}),
++        "admin-on-call": (f"{V1}/admin/clinicians/{{user_id}}/on-call", {"on_call": True, "backup": True},
++                          {"on_call": True, "backup": True}),
++    }[name]
++
++    async def on_call() -> bool:
++        return (await world.users.get_by_id(clinician_id)).is_on_call
++
++    return SimpleNamespace(
++        send=lambda: world.client.put(path.format(user_id=clinician_id), headers=headers, json=body),
++        store=world.users, method="set_on_call_flags", stored=on_call, is_stored=True, status=500,
++        who=("user", admin, str(clinician_id)), resource=("clinician", str(clinician_id)),
++        what=(E.ADMIN_ONCALL_CHANGED, O.ERROR, f"PUT {path}", "on_call_unconfirmed"), details=flags)
++
++
++CHANGES = ["consent", "assignment", "on-call", "admin-on-call"]
++
++
++def _is_the_row_of(change: SimpleNamespace, calls: list) -> None:
++    [call] = calls
++    assert _what(call) == change.what and _whose(call) == change.who
++    assert (call["resource_type"], call["resource_id"]) == change.resource
++    assert call["details"] == {**change.details, "reason_code": change.what[3]}
++
++
++@pytest.mark.parametrize("name", CHANGES)
++async def test_a_change_without_an_answer_leaves_one_error_row(world, monkeypatch, name) -> None:
++    change = await _change(world, name)
++    _loses_the_answer(monkeypatch, change.store, change.method)
++    assert (await change.send()).status_code == change.status
++    assert await change.stored() == change.is_stored
++    _is_the_row_of(change, world.spy.calls)
++
++
++@pytest.mark.parametrize("name", CHANGES)
++async def test_a_request_that_is_cancelled_during_the_change_leaves_the_same_row(world, monkeypatch, name) -> None:
++    change = await _change(world, name)
++    stored = _stalls_after_the_change(monkeypatch, change.store, change.method)
++    await _cancelled_once(stored, change.send())
++    _is_the_row_of(change, world.spy.calls)
++
++
++@pytest.mark.parametrize("name", CHANGES)
++async def test_a_confirmed_change_still_has_its_one_row(world, name) -> None:
++    change = await _change(world, name)
++    assert (await change.send()).status_code < 300
++    [call] = world.spy.calls
++    assert (call["event_type"], call["outcome"]) == (change.what[0], O.SUCCESS) and _whose(call) == change.who
++    assert "reason_code" not in call["details"]
++
++
++@pytest.mark.parametrize("name", CHANGES)
++async def test_a_trail_that_hangs_holds_the_error_back_a_second_at_most(world, monkeypatch, name) -> None:
++    change = await _change(world, name)
++    _loses_the_answer(monkeypatch, change.store, change.method)
++    release, begun = asyncio.Event(), []
++
++    async def hangs(event_type, **kwargs) -> None:
++        begun.append(event_type)
++        await release.wait()
++
++    monkeypatch.setattr(audit_runtime, "audit", hangs)
++    started = time.monotonic()
++    assert (await asyncio.wait_for(change.send(), 10)).status_code == change.status
++    # The log of an unhandled error takes a second of its own in the test environment.
++    assert time.monotonic() - started < 4 and begun == [change.what[0]]
++    release.set()
++
++
++async def test_a_change_that_was_refused_or_never_begun_leaves_no_error_row(world) -> None:
++    await seed_user(world.state)
++    headers = bearer((await login(world.client))["access_token"])
++    world.spy.calls.clear()
++    for body in ({"consent_type": "privacy_policy", "granted": True, "version": "0.1"},
++                 {"consent_type": "nonsense", "granted": True},
++                 {"consent_type": "crisis_contact", "granted": False, "version": "zz-private"}):
++        assert (await world.client.post(CONSENT, json=body, headers=headers)).status_code == 400
++    admin = _admin(str(uuid4()))
++    unknown = {"clinician_id": str(uuid4()), "user_id": str(uuid4())}
++    assert (await world.client.post(ASSIGN, json=unknown, headers=admin)).status_code == 404
++    path = f"{V1}/admin/clinicians/{uuid4()}/on-call"
++    assert (await world.client.put(path, json={"on_call": True, "backup": False}, headers=admin)).status_code == 404
++    assert world.spy.calls == []
++
++
++# --- The operator command -------------------------------------------------------------------------------------------------
++
++
++@pytest.fixture
++def own_event_loop_policy():
++    """``asyncio.run`` leaves the policy without a loop; other tests still need theirs."""
++    policy = asyncio.get_event_loop_policy()
++    asyncio.set_event_loop_policy(asyncio.DefaultEventLoopPolicy())
++    yield
++    asyncio.set_event_loop_policy(policy)
++
++
++@pytest.fixture
++def command(monkeypatch, own_event_loop_policy):
++    monkeypatch.setenv("USER_SERVICE_FRONTEND_URL", "https://app.example.test")
++    spy = install_audit_spy(monkeypatch)
++    _, state = build_identity_app()
++    patient = asyncio.run(seed_user(state))
++    closed: list[int] = []
++
++    async def factory():
++        async def close() -> None:
++            closed.append(len(spy.calls))
++        return state.user_service, close
++
++    def run() -> tuple[int, list[str], str]:
++        out, err = io.StringIO(), io.StringIO()
++        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
++            code = cli.main(["--email", "clin-a@example.com", "--display-name", "Dr Audit", "--phone", "+15555550150",
++                             "--assign", str(patient.user_id)], service_factory=factory)
++        return code, out.getvalue().splitlines(), err.getvalue().splitlines()[-1]
++
++    return SimpleNamespace(run=run, users=state.user_repository, tokens=state.account_token_repository, spy=spy,
++                           patient=str(patient.user_id), closed=closed)
++
++
++def _is_assigned(command, clinician: str) -> bool:
++    return asyncio.run(command.users.is_patient_assigned_to_clinician(UUID(clinician), UUID(command.patient)))
++
++
++@pytest.mark.parametrize("ends", ["lost", "ctrl-c"])
++def test_an_assignment_by_the_command_without_an_answer_leaves_one_error_row(command, monkeypatch, ends) -> None:
++    if ends == "lost":
++        _loses_the_answer(monkeypatch, command.users, "assign_patient_to_clinician")
++    else:
++        assign = command.users.assign_patient_to_clinician
++
++        async def interrupted(*args: Any) -> None:
++            await assign(*args)
++            asyncio.current_task().cancel()
++            await asyncio.sleep(0)
++
++        monkeypatch.setattr(command.users, "assign_patient_to_clinician", interrupted)
++    code, out, message = command.run()
++    assert code == 1 and len(out) == 2 and "may exist" in message
++    clinician = out[0].removeprefix("user_id=")
++    assert _is_assigned(command, clinician)
++    provisioned, assigned = command.spy.calls
++    assert (provisioned["event_type"], provisioned["outcome"]) == (E.ADMIN_CLINICIAN_PROVISIONED, O.SUCCESS)
++    assert _what(assigned) == (E.ADMIN_ASSIGNMENT_CHANGED, O.ERROR, "provision_clinician", "assignment_unconfirmed")
++    assert _whose(assigned) == ("system", "provision_clinician_cli", command.patient)
++    assert (assigned["resource_type"], assigned["resource_id"]) == ("clinician", clinician)
++    assert command.closed == [2]  # both rows are written before the pool closes
++
++
++def test_an_assignment_that_the_store_refused_leaves_no_row_and_no_doubt(command, monkeypatch) -> None:
++    async def refused(*args: Any) -> bool:
++        return False
++
++    monkeypatch.setattr(command.users, "assign_patient_to_clinician", refused)
++    code, _, message = command.run()
++    assert code == 1 and "was not assigned" in message and "may exist" not in message
++    assert command.spy.types() == [E.ADMIN_CLINICIAN_PROVISIONED]
++
++
++@pytest.mark.parametrize("ends", ["lost", "ctrl-c"])
++def test_an_account_that_the_command_left_behind_is_in_an_error_row(command, monkeypatch, ends) -> None:
++    async def down(*args: Any, **kwargs: Any) -> None:
++        raise ConnectionError(SECRET_TEXT)
++
++    async def interrupted(*args: Any, **kwargs: Any) -> None:
++        asyncio.current_task().cancel()
++        await asyncio.sleep(0)
++
++    monkeypatch.setattr(command.tokens, "issue", down if ends == "lost" else interrupted)
++    monkeypatch.setattr(command.users, "delete", down)
++    code, out, message = command.run()
++    [left] = [u for u in asyncio.run(command.users.list_users()) if u.role is UserRole.CLINICIAN]
++    assert (code, out) == (1, []) and str(left.user_id) in message
++    [call] = command.spy.calls
++    assert _what(call) == (E.ADMIN_CLINICIAN_PROVISIONED, O.ERROR, "provision_clinician", "account_left_behind")
++    assert _whose(call) == ("system", "provision_clinician_cli", str(left.user_id))
++    assert call["resource_id"] == str(left.user_id) and command.closed == [1]
++
++
++def test_an_account_that_a_second_ctrl_c_leaves_is_in_an_error_row(command, monkeypatch) -> None:
++    import signal
++
++    async def ctrl_c(*args: Any, **kwargs: Any) -> None:
++        asyncio.get_running_loop().call_soon(signal.raise_signal, signal.SIGINT)
++        await asyncio.sleep(5)
++
++    previous = signal.signal(signal.SIGINT, signal.default_int_handler)  # a background shell ignores SIGINT
++    try:
++        monkeypatch.setattr(command.tokens, "issue", ctrl_c)
++        monkeypatch.setattr(command.users, "delete", ctrl_c)
++        code, out, message = command.run()
++    finally:
++        signal.signal(signal.SIGINT, previous)
++    [left] = [u for u in asyncio.run(command.users.list_users()) if u.role is UserRole.CLINICIAN]
++    assert (code, out) == (1, []) and "an account may exist" in message
++    [call] = command.spy.calls
++    assert _what(call) == (E.ADMIN_CLINICIAN_PROVISIONED, O.ERROR, "provision_clinician", "account_left_behind")
++    assert _whose(call) == ("system", "provision_clinician_cli", str(left.user_id)) and command.closed == [1]
++
++
++def test_an_account_that_the_command_removed_again_needs_no_row(command, monkeypatch) -> None:
++    async def down(*args: Any, **kwargs: Any) -> None:
++        raise ConnectionError(SECRET_TEXT)
++
++    monkeypatch.setattr(command.tokens, "issue", down)
++    assert command.run()[:2] == (1, []) and command.spy.calls == []
++
++
++# --- An account that Google made, an address that Google confirmed --------------------------------------------------------
++
++
++def _google(world, subject: str = "g-own", email: str = "owner@example.com") -> None:
++    enable_google_oauth(world.state, identity=GoogleIdentity(provider_user_id=subject, email=email, email_verified=True))
++
++
++def _query(response: httpx.Response) -> dict[str, str]:
++    return {name: values[0] for name, values in parse_qs(urlsplit(response.headers["location"]).query).items()}
++
++
++async def _callback(world) -> dict[str, str]:
++    async with client_for(world.app) as client:  # its base URL is that of the state cookie
++        return _query(await google_round_trip(client))
++
++
++async def _account(world, email: str = "owner@example.com"):
++    return await world.users.get_by_email(email)
++
++
++def _security(outcome: O, action: str, reason_code: str) -> tuple:
++    return E.SECURITY_EVENT, outcome, action, reason_code
++
++
++REFUSED = (E.AUTH_LOGIN_FAILED, O.DENIED, CALLBACK, "oauth_failed")
++
++
++async def test_a_first_google_sign_in_names_the_new_account_also_without_an_exchange(world) -> None:
++    _google(world)
++    assert set(await _callback(world)) == {"code"}
++    account = str((await _account(world)).user_id)
++    [call] = world.spy.calls
++    assert _what(call) == _security(O.SUCCESS, CALLBACK, "account_created")
++    assert _whose(call) == ("user", account, account)
++
++    world.spy.calls.clear()  # the next sign-in makes no account
++    assert set(await _callback(world)) == {"code"}
++    assert world.spy.calls == []
++
++
++async def test_a_code_that_could_not_be_stored_does_not_lose_the_new_account(world, monkeypatch) -> None:
++    _google(world)
++
++    async def down(*args: Any, **kwargs: Any) -> None:
++        raise ConnectionError(SECRET_TEXT)
++
++    monkeypatch.setattr(world.state.oauth_code_store, "put", down)
++    assert await _callback(world) == {"error": "oauth_failed"}
++    created, refused = world.spy.calls
++    account = str((await _account(world)).user_id)
++    assert _what(created) == _security(O.SUCCESS, CALLBACK, "account_created") and _whose(created)[2] == account
++    assert _what(refused) == REFUSED and _whose(refused) == ("user", "anonymous", None)
++
++
++async def test_the_row_of_a_new_account_does_not_hold_the_browser_up(world, monkeypatch) -> None:
++    _google(world)
++    release, begun = asyncio.Event(), []
++
++    async def hangs(event_type, **kwargs) -> None:
++        begun.append(event_type)
++        await release.wait()
++
++    monkeypatch.setattr(audit_runtime, "audit", hangs)
++    started = time.monotonic()
++    assert set(await asyncio.wait_for(_callback(world), 10)) == {"code"}
++    assert time.monotonic() - started < 2 and begun == [E.SECURITY_EVENT]
++    release.set()
++
++
++async def test_a_google_account_whose_insert_got_no_answer_is_named_once_it_is_found(world, monkeypatch) -> None:
++    _google(world)
++    _loses_the_answer(monkeypatch, world.users, "save_with_preferences")
++    assert set(await _callback(world)) == {"code"}
++    account = str((await _account(world)).user_id)
++    created, verified = world.spy.calls  # it is found as a linked account whose address waits for verification
++    assert _what(created) == _security(O.SUCCESS, CALLBACK, "account_created") and _whose(created)[2] == account
++    assert _what(verified) == _security(O.SUCCESS, CALLBACK, "email_verified") and _whose(verified)[2] == account
++
++
++async def test_a_google_account_whose_insert_got_no_answer_is_an_error_row_when_nobody_can_look(
++        world, monkeypatch) -> None:
++    _google(world)
++    stored: list[UUID] = []
++    save, links = world.users.save_with_preferences, world.state.oauth_account_repository
++    look = links.get_user_id
++
++    async def lost(user, *args: Any, **kwargs: Any) -> None:
++        stored.append((await save(user, *args, **kwargs)).user_id)
++        raise ConnectionError(SECRET_TEXT)
++
++    async def down_since(*args: Any) -> Any:
++        if stored:
++            raise ConnectionError(SECRET_TEXT)
++        return await look(*args)
++
++    monkeypatch.setattr(world.users, "save_with_preferences", lost)
++    monkeypatch.setattr(links, "get_user_id", down_since)
++    assert await _callback(world) == {"error": "oauth_failed"}
++    unconfirmed, refused = world.spy.calls
++    assert _what(unconfirmed) == _security(O.ERROR, CALLBACK, "registration_unavailable")
++    assert _whose(unconfirmed) == ("user", str(stored[0]), str(stored[0])) and _what(refused) == REFUSED
++
++
++async def test_a_google_account_is_named_also_when_the_request_is_cancelled_while_it_is_looked_for(
++        world, monkeypatch) -> None:
++    _google(world)
++    _loses_the_answer(monkeypatch, world.users, "save_with_preferences")
++    links, looking = world.state.oauth_account_repository, asyncio.Event()
++    look = links.get_user_id
++
++    async def slow(*args: Any) -> Any:
++        if (found := await look(*args)) is not None:
++            looking.set()
++            await asyncio.sleep(30)
++        return found
++
++    monkeypatch.setattr(links, "get_user_id", slow)
++    await _cancelled_once(looking, _callback(world))
++    [call] = world.spy.calls
++    assert _what(call) == _security(O.ERROR, CALLBACK, "registration_unavailable")
++    assert _whose(call)[2] == str((await _account(world)).user_id)
++
++
++async def test_a_failed_insert_is_not_called_the_account_that_another_sign_in_made(world, monkeypatch) -> None:
++    _google(world)
++    first = await seed_user(world.state, email="first@example.com")
++    tried: list[UUID] = []
++
++    async def beaten(user, *args: Any, **kwargs: Any) -> None:
++        tried.append(user.user_id)
++        await world.state.oauth_account_repository.link(first.user_id, "google", "g-own")
++        raise ConnectionError(SECRET_TEXT)
++
++    monkeypatch.setattr(world.users, "save_with_preferences", beaten)
++    assert set(await _callback(world)) == {"code"}
++    [call] = world.spy.calls
++    assert _what(call) == _security(O.ERROR, CALLBACK, "registration_unavailable") and _whose(call)[2] == str(tried[0])
++
++
++async def test_an_address_taken_at_the_same_moment_makes_no_account_and_no_row_of_one(world, monkeypatch) -> None:
++    _google(world)
++    save = world.users.save_with_preferences
++
++    async def taken_first(user, *args: Any, **kwargs: Any) -> Any:
++        await seed_user(world.state, email="owner@example.com")
++        return await save(user, *args, **kwargs)
++
++    monkeypatch.setattr(world.users, "save_with_preferences", taken_first)
++    assert (await _callback(world))["error"] == "account_link_required"
++    assert [_what(call) for call in world.spy.calls] == [(E.AUTH_LOGIN_FAILED, O.DENIED, CALLBACK, "account_link_required")]
++
++
++@pytest.mark.parametrize("answer", ["confirmed", "lost"])
++async def test_an_address_that_google_confirms_for_an_account_has_the_row_of_verify_email(
++        world, monkeypatch, answer) -> None:
++    user = await seed_user(world.state, email="owner@example.com", status=AccountStatus.PENDING_VERIFICATION, verified=False)
++    await world.state.oauth_account_repository.link(user.user_id, "google", "g-own")
++    _google(world)
++    if answer == "lost":
++        _loses_the_answer(monkeypatch, world.users, "mark_email_verified")
++    assert set(await _callback(world)) == ({"code"} if answer == "confirmed" else {"error"})
++    assert (await _account(world)).email_verified
++    call, *refused = world.spy.calls
++    assert _what(call) == (_security(O.SUCCESS, CALLBACK, "email_verified") if answer == "confirmed"
++                           else _security(O.ERROR, CALLBACK, "email_verification_unavailable"))
++    assert _whose(call) == ("user", str(user.user_id), str(user.user_id))
++    assert [_what(row) for row in refused] == ([] if answer == "confirmed" else [REFUSED])
++
++
++async def _link(world) -> httpx.Response:
++    async with client_for(world.app) as client:
++        code = _query(await google_round_trip(client))["link_code"]
++        world.spy.calls.clear()
++        return await client.post(f"{V1}/auth/oauth/google/link", json={"link_code": code, "password": PASSWORD})
++
++
++@pytest.mark.parametrize("verified", [True, False])
++async def test_a_link_that_verifies_the_address_says_so(world, verified) -> None:
++    status = AccountStatus.ACTIVE if verified else AccountStatus.PENDING_VERIFICATION
++    user = await seed_user(world.state, email="owner@example.com", verified=verified, status=status)
++    _google(world)
++    assert (await _link(world)).status_code == 200
++    rows = [_what(call) for call in world.spy.calls]
++    linked = (E.AUTH_OAUTH_LOGIN, O.SUCCESS, LINK, "account_linked")
++    assert rows == ([linked] if verified else [_security(O.SUCCESS, LINK, "email_verified"), linked])
++    assert {_whose(call) for call in world.spy.calls} == {("user", str(user.user_id), str(user.user_id))}
++
++
++@pytest.mark.parametrize("stalls", ["link", "session", "row"])
++async def test_a_link_that_is_cancelled_leaves_one_row_of_it(world, monkeypatch, stalls) -> None:
++    user = await seed_user(world.state, email="owner@example.com")
++    _google(world)
++    links = world.state.oauth_account_repository
++    if stalls == "link":
++        stored = _stalls_after_the_change(monkeypatch, links, "link")
++    elif stalls == "session":
++        stored = _stalls_after_the_change(monkeypatch, world.state.session_manager, "create_session")
++    else:  # the change is stored and its row is being written
++        stored = asyncio.Event()
++
++        async def slow(event_type, **kwargs) -> None:
++            await world.spy(event_type, **kwargs)
++            if event_type is E.AUTH_OAUTH_LOGIN:
++                stored.set()
++                await asyncio.sleep(0.2)
++
++        monkeypatch.setattr(audit_runtime, "audit", slow)
++    await _cancelled_once(stored, _link(world))
++    assert await links.get_user_id("google", "g-own") == user.user_id
++    outcome = {"link": O.ERROR, "session": O.PARTIAL, "row": O.SUCCESS}[stalls]
++    assert [_what(call) for call in world.spy.calls] == [(E.AUTH_OAUTH_LOGIN, outcome, LINK, "account_linked")]
++    assert _whose(world.spy.calls[0]) == ("user", str(user.user_id), str(user.user_id))
++
++
++# --- A change of an account that is cancelled in the middle ---------------------------------------------------------------
++
++
++async def _account_change(world, name: str) -> SimpleNamespace:
++    tokens = world.state.account_token_repository
++    if name == "register":
++        return SimpleNamespace(
++            send=lambda: world.client.post(f"{V1}/auth/register", json={
++                "email": "zoe@example.com", "password": PASSWORD, "display_name": "Zoe"}),
++            store=world.users, method="save_with_preferences", what=(E.SECURITY_EVENT, "create_user"),
++            whose=lambda: _account(world, "zoe@example.com"))
++    if name == "google":
++        _google(world)
++        return SimpleNamespace(
++            send=lambda: _callback(world), store=world.users, method="save_with_preferences",
++            what=(E.SECURITY_EVENT, "create_user"), whose=lambda: _account(world))
++    user = await seed_user(world.state)
++
++    async def me():
++        return user
++
++    if name == "password":
++        headers = bearer((await login(world.client))["access_token"])
++        return SimpleNamespace(
++            send=lambda: world.client.post(f"{V1}/users/me/password", headers=headers, json={
++                "current_password": PASSWORD, "new_password": "Another-Horse-2"}),
++            store=world.users, method="replace_password_hash", what=(E.AUTH_PASSWORD_CHANGED, "change_password"), whose=me)
++    from datetime import timedelta
++
++    purpose = "email_verification" if name == "verify" else "account_setup"
++    token = await tokens.issue(user.user_id, purpose, timedelta(hours=1))
++    if name == "verify":
++        await world.users.overwrite(user.model_copy(update={"email_verified": False}))
++        return SimpleNamespace(
++            send=lambda: world.client.post(f"{V1}/auth/verify-email", json={
++                "token": token, "user_id": str(user.user_id)}), store=tokens,
++            method="complete_email_verification", what=(E.SECURITY_EVENT, "verify_email"), whose=None)
++    await world.users.overwrite(user.model_copy(update={"role": UserRole.CLINICIAN}))
++    return SimpleNamespace(
++        send=lambda: world.client.post(f"{V1}/users/account-setup", json={"token": token, "new_password": "NewPassw0rd"}),
++        store=tokens, method="complete_account_setup", what=(E.AUTH_PASSWORD_CHANGED, "complete_account_setup"), whose=None)
++
++
++ACCOUNT_CHANGES = ["register", "google", "password", "verify", "setup"]
++
++
++@pytest.mark.parametrize("name", ACCOUNT_CHANGES)
++async def test_an_account_change_that_is_cancelled_leaves_one_error_row(world, monkeypatch, name) -> None:
++    change = await _account_change(world, name)
++    world.spy.calls.clear()
++    stored = _stalls_after_the_change(monkeypatch, change.store, change.method)
++    await _cancelled_once(stored, change.send())
++    [call] = world.spy.calls
++    assert _what(call) == (change.what[0], O.ERROR, change.what[1], "cancelled")
++    if change.whose is None:  # only the link names the account; anybody can send a user_id with one
++        assert _whose(call) == ("user", "anonymous", None)
++    else:
++        account = str((await change.whose()).user_id)
++        assert _whose(call) == ("user", account, account) and call["resource_id"] == account
++
++
++async def test_a_request_that_is_cancelled_before_the_change_leaves_no_row(world, monkeypatch) -> None:
++    change = await _account_change(world, "password")
++    world.spy.calls.clear()
++    stored = _stalls_after_the_change(monkeypatch, world.state.password_service, "verify_password_async")
++    await _cancelled_once(stored, change.send())
++    assert world.spy.calls == []
++
++
++# --- The care team ---------------------------------------------------------------------------------------------------------
++
++
++async def _reads(world, user_id: Any, service: str = "notification-service") -> httpx.Response:
++    return await world.client.get(CARE_TEAM.format(user_id=user_id), headers=_service(service))
++
++
++def _is_a_read(call: dict[str, Any], outcome: O, status_code: int, service: str, patient: Any) -> None:
++    assert (call["event_type"], call["outcome"], call["action"], call["resource_type"]) == (
++        E.PHI_READ, outcome, f"GET {CARE_TEAM}", "care_team")
++    assert _whose(call) == ("service", service, str(patient)) and call["details"] == {"status_code": status_code}
++
++
++async def test_a_service_that_may_not_read_a_care_team_is_a_denied_row(world) -> None:
++    patient = await seed_user(world.state)
++    assert (await _reads(world, patient.user_id, "memory-service")).status_code == 403
++    [call] = world.spy.calls
++    _is_a_read(call, O.DENIED, 403, "memory-service", patient.user_id)
++
++
++async def test_a_care_team_that_could_not_be_read_is_an_error_row(world, monkeypatch) -> None:
++    patient = await seed_user(world.state)
++
++    async def down(*args: Any) -> None:
++        raise ConnectionError(SECRET_TEXT)
++
++    monkeypatch.setattr(world.users, "list_care_team", down)
++    assert (await _reads(world, patient.user_id)).status_code == 500
++    [call] = world.spy.calls
++    _is_a_read(call, O.ERROR, 500, "notification-service", patient.user_id)
++
++
++async def test_a_care_team_that_is_cancelled_while_it_is_read_is_an_error_row(world, monkeypatch) -> None:
++    patient = await seed_user(world.state)
++    read = _stalls_after_the_change(monkeypatch, world.users, "list_care_team")
++    await _cancelled_once(read, _reads(world, patient.user_id))
++    [call] = world.spy.calls
++    _is_a_read(call, O.ERROR, 500, "notification-service", patient.user_id)
++
++
++@pytest.mark.parametrize("known", [True, False])
++async def test_an_answered_care_team_still_has_its_one_row(world, known) -> None:
++    patient = (await seed_user(world.state)).user_id if known else uuid4()
++    assert (await _reads(world, patient)).status_code == (200 if known else 404)
++    [call] = world.spy.calls
++    _is_a_read(call, O.SUCCESS if known else O.DENIED, 200 if known else 404, "notification-service", patient)
++
++
++async def test_a_row_that_is_cut_off_after_the_answer_is_not_written_twice(world, monkeypatch) -> None:
++    patient, begun = await seed_user(world.state), asyncio.Event()
++
++    async def slow(event_type, **kwargs) -> None:
++        await world.spy(event_type, **kwargs)
++        begun.set()
++        await asyncio.sleep(30)
++
++    monkeypatch.setattr(audit_runtime, "audit", slow)
++    await _cancelled_once(begun, _reads(world, patient.user_id))
++    assert [call["outcome"] for call in world.spy.calls] == [O.SUCCESS]
++
++
++async def test_an_answer_that_could_not_be_sent_is_a_row_too(world) -> None:
++    """The background work of an answer does not run then, and the patient's record was read."""
++    patient = await seed_user(world.state)
++
++    async def receive():
++        return {"type": "http.request", "body": b"", "more_body": False}
++
++    async def send(message) -> None:
++        raise OSError("synthetic")
++
++    path = CARE_TEAM.format(user_id=patient.user_id)
++    headers = [(k.lower().encode(), v.encode()) for k, v in _service("notification-service").items()]
++    scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}, "http_version": "1.1", "method": "GET",
++             "scheme": "http", "path": path, "raw_path": path.encode(), "query_string": b"", "root_path": "",
++             "headers": headers, "client": ("127.0.0.1", 1), "server": ("test", 80)}
++    with pytest.raises(BaseException):  # noqa: B017 - only the row counts here
++        await world.app(scope, receive, send)
++    [call] = world.spy.calls
++    _is_a_read(call, O.ERROR, 500, "notification-service", patient.user_id)
++
++
++async def test_a_care_team_request_that_names_no_patient_or_no_caller_leaves_no_row(world) -> None:
++    assert (await _reads(world, "zz-private")).status_code == 422
++    assert (await world.client.get(CARE_TEAM.format(user_id=uuid4()))).status_code == 401
++    assert (await world.client.get(f"{V1}/internal/clinicians/on-call",
++                                   headers=_service("memory-service"))).status_code == 403  # no patient either
++    assert world.spy.calls == []
+diff --git a/src/solace_infrastructure/gdpr/consumer.py b/src/solace_infrastructure/gdpr/consumer.py
+index f729b3b..9b446dc 100644
+--- a/src/solace_infrastructure/gdpr/consumer.py
++++ b/src/solace_infrastructure/gdpr/consumer.py
+@@ -15,9 +15,10 @@ Not exported by the package, which the domain layers import: this module pulls i
+ """
+ from __future__ import annotations
+ 
+-from collections.abc import Awaitable, Callable, Iterable
++import asyncio
++from collections.abc import Awaitable, Callable, Iterable, Mapping
+ from datetime import UTC, datetime
+-from typing import TYPE_CHECKING
++from typing import TYPE_CHECKING, TypeVar
+ from uuid import UUID
+ 
+ import structlog
+@@ -57,6 +58,7 @@ CACHES = "caches"
+ ERASE_BUDGET_SECONDS = 20.0
+ REPORT_BUDGET_SECONDS = 4.0
+ 
++T = TypeVar("T")
+ PurgeCaches = Callable[[UUID], Awaitable[None]]
+ 
+ _MAX_AUDIT_TEXT = 128  # the audit trail redacts a longer value
+@@ -77,7 +79,8 @@ async def handle_user_deleted(
+ ) -> UserErasureCompletedKafkaEvent | None:
+     """Erase the user of a ``user.deleted`` event and report it; returns the report, or None for another event.
+ 
+-    The report counts what this attempt erased: 0 for what an earlier one already did.
++    The report counts what this attempt erased: 0 for what an earlier one already did. So an attempt that fails or is
++    cancelled writes an audit row of its own, with the stores that it emptied: no later one can (WS-13.F6).
+ 
+     Raises:
+         RetryableEventError: a part failed or hung, or the report was not captured. The text goes into the dead
+@@ -92,22 +95,32 @@ async def handle_user_deleted(
+         log.error("user_erasure_has_no_stores")
+         raise NonRetryableEventError(f"{service_name} registered no store to erase")
+ 
+-    stores, failed = await _erase_all(event.user_id, erasure, purge_caches)
++    async def audit_row(outcome: AuditOutcome, stores: Mapping[str, int], **reason: str) -> None:
++        await audit_runtime.audit(
++            AuditEventType.ACCOUNT_ERASED_IN_SERVICE,
++            actor_id=service_name,
++            actor_type="service",
++            action="erase_user_data",
++            outcome=outcome,
++            resource_type="user_data",
++            subject_user_id=str(event.user_id),
++            details={"service": service_name, "stores": _audit_text(stores), "count": sum(stores.values()),
++                     "erasure_request_id": str(request_id), **reason},
++        )
++
++    parts = [*erasure.store_names, EVENT_TABLES, *([CACHES] if purge_caches is not None else [])]
++    budget = _NotingBudget(ERASE_BUDGET_SECONDS, parts)
++    try:
++        stores, failed = await _erase_all(event.user_id, erasure, purge_caches, budget)
++    except asyncio.CancelledError:  # by a stop of the service, which must not wait long; the row is written without this
++        await audit_runtime.bounded(audit_row(_unfinished(budget.erased), budget.erased, reason_code="cancelled"))
++        raise
+     if failed:
+         log.warning("user_erasure_incomplete", failed_stores=failed)
++        await audit_row(_unfinished(stores), stores, reason_code="erasure_incomplete")
+         raise RetryableEventError(f"erasure incomplete in {service_name}: {', '.join(failed)}")
+ 
+-    await audit_runtime.audit(
+-        AuditEventType.ACCOUNT_ERASED_IN_SERVICE,
+-        actor_id=service_name,
+-        actor_type="service",
+-        action="erase_user_data",
+-        outcome=AuditOutcome.SUCCESS,
+-        resource_type="user_data",
+-        subject_user_id=str(event.user_id),
+-        details={"service": service_name, "stores": _audit_text(stores), "count": sum(stores.values()),
+-                 "erasure_request_id": str(request_id)},
+-    )
++    await audit_row(AuditOutcome.SUCCESS, stores)
+     completed = UserErasureCompletedKafkaEvent(
+         user_id=event.user_id,
+         service_name=service_name,
+@@ -128,8 +141,32 @@ async def handle_user_deleted(
+     return completed
+ 
+ 
++class _NotingBudget(ErasureBudget):
++    """A budget that notes the rows of each store as it is emptied: a cancelled erasure returns no report.
++
++    ``parts`` are the names of the parts in the order in which they run.
++    """
++
++    def __init__(self, seconds: float, parts: list[str]) -> None:
++        super().__init__(seconds, parts=len(parts))
++        self._names = iter(parts)
++        self.erased: dict[str, int] = {}
++
++    async def run(self, part: Awaitable[T]) -> T:
++        name = next(self._names)
++        result = await super().run(part)
++        if isinstance(result, int):  # the caches have no rows
++            self.erased[name] = result
++        return result
++
++
++def _unfinished(stores: Mapping[str, int]) -> AuditOutcome:
++    """The outcome of an attempt that stopped half way, with the stores that it emptied."""
++    return AuditOutcome.PARTIAL if stores else AuditOutcome.ERROR
++
++
+ async def _erase_all(
+-    user_id: UUID, erasure: UserDataErasure, purge_caches: PurgeCaches | None
++    user_id: UUID, erasure: UserDataErasure, purge_caches: PurgeCaches | None, budget: ErasureBudget
+ ) -> tuple[dict[str, int], list[str]]:
+     """Erase every part as the user: the counts, and the names of the parts that failed.
+ 
+@@ -138,11 +175,11 @@ async def _erase_all(
+     """
+     stores: dict[str, int] = {}
+     failed: list[str] = []
+-    budget = ErasureBudget(ERASE_BUDGET_SECONDS, parts=len(erasure.store_names) + 1 + (purge_caches is not None))
+     with acting_as_user(user_id):
+         try:
+             stores.update((await erasure.erase(str(user_id), budget=budget)).deleted)
+         except ErasureIncomplete as exc:  # it logged each store
++            stores.update(exc.report.deleted)
+             failed.extend(sorted(exc.failed))
+         try:
+             stores[EVENT_TABLES] = await budget.run(erase_user_events(user_id))
+diff --git a/src/solace_security/audit_runtime.py b/src/solace_security/audit_runtime.py
+index a3cbe1c..12171a5 100644
+--- a/src/solace_security/audit_runtime.py
++++ b/src/solace_security/audit_runtime.py
+@@ -788,6 +788,16 @@ def _subject_of(request: Request, subject: Callable[[Request], str | None]) -> s
+     return route_uuid(named) or named
+ 
+ 
++def _resource_of(request: Request, resource_id: Callable[[Request], str | None] | None) -> str | None:
++    """The canonical id of the record that ``resource_id`` names, or None; a text that is no id names nothing."""
++    try:
++        named = None if resource_id is None else resource_id(request)
++    except Exception as exc:
++        logger.warning("audit_resource_unknown", error_type=type(exc).__name__)
++        return None
++    return None if named is None else route_uuid(named)
++
++
+ def _check_event_type(event_type: AuditEventType | None) -> None:
+     if event_type is not None and not (isinstance(event_type, AuditEventType) and event_type in _PHI_EVENTS):
+         raise ValueError("event_type must be PHI_READ, PHI_WRITE or PHI_DELETE")
+@@ -807,7 +817,7 @@ class _Access:
+ @contextlib.asynccontextmanager
+ async def _audited(
+     request: Request, response: Response, resource_type: str, event_type: AuditEventType | None,
+-    access: Callable[[], _Access],
++    access: Callable[[], _Access], resource_id: Callable[[Request], str | None] | None = None,
+ ) -> AsyncIterator[None]:
+     """Run the request and write its row; ``access`` is called after the handler."""
+     route = request.scope.get("route")
+@@ -829,6 +839,7 @@ async def _audited(
+             details["via_service"] = who.via_service
+             if _uuid_or_none(who.subject_user_id) != who.acting_for:  # else the subject column names the user
+                 details["on_behalf_of"] = who.acting_for
++        record = _resource_of(request, resource_id)
+         await bounded(audit(
+             event_type or _EVENT_BY_METHOD.get(request.method, AuditEventType.PHI_WRITE),
+             actor_id=who.actor_id,
+@@ -838,12 +849,13 @@ async def _audited(
+             resource_type=resource_type,
+             subject_user_id=who.subject_user_id,
+             details=details,
++            **({} if record is None else {"resource_id": record}),
+         ))
+ 
+ 
+ def audit_phi_access(
+     resource_type: str, *, subject: Callable[[Request], str | None] | None = None,
+-    event_type: AuditEventType | None = None,
++    event_type: AuditEventType | None = None, resource_id: Callable[[Request], str | None] | None = None,
+ ) -> Callable[..., AsyncIterator[None]]:
+     """A dependency that writes one audit row for each request to a PHI route.
+ 
+@@ -861,6 +873,10 @@ def audit_phi_access(
+     ``event_type`` is ``PHI_READ``, ``PHI_WRITE`` or ``PHI_DELETE`` (``ValueError`` for any other value). Without it
+     the method decides: GET and HEAD read, DELETE deletes, every other one writes. Set it on a read by POST.
+ 
++    ``resource_id`` names the record that the request asked for, by an id in any spelling that a route accepts; it runs
++    after the handler too. Pass it where a row without a patient would else not say what was asked for, as for somebody
++    else's session (WS-13.F6). Without it, or when it names no id, the row has no record.
++
+     For an on-behalf-of token the actor is the calling service. The detail ``on_behalf_of`` then names the user it acted
+     for, unless that user is the subject.
+ 
+@@ -888,7 +904,7 @@ def audit_phi_access(
+                 acting_for=principal.user_id,
+             )
+ 
+-        async with _audited(request, response, resource_type, event_type, _access):
++        async with _audited(request, response, resource_type, event_type, _access, resource_id):
+             yield
+ 
+     return _dependency
+diff --git a/tests/realinfra/notification-alert-delivery/test_ws13_f6_lookup_and_lost_commit_pg.py b/tests/realinfra/notification-alert-delivery/test_ws13_f6_lookup_and_lost_commit_pg.py
+new file mode 100644
+index 0000000..2024e96
+--- /dev/null
++++ b/tests/realinfra/notification-alert-delivery/test_ws13_f6_lookup_and_lost_commit_pg.py
+@@ -0,0 +1,198 @@
++"""WS-13.F6 on Postgres: a change whose COMMIT got no answer has its row, and the operator's command leaves its rows.
++
++A private database: other suites write to the shared one with their own keys, and this chain must verify as a whole.
++"""
++from __future__ import annotations
++
++import asyncio
++import json
++import os
++import subprocess
++import sys
++from pathlib import Path
++from urllib.parse import unquote, urlsplit
++from uuid import uuid4
++
++import asyncpg
++import httpx
++import pytest
++import pytest_asyncio
++from fastapi import FastAPI
++
++import notification_repo_contract as contract
++from notification_fakes import FixedClock
++from solace_security import audit_runtime
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++from src import api, crisis_lookup
++from src.infrastructure.crisis_alert_repository import PostgresCrisisAlertRepository
++
++pytestmark = [pytest.mark.realinfra, pytest.mark.integration]
++REPO = Path(__file__).resolve().parents[3]
++# ``python -m`` puts the working directory first: from the repository root ``src`` would be the shared package.
++SERVICE = REPO / "services" / "notification-service"
++ALERTS = "/api/v1/notifications/crisis-alerts"
++CLINICIAN, KEY = str(uuid4()), "k" * 40
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def db(pg_migrated, monkeypatch, tmp_path):
++    monkeypatch.chdir(tmp_path)  # the audit settings read a .env from the working directory
++    monkeypatch.setenv("AUDIT_HMAC_KEY", KEY)
++    monkeypatch.setenv("AUDIT_HMAC_RETIRED_KEYS_JSON", "[]")
++    db = await pg_migrated.create_database(f"audit13f6_{uuid4().hex[:8]}")
++    audit_runtime.reset_audit_runtime()
++    await audit_runtime.configure_service_audit("notification-service", db.app_pool)
++    yield db
++    audit_runtime.reset_audit_runtime()
++
++
++@pytest_asyncio.fixture(loop_scope="session")
++async def lossy_pool(db):
++    """A pool behind a relay that takes the server's answer to COMMIT and then cuts the line, as a failing network does."""
++    parts, relayed = urlsplit(db.dsn_app), set()
++
++    async def relay(reader, writer) -> None:
++        relayed.add(asyncio.current_task())
++        up_reader, up_writer = await asyncio.open_connection(parts.hostname, parts.port)
++        committing = asyncio.Event()
++
++        async def upwards() -> None:
++            while data := await reader.read(65536):
++                if b"COMMIT" in data:
++                    committing.set()
++                up_writer.write(data)
++                await up_writer.drain()
++
++        async def downwards() -> None:
++            while data := await up_reader.read(65536):
++                if committing.is_set():
++                    return  # the server has committed: this is its answer
++                writer.write(data)
++                await writer.drain()
++
++        halves = [asyncio.create_task(upwards()), asyncio.create_task(downwards())]
++        try:
++            await asyncio.wait(halves, return_when=asyncio.FIRST_COMPLETED)
++        finally:
++            for half in halves:
++                half.cancel()
++            writer.close()
++            up_writer.close()
++
++    server = await asyncio.start_server(relay, "127.0.0.1", 0)
++    port = server.sockets[0].getsockname()[1]
++    pool = await asyncpg.create_pool(
++        host="127.0.0.1", port=port, user=unquote(parts.username), password=unquote(parts.password),
++        database=parts.path.lstrip("/"), ssl=False, min_size=1, max_size=1)
++    yield pool
++    pool.terminate()
++    server.close()
++    await asyncio.gather(*relayed, return_exceptions=True)
++
++
++async def _superuser(db, sql: str, *args) -> list[dict]:
++    conn = await asyncpg.connect(db.dsn_superuser, timeout=30)
++    try:
++        return [dict(row) for row in await conn.fetch(sql, *args)]
++    finally:
++        await conn.close()
++
++
++async def _trail(db) -> list[dict]:
++    rows = await _superuser(db, "SELECT event_type, outcome, action, actor_type, actor_id, resource_type, resource_id,"
++                                " subject_user_id::text AS subject, details::text AS details FROM audit_events"
++                                " ORDER BY chain_seq")
++    return [row | {"details": json.loads(row["details"])} for row in rows]
++
++
++async def test_ws13_f6_an_acknowledgement_that_was_committed_without_an_answer_is_in_the_trail(db, lossy_pool) -> None:
++    clock, repo = FixedClock(), PostgresCrisisAlertRepository(db.app_pool)
++    episode = await contract.open_episode(repo, clock)
++    app = FastAPI()
++    app.include_router(api.crisis_router)
++    app.state.crisis_alerts, app.state.clock = PostgresCrisisAlertRepository(lossy_pool), clock
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
++        user_id=CLINICIAN, token_type=TokenType.ACCESS, roles=["clinician"], permissions=[])
++    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
++    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
++        path = f"{ALERTS}/{episode.alert_id}/acknowledge"
++        assert (await client.post(path)).status_code == 500
++        assert (await repo.get(episode.alert_id)).status == "acknowledged"  # stored, whatever the caller was told
++        app.state.crisis_alerts = repo
++        assert (await client.post(path)).status_code == 200                 # the repeat finds it done, and has no row
++    assert await _trail(db) == [{
++        "event_type": "phi_write", "outcome": "error", "action": "acknowledge", "actor_type": "user",
++        "actor_id": CLINICIAN, "resource_type": "crisis_alert", "resource_id": str(episode.alert_id),
++        "subject": str(episode.user_id), "details": {"reason_code": "change_unconfirmed"}}]
++
++
++def _look(db, *argv: str, **env: str) -> subprocess.CompletedProcess[str]:
++    parts = urlsplit(db.dsn_app)
++    base = {k: os.environ[k] for k in ("SYSTEMROOT", "PATH", "TEMP", "TMP") if k in os.environ}
++    base.update(PYTHONPATH=os.pathsep.join([str(SERVICE), str(REPO), str(REPO / "src")]), ENVIRONMENT="test",
++                POSTGRES_HOST=parts.hostname, POSTGRES_PORT=str(parts.port), POSTGRES_USER=unquote(parts.username),
++                POSTGRES_PASSWORD=unquote(parts.password), POSTGRES_DATABASE=parts.path.lstrip("/"),
++                POSTGRES_SSL_MODE="disable", AUDIT_HMAC_KEY=KEY)
++    return subprocess.run([sys.executable, "-m", "src.crisis_lookup", *argv, "--operator", "j.doe"], cwd=SERVICE,
++                          env=base | env, capture_output=True, text=True, timeout=120)
++
++
++def _cells(out: str) -> list[list[str]]:
++    _, _, *lines, _ = out.splitlines()
++    return [[cell.strip() for cell in line.split("|")] for line in lines]
++
++
++async def test_ws13_f6_the_command_shows_what_psql_shows_and_names_every_patient_first(db) -> None:
++    clock, repo = FixedClock(), PostgresCrisisAlertRepository(db.app_pool)
++    first, second = [await contract.open_episode(repo, clock) for _ in range(2)]
++    parked, unread = uuid4(), uuid4()
++    for letter, user in ((parked, first.user_id), (unread, None)):
++        await _superuser(
++            db, "INSERT INTO event_dead_letter (id, consumer_group, original_topic, dlq_topic, user_id, error_message,"
++                " error_type, is_retriable) VALUES ($1, 'solace-group-notifications', 't', 't', $2, 'synthetic',"
++                " 'ValueError', false)", letter, user)
++
++    alerts = _look(db, "open-alerts")
++    assert alerts.returncode == 0, alerts.stderr[-800:]
++    assert {(row[0], row[1]) for row in _cells(alerts.stdout)} == {
++        (str(e.alert_id), str(e.user_id)) for e in (first, second)}
++    letters = _look(db, "dead-letters")
++    assert letters.returncode == 0, letters.stderr[-800:]
++    assert {(row[0], row[2], row[5]) for row in _cells(letters.stdout)} == {
++        (str(parked), str(first.user_id), "f"), (str(unread), "", "f")}
++    for run, view in ((alerts, "open-alerts"), (letters, "dead-letters")):
++        assert tuple(cell.strip() for cell in run.stdout.splitlines()[0].split("|")) == crisis_lookup.VIEWS[view].columns
++        assert all(isinstance(json.loads(line), dict) for line in run.stderr.splitlines())  # logs only, and no secret
++        assert KEY not in run.stderr
++
++    rows = await _trail(db)
++    assert {(r["event_type"], r["outcome"], r["actor_type"], r["actor_id"]) for r in rows} == {
++        ("phi_read", "success", "user", "operator:j.doe")}
++    assert [(r["action"], r["resource_type"], r["details"]) for r in rows] == [
++        ("crisis_lookup open-alerts", "crisis_alert", {"count": 1})] * 2 + [
++        ("crisis_lookup dead-letters", "event_dead_letter", {"count": 1})]
++    assert {r["subject"] for r in rows[:2]} == {str(first.user_id), str(second.user_id)}
++    assert rows[2]["subject"] == str(first.user_id)
++    result = await audit_runtime.verify_chain()
++    assert result.ok is True and result.checked == 3
++
++
++async def test_ws13_f6_without_the_trail_the_command_shows_nothing_but_in_an_emergency(db) -> None:
++    episode = await contract.open_episode(PostgresCrisisAlertRepository(db.app_pool), FixedClock())
++    await _superuser(db, "REVOKE INSERT ON audit_events FROM PUBLIC, solace_app")
++    refused = _look(db, "open-alerts")
++    assert (refused.returncode, refused.stdout) == (1, "")
++    assert "nothing is shown" in refused.stderr.splitlines()[-1] and str(episode.user_id) not in refused.stderr
++    shown = _look(db, "open-alerts", "--emergency")
++    assert shown.returncode == 3 and str(episode.user_id) in shown.stdout
++    *logs, last = shown.stderr.splitlines()
++    [lost] = [line for line in map(json.loads, logs) if line["event"] == "audit_write_failed"]
++    assert (lost["user_id"], lost["operator"], lost["view"]) == (str(episode.user_id), "j.doe", "open-alerts")
++    assert "incident record" in last
++    assert await _trail(db) == []
++
++
++async def test_ws13_f6_the_command_refuses_an_unsafe_strict_shell(db) -> None:
++    run = _look(db, "open-alerts", ENVIRONMENT="production", NOTIFICATION_SERVICE_ENV="production")
++    assert (run.returncode, run.stdout) == (1, "") and await _trail(db) == []
+diff --git a/tests/solace_infrastructure/test_mvp_029_erasure_consumer.py b/tests/solace_infrastructure/test_mvp_029_erasure_consumer.py
+index b24c3fd..3f4b285 100644
+--- a/tests/solace_infrastructure/test_mvp_029_erasure_consumer.py
++++ b/tests/solace_infrastructure/test_mvp_029_erasure_consumer.py
+@@ -75,6 +75,12 @@ def audits(monkeypatch):
+     return calls
+ 
+ 
++def _stopped_half_way(audits) -> bool:
++    """One row, which says that the attempt did not finish (WS-13.F6): never one of success."""
++    [(_, kw)] = audits
++    return kw["outcome"] is AuditOutcome.PARTIAL and kw["details"]["reason_code"] == "erasure_incomplete"
++
++
+ def _deleted(uid, req):
+     return UserDeletedKafkaEvent(user_id=uid, reason="user_request",
+                                  metadata=EventMetadata(correlation_id=req, source_service="user-service"))
+@@ -122,7 +128,7 @@ async def test_mvp_029_incomplete_erasure_is_retryable_and_reports_nothing(audit
+         await plane.subs[0]["handler"](_deleted(uid, uuid4()))
+     assert "therapy_sessions" in str(exc.value)
+     assert str(uid) not in str(exc.value) and "alice" not in str(exc.value)
+-    assert plane.published == [] and audits == []
++    assert plane.published == [] and _stopped_half_way(audits)
+ 
+ 
+ async def test_mvp_029_a_service_with_no_stores_dead_letters(audits) -> None:
+@@ -256,7 +262,7 @@ async def test_mvp_029_failing_event_rows_or_caches_are_retryable_and_report_not
+     assert SECRET not in str(exc.value) and str(uid) not in str(exc.value)
+     assert exc.value.__cause__ is None and exc.value.__context__ is None
+     assert SECRET not in repr(logs)
+-    assert plane.published == [] and audits == [] and get_current_user_id() is None
++    assert plane.published == [] and _stopped_half_way(audits) and get_current_user_id() is None
+ 
+ 
+ async def test_mvp_029_one_store_that_is_down_does_not_keep_the_event_rows_and_caches(audits, monkeypatch) -> None:
+@@ -364,7 +370,7 @@ async def test_mvp_029_a_part_that_hangs_is_named_and_does_not_keep_the_others(
+     assert str(exc.value) == f"erasure incomplete in memory-service: {', '.join(named)}"
+     lines = [entry for entry in logs if entry["event"] == "erasure_store_failed"]
+     assert [(line["store"], line["error_type"]) for line in lines] == [(name, "TimeoutError") for name in named]
+-    assert plane.published == [] and audits == [] and get_current_user_id() is None
++    assert plane.published == [] and _stopped_half_way(audits) and get_current_user_id() is None
+ 
+ 
+ @pytest.fixture
+diff --git a/tests/solace_infrastructure/test_ws13_f6_failed_erasure_audit.py b/tests/solace_infrastructure/test_ws13_f6_failed_erasure_audit.py
+new file mode 100644
+index 0000000..8af6b07
+--- /dev/null
++++ b/tests/solace_infrastructure/test_ws13_f6_failed_erasure_audit.py
+@@ -0,0 +1,177 @@
++"""WS-13.F6: an attempt to erase a user that did not finish is in the audit trail with the stores that it emptied."""
++from __future__ import annotations
++
++import asyncio
++import time
++from uuid import uuid4
++
++import pytest
++
++from solace_events.errors import RetryableEventError
++from solace_events.schemas import EventMetadata, UserDeletedKafkaEvent
++from solace_infrastructure.gdpr import consumer as consumer_module
++from solace_infrastructure.gdpr.consumer import handle_user_deleted
++from solace_infrastructure.gdpr.erasure import UserDataErasure
++from solace_security import audit_runtime
++from solace_security.audit import AuditEventType, AuditOutcome
++
++ERASED = AuditEventType.ACCOUNT_ERASED_IN_SERVICE
++
++
++class _Plane:
++    def __init__(self) -> None:
++        self.published: list = []
++
++    async def publish(self, event, *, conn=None) -> None:
++        self.published.append(event)
++
++
++class _Store:
++    """``rows`` rows, which a delete takes; while it is ``down`` or ``slow`` a delete does not come to that."""
++
++    def __init__(self, rows: int, *, down: bool = False, slow: bool = False) -> None:
++        self.rows, self.down, self.slow, self.asked = rows, down, slow, asyncio.Event()
++
++    async def delete(self, _user_id) -> int:
++        self.asked.set()
++        if self.slow:
++            await asyncio.sleep(30)
++        if self.down:
++            raise ConnectionError("synthetic text of the store")
++        gone, self.rows = self.rows, 0
++        return gone
++
++
++@pytest.fixture
++def trail(monkeypatch) -> list:
++    rows: list = []
++
++    async def _audit(event_type, **kwargs) -> None:
++        rows.append((event_type, kwargs))
++
++    monkeypatch.setattr(audit_runtime, "audit", _audit)
++    return rows
++
++
++@pytest.fixture
++def events(monkeypatch) -> _Store:
++    events = _Store(2)
++    monkeypatch.setattr(consumer_module, "erase_user_events", events.delete)
++    return events
++
++
++def _attempt(user, request, plane, purge_caches=None, **stores: _Store):
++    erasure = UserDataErasure()
++    for name, store in stores.items():
++        erasure.register(name, store.delete)
++    event = UserDeletedKafkaEvent(user_id=user, reason="user_request",
++                                  metadata=EventMetadata(correlation_id=request, source_service="user-service"))
++    return handle_user_deleted(event, plane=plane, service_name="safety-service", erasure=erasure,
++                               purge_caches=purge_caches)
++
++
++def _row(outcome: AuditOutcome, user, request, stores: str, count: int, **reason: str) -> tuple:
++    return ERASED, {
++        "actor_id": "safety-service", "actor_type": "service", "action": "erase_user_data", "outcome": outcome,
++        "resource_type": "user_data", "subject_user_id": str(user),
++        "details": {"service": "safety-service", "stores": stores, "count": count, "erasure_request_id": str(request),
++                    **reason}}
++
++
++async def test_what_a_failed_attempt_erased_is_in_a_partial_row_and_the_retry_has_its_own(trail, events) -> None:
++    user, request, plane = uuid4(), uuid4(), _Plane()
++    assessments, escalations = _Store(7), _Store(3, down=True)
++    stores = {"safety_assessments": assessments, "escalations": escalations}
++    with pytest.raises(RetryableEventError) as error:
++        await _attempt(user, request, plane, **stores)
++    assert (assessments.rows, escalations.rows, plane.published) == (0, 3, [])
++    partial = _row(AuditOutcome.PARTIAL, user, request, "event_tables,safety_assessments", 9,
++                   reason_code="erasure_incomplete")
++    assert trail == [partial]
++    assert error.value.__context__ is None
++    assert audit_runtime.sanitize_details(trail[0][1]["details"]) == trail[0][1]["details"]
++
++    escalations.down = False
++    await _attempt(user, request, plane, **stores)
++    assert trail == [partial, _row(AuditOutcome.SUCCESS, user, request, "escalations,event_tables,safety_assessments", 3)]
++    assert len(plane.published) == 1
++
++
++async def test_the_counts_of_five_failed_attempts_and_the_last_one_add_up_to_what_was_deleted(trail, events) -> None:
++    """The consumer tries 5 times; the event is then a dead letter, which the reaper hands in again."""
++    user, request, plane = uuid4(), uuid4(), _Plane()
++    stores = {f"store_{i}": _Store(10 + i, down=i > 0) for i in range(6)}
++    total = events.rows + sum(store.rows for store in stores.values())
++    for i in range(1, 6):
++        with pytest.raises(RetryableEventError):
++            await _attempt(user, request, plane, **stores)
++        stores[f"store_{i}"].down = False
++    await _attempt(user, request, plane, **stores)
++    assert [row["outcome"] for _, row in trail] == [AuditOutcome.PARTIAL] * 5 + [AuditOutcome.SUCCESS]
++    assert sum(row["details"]["count"] for _, row in trail) == total and len(plane.published) == 1
++
++
++async def test_an_attempt_that_emptied_nothing_is_an_error_row(trail, events) -> None:
++    user, request = uuid4(), uuid4()
++    events.down = True
++    with pytest.raises(RetryableEventError):
++        await _attempt(user, request, _Plane(), escalations=_Store(3, down=True))
++    assert trail == [_row(AuditOutcome.ERROR, user, request, "", 0, reason_code="erasure_incomplete")]
++
++
++async def test_caches_that_could_not_be_purged_leave_the_stores_in_a_partial_row(trail, events) -> None:
++    user, request = uuid4(), uuid4()
++    with pytest.raises(RetryableEventError):
++        await _attempt(user, request, _Plane(), _Store(0, down=True).delete, escalations=_Store(3))
++    assert trail == [_row(AuditOutcome.PARTIAL, user, request, "escalations,event_tables", 5,
++                          reason_code="erasure_incomplete")]
++
++
++@pytest.mark.parametrize("emptied", [0, 1, 2], ids=["none", "one-store", "all-but-the-events"])
++async def test_an_attempt_that_is_cancelled_names_the_stores_that_were_emptied_by_then(trail, events, emptied) -> None:
++    user, request = uuid4(), uuid4()
++    first, second = _Store(7, slow=emptied == 0), _Store(3, slow=emptied == 1)
++    events.slow = emptied == 2
++    waits_in = (first, second, events)[emptied]
++    attempt = asyncio.create_task(_attempt(user, request, _Plane(), first=first, second=second))
++    await asyncio.wait_for(waits_in.asked.wait(), 5)
++    attempt.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await attempt
++    names, count = (("", 0), ("first", 7), ("first,second", 10))[emptied]
++    assert trail == [_row(AuditOutcome.PARTIAL if emptied else AuditOutcome.ERROR, user, request, names, count,
++                          reason_code="cancelled")]
++
++
++async def test_a_trail_that_hangs_does_not_hold_up_a_cancelled_attempt(monkeypatch, events) -> None:
++    begun, release = asyncio.Event(), asyncio.Event()
++
++    async def _hangs(event_type, **kwargs) -> None:
++        begun.set()
++        await release.wait()
++
++    monkeypatch.setattr(audit_runtime, "audit", _hangs)
++    store = _Store(1, slow=True)
++    attempt = asyncio.create_task(_attempt(uuid4(), uuid4(), _Plane(), store=store))
++    await asyncio.wait_for(store.asked.wait(), 5)
++    started = time.monotonic()
++    attempt.cancel()
++    done, _ = await asyncio.wait({attempt}, timeout=10)
++    assert done and attempt.cancelled()
++    assert begun.is_set() and time.monotonic() - started < 2
++    release.set()
++
++
++async def test_an_attempt_that_is_cancelled_after_the_erasure_has_one_row(trail, events) -> None:
++    class _Hangs(_Plane):
++        async def publish(self, event, *, conn=None) -> None:
++            reached.set()
++            await asyncio.sleep(30)
++
++    user, request, reached = uuid4(), uuid4(), asyncio.Event()
++    attempt = asyncio.create_task(_attempt(user, request, _Hangs(), escalations=_Store(3)))
++    await asyncio.wait_for(reached.wait(), 5)
++    attempt.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await attempt
++    assert trail == [_row(AuditOutcome.SUCCESS, user, request, "escalations,event_tables", 5)]
+diff --git a/tests/solace_security/test_ws13_f6_audit_resource_id.py b/tests/solace_security/test_ws13_f6_audit_resource_id.py
+new file mode 100644
+index 0000000..c985dde
+--- /dev/null
++++ b/tests/solace_security/test_ws13_f6_audit_resource_id.py
+@@ -0,0 +1,74 @@
++"""WS-13.F6: the shared PHI audit dependency can name the record that a request asked for."""
++from __future__ import annotations
++
++import pytest
++from fastapi import Depends, FastAPI, HTTPException
++from fastapi.testclient import TestClient
++from structlog.testing import capture_logs
++
++import solace_security.audit_runtime as ar
++from solace_security.audit import AuditEventType, AuditOutcome
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++
++CALLER = "99999999-2222-4333-8444-555555555555"
++SESSION = "abcdefab-2222-4333-8444-5555555abcde"
++TEXT = "zzsynthetic private words"
++
++
++@pytest.fixture
++def recorded(monkeypatch) -> list:
++    calls: list = []
++
++    async def fake_audit(event_type, **kwargs):
++        calls.append((event_type, kwargs))
++
++    monkeypatch.setattr(ar, "audit", fake_audit)
++    return calls
++
++
++def _call(handler, **options) -> int:
++    app = FastAPI()
++    app.add_api_route("/x", handler, methods=["POST"], dependencies=[Depends(ar.audit_phi_access("memory", **options))])
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(user_id=CALLER, token_type=TokenType.ACCESS)
++    return TestClient(app, raise_server_exceptions=False).post("/x").status_code
++
++
++def _row(outcome: AuditOutcome, status_code: int, **more) -> tuple:
++    return AuditEventType.PHI_WRITE, {
++        "actor_id": CALLER, "actor_type": "user", "action": "POST /x", "outcome": outcome, "resource_type": "memory",
++        "subject_user_id": CALLER, "details": {"method": "POST", "route": "/x", "status_code": status_code}} | more
++
++
++@pytest.mark.parametrize("options", [{}, {"resource_id": lambda _request: None}], ids=["not-given", "names-nothing"])
++def test_a_route_that_names_no_record_has_the_row_it_always_had(recorded, options) -> None:
++    assert _call(lambda: None, **options) == 200
++    assert recorded == [_row(AuditOutcome.SUCCESS, 200)]
++
++
++@pytest.mark.parametrize("spelling", [SESSION, SESSION.upper(), f"urn:uuid:{SESSION}"])
++def test_the_record_is_read_after_the_handler_and_is_canonical(recorded, spelling) -> None:
++    found: dict[str, str] = {}
++
++    def refuses():
++        found["session"] = spelling
++        raise HTTPException(404)
++
++    assert _call(refuses, resource_id=lambda _request: found.get("session")) == 404
++    assert recorded == [_row(AuditOutcome.DENIED, 404, resource_id=SESSION)]
++
++
++def test_a_record_that_is_no_id_is_neither_stored_nor_logged(recorded) -> None:
++    with capture_logs() as logs:
++        assert _call(lambda: None, resource_id=lambda _request: TEXT) == 200
++    assert recorded == [_row(AuditOutcome.SUCCESS, 200)] and TEXT not in repr(logs)
++
++
++def test_a_record_that_cannot_be_read_costs_neither_the_row_nor_the_reply(recorded) -> None:
++    def fails(_request):
++        raise KeyError(TEXT)
++
++    with capture_logs() as logs:
++        assert _call(lambda: None, resource_id=fails) == 200
++    assert recorded == [_row(AuditOutcome.SUCCESS, 200)] and TEXT not in repr(logs)
++    assert [entry["error_type"] for entry in logs if entry["event"] == "audit_resource_unknown"] == ["KeyError"]

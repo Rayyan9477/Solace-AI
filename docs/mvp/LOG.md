@@ -11,6 +11,15 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-25 (21:45 UTC): W3 complete (f34d8ec); second route sweep done; WS-13.F6 running
+- At 21:43 UTC (tracker): 276 of 334 done (W0 65, W1 70, W2 77, W3 64); 27 held in review; 6 in progress; 25 not started. 188 files in `exec-state/pending/`.
+- The W3 audit landing is on GitHub as `f34d8ec` (21:34 UTC), identical to the tested tree. Next save 22:36 UTC.
+- The second route sweep `wf_a1abbe5a-560` is done (`reviews/phi-audit-resweep-2026-12-25.json`): 143 routes, no important gap, no route missed; nine minor findings stand, two refuted. The W3 exit criterion is met. **W3 complete (`f34d8ec`).**
+- The minor findings go to WS-13.F6 (running: `wf_476c1473-0ed`, worktree `ws13f6`, brief `briefs/WS-13.F6-brief.md`, base `f34d8ec`): a lost store confirmation, a half-finished erasure attempt, the operator's psql reads in the runbook, a new Google account, two refusals. It lands on the branch and is joined into `w4b`.
+- `w4b` with WS-11.F4 joined: orchestrator 8652, integration and contracts 572, gates 83, real PostgreSQL 2, all passed. One more strict live pass is due before the W4 landing.
+- Other running lanes unchanged: WS-03.10, WS-04.13, WS-15.19 with WS-15.21, WS-05.17, WS-03.12.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-25 (21:30 UTC): W3 audit landing staged (29 files); second route sweep running; W4 first strict pass complete
 - At 21:30 UTC (tracker): 276 of 334 done (W0 65, W1 70, W2 77, W3 64); 27 held in review; 6 in progress; 25 not started. 188 files in `exec-state/pending/`.
 - Last save on GitHub: `0befe3e` (20:33 UTC). The W3 audit landing (WS-13.F5 without its W4 parts, WS-11.F4, the live journey test; 29 files) is staged in the main checkout and goes out at 22:05 UTC at the latest.

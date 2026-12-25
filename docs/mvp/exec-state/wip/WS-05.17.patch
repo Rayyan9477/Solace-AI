@@ -23,10 +23,10 @@ index 87b181b..4423e0f 100644
    NOTIFICATION_ACK_BASE_URL: http://api.e2e.invalid
 diff --git a/docs/mvp/exec-state/reports/WS-05.17-report.md b/docs/mvp/exec-state/reports/WS-05.17-report.md
 new file mode 100644
-index 0000000..212f261
+index 0000000..eba0a14
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-05.17-report.md
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,104 @@
 +# WS-05.17 report: the restore drill and its acceptance test
 +
 +Base tree `cbc45e9feae81fc3e514241292e75686295b52c0`. No git writes.
@@ -56,13 +56,87 @@ index 0000000..212f261
 +
 +A stack without the fragment fails at hop `backup_fragment` (`test_without_the_backup_file_the_suite_says_that_nothing_is_backed_up`). This was
 +not repeated on a live stack.
-+@LIVE@
++
++## GREEN
++
++Unit (final files): `tests/scripts` 342 passed, 27 skipped; `tests/solace_testing` 1194 passed.
++
++Live, strict production, Docker, three runs under the lock. The drill ran first in each, so everything after it used the restored stack:
++
++    1  drill + stack selftest + w3_secrets_injection                                   40 passed (14 min 47 s)
++    2  drill + w0_boot_smoke + w2_chat_journey + w3_consent_oauth + w3_privacy          64 passed
++       + w1_crisis_alerting                                                             5 failed: Alertmanager was not running (below)
++    3  drill (final) + w1_crisis_alerting + mvp_036_alert_delivery                      7 passed (33 min 24 s)
++
++Report of run 3 (the exit code was 0 and every one of the 11 checks was true):
++
++    rpo_seconds 130, rto_seconds 83, restore_seconds 1, backup_target local (target_note names D-25), not_running []
++    backup 20261225T215636Z, completed 21:56:37Z, destroyed 22:03:43Z, recovered_to 22:01:34Z, markers 74 written and 51 recovered
++
++Runs 1 and 2 gave rpo 134 and 131, rto 77 and 81. The cleanup was also run for real as uid 1000 on backups of root: a plain delete was refused, and
++the run directory was gone afterwards. Mutations on a copy, 35 different ones: 33 caught after two tests were added (a hole with a
++wrong `recovered_to`; an unknown error shows its type only). The other two were conditions that could never matter; they are removed.
++
++## Found by the drill: Alertmanager does not survive a restart (not my file, not fixed)
++
++`docker-compose.observability.yml` mounts `/run/alertmanager` as a plain tmpfs. Docker gives it mode 1777 at the first start only; when the same
++container starts again it is root's 0755, and uid 65534 cannot write its configuration. So after a reboot of the host, a crash or a
++`docker compose restart`, Alertmanager ends again and again and **nobody gets an alert mail**. Reproduced with the image alone:
++
++    docker run --tmpfs /run/alertmanager ...            first start: drwxrwxrwt, written; second start: drwxr-xr-x, Permission denied
++    docker run --tmpfs /run/alertmanager:mode=1777 ...  both starts: drwxrwxrwt, written
++
++The fix is one line: `- /run/alertmanager:mode=1777`. The drill now starts everything with `--force-recreate`, as the runbook says, which avoids
++the fault, and it has a check `all_running`, which fails when a service that ran before does not run at the end.
++
++## Regression
++
++    tests/deploy/test_env_contract.py + test_mvp_042_notification_env.py        109 passed, 4 skipped
++    tests/build/test_mvp_038_lint_gate.py + test_import_roots.py                18 passed
++    services/user-service/tests/test_mvp_107_single_rate_limiter.py             14 passed
++
++## Rulings (proposed)
++
++1. The drill kills postgres and the agent instead of a clean stop - a clean stop ships the last WAL (WS-03.9), so the drill would prove the easy
++   case only - none known; the loss is about 130 s instead of a few.
++2. It writes until the WAL with the first memory is archived and 2 minutes longer, instead of 2 minutes flat - with `archive_timeout` 300 s, no memory
++   of 2 minutes would come back and the replay would prove nothing - about 5 minutes more. `rpo_seconds` is what this loss cost, not the worst case
++   (about 330 s).
++3. `rpo_seconds` counts from the start of the request of the newest memory that came back - it can only be too high - one second.
++4. It refuses everything but a strict `solace-e2e-*` project with a run directory of the harness - it destroys a volume - an operator uses the monthly
++   drill of the runbook.
++5. The crisis episode is acknowledged and the rows must rest for 35 s before the checksums - an open episode is paged again, which changes its row -
++   a minute.
++6. The rows are read with only postgres running, before any service can change them - as the runbook starts - none known.
++7. Three checks beyond the brief: `backed_up_again` (without a new base backup a second loss is not covered), `all_running` and the limits
++   `rpo_met` and `rto_met` in the exit code - a drill that passes must mean that the system is whole - a red drill for a service that is not Postgres.
++8. No manifest entry (readiness section).
++
++## Hand-offs
++
++- **Owner of docker-compose.observability.yml (WS-04.12 or WS-04.13), urgent:** the tmpfs line above, with a test that starts the container twice.
++  The branch `claude/sleepy-bell-1va8qc` has the same line (32), so the fault is in the landed work too.
++- Tick 1373 and 1380 (`auth-mfa` in the overlay), 1429 (the fragment is in the strict stack), and the WS-05.17 half of 1374, 1428, 1431 and 1460.
++- WS-05.18: after a stop and a start of the edge, mailpit or fake-llm call `stack.reattach()`. `attach_stack(config)` replaces `_build_stack`. The
++  agent runs in the strict stack now, so stop `pg-backup` before `age-metric`.
++- Controller: repeat the drill at the W4 barrier with WS-03.10 (key ids; the drill never accepts a mismatch).
++- Owner of docs/runbooks/backup-restore.md: name `python -m scripts.test.restore_drill` where it says "the full drill of a release".
++- Owner of scripts/test/e2e_stack.ps1: its description lists the compose files without `docker-compose.backup.yml`.
++
++## Not verified
++
++- The S3 target: no bucket (D-25). The real Alpine build of `pg-backup`: this VM uses the stand-in base (WS-03.9).
++- All of `tests/e2e` in one session: not run after the drill are `test_w1_crisis_faults.py`, `test_w1_negative_phrases.py` and `test_crisis_alert_e2e.py`.
++- `test_w3_secrets_injection.py` on a live dev stack: only its list of services was compared with the real dev render.
++- The restore time with a real amount of data, and staging instead of production.
++
++The head tree id is in `snapshots/snapshots.log` (label `WS-05.17:head`).
 diff --git a/scripts/test/restore_drill.py b/scripts/test/restore_drill.py
 new file mode 100644
-index 0000000..017c378
+index 0000000..f9f9006
 --- /dev/null
 +++ b/scripts/test/restore_drill.py
-@@ -0,0 +1,364 @@
+@@ -0,0 +1,371 @@
 +"""The restore drill of a release: lose the database of a running stack, restore it, prove what came back (MVP-039, WS-05.17).
 +
 +    python -m scripts.test.restore_drill --project <p> --env-file <run dir>/e2e.env --compose-file <f>... --out <report.json>
@@ -79,8 +153,10 @@ index 0000000..017c378
 +    destroy   kill postgres and the agent without a warning (a clean stop would save the last WAL), stop the rest, and remove
 +              the volume
 +    restore   ``backup restore-latest``, which refuses a hole in the WAL
-+    start     postgres alone, and the rows are read before a service can change them; then everything, until /ready
-+    compare   the checks below; and a new base backup of the restored database, without which a second loss is not covered
++    start     postgres alone, and the rows are read before a service can change them; then everything in new containers,
++              until /ready
++    compare   the checks below. Among them: a new base backup of the restored database, without which a second loss is not
++              covered, and every service that ran before runs again, Alertmanager too
 +
 +The report: ``checks`` (name: bool; a check that was not reached is false), ``rpo_seconds`` (from the newest memory that came
 +back to the loss), ``rto_seconds`` (from the start of the restore to /ready on all services), ``backup_target`` and, for a local
@@ -120,6 +196,7 @@ index 0000000..017c378
 +    new_email,
 +    provision_clinician,
 +    read_env_file,
++    running_services,
 +    seed_user_everywhere,
 +    sign_in,
 +    wait_ready,
@@ -133,7 +210,7 @@ index 0000000..017c378
 +TABLES = {"users": ("id", "id"), "memory_records": ("id", "user_id"), "audit_events": ("chain_seq", "subject_user_id"),
 +          "crisis_alerts": ("alert_id", "user_id")}
 +CHECKS = (*(f"checksum_{table}" for table in TABLES), "post_backup_rows", "profile_decrypts", "audit_chain", "backed_up_again",
-+          "rpo_met", "rto_met")
++          "all_running", "rpo_met", "rto_met")
 +TARGET_NOTE = ("the drill used the local encrypted-volume target, because the deployer policy for the S3 target was not yet "
 +               "attached (D-25)")
 +
@@ -206,6 +283,7 @@ index 0000000..017c378
 +
 +    def run(self) -> None:
 +        self._stack = attach_stack(self.config)
++        ran = running_services(self._stack)
 +        with self._step("seed"):
 +            patient, name, before, tip = self._seed()
 +        with self._step("backup"):
@@ -232,6 +310,8 @@ index 0000000..017c378
 +            self.checks["profile_decrypts"] = asyncio.run(self._profile_name(patient)) == name
 +            self.checks["audit_chain"] = audit_verify(self._stack, expect_tip=tip)["ok"]
 +            self.checks["backed_up_again"] = self._wait(self._is_backed_up, NEW_BACKUP_WITHIN_S)
++            missing = sorted(ran - running_services(self._stack))       # last: one that stops again and again has stopped by now
++            self.facts["not_running"], self.checks["all_running"] = missing, not missing
 +
 +    def report(self) -> dict[str, Any]:
 +        return {**self.facts, "checks": self.checks}
@@ -342,7 +422,8 @@ index 0000000..017c378
 +    def _start(self, patient: TestUser, writer: TestUser) -> tuple[dict[str, dict[str, str]], set[str]]:
 +        self._stack.compose("up", "-d", "--wait", "postgres", timeout=READY_WITHIN_S)
 +        after, came_back = self._rows(patient), set(self._rows(writer)["memory_records"])
-+        self._stack.compose("up", "-d", "--no-build", timeout=READY_WITHIN_S)
++        # new containers, as the runbook says and as on a new host
++        self._stack.compose("up", "-d", "--no-build", "--force-recreate", timeout=READY_WITHIN_S)
 +        self._stack = attach_stack(self.config)
 +        for service in MVP_SERVICES:
 +            wait_ready(self._stack, service, READY_WITHIN_S)
@@ -695,10 +776,10 @@ index 0000000..f26dcde
 +        assert report["backup_target"] != "local" or "D-25" in report["target_note"]
 diff --git a/tests/scripts/test_mvp_039_restore_drill.py b/tests/scripts/test_mvp_039_restore_drill.py
 new file mode 100644
-index 0000000..e782aca
+index 0000000..b8c9e7c
 --- /dev/null
 +++ b/tests/scripts/test_mvp_039_restore_drill.py
-@@ -0,0 +1,341 @@
+@@ -0,0 +1,349 @@
 +"""The restore drill on a small world: it passes when everything comes back, and names what did not (MVP-039, WS-05.17).
 +
 +The world is a database with write-ahead log: a restore brings back what was written up to the last archived segment, and a
@@ -814,6 +895,10 @@ index 0000000..e782aca
 +        if self.defect == "unknown_error":
 +            raise RuntimeError(SECRET)
 +
++    def running_services(self, _stack):
++        lost = {"alertmanager"} if self.defect == "alerts_stay_off" and self.restored_at is not None else set()
++        return frozenset({*e2e.MVP_SERVICES, "postgres", "pg-backup", "alertmanager"} - lost)
++
 +    def docker(self, *args):
 +        if args[:2] == ("volume", "ls"):
 +            wanted = {f"label=com.docker.compose.project={PROJECT}", "label=com.docker.compose.volume=postgres_data"}
@@ -849,6 +934,8 @@ index 0000000..e782aca
 +                assert "--build" not in rest
 +                self.up = True
 +                self.done.append("up postgres" if rest[-1] == "postgres" else "up")
++                # as after the loss of a host: a container that is only started again can keep the state of the old one
++                assert rest[-1] == "postgres" or "--force-recreate" in rest
 +                self.pass_time(10)
 +            case _:
 +                raise AssertionError(args)
@@ -935,7 +1022,7 @@ index 0000000..e782aca
 +        for name, stand_in in {
 +                "attach_stack": attach, "make_user": world.make_user, "provision_clinician": world.provision_clinician,
 +                "seed_user_everywhere": world.seed, "sign_in": world.sign_in, "audit_verify": world.audit_verify,
-+                "wait_ready": world.wait_ready, "_docker": world.docker,
++                "wait_ready": world.wait_ready, "running_services": world.running_services, "_docker": world.docker,
 +                "time": SimpleNamespace(time=lambda: world.now, sleep=world.pass_time)}.items():
 +            monkeypatch.setattr(drill, name, stand_in)
 +        out = tmp_path / "deeper" / "drill.json"
@@ -952,7 +1039,8 @@ index 0000000..e782aca
 +    world, code, report, printed = run()
 +    assert code == 0 and report["failed_step"] is None
 +    assert set(report["checks"]) == {"checksum_users", "checksum_memory_records", "checksum_audit_events", "checksum_crisis_alerts",
-+                                     "post_backup_rows", "profile_decrypts", "audit_chain", "backed_up_again", "rpo_met", "rto_met"}
++                                     "post_backup_rows", "profile_decrypts", "audit_chain", "backed_up_again", "all_running", "rpo_met",
++                                     "rto_met"}
 +    assert all(value is True for value in report["checks"].values())
 +    # the last segment before the loss ended two minutes or more earlier: the loss is real, not a clean stop
 +    assert 120 <= report["rpo_seconds"] <= 330 and 30 < report["rto_seconds"] < 14400
@@ -981,6 +1069,7 @@ index 0000000..e782aca
 +    ("the_profile_does_not_decrypt", {"profile_decrypts"}),
 +    ("audit_tip_gone", {"audit_chain"}),
 +    ("no_backup_afterwards", {"backed_up_again"}),
++    ("alerts_stay_off", {"all_running"}),               # no service is unready without it, and nobody would be told
 +    ("slow_loss", {"rpo_met"}),
 +    ("slow_restore", {"rto_met"}),
 +    ("slow_start", {"rto_met"}),

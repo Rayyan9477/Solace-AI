@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-15.19-report.md b/docs/mvp/exec-state/reports/WS-15.19-report.md
 new file mode 100644
-index 0000000..90776fd
+index 0000000..a1ca4c3
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-15.19-report.md
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,170 @@
 +# WS-15.19: session records hold the replies, the agenda and the skills practiced (MVP-206)
 +
 +Built with WS-15.21 in one lane (report WS-15.21-report.md). Base tree b537299be1f00cd3468d5eb46186e73e7375b6ab.
@@ -85,6 +85,95 @@ index 0000000..90776fd
 +- A record whose key is lost gets only the higher risk; its encrypted focus text cannot be read or replaced.
 +- `summary.homework_assigned` still lists homework from before the risk, as history.
 +- The normal path keeps its last-writer-wins loss of messages, as before. No real Postgres or Redis run.
++
++## Fix round 2
++Base tree 82199e1d889368e61c32c407151f606fc648438a. Only this report changed.
++
++- **SPEC-2, agreed, still open: hand-off.** The fix is in `redis_session_repository.py`, which is not a declared file. No
++  setting or caller in the declared files can close it, so nothing was changed in the tree. The change was built and
++  proven on a copy (deleted); it is ready to apply below.
++
++### The change to apply (owner of `redis_session_repository.py`)
++1. `services/therapy_service/src/infrastructure/redis_session_repository.py:94-95`:
++   ```python
++    # The rules of the phases count up to 11 turns of the user (``SessionManager.validate_transition``), and every
++    # turn stores two messages: the turn and the reply.
++    max_messages: int = Field(default=50, ge=22)
++   ```
++2. `tests/test_mvp_320_session_blob_encrypted.py`, in the same change: the refused value `10` becomes `21` (line 255), and
++   the store with `max_messages=12` becomes `22` (line 273) with `len(messages) == 22` (line 282). Without this,
++   `test_mvp_320_the_blob_stops_growing_with_the_turns` fails, because 12 is then refused.
++3. New `tests/test_mvp_206_store_floor.py` (not in the tree, because it is red until step 1 lands):
++   ```python
++   """MVP-206: the smallest allowed limit of the session store changes no phase rule."""
++   from uuid import uuid4
++
++   import fakeredis.aioredis
++   import pytest
++   from pydantic import ValidationError
++
++   from services.therapy_service.src.domain.session_manager import SessionManager
++   from services.therapy_service.src.infrastructure.redis_session_repository import (
++       RedisSessionRepository, RedisSessionRepositorySettings)
++   from services.therapy_service.src.schemas import SessionPhase
++
++
++   def _smallest_limit() -> int:
++       for limit in range(1, 51):
++           try:
++               return RedisSessionRepositorySettings(max_messages=limit).max_messages
++           except ValidationError:
++               continue
++       raise AssertionError("no limit up to the default is allowed")
++
++
++   @pytest.mark.parametrize("turns, met", [(10, False), (11, True), (30, True)])
++   async def test_mvp_206_the_smallest_limit_of_the_store_keeps_the_phase_rules(turns, met) -> None:
++       store = RedisSessionRepository(RedisSessionRepositorySettings(max_messages=_smallest_limit()),
++                                      client=fakeredis.aioredis.FakeRedis(decode_responses=True))
++       manager = SessionManager()
++       _, session = manager.create_session(uuid4(), uuid4(), {})
++       session.current_phase = SessionPhase.CLOSING
++       for i in range(turns):
++           session.messages += [{"role": "user", "content": f"u{i}"}, {"role": "assistant", "content": f"a{i}"}]
++       await store.save_session_cas_merge(session)
++       stored = await store.get_session(session.session_id)
++       result = manager.validate_transition(stored, SessionPhase.POST_SESSION)
++       assert ("session_reviewed" in result["criteria_met"]) is met
++   ```
++
++### Evidence (on the copy)
++- RED, floor 11 (today): 2 failed, 1 passed (`assert ('session_reviewed' in []) is True` with 11 and 30 turns; the case
++  that passed is the guard with 10 turns). Floors 20 and 21 fail the same two cases, so 22 is the smallest correct one.
++- GREEN, floor 22: 3 passed; test_mvp_320 with step 2: 56 passed.
++- Therapy suite with steps 1 to 3: 2283 passed, 1 xfailed, 16 failed. The copy had no `tests/` and `docs/`, which those 16 read;
++  with them added, their seven files give 243 passed. The whole suite was not run a second time.
++- Regression in the tree: therapy 2296 passed, 1 xfailed; integration 435; contracts 137; alignment 17.
++
++### Until it lands
++The compose file and the environment contract set 50, so the fault needs an operator who sets 11 to 21. No automatic
++transition uses `session_reviewed`.
++
++## Fix round 3
++Base tree 0f4dee2d5c7e069572957b87cab6b5a21d2e734f. Only this report changed.
++
++- **SPEC-2, agreed, still open: hand-off.** The finding names the same undeclared file and asks for a hand-off to its owner; no
++  brief, readiness section or hand-off gives this lane `redis_session_repository.py`. So nothing in the tree changed, and
++  the floor is still 11 there. The change to apply is the one under "Fix round 2", unchanged (steps 1 to 3); with it, the
++  comment on line 254 of `test_mvp_320_session_blob_encrypted.py` should say "10 turns" and not "10 messages".
++- **To close it, the controller has to declare the file** (or apply the three steps). Another fix round with the same
++  declared files gives the same result.
++
++### Evidence
++On a complete copy of the worktree (without `.git`; deleted):
++- RED, floor 11: 2 failed, 1 passed (`assert ('session_reviewed' in []) is True` with 11 and 30 turns).
++- GREEN, floor 22: the new file and test_mvp_320, 59 passed.
++- Whole therapy suite with steps 1 to 3: 2299 passed, 1 xfailed. This closes the gap of round 2, where the copy lacked files.
++
++Regression in the tree (floor 11): therapy 2296 passed, 1 xfailed; integration 435; contracts 137; alignment 17.
++
++## Controller, after fix round 3
++SPEC-2 is closed: the controller declared `redis_session_repository.py` and applied steps 1 to 3 as written. RED 2 failed, 1 passed; GREEN with test_mvp_320: 59 passed.
 diff --git a/docs/mvp/exec-state/reports/WS-15.21-report.md b/docs/mvp/exec-state/reports/WS-15.21-report.md
 new file mode 100644
 index 0000000..4cfc2b6
@@ -499,6 +588,22 @@ index 6349340..e6e3196 100644
  
          avg_length = sum(len(m.get("content", "")) for m in session.messages if m.get("role") == "user")
          avg_length = avg_length / max(len([m for m in session.messages if m.get("role") == "user"]), 1)
+diff --git a/services/therapy_service/src/infrastructure/redis_session_repository.py b/services/therapy_service/src/infrastructure/redis_session_repository.py
+index edfe22a..3e5f541 100644
+--- a/services/therapy_service/src/infrastructure/redis_session_repository.py
++++ b/services/therapy_service/src/infrastructure/redis_session_repository.py
+@@ -91,8 +91,9 @@ class RedisSessionRepositorySettings(BaseSettings):
+     """Session store tuning. The connection comes from the runtime's ``REDIS_URL`` client."""
+     session_ttl: int = Field(default=86400)
+     key_prefix: str = Field(default="solace:therapy:")
+-    # The rules of the phases count up to 11 messages (``SessionManager.validate_transition``).
+-    max_messages: int = Field(default=50, ge=11)
++    # The rules of the phases count up to 11 turns of the user (``SessionManager.validate_transition``), and every
++    # turn stores two messages: the turn and the reply.
++    max_messages: int = Field(default=50, ge=22)
+     model_config = SettingsConfigDict(
+         env_prefix="THERAPY_SESSION_STORE_", env_file=".env", extra="ignore"
+     )
 diff --git a/services/therapy_service/src/schemas.py b/services/therapy_service/src/schemas.py
 index cff8aa5..fe952e6 100644
 --- a/services/therapy_service/src/schemas.py
@@ -966,16 +1071,77 @@ index 0000000..ea1a5de
 +    await orch.process_message(sid, uid, KILL_SELF, [])
 +    record = await uow.sessions.get(sid)
 +    assert record.current_risk == RiskLevel.CRITICAL and record.next_session_focus == ""
+diff --git a/services/therapy_service/tests/test_mvp_206_store_floor.py b/services/therapy_service/tests/test_mvp_206_store_floor.py
+new file mode 100644
+index 0000000..d293718
+--- /dev/null
++++ b/services/therapy_service/tests/test_mvp_206_store_floor.py
+@@ -0,0 +1,35 @@
++"""MVP-206: the smallest allowed limit of the session store changes no phase rule."""
++from uuid import uuid4
++
++import fakeredis.aioredis
++import pytest
++from pydantic import ValidationError
++
++from services.therapy_service.src.domain.session_manager import SessionManager
++from services.therapy_service.src.infrastructure.redis_session_repository import (
++    RedisSessionRepository, RedisSessionRepositorySettings)
++from services.therapy_service.src.schemas import SessionPhase
++
++
++def _smallest_limit() -> int:
++    for limit in range(1, 51):
++        try:
++            return RedisSessionRepositorySettings(max_messages=limit).max_messages
++        except ValidationError:
++            continue
++    raise AssertionError("no limit up to the default is allowed")
++
++
++@pytest.mark.parametrize("turns, met", [(10, False), (11, True), (30, True)])
++async def test_mvp_206_the_smallest_limit_of_the_store_keeps_the_phase_rules(turns, met) -> None:
++    store = RedisSessionRepository(RedisSessionRepositorySettings(max_messages=_smallest_limit()),
++                                   client=fakeredis.aioredis.FakeRedis(decode_responses=True))
++    manager = SessionManager()
++    _, session = manager.create_session(uuid4(), uuid4(), {})
++    session.current_phase = SessionPhase.CLOSING
++    for i in range(turns):
++        session.messages += [{"role": "user", "content": f"u{i}"}, {"role": "assistant", "content": f"a{i}"}]
++    await store.save_session_cas_merge(session)
++    stored = await store.get_session(session.session_id)
++    result = manager.validate_transition(stored, SessionPhase.POST_SESSION)
++    assert ("session_reviewed" in result["criteria_met"]) is met
 diff --git a/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py b/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py
-index d39ab81..f8c5d1f 100644
+index d39ab81..417244c 100644
 --- a/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py
 +++ b/services/therapy_service/tests/test_mvp_320_session_blob_encrypted.py
+@@ -251,8 +251,8 @@ def test_mvp_320_the_limit_comes_from_the_environment_and_never_changes_a_phase_
+     assert RedisSessionRepositorySettings().max_messages == 50
+     monkeypatch.setenv("THERAPY_SESSION_STORE_MAX_MESSAGES", "30")
+     assert RedisSessionRepositorySettings().max_messages == 30
+-    with pytest.raises(ValidationError):  # a rule of the closing phase asks for more than 10 messages
+-        RedisSessionRepositorySettings(max_messages=10)
++    with pytest.raises(ValidationError):  # a rule of the closing phase asks for more than 10 turns, two messages each
++        RedisSessionRepositorySettings(max_messages=21)
+ 
+ 
+ async def test_mvp_320_a_write_that_fails_takes_no_message_from_the_copy_in_memory(phi_codec) -> None:
+@@ -270,7 +270,7 @@ async def test_mvp_320_a_write_that_fails_takes_no_message_from_the_copy_in_memo
+ async def test_mvp_320_the_blob_stops_growing_with_the_turns(phi_codec) -> None:
+     client = _redis()
+     orch = _orch(create_unit_of_work("memory"), None, llm_client=AnsweringLLM(), session_store=RedisSessionRepository(
+-        RedisSessionRepositorySettings(max_messages=12), client=client, codec=phi_codec))
++        RedisSessionRepositorySettings(max_messages=22), client=client, codec=phi_codec))
+     uid = uuid4()
+     sid = (await orch.start_session(uid, uuid4(), {})).session_id
+     sizes = []
 @@ -279,7 +279,7 @@ async def test_mvp_320_the_blob_stops_growing_with_the_turns(phi_codec) -> None:
          sizes.append(len(await client.get(_key(sid))))
      assert max(sizes[15:]) < 1.2 * sizes[14]
      messages = orch._session_manager.get_session(sid).messages
 -    assert len(messages) == 12 and messages[-1]["content"] == f"{NORMAL} 29"
-+    assert len(messages) == 12 and messages[-2]["content"] == f"{NORMAL} 29"
++    assert len(messages) == 22 and messages[-2]["content"] == f"{NORMAL} 29"
  
  
  # ---- The service on an encrypted store ----

@@ -1,5 +1,5 @@
 diff --git a/docker-compose.observability.yml b/docker-compose.observability.yml
-index 7cc3780..dadf788 100644
+index 7cc3780..c4a0c68 100644
 --- a/docker-compose.observability.yml
 +++ b/docker-compose.observability.yml
 @@ -1,17 +1,38 @@
@@ -60,7 +60,7 @@ index 7cc3780..dadf788 100644
      volumes:
        # Docker mounts "/" as rslave by itself, so a volume that is mounted later shows up too. Do not write rslave here:
        # Docker then refuses to start on a host whose root mount is private, instead of falling back.
-@@ -82,7 +108,98 @@ services:
+@@ -82,7 +108,100 @@ services:
          max-size: "10m"
          max-file: "3"
  
@@ -125,6 +125,8 @@ index 7cc3780..dadf788 100644
 +      CURL_TIMEOUT: "120"
 +      # a unix socket, so it needs no network at all
 +      DOCKER_SOCK: /sock/proxy.sock
++    # the stop signals that it has seen
++    tmpfs: ["/run/autoheal:size=1m"]
 +    network_mode: none
 +    volumes:
 +      - docker_proxy_sock:/sock:ro
@@ -220,10 +222,10 @@ index 0000000..37c256d
 +    read_only: false
 diff --git a/docs/mvp/exec-state/reports/WS-04.13-report.md b/docs/mvp/exec-state/reports/WS-04.13-report.md
 new file mode 100644
-index 0000000..87bc03c
+index 0000000..8fa8473
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-04.13-report.md
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,148 @@
 +# WS-04.13: autoheal behind a restricted socket proxy, and ContainerUnhealthy (MVP-119)
 +
 +Base tree `b537299be1f00cd3468d5eb46186e73e7375b6ab`. Head: checkpoint "WS-04.13:head". No git writes.
@@ -336,13 +338,21 @@ index 0000000..87bc03c
 +    settings, runbook, events    3 failed
 +    restart policy of the proxy  red on a copy without the line (the line was there)
 +
-+GREEN: @@GREEN@@
++GREEN: `test_mvp_119_autoheal.py`, Docker on, 24 passed (in the run of `tests/bootstrap` below).
 +
-+Mutations on a copy: @@MUT@@
++Mutations on a copy: 11 of 12 found (restart policy, state check, remembered signals, fresh look at the events, HUP counted as a stop, one after another,
++no wait at the end, no project, HTTP/2 allowed, length as a number, events at the tcp door). The one that survives, the main loop ignoring an error of the
++events, changes nothing: `heal` asks again and leaves the container alone.
 +
 +Regression:
 +
-+@@REG@@
++    tests/bootstrap, Docker on                 759 passed
++    test_mvp_038_lint_gate, test_import_roots  18 passed
++    test_mvp_354_confinement.py, Docker on     17 passed
++    tests/deploy, Docker cases skipped         811 passed, 69 skipped
++    tests/solace_testing                       1172 passed
++    tests/scripts                              294 passed, 27 skipped
++    test_mvp_119_autoheal_restart.py           collected only
 +
 +### Rulings (proposed)
 +
@@ -426,10 +436,10 @@ index b46c40f..20907bc 100644
  **Meaning.** Within about the last hour, the service in the mail could not reach Redis to count requests. It may work again by now. While Redis is away, login and the other auth routes answer 503, and all other routes, chat included, run without a limit (D-26). Metric: `solace_rate_limit_backend_errors_total`.
 diff --git a/infrastructure/autoheal/autoheal.sh b/infrastructure/autoheal/autoheal.sh
 new file mode 100644
-index 0000000..cbd3e9d
+index 0000000..c4cd0fd
 --- /dev/null
 +++ b/infrastructure/autoheal/autoheal.sh
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,107 @@
 +#!/bin/sh
 +# Restarts the containers of its own compose project that have the label <AUTOHEAL_CONTAINER_LABEL>=true and that Docker
 +# calls unhealthy (MVP-119, WS-04.13; docker-compose.observability.yml, service autoheal, which sets every variable).
@@ -438,9 +448,10 @@ index 0000000..cbd3e9d
 +# list that can be minutes old, waits for each restart before the next one, and starts again what somebody stops:
 +#   - Docker is asked again right before each restart, so a container that has recovered or was stopped is left alone.
 +#   - A container that somebody is stopping still counts as running and unhealthy until its grace is over. Only the events
-+#     tell: the signal of the stop is one. Docker keeps the last 256 events of the whole host, about a minute of health
-+#     checks, so every round reads them and `signals` remembers them for longer than a stop takes.
-+#   - The restarts run side by side. The signal of our own restart is in the events too, so there is never a second one.
++#     tell: the signal of the stop is one. Docker keeps just the last 256 events of the whole host, which can be seconds on
++#     a busy one. So `follow` gets each signal at the moment it is sent, and `signals` remembers it for longer than a stop
++#     takes. Each round also asks for the last ones, for the time in which nobody followed (the proxy was restarted).
++#   - The restarts run side by side. `heal` writes its own ones down too, so none is asked for twice.
 +#   - Docker does not take back a restart that has begun. So when this script is stopped it ends only after the last one:
 +#     after `docker compose stop autoheal` nothing comes back.
 +# It fails closed: without an answer from Docker it restarts nothing, says so in the log and asks again.
@@ -452,15 +463,17 @@ index 0000000..cbd3e9d
 +HOLD=$((AUTOHEAL_DEFAULT_STOP_TIMEOUT + 30))
 +OURS="\"label\":[\"${AUTOHEAL_CONTAINER_LABEL}=true\",\"com.docker.compose.project=${AUTOHEAL_PROJECT}\"]"
 +signals=""      # lines "<time> <container id>"
++FOLLOWED=/run/autoheal/signals      # the same lines, from `follow`, which is a process of its own
 +stopping=""
 +nap=""
++follower=""
 +
 +say() { echo "$(date '+%d-%m-%Y %H:%M:%S') $*"; }
 +
 +# ask <path> [curl options]: a GET
 +ask() {
 +  path="$1"; shift
-+  curl -fsS -G --max-time 10 --unix-socket "$DOCKER_SOCK" "$@" "http://localhost$path"
++  curl -fsS -N -G --max-time 10 --unix-socket "$DOCKER_SOCK" "$@" "http://localhost$path"
 +}
 +
 +unhealthy() {
@@ -468,21 +481,40 @@ index 0000000..cbd3e9d
 +}
 +
 +# The signals that end a process (INT, QUIT, KILL, TERM), sent by `docker stop`, `kill` or `restart`. Not HUP or STOP.
-+recent_signals() {
-+  now=$(jq -n now)
-+  ask /events --data-urlencode "since=$((${now%.*} - HOLD))" --data-urlencode "until=$now" \
++# events [curl options]: those since HOLD, and then each new one as it comes, until `until` or --max-time
++events() {
++  ask /events --data-urlencode "since=$(($(date +%s) - HOLD))" "$@" \
 +      --data-urlencode "filters={\"type\":[\"container\"],\"event\":[\"kill\"],$OURS}" |
-+    jq -r 'select(.Actor.Attributes.signal | IN("2", "3", "9", "15")) | "\(.time) \(.Actor.ID)"'
++    jq --unbuffered -r 'select(.Actor.Attributes.signal | IN("2", "3", "9", "15")) | "\(.time) \(.Actor.ID)"'
++}
++
++recent_signals() { events --data-urlencode "until=$(jq -n now)"; }
++
++# It starts again every 10 minutes, so that the file stays small. The main loop reports a Docker that does not answer.
++follow() {
++  while :; do
++    recent <"$FOLLOWED" >"$FOLLOWED.new" && mv "$FOLLOWED.new" "$FOLLOWED"
++    events --max-time 600 >>"$FOLLOWED" 2>/dev/null
++    sleep 1
++  done
++}
++
++recent() { awk -v from="$(($(date +%s) - HOLD))" '$1 >= from'; }
++
++# remember <lines>: adds them and what `follow` has seen to `signals`, and drops the old ones
++remember() {
++  lines=$(printf '%s\n%s\n' "$signals" "$1" | cat - "$FOLLOWED" | recent | sort -u) && signals="$lines"
 +}
 +
 +heal() {
 +  id="$1"; who="Container $2 ($(echo "$id" | cut -c 1-12))"
-+  fresh=$(recent_signals) && state=$(ask "/containers/$id/json" | jq -r '"\(.State.Status) and \(.State.Health.Status)"') ||
++  fresh=$(recent_signals) && state=$(ask "/containers/$id/json" | jq -r '"\(.State.Status) and \(.State.Health.Status)"') && remember "$fresh" ||
 +    { say "$who: Docker did not answer - leaving it alone"; return; }
-+  case "$signals $fresh" in *"$id"*) say "$who is being stopped or restarted already - leaving it alone"; return;; esac
++  case "$signals" in *"$id"*) say "$who is being stopped or restarted already - leaving it alone"; return;; esac
 +  [ "$state" = "running and unhealthy" ] || { say "$who is $state now - leaving it alone"; return; }
 +  [ -z "$stopping" ] || return
 +  say "$who found to be unhealthy - Restarting container now with ${AUTOHEAL_DEFAULT_STOP_TIMEOUT}s timeout"
++  remember "$(date +%s) $id" || return
 +  curl -fsS -X POST --max-time "$CURL_TIMEOUT" --unix-socket "$DOCKER_SOCK" \
 +      "http://localhost/containers/$id/restart?t=$AUTOHEAL_DEFAULT_STOP_TIMEOUT" || say "$who: the restart failed" &
 +}
@@ -491,9 +523,11 @@ index 0000000..cbd3e9d
 +trap 'stopping=1; [ -z "$nap" ] || kill "$nap" 2>/dev/null' TERM INT
 +
 +begin=$(($(date +%s) + AUTOHEAL_START_PERIOD))
++: >"$FOLLOWED" || exit 1
 +while [ -z "$stopping" ]; do
++  [ -n "$follower" ] && kill -0 "$follower" 2>/dev/null || { follow & follower=$!; }
 +  if new=$(recent_signals) && list=$(unhealthy); then
-+    signals=$(printf '%s\n%s\n' "$signals" "$new" | awk -v from="$(($(date +%s) - HOLD))" '$1 >= from' | sort -u)
++    remember "$new"
 +    if [ "$(date +%s)" -ge "$begin" ]; then
 +      # not a pipe: the restarts must be jobs of this shell, or it could not wait for them
 +      while read -r id name; do
@@ -511,6 +545,7 @@ index 0000000..cbd3e9d
 +done
 +
 +say "Stopping, after the restarts that have begun"
++kill "$follower" 2>/dev/null
 +wait
 diff --git a/infrastructure/docker-socket-proxy/haproxy.cfg b/infrastructure/docker-socket-proxy/haproxy.cfg
 new file mode 100644
@@ -676,10 +711,10 @@ index 8a5a81b..b60e332 100644
      interval: 15s
 diff --git a/tests/bootstrap/test_mvp_119_autoheal.py b/tests/bootstrap/test_mvp_119_autoheal.py
 new file mode 100644
-index 0000000..84e2128
+index 0000000..a95af58
 --- /dev/null
 +++ b/tests/bootstrap/test_mvp_119_autoheal.py
-@@ -0,0 +1,482 @@
+@@ -0,0 +1,534 @@
 +# tests/bootstrap/test_mvp_119_autoheal.py
 +"""MVP-119: a hung container is restarted and alerted; only a proxy that allows nothing but a restart sees the socket.
 +
@@ -687,7 +722,8 @@ index 0000000..84e2128
 +stack is in tests/e2e/test_mvp_119_autoheal_restart.py. Here: the settings, every request the proxy may let through (against
 +a stand-in for Docker, so that a hole can harm nothing), what autoheal does with each answer of Docker, and real restarts
 +through the real Docker. Every autoheal that this file starts watches a label of its own: other stacks run on the same host."""
-+import json, re, secrets, shlex, subprocess, time
++import http.client, json, re, secrets, shlex, socket, subprocess, time
++from collections import Counter
 +from pathlib import Path
 +import pytest, yaml
 +
@@ -722,6 +758,7 @@ index 0000000..84e2128
 +    assert svc["entrypoint"] == ["/bin/sh", "/autoheal.sh"] and "command" not in svc and LOOP.is_file()
 +    # only its own compose project: other stacks run on the same host
 +    assert env["AUTOHEAL_PROJECT"].startswith("${COMPOSE_PROJECT_NAME:?")
++    assert svc["tmpfs"] == ["/run/autoheal:size=1m"]     # its only place to write: without it the loop does not start
 +    assert svc["depends_on"] == {PROXY: {"condition": "service_healthy"}}
 +
 +def test_a_restart_leaves_a_service_its_whole_grace_period():
@@ -733,6 +770,8 @@ index 0000000..84e2128
 +    assert len(grace) == 9
 +    assert int(env["AUTOHEAL_DEFAULT_STOP_TIMEOUT"]) >= max(grace)
 +    assert int(env["CURL_TIMEOUT"]) >= int(env["AUTOHEAL_DEFAULT_STOP_TIMEOUT"]) + 30
++    # a signal counts for 90 s, and autoheal follows the events for as long before its first restart
++    assert int(env["AUTOHEAL_START_PERIOD"]) >= int(env["AUTOHEAL_DEFAULT_STOP_TIMEOUT"]) + 30
 +    # `docker compose stop autoheal` waits for the restarts that Docker has already begun
 +    assert int(_service(AUTOHEAL)["stop_grace_period"].removesuffix("s")) > int(env["CURL_TIMEOUT"])
 +
@@ -951,53 +990,77 @@ index 0000000..84e2128
 +        "stopped": ("exited", "unhealthy"), "paused": ("paused", "unhealthy"), "terminated": ("running", "unhealthy"), "killed": ("running", "unhealthy")}
 +SIGNALS = {"reloaded": 1, "terminated": 15, "killed": 9}
 +
++# What Docker answers when it is asked for the events of the last seconds (polls), and what it sends to one who follows them.
++EVENTS = {
++    "first": "only the first poll has the signals: Docker keeps 256 events and then forgets",
++    "later": "only a later poll has them: a stop can begin after the list was read",
++    "followed": "no poll has them: 256 other events came in between",
++    "never": "nobody ever sees them",
++    "aged": "every poll has them, one sent 75 s ago (a stop with 60 s of grace still waits), one 100 s ago (it is over)",
++    "error": "Docker does not answer",
++}
++LEFT_ALONE = {"first": {"terminated", "killed"}, "later": {"terminated", "killed"}, "followed": {"terminated", "killed"},
++              "never": set(), "aged": {"terminated"}}
++
 +def _answers(events):
 +    ids = {name: f"{i:x}" * 64 for i, name in enumerate(SAYS, start=1)}
-+    def answer(body, condition, status=200):
-+        return f"    http-request return status {status} content-type application/json string '{body}' if {{ {condition} }}\n"
++    def answer(body, condition, status=200, kind="string"):
++        return f"    http-request return status {status} content-type application/json {kind} '{body}' if {{ {condition} }}\n"
 +    listed = json.dumps([{"Id": i, "Names": [f"/x-{name}-1"], "State": "running", "Labels": {}} for name, i in ids.items()])
-+    signals = " ".join(json.dumps({"Type": "container", "Action": "kill", "time": int(time.time()) + 60,
-+                                  "Actor": {"ID": ids[name], "Attributes": {"signal": str(signal)}}}) for name, signal in SIGNALS.items())
++    def signals(**ago):
++        return " ".join(json.dumps({"Type": "container", "Action": "kill", "time": "AGO", "Actor": {"ID": ids[name], "Attributes": {
++            "signal": str(signal)}}}).replace('"AGO"', f"%[date(-{ago.get(name, 0)})]") for name, signal in SIGNALS.items())
 +    rules = answer(listed, "path /containers/json")
++    # /events/followed: the request without an end (see set-path below)
 +    if events == "error":
-+        rules += answer("{}", "path /events", 500)
-+    else:       # Docker forgets old events, and a stop can begin after the list was read
-+        rules += answer(signals, f"path /events }} {{ sc0_http_req_cnt {'eq' if events == 'first' else 'gt'} 1") + answer("{}", "path /events")
++        rules += answer("{}", "path_beg /events", 500)
++    elif events == "aged":
++        rules += answer(signals(terminated=75, killed=100), "path /events", kind="lf-string")
++    elif events == "followed":
++        rules += answer(signals(), "path /events/followed", kind="lf-string")
++    elif events != "never":
++        rules += answer(signals(), f"path /events }} {{ sc0_http_req_cnt {'eq' if events == 'first' else 'gt'} 1", kind="lf-string")
++    rules += answer("{}", "path_beg /events")
 +    for name, (status, health) in SAYS.items():
 +        rules += answer(json.dumps({"Id": ids[name], "State": {"Status": status, "Health": {"Status": health}}}), f"path /containers/{ids[name]}/json")
 +    return ids, ("global\n    log stdout format raw daemon\n    tune.bufsize 65536\ndefaults\n    mode http\n    log global\n    timeout client 10s\n"
 +                 '    timeout connect 10s\n    timeout server 10s\nfrontend docker\n    log-format "%HM %HU"\n    bind /sock/proxy.sock mode 660\n'
-+                 "    bind :2375\n    stick-table type string len 80 size 100 expire 1h store http_req_cnt\n    http-request track-sc0 path\n"
++                 "    bind :2375\n    stick-table type string len 80 size 100 expire 1h store http_req_cnt\n"
++                 "    http-request set-path /events/followed if { path /events } !{ url_param(until) -m found }\n    http-request track-sc0 path\n"
 +                 f"{rules}    http-request return status 204 if METH_POST\n    http-request return status 200\n")
 +
 +@pytest.mark.integration
 +@pytest.mark.realinfra
-+@pytest.mark.parametrize("events", ["first", "later", "error"])
++@pytest.mark.parametrize("events", list(EVENTS))
 +def test_autoheal_asks_docker_again_before_each_restart(tmp_path, events):
 +    ids, cfg = _answers(events)
 +    (tmp_path / "fake.cfg").write_text(cfg, encoding="utf-8")
 +    (tmp_path / "fake.cfg").chmod(0o644)
 +    project = _project(tmp_path, {"services": {
 +        PROXY: {"entrypoint": ["haproxy", "-db", "-f", "/fake.cfg"], "volumes": [f"{tmp_path / 'fake.cfg'}:/fake.cfg:ro"]},
-+        AUTOHEAL: {"environment": {"AUTOHEAL_START_PERIOD": "0", "AUTOHEAL_INTERVAL": "1"}}}}, "ws0413-says")
++        # followed: some time to follow before the first restart, as in the compose file
++        AUTOHEAL: {"environment": {"AUTOHEAL_START_PERIOD": "8" if events == "followed" else "0", "AUTOHEAL_INTERVAL": "1"}}}}, "ws0413-says")
 +    def restarted():
 +        asked = re.findall(r"POST /containers/(\w+)/restart\?t=60", project._call(["logs", "--no-color", PROXY]).stdout)
-+        return {name for name, i in ids.items() if i in asked}
++        return Counter(name for name, i in ids.items() for a in asked if a == i)
 +    def log():
 +        proc = project._call(["logs", "--no-color", AUTOHEAL])
 +        return proc.stdout + proc.stderr
 +    try:
 +        project.up([AUTOHEAL])
 +        if events != "error":
-+            _wait("autoheal did not restart the hung containers", lambda: {"hung", "reloaded"} <= restarted())
-+            time.sleep(4)
-+            assert restarted() == {"hung", "reloaded"}
++            hung = {"hung", "reloaded", "terminated", "killed"} - LEFT_ALONE[events]
++            _wait("autoheal did not restart the hung containers", lambda: hung <= set(restarted()))
++            time.sleep(6)
++            # once each, although they stay unhealthy on the list and no event tells of our own restart
++            assert restarted() == dict.fromkeys(hung, 1)
 +            assert f"/x-hung-1 ({ids['hung'][:12]}) found to be unhealthy - Restarting container now with 60s timeout" in log()
-+            assert f"/x-terminated-1 ({ids['terminated'][:12]}) is being stopped" in log()
++            for name in LEFT_ALONE[events]:
++                assert f"/x-{name}-1 ({ids[name][:12]}) is being stopped" in log()
 +        else:       # it cannot see who is being stopped, so it touches nothing, and says so
 +            _wait("autoheal did not report Docker's error", lambda: "Docker did not answer" in log())
 +            time.sleep(4)
-+            assert restarted() == set()
++            assert not restarted()
 +    finally:
 +        project.down()
 +
@@ -1014,11 +1077,11 @@ index 0000000..84e2128
 +        time.sleep(1)
 +
 +@pytest.fixture
-+def healer(tmp_path):
++def healer(tmp_path, request):
 +    """The real proxy and autoheal of the compose files on the real Docker; autoheal watches only this test's own label and project."""
 +    label = f"solace.test.{secrets.token_hex(6)}"
 +    project = _project(tmp_path, {"services": {AUTOHEAL: {"environment": {
-+        "AUTOHEAL_CONTAINER_LABEL": label, "AUTOHEAL_START_PERIOD": "1", "AUTOHEAL_INTERVAL": "2"}}}}, "ws0413-heal")
++        "AUTOHEAL_CONTAINER_LABEL": label, "AUTOHEAL_START_PERIOD": "1", "AUTOHEAL_INTERVAL": getattr(request, "param", "2")}}}}, "ws0413-heal")
 +    env = _rendered(project)[AUTOHEAL]["environment"]
 +    assert env["AUTOHEAL_CONTAINER_LABEL"] == label     # or it would restart containers of the other stacks here
 +    assert env["AUTOHEAL_PROJECT"] == project.name
@@ -1062,17 +1125,39 @@ index 0000000..84e2128
 +    log = project._call(["logs", "--no-color", AUTOHEAL]).stdout
 +    assert sick in log and stranger not in log and stopped not in log and neighbour not in log
 +
++def _forget_the_events(container):
++    """300 events that change nothing (an exec that is never started), so that Docker forgets the older ones."""
++    docker = http.client.HTTPConnection("localhost", timeout=60)
++    docker.sock = socket.socket(socket.AF_UNIX)
++    docker.sock.connect("/var/run/docker.sock")
++    try:
++        for _ in range(300):
++            docker.request("POST", f"/containers/{container}/exec", json.dumps({"Cmd": ["true"]}), {"Content-Type": "application/json"})
++            answer = docker.getresponse()
++            assert answer.status == 201, answer.read()
++            answer.read()
++    finally:
++        docker.close()
++
 +HANGS = ":"         # a hung process does nothing with TERM and is killed at the end of its grace
 +
 +@pytest.mark.integration
 +@pytest.mark.realinfra
-+def test_a_hung_container_that_somebody_stops_stays_stopped(healer):
++@pytest.mark.parametrize("healer,busy", [("2", False), ("10", True)], indirect=["healer"], ids=["quiet_host", "busy_host"])
++def test_a_hung_container_that_somebody_stops_stays_stopped(healer, busy):
 +    project, label, patient = healer
++    noisy = patient("noisy", "solace.other=true") if busy else None
 +    project.up([AUTOHEAL])
 +    hung = patient("hung", f"{label}=true", on_term=HANGS, retries=5)
 +    before = _state(hung)["StartedAt"]
 +    # unhealthy after 5 s and running for 15 more: autoheal looks at it several times while the stop waits
 +    stop = subprocess.Popen(["docker", "stop", "-t", "20", hung], stdout=subprocess.DEVNULL)
++    if busy:    # the signal of the stop is gone before autoheal looks again
++        def signals():
++            return _docker("events", "--since", "60s", "--until", "0s", "--filter", "event=kill", "--filter", f"container={hung}")
++        _wait("the stop sent no signal", signals, 10)
++        _forget_the_events(noisy)
++        assert signals() == ""
 +    _wait("the container never became unhealthy during its stop", lambda: _state(hung)["Health"]["Status"] == "unhealthy", 15)
 +    assert _state(hung)["Running"]
 +    assert stop.wait(timeout=90) == 0
@@ -1101,6 +1186,8 @@ index 0000000..84e2128
 +    # Docker does not take back a restart that has begun, so this must not return before it is over
 +    project._check("stop", project._call(["stop", AUTOHEAL]))
 +    assert time.monotonic() - begun > 40 and _state(hung)["StartedAt"] != before
++    ended = _state(project._call(["ps", "-aq", AUTOHEAL]).stdout.strip())
++    assert (ended["Status"], ended["ExitCode"]) == ("exited", 0)      # by itself, not killed at the end of its grace
 +    _docker("stop", "-t", "1", hung)
 +    time.sleep(3)
 +    assert _state(hung)["Status"] == "exited"

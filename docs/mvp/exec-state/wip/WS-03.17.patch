@@ -1,0 +1,420 @@
+diff --git a/deploy/backup/Dockerfile b/deploy/backup/Dockerfile
+index 3dfd100..b5b5ca2 100644
+--- a/deploy/backup/Dockerfile
++++ b/deploy/backup/Dockerfile
+@@ -5,7 +5,9 @@
+ #
+ # The base is the image of the postgres service, so that pg_basebackup and the server that replays the WAL are the same
+ # version. It holds no key and no address: docker-compose.backup.yml gives it both. Runbook: docs/runbooks/backup-restore.md.
+-FROM postgres:16-alpine
++# Pinned by digest: the value of POSTGRES_IMAGE in scripts/db/images.py, which docker-compose.yml also runs.
++ARG POSTGRES_IMAGE=postgres:16-alpine@sha256:16bc17c64a573ef34162af9298258d1aec548232985b33ed7b1eac33ba35c229
++FROM ${POSTGRES_IMAGE}
+ # a local test base may already hold both
+ RUN command -v gpg && command -v aws || apk add --no-cache gnupg aws-cli
+ COPY deploy/backup/solace-backup.sh /usr/local/bin/solace-backup
+diff --git a/docker-compose.observability.yml b/docker-compose.observability.yml
+index 7cc3780..067b2d0 100644
+--- a/docker-compose.observability.yml
++++ b/docker-compose.observability.yml
+@@ -12,7 +12,7 @@
+ # Runbook: docs/runbooks/alerting.md.
+ services:
+   alertmanager:
+-    image: prom/alertmanager:v0.27.0
++    image: prom/alertmanager:v0.27.0@sha256:e13b6ed5cb929eeaee733479dce55e10eb3bc2e9c4586c705a4e8da41e5eacf5
+     # renders the config from the environment, refuses an unusable one (exit 64), then execs alertmanager
+     entrypoint: ["/bin/sh", "/etc/alertmanager-src/render-config.sh"]
+     environment:
+@@ -48,7 +48,7 @@ services:
+         max-file: "3"
+ 
+   node-exporter:
+-    image: prom/node-exporter:v1.8.2
++    image: prom/node-exporter:v1.8.2@sha256:4032c6d5bfd752342c3e631c2f1de93ba6b86c41db6b167b9a35372c139e7706
+     # The proc and sys of the host, or it would list the mounts of its own container.
+     command:
+       - --path.rootfs=/host
+diff --git a/docker-compose.yml b/docker-compose.yml
+index 444cf84..00d6ad9 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -195,7 +195,7 @@ services:
+   postgres:
+     <<: *hardening
+     cap_add: *root-capabilities
+-    image: postgres:16-alpine
++    image: postgres:16-alpine@sha256:16bc17c64a573ef34162af9298258d1aec548232985b33ed7b1eac33ba35c229
+     # The wrapper hands init-db its two passwords, read as root (init-db runs as the postgres user, which
+     # cannot read a 0640 file). TLS stays off here: no server.crt is mounted.
+     entrypoint: ["sh", "/usr/local/bin/solace-pg-entrypoint.sh"]
+@@ -274,7 +274,7 @@ services:
+     # /tmp/redis.conf holds the password. On the container's own disk it would also outlive a restart, and with the kernel
+     # setting fs.protected_regular (systemd's default) root cannot write the redis user's file in /tmp again.
+     tmpfs: ["/tmp"]
+-    image: redis:7-alpine
++    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+     environment:
+       REDIS_PASSWORD_FILE: *redis-password-file
+     configs: [*s-redis]
+@@ -304,7 +304,7 @@ services:
+ 
+   zookeeper:
+     <<: *hardening
+-    image: confluentinc/cp-zookeeper:7.5.0
++    image: confluentinc/cp-zookeeper:7.5.0@sha256:02f6c042bb9a7844382fc4cedc513a44585d8a5acae873fb9e510e3ca9dcabc6
+     environment:
+       ZOOKEEPER_CLIENT_PORT: 2181
+       ZOOKEEPER_TICK_TIME: 2000
+@@ -326,7 +326,7 @@ services:
+ 
+   kafka:
+     <<: *hardening
+-    image: confluentinc/cp-kafka:7.5.0
++    image: confluentinc/cp-kafka:7.5.0@sha256:fbbb6fa11b258a88b83f54d4f0bddfcffbf2279f99d66a843486e3da7bdfbf41
+     depends_on:
+       zookeeper:
+         condition: service_healthy
+@@ -368,11 +368,11 @@ services:
+   weaviate:
+     <<: *hardening
+     cap_add: [DAC_OVERRIDE]   # it runs as root and reads WEAVIATE_API_KEY, in strict a 0400 file of memory-service's uid
+-    # REV-11: 1.22.4 predates the gRPC API that weaviate-client 4.10 requires. Bumped to
+-    # a 1.26.x server (gRPC on :50051) and the gRPC port is now exposed.
++    # REV-11: the client needs the gRPC API (:50051, exposed below), and the locked weaviate-client 4.19.2 needs a server
++    # of 1.27.0 or newer.
+     # D-04: opt-in (docker compose --profile vector ...). Weaviate writes are off by default
+     # (WEAVIATE_ENABLED=false) and retrieval stays keyword/BM25, so nothing on the chat path waits for it.
+-    image: semitechnologies/weaviate:1.26.1
++    image: semitechnologies/weaviate:1.27.27@sha256:a790724759d7f52bc4c390a952035e657b318ecafcb0ad68b9187006799d8a25
+     profiles: ["vector"]
+     environment:
+       QUERY_DEFAULTS_LIMIT: 25
+@@ -413,7 +413,7 @@ services:
+ 
+   jaeger:
+     <<: *hardening
+-    image: jaegertracing/all-in-one:1.51
++    image: jaegertracing/all-in-one:1.51@sha256:cb0749c3f455fc19f490ada07b5de5c3611dca62280d86f321cdc4eb09b0ed57
+     environment:
+       COLLECTOR_OTLP_ENABLED: "true"
+     ports:
+@@ -427,7 +427,7 @@ services:
+ 
+   prometheus:
+     <<: *hardening
+-    image: prom/prometheus:v2.47.0
++    image: prom/prometheus:v2.47.0@sha256:c5dd3503828713c4949ae1bccd1d8d69f382c33d441954674a6b78ebe69c3331
+     command:
+       - '--config.file=/etc/prometheus/prometheus.yml'
+       - '--storage.tsdb.path=/prometheus'
+@@ -448,7 +448,7 @@ services:
+ 
+   grafana:
+     <<: *hardening
+-    image: grafana/grafana:10.1.0
++    image: grafana/grafana:10.1.0@sha256:047c1c5aa6fef257b6c2516f95c8fcd9f28707c201c6413dd78328b6cbedff6f
+     environment:
+       # MVP-040: no committed admin password; the strict overlay refuses an empty one. __FILE is Grafana's own.
+       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+@@ -925,7 +925,7 @@ services:
+     <<: *hardening
+     cap_add: [NET_BIND_SERVICE]   # 80 and 443; no NET_RAW
+     tmpfs: ["/tmp"]
+-    image: caddy:2.8-alpine
++    image: caddy:2.8-alpine@sha256:af32e97399febea808609119bb21544d0265c58a02836576e32a2d082c262c17
+     environment:
+       DOMAIN: ${DOMAIN:-localhost}
+       CADDY_ADMIN_EMAIL: ${CADDY_ADMIN_EMAIL:-dev-ops@example.invalid}
+@@ -962,7 +962,7 @@ services:
+   # production (REV-11). Start locally with: docker compose --profile dev up -d
+   mailhog:
+     <<: *hardening
+-    image: mailhog/mailhog:v1.0.1
++    image: mailhog/mailhog:v1.0.1@sha256:8d76a3d4ffa32a3661311944007a415332c4bb855657f4f6c57996405c009bea
+     profiles: ["dev"]
+     ports:
+       - "127.0.0.1:1025:1025"   # SMTP
+@@ -974,7 +974,7 @@ services:
+   # Kafka UI for development (dev profile only)
+   kafka-ui:
+     <<: *hardening
+-    image: provectuslabs/kafka-ui:v0.7.2   # pinned, never :latest (MVP-045)
++    image: provectuslabs/kafka-ui:v0.7.2@sha256:8f2ff02d64b0a7a2b71b6b3b3148b85f66d00ec20ad40c30bdcd415d46d31818   # pinned, never :latest (MVP-045)
+     profiles: ["dev"]
+     environment:
+       KAFKA_CLUSTERS_0_NAME: solace-local
+diff --git a/docs/mvp/exec-state/tools/cloud/images/backup-base/Dockerfile b/docs/mvp/exec-state/tools/cloud/images/backup-base/Dockerfile
+index f72d073..a510e64 100644
+--- a/docs/mvp/exec-state/tools/cloud/images/backup-base/Dockerfile
++++ b/docs/mvp/exec-state/tools/cloud/images/backup-base/Dockerfile
+@@ -6,7 +6,7 @@ RUN set -e; mkdir -p /out/usr/bin /out/lib/x86_64-linux-gnu /out/lib64; \
+     for b in gpg gpg-agent gpgconf; do cp "/usr/bin/$b" /out/usr/bin/; ldd "/usr/bin/$b"; done \
+       | sed -n 's|.*=> \(/[^ ]*\) .*|\1|p' | sort -u | xargs -I{} cp -L {} /out/lib/x86_64-linux-gnu/; \
+     cp -L /lib64/ld-linux-x86-64.so.2 /out/lib64/
+-FROM postgres:16-alpine
++FROM postgres:16-alpine@sha256:16bc17c64a573ef34162af9298258d1aec548232985b33ed7b1eac33ba35c229
+ COPY --from=donor /out/ /
+ COPY aws /usr/bin/aws
+ RUN chmod 0755 /usr/bin/aws && gpg --version && gpgconf --version
+diff --git a/docs/mvp/exec-state/tools/cloud/images/source-policy.json b/docs/mvp/exec-state/tools/cloud/images/source-policy.json
+index e2d70a6..d2c6171 100644
+--- a/docs/mvp/exec-state/tools/cloud/images/source-policy.json
++++ b/docs/mvp/exec-state/tools/cloud/images/source-policy.json
+@@ -7,7 +7,7 @@
+     },
+     {
+       "action": "CONVERT",
+-      "selector": {"identifier": "docker-image://docker.io/library/postgres:16-alpine"},
++      "selector": {"identifier": "docker-image://docker.io/library/postgres:16-alpine@sha256:16bc17c64a573ef34162af9298258d1aec548232985b33ed7b1eac33ba35c229"},
+       "updates": {"identifier": "docker-image://docker.io/solace-local/backup-base:16-alpine"}
+     }
+   ]
+diff --git a/tests/bootstrap/test_mvp_036_alert_rules.py b/tests/bootstrap/test_mvp_036_alert_rules.py
+index 7771cd0..775e3a2 100644
+--- a/tests/bootstrap/test_mvp_036_alert_rules.py
++++ b/tests/bootstrap/test_mvp_036_alert_rules.py
+@@ -8,6 +8,9 @@ from pathlib import Path
+ import pytest, yaml
+ 
+ REPO = Path(__file__).resolve().parents[2]
++# the references of the compose files, so that a test runs what compose runs
++ALERTMANAGER_IMAGE = "prom/alertmanager:v0.27.0@sha256:e13b6ed5cb929eeaee733479dce55e10eb3bc2e9c4586c705a4e8da41e5eacf5"
++PROMETHEUS_IMAGE = "prom/prometheus:v2.47.0@sha256:c5dd3503828713c4949ae1bccd1d8d69f382c33d441954674a6b78ebe69c3331"
+ RULES = REPO / "infrastructure/prometheus/rules/solace.yml"
+ RULE_TESTS = REPO / "infrastructure/prometheus/tests/solace_rules_test.yml"
+ ALERTMANAGER_DIR = REPO / "infrastructure/alertmanager"
+@@ -198,7 +201,7 @@ def test_fragment_adds_alertmanager_without_redefining_base_services():
+     frag = yaml.safe_load((REPO / "docker-compose.observability.yml").read_text(encoding="utf-8"))
+     base = yaml.safe_load((REPO / "docker-compose.yml").read_text(encoding="utf-8"))
+     am = frag["services"]["alertmanager"]
+-    assert am["image"] == "prom/alertmanager:v0.27.0" and "ports" not in am
++    assert am["image"] == ALERTMANAGER_IMAGE and "ports" not in am
+     for name, svc in frag["services"].items():
+         if name in base["services"]:
+             assert "image" not in svc and "build" not in svc, name
+@@ -237,7 +240,7 @@ def test_render_script_has_unix_line_endings():
+ @pytest.mark.realinfra
+ def test_promtool_rule_unit_tests_pass():
+     out = subprocess.run(["docker", "run", "--rm", "-v", f"{REPO / 'infrastructure' / 'prometheus'}:/etc/prometheus:ro",
+-                          "--entrypoint", "promtool", "prom/prometheus:v2.47.0", "test", "rules", "/etc/prometheus/tests/solace_rules_test.yml"],
++                          "--entrypoint", "promtool", PROMETHEUS_IMAGE, "test", "rules", "/etc/prometheus/tests/solace_rules_test.yml"],
+                          capture_output=True, text=True, timeout=180)
+     assert out.returncode == 0, out.stdout + out.stderr
+ 
+@@ -251,7 +254,7 @@ def _alertmanager(env, script):
+     args = ["docker", "run", "--rm", "--tmpfs", "/run/alertmanager", "-v", f"{ALERTMANAGER_DIR}:/etc/alertmanager-src:ro"]
+     for name, value in env.items():
+         args += ["-e", f"{name}={value}"]
+-    return subprocess.run([*args, "--entrypoint", "/bin/sh", "prom/alertmanager:v0.27.0", "-c", script],
++    return subprocess.run([*args, "--entrypoint", "/bin/sh", ALERTMANAGER_IMAGE, "-c", script],
+                           capture_output=True, text=True, timeout=180)
+ 
+ @pytest.mark.integration
+diff --git a/tests/bootstrap/test_mvp_036_prometheus_scrape.py b/tests/bootstrap/test_mvp_036_prometheus_scrape.py
+index d66a511..257b79d 100644
+--- a/tests/bootstrap/test_mvp_036_prometheus_scrape.py
++++ b/tests/bootstrap/test_mvp_036_prometheus_scrape.py
+@@ -5,6 +5,8 @@ from pathlib import Path
+ import pytest, yaml
+ 
+ REPO = Path(__file__).resolve().parents[2]
++# the references of the compose files, so that a test runs what compose runs
++PROMETHEUS_IMAGE = "prom/prometheus:v2.47.0@sha256:c5dd3503828713c4949ae1bccd1d8d69f382c33d441954674a6b78ebe69c3331"
+ EXPECTED = {"orchestrator-service:8000": "orchestrator-service", "user-service:8001": "user-service",
+             "safety-service:8002": "safety-service", "notification-service:8003": "notification-service",
+             "diagnosis-service:8004": "diagnosis-service", "memory-service:8005": "memory-service",
+@@ -30,6 +32,6 @@ def test_no_dead_jobs():
+ @pytest.mark.realinfra
+ def test_promtool_accepts_the_config():
+     out = subprocess.run(["docker", "run", "--rm", "-v", f"{REPO / 'infrastructure' / 'prometheus'}:/etc/prometheus:ro",
+-                          "--entrypoint", "promtool", "prom/prometheus:v2.47.0", "check", "config", "/etc/prometheus/prometheus.yml"],
++                          "--entrypoint", "promtool", PROMETHEUS_IMAGE, "check", "config", "/etc/prometheus/prometheus.yml"],
+                          capture_output=True, text=True, timeout=180)
+     assert out.returncode == 0, out.stdout + out.stderr
+diff --git a/tests/bootstrap/test_mvp_044_host_backup_alerts.py b/tests/bootstrap/test_mvp_044_host_backup_alerts.py
+index 4e369c5..e33683e 100644
+--- a/tests/bootstrap/test_mvp_044_host_backup_alerts.py
++++ b/tests/bootstrap/test_mvp_044_host_backup_alerts.py
+@@ -8,8 +8,10 @@ from pathlib import Path
+ import pytest, yaml
+ 
+ REPO = Path(__file__).resolve().parents[2]
++# the references of the compose files, so that a test runs what compose runs
++PROMETHEUS_IMAGE = "prom/prometheus:v2.47.0@sha256:c5dd3503828713c4949ae1bccd1d8d69f382c33d441954674a6b78ebe69c3331"
+ RUNBOOK = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
+-EXPORTER_IMAGE = "prom/node-exporter:v1.8.2"
++EXPORTER_IMAGE = "prom/node-exporter:v1.8.2@sha256:4032c6d5bfd752342c3e631c2f1de93ba6b86c41db6b167b9a35372c139e7706"
+ TEXTFILES = "solace_textfile_metrics"
+ AUDIT_FILE = "solace_audit.prom"      # the name that the nightly `verify --textfile` job writes (WS-03.11)
+ 
+@@ -180,7 +182,7 @@ def test_the_runbook_says_where_a_resolved_mail_proves_nothing(alert):
+ @pytest.mark.realinfra
+ def test_promtool_rule_unit_tests_pass():
+     out = subprocess.run(["docker", "run", "--rm", "-v", f"{REPO / 'infrastructure' / 'prometheus'}:/etc/prometheus:ro",
+-                          "--entrypoint", "promtool", "prom/prometheus:v2.47.0", "test", "rules", "/etc/prometheus/tests/solace_rules_test.yml"],
++                          "--entrypoint", "promtool", PROMETHEUS_IMAGE, "test", "rules", "/etc/prometheus/tests/solace_rules_test.yml"],
+                          capture_output=True, text=True, timeout=180)
+     assert out.returncode == 0, out.stdout + out.stderr
+ 
+@@ -205,7 +207,7 @@ def test_a_day_without_a_good_audit_check_fires_whatever_else_is_exported(tmp_pa
+     (tmp_path / "day.yml").write_text(yaml.safe_dump(case, width=100_000), encoding="utf-8")
+     tmp_path.chmod(0o755)
+     out = subprocess.run(["docker", "run", "--rm", "--user", "0", "-v", f"{REPO / 'infrastructure' / 'prometheus'}:/etc/prometheus:ro",
+-                          "-v", f"{tmp_path}:/day:ro", "--entrypoint", "promtool", "prom/prometheus:v2.47.0", "test", "rules", "/day/day.yml"],
++                          "-v", f"{tmp_path}:/day:ro", "--entrypoint", "promtool", PROMETHEUS_IMAGE, "test", "rules", "/day/day.yml"],
+                          capture_output=True, text=True, timeout=180)
+     assert out.returncode == 0, out.stdout + out.stderr
+ 
+@@ -231,7 +233,7 @@ def test_a_lost_audit_result_file_fires_for_two_weeks(tmp_path):
+     (tmp_path / "weeks.yml").write_text(yaml.safe_dump(case, width=100_000), encoding="utf-8")
+     tmp_path.chmod(0o755)
+     out = subprocess.run(["docker", "run", "--rm", "--user", "0", "-v", f"{REPO / 'infrastructure' / 'prometheus'}:/etc/prometheus:ro",
+-                          "-v", f"{tmp_path}:/weeks:ro", "--entrypoint", "promtool", "prom/prometheus:v2.47.0", "test", "rules", "/weeks/weeks.yml"],
++                          "-v", f"{tmp_path}:/weeks:ro", "--entrypoint", "promtool", PROMETHEUS_IMAGE, "test", "rules", "/weeks/weeks.yml"],
+                          capture_output=True, text=True, timeout=180)
+     assert out.returncode == 0, out.stdout + out.stderr
+ 
+diff --git a/tests/deploy/conftest.py b/tests/deploy/conftest.py
+index 476e16c..be23aec 100644
+--- a/tests/deploy/conftest.py
++++ b/tests/deploy/conftest.py
+@@ -423,7 +423,7 @@ def generated_project(tmp_path):
+ 
+ # --- caddy_adapt: the Caddyfile adapted to JSON by the pinned Caddy image (real infra, WS-03.5) -----
+ 
+-CADDY_IMAGE = "caddy:2.8-alpine"
++CADDY_IMAGE = "caddy:2.8-alpine@sha256:af32e97399febea808609119bb21544d0265c58a02836576e32a2d082c262c17"
+ 
+ @pytest.fixture
+ def caddy_adapt():
+diff --git a/tests/deploy/test_mvp_037_backup_restore.py b/tests/deploy/test_mvp_037_backup_restore.py
+index 8156495..e110bfb 100644
+--- a/tests/deploy/test_mvp_037_backup_restore.py
++++ b/tests/deploy/test_mvp_037_backup_restore.py
+@@ -5,6 +5,7 @@ import re
+ import secrets
+ import threading
+ import time
++from string import Template
+ 
+ import pytest
+ import yaml
+@@ -91,7 +92,9 @@ def test_a_missing_target_directory_is_never_created(render):
+ 
+ def test_the_image_is_the_base_services_postgres(render):
+     dockerfile = (REPO / "deploy/backup/Dockerfile").read_text(encoding="utf-8")
+-    assert re.findall(r"^FROM (\S+)", dockerfile, re.M) == [render("strict").services["postgres"]["image"]]
++    args = dict(re.findall(r"^ARG (\w+)=(\S+)$", dockerfile, re.M))   # the base is a build argument with a default
++    bases = [Template(ref).substitute(args) for ref in re.findall(r"^FROM (\S+)", dockerfile, re.M)]
++    assert bases == [render("strict").services["postgres"]["image"]]
+     r = render("strict", fragments=[BACKUP], profiles=["restore", "ops"])
+     assert {r.services[n]["image"] for n in ("pg-backup", "pg-restore", "backup")} == {"solace/pg-backup:dev"}
+ 
+diff --git a/tests/deploy/test_mvp_355_image_pins.py b/tests/deploy/test_mvp_355_image_pins.py
+new file mode 100644
+index 0000000..8eae021
+--- /dev/null
++++ b/tests/deploy/test_mvp_355_image_pins.py
+@@ -0,0 +1,101 @@
++"""MVP-355 (compose half, WS-03.17): every third-party image is pinned by digest, built images are tagged
++solace/<service>:${SOLACE_IMAGE_TAG}, and postgres everywhere is the WS-02 POSTGRES_IMAGE."""
++from __future__ import annotations
++
++import json
++import re
++import subprocess
++
++import pytest
++
++from scripts.db.images import POSTGRES_IMAGE
++from solace_testing.realinfra import load_compose_yaml
++from tests.deploy.conftest import DEV_SECRETS_FILE, REPO
++
++# a glob, so that a later compose file cannot bring in a floating tag unseen
++FILES = tuple(sorted(p.relative_to(REPO).as_posix()
++                     for pattern in ("docker-compose*.y*ml", "infrastructure/test/compose/*.y*ml")
++                     for p in REPO.glob(pattern)))
++TEST_OVERLAY = "docker-compose.test.yml"   # test only: it builds its test doubles and pins mailpit by digest alone
++PINNED = re.compile(r"^[a-z0-9./_-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$")
++DIGEST_ONLY = re.compile(r"^[a-z0-9./_-]+@sha256:[0-9a-f]{64}$")
++
++
++def _services(name):
++    return load_compose_yaml((REPO / name).read_text(encoding="utf-8")).get("services", {}) or {}
++
++
++def test_every_image_is_digest_pinned_or_built_here():
++    assert {"docker-compose.yml", "docker-compose.prod.yml", "docker-compose.observability.yml",
++            "docker-compose.backup.yml", TEST_OVERLAY} <= set(FILES)
++    built = {spec["image"] for f in FILES for spec in _services(f).values() if "build" in spec and spec.get("image")}
++    offenders = []
++    for f in FILES:
++        services = _services(f)
++        for svc, spec in services.items():
++            image = (spec or {}).get("image")
++            if "build" in (spec or {}):
++                # services that share one build (pg-restore with pg-backup) share its tag
++                names = [s for s, other in services.items() if other.get("build") == spec["build"]]
++                ok = image in {f"solace/{s}:${{SOLACE_IMAGE_TAG:-dev}}" for s in names}
++                ok = ok or (image is None and f == TEST_OVERLAY)
++            elif image and image.startswith("solace/"):
++                ok = image in built
++            else:
++                ok = image is None or bool(PINNED.match(image))
++                ok = ok or (f == TEST_OVERLAY and bool(DIGEST_ONLY.match(image)))
++            if not ok:
++                offenders.append(f"{f}:{svc}={image}")
++    assert offenders == []
++
++
++def test_postgres_is_the_platform_image():
++    assert _services("docker-compose.yml")["postgres"]["image"] == POSTGRES_IMAGE
++    assert _services("docker-compose.prod.yml").get("postgres", {}).get("image", POSTGRES_IMAGE) == POSTGRES_IMAGE
++    dockerfile = (REPO / "deploy/backup/Dockerfile").read_text(encoding="utf-8")
++    assert re.findall(r"^ARG POSTGRES_IMAGE=(\S+)$", dockerfile, re.M) == [POSTGRES_IMAGE]
++    assert re.findall(r"^FROM (\S+)", dockerfile, re.M) == ["${POSTGRES_IMAGE}"]
++
++
++def test_the_cloud_build_stand_in_replaces_the_pinned_base():
++    """BuildKit's source policy matches a reference literally, digest included (local test builds only)."""
++    policy = REPO / "docs/mvp/exec-state/tools/cloud/images/source-policy.json"
++    selectors = {r["selector"]["identifier"] for r in json.loads(policy.read_text(encoding="utf-8"))["rules"]}
++    assert f"docker-image://docker.io/library/{POSTGRES_IMAGE}" in selectors
++
++
++def test_weaviate_is_new_enough_for_the_locked_client():
++    """weaviate-client 4.19.2 refuses a server older than 1.27.0 (strict memory-service would not start)."""
++    image = _services("docker-compose.yml")["weaviate"]["image"]
++    version = re.match(r"^semitechnologies/weaviate:(\d+)\.(\d+)\.(\d+)@", image)
++    assert version and tuple(map(int, version.groups())) >= (1, 27, 0), image
++
++
++def _rendered(render, profile):
++    fragments = ["docker-compose.observability.yml", "docker-compose.backup.yml"]
++    if profile == "dev":
++        fragments.insert(0, DEV_SECRETS_FILE)
++    # these have no default on purpose (WS-04.7, WS-03.9), and the dev registry rows leave them out; nothing is mounted
++    required = {"ALERTMANAGER_EMAIL_TO": "ops@example.test", "ALERTMANAGER_SMTP_SMARTHOST": "smtp.example.test:587",
++                "BACKUP_TARGET_DIR": "/nonexistent-backup-target"}
++    # every profile: vector, restore, ops, and dev (mailhog, kafka-ui)
++    return render(profile, fragments=fragments, profiles=["*"], overrides=required).services
++
++
++@pytest.mark.parametrize("profile", ["dev", "strict"])
++def test_rendered_images_have_no_floating_tag(render, profile):
++    services = _rendered(render, profile)
++    assert {"weaviate", "pg-restore", "backup"} <= set(services) and (profile != "dev" or {"mailhog", "kafka-ui"} <= set(services))
++    assert [f"{s}={d.get('image')}" for s, d in services.items()
++            if not (d.get("image", "").startswith("solace/") or PINNED.match(d.get("image", "")))] == []
++
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_every_pinned_reference_pulls(render):
++    refs = sorted({d["image"] for prof in ("dev", "strict") for d in _rendered(render, prof).values()
++                   if PINNED.match(d.get("image", ""))})
++    assert refs
++    for ref in refs:
++        out = subprocess.run(["docker", "pull", "-q", ref], capture_output=True, text=True, timeout=900)
++        assert out.returncode == 0, (ref, out.stderr[-500:])

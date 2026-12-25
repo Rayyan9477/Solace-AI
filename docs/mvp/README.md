@@ -6,10 +6,10 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 ## Current state
 
-*Edit this section by hand when the phase changes. Last updated 2026-12-25 21:30 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
+*Edit this section by hand when the phase changes. Last updated 2026-12-25 21:45 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
 
-- **Phase:** W0 to W2 are done and on the branch `claude/sleepy-bell-1va8qc`. W3 is landed, and its second route sweep is running; do not call W3 complete until it reports. The last save on GitHub is `0befe3e` (20:33 UTC); the W3 audit landing (29 files) goes out at 22:05 UTC at the latest. `main` is `1a720d3` and is untouched; merging to `main` and pull requests stay with the owner.
-- **W3 audit rows (landed):** WS-13.F5 and WS-11.F4 close the gaps of the first sweep (13 routes or cases, plus a 14th, `POST /users/account-setup`). Final strict live run of `w3aud`: 104 passed (boot and secrets 56, chat, privacy and OAuth 28, crisis and alert delivery 6, faults 14), with a new live journey test that every access is in the audit trail. Offline on the final tree: orchestrator 8652, integration 435, contracts and gates 176, real PostgreSQL 2, all passed.
+- **Phase:** W3 complete (`f34d8ec`, 21:34 UTC; identical to the tested tree). W0 to W2 are complete too. The second route sweep `wf_a1abbe5a-560` is done: 143 routes, no important gap, no route missed; nine minor findings stand, two refuted. `main` is `1a720d3` and is untouched; merging to `main` and pull requests stay with the owner.
+- **Minor findings:** WS-13.F6 (running; `wf_476c1473-0ed`, worktree `ws13f6`, base `f34d8ec`) lands on the branch and joins `w4b`.
 - **Counts (21:30 UTC, from the task rows in TRACKER.md):** 276 of 334 done (W0 65, W1 70, W2 77, W3 64); 27 held in review; 6 in progress; 25 not started. 188 files in `exec-state/pending/`.
 - **W4 (worktree `w4b`):** first strict live pass complete (boot 58, chat 28, crisis 6, faults 14; dev boot 46). Joined afterwards: WS-12.15, WS-18.16, WS-12.F4 and WS-11.F4; one more live pass is due before the W4 landing.
 - **Running:** WS-03.10 and WS-04.13 and WS-15.19 with WS-15.21 (in review); WS-05.17 and WS-03.12 (implementing); the second route sweep `wf_a1abbe5a-560`.
@@ -22,7 +22,7 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 <!-- mvp:summary:start -->
 
-- Tasks done: **276 / 334** (active 33, blocked 0, deferred 0).
+- Tasks done: **276 / 334** (active 35, blocked 0, deferred 0).
 - Register entries fixed: **283 / 351**.
 - Per-wave and per-workstream counts: [TRACKER.md](TRACKER.md).
 
