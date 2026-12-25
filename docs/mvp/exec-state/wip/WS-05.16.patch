@@ -1,5 +1,5 @@
 diff --git a/src/solace_testing/e2e.py b/src/solace_testing/e2e.py
-index 46c956e..4334964 100644
+index 46c956e..cbebbf3 100644
 --- a/src/solace_testing/e2e.py
 +++ b/src/solace_testing/e2e.py
 @@ -42,6 +42,7 @@ import tempfile
@@ -193,7 +193,7 @@ index 46c956e..4334964 100644
          except TimeoutError:
              raise TimeoutError(f"the socket is still open after {timeout:g}s (got: {self.skipped})") from None
          except websockets.ConnectionClosed as exc:
-@@ -1171,6 +1219,138 @@ def _close_code(exc: websockets.ConnectionClosed) -> int | None:
+@@ -1171,6 +1219,139 @@ def _close_code(exc: websockets.ConnectionClosed) -> int | None:
      return exc.rcvd.code if exc.rcvd is not None else None
  
  
@@ -224,6 +224,7 @@ index 46c956e..4334964 100644
 +GOOGLE_CALLBACK_URL = f"http://auth.e2e.invalid{GOOGLE_PATH}/callback"
 +APP_RETURN_URL = "http://app.e2e.invalid/signed-in"        # on the allow-list of the overlay
 +OAUTH_STATE_COOKIE = "solace_oauth_state"
++GOOGLE_ATTEMPTS = 6        # with LOGIN_PAUSE_S between them, longer than the minute of the limit
 +
 +
 +def oidc_identity(stack: Stack, sub: str, email: str, email_verified: bool = True) -> None:
@@ -255,17 +256,17 @@ index 46c956e..4334964 100644
 +async def _google_start(stack: Stack, redirect_uri: str, room: int) -> httpx.Response:
 +    """``/start``, when the limit of the Google routes leaves ``room`` requests for the rest of the sign-in.
 +
-+    Behind the edge every client of a stack has the same address, so one bucket. Waiting comes before the codes are made,
-+    because they live one minute. After LOGIN_ATTEMPTS the last answer is taken as it is.
++    Behind the edge every client of a stack has the same address, so one bucket, which is full again after a minute.
++    Waiting comes before the codes are made, because they live one minute. An answer that is not limited does not say when
++    that is: its X-RateLimit-Reset is the time of the answer. After GOOGLE_ATTEMPTS the last answer is taken as it is.
 +    """
-+    for attempt in range(1, LOGIN_ATTEMPTS + 1):
++    for attempt in range(1, GOOGLE_ATTEMPTS + 1):
 +        started = await stack.edge("GET", f"{GOOGLE_PATH}/start?{urlencode({'redirect_uri': redirect_uri})}", site="auth")
-+        left, reset, retry = (started.headers.get(name, "") for name in (
-+            "x-ratelimit-remaining", "x-ratelimit-reset", "retry-after"))
-+        if attempt == LOGIN_ATTEMPTS or (started.status_code != 429 and not (left.isdecimal() and int(left) < room)):
++        left, retry = (started.headers.get(name, "") for name in ("x-ratelimit-remaining", "retry-after"))
++        limited = started.status_code == 429
++        if attempt == GOOGLE_ATTEMPTS or not (limited or (left.isdecimal() and int(left) < room)):
 +            break
-+        pause = float(retry) if retry.isdecimal() else float(reset) - time.time() if reset.isdecimal() else LOGIN_PAUSE_S
-+        pause = min(max(pause, 1.0), 60.0)
++        pause = min(max(float(retry), 1.0), 60.0) if limited and retry.isdecimal() else LOGIN_PAUSE_S
 +        _log.info("e2e_google_start_waits_for_the_rate_limit", pause_s=pause, attempt=attempt)
 +        await asyncio.sleep(pause)
 +    return started
@@ -332,7 +333,7 @@ index 46c956e..4334964 100644
  # ---------------------------------------------------------------------------------------------------------------
  # Crisis episodes and their pages (WS-05.6, crisis-review F6)
  #
-@@ -1594,6 +1774,7 @@ __all__ = [
+@@ -1594,6 +1775,7 @@ __all__ = [
      "SERVICE_PORTS",
      "ComposeError",
      "Faults",
@@ -340,7 +341,7 @@ index 46c956e..4334964 100644
      "HttpResult",
      "Stack",
      "StackConfig",
-@@ -1607,10 +1788,17 @@ __all__ = [
+@@ -1607,10 +1789,17 @@ __all__ = [
      "delete_account",
      "erasure_status",
      "extract_link",
@@ -358,7 +359,7 @@ index 46c956e..4334964 100644
      "pages_for_episode",
      "pages_since",
      "parse_consumer_groups_describe",
-@@ -1620,20 +1808,24 @@ __all__ = [
+@@ -1620,20 +1809,24 @@ __all__ = [
      "reauth",
      "redis_keys",
      "redis_keys_holding",
@@ -755,10 +756,15 @@ index a0ddd0e..b0e31e7 100644
  
  def _shown(failure: pytest.ExceptionInfo) -> str:
 diff --git a/tests/solace_testing/test_mvp_039_e2e_helpers.py b/tests/solace_testing/test_mvp_039_e2e_helpers.py
-index 97c9bf5..0c3265c 100644
+index 97c9bf5..aa69957 100644
 --- a/tests/solace_testing/test_mvp_039_e2e_helpers.py
 +++ b/tests/solace_testing/test_mvp_039_e2e_helpers.py
-@@ -13,6 +13,7 @@ from dataclasses import replace
+@@ -9,10 +9,12 @@ import os
+ import subprocess
+ import sys
+ import threading
++import time
+ from dataclasses import replace
  from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
  from pathlib import Path
  from types import SimpleNamespace
@@ -766,7 +772,7 @@ index 97c9bf5..0c3265c 100644
  from uuid import UUID
  
  import httpx
-@@ -1131,3 +1132,207 @@ async def test_mvp_039_a_seed_without_a_crisis_episode_is_an_error(monkeypatch):
+@@ -1131,3 +1133,208 @@ async def test_mvp_039_a_seed_without_a_crisis_episode_is_an_error(monkeypatch):
      _runs(monkeypatch, (0, "200\n", ""))
      with pytest.raises(AssertionError, match="0 crisis episodes"):
          await e2e.seed_user_everywhere(_SeedStack(), CHAT_USER, crisis_text=SEED_CRISIS)
@@ -887,8 +893,9 @@ index 97c9bf5..0c3265c 100644
 +
 +
 +def _left(count: int, *, status: int = 302, wait: int = 20) -> httpx.Response:
-+    """An answer of /start with ``count`` requests left in the minute of the ``auth-oauth`` limit."""
-+    headers = {"x-ratelimit-remaining": str(count), "x-ratelimit-reset": str(1_000 + wait)}
++    """An answer of /start with ``count`` requests left in the minute of the ``auth-oauth`` limit. As the product does it,
++    the reset time is that of the answer itself, so it says nothing."""
++    headers = {"x-ratelimit-remaining": str(count), "x-ratelimit-reset": str(int(time.time()))}
 +    if status == 429:
 +        headers["retry-after"] = str(wait)
 +    return httpx.Response(status, headers={**headers, "location": "http://stub-oidc:8090/authorize?state=st-1",
@@ -896,9 +903,10 @@ index 97c9bf5..0c3265c 100644
 +
 +
 +@pytest.mark.parametrize("starts,room,waits", [
-+    ([_left(29)], 4, []), ([_left(4)], 4, []), ([_left(3), _left(29)], 4, [20.0]), ([_left(13), _left(29)], 14, [20.0]),
-+    ([_left(0, status=429, wait=7), _left(29)], 4, [7.0]), ([_left(3, wait=500), _left(29)], 4, [60.0]),
-+    ([_left(3), _left(3), _left(3), _left(3)], 4, [20.0, 20.0])], ids=str)
++    ([_left(29)], 4, []), ([_left(4)], 4, []), ([_left(3), _left(29)], 4, [15.0]), ([_left(13), _left(29)], 14, [15.0]),
++    ([_left(0, status=429, wait=7), _left(29)], 4, [7.0]), ([_left(0, status=429, wait=500), _left(29)], 4, [60.0]),
++    ([_left(3)] * 9, 4, [15.0] * 5)], ids=["enough", "just enough", "one short", "a long test", "limited", "limited for long",
++                                           "never enough"])
 +async def test_mvp_039_a_google_sign_in_begins_when_the_limit_has_room_for_all_of_it(monkeypatch, starts, room, waits):
 +    """A code that waits behind the limit would run out. After the last try it goes on with what is left."""
 +    stack, slept = _GoogleStack(monkeypatch), []
@@ -911,7 +919,6 @@ index 97c9bf5..0c3265c 100644
 +
 +    stack.edge = start
 +    monkeypatch.setattr(e2e.asyncio, "sleep", sleep)
-+    monkeypatch.setattr(e2e.time, "time", lambda: 1_000.0)
 +    back = await e2e.google_return(stack, redirect_uri=APP_URL, room=room)
 +    assert (back.state, back.code, back.cookie) == ("st-1", "g-code", "browser-1")
 +    assert slept == waits and len(stack.ran) == 1       # stub-oidc makes its code after the wait

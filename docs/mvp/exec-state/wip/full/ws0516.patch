@@ -57096,7 +57096,7 @@ index be2faca..f1e4039 100644
      "ProductionGuards",
      "ProductionSecurityError",
 diff --git a/src/solace_testing/e2e.py b/src/solace_testing/e2e.py
-index 56d8cf5..4334964 100644
+index 56d8cf5..cbebbf3 100644
 --- a/src/solace_testing/e2e.py
 +++ b/src/solace_testing/e2e.py
 @@ -42,13 +42,15 @@ import tempfile
@@ -57418,7 +57418,7 @@ index 56d8cf5..4334964 100644
              "--display-name", "E2E Clinician", "--phone", phone, "--role", role]
      if on_call:
          args.append("--on-call")
-@@ -1021,6 +1118,239 @@ def provision_clinician(stack: Stack, email: str, phone: str, on_call: bool = Tr
+@@ -1021,6 +1118,240 @@ def provision_clinician(stack: Stack, email: str, phone: str, on_call: bool = Tr
      return TestUser(id=user_id, email=email, password=password, access_token=token, role=role.lower())
  
  
@@ -57550,6 +57550,7 @@ index 56d8cf5..4334964 100644
 +GOOGLE_CALLBACK_URL = f"http://auth.e2e.invalid{GOOGLE_PATH}/callback"
 +APP_RETURN_URL = "http://app.e2e.invalid/signed-in"        # on the allow-list of the overlay
 +OAUTH_STATE_COOKIE = "solace_oauth_state"
++GOOGLE_ATTEMPTS = 6        # with LOGIN_PAUSE_S between them, longer than the minute of the limit
 +
 +
 +def oidc_identity(stack: Stack, sub: str, email: str, email_verified: bool = True) -> None:
@@ -57581,17 +57582,17 @@ index 56d8cf5..4334964 100644
 +async def _google_start(stack: Stack, redirect_uri: str, room: int) -> httpx.Response:
 +    """``/start``, when the limit of the Google routes leaves ``room`` requests for the rest of the sign-in.
 +
-+    Behind the edge every client of a stack has the same address, so one bucket. Waiting comes before the codes are made,
-+    because they live one minute. After LOGIN_ATTEMPTS the last answer is taken as it is.
++    Behind the edge every client of a stack has the same address, so one bucket, which is full again after a minute.
++    Waiting comes before the codes are made, because they live one minute. An answer that is not limited does not say when
++    that is: its X-RateLimit-Reset is the time of the answer. After GOOGLE_ATTEMPTS the last answer is taken as it is.
 +    """
-+    for attempt in range(1, LOGIN_ATTEMPTS + 1):
++    for attempt in range(1, GOOGLE_ATTEMPTS + 1):
 +        started = await stack.edge("GET", f"{GOOGLE_PATH}/start?{urlencode({'redirect_uri': redirect_uri})}", site="auth")
-+        left, reset, retry = (started.headers.get(name, "") for name in (
-+            "x-ratelimit-remaining", "x-ratelimit-reset", "retry-after"))
-+        if attempt == LOGIN_ATTEMPTS or (started.status_code != 429 and not (left.isdecimal() and int(left) < room)):
++        left, retry = (started.headers.get(name, "") for name in ("x-ratelimit-remaining", "retry-after"))
++        limited = started.status_code == 429
++        if attempt == GOOGLE_ATTEMPTS or not (limited or (left.isdecimal() and int(left) < room)):
 +            break
-+        pause = float(retry) if retry.isdecimal() else float(reset) - time.time() if reset.isdecimal() else LOGIN_PAUSE_S
-+        pause = min(max(pause, 1.0), 60.0)
++        pause = min(max(float(retry), 1.0), 60.0) if limited and retry.isdecimal() else LOGIN_PAUSE_S
 +        _log.info("e2e_google_start_waits_for_the_rate_limit", pause_s=pause, attempt=attempt)
 +        await asyncio.sleep(pause)
 +    return started
@@ -57658,7 +57659,7 @@ index 56d8cf5..4334964 100644
  # ---------------------------------------------------------------------------------------------------------------
  # Crisis episodes and their pages (WS-05.6, crisis-review F6)
  #
-@@ -1088,6 +1418,235 @@ def wait_for_episode_page(stack: Stack, address: str, alert_id: UUID | str, time
+@@ -1088,6 +1419,235 @@ def wait_for_episode_page(stack: Stack, address: str, alert_id: UUID | str, time
          time.sleep(min(EPISODE_POLL_S, max(deadline - time.monotonic(), 0.0)))
  
  
@@ -57894,7 +57895,7 @@ index 56d8cf5..4334964 100644
  # ---------------------------------------------------------------------------------------------------------------
  # Alert mails to the operations mailbox (WS-05.9; rules and mail template: WS-04.7)
  #
-@@ -1215,32 +1774,58 @@ __all__ = [
+@@ -1215,32 +1775,58 @@ __all__ = [
      "SERVICE_PORTS",
      "ComposeError",
      "Faults",
@@ -78144,10 +78145,10 @@ index 2061e12..b0e31e7 100644
  
  def _shown(failure: pytest.ExceptionInfo) -> str:
 diff --git a/tests/solace_testing/test_mvp_039_e2e_helpers.py b/tests/solace_testing/test_mvp_039_e2e_helpers.py
-index 2f3e9d4..0c3265c 100644
+index 2f3e9d4..aa69957 100644
 --- a/tests/solace_testing/test_mvp_039_e2e_helpers.py
 +++ b/tests/solace_testing/test_mvp_039_e2e_helpers.py
-@@ -1,6 +1,8 @@
+@@ -1,20 +1,25 @@
  """Pure helpers of solace_testing.e2e (MVP-039, WS-05.4). No Docker: the live stack is tests/e2e."""
  from __future__ import annotations
  
@@ -78156,7 +78157,11 @@ index 2f3e9d4..0c3265c 100644
  import importlib.util
  import json
  import os
-@@ -11,10 +13,12 @@ from dataclasses import replace
+ import subprocess
+ import sys
+ import threading
++import time
+ from dataclasses import replace
  from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
  from pathlib import Path
  from types import SimpleNamespace
@@ -78169,7 +78174,7 @@ index 2f3e9d4..0c3265c 100644
  import yaml
  
  from solace_testing import e2e, e2e_manifest, realinfra
-@@ -288,6 +292,52 @@ def test_mvp_039_compose_errors_are_scrubbed_of_every_generated_secret(tmp_path,
+@@ -288,6 +293,52 @@ def test_mvp_039_compose_errors_are_scrubbed_of_every_generated_secret(tmp_path,
          assert _REDIS_PASSWORD[:12] not in text                                           # no partial leftovers
  
  
@@ -78222,7 +78227,7 @@ index 2f3e9d4..0c3265c 100644
  def test_mvp_039_no_registry_secret_is_treated_as_public():
      data = yaml.safe_load((REPO / "deploy" / "env" / "env-contract.yaml").read_text(encoding="utf-8"))
      secret_sources = {row.get("source") or row["name"] for row in data["variables"] if row.get("secret")}
-@@ -385,7 +435,11 @@ def test_mvp_039_overlay_allowed_keys_are_exactly_what_the_overlay_sets():
+@@ -385,7 +436,11 @@ def test_mvp_039_overlay_allowed_keys_are_exactly_what_the_overlay_sets():
      assert app_env | caddy_env | app_service_keys == set(e2e.OVERLAY_ALLOWED_KEYS)
      # every app service gets the shared set; user-service also lets @test.invalid register (WS-14.1 setting) and
      # builds its account links on the harness's app host (WS-14.6)
@@ -78235,7 +78240,7 @@ index 2f3e9d4..0c3265c 100644
      for name in e2e.MVP_SERVICES:
          extra = e2e.OVERLAY_USER_ENV_KEYS if name == "user-service" else set()
          assert set(services[name]["environment"]) == set(e2e.OVERLAY_APP_ENV_KEYS) | extra, name
-@@ -411,7 +465,7 @@ def test_mvp_039_overlay_never_touches_build_image_or_other_keys_of_a_base_servi
+@@ -411,7 +466,7 @@ def test_mvp_039_overlay_never_touches_build_image_or_other_keys_of_a_base_servi
          assert set(e2e.OVERLAY_RESET_KEYS) <= set(spec) <= allowed, (name, set(spec) ^ allowed)
          assert spec["container_name"] is None and spec["env_file"] == []
          assert spec["ports"] == (["127.0.0.1::8080", "127.0.0.1::8081"] if name == "caddy" else []), name
@@ -78244,7 +78249,7 @@ index 2f3e9d4..0c3265c 100644
  
  
  def test_mvp_039_overlay_mounts_the_e2e_ca_on_every_app_service_from_the_run_secrets_dir():
-@@ -622,3 +676,663 @@ def test_mvp_039_sql_wraps_the_query_and_binds_parameters_as_psql_variables():
+@@ -622,3 +677,664 @@ def test_mvp_039_sql_wraps_the_query_and_binds_parameters_as_psql_variables():
      assert argv[argv.index("p1=a@test.invalid") - 1] == "-v" and "p2=x'y" in argv
      assert stdin.strip() == ("WITH t AS (SELECT id FROM users WHERE email = :'p1' AND role = :'p2') "
                               "SELECT coalesce(json_agg(t), '[]'::json) FROM t;")
@@ -78821,8 +78826,9 @@ index 2f3e9d4..0c3265c 100644
 +
 +
 +def _left(count: int, *, status: int = 302, wait: int = 20) -> httpx.Response:
-+    """An answer of /start with ``count`` requests left in the minute of the ``auth-oauth`` limit."""
-+    headers = {"x-ratelimit-remaining": str(count), "x-ratelimit-reset": str(1_000 + wait)}
++    """An answer of /start with ``count`` requests left in the minute of the ``auth-oauth`` limit. As the product does it,
++    the reset time is that of the answer itself, so it says nothing."""
++    headers = {"x-ratelimit-remaining": str(count), "x-ratelimit-reset": str(int(time.time()))}
 +    if status == 429:
 +        headers["retry-after"] = str(wait)
 +    return httpx.Response(status, headers={**headers, "location": "http://stub-oidc:8090/authorize?state=st-1",
@@ -78830,9 +78836,10 @@ index 2f3e9d4..0c3265c 100644
 +
 +
 +@pytest.mark.parametrize("starts,room,waits", [
-+    ([_left(29)], 4, []), ([_left(4)], 4, []), ([_left(3), _left(29)], 4, [20.0]), ([_left(13), _left(29)], 14, [20.0]),
-+    ([_left(0, status=429, wait=7), _left(29)], 4, [7.0]), ([_left(3, wait=500), _left(29)], 4, [60.0]),
-+    ([_left(3), _left(3), _left(3), _left(3)], 4, [20.0, 20.0])], ids=str)
++    ([_left(29)], 4, []), ([_left(4)], 4, []), ([_left(3), _left(29)], 4, [15.0]), ([_left(13), _left(29)], 14, [15.0]),
++    ([_left(0, status=429, wait=7), _left(29)], 4, [7.0]), ([_left(0, status=429, wait=500), _left(29)], 4, [60.0]),
++    ([_left(3)] * 9, 4, [15.0] * 5)], ids=["enough", "just enough", "one short", "a long test", "limited", "limited for long",
++                                           "never enough"])
 +async def test_mvp_039_a_google_sign_in_begins_when_the_limit_has_room_for_all_of_it(monkeypatch, starts, room, waits):
 +    """A code that waits behind the limit would run out. After the last try it goes on with what is left."""
 +    stack, slept = _GoogleStack(monkeypatch), []
@@ -78845,7 +78852,6 @@ index 2f3e9d4..0c3265c 100644
 +
 +    stack.edge = start
 +    monkeypatch.setattr(e2e.asyncio, "sleep", sleep)
-+    monkeypatch.setattr(e2e.time, "time", lambda: 1_000.0)
 +    back = await e2e.google_return(stack, redirect_uri=APP_URL, room=room)
 +    assert (back.state, back.code, back.cookie) == ("st-1", "g-code", "browser-1")
 +    assert slept == waits and len(stack.ran) == 1       # stub-oidc makes its code after the wait

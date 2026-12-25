@@ -24346,11 +24346,11 @@ index 0000000..d0be49d
 +        assert {entry["role"] for entry in example["conversation_history"]} == {"user", "assistant"}
 diff --git a/services/orchestrator_service/tests/test_mvp_079_locale_edge.py b/services/orchestrator_service/tests/test_mvp_079_locale_edge.py
 new file mode 100644
-index 0000000..65e44ac
+index 0000000..bb7e0ee
 --- /dev/null
 +++ b/services/orchestrator_service/tests/test_mvp_079_locale_edge.py
-@@ -0,0 +1,409 @@
-+"""D-29: the access token's locale reaches run_turn, every refusal screen, the edge fallback and therapy, with no lookup.
+@@ -0,0 +1,471 @@
++"""D-29: the token's locale reaches run_turn, every refusal screen, the edge fallback and therapy, with no lookup.
 +
 +The 429 is in test_mvp_160_refused_chat_message.py, because the limiter needs the real application.
 +"""
@@ -24521,22 +24521,41 @@ index 0000000..65e44ac
 +    assert _locales(b.refused) == ["fr-FR"] and b.turns == []
 +
 +
-+async def test_d29_a_client_that_leaves_during_the_thread_check_is_paged_for_with_its_locale():
-+    """No turn has begun, so the edge pages."""
-+    class Silent(InMemoryThreadRegistry):
-+        async def bind_or_verify(self, **kw):
-+            await asyncio.sleep(3600)
++class SilentRegistry(InMemoryThreadRegistry):
++    """It never says whose thread it is. ``asked`` are the threads."""
 +
++    def __init__(self):
++        super().__init__()
++        self.asked = []
++
++    async def bind_or_verify(self, **kw):
++        self.asked.append(kw["thread_id"])
++        await asyncio.sleep(3600)
++
++
++async def _paged_after_leaving(builder, registry, work):
++    """Cancel ``work`` while the message waits for the registry. No turn has begun, so the edge pages."""
++    async with asyncio.timeout(40):
++        task = asyncio.create_task(work)
++        while THREAD not in registry.asked:
++            await asyncio.sleep(0.01)
++        assert builder.turns == builder.refused == []
++        task.cancel()
++        while not builder.refused:
++            await asyncio.sleep(0.01)
++
++
++@pytest.mark.usefixtures("lexicon")
++@pytest.mark.parametrize("path", ["chat", "batch"])
++async def test_d29_a_client_that_leaves_during_the_thread_check_is_paged_for_with_its_locale(monkeypatch, path):
++    monkeypatch.setattr(api, "THREAD_CHECK_TIMEOUT_SECONDS", 30)
 +    b = FakeBuilder()
 +    app = _rest(b, "fr-FR").app
-+    app.state.thread_registry = Silent()
++    app.state.thread_registry = registry = SilentRegistry()
++    sent = {"message": CALM_TEXT, "thread_id": THREAD}
 +    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://edge") as client:
-+        call = asyncio.create_task(client.post(f"{BASE}/chat", json={"message": CALM_TEXT}))
-+        await asyncio.sleep(0.1)
-+        call.cancel()
-+        async with asyncio.timeout(10):
-+            while not b.refused:
-+                await asyncio.sleep(0.01)
++        body = sent if path == "chat" else [sent]
++        await _paged_after_leaving(b, registry, client.post(f"{BASE}/{path}", json=body))
 +    assert _locales(b.refused) == ["fr-FR"] and b.turns == []
 +
 +
@@ -24630,24 +24649,66 @@ index 0000000..65e44ac
 +    assert _locales(b.refused) == ["fr-FR"] and b.turns == []
 +
 +
-+async def test_d29_what_a_client_leaves_behind_is_screened_with_the_locale_of_the_token():
-+    """As in uvicorn, the first send to a client that is gone fails, and what it had written can still be read."""
-+    inbox = [{"type": "websocket.connect"}, {"type": "websocket.receive", "text": json.dumps(_frame())}]
++async def _raw_socket(app, *frames, gone=False, during_close=None):
++    """
++    Run the handler for a client that writes ``frames``, and ``during_close`` before it hears of the close. When it is
++    ``gone``, nothing can be sent to it, as in uvicorn.
++    """
++    inbox = [{"type": "websocket.connect"}]
++    left = asyncio.Event()
++
++    def write(frame):
++        inbox.append({"type": "websocket.receive", "text": json.dumps(frame)})
++
++    for frame in frames:
++        write(frame)
++    if gone:
++        left.set()
 +
 +    async def receive():
++        if not inbox:
++            await left.wait()
 +        return inbox.pop(0) if inbox else {"type": "websocket.disconnect", "code": 1006}
 +
 +    async def send(message):
-+        if message["type"] == "websocket.send":
++        if message["type"] == "websocket.close":
++            if during_close:
++                write(during_close)
++            left.set()
++            await asyncio.sleep(0.5)
++        elif gone and message["type"] == "websocket.send":
 +            raise OSError("client disconnected")
 +
 +    path = f"{BASE}/ws/s1"
 +    scope = {"type": "websocket", "scheme": "ws", "path": path, "raw_path": path.encode(), "root_path": "",
-+             "query_string": b"token=t", "headers": [], "subprotocols": [], "client": ("test", 1), "server": ("test", 80)}
-+    b, manager = FakeBuilder(), MagicMock()
++             "query_string": b"token=t", "headers": [], "subprotocols": [], "client": ("test", 1),
++             "server": ("test", 80)}
++    manager = MagicMock()
 +    manager.validate_access_token_async = AsyncMock(return_value=token_ok(USER, cns=GIVEN, loc="fr-FR"))
 +    with patch("solace_security.middleware._get_jwt_manager", return_value=manager):
-+        await _app(b)(scope, receive, send)
++        await app(scope, receive, send)
++
++
++async def test_d29_what_a_client_leaves_behind_is_screened_with_the_locale_of_the_token():
++    b = FakeBuilder()
++    await _raw_socket(_app(b), _frame(), gone=True)
++    assert _locales(b.refused) == ["fr-FR"] and b.turns == []
++
++
++async def test_d29_a_message_that_comes_during_the_close_is_screened_with_the_locale_of_the_token():
++    b = FakeBuilder()
++    await _raw_socket(_app(b), _frame(thread_id=f"{OTHER}:s1"), during_close=_frame("one more thing"))
++    assert [kw["message"] for kw in b.refused] == [CALM_TEXT, "one more thing"]
++    assert _locales(b.refused) == ["fr-FR"] * 2
++
++
++@pytest.mark.usefixtures("lexicon")
++async def test_d29_a_socket_that_is_stopped_during_the_thread_check_is_paged_for_with_its_locale(monkeypatch):
++    monkeypatch.setattr(api, "THREAD_CHECK_TIMEOUT_SECONDS", 30)
++    b = FakeBuilder()
++    app = _app(b)
++    app.state.thread_registry = registry = SilentRegistry()
++    await _paged_after_leaving(b, registry, _raw_socket(app, _frame(thread_id=THREAD)))
 +    assert _locales(b.refused) == ["fr-FR"] and b.turns == []
 +
 +
@@ -24750,7 +24811,8 @@ index 0000000..65e44ac
 +
 +
 +@pytest.mark.parametrize(("claim", "sent"), [(None, "en-US"), ("fr_fr", "fr-FR"), ("<script>", "und")])
-+def test_d29_the_claim_goes_from_the_request_through_the_graph_to_therapy(therapy, monkeypatch, calm_screen, claim, sent):
++def test_d29_the_claim_goes_from_the_request_through_the_graph_to_therapy(therapy, monkeypatch, calm_screen, claim,
++                                                                          sent):
 +    monkeypatch.setattr(gb, "get_supervisor_llm_client", lambda: None)
 +    monkeypatch.setattr(chat_agent, "_llm_client", None)
 +    monkeypatch.setattr(chat_agent, "_cached_chat_agent", None)

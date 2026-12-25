@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-11.16-report.md b/docs/mvp/exec-state/reports/WS-11.16-report.md
 new file mode 100644
-index 0000000..f557981
+index 0000000..2dd2e96
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-11.16-report.md
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,96 @@
 +# WS-11.16: every WebSocket frame checks the token again; re-auth and close 4401 (MVP-163)
 +
 +One run with WS-11.17 and WS-11.19 (own reports). Trees: `WS-11.16:base` 69a975c5, `WS-11.16:done` 19017751 (this task alone), `WS-11.16:head` (all three). No git writes.
@@ -66,12 +66,46 @@ index 0000000..f557981
 +
 +## Not verified
 +- No full stack and no E2E (WS-05.16). Revocation with a real Redis was not run through the socket; the test uses a store that behaves like it.
++
++## Fix round 1
++Trees: `WS-11.16:fix1-base` 78961751, `WS-11.16:fix1-head`. All seven findings are closed. New cases: 2 in `test_mvp_163` (34), 12 in `test_mvp_158` (49).
++
++| Finding | Change | RED |
++|---|---|---|
++| IMPORTANT-1 | The place in the limiter is given back next to the close, not before it, so a crisis alert waits for Redis at most once. The same for a socket over the cap: `register` also waited for the ZREM. Cases: token, foreign thread, rate, cap, client gone; and a Redis that hangs for everything | 6 failed (2.0 s where one wait is 1.0 s; no alert within 5 s) |
++| MINOR-1 | After `close_user` no turn begins, also not for a frame in its token check or thread check. Its text is screened, the alert comes first, and the thread lookup does not start | 4 failed (`chat.response` after the close request) |
++| MINOR-3 | The real-Redis tests wait up to 10 s for Redis and require that no call failed; 0.2 s stays in the `CLIENT PAUSE` test. The window of 1 s could end too early in the same way: now 3 s, on open connections. The unit tests with fakeredis also wait longer | with 0.4 s for each new connection the old file fails 3 of 3, the new one passes 3 of 3 |
++| SPEC-1 | Test: 0.02 s checks do not put off the idle close | mutant killed |
++| SPEC-2 | `TOKEN_CHECK_URGENT_SECONDS == 0.2` is pinned, and `LIMITER_REDIS_SECONDS == 0.2` | mutants killed |
++| SPEC-3 | The number of idle checks has an upper bound | mutant killed |
++| SPEC-4 | Test: dead token and foreign thread give `AUTH_EXPIRED`, 4401, and the registry is not asked. The same for a message over the rate | mutants killed |
++
++The four SPEC findings were gaps in the tests, so their RED is the mutant. 11 mutants on a copy (removed), all killed: the 4 of the review and 7 of mine.
++
++Regression (load 14 to 26 on 4 cores, two processes; a full stack of another lane ran beside it):
++| Suite | Result |
++|---|---|
++| `services/orchestrator_service/tests` (two parts) | 7965 passed, 11 failed |
++| `tests/integration` | 435 passed |
++| `tests/contracts`, `test_service_conformance.py` | 152 passed, 6 xfailed |
++| `test_mvp_211_container_entry.py` without the image builds | 42 passed |
++| `tests/realinfra/orchestrator-edge-contracts` | 24 passed, 3 failed |
++
++- None of the 11 reds runs code of this round: `test_mvp_160_refused_chat_message` (4) and `test_mvp_297_rest_chat_contract` (3) are REST, `test_mvp_072 ..large_refused_frame_is_read_quickly` (3) times the unchanged `parse_client_frame`, `test_mvp_298 ..failed_graph..[high-hangs]` (1) is the graph.
++- Same tests with `api.py` and `websocket.py` of `fix1-base`, same machine: 6 cases of `160` and `297 ..never_holds..`, `297 ..fails_late..` fail there too; which ones fail changes from run to run. Alone, with the new code: `298` 29 passed, `160` 43 passed and 1 failed (the flood of long messages); the 3 cases of `072` and `297 ..high_message..` passed in the second run.
++- The 3 real-infrastructure reds are the 90 s for the start of the service again; its log stops at the build of the graph. With five times longer waits (plugin outside the repo) 3 passed.
++
++Changed assumption: a socket that is refused is taken out of the count in the background, so a connection id is used once (the handler makes a new UUID each time). Two existing tests of 11.17 wait for that now; no assertion changed, except that the real-Redis test uses a new id for the last socket.
++
++Rulings (proposed):
++6. After `close_user` a frame that is still in its checks gets the close and no error or reply of its own; its text is screened - no turn may write the thread of an erased user again - cost if wrong: the user sends one message again.
++7. The handler still waits for the ZREM (at most 0.2 s) at its very end - a stop of the service closes Redis after its handlers - cost: none for the client, the socket is closed by then.
 diff --git a/docs/mvp/exec-state/reports/WS-11.17-report.md b/docs/mvp/exec-state/reports/WS-11.17-report.md
 new file mode 100644
-index 0000000..82d64ef
+index 0000000..e8dee51
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-11.17-report.md
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,57 @@
 +# WS-11.17: cap on sockets, size of a frame, rate of messages (MVP-158)
 +
 +Trees: `WS-11.17:done` d4fa2ce5 (with 11.16), `WS-11.16:head` (all three; two small fixes came after `done`, see below). No git writes.
@@ -104,7 +138,8 @@ index 0000000..82d64ef
 +2. A frame with text that is `INVALID_FRAME` counts as a message - each one is screened and can page, up to 120 a minute otherwise - cost: a broken client gets `RATE_LIMITED` sooner.
 +3. The window begins with the first message, not with the clock minute - no double rate at a border - cost: none.
 +4. The token check and the count run at the same time, so a hanging Redis costs a crisis message 0.2 s once - cost: a refused token still counts one message.
-+5. No Lua script: one `MULTI` for each call has the same effect here - cost: a refused socket is in the set for one round trip.
++   It is once also for the message that ends the socket: since fix round 1 the place is given back next to the close (see `WS-11.16-report.md`).
++5. No Lua script: one `MULTI` for each call has the same effect here - cost: a refused socket is in the set for one round trip. Since fix round 1 it is taken out in the background, so a connection id must never be used twice.
 +
 +## Concerns
 +- **A bad mobile network can use up the three places.** A connection that broke without a close counts until uvicorn's ping gives up (about 40 s). A user who reconnects four times in that time gets 4429; REST still works. If the pilot shows this, raise `ORCHESTRATOR_WS_MAX_PER_USER` or close the oldest socket instead.
@@ -113,7 +148,7 @@ index 0000000..82d64ef
 +- `close_user` reaches this process only; others close through the 5 s check of WS-11.16.
 +
 +## Hand-offs
-+- WS-11.18: `app.state.ws_limiter.close_user(user_id, 4401)`. When it returns, idle sockets are closed; a turn that runs may last longer, so wait for the thread locks as planned.
++- WS-11.18: `app.state.ws_limiter.close_user(user_id, 4401)`. From this call on no turn begins on the user's sockets of this process, also not for a frame that is in its checks, and its thread lookup does not start (one that has begun ends by itself). When it returns, idle sockets are closed; a turn that runs may last longer, so wait for the thread locks as planned.
 +- WS-03: rows in `deploy/env/env-contract.yaml` for `ORCHESTRATOR_WS_MAX_FRAME_BYTES` (8192) and `ORCHESTRATOR_WS_MESSAGES_PER_MINUTE` (30). `ORCHESTRATOR_WS_MAX_PER_USER` is there.
 +- WS-04 (alerts): no rule reads `solace_ws_limiter_errors_total`.
 +- Controller: OPEN-ITEMS R-16 is closed for 8 to 16 KB; above 16384 bytes uvicorn closes with 1009 and nothing is screened.

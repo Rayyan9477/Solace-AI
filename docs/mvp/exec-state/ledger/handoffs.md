@@ -1248,3 +1248,21 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-15.11) handoffs.md: tick the therapy half of A-3, the WS-15.4, WS-05.10 and WS-11.9 rows to WS-15.11, and the WS-15.11 part of the WS-15.9 row.
 - [ ] (from WS-15.11) WS-15.9 or the controller at the merge: _load_session changes one line (`read = _stored(self._session_store.get_session, session_id)`), one line above WS-15.9's insertion; keep both.
 - [ ] (from WS-15.11) WS-15.9: use `_stored` for the store calls in _remove_session and its helpers, so that a ValueError of delete_session is a 500 as well.
+- [ ] (from WS-05.15) WS-11.18: remove the entry of test_a_turn_that_runs_during_the_deletion_is_erased_by_the_repeat. The last of WS-11.18, WS-15.13 and WS-16.13 removes the other two erasure entries.
+- [ ] (from WS-05.15) WS-15.9: remove the entry [therapy_plan]. WS-16.8: remove [diagnosis_session]. WS-16.14: remove [unassigned_clinician]. WS-08.14: remove the audit trail entry.
+- [ ] (from WS-05.15) WS-09 or WS-13: the log filter must not hide alert_ref (eight characters of the alert id).
+- [ ] (from WS-05.15) WS-08 or WS-14, only if ruling 1 is refused: delete user_sessions:<id> at the end of an account deletion.
+- [ ] (from WS-05.15) WS-05.F3: the case of a turn during a deletion exists now. On the final strict run also look at erasure_reported and stores_seeded, and run all of tests/e2e in strict.
+- [ ] (from WS-05.15) WS-05.16: reauth, delete_account, erasure_status and stack_exec are in solace_testing.e2e.
+- [ ] (from WS-05.15) WS-11.18: the repeat test needs no edit when the orchestrator erases; only its manifest entry goes. If the orchestrator then reports later than 120 s after the deletion, the test fails with a message that says so.
+- [ ] (from WS-05.15) WS-11.18, WS-15.13, WS-16.13: the erasure entry accepts event_outbox rows of orchestrator-service, therapy-service and diagnosis-service only. A dead letter, or an outbox row of any other service, is a real failure.
+- [ ] (from WS-05.15) WS-05.16: redis_keys_holding (searches names and values) and token_session_id are available in solace_testing.e2e.
+- [ ] (from WS-05.15) Any task that adds a column to users must put it on one of the four lists in tests/e2e/test_w3_privacy.py (PERSON, STAYS_IN_USERS, CHANGES_IN_USERS, EMPTY_BEFORE), or the real-database test fails. A personal column must also be filled in _fill_account and cleared in anonymize().
+- [ ] (from WS-11.10) WS-16.12: the five files are ready. Seed sessions ...d000-000000000001 and ...-000000000002 for user ...a000-000000000001, and ...-000000000003 for ...a000-000000000002. Send X-Turn-ID 00000000-0000-4000-e000-000000000001 through auth_headers. Then remove the entry orchestrator-diagnosis.
+- [ ] (from WS-11.10) WS-11.13: the fallbacks of both agents set fallback_mode; a 403 is success=False with error 'session_refused'.
+- [ ] (from WS-11.10) WS-11.14, 11.16, 11.17 (socket loop): 'ending' starts in the finally block and is awaited last, after writes.drain().
+- [ ] (from WS-11.10) Owner of diagnosis_agent.py: extract_symptoms has no caller and does not fit the provider's schema; HypothesisDTO and DifferentialDTO are used by tests only. All were left alone.
+- [ ] (from WS-11.10) Tick in handoffs.md: 121 to 123, 605, 741, 866, 1011 and 1016 (the parts for WS-11.10), 1087, 1096, 1168 (the part for 11.10).
+- [ ] (from WS-11.10) WS-11.14, 11.16 and 11.17 (socket loop): the finally of websocket_chat_endpoint now calls _end_unless_back when the last socket of a thread closes. Nothing awaits it, and the `ending` variable is gone.
+- [ ] (from WS-11.10) WS-16.12: unchanged from the report. The five contract files are ready, with the seed ids named there; it removes the entry orchestrator-diagnosis.
+- [ ] (from WS-11.10) Owner of handoffs.md:120 (more than one worker or replica): before test_mvp_170_one_orchestrator_process_is_deployed is changed, count the open sockets over all processes. Also store a mark for the thread before each /assess, cleared by a calm answer, that end_provider_sessions reads.

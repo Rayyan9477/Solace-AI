@@ -32080,6 +32080,72 @@ index 3647cd1..7bc7d9d 100644
      uow.sessions.save = AsyncMock(side_effect=RuntimeError("DB pool exhausted"))
  
      orchestrator = TherapyOrchestrator(
+diff --git a/services/therapy_service/tests/test_gdpr_erasure.py b/services/therapy_service/tests/test_gdpr_erasure.py
+index 20e1791..029e858 100644
+--- a/services/therapy_service/tests/test_gdpr_erasure.py
++++ b/services/therapy_service/tests/test_gdpr_erasure.py
+@@ -39,7 +39,8 @@ from solace_infrastructure.gdpr.erasure import (
+     ErasureReport,
+     UserDataErasure,
+ )
+-from solace_security.middleware import get_current_user
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
+ from solace_security.phi_codec import PHICodec
+ 
+ 
+@@ -319,13 +320,8 @@ class _FakeOrchestrator:
+         return self._report
+ 
+ 
+-class _FakeUser:
+-    def __init__(self, user_id, roles=()) -> None:
+-        self.user_id = str(user_id)
+-        self._roles = list(roles)
+-
+-    def has_any_role(self, roles) -> bool:
+-        return bool(set(self._roles) & set(roles))
++def _user(user_id, roles=()) -> AuthenticatedUser:
++    return AuthenticatedUser(user_id=str(user_id), token_type=TokenType.ACCESS, roles=list(roles))
+ 
+ 
+ def _client(orchestrator, user) -> TestClient:
+@@ -344,7 +340,7 @@ def test_endpoint_owner_can_erase_own_data() -> None:
+         complete=True,
+     )
+     orch = _FakeOrchestrator(report=report)
+-    client = _client(orch, _FakeUser(user_id))
++    client = _client(orch, _user(user_id))
+ 
+     resp = client.delete(f"/api/v1/therapy/users/{user_id}")
+ 
+@@ -358,7 +354,7 @@ def test_endpoint_owner_can_erase_own_data() -> None:
+ def test_endpoint_rejects_non_owner_non_admin() -> None:
+     user_id = uuid4()
+     orch = _FakeOrchestrator(report=ErasureReport(user_id=str(user_id), complete=True))
+-    client = _client(orch, _FakeUser(uuid4()))  # a different, non-admin user
++    client = _client(orch, _user(uuid4()))  # a different, non-admin user
+ 
+     resp = client.delete(f"/api/v1/therapy/users/{user_id}")
+ 
+@@ -371,7 +367,7 @@ def test_endpoint_admin_can_erase_other_user() -> None:
+     user_id = uuid4()
+     report = ErasureReport(user_id=str(user_id), deleted={"therapy_redis": 1}, complete=True)
+     orch = _FakeOrchestrator(report=report)
+-    client = _client(orch, _FakeUser(uuid4(), roles=["admin"]))
++    client = _client(orch, _user(uuid4(), roles=["admin"]))
+ 
+     resp = client.delete(f"/api/v1/therapy/users/{user_id}")
+ 
+@@ -388,7 +384,7 @@ def test_endpoint_reports_partial_erasure_as_conflict() -> None:
+         complete=False,
+     )
+     orch = _FakeOrchestrator(exc=ErasureIncomplete(partial))
+-    client = _client(orch, _FakeUser(user_id))
++    client = _client(orch, _user(user_id))
+ 
+     resp = client.delete(f"/api/v1/therapy/users/{user_id}")
+ 
 diff --git a/services/therapy_service/tests/test_mvp_022_contract_orchestrator_therapy.py b/services/therapy_service/tests/test_mvp_022_contract_orchestrator_therapy.py
 new file mode 100644
 index 0000000..599bbc6
@@ -35321,10 +35387,10 @@ index 7bdc27b..b038206 100644
      await asyncio.wait_for(client.at_exec.wait(), timeout=5)
 diff --git a/services/therapy_service/tests/test_mvp_201_message_locale.py b/services/therapy_service/tests/test_mvp_201_message_locale.py
 new file mode 100644
-index 0000000..5658c31
+index 0000000..860cde3
 --- /dev/null
 +++ b/services/therapy_service/tests/test_mvp_201_message_locale.py
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,216 @@
 +"""D-29: therapy uses the orchestrator's relayed locale; a direct caller's body locale only refines its own claim."""
 +from __future__ import annotations
 +
@@ -35343,11 +35409,12 @@ index 0000000..5658c31
 +from services.therapy_service.src.infrastructure import get_llm_prompt, get_therapy_prompt
 +from services.therapy_service.src.main import create_application
 +from services.therapy_service.src.schemas import MessageRequest, RiskLevel
++from services.therapy_service.tests.test_mvp_098_risk_aware_fallback import ELEVATED_TEXT
 +from services.therapy_service.tests.test_mvp_201_crisis_reply_integrity import (
 +    CRITICAL_MESSAGE,
 +    NORMAL,
 +)
-+from solace_clinical import crisis_resources, screen_text
++from solace_clinical import crisis_resources, resources, screen_text
 +from solace_clinical.resources import FALLBACK_RESOURCES
 +from solace_security.auth import TokenType
 +from solace_security.middleware import AuthenticatedUser, get_current_user
@@ -35480,25 +35547,72 @@ index 0000000..5658c31
 +    assert all(entry["contact"] in prompt for entry in FALLBACK_RESOURCES)
 +
 +
-+@pytest.mark.parametrize("text", [CRITICAL_MESSAGE, NORMAL], ids=["crisis", "calm"])
-+async def test_d29_no_log_entry_of_the_service_holds_the_locale(text) -> None:
++def _assert_no_locale(logs: list, *tags: str) -> None:
++    """No value of any line holds the user's tag, the lines of the shared packages included."""
++    assert not [entry for entry in logs for value in entry.values() for tag in tags if tag.lower() in str(value).lower()]
++
++
++@pytest.mark.parametrize("case,status_code", [
++    ("crisis", 200), ("elevated", 200), ("at-risk-session", 200), ("no-plan", 200), ("foreign-session", 403),
++    ("unknown-session", 404), ("calm", 200)])
++async def test_d29_no_log_line_of_a_message_holds_the_locale(case, status_code) -> None:
++    """The lines of one request share its ids, so a tag in any of them would join a country to a crisis turn."""
++    llm = _Llm() if case in ("elevated", "at-risk-session") else None
++    orch = await _orch(llm)
++    sid = (await orch.start_session(UID, uuid4(), {})).session_id
++    if case == "at-risk-session":
++        orch._session_manager.get_session(sid).current_risk = RiskLevel.HIGH
++    elif case == "unknown-session":
++        sid = uuid4()
++    elif case in ("no-plan", "foreign-session"):
++        session = SessionState(user_id=UID if case == "no-plan" else uuid4(), current_risk=RiskLevel.HIGH)
++        orch._session_manager.put_session(session)
++        sid = session.session_id
++    text = {"elevated": ELEVATED_TEXT, "at-risk-session": NORMAL, "no-plan": NORMAL, "calm": NORMAL}.get(
++        case, CRITICAL_MESSAGE)
++    with capture_logs() as logs:
++        response = await _send(orch, sid, _principal("obo", None), "fr-FR", text)
++    assert response.status_code == status_code
++    _assert_no_locale(logs, "fr-FR", "fr_FR")
++    assert "message_received" in {entry["event"] for entry in logs}
++    # The missing resources are still reported, each time that they are shown.
++    fallback = [entry for entry in logs if entry["event"] == "crisis_resources_locale_fallback"]
++    assert fallback == ([] if case == "calm" else [
++        {"event": "crisis_resources_locale_fallback", "log_level": "warning", "reason": "unknown_locale"}])
++
++
++async def test_d29_the_domain_logs_no_locale_either() -> None:
 +    orch = await _orch()
 +    start = await orch.start_session(UID, uuid4(), {})
 +    with capture_logs() as logs:
-+        await _send(orch, start.session_id, _principal("obo", None), "fr-FR", text)
-+    # solace_clinical warns that it has no resources for a country. That line holds nothing else (WS-12.2).
-+    fallback = [entry for entry in logs if entry["event"] == "crisis_resources_locale_fallback"]
-+    assert all(set(entry) == {"event", "log_level", "reason", "locale_tag"} for entry in fallback)
-+    others = [entry for entry in logs if entry not in fallback]
-+    assert "message_received" in {entry["event"] for entry in others}
-+    assert not any("fr" in str(value).lower().replace("_", "-").split("-") or "fr-FR" in str(value)
-+                   for entry in others for value in entry.values())
++        result = await orch.process_message(start.session_id, UID, CRITICAL_MESSAGE, [], locale="fr-FR")
++    assert all(resource["contact"] in result.response_text for resource in crisis_resources("fr-FR"))
++    _assert_no_locale(logs, "fr-FR")
++    assert "crisis_resources_locale_fallback" in {entry["event"] for entry in logs}
++
++
++async def test_d29_a_refused_locale_is_not_logged() -> None:
++    tag = "synthetic-tag-" + "x" * 30
++    with capture_logs() as logs:
++        response = await _send(await _orch(), uuid4(), _principal("obo", None), tag)
++    assert response.status_code == 422
++    _assert_no_locale(logs, tag)
++
++
++def test_d29_a_locale_with_resources_of_its_own_is_served_as_it_is(monkeypatch) -> None:
++    """The day a clinician adds a country, its users get its resources and not the fallback."""
++    request = MessageRequest(session_id=uuid4(), user_id=UID, message="x", locale="fr_fr")
++    assert therapy_api.message_locale(_principal("obo", None), request) == "und"
++    entry = {"name": "Synthetic line", "contact": "Call 000 0000"}
++    monkeypatch.setattr(resources, "_REGISTRY", {**resources._REGISTRY, "fr-FR": resources.LocaleResources("1", (entry,))})
++    assert therapy_api.message_locale(_principal("obo", None), request) == "fr-FR"
++    assert therapy_api.message_locale(_principal("direct", "fr-FR"), request) == "fr-FR"
 diff --git a/services/therapy_service/tests/test_mvp_207_phi_free_logs.py b/services/therapy_service/tests/test_mvp_207_phi_free_logs.py
 new file mode 100644
-index 0000000..7fac94d
+index 0000000..65fb071
 --- /dev/null
 +++ b/services/therapy_service/tests/test_mvp_207_phi_free_logs.py
-@@ -0,0 +1,474 @@
+@@ -0,0 +1,503 @@
 +"""MVP-207: therapy logs never carry a diagnosis, crisis text or category codes, and PHI routes are audited.
 +
 +Synthetic data only."""
@@ -35803,8 +35917,9 @@ index 0000000..7fac94d
 +
 +
 +# The status and the person of a request for the session of another user. The route knows the owner only where it reads
-+# the session; the text of the two others names the caller. Homework answers 404 for any session that is not the caller's.
-+FOREIGN = {"message": (403, UID), "end": (403, UID), "homework": (404, None), "state": (403, OTHER),
++# the session. It never names the caller: the row would read as access to their own data. Homework answers 404 for any
++# session that is not the caller's.
++FOREIGN = {"message": (403, None), "end": (403, None), "homework": (404, None), "state": (403, OTHER),
 +           "plan": (403, OTHER), "delete": (403, OTHER)}
 +
 +
@@ -35838,8 +35953,34 @@ index 0000000..7fac94d
 +async def test_mvp_091_a_session_that_does_not_exist_names_no_owner(trail, route) -> None:
 +    sid = uuid4()
 +    assert (await _call_session_route(await _orch(), route, sid)).status_code == 404
-+    subject = UID if route in ("message", "end") else None  # their body names the caller
-+    assert trail.rows == [_row(route, 404, AuditOutcome.DENIED, subject=subject, session=sid)]
++    assert trail.rows == [_row(route, 404, AuditOutcome.DENIED, subject=None, session=sid)]
++
++
++@pytest.mark.parametrize("named,subject", [(UID, None), (OTHER, OTHER)], ids=["caller", "another-user"])
++@pytest.mark.parametrize("route", ["message", "end"])
++async def test_mvp_091_a_body_for_another_session_than_the_path_does_not_name_the_caller(
++    trail, route, named, subject,
++) -> None:
++    sid, make = uuid4(), SESSION_ROUTES[route][3]
++    response = await _call(await _orch(), "POST", f"/sessions/{sid}/{route}", make(uuid4(), named))
++    assert response.status_code == 400
++    assert trail.rows == [_row(route, 400, AuditOutcome.FAILURE, subject=subject, session=sid)]
++
++
++async def test_mvp_091_a_turn_that_fails_after_the_owner_check_names_the_owner(trail) -> None:
++    """A session without its plan: the turn is refused, but it did read the session of this user."""
++    orch, session = await _orch(), SessionState(user_id=UID)
++    orch._session_manager.put_session(session)
++    assert (await _call_session_route(orch, "message", session.session_id)).status_code == 409
++    assert trail.rows == [_row("message", 409, AuditOutcome.FAILURE, subject=UID, session=session.session_id)]
++
++
++@pytest.mark.parametrize("route", ["message", "end"])
++async def test_mvp_091_a_service_without_a_session_store_names_no_owner(trail, route) -> None:
++    orch, sid = await _orch(), uuid4()
++    orch._session_manager = None
++    assert (await _call_session_route(orch, route, sid)).status_code == 500
++    assert trail.rows == [_row(route, 500, AuditOutcome.FAILURE, subject=None, session=sid)]
 +
 +
 +@each_session_route
@@ -35848,6 +35989,7 @@ index 0000000..7fac94d
 +    assert (await _call_session_route(_Fails(), route, sid)).status_code == 500
 +    [(event, row)] = trail.rows
 +    assert (event, row["outcome"], row["resource_id"]) == (SESSION_ROUTES[route][0], AuditOutcome.FAILURE, str(sid))
++    assert row["subject_user_id"] is None  # nobody knows whose session it is
 +    assert row["details"]["status_code"] == 500 and SECRET not in repr(row)
 +
 +
@@ -35885,16 +36027,17 @@ index 0000000..7fac94d
 +
 +@pytest.mark.parametrize("form", [{"via_service": "orchestrator-service"},
 +                                  {"metadata": {"via_service": "orchestrator-service"}}], ids=["field", "metadata"])
-+async def test_mvp_091_an_on_behalf_of_call_names_the_service_and_the_user(trail, form) -> None:
++@pytest.mark.parametrize("route", ["message", "end", "state"])
++async def test_mvp_091_an_on_behalf_of_call_names_the_service_and_the_user(trail, route, form) -> None:
 +    principal = AuthenticatedUser(user_id=str(UID), token_type=TokenType.SERVICE, roles=["user"], **form)
 +    orch = await _orch()
 +    sid = (await orch.start_session(UID, uuid4(), {})).session_id
 +    foreign = (await orch.start_session(OTHER, uuid4(), {})).session_id
 +    for session in (sid, foreign, uuid4()):
-+        await _call_session_route(orch, "state", session, principal=principal)
++        await _call_session_route(orch, route, session, principal=principal)
 +    rows = [row for _event, row in trail.rows]
 +    assert {(row["actor_id"], row["actor_type"]) for row in rows} == {("orchestrator-service", "service")}
-+    assert [row["subject_user_id"] for row in rows] == [str(UID), str(OTHER), None]
++    assert [row["subject_user_id"] for row in rows] == [str(UID), str(OTHER) if route == "state" else None, None]
 +    assert {row["details"]["via_service"] for row in rows} == {"orchestrator-service"}
 +    # The user behind the service is named where the subject column does not name them.
 +    assert [row["details"].get("on_behalf_of") for row in rows] == [None, str(UID), str(UID)]

@@ -1,0 +1,1235 @@
+diff --git a/docs/mvp/exec-state/reports/WS-11.13-report.md b/docs/mvp/exec-state/reports/WS-11.13-report.md
+new file mode 100644
+index 0000000..125f4d1
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-11.13-report.md
+@@ -0,0 +1,67 @@
++# WS-11.13: agent failures surface as degraded reasons and a fallback metric
++
++Covers MVP-076. Trees `WS-11.13:base` (`ff0ca2e99458ed8d07f3f671c032853ce0994b83`) and `WS-11.13:head` in `snapshots.log`. No git writes. **Held patch.**
++
++## What it does
++
++- `infrastructure/clients.py`: the counter `solace_orchestrator_agent_fallback_total{agent, reason}`, `fallback_reason(error)` and `record_fallback(agent, reason)`, which counts and returns `<agent>_unavailable`.
++- Therapy, diagnosis, personality, assessment and memory: a provider failure gives one code and one count for the turn. The template texts are unchanged. This holds in the node's last resort (an invalid setting) too.
++- A risk that the provider named, and the provider's own codes, stay beside the new code.
++- `fallback_on_service_error` (four agents) and `fallback_on_error` (memory) are gone. An old variable in the environment does nothing, also with a wrong value.
++- `api.py`, `websocket.py` and `graph_builder.py` are unchanged: `run_turn` already passes the codes on and leaves out a result with `fallback_mode`.
++
++| Failure | `reason` |
++|---|---|
++| no answer in time, node budget used up | `timeout` |
++| not reached, 5xx, circuit breaker open, no token, invalid setting | `unavailable` |
++| 3xx, 4xx, a session lost twice, an answer that cannot be read | `bad_response` |
++
++## Files
++
++- `src/infrastructure/clients.py`, `src/langgraph/memory_node.py`, `src/agents/{therapy,diagnosis,personality,assessment}_agent.py`
++- New: `tests/test_mvp_076_degraded_reasons.py` (97 cases)
++- Tests that follow the change:
++  - `test_agents.py`: the three `*_node_fallback` cases lose the switch and also check the code.
++  - `test_memory_node.py`: its answers carry a request, for `raise_for_status`. The case without the fallback now checks that the retrieval raises and that `process` reports it.
++  - `test_mvp_021_obo_headers.py`: the time limit is an error of the retrieval, not of the node. The case with the old switch stays.
++  - `test_mvp_020_agent_service_urls.py`, `test_mvp_159_agent_transport.py`: other settings take the place of the switch. The assessment case of `other_agent_settings_keep_their_prefix` is gone, because that agent has no other setting left.
++  - `test_mvp_078_therapy_contract.py`, `test_mvp_170_diagnosis_lifecycle.py`: with the old switch off, a failure without a risk is now the reported fallback, where an exception was expected. A refused session (403) also has `diagnosis_unavailable`.
++
++## Evidence
++
++**RED** (before any code): `88 failed, 5 passed`. 61 of them `KeyError: 'degraded'`, then `assert {} == {('memory', 'unavailable'): 1}`, `module ... has no attribute 'fallback_reason'`, and
++`{'memory_unav..._unavailable'} <= {'memory_unavailable'}` through the graph. The 5 passes are the guard that a good turn reports nothing.
++A second RED while I built it: a detection that failed, then a style answer that could not be read, counted twice (`{('personality', 'unavailable'): 1.0}` too many). Fixed.
++
++**GREEN:** `97 passed`. 15 mutations on a copy, all killed.
++
++| Regression | Result |
++|---|---|
++@@TABLE@@
++
++ruff: nothing in the new file, and no new finding in the changed ones.
++
++## Rulings
++
++1. The four rulings of the readiness file are taken as they stand (reasons; risk with code; a skipped assessment reports nothing; a failed detection is reported although a style is there).
++2. After a failed detection alone, `personality` stays in `agents` beside `personality_unavailable` - the reply does use the provider's style, and `test_mvp_169` pins that this is no fallback - cost if wrong: one flag to set.
++3. The switches are removed, not ignored - an ignored one with a wrong value would still cost the agent all its calls - cost if wrong: a setting to put back.
++4. A `ValueError` of the token maker becomes `AgentCallUnavailable` in `AgentHttpClient` - else it looks like an answer that cannot be read - cost if wrong: a label. It does not count for the circuit breaker, as before.
++5. An invalid setting is `unavailable`: the provider was not asked - cost if wrong: a label.
++6. A refused diagnosis session (403) also gives the code and `bad_response`, and still no template (ruling of WS-11.10) - nobody assessed the message - cost if wrong: one code less.
++7. `BaseServiceClient` and `MemoryServiceClient` stay - the brief does not name them, and their removal deletes tests in three files - cost if wrong: dead code for one more task.
++
++## Hand-offs
++
++- **Controller, live run (hand-offs 312 and 958):** the entry `test_w1_crisis_faults.py::test_agents_down_are_reported_on_a_normal_turn` is obsolete: `memory_unavailable` is reported and no stopped agent is listed. Remove with it the three
++  tests of `test_mvp_039_manifest_plugin.py` that read it (`..._entry_pins_the_missing_agent_code`, `..._entry_refuses_any_other_failure`, `..._entry_refuses_the_failures_of_earlier_waves`), their helpers, and the two
++  comments in `test_w1_crisis_faults.py` that call it target wave 2. I left them all. The other four entries belong to WS-11.9 to 11.12 and WS-15.9, not to this task.
++- Hand-offs 1162, 1170 (mapping) and 1190 are done. For 1190: a short message whose style call fails falls back and is not listed.
++- **WS-05.11 / controller:** the five-turn chats require an empty `degraded` in dev. A single failed call of an agent now shows there, where it was silent.
++- **WS-11.15:** the new client codes are `therapy_`, `diagnosis_`, `personality_`, `assessment_` and `memory_unavailable`.
++- **A later owner:** the two dead clients, with `test_service_integration.py`, `test_infrastructure.py` and one case in `test_mvp_162_memory_deadline.py`. No alert rule or dashboard uses the new metric yet.
++
++## Not verified
++
++- No live stack: the E2E test above has not run.
++- A user id that is no UUID counts as `bad_response` for therapy, diagnosis, assessment and memory, although nobody was asked. The edge takes the id from a verified token, so I left it.
+diff --git a/services/orchestrator_service/src/agents/assessment_agent.py b/services/orchestrator_service/src/agents/assessment_agent.py
+index 210039c..a41a98c 100644
+--- a/services/orchestrator_service/src/agents/assessment_agent.py
++++ b/services/orchestrator_service/src/agents/assessment_agent.py
+@@ -13,7 +13,7 @@ from ..infrastructure.clients import agent_node_budget
+ from ..langgraph.state_schema import (
+     OrchestratorState, AgentType, AgentResult, ProcessingPhase,
+ )
+-from .diagnosis_agent import DiagnosisAgentSettings, DiagnosisTurn
++from .diagnosis_agent import DiagnosisAgentSettings, DiagnosisTurn, without_provider
+ 
+ logger = structlog.get_logger(__name__)
+ 
+@@ -32,7 +32,6 @@ class AssessmentAgentSettings(BaseSettings):
+         default="http://localhost:8004",
+         validation_alias=AliasChoices("SERVICE_DIAGNOSIS_SERVICE_URL", "service_url"),
+     )
+-    fallback_on_service_error: bool = Field(default=True)
+     model_config = SettingsConfigDict(
+         env_prefix="ORCHESTRATOR_ASSESSMENT_AGENT_",
+         env_file=".env",
+@@ -52,6 +51,7 @@ async def assessment_agent_node(state: OrchestratorState) -> dict[str, Any]:
+     logger.info("assessment_agent_processing", user_id=state.get("user_id", ""), message_length=len(message))
+     metadata: dict[str, Any] = {"intent": "assessment"}
+     turn: DiagnosisTurn | None = None
++    update: dict[str, Any] = {}
+     # The graph hands it to the diagnosis node only, which does not run when this one makes the call.
+     dialogue = state.get("diagnosis_dialogue") or {}
+     if AgentType.DIAGNOSIS.value not in state.get("selected_agents", []):
+@@ -62,6 +62,11 @@ async def assessment_agent_node(state: OrchestratorState) -> dict[str, Any]:
+                 await turn.assess()
+         except Exception as e:
+             logger.warning("assessment_service_call_failed", error_type=type(e).__name__)
++            update = turn.update() if turn else {}
++            if turn is None or turn.result is None:
++                update = without_provider("assessment", e, update)
++        else:
++            update = turn.update()
+         metadata |= turn.signals() if turn and turn.result else {"fallback_mode": True}
+ 
+     processing_time = int((time.perf_counter() - start_time) * 1000)
+@@ -74,7 +79,6 @@ async def assessment_agent_node(state: OrchestratorState) -> dict[str, Any]:
+         metadata=metadata,
+     )
+     logger.info("assessment_agent_complete", processing_time_ms=processing_time)
+-    update = turn.update() if turn else {}
+     if "metadata" in update:
+         update["diagnosis_dialogue"] = update["metadata"]
+     return {
+diff --git a/services/orchestrator_service/src/agents/diagnosis_agent.py b/services/orchestrator_service/src/agents/diagnosis_agent.py
+index a81e27b..deb4fd6 100644
+--- a/services/orchestrator_service/src/agents/diagnosis_agent.py
++++ b/services/orchestrator_service/src/agents/diagnosis_agent.py
+@@ -16,7 +16,14 @@ import structlog
+ from pydantic import AliasChoices, Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
+-from ..infrastructure.clients import agent_client, agent_node_budget, idempotency_key, invalid_settings
++from ..infrastructure.clients import (
++    agent_client,
++    agent_node_budget,
++    fallback_reason,
++    idempotency_key,
++    invalid_settings,
++    record_fallback,
++)
+ from ..langgraph.state_schema import (
+     OrchestratorState,
+     AgentType,
+@@ -81,7 +88,6 @@ class DiagnosisAgentSettings(BaseSettings):
+     )
+     enable_differential: bool = Field(default=True)
+     enable_reasoning_chain: bool = Field(default=True)
+-    fallback_on_service_error: bool = Field(default=True)
+     min_confidence_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
+     # The successful assessments of one provider session; then the next message starts another one.
+     session_max_turns: int = Field(
+@@ -438,6 +444,11 @@ class DiagnosisTurn:
+         return idempotency_key(self._state, "diagnosis", operation)
+ 
+ 
++def without_provider(agent: str, error: Exception, update: dict[str, Any]) -> dict[str, Any]:
++    """The ``update`` of a turn whose message nobody has assessed: counted, and with the code of ``agent``."""
++    return {**update, "degraded": [*update.get("degraded", []), record_fallback(agent, fallback_reason(error))]}
++
++
+ class DiagnosisAgent:
+     """
+     Diagnosis coordination agent for the orchestrator.
+@@ -475,12 +486,9 @@ class DiagnosisAgent:
+             logger.error("diagnosis_agent_error", error_type=type(e).__name__)
+             update = turn.update() if turn else {}
+             if turn is None or turn.result is None:
+-                if isinstance(e, DiagnosisSessionRefused):
+-                    return {**self._build_failed_result("session_refused"), **update}
+-                # A risk that the provider named reaches the graph whatever the setting says.
+-                if self._settings.fallback_on_service_error or "safety_flags" in update:
+-                    return {**self._build_fallback_response(message), **update}
+-                raise
++                refused = isinstance(e, DiagnosisSessionRefused)
++                failed = self._build_failed_result("session_refused") if refused else self._build_fallback_response(message)
++                return {**failed, **without_provider("diagnosis", e, update)}
+         return {**self._build_result(turn), **turn.update()}
+ 
+     @staticmethod
+@@ -552,8 +560,7 @@ async def diagnosis_agent_node(state: OrchestratorState) -> dict[str, Any]:
+     """
+     LangGraph node function for diagnosis agent processing.
+ 
+-    It never fails the graph, not even with an invalid setting or with ``fallback_on_service_error`` off: the replies of
+-    the other agents would be lost with it.
++    It never fails the graph, not even with an invalid setting: the replies of the other agents would be lost with it.
+ 
+     Args:
+         state: Current orchestrator state
+@@ -570,4 +577,4 @@ async def diagnosis_agent_node(state: OrchestratorState) -> dict[str, Any]:
+         logger.error("diagnosis_agent_node_failed", error_type=type(e).__name__, invalid_settings=invalid_settings(e))
+         # With the declared defaults, whatever the environment says.
+         agent = DiagnosisAgent(DiagnosisAgentSettings.model_construct())
+-        return agent._build_fallback_response(state.get("current_message", ""))
++        return {**agent._build_fallback_response(state.get("current_message", "")), **without_provider("diagnosis", e, {})}
+diff --git a/services/orchestrator_service/src/agents/personality_agent.py b/services/orchestrator_service/src/agents/personality_agent.py
+index 0727674..c64d863 100644
+--- a/services/orchestrator_service/src/agents/personality_agent.py
++++ b/services/orchestrator_service/src/agents/personality_agent.py
+@@ -13,7 +13,14 @@ from pydantic import AliasChoices, Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
+ from ..events import session_uuid
+-from ..infrastructure.clients import agent_client, agent_node_budget, idempotency_key, invalid_settings
++from ..infrastructure.clients import (
++    agent_client,
++    agent_node_budget,
++    fallback_reason,
++    idempotency_key,
++    invalid_settings,
++    record_fallback,
++)
+ from ..langgraph.state_schema import (
+     OrchestratorState,
+     AgentType,
+@@ -60,7 +67,6 @@ class PersonalityAgentSettings(BaseSettings):
+         default="http://localhost:8007",
+         validation_alias=AliasChoices("SERVICE_PERSONALITY_SERVICE_URL", "service_url"),
+     )
+-    fallback_on_service_error: bool = Field(default=True)
+     enable_style_adaptation: bool = Field(default=True)
+     enable_empathy_components: bool = Field(default=True)
+     min_text_length_for_detection: int = Field(default=50)
+@@ -258,19 +264,22 @@ class PersonalityAgent:
+         )
+         try:
+             async with agent_node_budget():
+-                style_params = await self._get_personality_style(
++                style_params, failed = await self._get_personality_style(
+                     user_id=user_id,
+                     session_id=session_id,
+                     message=message,
+                     existing_style=existing_style,
+                     turn=state,
+                 )
+-            return self._build_state_update(style_params)
++            return {**self._build_state_update(style_params), **self._degraded_by(failed)}
+         except Exception as e:
+             logger.error("personality_agent_error", error_type=type(e).__name__)
+-            if self._settings.fallback_on_service_error:
+-                return self._build_fallback_response(existing_style)
+-            raise
++            return self._build_fallback_response(existing_style, e)
++
++    @staticmethod
++    def _degraded_by(error: Exception | None) -> dict[str, Any]:
++        """The code of a turn in which the provider failed, counted once; nothing without an ``error``."""
++        return {"degraded": [record_fallback("personality", fallback_reason(error))]} if error else {}
+ 
+     async def _get_personality_style(
+         self,
+@@ -279,13 +288,15 @@ class PersonalityAgent:
+         message: str,
+         existing_style: dict[str, Any],
+         turn: OrchestratorState,
+-    ) -> StyleParametersDTO:
++    ) -> tuple[StyleParametersDTO, Exception | None]:
+         """
+         The provider's style, after it was given a long enough message to detect from. A confident kept style is used
+-        as it is. A detection that fails does not stop the style request; a style request that fails raises.
++        as it is. A detection that fails does not stop the style request, and its error is returned with the style; a
++        style request that fails raises.
+         """
+         if existing_style and _is_confident(existing_style):
+-            return StyleParametersDTO.from_dict(existing_style)
++            return StyleParametersDTO.from_dict(existing_style), None
++        failed: Exception | None = None
+         if len(message) >= self._settings.min_text_length_for_detection:
+             try:
+                 await self._client.detect_personality(
+@@ -296,10 +307,11 @@ class PersonalityAgent:
+                 )
+             except Exception as e:
+                 logger.warning("personality_detection_failed", user_id=str(user_id), error_type=type(e).__name__)
++                failed = e
+         style_response = await self._client.get_style(
+             user_id, idempotency_key=idempotency_key(turn, "personality", "style")
+         )
+-        return style_response.style_parameters
++        return style_response.style_parameters, failed
+ 
+     def _build_state_update(self, style: StyleParametersDTO) -> dict[str, Any]:
+         """Build state update from style parameters."""
+@@ -320,8 +332,8 @@ class PersonalityAgent:
+             "agent_results": [agent_result.to_dict()],
+         }
+ 
+-    def _build_fallback_response(self, existing_style: dict[str, Any]) -> dict[str, Any]:
+-        """Build fallback response using existing or default style."""
++    def _build_fallback_response(self, existing_style: dict[str, Any], error: Exception | None = None) -> dict[str, Any]:
++        """Build fallback response using existing or default style. ``error`` is counted, and degrades the turn."""
+         if existing_style:
+             style = StyleParametersDTO.from_dict(existing_style)
+         else:
+@@ -334,6 +346,7 @@ class PersonalityAgent:
+         )
+         logger.warning("personality_agent_fallback_used")
+         return {
++            **self._degraded_by(error),
+             "personality_style": style.to_dict(),
+             "agent_results": [agent_result.to_dict()],
+         }
+@@ -354,8 +367,7 @@ async def personality_agent_node(state: OrchestratorState) -> dict[str, Any]:
+     """
+     LangGraph node function for personality agent processing.
+ 
+-    It never fails the graph, not even with an invalid setting or with ``fallback_on_service_error`` off: the replies of
+-    the other agents would be lost with it.
++    It never fails the graph, not even with an invalid setting: the replies of the other agents would be lost with it.
+ 
+     Args:
+         state: Current orchestrator state
+@@ -372,4 +384,4 @@ async def personality_agent_node(state: OrchestratorState) -> dict[str, Any]:
+         logger.error("personality_agent_node_failed", error_type=type(e).__name__, invalid_settings=invalid_settings(e))
+         # With the declared defaults, whatever the environment says.
+         agent = PersonalityAgent(PersonalityAgentSettings.model_construct())
+-        return agent._build_fallback_response(state.get("personality_style", {}))
++        return agent._build_fallback_response(state.get("personality_style", {}), e)
+diff --git a/services/orchestrator_service/src/agents/therapy_agent.py b/services/orchestrator_service/src/agents/therapy_agent.py
+index 32b0402..6d93bad 100644
+--- a/services/orchestrator_service/src/agents/therapy_agent.py
++++ b/services/orchestrator_service/src/agents/therapy_agent.py
+@@ -14,7 +14,14 @@ import structlog
+ from pydantic import AliasChoices, Field
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
+-from ..infrastructure.clients import agent_client, agent_node_budget, idempotency_key, invalid_settings
++from ..infrastructure.clients import (
++    agent_client,
++    agent_node_budget,
++    fallback_reason,
++    idempotency_key,
++    invalid_settings,
++    record_fallback,
++)
+ from ..langgraph.state_schema import (
+     OrchestratorState,
+     AgentType,
+@@ -93,7 +100,6 @@ class TherapyAgentSettings(BaseSettings):
+         default="http://localhost:8006",
+         validation_alias=AliasChoices("SERVICE_THERAPY_SERVICE_URL", "service_url"),
+     )
+-    fallback_on_service_error: bool = Field(default=True)
+     default_modality: str = Field(default="CBT")
+     enable_homework: bool = Field(default=True)
+     model_config = SettingsConfigDict(
+@@ -367,10 +373,7 @@ class TherapyAgent:
+         except Exception as e:
+             logger.error("therapy_agent_error", error_type=type(e).__name__)
+             found = self._found_by(turn) if turn else {}
+-            # A risk that the provider named reaches the graph whatever the setting says.
+-            if self._settings.fallback_on_service_error or "safety_flags" in found:
+-                return {**self._build_fallback_response(message, intent), **found}
+-            raise
++            return {**self._build_fallback_response(message, intent, e), **found}
+ 
+     @staticmethod
+     def _found_by(turn: _TherapyTurn) -> dict[str, Any]:
+@@ -416,8 +419,8 @@ class TherapyAgent:
+             state_update["degraded"] = result.degraded
+         return state_update
+ 
+-    def _build_fallback_response(self, message: str, intent: str) -> dict[str, Any]:
+-        """Build fallback response when Therapy Service is unavailable."""
++    def _build_fallback_response(self, message: str, intent: str, error: Exception | None = None) -> dict[str, Any]:
++        """Build fallback response when Therapy Service is unavailable. ``error`` is counted, and degrades the turn."""
+         response = self._generate_fallback_content(message, intent)
+         agent_result = AgentResult(
+             agent_type=AgentType.THERAPY,
+@@ -428,6 +431,7 @@ class TherapyAgent:
+         )
+         logger.warning("therapy_agent_fallback_used", intent=intent)
+         return {
++            **({"degraded": [record_fallback("therapy", fallback_reason(error))]} if error else {}),
+             "agent_results": [agent_result.to_dict()],
+         }
+ 
+@@ -516,8 +520,7 @@ async def therapy_agent_node(state: OrchestratorState) -> dict[str, Any]:
+     """
+     LangGraph node function for therapy agent processing.
+ 
+-    It never fails the graph, not even with an invalid setting or with ``fallback_on_service_error`` off: the replies of
+-    the other agents would be lost with it.
++    It never fails the graph, not even with an invalid setting: the replies of the other agents would be lost with it.
+ 
+     Args:
+         state: Current orchestrator state
+@@ -534,4 +537,4 @@ async def therapy_agent_node(state: OrchestratorState) -> dict[str, Any]:
+         logger.error("therapy_agent_node_failed", error_type=type(e).__name__, invalid_settings=invalid_settings(e))
+         # With the declared defaults, whatever the environment says.
+         agent = TherapyAgent(TherapyAgentSettings.model_construct())
+-        return agent._build_fallback_response(state.get("current_message", ""), state.get("intent", "general_chat"))
++        return agent._build_fallback_response(state.get("current_message", ""), state.get("intent", "general_chat"), e)
+diff --git a/services/orchestrator_service/src/infrastructure/clients.py b/services/orchestrator_service/src/infrastructure/clients.py
+index be612bc..b70e182 100644
+--- a/services/orchestrator_service/src/infrastructure/clients.py
++++ b/services/orchestrator_service/src/infrastructure/clients.py
+@@ -13,7 +13,7 @@ from enum import Enum
+ from http.cookiejar import CookieJar, DefaultCookiePolicy
+ from ipaddress import IPv4Address, IPv6Address, ip_address
+ from socket import inet_aton
+-from typing import TYPE_CHECKING, Any, Generic, TypeVar
++from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
+ from urllib.parse import urlsplit
+ from uuid import UUID
+ import asyncio
+@@ -21,9 +21,11 @@ import random
+ import re
+ import structlog
+ import httpx
++from prometheus_client import Counter
+ from pydantic import Field, ValidationError
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ from solace_infrastructure.runtime import StartupDependencyError, is_strict_environment
++from solace_infrastructure.runtime.metrics import _metric
+ from solace_security.service_auth import service_auth_headers
+ 
+ from ..config import ServiceEndpoints, get_config
+@@ -402,7 +404,7 @@ class AgentCallTimeout(TimeoutError):  # noqa: N818 - named in the plan's interf
+ 
+ 
+ class AgentCallUnavailable(Exception):  # noqa: N818 - like AgentCallTimeout
+-    """A provider was not asked, because it failed too often just now."""
++    """A provider was not asked: it failed too often just now, or no token could be made for the call."""
+ 
+ 
+ class AgentTransportSettings(BaseSettings):
+@@ -489,7 +491,7 @@ class AgentHttpClient:
+ 
+         Raises:
+             AgentCallTimeout: No answer in ``timeout_seconds`` (or the client's own limit), or the node's time is over.
+-            AgentCallUnavailable: The provider failed too often just now, and was not asked.
++            AgentCallUnavailable: The provider was not asked: it failed too often just now, or there is no token.
+             httpx.RequestError: The request could not be sent, or its answer not be read.
+         """
+         headers = {"Idempotency-Key": idempotency_key} if idempotency_key else {}
+@@ -545,7 +547,11 @@ class AgentHttpClient:
+     async def _send(
+         self, method: str, path: str, user_id: str | None, headers: dict[str, str], content: dict[str, Any]
+     ) -> httpx.Response:
+-        auth = await service_auth_headers(self._service, on_behalf_of=user_id)
++        try:
++            auth = await service_auth_headers(self._service, on_behalf_of=user_id)
++        except ValueError as e:  # else it would pass for an answer that cannot be read
++            logger.warning("agent_call_skipped", service=self._service, reason="no_token", error_type=type(e).__name__)
++            raise AgentCallUnavailable(f"{self._service} is not asked: no token could be made") from e
+         return await self._http.request(method, path, headers={**headers, **auth}, **content)
+ 
+     def get_health(self) -> dict[str, Any]:
+@@ -651,6 +657,39 @@ def idempotency_key(state: Mapping[str, Any], provider: str, operation: str) ->
+     return f"{turn_id}:{provider}:{operation}" if turn_id else None
+ 
+ 
++FallbackReason = Literal["unavailable", "timeout", "bad_response"]
++
++AGENT_FALLBACK_TOTAL = _metric(
++    Counter,
++    "solace_orchestrator_agent_fallback_total",
++    "Turns in which an agent went on without its provider, or without a part of it, by agent and reason.",
++    ("agent", "reason"),
++)
++
++
++def fallback_reason(error: Exception) -> FallbackReason:
++    """
++    Why an agent got nothing usable from its provider.
++
++    ``timeout``: no answer in time, or the time of the node is over. ``unavailable``: not reached, a 5xx, or not asked
++    (circuit breaker, token, an invalid setting). ``bad_response``: a refusal, or an answer that cannot be read.
++    """
++    if isinstance(error, TimeoutError):
++        return "timeout"
++    if isinstance(error, httpx.HTTPStatusError):
++        return "unavailable" if error.response.status_code >= 500 else "bad_response"
++    # A RuntimeError is no answer either: no service auth, or a client that is closed. ValidationError: the settings.
++    if isinstance(error, AgentCallUnavailable | httpx.RequestError | ValidationError | RuntimeError):
++        return "unavailable"
++    return "bad_response"
++
++
++def record_fallback(agent: str, reason: FallbackReason) -> str:
++    """Count that ``agent`` went on without its provider, once for each turn; return the degraded code of the turn."""
++    AGENT_FALLBACK_TOTAL.labels(agent=agent, reason=reason).inc()
++    return f"{agent}_unavailable"
++
++
+ def invalid_settings(error: Exception) -> list[str]:
+     """The names of the settings that ``error`` refuses, for the log; never their values. Empty for another error."""
+     return [str(e["loc"][0]) for e in error.errors() if e["loc"]] if isinstance(error, ValidationError) else []
+diff --git a/services/orchestrator_service/src/langgraph/memory_node.py b/services/orchestrator_service/src/langgraph/memory_node.py
+index ad059cb..9832fa5 100644
+--- a/services/orchestrator_service/src/langgraph/memory_node.py
++++ b/services/orchestrator_service/src/langgraph/memory_node.py
+@@ -19,12 +19,18 @@ from .state_schema import (
+     ProcessingPhase,
+ )
+ from ..events import session_uuid
+-from ..infrastructure.clients import AgentHttpClient, agent_client, idempotency_key, invalid_settings
++from ..infrastructure.clients import (
++    AgentHttpClient,
++    agent_client,
++    fallback_reason,
++    idempotency_key,
++    invalid_settings,
++    record_fallback,
++)
+ 
+ logger = structlog.get_logger(__name__)
+ 
+ _MEMORY_SERVICE = "memory-service"
+-MEMORY_UNAVAILABLE = "memory_unavailable"
+ # The longest content that the memory service accepts; a longer one would be a 422 and the whole message lost.
+ MAX_STORED_CHARS = 10_000
+ 
+@@ -41,7 +47,6 @@ class MemoryNodeSettings(BaseSettings):
+     token_budget: int = Field(default=8000, ge=1000, le=32000)
+     include_safety_context: bool = Field(default=True)
+     include_therapeutic_context: bool = Field(default=True)
+-    fallback_on_error: bool = Field(default=True)
+     # The whole retrieval, which is one call. It runs before the supervisor asks the LLM about a crisis,
+     # so it gets a small part of the turn's time (20 s).
+     timeout_seconds: float = Field(default=3.0, ge=1.0, le=10.0)
+@@ -101,9 +106,7 @@ class MemoryRetrievalNode:
+             return self._build_state_update(result, success=True)
+         except Exception as e:
+             logger.error("memory_retrieval_error", error_type=type(e).__name__)
+-            if self._settings.fallback_on_error:
+-                return self._build_empty_context(error=type(e).__name__)
+-            raise
++            return self._build_empty_context(error=e)
+ 
+     async def _retrieve_context(
+         self,
+@@ -140,9 +143,7 @@ class MemoryRetrievalNode:
+ 
+         elapsed_ms = (datetime.now(timezone.utc) - start_time).total_seconds() * 1000
+ 
+-        if not response.is_success:
+-            raise RuntimeError(f"Memory service request failed: HTTP {response.status_code}")
+-
++        response.raise_for_status()
+         data = response.json()
+ 
+         logger.info(
+@@ -206,8 +207,9 @@ class MemoryRetrievalNode:
+         }
+ 
+     @staticmethod
+-    def _build_empty_context(error: str | None = None) -> dict[str, Any]:
+-        """Build empty context when retrieval fails or is disabled. A failure, ``error``, degrades the turn."""
++    def _build_empty_context(error: Exception | None = None) -> dict[str, Any]:
++        """Build empty context when retrieval fails or is disabled. ``error`` is counted, and degrades the turn."""
++        error_type = type(error).__name__ if error else None
+         agent_result = AgentResult(
+             agent_type=AgentType.MEMORY,
+             success=False,
+@@ -215,14 +217,14 @@ class MemoryRetrievalNode:
+             metadata={
+                 "phase": "memory_retrieval",
+                 "fallback_mode": True,
+-                "error": error,
++                "error": error_type,
+             },
+         )
+ 
+-        logger.warning("memory_retrieval_fallback", error=error)
++        logger.warning("memory_retrieval_fallback", error=error_type)
+ 
+         return {
+-            **({"degraded": [MEMORY_UNAVAILABLE]} if error else {}),
++            **({"degraded": [record_fallback("memory", fallback_reason(error))]} if error else {}),
+             "conversation_context": "",
+             "assembled_context": "",
+             "memory_sources": [],
+@@ -260,8 +262,7 @@ async def memory_retrieval_node(state: OrchestratorState) -> dict[str, Any]:
+     """
+     LangGraph node function for memory retrieval processing.
+ 
+-    It never fails the graph, not even with an invalid setting or with ``fallback_on_error`` off: the LLM is asked
+-    about a crisis only after it.
++    It never fails the graph, not even with an invalid setting: the LLM is asked about a crisis only after it.
+ 
+     Args:
+         state: Current orchestrator state
+@@ -273,7 +274,7 @@ async def memory_retrieval_node(state: OrchestratorState) -> dict[str, Any]:
+         return await _get_memory_node().process(state)
+     except Exception as e:
+         logger.error("memory_node_failed", error_type=type(e).__name__, invalid_settings=invalid_settings(e))
+-        return MemoryRetrievalNode._build_empty_context(error=type(e).__name__)
++        return MemoryRetrievalNode._build_empty_context(error=e)
+ 
+ 
+ class MemoryTurnWriter:
+diff --git a/services/orchestrator_service/tests/test_agents.py b/services/orchestrator_service/tests/test_agents.py
+index b702344..3d7097a 100644
+--- a/services/orchestrator_service/tests/test_agents.py
++++ b/services/orchestrator_service/tests/test_agents.py
+@@ -704,30 +704,30 @@ class TestNodeFunctions:
+     @pytest.mark.asyncio
+     async def test_diagnosis_agent_node_fallback(self):
+         """Test diagnosis_agent_node with fallback."""
+-        settings = DiagnosisAgentSettings(fallback_on_service_error=True)
+-        agent = DiagnosisAgent(settings)
++        agent = DiagnosisAgent(DiagnosisAgentSettings())
+         state = create_initial_state("user-1", "session-1", "I've been feeling tired")
+         result = await agent.process(state)
+         assert "agent_results" in result
++        assert result["degraded"] == ["diagnosis_unavailable"]
+ 
+     @pytest.mark.asyncio
+     async def test_therapy_agent_node_fallback(self):
+         """Test therapy_agent_node with fallback."""
+-        settings = TherapyAgentSettings(fallback_on_service_error=True)
+-        agent = TherapyAgent(settings)
++        agent = TherapyAgent(TherapyAgentSettings())
+         state = create_initial_state("user-1", "session-1", "I feel anxious")
+         state["intent"] = "emotional_support"
+         result = await agent.process(state)
+         assert "agent_results" in result
++        assert result["degraded"] == ["therapy_unavailable"]
+ 
+     @pytest.mark.asyncio
+     async def test_personality_agent_node_fallback(self):
+         """Test personality_agent_node with fallback."""
+-        settings = PersonalityAgentSettings(fallback_on_service_error=True)
+-        agent = PersonalityAgent(settings)
++        agent = PersonalityAgent(PersonalityAgentSettings())
+         state = create_initial_state("user-1", "session-1", "Hello there")
+         result = await agent.process(state)
+         assert "personality_style" in result
++        assert result["degraded"] == ["personality_unavailable"]
+ 
+ 
+ # ============================================================================
+diff --git a/services/orchestrator_service/tests/test_memory_node.py b/services/orchestrator_service/tests/test_memory_node.py
+index ebc7a11..ab816b8 100644
+--- a/services/orchestrator_service/tests/test_memory_node.py
++++ b/services/orchestrator_service/tests/test_memory_node.py
+@@ -11,6 +11,10 @@ from services.orchestrator_service.src.langgraph.memory_node import MemoryRetrie
+ from services.orchestrator_service.src.langgraph.state_schema import create_initial_state, OrchestratorState, ProcessingPhase
+ 
+ 
++def _response(status, body):
++    return httpx.Response(status, json=body, request=httpx.Request("POST", "http://memory-service:8005/api/v1/memory/context"))
++
++
+ @pytest.fixture
+ def mock_memory_client():
+     """The client of the Memory Service; ``post_json`` is what the node calls."""
+@@ -59,7 +63,7 @@ class TestMemoryRetrievalNode:
+         self, mock_memory_client, sample_state, sample_memory_response
+     ):
+         """Test successful memory retrieval."""
+-        mock_memory_client.post_json.return_value = httpx.Response(200, json=sample_memory_response)
++        mock_memory_client.post_json.return_value = _response(200, sample_memory_response)
+ 
+         # Create node and process
+         settings = MemoryNodeSettings(enable_retrieval=True)
+@@ -110,9 +114,9 @@ class TestMemoryRetrievalNode:
+         self, mock_memory_client, sample_state
+     ):
+         """Test memory retrieval with service error and fallback enabled."""
+-        mock_memory_client.post_json.return_value = httpx.Response(503, json={"detail": "Service unavailable"})
++        mock_memory_client.post_json.return_value = _response(503, {"detail": "Service unavailable"})
+ 
+-        settings = MemoryNodeSettings(enable_retrieval=True, fallback_on_error=True)
++        settings = MemoryNodeSettings(enable_retrieval=True)
+         node = MemoryRetrievalNode(settings=settings)
+ 
+         result = await node.process(sample_state)
+@@ -124,23 +128,24 @@ class TestMemoryRetrievalNode:
+         assert result["agent_results"][0]["success"] is False
+ 
+     @pytest.mark.asyncio
+-    async def test_memory_retrieval_service_error_without_fallback(
++    async def test_memory_retrieval_service_error_is_raised_to_the_node(
+         self, mock_memory_client, sample_state
+     ):
+-        """Test memory retrieval with service error and fallback disabled."""
+-        mock_memory_client.post_json.return_value = httpx.Response(503, json={"detail": "Service unavailable"})
++        """The retrieval itself raises for an error status; ``process`` turns that into the empty context."""
++        mock_memory_client.post_json.return_value = _response(503, {"detail": "Service unavailable"})
+ 
+-        settings = MemoryNodeSettings(enable_retrieval=True, fallback_on_error=False)
++        settings = MemoryNodeSettings(enable_retrieval=True)
+         node = MemoryRetrievalNode(settings=settings)
+ 
+         # Verify exception is raised
+-        with pytest.raises(RuntimeError, match="Memory service request failed"):
+-            await node.process(sample_state)
++        with pytest.raises(httpx.HTTPStatusError, match="503"):
++            await node._retrieve_context(sample_state["user_id"], sample_state["session_id"], "Test message")
++        assert (await node.process(sample_state))["degraded"] == ["memory_unavailable"]
+ 
+     @pytest.mark.asyncio
+     async def test_memory_node_function(self, mock_memory_client, sample_state, sample_memory_response):
+         """Test the standalone memory_retrieval_node function."""
+-        mock_memory_client.post_json.return_value = httpx.Response(200, json=sample_memory_response)
++        mock_memory_client.post_json.return_value = _response(200, sample_memory_response)
+ 
+         result = await memory_retrieval_node(sample_state)
+ 
+@@ -170,7 +175,7 @@ class TestMemoryRetrievalNode:
+             current_message="Test message",
+         )
+ 
+-        settings = MemoryNodeSettings(enable_retrieval=True, fallback_on_error=True)
++        settings = MemoryNodeSettings(enable_retrieval=True)
+         node = MemoryRetrievalNode(settings=settings)
+ 
+         result = await node.process(invalid_state)
+@@ -182,7 +187,7 @@ class TestMemoryRetrievalNode:
+     @pytest.mark.asyncio
+     async def test_client_session_id_is_mapped(self, mock_memory_client, sample_state, sample_memory_response):
+         """A session id that is no UUID maps through session_uuid; only the user id must be one."""
+-        mock_memory_client.post_json.return_value = httpx.Response(200, json=sample_memory_response)
++        mock_memory_client.post_json.return_value = _response(200, sample_memory_response)
+         node = MemoryRetrievalNode(settings=MemoryNodeSettings(enable_retrieval=True))
+ 
+         result = await node.process({**sample_state, "session_id": "also-invalid"})
+diff --git a/services/orchestrator_service/tests/test_mvp_020_agent_service_urls.py b/services/orchestrator_service/tests/test_mvp_020_agent_service_urls.py
+index 1058b49..baf85f3 100644
+--- a/services/orchestrator_service/tests/test_mvp_020_agent_service_urls.py
++++ b/services/orchestrator_service/tests/test_mvp_020_agent_service_urls.py
+@@ -57,10 +57,16 @@ def test_mvp_020_a_bare_service_url_never_wins_over_the_compose_name(compose_env
+     assert settings().service_url == PEERS[variable]
+ 
+ 
+-@pytest.mark.parametrize("settings,name,variable,default", AGENTS)
+-def test_mvp_020_other_agent_settings_keep_their_prefix(monkeypatch, settings, name, variable, default):
+-    monkeypatch.setenv(f"ORCHESTRATOR_{name}_AGENT_FALLBACK_ON_SERVICE_ERROR", "false")
+-    assert settings().fallback_on_service_error is False
++# The assessment agent has no other setting.
++@pytest.mark.parametrize("settings,variable,field", [
++    pytest.param(TherapyAgentSettings, "ORCHESTRATOR_THERAPY_AGENT_ENABLE_HOMEWORK", "enable_homework", id="therapy"),
++    pytest.param(DiagnosisAgentSettings, "ORCHESTRATOR_DIAGNOSIS_AGENT_ENABLE_DIFFERENTIAL", "enable_differential", id="diagnosis"),
++    pytest.param(PersonalityAgentSettings, "ORCHESTRATOR_PERSONALITY_AGENT_ENABLE_STYLE_ADAPTATION", "enable_style_adaptation",
++                 id="personality"),
++])
++def test_mvp_020_other_agent_settings_keep_their_prefix(monkeypatch, settings, variable, field):
++    monkeypatch.setenv(variable, "false")
++    assert getattr(settings(), field) is False
+ 
+ 
+ @pytest.mark.parametrize("env", ["production", "staging"])
+diff --git a/services/orchestrator_service/tests/test_mvp_021_obo_headers.py b/services/orchestrator_service/tests/test_mvp_021_obo_headers.py
+index c1cc6fe..9ca4add 100644
+--- a/services/orchestrator_service/tests/test_mvp_021_obo_headers.py
++++ b/services/orchestrator_service/tests/test_mvp_021_obo_headers.py
+@@ -290,13 +290,14 @@ def test_mvp_162_the_limit_is_a_small_part_of_the_turn():
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_mvp_162_without_fallback_the_limit_is_an_error(wire, monkeypatch):
++async def test_mvp_162_the_limit_is_an_error_of_the_retrieval(wire, monkeypatch):
+     async def hang(_req):
+         await asyncio.sleep(30)
+         return httpx.Response(200, json={})
+     _served(monkeypatch, hang)
++    node = memory_node.MemoryRetrievalNode(memory_node.MemoryNodeSettings(timeout_seconds=1.0))
+     with pytest.raises(TimeoutError, match="Memory service"):
+-        await asyncio.wait_for(_memory(timeout_seconds=1.0, fallback_on_error=False)(_state()), 10)
++        await asyncio.wait_for(node._retrieve_context(USER, SESSION, LONG), 10)
+ 
+ 
+ # The memory node runs before the LLM is asked about a crisis: whatever is wrong with it, the graph must go on.
+@@ -315,7 +316,7 @@ _BROKEN_MEMORY = [
+     pytest.param({"TIMEOUT_SECONDS": "soon"}, id="limit_is_no_number"),
+     pytest.param({"TOKEN_BUDGET": "0"}, id="budget_below_the_range"),
+     pytest.param({"ENABLE_RETRIEVAL": "perhaps"}, id="switch_is_no_boolean"),
+-    pytest.param({"FALLBACK_ON_ERROR": "false"}, id="refused_and_no_fallback"),
++    pytest.param({"FALLBACK_ON_ERROR": "false"}, id="refused_with_the_old_switch_off"),
+     pytest.param({}, id="no_node"),
+ ]
+ 
+@@ -377,7 +378,8 @@ async def test_mvp_162_a_broken_memory_node_gives_the_empty_context(fresh_memory
+     with capture_logs() as logs:
+         update = await memory_node.memory_retrieval_node(_state())
+     assert _fell_back(update) and update["assembled_context"] == "" and update["memory_context"]["fallback_mode"] is True
+-    [failure] = [entry for entry in logs if entry["event"] == "memory_node_failed"]
++    event = "memory_retrieval_error" if "FALLBACK_ON_ERROR" in env else "memory_node_failed"
++    [failure] = [entry for entry in logs if entry["event"] == event]
+     assert failure["log_level"] == "error"
+     if env and "FALLBACK_ON_ERROR" not in env:
+         [name] = env
+diff --git a/services/orchestrator_service/tests/test_mvp_076_degraded_reasons.py b/services/orchestrator_service/tests/test_mvp_076_degraded_reasons.py
+new file mode 100644
+index 0000000..87cc633
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_076_degraded_reasons.py
+@@ -0,0 +1,354 @@
++"""MVP-076: a failing provider is reported as degraded, counted, and never listed as a contributor."""
++from __future__ import annotations
++
++import asyncio
++from uuid import UUID, uuid4
++
++import httpx
++import pytest
++from prometheus_client import REGISTRY
++from pydantic import ValidationError
++
++from services.orchestrator_service.src.agents import configure_agent_runtime
++from services.orchestrator_service.src.agents.assessment_agent import (
++    AssessmentAgentSettings,
++    assessment_agent_node,
++)
++from services.orchestrator_service.src.agents.diagnosis_agent import (
++    DiagnosisAgentSettings,
++    diagnosis_agent_node,
++)
++from services.orchestrator_service.src.agents.personality_agent import (
++    PersonalityAgentSettings,
++    personality_agent_node,
++)
++from services.orchestrator_service.src.agents.therapy_agent import (
++    TherapyAgent,
++    TherapyAgentSettings,
++    therapy_agent_node,
++)
++from services.orchestrator_service.src.infrastructure import clients as cl
++from services.orchestrator_service.src.infrastructure.clients import ServiceClientFactory
++from services.orchestrator_service.src.infrastructure.thread_registry import InMemoryThreadRegistry
++from services.orchestrator_service.src.langgraph import graph_builder as gb
++from services.orchestrator_service.src.langgraph.memory_node import (
++    MemoryNodeSettings,
++    memory_retrieval_node,
++)
++from services.orchestrator_service.src.langgraph.state_schema import create_initial_state
++
++USER = "8a3f0d4e-0000-4000-8000-000000000001"
++SESSION = "5c1d2e3f-0000-4000-8000-000000000004"
++LONG = "I have been feeling very low and tired for weeks and I need coping strategies for the evenings"
++NODES = {
++    "therapy": therapy_agent_node,
++    "diagnosis": diagnosis_agent_node,
++    "personality": personality_agent_node,
++    "assessment": assessment_agent_node,
++    "memory": memory_retrieval_node,
++}
++AGENTS = list(NODES)
++REASONS = ("unavailable", "timeout", "bad_response")
++DETECT, STYLE = "/api/v1/personality/detect", "/api/v1/personality/style"
++HIGH = {"risk_level": "HIGH", "risk_categories": ["suicidal_ideation"]}
++GOOD = {
++    "/api/v1/therapy/sessions/start": {"session_id": SESSION},
++    f"/api/v1/therapy/sessions/{SESSION}/message": {"response_text": "Let us try one small step."},
++    "/api/v1/diagnosis/session/start": {"session_id": SESSION, "initial_phase": "rapport"},
++    "/api/v1/diagnosis/assess": {"extracted_symptoms": [], "confidence_score": 0.6, "phase": "history"},
++    DETECT: {"ocean_scores": {}, "assessment_source": "ensemble", "confidence": 0.7},
++    STYLE: {"style_parameters": {"warmth": 0.85, "style_type": "amiable"}, "profile_confidence": 0.8},
++    "/api/v1/memory/context": {"assembled_context": "The user has a dog.", "total_tokens": 7},
++}
++
++
++def _count(agent: str) -> dict[str, float]:
++    """How often ``agent`` fell back so far, by reason."""
++    return {reason: REGISTRY.get_sample_value("solace_orchestrator_agent_fallback_total", {"agent": agent, "reason": reason}) or 0.0
++            for reason in REASONS}
++
++
++class Counted:
++    """The fallbacks that the block added, as ``{(agent, reason): n}``."""
++
++    def __enter__(self):
++        self._before = {agent: _count(agent) for agent in AGENTS}
++        self.added: dict[tuple[str, str], float] = {}
++        return self.added
++
++    def __exit__(self, *_):
++        for agent, before in self._before.items():
++            for reason, now in _count(agent).items():
++                if now != before[reason]:
++                    self.added[(agent, reason)] = now - before[reason]
++
++
++@pytest.fixture(autouse=True)
++def headers(monkeypatch):
++    async def obo(target, *, on_behalf_of=None):
++        return {"Authorization": "Bearer obo"}
++    monkeypatch.setattr(cl, "service_auth_headers", obo)
++
++
++def _serve(answers):
++    """
++    Every provider answers as in ``GOOD``, but for the paths in ``answers`` (or for all of them, when it is no dict).
++
++    An answer is a status, a body, both, an exception, or ``asyncio.sleep``: it never comes.
++    """
++    async def handler(req):
++        answer = answers.get(req.url.path, GOOD.get(req.url.path)) if isinstance(answers, dict) else answers
++        if isinstance(answer, Exception):
++            raise answer
++        if answer is asyncio.sleep:
++            await asyncio.sleep(3600)
++        status, body = answer if isinstance(answer, tuple) else (answer, {}) if isinstance(answer, int) else (200, answer)
++        return httpx.Response(status, json=body)
++    configure_agent_runtime(clients=ServiceClientFactory(transport=httpx.MockTransport(handler)), threads=InMemoryThreadRegistry())
++
++
++def _state(agent="therapy", *, selected=()):
++    state = create_initial_state(USER, "s1", LONG, thread_id=str(uuid4()))
++    state["intent"] = "coping_strategy"
++    state["selected_agents"] = list(selected or [agent])
++    return state
++
++
++def _fell_back(update):
++    [result] = update["agent_results"]
++    return result["metadata"].get("fallback_mode") is True
++
++
++# --- every agent, every kind of failure ----------------------------------------------------------------------------
++
++@pytest.mark.asyncio
++async def test_mvp_076_therapy_failure_is_degraded_and_counted():
++    _serve(httpx.ConnectError("refused"))
++    state = _state()
++    template = TherapyAgent()._generate_fallback_content(LONG, "coping_strategy")
++    with Counted() as added:
++        out = await TherapyAgent().process(state)
++    assert out["degraded"] == ["therapy_unavailable"]
++    assert _fell_back(out) and out["agent_results"][0]["response_content"] == template
++    assert added == {("therapy", "unavailable"): 1}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("agent", AGENTS)
++@pytest.mark.parametrize("answer,reason", [
++    pytest.param(httpx.ConnectError("refused"), "unavailable", id="refused"),
++    pytest.param(500, "unavailable", id="500"),
++    pytest.param(503, "unavailable", id="503"),
++    pytest.param(httpx.ReadTimeout("slow"), "timeout", id="timeout"),
++    pytest.param(422, "bad_response", id="422"),
++    pytest.param(403, "bad_response", id="403"),
++    pytest.param([], "bad_response", id="unreadable"),
++])
++async def test_mvp_076_a_failure_gives_one_code_and_one_count_with_its_reason(agent, answer, reason):
++    _serve(answer)
++    with Counted() as added:
++        out = await NODES[agent](_state(agent))
++    assert _fell_back(out)
++    assert out["degraded"] == [f"{agent}_unavailable"]
++    assert added == {(agent, reason): 1}
++
++
++@pytest.mark.parametrize("agent", AGENTS)
++def test_mvp_076_a_provider_that_hangs_is_a_timeout(agent, in_virtual_time):
++    _serve(asyncio.sleep)
++    with Counted() as added:
++        out, _ = in_virtual_time(lambda: NODES[agent](_state(agent)))
++    assert out["degraded"] == [f"{agent}_unavailable"] and added == {(agent, "timeout"): 1}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("agent", AGENTS)
++async def test_mvp_076_a_provider_that_is_not_asked_is_unavailable(agent):
++    _serve(503)
++    for _ in range(5):
++        await NODES[agent](_state(agent))
++    with Counted() as added:  # the circuit breaker is open now
++        out = await NODES[agent](_state(agent))
++    assert out["degraded"] == [f"{agent}_unavailable"] and added == {(agent, "unavailable"): 1}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("agent", AGENTS)
++@pytest.mark.parametrize("error", [RuntimeError("not initialized"), ValueError("not configured")], ids=["runtime", "value"])
++async def test_mvp_076_a_token_that_cannot_be_made_is_unavailable(monkeypatch, agent, error):
++    async def no_token(target, *, on_behalf_of=None):
++        raise error
++    _serve({})
++    monkeypatch.setattr(cl, "service_auth_headers", no_token)
++    with Counted() as added:
++        out = await NODES[agent](_state(agent))
++    assert out["degraded"] == [f"{agent}_unavailable"] and added == {(agent, "unavailable"): 1}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("agent,variable", [
++    ("therapy", "ORCHESTRATOR_THERAPY_AGENT_ENABLE_HOMEWORK"),
++    ("diagnosis", "ORCHESTRATOR_DIAGNOSIS_SESSION_MAX_TURNS"),
++    ("personality", "ORCHESTRATOR_PERSONALITY_AGENT_MIN_TEXT_LENGTH_FOR_DETECTION"),
++    ("assessment", "ORCHESTRATOR_DIAGNOSIS_SESSION_MAX_TURNS"),
++    ("memory", "ORCHESTRATOR_MEMORY_NODE_TOKEN_BUDGET"),
++])
++async def test_mvp_076_an_agent_with_an_invalid_setting_is_reported(monkeypatch, agent, variable):
++    _serve({})
++    monkeypatch.setenv(variable, "hunter2")
++    with Counted() as added:
++        out = await NODES[agent](_state(agent))
++    assert _fell_back(out)
++    assert out["degraded"] == [f"{agent}_unavailable"] and added == {(agent, "unavailable"): 1}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("agent", AGENTS)
++async def test_mvp_076_a_good_turn_reports_nothing(agent):
++    _serve({})
++    with Counted() as added:
++        out = await NODES[agent](_state(agent))
++    assert not _fell_back(out) and "degraded" not in out and added == {}
++
++
++def test_mvp_076_the_reason_of_an_error():
++    with pytest.raises(ValidationError) as invalid:
++        MemoryNodeSettings(token_budget=1)
++    request = httpx.Request("POST", "http://therapy-service:8006/x")
++    refused = {code: httpx.HTTPStatusError("m", request=request, response=httpx.Response(code)) for code in (302, 404, 499, 500)}
++    assert [(type(e).__name__, cl.fallback_reason(e)) for e in (
++        cl.AgentCallTimeout("m"), TimeoutError(), cl.AgentCallUnavailable("m"), httpx.ReadError("m"), invalid.value,
++        RuntimeError("the client has been closed"), ValueError("m"), TypeError("m"), KeyError("session_id"), AttributeError("m"),
++    )] == [
++        ("AgentCallTimeout", "timeout"), ("TimeoutError", "timeout"), ("AgentCallUnavailable", "unavailable"),
++        ("ReadError", "unavailable"), ("ValidationError", "unavailable"), ("RuntimeError", "unavailable"),
++        ("ValueError", "bad_response"), ("TypeError", "bad_response"), ("KeyError", "bad_response"),
++        ("AttributeError", "bad_response"),
++    ]
++    assert {code: cl.fallback_reason(e) for code, e in refused.items()} == {
++        302: "bad_response", 404: "bad_response", 499: "bad_response", 500: "unavailable"}
++
++
++# --- the risk that a provider named goes with the code -------------------------------------------------------------
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("agent,path,unreadable", [
++    ("therapy", f"/api/v1/therapy/sessions/{SESSION}/message", {"response_text": 7}),
++    ("diagnosis", "/api/v1/diagnosis/assess", {"extracted_symptoms": None}),
++    ("assessment", "/api/v1/diagnosis/assess", {"extracted_symptoms": None}),
++])
++@pytest.mark.parametrize("failure", ["unreadable", "500"])
++async def test_mvp_076_a_failure_after_the_risk_was_read_reports_both(agent, path, unreadable, failure):
++    _serve({path: {**unreadable, **HIGH} if failure == "unreadable" else (500, {"detail": HIGH})})
++    with Counted() as added:
++        out = await NODES[agent](_state(agent))
++    assert out["safety_flags"]["risk_level"] == "HIGH" and out["safety_flags"]["categories"] == ["suicidal_ideation"]
++    assert _fell_back(out) and out["degraded"] == [f"{agent}_unavailable"]
++    assert added == {(agent, "bad_response" if failure == "unreadable" else "unavailable"): 1}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("agent", ["diagnosis", "assessment"])
++async def test_mvp_076_the_reasons_of_the_provider_stay_beside_the_code(agent):
++    _serve({"/api/v1/diagnosis/assess": (500, {"detail": {"degraded": ["crisis_event_publish_failed"]}})})
++    out = await NODES[agent](_state(agent))
++    assert out["degraded"] == ["crisis_event_publish_failed", f"{agent}_unavailable"]
++
++
++@pytest.mark.asyncio
++async def test_mvp_076_a_session_that_is_refused_is_reported_without_a_reply():
++    _serve({"/api/v1/diagnosis/assess": (403, {"detail": {"code": "USER_ID_MISMATCH"}})})
++    with Counted() as added:
++        out = await diagnosis_agent_node(_state("diagnosis"))
++    [result] = out["agent_results"]
++    assert result["success"] is False and result["response_content"] is None
++    assert out["degraded"] == ["diagnosis_unavailable"] and added == {("diagnosis", "bad_response"): 1}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("agent,path", [
++    ("therapy", f"/api/v1/therapy/sessions/{SESSION}/message"), ("diagnosis", "/api/v1/diagnosis/assess"),
++    ("assessment", "/api/v1/diagnosis/assess"),
++])
++async def test_mvp_076_a_session_that_is_lost_twice_is_counted_once(agent, path):
++    _serve({path: 404})
++    with Counted() as added:
++        out = await NODES[agent](_state(agent))
++    assert _fell_back(out)
++    assert out["degraded"] == [f"{agent}_unavailable"] and added == {(agent, "bad_response"): 1}
++
++
++# --- the agents with a second call, or none ------------------------------------------------------------------------
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("answer,reason", [(503, "unavailable"), (422, "bad_response"), (httpx.ReadTimeout("slow"), "timeout")],
++                         ids=["503", "422", "timeout"])
++async def test_mvp_076_a_failed_detection_is_reported_although_a_style_is_there(answer, reason):
++    _serve({DETECT: answer})
++    with Counted() as added:
++        out = await personality_agent_node(_state("personality"))
++    assert out["personality_style"]["warmth"] == 0.85 and not _fell_back(out)
++    assert out["degraded"] == ["personality_unavailable"] and added == {("personality", reason): 1}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("detect,style,reason", [
++    (422, 503, "unavailable"), (503, {"style_parameters": {"custom_params": None}}, "bad_response"),
++], ids=["refused_then_down", "down_then_unreadable"])
++async def test_mvp_076_two_failed_calls_of_a_turn_count_once_with_the_reason_of_the_last(detect, style, reason):
++    _serve({DETECT: detect, STYLE: style})
++    with Counted() as added:
++        out = await personality_agent_node(_state("personality"))
++    assert _fell_back(out) and out["degraded"] == ["personality_unavailable"]
++    assert added == {("personality", reason): 1}
++
++
++@pytest.mark.asyncio
++async def test_mvp_076_an_assessment_that_leaves_the_call_to_the_diagnosis_agent_reports_nothing():
++    _serve(503)
++    both = ["assessment", "diagnosis"]
++    with Counted() as added:
++        asked = await assessment_agent_node(_state(selected=both))
++        failed = await diagnosis_agent_node(_state(selected=both))
++    assert "degraded" not in asked and failed["degraded"] == ["diagnosis_unavailable"]
++    assert added == {("diagnosis", "unavailable"): 1}
++
++
++# --- no switch turns an outage into an error -----------------------------------------------------------------------
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("agent,settings,variable", [
++    ("therapy", TherapyAgentSettings, "ORCHESTRATOR_THERAPY_AGENT_FALLBACK_ON_SERVICE_ERROR"),
++    ("diagnosis", DiagnosisAgentSettings, "ORCHESTRATOR_DIAGNOSIS_AGENT_FALLBACK_ON_SERVICE_ERROR"),
++    ("personality", PersonalityAgentSettings, "ORCHESTRATOR_PERSONALITY_AGENT_FALLBACK_ON_SERVICE_ERROR"),
++    ("assessment", AssessmentAgentSettings, "ORCHESTRATOR_ASSESSMENT_AGENT_FALLBACK_ON_SERVICE_ERROR"),
++    ("memory", MemoryNodeSettings, "ORCHESTRATOR_MEMORY_NODE_FALLBACK_ON_ERROR"),
++])
++@pytest.mark.parametrize("value", ["false", "hunter2"])
++async def test_mvp_076_the_old_fallback_switch_does_nothing(monkeypatch, agent, settings, variable, value):
++    monkeypatch.setenv(variable, value)
++    _serve({})
++    assert not _fell_back(await NODES[agent](_state(agent)))
++    assert not [name for name in settings.model_fields if name.startswith("fallback_on")]
++
++
++# --- through the graph ---------------------------------------------------------------------------------------------
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("message,asked", [
++    ("What coping strategies help when I feel overwhelmed?", "therapy"),
++    ("I would like to do an assessment", "diagnosis"),  # with the assessment agent, which leaves the call to it
++])
++async def test_mvp_076_turn_reports_degraded_and_omits_the_agent(monkeypatch, calm_screen, message, asked):
++    monkeypatch.setattr(gb, "get_supervisor_llm_client", lambda: None)
++    _serve(httpx.ConnectError("refused"))
++    b = gb.OrchestratorGraphBuilder(gb.GraphBuilderSettings(enable_checkpointing=True), turn_settings=gb.TurnSettings())
++    b.compile()
++    with Counted() as added:
++        r = await b.run_turn(user_id=USER, thread_id=str(uuid4()), session_id="s1", message=message,
++                             turn_id=UUID("4b6f1c2a-0000-4000-8000-000000000002"), channel="rest")
++    assert {f"{asked}_unavailable", "memory_unavailable"} <= set(r.degraded)
++    assert not {code.removesuffix("_unavailable") for code in r.degraded} & set(r.agents) and r.response_text
++    # What is counted is what is reported, once for each agent.
++    assert added == {(code.removesuffix("_unavailable"), "unavailable"): 1 for code in r.degraded}
++    assert gb.GRAPH_ERROR not in r.degraded
+diff --git a/services/orchestrator_service/tests/test_mvp_078_therapy_contract.py b/services/orchestrator_service/tests/test_mvp_078_therapy_contract.py
+index 38e8098..2d46937 100644
+--- a/services/orchestrator_service/tests/test_mvp_078_therapy_contract.py
++++ b/services/orchestrator_service/tests/test_mvp_078_therapy_contract.py
+@@ -388,14 +388,14 @@ def test_crisis_review_f12_the_risk_outlives_a_restart_that_fails(therapy, reg,
+     assert seconds <= cl.AGENT_NODE_SECONDS
+ 
+ 
+-async def test_crisis_review_f12_the_risk_reaches_the_graph_also_without_the_fallback_setting(therapy, reg, monkeypatch):
++async def test_crisis_review_f12_the_risk_reaches_the_graph_also_with_the_old_fallback_switch_off(therapy, reg, monkeypatch):
+     monkeypatch.setenv("ORCHESTRATOR_THERAPY_AGENT_FALLBACK_ON_SERVICE_ERROR", "false")
+     therapy.messages = [(500, {"detail": HIGH})]
+     out = await _turn(reg, node=therapy_agent_node)
+     assert _fell_back(out) and out["safety_flags"] == FLAGS
+     therapy.messages = [500]
+-    with pytest.raises(httpx.HTTPStatusError):  # nothing to report: the setting stands
+-        await TherapyAgent(TherapyAgentSettings()).process(_state(treatment={"therapy_session_id": SID}))
++    out = await TherapyAgent(TherapyAgentSettings()).process(_state(treatment={"therapy_session_id": SID}))
++    assert _fell_back(out) and out["degraded"] == ["therapy_unavailable"] and "safety_flags" not in out
+ 
+ 
+ async def test_mvp_078_the_words_of_an_alert_are_neither_stored_nor_logged(therapy, reg):
+diff --git a/services/orchestrator_service/tests/test_mvp_159_agent_transport.py b/services/orchestrator_service/tests/test_mvp_159_agent_transport.py
+index a686c22..86ac01f 100644
+--- a/services/orchestrator_service/tests/test_mvp_159_agent_transport.py
++++ b/services/orchestrator_service/tests/test_mvp_159_agent_transport.py
+@@ -548,23 +548,23 @@ def test_mvp_165_the_limits_of_all_steps_together_fit_into_the_turn(monkeypatch,
+ # --- A setting that is wrong costs the agent, not the turn ----------------------------------------------------------
+ 
+ @pytest.mark.asyncio
+-@pytest.mark.parametrize("node,name", [
+-    (therapy_agent.therapy_agent_node, "THERAPY"),
+-    (diagnosis_agent.diagnosis_agent_node, "DIAGNOSIS"),
+-    (personality_agent.personality_agent_node, "PERSONALITY"),
+-    (assessment_agent.assessment_agent_node, "ASSESSMENT"),
++@pytest.mark.parametrize("node,variable,field", [
++    (therapy_agent.therapy_agent_node, "ORCHESTRATOR_THERAPY_AGENT_ENABLE_HOMEWORK", "enable_homework"),
++    (diagnosis_agent.diagnosis_agent_node, "ORCHESTRATOR_DIAGNOSIS_AGENT_ENABLE_DIFFERENTIAL", "enable_differential"),
++    (personality_agent.personality_agent_node, "ORCHESTRATOR_PERSONALITY_AGENT_ENABLE_STYLE_ADAPTATION", "enable_style_adaptation"),
++    (assessment_agent.assessment_agent_node, "ORCHESTRATOR_DIAGNOSIS_AGENT_ENABLE_DIFFERENTIAL", None),
+ ], ids=["therapy", "diagnosis", "personality", "assessment"])
+-@pytest.mark.parametrize("value", ["hunter2", "false"], ids=["invalid", "no_fallback"])
+-async def test_mvp_159_an_agent_node_never_fails_the_graph(monkeypatch, node, name, value):
++@pytest.mark.parametrize("value", ["hunter2", "false"], ids=["invalid", "valid"])
++async def test_mvp_159_an_agent_node_never_fails_the_graph(monkeypatch, node, variable, field, value):
+     seen, _ = _served(monkeypatch, lambda req: _session_started(req) or httpx.Response(503, json={"detail": "swordfish"}))
+-    monkeypatch.setenv(f"ORCHESTRATOR_{name}_AGENT_FALLBACK_ON_SERVICE_ERROR", value)
++    monkeypatch.setenv(variable, value)
+     with capture_logs() as logs:
+         update = await node(_state())
+     assert _fell_back(update)
+     assert "hunter2" not in f"{update}{logs}" and "swordfish" not in f"{update}{logs}"
+-    if value == "hunter2" and name != "ASSESSMENT":
++    if value == "hunter2" and field:
+         [failure] = [e for e in logs if e.get("invalid_settings")]
+-        assert failure["invalid_settings"] == ["fallback_on_service_error"] and failure["log_level"] == "error"
++        assert failure["invalid_settings"] == [field] and failure["log_level"] == "error"
+ 
+ 
+ @pytest.mark.asyncio
+diff --git a/services/orchestrator_service/tests/test_mvp_170_diagnosis_lifecycle.py b/services/orchestrator_service/tests/test_mvp_170_diagnosis_lifecycle.py
+index 9bbd756..69c2ee5 100644
+--- a/services/orchestrator_service/tests/test_mvp_170_diagnosis_lifecycle.py
++++ b/services/orchestrator_service/tests/test_mvp_170_diagnosis_lifecycle.py
+@@ -604,7 +604,7 @@ async def test_mvp_170_the_reasons_of_a_degraded_turn_reach_it(diagnosis, reg):
+         {**CALM, "degraded": ["reasoning_timeout", "Free text about the user", 7, "crisis_event_publish_failed"]}]
+     assert (await _turn(reg))["degraded"] == ["crisis_event_publish_failed", "reasoning_timeout"]
+     diagnosis.answers[ASSESS] = [(403, {"detail": {"code": "USER_ID_MISMATCH", "degraded": ["crisis_event_publish_failed"]}})]
+-    assert (await _turn(reg))["degraded"] == ["crisis_event_publish_failed"]
++    assert (await _turn(reg))["degraded"] == ["crisis_event_publish_failed", "diagnosis_unavailable"]
+     diagnosis.answers[ASSESS] = [{**CALM, "degraded": "reasoning_timeout"}]
+     assert "degraded" not in await _turn(reg)
+ 
+@@ -647,14 +647,14 @@ def test_mvp_022_the_risk_outlives_a_restart_that_fails(diagnosis, reg, in_virtu
+     assert _fell_back(out) and out["safety_flags"] == FLAGS and seconds <= cl.AGENT_NODE_SECONDS
+ 
+ 
+-async def test_mvp_022_the_risk_reaches_the_graph_also_without_the_fallback_setting(diagnosis, reg, monkeypatch):
++async def test_mvp_022_the_risk_reaches_the_graph_also_with_the_old_fallback_switch_off(diagnosis, reg, monkeypatch):
+     monkeypatch.setenv("ORCHESTRATOR_DIAGNOSIS_AGENT_FALLBACK_ON_SERVICE_ERROR", "false")
+     diagnosis.answers[ASSESS] = [(500, {"detail": HIGH})]
+     out = await _turn(reg, node=diagnosis_agent_node)
+     assert _fell_back(out) and out["safety_flags"] == FLAGS
+     diagnosis.answers[ASSESS] = [500]
+-    with pytest.raises(httpx.HTTPStatusError):  # nothing to report: the setting stands
+-        await _turn(reg)
++    out = await _turn(reg)
++    assert _fell_back(out) and out["degraded"] == ["diagnosis_unavailable"] and "safety_flags" not in out
+ 
+ 
+ # --- the thread registry -------------------------------------------------------------------------------------------

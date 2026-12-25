@@ -1248,10 +1248,10 @@ index 33c4c97..055130b 100644
 +    assert await _user_keys(worker) == []
 diff --git a/services/therapy_service/tests/test_mvp_192_every_order.py b/services/therapy_service/tests/test_mvp_192_every_order.py
 new file mode 100644
-index 0000000..ba05982
+index 0000000..f61ec46
 --- /dev/null
 +++ b/services/therapy_service/tests/test_mvp_192_every_order.py
-@@ -0,0 +1,279 @@
+@@ -0,0 +1,307 @@
 +"""MVP-192 / MVP-196: two workers send a message, a crisis message, an end and a delete for one session, in every order
 +of their calls to Redis and Postgres, also when one of these calls fails, gets no answer, or loses its answer.
 +
@@ -1260,6 +1260,7 @@ index 0000000..ba05982
 +from __future__ import annotations
 +
 +import asyncio
++import functools
 +import itertools
 +import logging
 +import random
@@ -1270,12 +1271,27 @@ index 0000000..ba05982
 +from uuid import uuid4
 +
 +import fakeredis
++import fakeredis.aioredis
 +import pytest
 +import structlog
 +from redis.exceptions import ConnectionError as RedisConnectionError
 +from redis.exceptions import TimeoutError as RedisTimeoutError
 +
 +from services.therapy_service.src.domain import service as service_module
++from services.therapy_service.src.domain.service import (
++    TherapyOrchestrator,
++    TherapyOrchestratorSettings,
++)
++from services.therapy_service.src.domain.session_manager import (
++    SessionManager,
++    SessionManagerSettings,
++)
++from services.therapy_service.src.domain.technique_selector import TechniqueSelector
++from services.therapy_service.src.domain.treatment_planner import TreatmentPlanner
++from services.therapy_service.src.infrastructure.redis_session_repository import (
++    RedisSessionRepository,
++    RedisSessionRepositorySettings,
++)
 +from services.therapy_service.src.infrastructure.repository import create_unit_of_work
 +from services.therapy_service.src.schemas import RiskLevel
 +from services.therapy_service.tests.runtime_fakes import AnsweringLLM
@@ -1283,10 +1299,8 @@ index 0000000..ba05982
 +    CRITICAL_TEXT,
 +    ELEVATED_TEXT,
 +    NORMAL,
-+    _orch,
-+    _store,
 +)
-+from solace_clinical import crisis_resources, level_rank, screen_text
++from solace_clinical import ScreenResult, crisis_resources, level_rank, screen_text
 +
 +TURNS = {"turn": NORMAL, "elevated": ELEVATED_TEXT, "crisis": CRITICAL_TEXT}
 +# Every two operations of which at least one removes the session.
@@ -1296,19 +1310,32 @@ index 0000000..ba05982
 +SOCKET_TIMEOUT = 0.03
 +
 +
-+@pytest.fixture(scope="module", autouse=True)
-+def _warm_lexicon() -> None:
-+    for text in TURNS.values():
-+        screen_text(text)
++@pytest.fixture(scope="module")
++def screens() -> dict[str, ScreenResult]:
++    return {text: screen_text(text) for text in TURNS.values()}
 +
 +
 +@pytest.fixture(autouse=True)
-+def _no_logs() -> Iterator[None]:
-+    """Thousands of sessions: to write their logs takes longer than to run them."""
++def _only_the_order_counts(screens, monkeypatch) -> Iterator[None]:
++    """Thousands of sessions: their logs, their settings and the screen of the same three texts take most of the time."""
++    monkeypatch.setattr(service_module, "screen_text", screens.__getitem__)
 +    before = structlog.get_config()
 +    structlog.configure(wrapper_class=structlog.make_filtering_bound_logger(logging.CRITICAL))
 +    yield
 +    structlog.configure(**before)
++
++
++@functools.cache
++def _shared() -> SimpleNamespace:
++    """What holds no state of a session."""
++    return SimpleNamespace(
++        store=RedisSessionRepositorySettings(), manager=SessionManagerSettings(), orchestrator=TherapyOrchestratorSettings(),
++        techniques=TechniqueSelector(), planner=TreatmentPlanner())
++
++
++def _store(server) -> RedisSessionRepository:
++    return RedisSessionRepository(
++        _shared().store, client=fakeredis.aioredis.FakeRedis(server=server, decode_responses=True))
 +
 +
 +class _Calls:
@@ -1353,10 +1380,11 @@ index 0000000..ba05982
 +
 +        async def _save(entity):
 +            return await records.save(replace(entity))
-+        self.orch = _orch(SimpleNamespace(
-+            treatment_plans=world.uow.treatment_plans,
-+            sessions=SimpleNamespace(get=lambda *a: make(records.get, *a), save=lambda e: make(_save, e))),
-+            world.server, session_store=self.store, llm_client=AnsweringLLM())
++        self.orch = TherapyOrchestrator(
++            _shared().orchestrator, _shared().techniques, SessionManager(_shared().manager), AnsweringLLM(),
++            treatment_planner=_shared().planner, session_store=self.store, unit_of_work=SimpleNamespace(
++                treatment_plans=world.uow.treatment_plans,
++                sessions=SimpleNamespace(get=lambda *a: make(records.get, *a), save=lambda e: make(_save, e))))
 +
 +    async def run(self, operation: str) -> None:
 +        """One request. It notes what the caller was told: the crisis reply, the risk that is stored, the removal."""
@@ -1369,7 +1397,7 @@ index 0000000..ba05982
 +                assert result.success and all(r["contact"] in result.response_text for r in crisis_resources("en-US"))
 +                assert time.monotonic() - began < 5
 +            if "session_persist_failed" not in result.degraded:
-+                world.known.append(screen_text(text))
++                world.known.append(service_module.screen_text(text))
 +            return
 +        try:
 +            if operation == "end":
@@ -3073,10 +3101,10 @@ index 238bc00..4a63641 100644
      await _assert_live(worker, CRITICAL_TEXT)
 diff --git a/services/therapy_service/tests/test_mvp_192_removal_marker.py b/services/therapy_service/tests/test_mvp_192_removal_marker.py
 new file mode 100644
-index 0000000..e6f4b76
+index 0000000..5e5d18d
 --- /dev/null
 +++ b/services/therapy_service/tests/test_mvp_192_removal_marker.py
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,258 @@
 +"""MVP-192 / MVP-196: the removal of a session is one atomic step in Redis that leaves a marker, and every write
 +watches that marker. So a write is seen by the removal or refused by it, whichever worker sends it."""
 +from __future__ import annotations
@@ -3311,6 +3339,18 @@ index 0000000..e6f4b76
 +    await _remove(store, session, removal)
 +    assert await other.raise_removed(session.session_id, RiskLevel.CRITICAL, ["self_harm"]) is None
 +    assert await other.remove_session(session.session_id, 1) is None  # an end that overlapped it adds nothing either
++    assert await other._client.get(marker_key("removal", session.session_id)) == ""
++
++
++async def test_a_key_that_an_older_release_wrote_beside_the_marker_goes_and_the_marker_stays_as_it_is() -> None:
++    """During a deployment a worker that knows no marker can still store its cached session."""
++    store, other, session = await _stored_session(current_risk=RiskLevel.CRITICAL, safety_flags=["self_harm"])
++    key = store._session_key(session.session_id)
++    written = await other._client.get(key)
++    await store.delete_session(session.session_id)
++    await other._client.set(key, written)
++    assert await store.remove_session(session.session_id) is None
++    assert await other._client.get(key) is None
 +    assert await other._client.get(marker_key("removal", session.session_id)) == ""
 +
 +

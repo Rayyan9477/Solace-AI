@@ -1663,7 +1663,7 @@ index 258cfa8..3c93ff2 100644
              updated_at=row.get("updated_at", datetime.now(timezone.utc)),
              version=row.get("version", 1),
 diff --git a/services/diagnosis_service/src/infrastructure/redis_session_repository.py b/services/diagnosis_service/src/infrastructure/redis_session_repository.py
-index c36f636..bc1e1f8 100644
+index c36f636..566a612 100644
 --- a/services/diagnosis_service/src/infrastructure/redis_session_repository.py
 +++ b/services/diagnosis_service/src/infrastructure/redis_session_repository.py
 @@ -10,11 +10,19 @@ therapy service's REV-16 store:
@@ -2051,7 +2051,7 @@ index c36f636..bc1e1f8 100644
                  pipe.multi()
                  pipe.set(key, payload, ex=ttl)
                  pipe.sadd(index_key, str(session.session_id))
-@@ -210,25 +432,40 @@ class DiagnosisSessionStore:
+@@ -210,25 +432,39 @@ class DiagnosisSessionStore:
                      pipe.incr(count_key)
                      pipe.expire(count_key, ttl)
                  await pipe.execute()
@@ -2096,12 +2096,11 @@ index c36f636..bc1e1f8 100644
 +            if has_ended is not None and await has_ended(session):
 +                break
 +            session.version, session.write_id = 0, ""
-+        if not session.write_id:
-+            session.version, session.write_id = held  # it is still a copy of that write, and not a new session
++        session.version, session.write_id = held  # it is still a copy of that write, and not a new session
          raise SessionPersistConflict(session.session_id)
  
      async def get_session(self, session_id: UUID) -> SessionState | None:
-@@ -238,12 +475,24 @@ class DiagnosisSessionStore:
+@@ -238,12 +474,24 @@ class DiagnosisSessionStore:
          data = await self._client.get(self._session_key(session_id))
          if not data:
              return None
@@ -2130,7 +2129,7 @@ index c36f636..bc1e1f8 100644
          existing = await self._client.get(self._session_key(session_id))
          await self._client.delete(self._session_key(session_id))
          if existing:
-@@ -253,6 +502,29 @@ class DiagnosisSessionStore:
+@@ -253,6 +501,29 @@ class DiagnosisSessionStore:
                      await self._client.srem(self._user_index_key(UUID(user_id)), str(session_id))
              except (ValueError, TypeError):
                  pass
@@ -2160,7 +2159,7 @@ index c36f636..bc1e1f8 100644
  
      async def get_session_count(self, user_id: UUID) -> int:
          """Cumulative number of sessions created for a user (monotonic)."""
-@@ -290,8 +562,10 @@ class DiagnosisSessionStore:
+@@ -290,8 +561,10 @@ class DiagnosisSessionStore:
  def build_session_store(
      client: Any,
      settings: DiagnosisSessionRedisSettings | None = None,
@@ -3212,10 +3211,10 @@ index 6c4d69c..9a525f4 100644
  @pytest.mark.asyncio
 diff --git a/services/diagnosis_service/tests/test_mvp_128_an_end_meets_a_turn.py b/services/diagnosis_service/tests/test_mvp_128_an_end_meets_a_turn.py
 new file mode 100644
-index 0000000..56571db
+index 0000000..5d54dc4
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_128_an_end_meets_a_turn.py
-@@ -0,0 +1,772 @@
+@@ -0,0 +1,822 @@
 +"""MVP-128: the end of a session removes only what it has saved. A turn that is answered while the session row is being
 +written, here or on another worker, is in the row, and an older end never replaces a later one."""
 +from __future__ import annotations
@@ -3381,6 +3380,17 @@ index 0000000..56571db
 +    assert (await here.end_session(uid, sid, True)).messages_exchanged == 2
 +    assert len(repo.rows) == 1 and await _nothing_left(here, sid)
 +    assert before <= repo.rows[0].ended_at <= datetime.now(UTC)
++
++
++async def test_mvp_128_a_look_at_the_session_during_the_save_does_not_repeat_the_end() -> None:
++    here, _, repo, uid, sid = await _workers("one")
++
++    async def _look() -> None:
++        assert (await here.get_session_state(sid, uid))["degraded"] == []
++
++    repo.meanwhile = [_look]
++    await here.end_session(uid, sid, True)
++    assert len(repo.rows) == 1 and await _nothing_left(here, sid)
 +
 +
 +async def test_mvp_128_a_turn_that_is_stored_after_the_commit_is_in_the_row() -> None:
@@ -3645,6 +3655,7 @@ index 0000000..56571db
 +    store.try_save_session = _ended_before_the_second_try
 +    await _lose(store)
 +    assert (await _assess(there, uid, sid, CALM)).degraded == ["session_persist_failed"] and ends
++    assert there._active_sessions[sid].write_id
 +    await _lose(store)
 +    with pytest.raises(DiagnosisSessionNotFound):
 +        await there.end_session(uid, sid, True)
@@ -3701,6 +3712,22 @@ index 0000000..56571db
 +    assert (await here.end_session(uid, sid, True)).messages_exchanged == 4
 +    row = await repo.get_session(sid)
 +    assert _texts(row) == [SYMPTOMS, CRISIS_TEXT] and row.safety_flags
++
++
++async def test_mvp_128_without_a_repository_a_lost_session_goes_on() -> None:
++    here, _, _, uid, sid = await _workers("one")
++    here._repository = None
++    await _lose(here._session_store)
++    assert (await _assess(here, uid, sid, CALM)).degraded == []
++    assert (await here._session_store.get_session(sid)).messages_total == 4
++
++
++async def test_mvp_128_a_slow_read_does_not_make_a_copy_older() -> None:
++    """Another request of this worker asked the store later, and was answered first."""
++    here, _, _, _, sid = await _workers("one")
++    session = here._active_sessions[sid]
++    session.updated_at = later = datetime.now(UTC) + timedelta(seconds=5)
++    assert await here._load_session(sid) is session and session.updated_at == later
 +
 +
 +async def test_mvp_128_an_end_and_a_turn_elsewhere_during_the_read_are_in_the_row() -> None:
@@ -3918,7 +3945,10 @@ index 0000000..56571db
 +
 +async def test_mvp_128_a_write_does_not_make_a_copy_older() -> None:
 +    """The copy was read again after the write had taken its time."""
-+    store, session = await _stored()
++    before = datetime.now(UTC) - timedelta(days=1)
++    store, session = _Store(fakeredis.FakeServer()), SessionState(user_id=uuid4(), updated_at=before)
++    await store.save_session_cas_merge(session)
++    assert session.updated_at > before + timedelta(hours=23)
 +    session.updated_at = read = datetime.now(UTC) + timedelta(seconds=5)
 +    await store.save_session_cas_merge(session)
 +    assert session.updated_at == read
@@ -3969,6 +3999,25 @@ index 0000000..56571db
 +        await store.save_session_cas_merge(session, has_ended=_has_ended)
 +    assert (session.version, session.write_id) == held and tries[0] == held[1]
 +    assert len(tries) == len(looks) == (3 if ended else 5)
++
++
++async def test_mvp_128_a_merged_copy_that_could_not_be_stored_comes_from_the_write_that_it_was_merged_with() -> None:
++    store, session = await _stored()
++    other = await store.get_session(session.session_id)
++    other.safety_flags = ["other"]
++    await store.save_session_cas_merge(other)
++    save, tries = store.try_save_session, []
++
++    async def _lost_after_the_merge(copy_):
++        tries.append(copy_.write_id)
++        if len(tries) == 2:
++            await _lose(store)
++        return False if len(tries) > 2 else await save(copy_)
++
++    store.try_save_session = _lost_after_the_merge
++    with pytest.raises(SessionPersistConflict):
++        await store.save_session_cas_merge(session)
++    assert (session.version, session.write_id) == (other.version, other.write_id) and session.safety_flags == ["other"]
 +
 +
 +# --- 5. the snapshot ----------------------------------------------------------------------------------------
