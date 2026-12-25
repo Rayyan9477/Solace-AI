@@ -138,10 +138,10 @@ index 4bc7d7a..2f141d8 100644
  
 diff --git a/docs/mvp/exec-state/reports/WS-11.21-report.md b/docs/mvp/exec-state/reports/WS-11.21-report.md
 new file mode 100644
-index 0000000..6790427
+index 0000000..337da8b
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-11.21-report.md
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,334 @@
 +# WS-11.21: the token's locale reaches every crisis resource of the edge, and therapy
 +
 +D-29, supports MVP-079. Base tree `44fc95d17e6a496605ba1599fe1e338e83198cf4`; the head tree is `WS-11.21:head` in `snapshots/snapshots.log`. No git writes.
@@ -212,7 +212,7 @@ index 0000000..6790427
 +
 +## Hand-offs
 +
-+- **Lexicon lane (`src/solace_clinical/resources.py`): the log line of a served fallback names the country beside the ids of the request. See "Fix round 1".**
++- **Lexicon lane (`src/solace_clinical/resources.py`): the log line of a served fallback names the country beside the ids of the request. The complete patch is in "Fix round 3".**
 +- Tick `handoffs.md` 104, 569, 911 (with the line of WS-08.13 on the same record) and 953 (its WS-11.21 part).
 +- WS-15.23: read `locale` from the message body. Two-way tests then ask for: the first point of the locale gap and the sentence in the therapy gap of the clinical record, and KNOWN-LIMITATIONS 1.6 with its two tests. Question 22 ends then too; no test watches it.
 +- WS-12.12, clinician: question 24. **From this task on, a person in the US whose profile says `es-US` or `en` no longer sees 988 but the generic fallback.** This follows D-29 and `resolve_locale` as decided. Clients must always send the region.
@@ -311,6 +311,171 @@ index 0000000..6790427
 +
 +- `a_flood_of_long_messages[many_users]` and `fails_late_leaves_the_page` (2.65 s, limit 2.5 s): known from the first round, also red on the base.
 +- `a_foreign_thread_in_a_batch_is_refused_while_another_lookup_hangs` (2.07 s, limit 1.5 s) and `a_large_crisis_message_that_has_to_wait_for_its_turn` (the page was ready before the 0.3 s in which the test expects it to wait): not seen before, and not run on the base.
++
++## Fix round 3
++
++**WS-11.21-R0-MINOR-1 stays open in this tree, and this lane cannot close it.** The line is written in `src/solace_clinical/resources.py`, which this lane may not edit; no worktree has a corrected copy (checked 2026-12-25). The finding asks for a hand-off, and it is now a complete patch instead of steps. No code, test or record of this task changed in this round.
++
++Why not at the edge: `api.py` and `rate_limit.py` could pass `und` instead of the country, but most of these lines come from `graph_builder.py`, which is not a file of this task. The therapy body also needs the real locale there. The leak would stay, and the edge would hide a part of it.
++
++**Hand-off to the lexicon lane or the controller: apply the patch below as one commit.** It replaces the steps of "Fix round 1" and "Fix round 2".
++
++- It logs only the reason; the counter by reason stays.
++- It turns the two tests that watch the leak into tests that no line has the locale, and takes the point and the condition out of KNOWN-LIMITATIONS 1.6.
++- It must land after this task, because it changes this task's tests. **It should land before the pilot:** a user in the US with the locale `es-US` is on such a line too.
++
++From the root of the repository:
++
++```bash
++sed -n '/^```diff$/,/^```$/p' docs/mvp/exec-state/reports/WS-11.21-report.md | sed '1d;$d' | git apply
++```
++
++Proof, on a copy (`-k "d29 or limitation or locale"` in the three test files of the patch):
++
++- RED, the patch without its `resources.py` part: `7 failed, 105 passed`. The failures are the REST and WebSocket log test, the 429 log test with the production logging chain, and 4 cases of `test_solace_clinical_core.py`.
++- GREEN, the whole patch: `112 passed`.
++
++Also for the ledger: hand-off 1235 (from WS-11.20, the refusal without consent) is done by this task. Those calls pass the locale, and the static test watches them.
++
++**Regression** (load 9 to 12)
++
++| Suite | This tree | Copy with the patch |
++|---|---|---|
++| `services/orchestrator_service/tests` | 8021 passed, in 4 parts, no failure | test_mvp_079_locale_edge, test_mvp_160_refused_chat_message: 120 passed, 1 failed (below) |
++| `tests/contracts` | 132 passed, 5 xfailed | 132 passed, 5 xfailed |
++| `tests/solace_security` | 5198 passed | test_mvp_101: 105 passed |
++| `tests/integration` | 431 passed | not run |
++| test_mvp_352, test_ws12_f2 | 215 passed, 2 skipped | with test_solace_clinical_core: 326 passed, 2 skipped |
++
++The timing tests that failed in the earlier rounds all passed on this tree. On the copy, `a_flood_of_long_messages[many_users]` ran into its time limit in 2 of 3 runs, with a load of up to 20. It is the test that the first round saw fail on the base as well; it was not compared again in this round.
++
++```diff
++--- a/src/solace_clinical/resources.py
+++++ b/src/solace_clinical/resources.py
++@@ -6,3 +6,4 @@
++ locale means ``en-US``. Each fallback served logs WARNING ``crisis_resources_locale_fallback``
++-(no user data: at most a canonical language or country code) and increments
+++with the reason alone (the runtime adds the ids of the request, so the locale beside them would say
+++where a user lives) and increments
++ ``solace_crisis_resources_fallback_total{reason}``.
++@@ -177,23 +178,20 @@
++ 
++-def _lookup(locale: object) -> tuple[str | None, str | None, str | None]:
++-    """Return ``(registry key, None, None)`` or ``(None, fallback reason, loggable tag)``."""
+++def _lookup(locale: object) -> tuple[str | None, str | None]:
+++    """Return ``(registry key, None)`` or ``(None, fallback reason)``."""
++     try:
++         if _is_blank(locale):
++-            return DEFAULT_LOCALE, None, None
+++            return DEFAULT_LOCALE, None
++         canonical = canonical_locale(locale)
++         if canonical is None or canonical == UNDETERMINED_LOCALE:
++-            return None, _REASON_UNKNOWN, None
+++            return None, _REASON_UNKNOWN
++         if canonical in _REGISTRY:
++-            return canonical, None, None
++-        return None, _REASON_UNSUPPORTED, canonical
+++            return canonical, None
+++        return None, _REASON_UNSUPPORTED
++     except Exception:
++-        return None, _REASON_UNKNOWN, None
+++        return None, _REASON_UNKNOWN
++ 
++ 
++-def _record_fallback(reason: str, locale_tag: str | None) -> None:
+++def _record_fallback(reason: str) -> None:
++     try:
++-        fields = {"reason": reason}
++-        if locale_tag is not None:
++-            fields["locale_tag"] = locale_tag
++-        structlog.get_logger("solace_clinical").warning("crisis_resources_locale_fallback", **fields)
+++        structlog.get_logger("solace_clinical").warning("crisis_resources_locale_fallback", reason=reason)
++     except Exception:
++@@ -215,3 +213,3 @@
++     try:
++-        key, reason, locale_tag = _lookup(locale)
+++        key, reason = _lookup(locale)
++         if key is not None:
++@@ -221,3 +219,3 @@
++             )
++-        _record_fallback(reason or _REASON_UNKNOWN, locale_tag)
+++        _record_fallback(reason or _REASON_UNKNOWN)
++     except Exception:
++@@ -235,3 +233,3 @@
++     try:
++-        key, _, _ = _lookup(locale)
+++        key, _ = _lookup(locale)
++         if key is not None:
++--- a/tests/clinical/test_solace_clinical_core.py
+++++ b/tests/clinical/test_solace_clinical_core.py
++@@ -105,4 +105,3 @@
++     (event,) = [e for e in logs if e["event"] == "crisis_resources_locale_fallback"]
++-    assert event["reason"] == reason and set(event) <= {"event", "log_level", "reason", "locale_tag"}
++-    assert "script" not in str(event)
+++    assert event["reason"] == reason and set(event) == {"event", "log_level", "reason"}
++ 
++@@ -199,3 +198,3 @@
++ 
++-def test_d29_a_well_formed_unsupported_tag_logs_only_its_canonical_code():
+++def test_d29_a_well_formed_unsupported_tag_is_not_in_the_log():
++     with capture_logs() as logs:
++@@ -204,3 +203,3 @@
++     assert event == {"event": "crisis_resources_locale_fallback", "log_level": "warning",
++-                     "reason": "unsupported_locale", "locale_tag": "fr-FR"}
+++                     "reason": "unsupported_locale"}
++ 
++--- a/tests/deploy/test_mvp_352_deploy_runbook.py
+++++ b/tests/deploy/test_mvp_352_deploy_runbook.py
++@@ -485,8 +485,4 @@
++ 
++-def test_limitations_say_whether_the_log_ties_a_locale_to_a_request(capsys, monkeypatch):
++-    """The logging chain of a service adds the ids of the request, and they lead to the user (WS-11.21).
++-
++-    When this fails because no line has the locale any more, take the point about the log out of 1.6,
++-    and the condition out of its last paragraph.
++-    """
+++def test_no_log_line_of_a_429_ties_a_locale_to_a_request(capsys, monkeypatch):
+++    """The logging chain of a service adds the ids of the request, and they lead to the user (WS-11.21)."""
++     monkeypatch.setattr(runtime_logging, "_route_stdlib_logging", lambda *_: None)
++@@ -503,6 +499,3 @@
++     assert line["request_id"] and line["reason"] == "unsupported_locale"
++-    tied = "fr-fr" in repr(line).lower().replace("_", "-")
++-    text = _limitation("(D-29)")
++-    assert ("names the locale beside the ids of the request" in text) is tied
++-    assert ("before WS-15.23 is done and that log line is corrected" in text) is tied
+++    assert "fr-fr" not in repr(line).lower().replace("_", "-")
++ 
++--- a/services/orchestrator_service/tests/test_mvp_079_locale_edge.py
+++++ b/services/orchestrator_service/tests/test_mvp_079_locale_edge.py
++@@ -411,7 +411,3 @@
++ def test_d29_the_edge_writes_the_locale_of_a_user_into_no_log_line(lines, channel):
++-    """The ids of the request lead to the user, so a country beside them says where the user lives.
++-
++-    The line of ``solace_clinical`` about a served fallback still does it. Its owner has the hand-off (WS-11.21).
++-    When that line is corrected this test fails: from then on no line at all may have the locale.
++-    """
+++    """The ids of the request lead to the user, so a country beside them says where the user lives."""
++     b = FakeBuilder(exc=RuntimeError("synthetic"), page_exc=RuntimeError("synthetic"))
++@@ -429,3 +425,4 @@
++     assert any("request_id" in line for line in lines)
++-    assert set(names) == {"crisis_resources_locale_fallback"}
+++    assert names == []
+++    assert any(line["event"] == "crisis_resources_locale_fallback" for line in lines)
++ 
++--- a/docs/KNOWN-LIMITATIONS.md
+++++ b/docs/KNOWN-LIMITATIONS.md
++@@ -69,8 +69,5 @@
++   the fallback, not the US numbers: clients always send the region.
++-- The log line of a shown fallback (`crisis_resources_locale_fallback`)
++-  names the locale beside the ids of the request. Whoever reads the logs can
++-  so tie a country or a language to a user who was shown crisis resources.
++ 
++-**Do not admit a user from outside the US before WS-15.23 is done and that
++-log line is corrected**, also not into the pilot cohort (D-31). A country is then added with
+++**Do not admit a user from outside the US before WS-15.23 is done**, also
+++not into the pilot cohort (D-31). A country is then added with
++ clinician-verified resources before its users join. The US texts and the
++```
 diff --git a/services/orchestrator_service/src/agents/therapy_agent.py b/services/orchestrator_service/src/agents/therapy_agent.py
 index 32b0402..32a61d2 100644
 --- a/services/orchestrator_service/src/agents/therapy_agent.py

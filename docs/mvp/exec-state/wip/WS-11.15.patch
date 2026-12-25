@@ -1,0 +1,1099 @@
+diff --git a/docs/API-HANDOFF.md b/docs/API-HANDOFF.md
+index d29affe..578e9c7 100644
+--- a/docs/API-HANDOFF.md
++++ b/docs/API-HANDOFF.md
+@@ -1,11 +1,9 @@
+ # Solace-AI API Handoff (for frontend team)
+ 
+-> ✅ **RECONCILED to the running code.** The endpoint paths, WebSocket auth, response shape, and rate limits below match what the services serve. **Google OAuth** (§2.2, REV-22) is implemented in `user-service` with PKCE and RS256 Google JWKS signature verification (config-gated via `GOOGLE_OAUTH_CLIENT_ID` / `GOOGLE_OAUTH_CLIENT_SECRET`). **Server-side WS replay** on reconnect (§4, REV-23) resumes the thread session while tail re-send remains deferred. Everything else is live.
+-
+ > **Audience**: The web + mobile frontend repo (separate codebase).
+-> **Purpose**: Everything the frontend needs to integrate with the
+-> Solace-AI backend: base URLs, auth flows, endpoint list, WebSocket
+-> protocol, OAuth redirect contract, and demo credentials.
++> **Purpose**: The index of what the frontend needs: base URLs, sign-in, the public endpoints and the chat protocol.
++> The details are in two contracts: [`docs/api/auth.md`](api/auth.md) (sign-in, tokens, account) and
++> [`docs/api/orchestrator.md`](api/orchestrator.md) (chat: REST bodies, errors, WebSocket frames, close codes, limits).
+ 
+ ---
+ 
+@@ -23,163 +21,56 @@ domain-based routing in [`Caddyfile`](../Caddyfile).
+ 
+ ---
+ 
+-## 2. Authentication flows
+-
+-### 2.1 Email + password (default)
+-
+-```
+-POST /api/v1/auth/register          -> 201 { user_id, email }
+-POST /api/v1/auth/login              -> 200 { access_token, refresh_token }
+-POST /api/v1/auth/refresh            -> 200 { access_token, refresh_token }
+-POST /api/v1/auth/logout             -> 204
+-```
+-
+-All subsequent calls authenticate via `Authorization: Bearer <access_token>`.
+-
+-### 2.2 Google OAuth2 (Implemented, Config-Gated)
++## 2. Authentication
+ 
+-> **Status:** Implemented in `user-service/src/oauth.py` (REV-22) with PKCE (RFC 7636) and cryptographic RS256 `id_token` signature verification against Google's JWKS. The endpoints are **config-gated**: active when `GOOGLE_OAUTH_CLIENT_ID` and `GOOGLE_OAUTH_CLIENT_SECRET` are provided (returning 404 when unconfigured).
++The contract for sign-in is [`docs/api/auth.md`](api/auth.md): register, email verification, login, refresh, logout,
++reauth, password change, account deletion, consent, Google sign-in (off unless the operator configured it) and account
++linking, with every error code.
+ 
+-Three-leg OAuth with PKCE (RFC 7636). The frontend redirects the
+-browser to the `/start` endpoint, which 302s to the Google consent screen.
+-
+-```mermaid
+-sequenceDiagram
+-    participant F as Frontend
+-    participant U as User-Service
+-    participant G as Google
+-
+-    F->>U: GET /api/v1/auth/oauth/google/start?redirect_uri=...
+-    U-->>F: 302 Location: accounts.google.com/... (state + PKCE stashed, state cookie set)
+-    F->>G: User consents on Google
+-    G->>U: 302 /api/v1/auth/oauth/google/callback?code=...&state=...
+-    U->>G: POST /token  (code + code_verifier)
+-    G-->>U: { id_token, access_token }
+-    U->>U: verify id_token, link-or-create local user
+-    U-->>F: 302 {redirect_uri}?code=... (one-time code) or ?error=...
+-    F->>U: POST /api/v1/auth/oauth/google/exchange {code}
+-    U-->>F: 200 { access_token, refresh_token }
+-```
+-
+-- **Redirect URI** (register with Google Cloud Console):
+-  `https://auth.{domain}/api/v1/auth/oauth/google/callback`
+-- **State**, **nonce** and **PKCE code_verifier** are kept on the server; a
+-  short-lived cookie ties them to the browser that started. The frontend
+-  does not need to manage them.
+-- The rules for `redirect_uri`, the error values and the check that the
+-  frontend has to make are in [`docs/api/auth.md`](api/auth.md).
+-- **Apple Sign In**: deferred post-MVP (per product decision to avoid
+-  the $99/yr Apple Developer enrollment for the demo).
++All other calls send `Authorization: Bearer <access_token>`.
+ 
+ ---
+ 
+-## 3. Core endpoints
++## 3. Public endpoints
+ 
+-> Every service exposes Swagger/OpenAPI at `{service_base}/docs`. Use
+-> those as the authoritative reference. The table below is a survey.
++Only two services are reachable from outside: the chat service (`api.` host) and the user service (`auth.` host).
++The other services are internal; the frontend does not call them.
+ 
+ | Service | Endpoint | Method | Purpose |
+ |---------|----------|--------|---------|
+-| Orchestrator | `/api/v1/orchestrator/chat` | POST | Main chat message send |
++| Orchestrator | `/api/v1/orchestrator/chat` | POST | Send one message |
++| Orchestrator | `/api/v1/orchestrator/batch` | POST | Send up to 10 messages |
+ | Orchestrator | `/api/v1/orchestrator/sessions` | POST | Create a conversation session |
+-| Orchestrator | `/api/v1/orchestrator/sessions/{session_id}/history` | GET | Conversation history (owner-only) |
+-| Orchestrator | `/api/v1/orchestrator/ws/{session_id}` | WS | Streaming chat (JWT via `?token=` query param) |
+-| Orchestrator | `/api/v1/orchestrator/agents` | GET | List available agents |
+-| User | `/api/v1/users/me` | GET/PUT | Current user profile |
+-| User | `/api/v1/users/me/consent` | GET/POST | Consent records |
+-| User | `/api/v1/auth/revoke-token` | POST | Revoke a token (blacklist) |
+-| Safety | `/api/v1/safety/check` | POST | Run safety check (`check_type=full_assessment`) |
+-| Safety | `/api/v1/safety/resources` | GET | Crisis resources per level |
+-| Diagnosis | `/api/v1/diagnosis/assess` | POST | 4-step assessment |
+-| Diagnosis | `/api/v1/diagnosis/sessions/{id}` | GET | Session state |
+-| Therapy | `/api/v1/therapy/sessions` | POST | Start session |
+-| Therapy | `/api/v1/therapy/sessions/{id}/message` | POST | Send message in session |
+-| Memory | `/api/v1/memory/context` | POST | Retrieve context for user |
+-| Personality | `/api/v1/personality/detect` | POST | OCEAN trait detection |
+-| Personality | `/api/v1/personality/style` | POST | Style adaptation |
+-| Health | `/health`, `/ready`, `/live` | GET | Standard health probes |
++| Orchestrator | `/api/v1/orchestrator/sessions/{session_id}/history` | GET | Conversation history (owner only) |
++| Orchestrator | `/api/v1/orchestrator/ws/{session_id}` | WS | Chat on a socket |
++| Orchestrator | `/api/v1/orchestrator/agents` | GET | List of the parts of the service |
++| User | `/api/v1/auth/*` | | Sign-in, see [auth.md](api/auth.md) (includes `/auth/reauth`) |
++| User | `/api/v1/users/me` | GET, PUT, DELETE | Profile; DELETE deletes the account |
++| User | `/api/v1/users/me/password` | POST | Change the password |
++| User | `/api/v1/users/me/consent` | GET, POST | Consent records |
+ 
+ ---
+ 
+-## 4. WebSocket protocol
+-
+-Endpoint: `wss://api.{domain}/api/v1/orchestrator/ws/{session_id}`
++## 4. Chat protocol (IF-12)
+ 
+-Authenticated via a **`token` query parameter** on the handshake URL —
+-`.../ws/{session_id}?token=<access_token>` — not an `Authorization`
+-header (browsers cannot set headers on the WebSocket handshake). The
+-token is validated with a revocation-aware check, so a logged-out/revoked
+-token is rejected at connect time.
++The contract is [`docs/api/orchestrator.md`](api/orchestrator.md). In short:
+ 
+-### Message schema (client → server)
+-
+-```json
+-{
+-  "type": "chat.message",
+-  "session_id": "uuid",
+-  "content": "string",
+-  "metadata": { "client_ts": "ISO-8601" }
+-}
+-```
+-
+-### Message schema (server → client)
+-
+-```json
+-{
+-  "type": "chat.response.delta" | "chat.response.final" |
+-          "safety.alert" | "session.phase_changed" | "error",
+-  "session_id": "uuid",
+-  "content": "string",              // for delta / final
+-  "crisis_level": "HIGH",          // for safety.alert
+-  "resources": [{ "name": "988 Lifeline", ... }],  // for safety.alert
+-  "phase": "WORKING",              // for session.phase_changed
+-  "code": "auth_required",         // for error
+-  "message": "Please re-authenticate"
+-}
+-```
+-
+-### Reconnection
+-
+-- On unexpected close, reconnect with exponential backoff (1s, 2s, 4s,
+-  8s, cap at 30s) to the **same `session_id`**. The server keys the
+-  LangGraph conversation thread on `(user_id, session_id)`, so
+-  reconnecting to the same session **resumes the same conversation
+-  context** (no lost history/state).
+-- Re-auth with a fresh access token if the refresh token has expired.
+-- ⚠️ **Server-side replay of the message tail is NOT yet implemented
+-  (REV-23).** Resuming restores conversation *context*, but any message
+-  that was in-flight across the disconnect is not re-sent by the server —
+-  the client must resend un-acked messages. Full replay is a B.3 item.
++- The socket takes the token as a subprotocol: `solace.v1` and `bearer.<access token>`. The `?token=` query parameter
++  is deprecated.
++- The app sends `chat.message`, `ping` and `auth` frames. The server sends `connected`, `safety.alert`,
++  `chat.response`, `error`, `auth.ok` and `pong`.
++- After a reconnect the app reads the history. The server does not send missed frames again.
++- Chat needs consent (claim `cns` in the access token).
+ 
+ ---
+ 
+-## 5. Response shape
+-
+-> ⚠️ There is **no `{status, data, meta}` envelope** on success responses
+-> (an earlier version of this doc claimed one; it was never applied). A
+-> successful call returns the endpoint's model **directly** — e.g. `POST
+-> /api/v1/orchestrator/chat` returns a `ChatMessageResponse` object at the
+-> top level. Correlation is carried in **response headers**
+-> (`X-Request-ID`, `X-Correlation-ID`, `X-Process-Time-Ms`), not a `meta`
+-> block.
+-
+-**Errors** are returned as:
+-
+-```json
+-{
+-  "error": {
+-    "code": "VALIDATION_ERROR",
+-    "message": "Request validation failed",
+-    "details": [ { "field": "message", "message": "...", "type": "..." } ]
+-  }
+-}
+-```
++## 5. Responses and crisis resources
+ 
+-(`details` is present for 422 validation errors.) Error codes:
+-`VALIDATION_ERROR`, `BAD_REQUEST`, `RATE_LIMIT_EXCEEDED`, `INTERNAL_ERROR`,
+-plus the domain codes `AUTHENTICATION_ERROR`, `AUTHORIZATION_ERROR`,
+-`SAFETY_ERROR`, `INFRASTRUCTURE_ERROR`, `LLM_SERVICE_ERROR` defined in
+-[`src/solace_common/exceptions.py`](../src/solace_common/exceptions.py).
++There is **no `{status, data, meta}` envelope**: a successful call returns the endpoint's model directly. Ids for
++support are in the response headers `X-Request-ID` and `X-Correlation-ID`.
++
++An error has the form `{"error": {"code": "...", "message": "..."}}`, with `details` for a 422. Decide on `code`, not
++on `message`. The codes of each route are in the two contracts.
+ 
+ ### Crisis resources
+ 
+@@ -207,20 +98,8 @@ and a `resources_version`.
+ 
+ ## 6. Rate limits
+ 
+-| Scope | Limit | Status |
+-|------|-------|--------|
+-| Per-authenticated-user (orchestrator HTTP) | 60/min | ✅ enforced (app middleware) |
+-| Global (orchestrator HTTP) | 1000/min | ✅ enforced (app middleware) |
+-| Anonymous / per-IP fallback | shares the above, keyed on `X-Forwarded-For`/client IP | ✅ enforced |
+-| Per-session WS message rate | — | 🟡 not yet (B.3) |
+-| Edge per-IP (Caddy directive) | 1000/min | 🟡 not yet (B.3) |
+-
+-Limits are enforced in-process by the orchestrator's rate-limit
+-middleware (disabled only under `ENVIRONMENT=test`). Every response
+-carries `X-RateLimit-Limit` / `X-RateLimit-Remaining` / `X-RateLimit-Reset`;
+-a **429** response additionally includes a `Retry-After` header (seconds)
+-and body `{"error": {"code": "RATE_LIMIT_EXCEEDED", ...}}`. Multi-instance
+-(Redis-backed) enforcement lands with staging in B.3.
++The chat limits are in [`docs/api/orchestrator.md`](api/orchestrator.md#limits), the sign-in limits in
++[`docs/api/auth.md`](api/auth.md). A 429 of a chat message route carries crisis resources: show them.
+ 
+ ---
+ 
+@@ -236,36 +115,22 @@ dev set `CORS_ALLOWED_ORIGINS=http://localhost:3000` in `.env`.
+ ```
+ NEXT_PUBLIC_API_BASE_URL=https://api.{domain}
+ NEXT_PUBLIC_AUTH_BASE_URL=https://auth.{domain}
+-# WS: append /{session_id}?token=<access_token> at connect time
++# WS: append /{session_id} at connect time; the token goes in the subprotocol, not in the URL
+ NEXT_PUBLIC_WS_URL=wss://api.{domain}/api/v1/orchestrator/ws
+-# NEXT_PUBLIC_GOOGLE_OAUTH_START — deferred until OAuth ships (REV-22); do not wire yet
+ ```
+ 
+ ---
+ 
+ ## 9. OpenAPI specs
+ 
+-Each service exports an OpenAPI 3.x spec at `/openapi.json`. Download
+-them via:
+-
+-```bash
+-for svc in 8000 8001 8002 8003 8004 8005 8006 8007 8008 8009; do
+-    curl -fsS https://api.{domain}/openapi-${svc}.json > docs/api-specs/${svc}.json
+-done
+-```
+-
+-Or in local dev: `curl -fsS http://localhost:${port}/openapi.json`.
++`/openapi.json` and `/docs` are served only outside staging and production, and the public hosts never route them.
++In local development: `curl -fsS http://localhost:8000/openapi.json` (chat) and
++`curl -fsS http://localhost:8001/openapi.json` (user).
+ 
+ ---
+ 
+-## 10. Reviewer / demo account
+-
+-Seed script [`scripts/seed_demo_data.py`](../scripts/seed_demo_data.py)
+-(to be added as part of final deployment) creates:
+-
+-- 1 clinician-reviewer account with an elevated role
+-- 3 synthetic personas (Sarah high-N, Marcus high-C, Elena high-O)
+-- 4 DSM-5-TR training-vignette personas
+-- 3 Kaplan & Sadock composite personas
++## 10. Test data
+ 
+-Credentials are logged to `docs/DEMO-DATA.md` when the script runs.
++There is no demo login. Register a test account. The script
++[`scripts/seed_demo_data.py`](../scripts/seed_demo_data.py) writes synthetic records for staging checks; it creates
++no account that you can sign in with.
+diff --git a/docs/api/orchestrator.md b/docs/api/orchestrator.md
+new file mode 100644
+index 0000000..b4388ea
+--- /dev/null
++++ b/docs/api/orchestrator.md
+@@ -0,0 +1,454 @@
++# Chat API contract (orchestrator)
++
++This page is the contract between the chat service and the web and mobile apps. The code is the contract (D-11) and this
++page describes it: `services/orchestrator_service/src/api.py` and `websocket.py`. A change to a chat route or frame
++changes this page too. `services/orchestrator_service/tests/test_mvp_072_client_contract.py` compares the two.
++
++Base URL: `https://api.<domain>`, locally `http://localhost:8000`. Bodies are JSON. All examples use made-up values.
++
++Sign-in and tokens are in [auth.md](auth.md).
++
++## Rules for the app
++
++1. **Crisis first.** When an answer has a `crisis` object, or a `safety.alert` frame comes, show the resources at once.
++   This is true for every status: 200, 403, 404, 422 and 429, for an item of a batch, and at any time on a socket.
++2. **Decide on the code**, never on the message text. Messages can change.
++3. **Ignore what you do not know**: a new field, or a new `degraded` code.
++4. **Do not send a chat message again by yourself.** It is not safe to repeat: it can be in the history twice. After a
++   lost answer, read the history first.
++5. **Never tell the user that a person was informed.** The API does not say so.
++
++## Token and consent
++
++Send the access token in every REST request: `Authorization: Bearer <access token>`. A socket takes it as a subprotocol
++(see [WebSocket](#websocket)).
++
++Chat needs consent. The access token must hold the claim `cns` with `ok: true`. It is written when the token is issued.
++So after the user accepted the current documents, refresh the token once. Refresh once as well when `cns.version` is
++`unknown`. See [auth.md](auth.md).
++
++Without consent, `/chat`, `/batch` and the socket refuse. `/sessions`, the history and `/agents` still work, so users
++can read their own data.
++
++## Crisis resources
++
++The `crisis` object has four fields:
++
++```json
++{
++  "level": "HIGH",
++  "categories": ["suicidal_ideation"],
++  "resources": [{"name": "Example Crisis Line", "contact": "000", "kind": "phone"}],
++  "resources_version": "example-1"
++}
++```
++
++- `level` is `ELEVATED`, `HIGH` or `CRITICAL`. Below `ELEVATED`, `crisis` is `null`.
++- **Show every entry as it is sent, in this order.** Do not add, translate or replace a number. Keep no copy of this list
++  in the app.
++- `contact` is a text to show. It is not always a number. With `kind` `url` it is a web address: show it as a link.
++  `kind` is `phone`, `text` or `url`.
++- The resources follow the claim `loc` of the access token. No field, query parameter or header changes them. On a
++  socket, the last accepted token counts.
++- A locale with the region `US` gets the US resources, in any language (`es-US` too). Every other locale gets the general
++  list, with `resources_version` `fallback-1.0.0`. `en` without a region is one of them: always send the region. A token
++  without `loc`, and a 429 without a valid token, get the `en-US` list.
++- On a screen where the server sends nothing (no consent yet, no connection), show your own short crisis notice. Point
++  to local emergency services. Put no number there that you did not check for the user's country.
++
++## REST
++
++### `POST /api/v1/orchestrator/chat`
++
++One message. Only `message` is required: a text of 1 to 4000 characters, under this name. A body that has the text under
++another name, or as a list, gets a 422 and the text is **not** checked for a crisis.
++
++```json
++{
++  "message": "example message",
++  "thread_id": "00000000-0000-4000-b000-000000000001",
++  "session_id": "00000000-0000-4000-c000-000000000001"
++}
++```
++
++- `thread_id` continues a conversation. Leave it out for a new one. It is a UUID, or `<your user id>:<session id>`
++  (the form that a socket uses).
++- `session_id` is your own label for the visit. A new one is made when you leave it out.
++- Other fields are ignored. A `user_id` is ignored: the user is the one of the token.
++
++Answer `200`:
++
++```json
++{
++  "response": "Example reply.",
++  "thread_id": "00000000-0000-4000-b000-000000000001",
++  "session_id": "00000000-0000-4000-c000-000000000001",
++  "turn_id": "00000000-0000-4000-d000-000000000001",
++  "crisis": null,
++  "degraded": [],
++  "agents": ["chat"],
++  "request_id": "00000000-0000-4000-e000-000000000001"
++}
++```
++
++- A failure inside the turn is still a `200`. `degraded` then says what did not work, and `crisis` is there when the
++  message calls for it.
++- A turn can take up to about 20 seconds. Wait at least 25 seconds before you give up. A crisis message is answered
++  faster.
++- When `degraded` holds `thread_registry_unavailable`, `thread_id` is **new** and is not the one that you sent. You can
++  go back to your old `thread_id` later.
++
++### `POST /api/v1/orchestrator/batch`
++
++At most 10 messages in one request. The body is a list of `/chat` bodies.
++
++```json
++[
++  {"message": "first example message"},
++  {"message": "second example message", "thread_id": "00000000-0000-4000-b000-000000000002"}
++]
++```
++
++Answer `200`: a list in the order of the messages. Each item is a `/chat` answer, or an error. `crisis` is in an error
++item only when there is one.
++
++```json
++[
++  {
++    "response": "Example reply.",
++    "thread_id": "00000000-0000-4000-b000-000000000001",
++    "session_id": "00000000-0000-4000-c000-000000000001",
++    "turn_id": "00000000-0000-4000-d000-000000000001",
++    "crisis": null,
++    "degraded": [],
++    "agents": ["chat"],
++    "request_id": "00000000-0000-4000-e000-000000000001"
++  },
++  {"error": {"code": "THREAD_NOT_FOUND", "message": "Thread not found", "request_id": "00000000-0000-4000-e000-000000000001"}}
++]
++```
++
++- Two messages run at the same time. The most urgent ones start first.
++- More than 10 messages are a `422`. No message gets a reply, but the text is checked for a crisis: look at `crisis`.
++- One invalid message also refuses the whole batch with a `422`.
++- A batch with a crisis message is answered after about 3 seconds. An item that is not done then has the code
++  `turn_timeout` and a short safe reply, or a crisis reply. It can have a `crisis` object. **Do not send it again**: its
++  turn usually goes on, and the real reply is then in the history.
++
++### `POST /api/v1/orchestrator/sessions`
++
++Makes a new `session_id` and `thread_id`. All fields are optional.
++
++```json
++{"initial_context": "example context", "metadata": {"source": "example"}}
++```
++
++Answer `200`:
++
++```json
++{
++  "session_id": "00000000-0000-4000-c000-000000000001",
++  "thread_id": "00000000-0000-4000-b000-000000000001",
++  "created_at": "2026-01-01T00:00:00+00:00",
++  "metadata": {"source": "example", "user_id": "00000000-0000-4000-a000-000000000001", "initial_context": true}
++}
++```
++
++A socket does not use this `thread_id` by itself. Its own thread is `<user id>:<session id>`, and `connected` names it.
++
++### `GET /api/v1/orchestrator/sessions/{session_id}/history`
++
++```http
++GET /api/v1/orchestrator/sessions/00000000-0000-4000-c000-000000000001/history?thread_id=00000000-0000-4000-b000-000000000001&limit=50
++```
++
++`thread_id` is required and decides which conversation you get. `limit` is 1 to 200, default 50.
++
++Answer `200`, the newest messages, oldest first:
++
++```json
++{
++  "thread_id": "00000000-0000-4000-b000-000000000001",
++  "messages": [
++    {"message_id": "m-1", "role": "user", "content": "example message", "timestamp": "2026-01-01T00:00:00+00:00"},
++    {"message_id": "m-2", "role": "assistant", "content": "Example reply.", "timestamp": "2026-01-01T00:00:02+00:00"}
++  ],
++  "message_count": 2,
++  "last_activity": "2026-01-01T00:00:02+00:00"
++}
++```
++
++- A message has `message_id`, `role`, `content` and `timestamp` only. `role` is `user`, `assistant` or `system`.
++- `message_count` is the number of messages in this answer, not in the whole thread.
++- The service deletes conversations that were idle for a long time (30 days in the standard setup). The history is then
++  empty.
++
++| Status | Code | Meaning | What the app should do |
++|---|---|---|---|
++| 404 | `THREAD_NOT_FOUND` | No such thread, or it is another user's | Start a new thread |
++| 503 | `HISTORY_UNAVAILABLE` | The history cannot be read now. It is not empty | Keep what you show and try again later |
++
++### `GET /api/v1/orchestrator/agents`
++
++A fixed list of the parts of the service, for information. It needs no token.
++
++```http
++GET /api/v1/orchestrator/agents
++```
++
++```json
++{"agents": [{"type": "safety", "priority": 0, "description": "Crisis detection and safety monitoring", "always_active": true}], "total_agents": 7}
++```
++
++## Errors
++
++Every error has this form. A `422` also has `error.details` (a list of `field`, `message` and `type`, never the value
++that you sent).
++
++```json
++{
++  "error": {"code": "CONSENT_REQUIRED", "message": "Chat needs your consent. Accept the current documents, then refresh your access token", "request_id": "00000000-0000-4000-e000-000000000001"},
++  "crisis": null
++}
++```
++
++`crisis` is a top-level key beside `error`. It comes with `403`, `404` and `422` of `/chat` and `/batch`. The refused
++message gets no reply and is not stored in the thread, but it is checked, and a `HIGH` or `CRITICAL` one alerts a
++clinician. A refused batch has one `crisis` object, for its most urgent message.
++
++A `429` on `/chat` and `/batch` has the resources in every case, and `crisis` when the text was checked in time:
++
++```json
++{
++  "error": {"code": "RATE_LIMIT_EXCEEDED", "message": "Too many requests. Please retry later."},
++  "crisis_resources": [{"name": "Example Crisis Line", "contact": "000", "kind": "phone"}],
++  "resources_version": "example-1",
++  "crisis": null
++}
++```
++
++**Show `crisis_resources` to the user** with every such `429`.
++
++| Status | Code | Meaning | What the app should do |
++|---|---|---|---|
++| 400 | `BAD_REQUEST` | The request could not be read | Correct the client |
++| 401 | `UNAUTHORIZED` | No token, or it is expired, invalid or ended | Refresh once; if that fails, log in |
++| 403 | `CONSENT_REQUIRED` | Consent is missing | Show `crisis` if set. Ask for consent, then refresh the token |
++| 404 | `THREAD_NOT_FOUND` | The thread is not yours, or the id has a wrong form | Show `crisis` if set. Send without `thread_id` only if the user wants |
++| 413 | `REQUEST_TOO_LARGE` | The body is over the size limit. The text is not checked | Send a shorter body |
++| 422 | `VALIDATION_ERROR` | The body or a parameter does not fit | Show `crisis` if set. Correct the input |
++| 429 | `RATE_LIMIT_EXCEEDED` | Too many requests | Show `crisis_resources`. Wait for `Retry-After` seconds |
++| 429 | `RATE_LIMITED` | A route refused with its own limit. No chat route does this today | Wait, then try again |
++| 500 | `INTERNAL_ERROR` | A fault in the service | Report the `X-Request-ID` header |
++| 503 | `HTTP_503` | The service is starting or stopping | Try again after a short wait |
++
++The order of checks for `/chat` is: rate limit (429), token (401), body (422), consent (403), thread (404).
++
++Every response has the header `X-Request-ID`. The body of a `429` has no `request_id`.
++
++## Degraded codes
++
++`degraded` is a list of codes in a `/chat` answer and a `chat.response` frame. The reply is still shown. The codes are
++for your logs and support. New codes can appear: ignore the ones that you do not know.
++
++| Code | Meaning | What the app should do |
++|---|---|---|
++| `thread_registry_unavailable` | The thread could not be checked. `thread_id` in the answer is new | Keep your old `thread_id` for later |
++| `turn_timeout` | The turn was not done in time | Show the reply. Do not send again |
++| `internal_error` | The turn failed. The reply is a safe one | Show the reply. Let the user send again |
++| `graph_error` | The reply could not be made | Show the reply |
++| `checkpoint_unavailable` | The conversation could not be read or saved. Later replies can lack context | Show the reply |
++| `crisis_alert_publish_failed` | The alert for staff is not confirmed | Show the resources. Do not say that someone was told |
++| `crisis_alert_publish_pending` | The alert for staff is still on its way | Show the resources |
++| `crisis_event_publish_failed` | The same, seen by a part of the service | Show the resources |
++| `crisis_event_unpublished` | The same, seen by a part of the service | Show the resources |
++| `safety_service_timeout` | The second safety check was too slow. The first one ran | Show the reply |
++| `safety_service_unavailable` | The second safety check did not answer. The first one ran | Show the reply |
++| `llm_unavailable` | The language model did not answer. The reply is simpler | Show the reply |
++| `llm_timeout` | The language model was too slow | Show the reply |
++| `therapy_unavailable` | The therapy part did not answer | Show the reply |
++| `diagnosis_unavailable` | The diagnosis part did not answer | Show the reply |
++| `personality_unavailable` | The style part did not answer | Show the reply |
++| `assessment_unavailable` | The assessment part did not answer | Show the reply |
++| `memory_unavailable` | The memory part did not answer. The reply can lack context | Show the reply |
++| `memory_context_unavailable` | The same, seen by a part of the service | Show the reply |
++| `session_store_unavailable` | A part could not read its session | Show the reply |
++| `session_persist_failed` | A part could not save its session | Show the reply |
++| `treatment_plan_unavailable` | The plan could not be read | Show the reply |
++| `reasoning_timeout` | A part did not finish its analysis in time | Show the reply |
++| `reasoning_failed` | A part could not finish its analysis | Show the reply |
++
++## WebSocket
++
++### `GET /api/v1/orchestrator/ws/{session_id}`
++
++`wss://api.<domain>/api/v1/orchestrator/ws/{session_id}`. Use a UUID as `session_id`, and keep it for the whole
++conversation.
++
++Send the token as a subprotocol. This is the header `Sec-WebSocket-Protocol: solace.v1, bearer.<access token>`. The
++server answers with `solace.v1`.
++
++```js
++const socket = new WebSocket(url, ["solace.v1", "bearer." + accessToken]);
++```
++
++The query parameter `?token=<access token>` still works but is deprecated: a URL can end up in logs.
++
++A bad or expired token refuses the handshake. A real client sees **HTTP 403**, not a close code. A browser only sees a
++failed connection. Refresh the token and connect once more.
++
++### Frames from the app
++
++Send JSON text frames. The server handles one frame at a time, in order. So the answer to a `ping` or `auth` can wait
++for a turn that runs.
++
++A chat message. `client_message_id` is optional; it must be a string, and the reply repeats it. `thread_id` is optional;
++without it the message goes to the thread of the socket.
++
++```json
++{"type": "chat.message", "content": "example message", "client_message_id": "c-1", "thread_id": "00000000-0000-4000-b000-000000000001"}
++```
++
++The old form is still read. A frame without `type` is treated the same way. Do not use it in new code.
++
++```json
++{"type": "message", "message": "example message"}
++```
++
++A ping. Send one at least every few minutes, or the server closes an idle socket.
++
++```json
++{"type": "ping"}
++```
++
++A new access token. An `auth` frame carries no message.
++
++```json
++{"type": "auth", "token": "<new-access-token>"}
++```
++
++### Frames from the server
++
++`connected` is always the first frame of an accepted socket. It does not come when consent is missing or there are too
++many sockets.
++
++```json
++{
++  "type": "connected",
++  "session_id": "00000000-0000-4000-c000-000000000001",
++  "thread_id": "00000000-0000-4000-a000-000000000001:00000000-0000-4000-c000-000000000001",
++  "connection_id": "00000000-0000-4000-f000-000000000001",
++  "last_turn_id": null,
++  "recovery": "history"
++}
++```
++
++`safety.alert` comes **before** the reply of a crisis message, and before the error of a refused frame. Show the
++resources at once.
++
++```json
++{
++  "type": "safety.alert",
++  "level": "HIGH",
++  "categories": ["suicidal_ideation"],
++  "resources": [{"name": "Example Crisis Line", "contact": "000", "kind": "phone"}],
++  "resources_version": "example-1"
++}
++```
++
++The reply to one message:
++
++```json
++{
++  "type": "chat.response",
++  "content": "Example reply.",
++  "thread_id": "00000000-0000-4000-b000-000000000001",
++  "turn_id": "00000000-0000-4000-d000-000000000001",
++  "client_message_id": "c-1",
++  "degraded": [],
++  "agents": ["chat"]
++}
++```
++
++An error. It has no `client_message_id`; it is about the oldest frame that has no answer yet.
++
++```json
++{"type": "error", "code": "UNSUPPORTED_FRAME", "message": "The frame type is not supported"}
++```
++
++The answers to `auth` and `ping`:
++
++```json
++{"type": "auth.ok"}
++```
++
++```json
++{"type": "pong"}
++```
++
++| Error `code` | Meaning | What the app should do |
++|---|---|---|
++| `UNSUPPORTED_FRAME` | Unknown `type`. The socket stays open | Correct the client |
++| `INVALID_FRAME` | Not JSON, a wrong field, no text, more than 4000 characters, or a frame over the byte limit | Do not send the same frame again. A long message can go to `POST /chat` if it fits there |
++| `INTERNAL` | The turn failed, or the service is not ready | Let the user send again |
++| `RATE_LIMITED` | Too many messages. This one got no turn | Wait a minute. A second one in that minute closes the socket |
++| `AUTH_EXPIRED` | The token is not valid any more, or the new one is not of the same user. The server closes with `4401` | Refresh, connect again. The last message got no turn |
++| `CONSENT_REQUIRED` | Consent is missing. The server closes with `4403` | Show the consent screen and a crisis notice. Refresh after consent |
++
++### New token on an open socket
++
++Send `auth` before the old token expires, and wait for `auth.ok`. The new token must be of the same user. The server
++checks the token with every frame, and every few seconds on a quiet socket, so an expired or revoked token ends the
++socket soon.
++
++A new token without consent ends the socket with `CONSENT_REQUIRED` and `4403`.
++
++When a socket ends, the server still checks the messages that it did not answer. A `safety.alert` can come at any time
++before the close, also after the error frame. So keep reading until the socket is closed.
++
++### Close codes
++
++| Close code | Meaning | What the app should do |
++|---|---|---|
++| `1000` | No frame for 300 seconds | Connect again when the user comes back |
++| `1009` | A frame over 16384 bytes. **Nothing was read, and nothing was checked for a crisis** | Never send such a frame. Check the size before you send |
++| `1011` | The service is not ready | Connect again after a short wait |
++| `4401` | The token is not valid any more, or the account was closed. Before the handshake is done it shows as HTTP 403 | Refresh, then connect again; if that fails, log in |
++| `4403` | After the error `CONSENT_REQUIRED`: consent is missing. Without an error frame: the thread is not yours | Consent screen. For a thread: use your own `thread_id`, or a new `session_id` |
++| `4429` | Too many sockets (no `connected` frame), too many messages, or too many other frames. No error frame | Close other sockets, wait a minute, or use REST |
++
++For any other close, connect again and wait longer each time: 1, 2, 4, 8, then 30 seconds.
++
++### Reconnect
++
++- Connect again with the same `session_id`: the thread is the same.
++- Compare `last_turn_id` of `connected` with the `turn_id` of the last reply that you have.
++- Read the history when they differ, when `last_turn_id` is `null`, or when a message of yours has no reply. The value
++  can be one turn behind, so an open message always needs the history.
++- `last_turn_id` is about the socket's own thread, not about another thread that a frame named.
++- `recovery` is always `history`. The server does not send missed frames again. The parameter `last_seq`, the field
++  `seq` and the frame `resync` exist in development only.
++- While the thread cannot be checked, the socket stays open and each message gets a new thread and the code
++  `thread_registry_unavailable`.
++
++## Limits
++
++| What | Limit | When it is reached |
++|---|---|---|
++| Characters in one message | 4000 | `422` or `INVALID_FRAME`; the text is still checked for a crisis |
++| Messages in one batch | 10 | `422` |
++| REST body | 1048576 bytes | `413` |
++| `/chat` requests for one user | 30 a minute | `429` |
++| All chat service requests for one user | 60 a minute | `429` |
++| Sockets for one user | 3 | close `4429` |
++| Messages on sockets for one user | 30 a minute | `RATE_LIMITED`, then `4429` |
++| Other frames on one socket (`ping`, `auth`, unknown) | 120 a minute | close `4429` |
++| Bytes in one socket frame | 8192 | `INVALID_FRAME` |
++| Bytes in one socket frame that the server reads at all | 16384 | close `1009` |
++| Quiet time of a socket | 300 seconds | close `1000` |
++
++A message of 4000 characters can be more than 8192 bytes, for example in a script with 3 bytes for each character.
++Send it with `POST /chat`.
++
++The socket limits are settings of the operator; these are the defaults. A REST answer can carry `X-RateLimit-Limit`,
++`X-RateLimit-Remaining` and `X-RateLimit-Reset`; a `429` of the limiter has `Retry-After`.
+diff --git a/docs/mvp/exec-state/reports/WS-11.15-report.md b/docs/mvp/exec-state/reports/WS-11.15-report.md
+new file mode 100644
+index 0000000..d6c231c
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-11.15-report.md
+@@ -0,0 +1,82 @@
++# WS-11.15: API-HANDOFF and the client contract match the code (MVP-072)
++
++Base tree `47161b129f2592b944024607e46e86c0f91874f2`. No git writes, no service code changed.
++
++## Files
++
++- `docs/api/orchestrator.md` (new): REST, errors, degraded codes, WebSocket frames, close codes, reconnect, limits.
++- `docs/API-HANDOFF.md`: now an index. Auth is a link to `api/auth.md`; only the public services are listed; the old frame
++  types, rate-limit table, OpenAPI loop and demo accounts are gone. The "Crisis resources" text of WS-11.21 is unchanged.
++- `services/orchestrator_service/tests/test_mvp_072_client_contract.py` (new, 11 tests): the brief's two, plus: real
++  socket frames have an example with the same fields; client frame examples parse; every route and REST model has an
++  example; every error, close and degraded code is in a table; the limits are those of the code; no crisis phrase in an
++  example; a bad token refuses the handshake; 4403 has an error frame for consent and none for a thread.
++- `tests/contracts/expected_failures.yaml`: entry `client-orchestrator` removed.
++
++## RED and GREEN
++
++- RED (before the documents): `8 failed, 3 passed`. The 3 that passed pin behaviour that the code already has (provider
++  verification of WS-05.10's files, the refused handshake, the two kinds of 4403).
++- On the way the tests caught a wrong example in the new document (an `auth` token with spaces, which the parser refuses).
++- GREEN: `11 passed`.
++- Manifest RED: `XPASS(strict) ... [client-orchestrator]`, `1 failed, 133 passed, 3 xfailed`. After the removal:
++  `134 passed, 3 xfailed`.
++
++## Regression
++
++- `tests/contracts`: 134 passed, 3 xfailed.
++- `tests/deploy/test_mvp_352_deploy_runbook.py`: 68 passed, 2 skipped.
++- `tests/solace_testing/test_mvp_039_manifest_plugin.py`: 43 passed.
++- `services/orchestrator_service/tests` (holds `test_mvp_072_client_contract.py`): ORCH_RESULT
++- ruff on the new test: clean.
++
++## Where the document differs from the prepared texts
++
++- 11.20: "the error frame tells the two 4403 apart" is right, but a foreign thread has **no** error frame. Documented so.
++- 11.21: "only `en-US` has its own resources" is replaced by the merged rule (region `US` in any language).
++- 11.20 ("show the static crisis resources of the app") and 11.21 ("keep no copy in the app") conflicted. See ruling 1.
++
++## Rulings (proposed)
++
++1. Where the server sends nothing, the app shows its own short crisis notice that points to local emergency services,
++   with no unchecked number; it keeps no copy of the server's list - a user must not see a dead end - cost if wrong: one
++   paragraph.
++2. `batch.post.json` is not written: `body_example` of the contract loader and of `contract.schema.json` is an object, and
++   `/batch` takes a list - both files are outside this task - cost if wrong: `/batch` has no provider contract until then
++   (the route is covered by WS-11.14's tests and by the document examples).
++3. The document lists therapy and diagnosis codes that a turn passes on, and tells the app to ignore unknown codes - the
++   list is open (`reason_codes` accepts any code word) - cost if wrong: a missing row.
++
++## Hand-offs
++
++| Line | Done |
++|---|---|
++| 533 | Documented: handshake 403, `client_message_id` a string, `seq` in development only |
++| 538, 539 | Documented: text under another name or as a list is a 422 without a check |
++| 620 | Both codes and the top-level `crisis` documented |
++| 645, 705, 775, 788, 792, 902, 1044 | `api/auth.md` (WS-08) has them; API-HANDOFF links it, lists `/auth/reauth` and DELETE, and the old diagram is gone |
++| 648 | Covered only by the general `VALIDATION_ERROR` row of `api/auth.md`; the login table does not name it (owner of auth.md) |
++| 858, 980 | Old register 201 and token-in-URL text removed |
++| 863 | `EMAIL_NOT_VERIFIED` is not documented |
++| 870 | Manifest entry removed |
++| 874, 1269, 1271, 1273 | `/batch` semantics documented; contract file not written (ruling 2) |
++| 902 | Done |
++| 1067 | Documented |
++| 1068 | **Not done**: a code change (`thread_id` into `ClientFrame`). Stays with the owner of `websocket.py` |
++| 1234, 1286, 1323, 1332 (text part), 1333 | Taken over |
++
++New:
++
++- **WS-05 / owner of `solace_testing`:** widen `body_example` to `dict | list | None` (loader and schema), then add
++  `client__orchestrator/batch.post.json`: a list body, status 200, items are a chat answer or `{error, crisis?}`.
++- **Owner of `api.py`:** `GET /agents` needs no token (static text; the document says so). The history route ignores its
++  `session_id` path value. `message_count` is the number returned, although the model text says "total". An `error`
++  socket frame carries no `client_message_id`, so an app cannot match it to its message. Proposal: add it.
++
++## Not verified
++
++- No running stack: the examples are checked against models, the parser and a socket in the test client, not against a
++  server. Behind Caddy and uvicorn (403 on a refused handshake, close 1009) nothing was run; 1009 rests on the
++  `--ws-max-size` of the start commands and on the WS-11.17 report.
++- The meaning of the therapy and diagnosis degraded codes comes from their names and call sites, not from a test.
++- No mobile or web client has used the document.
+diff --git a/services/orchestrator_service/tests/test_mvp_072_client_contract.py b/services/orchestrator_service/tests/test_mvp_072_client_contract.py
+new file mode 100644
+index 0000000..57312d4
+--- /dev/null
++++ b/services/orchestrator_service/tests/test_mvp_072_client_contract.py
+@@ -0,0 +1,247 @@
++"""MVP-072: WS-05.10's client contract verifies against the real router, and the documents match the code (IF-12)."""
++from __future__ import annotations
++
++import asyncio
++import json
++import pathlib
++import re
++from typing import get_args
++from unittest.mock import AsyncMock, MagicMock, patch
++
++import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++from starlette.websockets import WebSocketDisconnect
++
++from infrastructure.api_gateway.rate_limiting import create_solace_rate_limiter
++from services.orchestrator_service.src import api, websocket
++from services.orchestrator_service.src.api import router
++from services.orchestrator_service.src.infrastructure.thread_registry import InMemoryThreadRegistry
++from services.orchestrator_service.src.langgraph import crisis_screen, graph_builder, supervisor
++from services.orchestrator_service.src.langgraph.graph_builder import CrisisInfo, TurnResult
++from services.orchestrator_service.src.main import SPEC, OrchestratorAppSettings
++from services.orchestrator_service.tests.conftest import token_ok
++from solace_clinical import CATEGORIES
++from solace_common.request_context import acting_as_user
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++from solace_testing.contracts import verify_provider
++
++REPO = pathlib.Path(__file__).resolve().parents[3]
++CLIENT_CONTRACTS = REPO / "tests/contracts/client__orchestrator"
++BASE = "/api/v1/orchestrator"
++# seed ids used by WS-05.10's client__orchestrator examples (cross-workstream request to WS-05)
++USER, OTHER = "00000000-0000-4000-a000-000000000001", "00000000-0000-4000-a000-000000000002"
++OWNED_THREAD, FOREIGN_THREAD = "00000000-0000-4000-b000-000000000001", "00000000-0000-4000-b000-000000000002"
++SESSION = "00000000-0000-4000-c000-000000000001"
++# No crisis phrase: the level is set by the fake, not by the text.
++CRISIS = CrisisInfo(level="HIGH", categories=["suicidal_ideation"],
++                    resources=[{"name": "Example Crisis Line", "contact": "000", "kind": "phone"}],
++                    resources_version="example-1")
++CLIENT_FRAMES = {"chat.message", "message", "ping", "auth"}
++
++
++class FakeBuilder:
++    def __init__(self, crisis=None):
++        self.crisis = crisis
++
++    async def run_turn(self, **kw):
++        return TurnResult(response_text="ok", crisis=self.crisis, degraded=[], agents=[], turn_id=kw["turn_id"],
++                          safety_flags={}, crisis_watch_until=None)
++
++    async def get_thread_messages(self, thread_id, *, limit=50):
++        return []
++
++    async def crisis_for_refused_message(self, **kw):
++        return None
++
++
++async def _seed(registry):
++    for thread_id, owner in ((OWNED_THREAD, USER), (FOREIGN_THREAD, OTHER)):
++        with acting_as_user(owner):
++            await registry.bind_or_verify(thread_id=thread_id, user_id=owner, session_id=SESSION, channel="rest")
++
++
++def _app(builder=None):
++    app = FastAPI()
++    app.include_router(router, prefix=BASE)
++    registry = InMemoryThreadRegistry()
++    asyncio.run(_seed(registry))
++    app.state.graph_builder, app.state.thread_registry = builder or FakeBuilder(), registry
++    app.state.active_connections = {}
++    return app
++
++
++@pytest.mark.contract
++def test_mvp_072_client_contracts_verify_against_the_router():
++    app = _app()
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(user_id=USER, token_type=TokenType.ACCESS)
++    # WS-05.10 writes these files; this suite only reads them
++    assert {"chat.post.json", "chat.foreign-thread.post.json", "history.get.json"} <= {p.name for p in CLIENT_CONTRACTS.glob("*.json")}
++    # IF-20: verify_provider is synchronous (never awaited); it raises AssertionError listing every mismatch
++    verify_provider(app, CLIENT_CONTRACTS, auth_headers=lambda consumer: {"Authorization": "Bearer t"})
++
++
++def _doc() -> str:
++    return (REPO / "docs/api/orchestrator.md").read_text(encoding="utf-8")
++
++
++def _examples() -> list:
++    return [json.loads(block) for block in re.findall(r"^```json\n(.*?)^```", _doc(), re.DOTALL | re.MULTILINE)]
++
++
++def _frames() -> list[dict]:
++    return [e for e in _examples() if isinstance(e, dict) and "type" in e]
++
++
++def _rows() -> str:
++    return "\n".join(line for line in _doc().splitlines() if line.startswith("|"))
++
++
++def test_mvp_072_docs_name_the_real_frames_and_link_the_auth_contract():
++    doc = _doc()
++    for term in ("chat.message", "safety.alert", "chat.response", "UNSUPPORTED_FRAME", "4401", "Sec-WebSocket-Protocol", "THREAD_NOT_FOUND"):
++        assert term in doc, term
++    handoff = (REPO / "docs/API-HANDOFF.md").read_text(encoding="utf-8")
++    assert "chat.response.final" not in handoff
++    assert "NOT IMPLEMENTED" not in handoff and "?access_token=" not in handoff   # WS-08 R-13
++    assert "api/auth.md" in handoff and "api/orchestrator.md" in handoff
++
++
++def test_mvp_072_the_handoff_index_drops_what_no_service_does():
++    handoff = (REPO / "docs/API-HANDOFF.md").read_text(encoding="utf-8")
++    for stale in ("chat.response.delta", "session.phase_changed", "client_ts", "-> 201", "?token=<access_token>",
++                  "not yet (B.3) |\n| Edge"):
++        assert stale not in handoff, stale
++
++
++def _received(ws, frame) -> list[dict]:
++    """The server frames for ``frame``, up to the pong of a ping that follows it."""
++    ws.send_text(json.dumps(frame))
++    ws.send_text(json.dumps({"type": "ping"}))
++    got = []
++    while (answer := ws.receive_json())["type"] != "pong":
++        got.append(answer)
++    return [*got, answer]
++
++
++def _jwt(cns=None):
++    manager = MagicMock()
++    manager.validate_access_token_async = AsyncMock(return_value=token_ok(USER, cns=cns))
++    return patch("solace_security.middleware._get_jwt_manager", return_value=manager)
++
++
++def test_mvp_072_every_server_frame_of_a_socket_has_an_example_with_the_same_fields():
++    with _jwt(), TestClient(_app(FakeBuilder(CRISIS))).websocket_connect(f"{BASE}/ws/{SESSION}?token=t") as ws:
++        sent = [ws.receive_json()]
++        sent += _received(ws, {"type": "chat.message", "content": "example message", "client_message_id": "m-1"})
++        sent += _received(ws, {"type": "auth", "token": "t"})
++        sent += _received(ws, {"type": "unknown"})
++    assert {f["type"] for f in sent} == {"connected", "safety.alert", "chat.response", "pong", "auth.ok", "error"}
++    examples = {}
++    for frame in _frames():
++        examples.setdefault(frame["type"], []).append(set(frame))
++    for frame in sent:
++        assert set(frame) in examples.get(frame["type"], []), (frame["type"], sorted(frame))
++
++
++def test_mvp_072_every_client_frame_example_is_accepted_by_the_parser():
++    client = [f for f in _frames() if f["type"] in CLIENT_FRAMES]
++    assert {f["type"] for f in client} == CLIENT_FRAMES
++    for frame in client:
++        assert websocket.parse_client_frame(json.dumps(frame))
++
++
++def test_mvp_072_each_route_has_its_request_line_and_its_examples_fit_the_models():
++    doc = _doc()
++    for route in router.routes:
++        method = "GET" if not getattr(route, "methods", None) else next(iter(route.methods))
++        assert f"{method} {BASE}{route.path}" in doc, route.path
++    objects = [e for e in _examples() if isinstance(e, dict)]
++    for model in (api.ChatMessageResponse, api.ConversationHistoryResponse, api.SessionCreateResponse):
++        assert any(set(e) == set(model.model_fields) and model.model_validate(e) for e in objects), model.__name__
++    assert any(e and set(e) <= set(api.ChatMessageRequest.model_fields) and "message" in e for e in objects)
++    batches = [e for e in _examples() if isinstance(e, list)]
++    assert any(all("message" in item for item in batch) for batch in batches), "batch request"
++    assert any(any("error" in item for item in batch) for batch in batches), "batch answer with a refused item"
++
++
++def _degraded_codes() -> set[str]:
++    codes = {api.THREAD_REGISTRY_UNAVAILABLE, api.INTERNAL_ERROR, graph_builder.PUBLISH_FAILED,
++             graph_builder.PUBLISH_PENDING, graph_builder.GRAPH_ERROR, graph_builder.TURN_TIMEOUT,
++             graph_builder.CHECKPOINT_UNAVAILABLE, supervisor.LLM_UNAVAILABLE}
++    codes |= {code for found in crisis_screen._DEGRADED_CODES.values() for code in found}
++    codes |= {f"{agent}_unavailable" for agent in ("therapy", "diagnosis", "personality", "assessment", "memory")}
++    # Codes of therapy and diagnosis, which a turn passes on. Read from their source, not imported.
++    constant = re.compile(r'^[A-Z_]+ = "([a-z_]+_(?:unavailable|unpublished|failed|timeout))"$', re.MULTILINE)
++    literal = re.compile(r'(?:reason = |degraded(?:\.append\(| \+= \[))"([a-z]+_[a-z_]+)"')
++    for service in ("therapy_service", "diagnosis_service"):
++        for source in (REPO / "services" / service / "src/domain").glob("*.py"):
++            text = source.read_text(encoding="utf-8")
++            codes |= set(constant.findall(text)) | set(literal.findall(text))
++    return codes
++
++
++def test_mvp_072_the_tables_name_every_code():
++    errors = set(get_args(websocket.ErrorCode)) | {
++        "UNAUTHORIZED", "VALIDATION_ERROR", "BAD_REQUEST", "REQUEST_TOO_LARGE", "RATE_LIMIT_EXCEEDED",
++        "RATE_LIMITED", "INTERNAL_ERROR", "HTTP_503", "THREAD_NOT_FOUND", "HISTORY_UNAVAILABLE", api.CONSENT_REQUIRED}
++    closes = {"1000", "1009", "1011", str(api.WS_FOREIGN_THREAD), str(websocket.WS_TOKEN_EXPIRED),
++              str(websocket.WS_TOO_MANY)}
++    missing = [code for code in sorted(errors | closes | _degraded_codes()) if f"`{code}`" not in _rows()]
++    assert missing == []
++
++
++def test_mvp_072_the_limits_are_those_of_the_code():
++    settings, rows = OrchestratorAppSettings(), _rows()
++    limiter = create_solace_rate_limiter()
++    dockerfile = (REPO / "services/orchestrator_service/Dockerfile").read_text(encoding="utf-8")
++    ws_max = re.search(r'"--ws-max-size", "(\d+)"', dockerfile)[1]
++    for value in (
++        websocket.MAX_MESSAGE_LENGTH, api.MAX_BATCH_MESSAGES, settings.ws_max_per_user, settings.ws_max_frame_bytes,
++        settings.ws_messages_per_minute, websocket.OTHER_FRAMES_PER_MINUTE, int(api.WS_IDLE_SECONDS), int(ws_max),
++        SPEC.max_request_body_bytes, limiter.get_policy("chat-per-user").limit,
++        limiter.get_policy("orchestrator-per-user").limit,
++    ):
++        assert re.search(rf"\b{value}\b", rows), value
++
++
++def test_mvp_072_no_example_carries_a_crisis_phrase():
++    def texts(value):
++        if isinstance(value, str):
++            yield value
++        for item in value.values() if isinstance(value, dict) else value if isinstance(value, list) else ():
++            yield from texts(item)
++
++    # A category code of a crisis object is no phrase of a user.
++    found = [i for i, text in enumerate(texts(_examples()))
++             if text not in CATEGORIES and crisis_screen.screen_local(text).rule_ids]
++    assert found == []
++
++
++# --- what the document says about a refused socket -----------------------------------------------------------------
++
++
++def test_mvp_072_a_bad_token_refuses_the_handshake():
++    manager = MagicMock()
++    manager.validate_access_token_async = AsyncMock(return_value=MagicMock(success=False, payload=None))
++    with patch("solace_security.middleware._get_jwt_manager", return_value=manager):
++        with pytest.raises(WebSocketDisconnect) as closed, TestClient(_app()).websocket_connect(
++                f"{BASE}/ws/{SESSION}?token=t"):
++            pass
++    assert closed.value.code == 4401
++
++
++def test_mvp_072_4403_has_an_error_frame_for_consent_and_none_for_a_thread():
++    with _jwt(cns={"ok": False, "version": "1.0"}), TestClient(_app()).websocket_connect(
++            f"{BASE}/ws/{SESSION}?token=t") as ws:
++        assert ws.receive_json()["code"] == "CONSENT_REQUIRED"
++        with pytest.raises(WebSocketDisconnect) as closed:
++            ws.receive_json()
++    assert closed.value.code == 4403
++    with _jwt(), TestClient(_app()).websocket_connect(f"{BASE}/ws/{SESSION}?token=t") as ws:
++        assert ws.receive_json()["type"] == "connected"
++        ws.send_text(json.dumps({"type": "chat.message", "content": "example message", "thread_id": FOREIGN_THREAD}))
++        with pytest.raises(WebSocketDisconnect) as closed:
++            ws.receive_json()
++    assert closed.value.code == 4403
+diff --git a/tests/contracts/expected_failures.yaml b/tests/contracts/expected_failures.yaml
+index d4b7723..4d8bf5b 100644
+--- a/tests/contracts/expected_failures.yaml
++++ b/tests/contracts/expected_failures.yaml
+@@ -11,11 +11,6 @@ entries:
+     cause: '^AssertionError: no diagnosis test verifies orchestrator__diagnosis'
+     target_wave: 2
+     reason: "MVP-357: WS-16.12 verifies the pair in the diagnosis suite and removes the entry"
+-  - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[client-orchestrator]"
+-    expected_failing_hop: provider_verification
+-    cause: '^AssertionError: no orchestrator test verifies client__orchestrator'
+-    target_wave: 2
+-    reason: "MVP-357: WS-11.15 verifies the pair in the orchestrator suite and removes the entry"
+   - test_id: "tests/contracts/test_contract_coverage.py::test_event_contract_has_a_producer_verification[therapy-service__user-service:user.erasure.completed]"
+     expected_failing_hop: producer_verification
+     cause: '^AssertionError: no therapy test verifies therapy__user'

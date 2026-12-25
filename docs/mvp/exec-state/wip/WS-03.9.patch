@@ -1,3 +1,37 @@
+diff --git a/.env.example b/.env.example
+index a1469d2..364866b 100644
+--- a/.env.example
++++ b/.env.example
+@@ -52,7 +52,7 @@ USER_SERVICE_FIELD_ENCRYPTION_KEY=
+ POSTGRES_PASSWORD=
+ # secret: no | required in strict: no | format: text | the development mode; the strict overlay always sets verify-full against host postgres (D-15).
+ POSTGRES_SSL_MODE=prefer
+-# secret: yes | required in strict: as a file | format: urlsafe24 | the image superuser's password (init, ops and backups); never given to a service.
++# secret: yes | required in strict: as a file | format: urlsafe24 | the image superuser's password (init, ops and backups); never given to an app service. pg-restore needs no login.
+ POSTGRES_SUPERUSER_PASSWORD=
+ # secret: yes | required in strict: as a file | format: urlsafe24 | solace_migrator's password (the migrate job only); init-db creates the role with it. URL-safe, because DATABASE_URL carries it.
+ POSTGRES_MIGRATOR_PASSWORD=
+@@ -61,6 +61,20 @@ SOLACE_SECRETS_DIR=
+ # secret: no | required in strict: no | format: int | group that may read the secret files; every container that mounts one joins it (group_add). Compose interpolation only.
+ SOLACE_SECRETS_GID=1000
+ 
++# --- backup ---
++# secret: yes | required in strict: as a file | format: urlsafe48 | encrypts every backup and WAL file; without it no backup can be read, so keep a copy off the host. No dev default, the backup containers refuse an empty one.
++BACKUP_ENCRYPTION_KEY=
++# secret: no | required in strict: yes | format: text | existing host directory (root, 0700) for the encrypted backups, on another disk than the database: a directory inside an encrypted external volume, so that it is missing, and the containers do not start, while the volume is not mounted. Compose interpolation only.
++BACKUP_TARGET_DIR=
++# secret: no | required in strict: no | format: text | s3://bucket/prefix that gets a copy of every backup, with the host's instance role; empty: the local target only. Needs BACKUP_KMS_KEY_ID
++BACKUP_S3_URI=
++# secret: no | required in strict: no | format: text | the KMS key of that bucket (SSE-KMS)
++BACKUP_KMS_KEY_ID=
++# secret: no | required in strict: no | format: int | base backups on the local target are removed after this many days, never the newest one; the bucket has its own rule
++BACKUP_RETENTION_DAYS=35
++# secret: no | required in strict: no | format: int | time between two base backups; the alert BackupStale expects one within 26 hours
++BACKUP_BASE_INTERVAL_SECONDS=86400
++
+ # --- redis ---
+ # secret: yes | required in strict: as a file | format: urlsafe24 | the Redis server's requirepass and every client's password (one source, so a rotation reaches them all). URL-safe, because REDIS_URL carries it.
+ REDIS_PASSWORD=
 diff --git a/deploy/backup/Dockerfile b/deploy/backup/Dockerfile
 new file mode 100644
 index 0000000..3dfd100
@@ -117,10 +151,10 @@ index 0000000..3dd0723
 +esac
 diff --git a/deploy/backup/solace-backup.sh b/deploy/backup/solace-backup.sh
 new file mode 100644
-index 0000000..fd71e6b
+index 0000000..103a5ad
 --- /dev/null
 +++ b/deploy/backup/solace-backup.sh
-@@ -0,0 +1,526 @@
+@@ -0,0 +1,535 @@
 +#!/bin/sh
 +# solace-backup: continuous encrypted backup of Postgres (MVP-037, D-09). Runs as root in solace/pg-backup.
 +#
@@ -204,14 +238,18 @@ index 0000000..fd71e6b
 +
 +drop_run_dir() {
 +    [ -n "$RUN_DIR" ] || return 0
-+    gpgconf --homedir "$RUN_DIR/gnupg" --kill all >/dev/null 2>&1
 +    rm -rf "${RUN_DIR:?}"
 +    RUN_DIR=
 +}
 +
 +# --- encryption -------------------------------------------------------------------------------------------------
 +
-+crypt() { gpg --homedir "$RUN_DIR/gnupg" --batch --quiet --no-symkey-cache --pinentry-mode loopback --passphrase-file "$KEY_FILE" "$@"; }
++# --no-autostart: no gpg-agent, which could keep the key and outlives the command. --s2k-count: without it gpg asks the
++# agent. The key is random (urlsafe48), so more rounds would add no safety, only time to a restore of many WAL files.
++crypt() {
++    gpg --homedir "$RUN_DIR/gnupg" --batch --quiet --no-autostart --no-symkey-cache --pinentry-mode loopback \
++        --s2k-count 1048576 --passphrase-file "$KEY_FILE" "$@"
++}
 +
 +# Run a command so that a trap can end it: the shell runs a trap only between commands, or during a wait. A trap that
 +# does not end the shell (the agent's own) interrupts the wait, not the command.
@@ -514,6 +552,7 @@ index 0000000..fd71e6b
 +JOB_VOID=    # the archiving stopped during the job, so its base backup does not close that gap
 +JOB_AFTER=0  # not before this time, after a failure
 +BROKEN=      # why the newest base backup cannot take the WAL of now: nothing but a new one helps
++UNPUBLISHED= # the base backup that repaired it is not on S3 yet, so the bucket still has the gap
 +HISTORY_DONE=
 +WAL_TO_UPLOAD=1
 +SAID=
@@ -533,8 +572,10 @@ index 0000000..fd71e6b
 +reap_job() {
 +    [ -n "$JOB" ] && ! kill -0 "$JOB" 2>/dev/null || return 0
 +    wait "$JOB" || JOB_AFTER=$(($(now) + BACKUP_WAL_PUSH_SECONDS * 5))
-+    # after a failure too: the backup itself can be fine, and only its upload have failed
-+    [ "$JOB_KIND" != base ] || [ -n "$JOB_VOID" ] || [ -z "$(newest_since "$JOB_STARTED")" ] || BROKEN=
++    # after a failure too: the backup itself can be fine, and only its upload have failed; then the upload is repeated
++    if [ "$JOB_KIND" = base ] && [ -z "$JOB_VOID" ] && [ -n "$BROKEN" ] && [ -n "$(newest_since "$JOB_STARTED")" ]; then
++        BROKEN='' UNPUBLISHED=1
++    fi
 +    JOB='' JOB_VOID=''
 +}
 +
@@ -549,7 +590,7 @@ index 0000000..fd71e6b
 +    began=$(now)
 +    reap_job
 +    if ! probe_server; then
-+        say_once "Postgres does not answer; waiting"
++        say_once "waiting: Postgres does not answer ($(tail -n 1 "$RUN_DIR/psql.err"))"
 +    elif ! is_our_target; then
 +        rm -f "${SPOOL:?}/.enabled" # what would be archived now can never be restored
 +        BROKEN="the archiving was off"
@@ -573,8 +614,10 @@ index 0000000..fd71e6b
 +                log "base backup: ${BROKEN:-the interval has passed}"
 +                JOB_STARTED=$began
 +                start_job base
-+            elif [ "$(stamp_of postgres_base || :)" != "$(manifest "$newest" completed_epoch)" ]; then
++            elif [ "$(stamp_of postgres_base)" != "$(manifest "$newest" completed_epoch)" ]; then
 +                start_job publish
++            else
++                UNPUBLISHED=
 +            fi
 +        fi
 +    fi
@@ -582,7 +625,7 @@ index 0000000..fd71e6b
 +    if [ -n "$S3" ] && [ -n "$WAL_TO_UPLOAD" ]; then
 +        if upload wal; then WAL_TO_UPLOAD=; else shipped=; fi
 +    fi
-+    if [ -n "$answers" ] && [ -n "$shipped" ] && [ -z "$BROKEN" ] && [ "$SERVER_ARCHIVES" = t ] && [ -e "$SPOOL/.enabled" ]; then
++    if [ -n "$answers" ] && [ -n "$shipped" ] && [ -z "$BROKEN$UNPUBLISHED" ] && [ "$SERVER_ARCHIVES" = t ] && [ -e "$SPOOL/.enabled" ]; then
 +        stamp postgres_wal "$began"
 +    fi
 +}
@@ -649,10 +692,10 @@ index 0000000..fd71e6b
 +esac
 diff --git a/deploy/backup/solace-restore.sh b/deploy/backup/solace-restore.sh
 new file mode 100644
-index 0000000..e80f149
+index 0000000..1257f64
 --- /dev/null
 +++ b/deploy/backup/solace-restore.sh
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,222 @@
 +#!/bin/sh
 +# solace-restore: rebuild the Postgres data directory from the encrypted backup (MVP-037, D-09). Runs as root in
 +# solace/pg-backup, with postgres stopped.
@@ -692,16 +735,17 @@ index 0000000..e80f149
 +
 +cleanup() {
 +    [ -z "$STARTED" ] || su-exec postgres pg_ctl -D "$PGDATA" -m immediate stop >/dev/null 2>&1
-+    if [ -n "$RUN_DIR" ]; then
-+        gpgconf --homedir "$RUN_DIR/gnupg" --kill all >/dev/null 2>&1
-+        rm -rf "${RUN_DIR:?}"
-+    fi
++    [ -z "$RUN_DIR" ] || rm -rf "${RUN_DIR:?}"
 +    find "${REPLAY:?}" -mindepth 1 -delete # plaintext WAL
 +}
 +
 +field() { sed -n "s/^ *\"$2\": *\"\{0,1\}\([^\",]*\)\"\{0,1\},\{0,1\}\$/\1/p" "$1" | head -n 1; } # <manifest> <name>
 +manifest() { field "$TARGET/base/$1/manifest.json" "$2"; }                                       # <backup id> <name>
-+decrypt() { gpg --homedir "$RUN_DIR/gnupg" --batch --quiet --no-symkey-cache --pinentry-mode loopback --passphrase-file "$KEY_FILE" --decrypt "$1"; }
++
++decrypt() { # <file>
++    gpg --homedir "$RUN_DIR/gnupg" --batch --quiet --no-autostart --no-symkey-cache --pinentry-mode loopback \
++        --passphrase-file "$KEY_FILE" --decrypt "$1"
++}
 +
 +is_complete() { # <backup id>
 +    [ -f "$TARGET/base/$1/manifest.json" ] && [ -f "$TARGET/base/$1/base.tar.gz.gpg" ] &&
@@ -832,6 +876,7 @@ index 0000000..e80f149
 +base=$TARGET/base/$backup_id
 +log "restoring $backup_id"
 +if [ -n "$wipe" ] && [ -n "$(ls -A "$PGDATA")" ]; then
++    log "--wipe: postgres must be stopped. When the backup has been read, the present data directory is deleted"
 +    decrypt "$base/base.tar.gz.gpg" >/dev/null && decrypt "$base/pg_wal.tar.gz.gpg" >/dev/null ||
 +        die "the base backup $backup_id cannot be decrypted (another key, or a damaged file); nothing was changed"
 +fi
@@ -873,9 +918,60 @@ index 0000000..e80f149
 +# no transaction after the base backup: it holds everything up to its own start, at least
 +[ -n "$recovered" ] || recovered=$(manifest "$backup_id" started_at)
 +echo "restore_seconds=$(($(date +%s) - began)) backup_id=$backup_id recovered_to=$recovered"
+diff --git a/deploy/env/env-contract.yaml b/deploy/env/env-contract.yaml
+index 6d787fd..0dbdd0d 100644
+--- a/deploy/env/env-contract.yaml
++++ b/deploy/env/env-contract.yaml
+@@ -225,6 +225,15 @@ variables:
+     dev_default: solace_superuser_dev_only
+     group: database
+     notes: the image superuser's password (init, ops and backups); never given to a service.
++  - name: POSTGRES_SUPERUSER_PASSWORD
++    source: POSTGRES_SUPERUSER_PASSWORD
++    services: [pg-backup, backup]
++    secret: true
++    format: urlsafe24
++    required_in_strict: true
++    dev_default: solace_superuser_dev_only
++    group: database
++    notes: the image superuser's password (init, ops and backups); never given to an app service. pg-restore needs no login.
+   - {name: SOLACE_APP_PASSWORD, source: POSTGRES_PASSWORD, services: [postgres], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_app_dev_only, group: database, notes: "init-db (infrastructure/init-db/01-roles.sh) creates solace_app with it"}
+   - name: SOLACE_MIGRATOR_PASSWORD
+     source: POSTGRES_MIGRATOR_PASSWORD
+@@ -256,6 +265,30 @@ variables:
+     notes: "host directory holding one file per secret, mounted per service under /run/secrets/, plus the Postgres TLS files from python -m scripts.db.gen_certs --out DIR --san postgres (postgres-ca.crt, server.crt, server.key). Strict reads every secret there, for example /run/secrets/staging, which python -m deploy.render_secrets writes. Dev uses it only with docker-compose.secrets.yml and python -m deploy.env.generate_dev_env; blank in dev: ./.secrets/dev. Compose interpolation only."
+   - {name: SOLACE_SECRETS_GID, source: SOLACE_SECRETS_GID, services: [compose], format: int, dev_default: "1000", strict_default: "1000", group: database, notes: "group that may read the secret files; every container that mounts one joins it (group_add). Compose interpolation only."}
+ 
++  # --- backup (docker-compose.backup.yml; MVP-037, D-09; docs/runbooks/backup-restore.md) -------------
++  - {name: ENVIRONMENT, source: ENVIRONMENT, services: [pg-backup, backup], required_in_strict: true, dev_default: development, group: environment, notes: "anything but development or test connects to postgres with verified TLS only (D-15)"}
++  - name: BACKUP_ENCRYPTION_KEY
++    source: BACKUP_ENCRYPTION_KEY
++    services: [pg-backup, pg-restore, backup]
++    secret: true
++    format: urlsafe48
++    required_in_strict: true
++    group: backup
++    notes: encrypts every backup and WAL file; without it no backup can be read, so keep a copy off the host. No dev default, the backup containers refuse an empty one.
++  - name: BACKUP_TARGET_DIR
++    source: BACKUP_TARGET_DIR
++    services: [compose]
++    required_in_strict: true
++    dev_default: ""
++    example: /mnt/solace-backup/postgres
++    group: backup
++    notes: "existing host directory (root, 0700) for the encrypted backups, on another disk than the database: a directory inside an encrypted external volume, so that it is missing, and the containers do not start, while the volume is not mounted. Compose interpolation only."
++  - {name: BACKUP_S3_URI, source: BACKUP_S3_URI, services: [pg-backup, backup], group: backup, notes: "s3://bucket/prefix that gets a copy of every backup, with the host's instance role; empty: the local target only. Needs BACKUP_KMS_KEY_ID"}
++  - {name: BACKUP_KMS_KEY_ID, source: BACKUP_KMS_KEY_ID, services: [pg-backup, backup], group: backup, notes: the KMS key of that bucket (SSE-KMS)}
++  - {name: BACKUP_RETENTION_DAYS, source: BACKUP_RETENTION_DAYS, services: [pg-backup, backup], format: int, dev_default: "35", strict_default: "35", group: backup, notes: "base backups on the local target are removed after this many days, never the newest one; the bucket has its own rule"}
++  - {name: BACKUP_BASE_INTERVAL_SECONDS, source: BACKUP_BASE_INTERVAL_SECONDS, services: [pg-backup], format: int, dev_default: "86400", strict_default: "86400", group: backup, notes: "time between two base backups; the alert BackupStale expects one within 26 hours"}
++  - {name: BACKUP_WAL_PUSH_SECONDS, services: [pg-backup], format: int, dev_default: "30", strict_default: "30", group: backup}
++
+   # --- redis (IF-02 Redis block; MVP-118: requirepass always on, one REDIS_PASSWORD source) -------
+   - name: REDIS_PASSWORD
+     source: REDIS_PASSWORD
 diff --git a/docker-compose.backup.yml b/docker-compose.backup.yml
 new file mode 100644
-index 0000000..0aec365
+index 0000000..2ead9d3
 --- /dev/null
 +++ b/docker-compose.backup.yml
 @@ -0,0 +1,156 @@
@@ -904,7 +1000,6 @@ index 0000000..0aec365
 +  cap_drop: [ALL]
 +  cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
 +  security_opt: ["no-new-privileges:true"]
-+  pids_limit: 200
 +  # the gpg home and the database login never reach a disk; 0711, so that the postgres user can enter
 +  tmpfs:
 +    - /run/solace-backup:mode=0711
@@ -914,6 +1009,7 @@ index 0000000..0aec365
 +      limits:
 +        cpus: "1.0"
 +        memory: 1G
++        pids: 200
 +
 +x-logging: &default-logging
 +  driver: json-file
@@ -1035,6 +1131,156 @@ index 0000000..0aec365
 +  # the same definition as in docker-compose.prod.yml, so that this file also works with the dev files
 +  postgres-ca.crt:
 +    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/postgres-ca.crt
+diff --git a/docker-compose.prod.yml b/docker-compose.prod.yml
+index 4fb1515..bb9b2bb 100644
+--- a/docker-compose.prod.yml
++++ b/docker-compose.prod.yml
+@@ -4,6 +4,7 @@
+ # --env-file instead of a dev .env, but a variable already set in the shell that runs compose
+ # OVERRIDES that file, so run it from a clean environment:
+ #   docker compose --env-file /etc/solace/production.env -f docker-compose.yml -f docker-compose.prod.yml up -d
++# A real environment adds docker-compose.observability.yml (alerts) and docker-compose.backup.yml (backups).
+ #
+ # The env contract lives in deploy/env/env-contract.yaml (IF-02); .env.example is rendered from
+ # it and tests/deploy/test_env_contract.py renders this overlay to enforce it.
+@@ -53,7 +54,8 @@
+ #
+ # Required settings (see .env.example for format and notes):
+ #   ENVIRONMENT, DOMAIN, CADDY_ADMIN_EMAIL, CORS_ALLOWED_ORIGINS, SOLACE_SECRETS_DIR, EMAIL_SMTP_HOST,
+-#   EMAIL_FROM_EMAIL, NOTIFICATION_FALLBACK_ONCALL_EMAIL, USER_SERVICE_FRONTEND_URL.
++#   EMAIL_FROM_EMAIL, NOTIFICATION_FALLBACK_ONCALL_EMAIL, USER_SERVICE_FRONTEND_URL;
++#   for docker-compose.backup.yml also BACKUP_TARGET_DIR.
+ # With GOOGLE_OAUTH_CLIENT_ID set (Google sign-in on), also GOOGLE_OAUTH_REDIRECT_URI and
+ # OAUTH_ALLOWED_REDIRECT_ORIGINS.
+ #
+@@ -355,8 +357,9 @@ services:
+     ports: !reset []
+     # D-15: the wrapper (the base file's entrypoint) copies /run/secrets/server.crt and server.key (owner postgres, key mode
+     # 0600) into /var/lib/postgresql/tls, writes a hostssl-only pg_hba.conf (SOLACE_PG_TLS=required)
+-    # and execs the image's docker-entrypoint.sh.
+-    command: ["postgres", "-c", "ssl=on", "-c", "ssl_cert_file=/var/lib/postgresql/tls/server.crt", "-c", "ssl_key_file=/var/lib/postgresql/tls/server.key"]
++    # and execs the image's docker-entrypoint.sh. The archive settings are those of the base file (MVP-037).
++    command: ["postgres", "-c", "ssl=on", "-c", "ssl_cert_file=/var/lib/postgresql/tls/server.crt", "-c", "ssl_key_file=/var/lib/postgresql/tls/server.key",
++              "-c", "archive_mode=on", "-c", "archive_timeout=300", "-c", "archive_command=if [ -e /wal-spool/.enabled ]; then test ! -f /wal-spool/%f && cp %p /wal-spool/%f.part && sync /wal-spool/%f.part && mv /wal-spool/%f.part /wal-spool/%f; fi"]
+     environment:
+       SOLACE_PG_TLS: required
+     secrets:
+@@ -509,6 +512,8 @@ configs:
+     file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/POSTGRES_SUPERUSER_PASSWORD
+   POSTGRES_MIGRATOR_PASSWORD: !override
+     file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/POSTGRES_MIGRATOR_PASSWORD
++  BACKUP_ENCRYPTION_KEY: !override
++    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/BACKUP_ENCRYPTION_KEY
+   DATABASE_URL: !override
+     file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/DATABASE_URL
+   REDIS_PASSWORD: !override
+diff --git a/docker-compose.secrets.yml b/docker-compose.secrets.yml
+index 8a01396..182053b 100644
+--- a/docker-compose.secrets.yml
++++ b/docker-compose.secrets.yml
+@@ -41,6 +41,8 @@ configs:
+     file: ${SOLACE_SECRETS_DIR:-./.secrets/dev}/POSTGRES_SUPERUSER_PASSWORD
+   POSTGRES_MIGRATOR_PASSWORD: !override
+     file: ${SOLACE_SECRETS_DIR:-./.secrets/dev}/POSTGRES_MIGRATOR_PASSWORD
++  BACKUP_ENCRYPTION_KEY: !override
++    file: ${SOLACE_SECRETS_DIR:-./.secrets/dev}/BACKUP_ENCRYPTION_KEY
+   DATABASE_URL: !override
+     file: ${SOLACE_SECRETS_DIR:-./.secrets/dev}/DATABASE_URL
+   REDIS_PASSWORD: !override
+diff --git a/docker-compose.yml b/docker-compose.yml
+index 32361ea..f34bfe2 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -165,7 +165,10 @@ services:
+     # The wrapper hands init-db its two passwords, read as root (init-db runs as the postgres user, which
+     # cannot read a 0640 file). TLS stays off here: no server.crt is mounted.
+     entrypoint: ["sh", "/usr/local/bin/solace-pg-entrypoint.sh"]
+-    command: ["postgres"]
++    # Continuous WAL archiving (MVP-037). The agent of docker-compose.backup.yml creates .enabled and empties the spool.
++    # Without it the command reports success and copies nothing, so WAL never piles up. It must never overwrite a file.
++    # The strict overlay replaces this whole list, so keep the archive settings of both files the same.
++    command: ["postgres", "-c", "archive_mode=on", "-c", "archive_timeout=300", "-c", "archive_command=if [ -e /wal-spool/.enabled ]; then test ! -f /wal-spool/%f && cp %p /wal-spool/%f.part && sync /wal-spool/%f.part && mv /wal-spool/%f.part /wal-spool/%f; fi"]
+     environment:
+       # The image superuser (init, ops and backups only; D-02) and the one application database.
+       # init-db creates solace_app and solace_migrator with these two passwords and fails closed
+@@ -184,6 +187,7 @@ services:
+       - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+     volumes:
+       - postgres_data:/var/lib/postgresql/data
++      - pg_wal_spool:/wal-spool
+       - ./infrastructure/init-db:/docker-entrypoint-initdb.d:ro
+       - ./scripts/db/pg_tls_entrypoint.sh:/usr/local/bin/solace-pg-entrypoint.sh:ro
+     healthcheck:
+@@ -946,6 +950,9 @@ configs:
+     content: "${POSTGRES_SUPERUSER_PASSWORD:-solace_superuser_dev_only}\n"
+   REDIS_PASSWORD:
+     content: "${REDIS_PASSWORD:-solace_redis_dev_only}\n"
++  # read by docker-compose.backup.yml; no dev default: the agent refuses an empty key
++  BACKUP_ENCRYPTION_KEY:
++    content: "${BACKUP_ENCRYPTION_KEY:-}\n"
+   # derived from the passwords above (env-contract.yaml, derive)
+   DATABASE_URL:
+     content: "postgresql+asyncpg://solace_migrator:${POSTGRES_MIGRATOR_PASSWORD:-solace_migrator_dev_only}@postgres:5432/solace\n"
+@@ -982,6 +989,9 @@ configs:
+ volumes:
+   postgres_data:
+     driver: local
++  # finished WAL on its way to the backup target (docker-compose.backup.yml)
++  pg_wal_spool:
++    driver: local
+   redis_data:
+     driver: local
+   kafka_data:
+diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
+index 4bc7d7a..dc70ffa 100644
+--- a/docs/KNOWN-LIMITATIONS.md
++++ b/docs/KNOWN-LIMITATIONS.md
+@@ -167,6 +167,23 @@ explicitly.** Tracked as REV-32; a deploy-time assertion lands at B.3.
+ > holds in full at runtime. Wiring the startup call + integration test is a launch-blocking follow-up, verified at
+ > Stage 3. The base-compose `*_ENVIRONMENT` literals were made overridable (Wave 1).
+ 
++### 3.8 Backups cover Postgres only, and are as far away as their target (D-09)
++
++Postgres is backed up continuously and encrypted (`docker-compose.backup.yml`,
++[backup runbook](runbooks/backup-restore.md)). What remains:
++
++- **Redis, Kafka and Weaviate are not backed up.** On a new host Redis has forgotten
++  every revoked token, so the runbook rotates the signing key after a restore. Events
++  in Kafka are sent again from the outbox; Weaviate holds copies.
++- **Without S3 the backups are on the host.** The AWS staging host has one volume, so
++  there the backups are on the same disk as the database until WS-03.11 makes the
++  bucket. The copy to S3 is tested with a stand-in for the AWS CLI only.
++- **An erased account stays in the encrypted backups for up to 35 days** (D-24). A
++  restore to an earlier time brings it back; a person has to erase it again.
++- **Without `BACKUP_ENCRYPTION_KEY` no backup can be read.** Until WS-03.10 its only
++  copies are the SOPS file and its history.
++- **Nobody is alerted when the monthly drill is skipped.**
++
+ ---
+ 
+ ## 4. Observability
+diff --git a/docs/STAGING-BRINGUP.md b/docs/STAGING-BRINGUP.md
+index 770efa2..292dea8 100644
+--- a/docs/STAGING-BRINGUP.md
++++ b/docs/STAGING-BRINGUP.md
+@@ -48,6 +48,8 @@ ALERTMANAGER_SMTP_USERNAME=
+ # DEPLOY.md, section 0.4; an empty value keeps the LLM off
+ BEDROCK_MODEL_ID=REPLACE_AT_DEPLOY_FROM_LIST_FOUNDATION_MODELS
+ LLM_PHI_EGRESS_APPROVED=false
++# an existing directory for the encrypted backups, best inside an external volume (docs/runbooks/backup-restore.md)
++BACKUP_TARGET_DIR=/mnt/solace-backup/postgres
+ # the id of the master key in the SOPS file; it changes with a rotation (docs/runbooks/secrets.md)
+ ENCRYPTION_KEY_ID=k1
+ ```
+@@ -66,7 +68,7 @@ lines for the settings file: `AUTH_ALGORITHM=RS256`, `AUTH_ACTIVE_KID` and `AUTH
+ In a root shell, in the repository root:
+ ```bash
+ export COMPOSE_ENV_FILES=/etc/solace/staging.env
+-export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml
++export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
+ docker compose build
+ docker compose up -d --force-recreate   # also after every render: a plain `up -d` keeps the old secrets
+ ```
 diff --git a/docs/mvp/exec-state/tools/cloud/images/backup-base/Dockerfile b/docs/mvp/exec-state/tools/cloud/images/backup-base/Dockerfile
 new file mode 100644
 index 0000000..f72d073
@@ -1117,6 +1363,382 @@ index a4a61ba..e2d70a6 100644
      }
    ]
  }
+diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
+new file mode 100644
+index 0000000..fae0c10
+--- /dev/null
++++ b/docs/runbooks/backup-restore.md
+@@ -0,0 +1,176 @@
++# Runbook: backup and restore
++
++How Postgres is backed up, how to restore it, and the monthly drill (MVP-037, D-09). Postgres holds every record that
++must survive: accounts, consents, chats, crisis episodes and the audit trail.
++
++**Not backed up:** Redis (sessions, revoked tokens, rate limits), Kafka (events in transit; the outbox is in Postgres) and
++Weaviate (search copies of rows that are in Postgres). [Before the services start again](#before-the-services-start-again)
++says what that means after a restore.
++
++## What runs
++
++`docker-compose.backup.yml` adds the service `pg-backup`. **Without that file nothing is backed up.**
++
++| What | How often | Where |
++|---|---|---|
++| WAL (every change of the database) | A WAL file ends after 5 minutes with a change, or when it is full. The agent ships it within 30 s. | `wal/<file>.gpg` |
++| Base backup (a full physical copy) | Every 24 hours, and whenever the last one no longer fits: after a stop of the agent, after a restore, after a new encryption key | `base/<id>/` |
++
++- Every file is encrypted with `BACKUP_ENCRYPTION_KEY` (gpg, AES256) before it reaches the target. **Without that key no
++  backup can be read.** Keep it off the host, with the SOPS file ([secrets runbook](secrets.md)).
++- The target is the host directory `BACKUP_TARGET_DIR`. It must exist; compose never creates it. Use a directory inside an
++  encrypted external volume, not the mount point itself: when the volume is not mounted, the directory is missing and the
++  containers do not start, instead of filling the root disk.
++- With `BACKUP_S3_URI` and `BACKUP_KMS_KEY_ID` in the settings file, everything is also copied to that bucket (SSE-KMS, with the
++  host's instance role). Without it the only copy is on this host. The copy to a real bucket is not proved yet (WS-03.11).
++- Base backups are removed after 35 days (`BACKUP_RETENTION_DAYS`), with the WAL that only they needed. The newest one is
++  never removed. An erased account therefore stays in the encrypted backups for at most 35 days (D-24).
++
++**Targets (D-09):** at most 15 minutes of changes are lost (RPO), and the service is back within 4 hours (RTO).
++
++Two alerts watch the age of the last success: `BackupStale` (base backup older than 26 hours) and `WalArchiveStale` (WAL
++older than 20 minutes). A WAL stamp means that Postgres answered, archived without an error, and that everything it had
++archived was on the target, and in the bucket when there is one. So a quiet database does not raise it.
++
++## Commands
++
++As root, in the repository root (`/opt/solace` on the AWS host), once in each shell:
++
++```bash
++export COMPOSE_ENV_FILES=/etc/solace/staging.env
++export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
++```
++
++```bash
++docker compose run --rm backup status
++docker compose run --rm backup backup-now
++docker compose run --rm backup restore-latest
++docker compose run --rm pg-restore --target-time 2026-12-25T09:30:00Z --wipe
++```
++
++- `status` prints the two last successes, the newest backup and `backup_target=local` or `s3`. It fails when one is too old.
++- `backup-now` takes a base backup now, for example before a release. It waits for a running one.
++- `restore-latest` restores the newest base backup and all WAL after it, into an empty data volume.
++- `pg-restore` does the same with choices: `--target-time` (UTC) stops just before a mistake, `--backup-id` starts from an
++  older base backup (the names in `base/`), and `--wipe` replaces a database that is still there.
++- `backup age-metric <seconds>` is for drills of the two alerts. It only makes the stamps older. First run
++  `docker compose stop pg-backup`, because the running agent stamps again within 30 s.
++
++| Exit code | Meaning |
++|---|---|
++| `0` | Done. `status`: both are fresh. |
++| `1` | Refused or failed; the message says why. `status`: at least one is too old, or was never made. |
++| `2` | Restore only: postgres is running. Stop it first. |
++| `3` | Restore only, kept for WS-03.10: the keys of this host do not fit the backup. |
++| `64` | A wrong command or argument. |
++
++A restore prints `restore_seconds=<n> backup_id=<id> recovered_to=<time>`. The last one is the time of the newest change that
++is in the restored database.
++
++## Restore
++
++Tell the on-call clinical lead first: while the stack is down, nobody is paged for a crisis.
++
++### Choose the point
++
++- **The volume or the host is lost:** restore everything.
++- **Wrong data was written or deleted:** choose a time just before it. Every change after that time is lost, new crisis
++  episodes included. So first save the list of the accounts that were erased since then, because the restore brings them back:
++
++  ```bash
++  docker compose exec -T postgres psql -U postgres -d solace -c "SELECT user_id, requested_at FROM erasure_requests ORDER BY requested_at DESC LIMIT 200"
++  ```
++
++### Restore on the same host
++
++```bash
++docker compose stop
++docker compose run --rm pg-restore --wipe
++```
++
++Add `--target-time` for a point in time. `docker compose stop` ends the agent, which ships the last WAL first. When the volume
++itself is damaged, remove it and restore into a new one. Do not start postgres in between: it would create an empty
++database, which the restore then refuses to overwrite.
++
++```bash
++docker compose rm -sf postgres pg-backup
++docker volume rm solace_postgres_data
++docker compose run --rm pg-restore
++```
++
++A restore that fails before `restoring` or with `nothing was changed` has not touched the old database. After any other
++failure the data directory is incomplete and Postgres refuses to start on it; correct the cause and restore again with `--wipe`.
++
++### Restore on a new host
++
++1. Follow `infrastructure/aws-staging/DEPLOY.md` up to and including section 6.3, with the secrets of the lost host. The
++   render must hold the `BACKUP_ENCRYPTION_KEY` of the time of the backup, and every other key: the rows are encrypted with them.
++2. Mount the backup volume and set `BACKUP_TARGET_DIR`, or copy the bucket: `aws s3 sync <BACKUP_S3_URI> <BACKUP_TARGET_DIR>`.
++3. `docker compose build pg-backup`, then `docker compose run --rm pg-restore`.
++
++### Before the services start again
++
++Start only the database, then go through the four points. **Do not start the other services before that.**
++
++```bash
++docker compose up -d --wait postgres
++```
++
++1. **Old crisis events.** Rows that waited in `event_outbox` at the restored time are sent at the first start, and page
++   clinicians for crises that may be over. Look at them as in DEPLOY.md, section 6.4, and decide with the clinical lead.
++2. **Erased accounts.** Accounts erased after the restored time are back. Erase each one of the saved list again before
++   users can log in. Without a list, ask support which deletions were confirmed since then.
++3. **Database passwords.** When one was rotated after the restored time, the roles have the old one again: run
++   "Database passwords" of `secrets.md`.
++4. **Revoked tokens.** Redis is not backed up. On a new host it has forgotten every revoked session, so rotate the key that
++   signs the user tokens (`AUTH_SECRET_KEY`) and render again. Every user then has to log in again.
++
++Then start everything:
++
++```bash
++docker compose up -d --force-recreate
++docker compose run --rm backup status
++```
++
++The agent takes a new base backup at once, because the database is on a new timeline. `status` turns green when it is done.
++
++## The drill, every month
++
++It proves that the backups can be restored, without touching the running stack: another project name has volumes of its
++own, and `pg-restore` can only read the target. The copy holds the real data, so remove it at the end.
++
++```bash
++docker compose run --rm backup status
++docker compose -p solace-drill run --rm pg-restore
++docker compose -p solace-drill up -d --wait postgres
++docker compose -p solace-drill exec -T postgres psql -U postgres -d solace -c "SELECT count(*), max(created_at) FROM users"
++docker compose -p solace-drill rm -sf postgres
++docker volume rm solace-drill_postgres_data solace-drill_pg_wal_restore solace-drill_pg_wal_spool
++docker network rm solace-drill_data
++```
++
++Write down the date, `restore_seconds`, `recovered_to` and the count. It failed when the restore exits other than 0, when
++`recovered_to` is more than 15 minutes older than the last change, or when the times add up to more than 4 hours. Nobody is
++alerted when a drill is skipped, so put it into the calendar of the operator.
++
++The full drill of a release (WS-05.17) runs on synthetic data only: `backup-now`, a marker row, destroy the containers
++`postgres` and `pg-backup` and the volume, `restore-latest`, start, compare.
++
++## When something is wrong
++
++`docker compose logs pg-backup` names the cause. It never holds a key, a password or a row.
++
++| Message | What to do |
++|---|---|
++| `the target holds the backups of another database cluster` | This database was created anew (for example after its volume was deleted). Nothing is backed up until `BACKUP_TARGET_DIR` names a new, empty directory. Keep the old one: it may be what you want to restore. |
++| `is not shipped: the archived ... differs` | Two databases wrote to one target. Stop one, and give the other a target of its own. |
++| `is not shipped: it does not belong to the cluster of the target` | WAL of a deleted database is left in the volume `pg_wal_spool`. Move that file away. |
++| `the upload of ... to S3 failed` | It is repeated. Look at the instance role, the KMS key and the bucket. |
++| `Postgres does not answer` | Look at `docker compose ps postgres`. |
++| `the target time is later than the last archived change` | Choose an earlier time, or none. |
++| `requested timeline ... is not a child of this server's history` | The base backup is from a line that a later restore abandoned. Take a newer one, or move the newest `wal/<number>.history.gpg` out of the target for this restore. |
++
++- After a crash of the agent the WAL waits in `pg_wal_spool` and is shipped when it is back. After a regular stop nothing is
++  archived, so do not stop it for long.
++- A new `BACKUP_ENCRYPTION_KEY` does not open older backups. Keep the old value for at least 35 days
++  ([secrets runbook](secrets.md#rotate-a-secret)).
+diff --git a/docs/runbooks/secrets.md b/docs/runbooks/secrets.md
+index 78cddb7..db27334 100644
+--- a/docs/runbooks/secrets.md
++++ b/docs/runbooks/secrets.md
+@@ -249,6 +249,7 @@ new_jwt_key staging-2
+ | `POSTGRES_PASSWORD`, `POSTGRES_MIGRATOR_PASSWORD`, `POSTGRES_SUPERUSER_PASSWORD` | `new_value` | Also change the database: [Database passwords](#database-passwords). |
+ | `ENCRYPTION_MASTER_KEY`, `ENCRYPTION_RETIRED_KEYS_JSON` | the block below | Old records stay readable through `ENCRYPTION_RETIRED_KEYS_JSON`. Never drop an old key while a record or a backup needs it. |
+ | `AUDIT_HMAC_KEY`, `AUDIT_HMAC_RETIRED_KEYS_JSON` | not before WS-09.11 | Until then nothing reads `AUDIT_HMAC_RETIRED_KEYS_JSON`, and older audit rows would no longer verify. |
++| `BACKUP_ENCRYPTION_KEY` | `new_value` | The agent takes a new base backup at the next start. **Older backups still need the old key**: keep the old version of the file in `deploy/secrets/history/`, and its age key, for at least 35 days ([backup runbook](backup-restore.md)). |
+ | `ENCRYPTION_SEARCH_HASH_SALT`, `FERNET_TOKEN_KEY`, `FERNET_FIELD_KEY`, `USER_SERVICE_FIELD_ENCRYPTION_KEY` | **Do not change** | There is no way to keep the old value next to the new one: search or stored user data would be lost. After a compromise the owner decides. |
+ 
+ The PHI master key. `OLD_ID` is the current `ENCRYPTION_KEY_ID` of the settings file (`k1` when it is not set):
+diff --git a/infrastructure/aws-staging/DEPLOY.md b/infrastructure/aws-staging/DEPLOY.md
+index b0ab048..1639a41 100644
+--- a/infrastructure/aws-staging/DEPLOY.md
++++ b/infrastructure/aws-staging/DEPLOY.md
+@@ -498,13 +498,20 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
+ 
+ ### 6.4 Before the first start
+ 
++- **The backup target.** Compose never creates it, and nothing starts without it ([backup runbook](../../docs/runbooks/backup-restore.md)):
++
++  ```bash
++  install -d -m 0700 /mnt/solace-backup/postgres
++  ```
++  This host has one disk only, so until the backup bucket exists (WS-03.11) the backups are lost together with the
++  database when the instance goes. That is good enough for synthetic data only.
+ - **Old crisis events.** On a database that already holds data, look for events that wait to be sent. This version sends
+   them at its first start, and they can page clinicians for crises of the past.
+ 
+   ```bash
+   cd /opt/solace
+   export COMPOSE_ENV_FILES=/etc/solace/staging.env
+-  export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml
++  export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
+   docker compose up -d --wait postgres
+   docker compose exec -T postgres psql -U postgres -d solace -c "SELECT status, topic, count(*), min(created_at), max(created_at) FROM event_outbox WHERE source_service = 'orchestrator-service' AND status IN ('PENDING', 'PUBLISHING') GROUP BY 1, 2"
+   ```
+@@ -518,13 +525,13 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
+ ```bash
+ cd /opt/solace
+ export COMPOSE_ENV_FILES=/etc/solace/staging.env
+-export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml
++export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
+ docker compose build
+ docker compose up -d --force-recreate
+ docker compose ps -a
+ ```
+-Every service must become `healthy`, and `migrate` must show `Exited (0)`: it applies the migrations on every start.
+-Always use `--force-recreate` after a render. A plain `up -d` does not see that a file changed and keeps the old secrets.
++Every service must become `healthy` (`pg-backup` too), and `migrate` must show `Exited (0)`: it applies the migrations on every start.
++After a minute `docker compose run --rm backup status` must exit 0. Always use `--force-recreate` after a render. A plain `up -d` does not see that a file changed and keeps the old secrets.
+ 
+ **After a reboot, or when AWS recovers the instance, `/run/secrets` is empty.** The containers do not start without
+ their files, which is on purpose. Repeat 6.2, 6.3 and 6.5.
+diff --git a/scripts/db/pg_tls_entrypoint.sh b/scripts/db/pg_tls_entrypoint.sh
+index ae9166c..76fa79e 100644
+--- a/scripts/db/pg_tls_entrypoint.sh
++++ b/scripts/db/pg_tls_entrypoint.sh
+@@ -22,10 +22,15 @@
+ # so TCP clients must use TLS (the unix socket stays open to the init scripts, pg_isready and docker exec psql):
+ #     local   all  all       trust
+ #     hostssl all  all  all  scram-sha-256
++#     hostssl replication postgres samenet scram-sha-256
+ #     host    all  all  all  reject
+ # and the container stops with exit 1 when the files are missing. In either mode it also stops when only one of
+ # the two files is present, when they cannot be read or installed, or when SOLACE_PG_TLS has another value.
+-# With SOLACE_PG_TLS=optional and neither file, the server starts exactly as the plain image would.
++# With SOLACE_PG_TLS=optional the hba file holds the image's own rules (loopback trusted, every other TCP client by
++# password), so TLS is never asked for; and with neither file the server has no TLS, as in the plain image.
++#
++# Both hba files have one rule more than the image: the superuser may replicate (pg_basebackup, WS-03.9) from a network
++# of the container, with its password. They are outside PGDATA, so an existing data directory gets the rule too.
+ #
+ # Every setting is appended after the caller's arguments, so it wins over any earlier -c of the same name. Nothing
+ # here prints certificate or key material or a password. Plain POSIX sh: the image's /bin/sh is busybox ash.
+@@ -77,17 +82,14 @@ for _solace_name in server.crt server.key; do
+     fi
+ done
+ 
+-if [ -z "$_solace_have" ]; then
+-    if [ "$_solace_mode" = required ]; then
+-        _solace_fail "SOLACE_PG_TLS=required but $_solace_src has neither server.crt nor server.key (missing:$_solace_missing); generate them with scripts/db/gen_certs.py"
+-    fi
+-    exec docker-entrypoint.sh "$@"
++if [ -z "$_solace_have" ] && [ "$_solace_mode" = required ]; then
++    _solace_fail "SOLACE_PG_TLS=required but $_solace_src has neither server.crt nor server.key (missing:$_solace_missing); generate them with scripts/db/gen_certs.py"
+ fi
+-if [ -n "$_solace_missing" ]; then
++if [ -n "$_solace_have" ] && [ -n "$_solace_missing" ]; then
+     _solace_fail "$_solace_src has$_solace_have but not$_solace_missing; mount server.crt and server.key together"
+ fi
+ 
+-for _solace_name in server.crt server.key; do
++for _solace_name in $_solace_have; do
+     if [ ! -f "$_solace_src/$_solace_name" ] || [ ! -r "$_solace_src/$_solace_name" ]; then
+         _solace_fail "$_solace_src/$_solace_name is not a readable file"
+     fi
+@@ -96,28 +98,39 @@ done
+ _solace_umask=$(umask)
+ umask 077
+ mkdir -p "$_solace_dst" || _solace_fail "cannot create $_solace_dst"
+-for _solace_name in server.crt server.key; do
++for _solace_name in $_solace_have; do
+     rm -f "$_solace_dst/$_solace_name" &&
+         cp "$_solace_src/$_solace_name" "$_solace_dst/$_solace_name" ||
+         _solace_fail "cannot copy $_solace_name to $_solace_dst"
+ done
+-chmod 0700 "$_solace_dst" &&
++chmod 0700 "$_solace_dst" || _solace_fail "cannot set the mode of $_solace_dst"
++if [ -n "$_solace_have" ]; then
+     chmod 0644 "$_solace_dst/server.crt" &&
+-    chmod 0600 "$_solace_dst/server.key" ||
+-    _solace_fail "cannot set the modes of $_solace_dst"
+-set -- "$@" -c ssl=on -c "ssl_cert_file=$_solace_dst/server.crt" -c "ssl_key_file=$_solace_dst/server.key"
++        chmod 0600 "$_solace_dst/server.key" ||
++        _solace_fail "cannot set the modes of $_solace_dst"
++    set -- "$@" -c ssl=on -c "ssl_cert_file=$_solace_dst/server.crt" -c "ssl_key_file=$_solace_dst/server.key"
++fi
+ 
++rm -f "$_solace_dst/pg_hba.conf" || _solace_fail "cannot replace $_solace_dst/pg_hba.conf"
+ if [ "$_solace_mode" = required ]; then
+-    rm -f "$_solace_dst/pg_hba.conf" || _solace_fail "cannot replace $_solace_dst/pg_hba.conf"
+     printf '%s\n' \
+         '# Written by solace-pg-entrypoint (SOLACE_PG_TLS=required): TCP clients must use TLS.' \
+         'local   all  all       trust' \
+         'hostssl all  all  all  scram-sha-256' \
+-        'host    all  all  all  reject' >"$_solace_dst/pg_hba.conf" &&
+-        chmod 0600 "$_solace_dst/pg_hba.conf" ||
+-        _solace_fail "cannot write $_solace_dst/pg_hba.conf"
+-    set -- "$@" -c "hba_file=$_solace_dst/pg_hba.conf"
+-fi
++        'hostssl replication postgres samenet scram-sha-256' \
++        'host    all  all  all  reject'
++else
++    printf '%s\n' \
++        '# Written by solace-pg-entrypoint (SOLACE_PG_TLS=optional): the rules of the image, and replication.' \
++        'local   all          all                    trust' \
++        'host    all          all      127.0.0.1/32  trust' \
++        'host    all          all      ::1/128       trust' \
++        'host    all          all      all           scram-sha-256' \
++        'host    replication  postgres samenet       scram-sha-256'
++fi >"$_solace_dst/pg_hba.conf" &&
++    chmod 0600 "$_solace_dst/pg_hba.conf" ||
++    _solace_fail "cannot write $_solace_dst/pg_hba.conf"
++set -- "$@" -c "hba_file=$_solace_dst/pg_hba.conf"
+ 
+ # As root the image's entrypoint steps down to the postgres user, which must own the copies.
+ if [ "$(id -u)" = 0 ]; then
+diff --git a/scripts/test/gen_e2e_env.py b/scripts/test/gen_e2e_env.py
+index a6b6128..99eaaad 100644
+--- a/scripts/test/gen_e2e_env.py
++++ b/scripts/test/gen_e2e_env.py
+@@ -20,7 +20,8 @@ Writes, for docker-compose.test.yml and the e2e_stack fixture (src/solace_testin
+     the secret. The strict compose files read no secret from an env file;
+   - ``E2E_BASIC_AUTH_PASSWORD``, the plaintext of ``BASIC_AUTH_HASH``, for harness use;
+   - in strict, the registry ``example`` of every non-secret source that is required in strict and has no
+-    ``strict_default`` (for example ``DOMAIN``), so the strict render's ``${SOURCE:?...}`` checks pass.
++    ``strict_default`` (for example ``DOMAIN``), so the strict render's ``${SOURCE:?...}`` checks pass; and
++    ``BACKUP_TARGET_DIR``, the empty directory ``DIR/backup-target``, for docker-compose.backup.yml (WS-03.9).
+ * ``DIR/secrets/``: ``e2e-ca.crt``, ``mailpit.crt`` and ``mailpit.key`` (a fresh CA and the certificate for host
+   ``mailpit``; written in both profiles because the one overlay mounts the CA on every app service and mailpit's
+   pair on mailpit in both, but only strict uses them) and, in strict, the IF-22 Postgres TLS files
+@@ -97,6 +98,7 @@ ROOT: Final = Path(__file__).resolve().parents[2]
+ DEFAULT_REGISTRY: Final = ROOT / "deploy" / "env" / "env-contract.yaml"
+ ENV_FILE: Final = "e2e.env"
+ SECRETS_DIR: Final = "secrets"
++BACKUP_TARGET: Final = "backup-target"
+ RUN_MARKER: Final = ".solace-e2e-run"  # solace_testing.e2e.RUN_MARKER is the same name
+ 
+ PROFILES: Final = {"dev": ("development",), "strict": ("staging", "production")}
+@@ -386,6 +388,7 @@ def _run(args: argparse.Namespace) -> int:
+     }
+     if strict:
+         values["E2E_SSL_CERT_FILE"] = f"{CONTAINER_SECRETS}/{E2E_CA_FILE}"
++        values["BACKUP_TARGET_DIR"] = (out / BACKUP_TARGET).as_posix()
+         # before any write: a strict source without a value stops the run with nothing on disk
+         operator = _strict_operator_values(rows, {**values, **dict.fromkeys(sources, "")})
+     else:
+@@ -407,9 +410,12 @@ def _run(args: argparse.Namespace) -> int:
+     marker.write_text("solace-e2e run dir (python -m scripts.test.gen_e2e_env); the e2e harness deletes it\n",
+                       encoding="utf-8")
+     _restrict_file(marker)
+-    if args.rotate and secrets_dir.exists():
+-        shutil.rmtree(secrets_dir)
++    for directory in (secrets_dir, out / BACKUP_TARGET):   # the old backups have another key and another database
++        if args.rotate and directory.exists():
++            shutil.rmtree(directory)
+     secrets_dir.mkdir(exist_ok=True)
++    if strict:
++        (out / BACKUP_TARGET).mkdir(exist_ok=True)
+     if os.name != "nt":
+         os.chmod(secrets_dir, 0o700)
+     files = _write_certs(command, secrets_dir, strict=strict)
 diff --git a/tests/deploy/conftest.py b/tests/deploy/conftest.py
 index c68df2f..bbb54c1 100644
 --- a/tests/deploy/conftest.py
@@ -1229,6 +1851,51 @@ index c68df2f..bbb54c1 100644
      gid = next(p.stat().st_gid for p in secrets_dir.iterdir() if p.name == "REDIS_PASSWORD")
      env_file = _dev_env_file(tmp_path, SOLACE_SECRETS_DIR=secrets_dir.as_posix(), SOLACE_SECRETS_GID=str(gid))
      project = ComposeProject(f"solace-deploytest-{secrets.token_hex(4)}", env_file,
+diff --git a/tests/deploy/test_env_contract.py b/tests/deploy/test_env_contract.py
+index a0168e7..7aa89c6 100644
+--- a/tests/deploy/test_env_contract.py
++++ b/tests/deploy/test_env_contract.py
+@@ -21,7 +21,9 @@ def _index(registry, profile):
+ 
+ # WS-04.7's fragment holds alertmanager; the strict renders also run with it once the file exists (WS-03.6)
+ OBSERVABILITY = "docker-compose.observability.yml"
+-STRICT_FRAGMENTS = [(), (OBSERVABILITY,)] if (REPO / OBSERVABILITY).is_file() else [()]
++BACKUP = "docker-compose.backup.yml"     # WS-03.9: pg-backup, and behind a profile pg-restore and backup
++STRICT_FRAGMENTS = [(), (OBSERVABILITY, BACKUP)]
++ON_DEMAND = ("ops", "restore")           # compose profiles of the fragments; nothing else uses these names
+ 
+ def _fragments(profile):
+     return STRICT_FRAGMENTS if profile == "strict" else [()]
+@@ -51,7 +53,7 @@ def test_env_example_holds_no_secret_value(registry):
+ def test_registered_variables_are_set_for_their_services(render, registry, profile, environment):
+     idx = _index(registry, profile)
+     for fragments in _fragments(profile):
+-        r = render(profile, environment=environment, fragments=fragments)
++        r = render(profile, environment=environment, fragments=fragments, profiles=ON_DEMAND)
+         missing = sorted((s, n) for s, names in idx.items() if s in r.services
+                          for n in names if n not in r.services[s].get("environment", {}))
+         assert not missing, fragments
+@@ -60,9 +62,9 @@ def test_registered_variables_are_set_for_their_services(render, registry, profi
+ def test_every_app_variable_is_registered(render, registry, profile):
+     idx = _index(registry, profile)
+     for fragments in _fragments(profile):
+-        r = render(profile, fragments=fragments)
++        r = render(profile, fragments=fragments, profiles=ON_DEMAND)
+         extra = {s: sorted(set(r.services[s].get("environment", {})) - idx.get(s, set()))
+-                 for s in (*APP_SERVICES, "migrate", "caddy", "alertmanager") if s in r.services}
++                 for s in (*APP_SERVICES, "migrate", "caddy", "alertmanager", "pg-backup", "pg-restore", "backup") if s in r.services}
+         assert {s: e for s, e in extra.items() if e} == {}, fragments
+ 
+ class _ComposeLoader(yaml.SafeLoader):
+@@ -97,7 +99,7 @@ def test_containers_are_project_scoped(render):
+ 
+ def test_no_dev_default_survives_in_strict(render, registry):
+     for fragments in STRICT_FRAGMENTS:
+-        r = render("strict", fragments=fragments)
++        r = render("strict", fragments=fragments, profiles=ON_DEMAND)
+         leaks = sorted((s, v.name) for v in registry if v.dev_default is not None and v.strict_default is None
+                        and not v.retired and "strict" in v.profiles for s in v.services
+                        if s in r.services and r.container_env(s).get(v.name) == v.dev_default)
 diff --git a/tests/deploy/test_mvp_037_backup_cli.py b/tests/deploy/test_mvp_037_backup_cli.py
 new file mode 100644
 index 0000000..b775032
@@ -1314,10 +1981,10 @@ index 0000000..b775032
 +    assert p.run("backup", "age-metric", "soon", check=False).returncode == 64
 diff --git a/tests/deploy/test_mvp_037_backup_restore.py b/tests/deploy/test_mvp_037_backup_restore.py
 new file mode 100644
-index 0000000..1149930
+index 0000000..b834da2
 --- /dev/null
 +++ b/tests/deploy/test_mvp_037_backup_restore.py
-@@ -0,0 +1,236 @@
+@@ -0,0 +1,254 @@
 +"""MVP-037: Postgres is backed up continuously and encrypted off the data volume; a destroyed volume is restored
 +to the last archived transaction within the RTO, and the backup holds no plaintext."""
 +import json
@@ -1405,6 +2072,11 @@ index 0000000..1149930
 +# --- real containers ----------------------------------------------------------------------------------------------
 +
 +
++def _last_line(proc):
++    """The command's own output: `run --build` puts the build log before it."""
++    return proc.stdout.strip().splitlines()[-1]
++
++
 +def _wait_for_wal(p, target):
 +    """Finish the current WAL segment and wait until it is on the target."""
 +    segment = p.psql("SELECT pg_walfile_name(pg_switch_wal()) AS f")[0][0]
@@ -1444,10 +2116,10 @@ index 0000000..1149930
 +    assert [n for n in ("BACKUP_ENCRYPTION_KEY", "POSTGRES_SUPERUSER_PASSWORD") if p.secret(n) in shown] == []
 +    p.destroy_volume("postgres", "postgres_data")
 +    started = time.monotonic()
-+    out = p.run("pg-restore", profiles=["restore"]).stdout
++    out = _last_line(p.run("pg-restore", profiles=["restore"]))
 +    elapsed = time.monotonic() - started
-+    print(f"drill: {out.strip()} wall_seconds={elapsed:.1f}")
-+    assert re.fullmatch(rf"restore_seconds=\d+ backup_id={backup_id} recovered_to=\d{{4}}-\d\d-\d\dT\d\d:\d\d:\d\dZ\n", out)
++    print(f"drill: {out} wall_seconds={elapsed:.1f}")
++    assert re.fullmatch(rf"restore_seconds=\d+ backup_id={backup_id} recovered_to=\d{{4}}-\d\d-\d\dT\d\d:\d\d:\d\dZ", out)
 +    assert elapsed < 900
 +    p.up(["postgres"])
 +    assert p.psql("SELECT count(*) FROM backup_drill") == [(1100,)]
@@ -1485,13 +2157,18 @@ index 0000000..1149930
 +    p.execute("INSERT INTO backup_drill VALUES (2, 'between')")
 +    segment = _wait_for_wal(p, target)
 +    assert segment.startswith("00000002")
-+    # the newest base, then the oldest one across the timeline switch: both reach the last row
-+    for args, timeline in ((), 3), (("--backup-id", first), 3):
++    # the newest base, then the oldest one across the timeline switches: both reach the last row, each on a new timeline
++    for args, timeline in ((), 3), (("--backup-id", first), 4):
 +        p.destroy_volume("postgres", "postgres_data")
 +        p.run("pg-restore", *args, profiles=["restore"])
 +        p.up(["postgres"])
 +        assert p.psql("SELECT id FROM backup_drill ORDER BY id") == [(1,), (2,)], args
 +        assert p.psql("SELECT timeline_id AS t FROM pg_control_checkpoint()") == [(timeline,)], args
++        history = target / f"wal/{timeline:08X}.history.gpg"
++        deadline = time.monotonic() + 120
++        while not history.exists():
++            assert time.monotonic() < deadline, "the history file of the new timeline never reached the target"
++            time.sleep(2)
 +
 +
 +@pytest.mark.integration
@@ -1515,8 +2192,8 @@ index 0000000..1149930
 +    assert late.returncode == 1 and "last archived" in late.stderr
 +    # the refused restore left a data directory that Postgres does not start on by mistake
 +    assert p.run("postgres", check=False, timeout=90).returncode != 0
-+    out = p.run("pg-restore", "--wipe", "--target-time", moment, profiles=["restore"]).stdout
-+    assert re.search(r"recovered_to=\S+Z$", out.strip()).group(0)[len("recovered_to="):] <= moment
++    out = _last_line(p.run("pg-restore", "--wipe", "--target-time", moment, profiles=["restore"]))
++    assert re.search(r"recovered_to=(\S+Z)$", out)[1] <= moment
 +    p.up(["postgres"])
 +    assert p.psql("SELECT body FROM backup_drill") == [("kept",)]
 +
@@ -1548,6 +2225,14 @@ index 0000000..1149930
 +        assert "does not match host name" in unnamed, unnamed
 +        shown = p._call(["logs", "pg-backup"]).stdout
 +        assert values["BACKUP_ENCRYPTION_KEY"] not in shown and values["POSTGRES_SUPERUSER_PASSWORD"] not in shown
++        # the monthly drill of the runbook: a second project restores the same target beside the running stack
++        drill = ComposeProject(f"{p.name}-drill", env_file, files=p.files, secrets_dir=secrets_dir)
++        try:
++            drill.run("pg-restore", profiles=["restore"])
++            drill.up(["postgres"])
++            assert drill.psql("SELECT body FROM backup_drill") == p.psql("SELECT body FROM backup_drill") == [("strict",)]
++        finally:
++            drill.down()
 +        p.destroy_volume("postgres", "postgres_data")
 +        p.run("pg-restore", profiles=["restore"])
 +        p.up(["postgres"])
@@ -1556,10 +2241,10 @@ index 0000000..1149930
 +        p.down()
 diff --git a/tests/deploy/test_mvp_037_backup_scripts.py b/tests/deploy/test_mvp_037_backup_scripts.py
 new file mode 100644
-index 0000000..f4f8973
+index 0000000..05e7d1c
 --- /dev/null
 +++ b/tests/deploy/test_mvp_037_backup_scripts.py
-@@ -0,0 +1,687 @@
+@@ -0,0 +1,703 @@
 +"""MVP-037: the backup and restore scripts themselves, run on the host with the real gpg and stand-ins for Postgres,
 +su-exec and the AWS CLI. What they refuse, what a metric stamp means, and what survives a crash, a key rotation,
 +another cluster and a failing upload. The real containers: test_mvp_037_backup_restore.py."""
@@ -1592,7 +2277,7 @@ index 0000000..f4f8973
 +    # server = "<system id>|<timeline>|<archiver ok: t or f>"; no file: Postgres does not answer
 +    "psql": ('echo "$* PGSSLMODE=$PGSSLMODE" >> "$STATE/psql.log"\n'
 +             'case "$*" in *pg_read_file*) cat "$STATE/history"; exit ;; *pg_is_in_recovery*) echo "f|2026-12-25T03:00:00Z"; exit ;; esac\n'
-+             'cat "$STATE/server" 2>/dev/null || exit 2'),
++             'cat "$STATE/server" 2>/dev/null || { echo "psql: error: synthetic reason" >&2; exit 2; }'),
 +    "pg_isready": 'exit "$(cat "$STATE/isready" 2>/dev/null || echo 2)"',
 +    "pg_basebackup": ('echo "$* PGSSLMODE=$PGSSLMODE" >> "$STATE/base.log"\n'
 +                      'while [ "$1" != -D ]; do shift; done; mkdir -p "$2"; cp "$STATE"/image/* "$2"/\n'
@@ -1719,7 +2404,7 @@ index 0000000..f4f8973
 +
 +    def decrypt(self, path, key=KEY):
 +        (self.root / "k").write_text(key)
-+        return subprocess.run(["gpg", "--homedir", str(self.gnupg), "--batch", "--quiet", "--pinentry-mode", "loopback",  # noqa: S603, S607
++        return subprocess.run(["gpg", "--homedir", str(self.gnupg), "--batch", "--quiet", "--no-autostart", "--pinentry-mode", "loopback",  # noqa: S603, S607
 +                               "--passphrase-file", str(self.root / "k"), "--decrypt", str(path)], capture_output=True, check=True).stdout
 +
 +    @property
@@ -1746,14 +2431,10 @@ index 0000000..f4f8973
 +        for proc in self.agents:
 +            if proc.poll() is None:
 +                self.stop(proc, signal.SIGKILL)
-+        for home in (self.root / "tmpfs").rglob("S.gpg-agent"):
-+            subprocess.run(["gpgconf", "--homedir", str(home.parent), "--kill", "all"], capture_output=True, check=False)  # noqa: S603, S607
-+        subprocess.run(["gpgconf", "--homedir", str(self.gnupg), "--kill", "all"], capture_output=True, check=False)  # noqa: S603, S607
 +
 +
 +@pytest.fixture
 +def host(tmp_path_factory):
-+    # a short path: gpg-agent's socket name has a limit
 +    h = Host(tmp_path_factory.mktemp("b"))
 +    yield h
 +    h.close()
@@ -1826,7 +2507,26 @@ index 0000000..f4f8973
 +    assert list(host.work.iterdir()) and (host.target / ".base.lock").is_dir()
 +    host.agent()
 +    host.until(lambda: "postgres_base" in host.stamps(), "the lock of the dead agent was not removed")
-+    assert not list(host.work.iterdir()) and not (host.target / ".base.lock").exists()
++    host.until(lambda: not (host.target / ".base.lock").exists(), "the new run kept its lock")
++    assert not list(host.work.iterdir())
++
++
++def test_a_stop_in_a_base_backup_ends_it_at_once(host):
++    # otherwise docker kills the agent, and the lock and the plaintext stay
++    host._script("pg_basebackup", "#!/bin/sh\n" + STUBS["pg_basebackup"] + "\ntouch \"$STATE/once\"; exec sleep 60\n")
++    proc = host.agent()
++    host.until(lambda: (host.state / "once").exists(), "no base backup started")
++    began = time.monotonic()
++    assert host.stop(proc) == 0 and time.monotonic() - began < 15
++    assert not list(host.work.iterdir()) and not (host.target / ".base.lock").exists() and not list(host.target.glob("base/*"))
++
++
++def test_the_log_says_why_postgres_does_not_answer(host):
++    (host.state / "server").unlink()
++    host.agent()
++    host.until(lambda: "psql: error: synthetic reason" in host.log, "no reason in the log")
++    host.cycles()
++    assert host.log.count("synthetic reason") == 1      # not every 30 seconds
 +
 +
 +@pytest.mark.parametrize("change", ["timeline", "key", "interval"])
@@ -2074,8 +2774,8 @@ index 0000000..f4f8973
 +    (host.target / "wal").mkdir(exist_ok=True)
 +    (host.root / "k").write_text(key)
 +    for name in names:
-+        subprocess.run(["gpg", "--homedir", str(host.gnupg), "--batch", "--pinentry-mode", "loopback", "--passphrase-file",  # noqa: S603, S607
-+                        str(host.root / "k"), "--symmetric", "-o", str(host.target / "wal" / f"{name}.gpg")],
++        subprocess.run(["gpg", "--homedir", str(host.gnupg), "--batch", "--no-autostart", "--s2k-count", "65536",  # noqa: S603, S607
++                        "--pinentry-mode", "loopback", "--passphrase-file", str(host.root / "k"), "--symmetric", "-o", str(host.target / "wal" / f"{name}.gpg")],
 +                       input=f"content of {name}".encode(), capture_output=True, check=True)
 +
 +
@@ -2119,7 +2819,8 @@ index 0000000..f4f8973
 +        res = host.run(*command)
 +        assert res.returncode == 1 and "--wipe" in res.stderr
 +        assert (host.data / "PG_VERSION").read_text() == "precious\n"
-+    assert host.run("solace-restore", "--wipe").returncode == 0
++    res = host.run("solace-restore", "--wipe")
++    assert res.returncode == 0 and "postgres must be stopped" in res.stderr
 +    assert (host.data / "PG_VERSION").read_text() == "16\n"
 +
 +
@@ -2170,7 +2871,7 @@ index 0000000..f4f8973
 +    shutil.rmtree(host.data)
 +    host.data.mkdir()
 +    early = host.run("solace-restore", "--target-time", "2020-01-01T00:00:00Z")
-+    assert early.returncode == 1 and "no base backup" in early.stderr and not list(host.data.iterdir())
++    assert early.returncode == 1 and "no complete base backup that was finished by" in early.stderr and not list(host.data.iterdir())
 +
 +
 +def test_a_failed_recovery_says_so_and_leaves_nothing_that_starts(host):
@@ -2273,11 +2974,101 @@ index 92ca6a0..e1754a6 100644
      out = proc.stdout + proc.stderr
      assert proc.returncode != 0
      assert "REDIS_PASSWORD must be URL-safe" in out
+diff --git a/tests/deploy/test_mvp_348_secrets_store.py b/tests/deploy/test_mvp_348_secrets_store.py
+index 183f6fc..6c9df9a 100644
+--- a/tests/deploy/test_mvp_348_secrets_store.py
++++ b/tests/deploy/test_mvp_348_secrets_store.py
+@@ -226,7 +226,7 @@ def test_an_optional_secret_that_is_absent_becomes_an_empty_file(tmp_path):
+ 
+ def test_render_mounts_everything_the_strict_stack_needs(tmp_path, render):
+     # the compose file and the renderer read the same registry; the TLS files come from gen_certs
+-    config = render("strict", fragments=("docker-compose.observability.yml",), overrides={
++    config = render("strict", fragments=("docker-compose.observability.yml", "docker-compose.backup.yml"), overrides={
+         "ALERTMANAGER_EMAIL_TO": "ops@solace.example.invalid", "ALERTMANAGER_SMTP_SMARTHOST": "relay.invalid:587"}).config
+     mounted = {Path(d["file"]).name for kind in ("configs", "secrets") for d in config[kind].values() if "file" in d}
+     _render("production", tmp_path / "s", _store())
 diff --git a/tests/deploy/test_mvp_349_dev_secrets.py b/tests/deploy/test_mvp_349_dev_secrets.py
-index 2bb1b39..8312961 100644
+index 2bb1b39..381d10d 100644
 --- a/tests/deploy/test_mvp_349_dev_secrets.py
 +++ b/tests/deploy/test_mvp_349_dev_secrets.py
-@@ -687,7 +687,7 @@ def test_an_empty_secret_file_stops_the_container(generated_project, service, so
+@@ -29,6 +29,7 @@ from tests.deploy.test_env_contract import _ComposeLoader
+ 
+ DEV_SECRETS = "docker-compose.secrets.yml"
+ OBSERVABILITY = "docker-compose.observability.yml"
++BACKUP = "docker-compose.backup.yml"
+ TLS_FILES = {"postgres-ca.crt", "server.crt", "server.key"}
+ COMMITTED = ["dev-jwt-secret-key-minimum-32-chars", "dev-encryption-key-32-characters",
+              "8kTaL3nRf9xQpZmVwYdE7gHjKbNcSuW2A5iO0tP4rXs=", "3mBvN7xRtYfW0pLqKjH8dS5gC2eA9iZuO6wTrXnMaQs=",
+@@ -43,15 +44,18 @@ OPTIONAL = {"LLM_PORTKEY_API_KEY", "LLM_ANTHROPIC_API_KEY", "SMS_AUTH_TOKEN", "G
+             "AUDIT_HMAC_RETIRED_KEYS_JSON"}
+ 
+ # (profile, fragments): plain dev, dev on generated files, strict; each with every service it can start
+-STACKS = {"dev": ("dev", (OBSERVABILITY,)), "dev-generated": ("dev", (DEV_SECRETS, OBSERVABILITY)),
+-          "strict": ("strict", (OBSERVABILITY,))}
++STACKS = {"dev": ("dev", (OBSERVABILITY, BACKUP)), "dev-generated": ("dev", (DEV_SECRETS, OBSERVABILITY, BACKUP)),
++          "strict": ("strict", (OBSERVABILITY, BACKUP))}
+ 
+ 
+ @pytest.fixture(params=sorted(STACKS))
+ def stack(request, render):
+     profile, fragments = STACKS[request.param]
+-    alert = {"ALERTMANAGER_EMAIL_TO": "ops@solace.example.invalid", "ALERTMANAGER_SMTP_SMARTHOST": "relay.invalid:587"}
+-    return profile, render(profile, fragments=fragments, profiles=("*",), overrides=alert)
++    needed = {"ALERTMANAGER_EMAIL_TO": "ops@solace.example.invalid", "ALERTMANAGER_SMTP_SMARTHOST": "relay.invalid:587",
++              "BACKUP_TARGET_DIR": "/mnt/solace-backup/postgres"}
++    if request.param == "dev":   # the backup client's CA is a file in every profile
++        needed["SOLACE_SECRETS_DIR"] = "/no/generated/files"
++    return profile, render(profile, fragments=fragments, profiles=("*",), overrides=needed)
+ 
+ 
+ def _raw(name):
+@@ -65,7 +69,7 @@ def _secret_rows(registry, profile):
+ # --- compose: strict has no fallback, dev keeps its documented defaults -------------------------------------------
+ 
+ 
+-@pytest.mark.parametrize("name", ["docker-compose.prod.yml", DEV_SECRETS, OBSERVABILITY])
++@pytest.mark.parametrize("name", ["docker-compose.prod.yml", DEV_SECRETS, OBSERVABILITY, BACKUP])
+ def test_only_the_dev_compose_file_holds_a_working_secret(registry, name):
+     text = (REPO / name).read_text(encoding="utf-8")
+     for source in sources([v for v in registry if v.secret]):
+@@ -82,7 +86,7 @@ def test_every_secret_is_one_file_of_the_secrets_directory(registry, name, profi
+ 
+ 
+ def test_a_strict_secret_is_never_inline_content(render, registry):
+-    strict = render("strict", fragments=(OBSERVABILITY,), profiles=("*",)).config["configs"]
++    strict = render("strict", fragments=(OBSERVABILITY, BACKUP), profiles=("*",)).config["configs"]
+     names = set(sources(_secret_rows(registry, "strict")))
+     assert names <= set(strict)
+     assert [n for n in sorted(names) if set(strict[n]) != {"name", "file"}] == []
+@@ -91,7 +95,7 @@ def test_a_strict_secret_is_never_inline_content(render, registry):
+ def test_strict_ignores_a_secret_left_in_the_env_file(render, registry):
+     # an operator's old .env.prod still holds values: strict must read the files, not that line
+     names = sorted({v.source for v in _secret_rows(registry, "strict")})
+-    r = render("strict", fragments=(OBSERVABILITY,), profiles=("*",), env_only={n: "from-the-env-file" for n in names})
++    r = render("strict", fragments=(OBSERVABILITY, BACKUP), profiles=("*",), env_only={n: "from-the-env-file" for n in names})
+     assert "from-the-env-file" not in str(r.config)
+ 
+ 
+@@ -143,7 +147,8 @@ def test_each_container_mounts_exactly_its_secrets(stack, registry):
+             assert r.services[svc]["environment"][file_variable(v)] == f"/run/secrets/{v.source}", (svc, v.name)
+             expected.setdefault(svc, set()).add(v.source)
+             seen.add(svc)
+-    assert {"postgres", "redis", "grafana", "caddy", "weaviate", "alertmanager", "migrate"} <= seen
++    assert {"postgres", "redis", "grafana", "caddy", "weaviate", "alertmanager", "migrate", "pg-backup", "pg-restore",
++            "backup"} <= seen
+     for name in r.services:
+         mounts = r.secret_mounts(name)
+         assert {s for s in mounts if s not in TLS_FILES} == expected.get(name, set()), name
+@@ -151,7 +156,7 @@ def test_each_container_mounts_exactly_its_secrets(stack, registry):
+ 
+ 
+ def test_strict_never_mounts_a_dev_only_secret(render):
+-    r = render("strict", fragments=(OBSERVABILITY,), profiles=("*",))
++    r = render("strict", fragments=(OBSERVABILITY, BACKUP), profiles=("*",))
+     for name, svc in r.services.items():
+         assert not {"LLM_PORTKEY_API_KEY", "LLM_ANTHROPIC_API_KEY"} & set(r.secret_mounts(name)), name
+         assert not {"LLM_PORTKEY_API_KEY_FILE", "LLM_ANTHROPIC_API_KEY_FILE"} & set(svc.get("environment") or {}), name
+@@ -687,7 +692,7 @@ def test_an_empty_secret_file_stops_the_container(generated_project, service, so
      # a strict render can no longer see an empty value, so the container that needs it must refuse it
      generated_project._profiles.add("vector")   # so that down() also removes weaviate's volume
      (generated_project.secrets_dir / source).write_text("", encoding="utf-8")
@@ -2286,3 +3077,205 @@ index 2bb1b39..8312961 100644
  
  
  @pytest.mark.integration
+diff --git a/tests/deploy/test_mvp_352_deploy_runbook.py b/tests/deploy/test_mvp_352_deploy_runbook.py
+index 8b39969..6c87872 100644
+--- a/tests/deploy/test_mvp_352_deploy_runbook.py
++++ b/tests/deploy/test_mvp_352_deploy_runbook.py
+@@ -28,7 +28,8 @@ DEPLOY = (REPO / "infrastructure/aws-staging/DEPLOY.md").read_text(encoding="utf
+ BRINGUP = (REPO / "docs/STAGING-BRINGUP.md").read_text(encoding="utf-8")
+ LIMITATIONS = (REPO / "docs/KNOWN-LIMITATIONS.md").read_text(encoding="utf-8")
+ SECRETS_RUNBOOK = (REPO / "docs/runbooks/secrets.md").read_text(encoding="utf-8")
+-STRICT_FILES = "docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml"
++STRICT_FILES = "docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml"
++BACKUP_RUNBOOK = (REPO / "docs/runbooks/backup-restore.md").read_text(encoding="utf-8")
+ SETTINGS_FILE = re.compile(r"/etc/solace/(?:staging|production)\.env\b")
+ 
+ 
+@@ -75,7 +76,7 @@ def test_the_key_is_written_only_after_the_log_check_and_destroyed_after_the_ren
+         assert option in render, option
+ 
+ 
+-@pytest.mark.parametrize("text", [DEPLOY, SECRETS_RUNBOOK, BRINGUP], ids=["DEPLOY", "secrets", "STAGING-BRINGUP"])
++@pytest.mark.parametrize("text", [DEPLOY, SECRETS_RUNBOOK, BRINGUP, BACKUP_RUNBOOK], ids=["DEPLOY", "secrets", "STAGING-BRINGUP", "backup"])
+ def test_no_documented_command_can_make_docker_create_a_missing_file_as_a_directory(text):
+     # `-v` creates a missing source as a root-owned directory; `--mount type=bind` refuses it
+     for source in re.findall(r"(?:^|\s)(?:-v|--volume)[ =]\"?([^:\s\"]+):", text):
+@@ -358,7 +359,8 @@ def test_the_signing_key_row_says_what_a_compromise_needs():
+         assert needle in row, needle
+ 
+ 
+-@pytest.mark.parametrize("name", ["docs/runbooks/secrets.md", "infrastructure/aws-staging/DEPLOY.md", "docs/STAGING-BRINGUP.md"])
++@pytest.mark.parametrize("name", ["docs/runbooks/secrets.md", "infrastructure/aws-staging/DEPLOY.md", "docs/STAGING-BRINGUP.md",
++                                  "docs/runbooks/backup-restore.md"])
+ def test_no_documented_command_prints_a_secret(name):
+     blocks = "\n".join(re.findall(r"^ *```bash\n(.*?)^ *```$", (REPO / name).read_text(encoding="utf-8"), re.M | re.S))
+     assert not re.search(r"print\(['\"][A-Z_]+=", blocks)
+@@ -369,7 +371,8 @@ def test_no_documented_command_prints_a_secret(name):
+         assert not re.search(r"\bcat /run/(?:secrets|solace-age)", line) or "PASSWORD=" in line, line
+ 
+ 
+-@pytest.mark.parametrize("name", ["docs/runbooks/secrets.md", "infrastructure/aws-staging/DEPLOY.md", "docs/STAGING-BRINGUP.md"])
++@pytest.mark.parametrize("name", ["docs/runbooks/secrets.md", "infrastructure/aws-staging/DEPLOY.md", "docs/STAGING-BRINGUP.md",
++                                  "docs/runbooks/backup-restore.md"])
+ @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+ def test_every_documented_bash_block_parses(name):
+     text = (REPO / name).read_text(encoding="utf-8")
+@@ -403,7 +406,7 @@ def test_the_settings_file_of_the_runbook_renders_the_strict_stack(render, regis
+     base = set(render("strict").env) - secret
+     config = render("strict", environment="staging", overrides={k: v for k, v in settings.items() if k != "SOLACE_SECRETS_DIR"},
+                     drop=tuple(sorted(base - set(settings) - {"SOLACE_SECRETS_DIR"})),
+-                    fragments=("docker-compose.observability.yml",)).config
++                    fragments=("docker-compose.observability.yml", "docker-compose.backup.yml")).config
+     assert config["services"]["safety-service"]["environment"]["ENVIRONMENT"] == "staging"
+     assert set(secret_values_for_render(registry, "strict")) <= set(config["configs"])
+ 
+@@ -422,7 +425,8 @@ def test_the_scan_refuses_the_settings_block_until_the_operator_has_chosen(tmp_p
+ 
+ @pytest.mark.parametrize("name", [
+     "infrastructure/aws-staging/DEPLOY.md", "docs/STAGING-BRINGUP.md", "docs/KNOWN-LIMITATIONS.md", "docs/runbooks/alerting.md",
+-    "docs/runbooks/secrets.md", "docker-compose.prod.yml", "docker-compose.observability.yml"])
++    "docs/runbooks/secrets.md", "docs/runbooks/backup-restore.md", "docker-compose.prod.yml", "docker-compose.observability.yml",
++    "docker-compose.backup.yml"])
+ def test_no_deploy_text_names_the_retired_env_file(name):
+     text = (REPO / name).read_text(encoding="utf-8")
+     assert not re.search(r"\.?env\.prod", text)
+@@ -430,12 +434,56 @@ def test_no_deploy_text_names_the_retired_env_file(name):
+         assert SETTINGS_FILE.search(text)
+ 
+ 
+-def test_the_two_runbooks_start_the_same_three_files():
+-    # without the third one nobody is mailed when an alert fires (docs/runbooks/alerting.md)
+-    for text in (DEPLOY, BRINGUP):
++def test_the_runbooks_start_the_same_four_files():
++    # without the third one nobody is mailed when an alert fires (docs/runbooks/alerting.md), without the fourth nothing
++    # is backed up (docs/runbooks/backup-restore.md)
++    for text in (DEPLOY, BRINGUP, BACKUP_RUNBOOK):
+         assert f"export COMPOSE_FILE={STRICT_FILES}" in text and "export COMPOSE_ENV_FILES=/etc/solace/staging.env" in text
+ 
+ 
++# --- backups (WS-03.9, WS-03.16) ---------------------------------------------------------------------------------
++
++
++def _step(text, heading):
++    return " ".join(re.split(r"\n#{2,3} ", text.split(f"\n### {heading}", 1)[1], maxsplit=1)[0].split())
++
++
++def test_the_deploy_runbook_makes_the_backup_target_before_the_first_start():
++    # compose never creates it, so the first `up` fails without it
++    code = _section(DEPLOY, "6.")
++    assert code.index("install -d -m 0700 /mnt/solace-backup/postgres") < code.index("docker compose up -d --wait postgres")
++    _, settings = _settings_block()
++    assert settings["BACKUP_TARGET_DIR"] == "/mnt/solace-backup/postgres"
++
++
++def test_no_app_starts_on_a_restored_database_before_four_checks():
++    text = _step(BACKUP_RUNBOOK, "Before the services start again")
++    for needle in ("event_outbox", "page", "erased", "again", "Database passwords", "secrets.md", "Redis", "AUTH_SECRET_KEY", "revoked"):
++        assert needle in text, needle
++    order = BACKUP_RUNBOOK
++    assert order.index("\n### Before the services start again") < order.index("docker compose up -d --force-recreate")
++
++
++def test_the_backup_runbook_names_every_command_exit_code_and_promise():
++    for needle in ("backup-now", "restore-latest", "status", "age-metric", "pg-restore", "--target-time", "--backup-id", "--wipe",
++                   "BackupStale", "WalArchiveStale", "15 minutes", "4 hours", "35 days", "every month", "BACKUP_ENCRYPTION_KEY",
++                   "docker compose stop pg-backup", "Kafka", "Weaviate", "D-24"):
++        assert needle in BACKUP_RUNBOOK, needle
++    for code in ("0", "1", "2", "3", "64"):
++        assert re.search(rf"^\| `{code}` \|", BACKUP_RUNBOOK, re.M), code
++
++
++def test_no_backup_command_removes_a_volume_by_the_whole_stack():
++    # `down -v` deletes every volume of the project, the WAL that waits for its backup included
++    assert "down -v" not in "\n".join(re.findall(r"^ *```bash\n(.*?)^ *```$", BACKUP_RUNBOOK, re.M | re.S))
++
++
++def test_limitations_name_what_the_backup_does_not_cover():
++    text = _limitation("### 3.8")
++    for needle in ("Redis", "Kafka", "Weaviate", "same disk", "S3", "35 days", "erased", "BACKUP_ENCRYPTION_KEY", "backup-restore.md"):
++        assert needle in text, needle
++
++
+ # --- the limitations ----------------------------------------------------------------------------------------------
+ 
+ 
+diff --git a/tests/migrations/test_mvp_010_tls_real_pg.py b/tests/migrations/test_mvp_010_tls_real_pg.py
+index 6fa2903..8dd8c90 100644
+--- a/tests/migrations/test_mvp_010_tls_real_pg.py
++++ b/tests/migrations/test_mvp_010_tls_real_pg.py
+@@ -187,6 +187,7 @@ async def test_mvp_010_required_server_hba_is_tls_only_over_tcp(tls_pg, monkeypa
+     assert [(r["type"], r["database"], r["user_name"], r["auth_method"], r["error"]) for r in rules] == [
+         ("local", ["all"], ["all"], "trust", None),
+         ("hostssl", ["all"], ["all"], "scram-sha-256", None),
++        ("hostssl", ["replication"], ["postgres"], "scram-sha-256", None),      # pg_basebackup (WS-03.9)
+         ("host", ["all"], ["all"], "reject", None),
+     ]
+ 
+@@ -215,6 +216,42 @@ async def test_mvp_010_optional_mode_serves_tls_and_plaintext(tmp_path: Path, mo
+                 assert await conn.fetchval("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()") is expected
+             finally:
+                 await conn.close()
++        assert _hba_rules(wrapped) == OPTIONAL_HBA
++    finally:
++        container.stop()
++
++
++# The image's own rules, and one more: the backup (WS-03.9) replicates as the superuser, from the container's networks.
++OPTIONAL_HBA = ["local {all} {all} trust", "host {all} {all} trust", "host {all} {all} trust", "host {all} {all} scram-sha-256",
++                "host {replication} {postgres} scram-sha-256"]
++
++
++def _hba_rules(container) -> list[str]:
++    out = container.exec_run(["psql", "-X", "-A", "-t", "-F", " ", "-U", "postgres", "-c",
++                              "SELECT type, database, user_name, auth_method, error FROM pg_hba_file_rules ORDER BY rule_number"])
++    assert out.exit_code == 0, out.output
++    return [line.strip() for line in out.output.decode().splitlines()]
++
++
++async def test_ws_03_9_optional_mode_without_certificates_has_no_tls_and_lets_the_backup_in() -> None:
++    from conftest import start_postgres
++
++    pw = {"POSTGRES_PASSWORD": secrets.token_urlsafe(18), "SOLACE_APP_PASSWORD": secrets.token_urlsafe(18),
++          "SOLACE_MIGRATOR_PASSWORD": secrets.token_urlsafe(18)}
++    container = start_postgres(env=pw, tls_mode="optional")
++    try:
++        assert _hba_rules(container.get_wrapped_container()) == OPTIONAL_HBA
++        server = {"host": container.get_container_host_ip(), "port": int(container.get_exposed_port(5432))}
++        for password, accepted in ((pw["SOLACE_APP_PASSWORD"], True), ("wrong", False)):
++            try:
++                conn = await asyncpg.connect(_dsn({**server, "SOLACE_APP_PASSWORD": password}), ssl=False)
++            except asyncpg.exceptions.InvalidPasswordError:
++                assert not accepted
++                continue
++            try:
++                assert accepted and await conn.fetchval("SHOW ssl") == "off"
++            finally:
++                await conn.close()
+     finally:
+         container.stop()
+ 
+diff --git a/tests/scripts/test_mvp_039_gen_e2e_env.py b/tests/scripts/test_mvp_039_gen_e2e_env.py
+index 552dc05..d0301b2 100644
+--- a/tests/scripts/test_mvp_039_gen_e2e_env.py
++++ b/tests/scripts/test_mvp_039_gen_e2e_env.py
+@@ -281,3 +281,20 @@ def test_mvp_039_a_strict_rotation_replaces_the_secret_files(tmp_path):
+     first = path.read_text(encoding="utf-8")
+     assert _gen(tmp_path, "--certs-cmd", certs, "--rotate", **strict).returncode == 0
+     assert path.read_text(encoding="utf-8") != first
++
++
++def test_mvp_037_a_strict_run_has_a_backup_target_of_its_own(tmp_path):
++    # never the registry's example, which is a path of a real host; docker-compose.backup.yml mounts only an existing one
++    registry = REGISTRY + ("- {name: BACKUP_TARGET_DIR, source: BACKUP_TARGET_DIR, services: [compose], secret: false, required_in_strict: true, "
++                           "dev_default: '', example: /mnt/solace-backup/postgres, notes: '', retired: false}\n")
++    certs = _fake_certs_cmd(tmp_path)
++    strict = {"registry": registry, "profile": "strict", "environment": "production"}
++    assert _gen(tmp_path, "--certs-cmd", certs, **strict).returncode == 0
++    target = tmp_path / "run" / "backup-target"
++    assert Path(_env(tmp_path)["BACKUP_TARGET_DIR"].strip('"')) == target and target.is_dir()
++    (target / "wal").mkdir()     # a rotated run has another key and another database: it must not find these
++    assert _gen(tmp_path, "--certs-cmd", certs, "--rotate", **strict).returncode == 0
++    assert target.is_dir() and not list(target.iterdir())
++    (tmp_path / "dev").mkdir()
++    assert _gen(tmp_path / "dev", "--certs-cmd", certs, registry=registry).returncode == 0
++    assert "BACKUP_TARGET_DIR" not in _env(tmp_path / "dev")     # dev runs without the backup fragment

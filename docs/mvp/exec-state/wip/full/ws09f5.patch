@@ -84340,10 +84340,10 @@ index 0000000..70b569d
 +    assert (row["outcome"], row["details"]["status_code"]) == (AuditOutcome.FAILURE, 500)
 diff --git a/tests/solace_security/test_ws09_f5_alert_ref.py b/tests/solace_security/test_ws09_f5_alert_ref.py
 new file mode 100644
-index 0000000..2014a51
+index 0000000..df471b1
 --- /dev/null
 +++ b/tests/solace_security/test_ws09_f5_alert_ref.py
-@@ -0,0 +1,232 @@
+@@ -0,0 +1,402 @@
 +"""WS-09.F5: the short reference of a crisis alert stays readable in a log line, and nothing else does with it."""
 +from __future__ import annotations
 +
@@ -84506,11 +84506,13 @@ index 0000000..2014a51
 +
 +
 +# ------------------------------------------------------- the key only ever holds the start of a random id
-+# The exemption is safe only while no code puts anything else under the key. A new place that logs it has to use
-+# one of these forms, or it fails here.
-+_REF_OF_EPISODE = re.compile(r"\w+(?:\[key\])?\.ref")
-+_START_OF_ALERT_ID = "str(alert_id)[:8]"
-+_PASSED_ON = "alert_ref"
++# The exemption is safe only while no code puts anything else under the key. A new place that logs it has to use one of
++# three forms, or it fails here: ``<episode>.ref``, ``str(alert_id)[:8]`` of a UUID parameter, or a parameter
++# ``alert_ref`` of a private function that is given one of these at every call. A name counts by what it is bound to.
++# Two things stay unseen: a key built at run time (``**fields``), and a container that does not hold what its
++# declaration in the function says.
++_KEY = "alert_ref"
++_FUNCTION = ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda
 +
 +
 +def _product_modules() -> Iterator[tuple[Path, ast.Module]]:
@@ -84519,53 +84521,221 @@ index 0000000..2014a51
 +            if "tests" in path.relative_to(_REPO).parts:
 +                continue
 +            text = path.read_text(encoding="utf-8")
-+            if "alert_ref" in text or path.name == "episodes.py":
++            if _KEY in text or path.name == "episodes.py":
 +                yield path, ast.parse(text)
 +
 +
-+def _annotation(function: ast.AST, name: str) -> str | None:
-+    assert isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef)
-+    args = [*function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs]
-+    return next((ast.unparse(a.annotation) for a in args if a.arg == name and a.annotation), None)
++class _Places:
++    """The places of one module that put something under the key."""
 +
++    def __init__(self, module: ast.Module) -> None:
++        self.nodes = list(ast.walk(module))
++        self.parent = {child: node for node in self.nodes for child in ast.iter_child_nodes(node)}
++        self.imported = {alias.name for n in self.nodes if isinstance(n, ast.ImportFrom)
++                         and (n.module or "").split(".")[-1] == "episodes" for alias in n.names if not alias.asname}  # fmt: skip
++        self.with_episode = {n.name for n in self.nodes if isinstance(n, ast.ClassDef) for field in n.body
++                             if isinstance(field, ast.AnnAssign) and ast.unparse(field) == "episode: CrisisEpisode"}  # fmt: skip
 +
-+def _handed_over(module: ast.Module, function: ast.FunctionDef | ast.AsyncFunctionDef) -> Iterator[str]:
-+    """What the calls in ``module`` pass as the parameter ``alert_ref`` of ``function``."""
-+    names = [a.arg for a in function.args.args if a.arg not in ("self", "cls")]
-+    for call in ast.walk(module):
-+        if isinstance(call, ast.Call) and getattr(call.func, "attr", getattr(call.func, "id", None)) == function.name:
-+            yield ast.unparse(call.args[names.index("alert_ref")])
++    def wrong(self) -> tuple[int, list[str]]:
++        """How often something is put under the key, and each time where that is not proven to be a reference."""
++        values, wrong = [], []
++        for node in self.nodes:
++            if isinstance(node, ast.keyword) and node.arg == _KEY:
++                values.append(node.value)
++            elif isinstance(node, ast.Dict):
++                values += [v for k, v in zip(node.keys, node.values, strict=True)
++                           if isinstance(k, ast.Constant) and k.value == _KEY]  # fmt: skip
++            elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store) and repr(_KEY) in ast.unparse(node):
++                wrong.append(f"{node.lineno} assigned by key")
++            elif isinstance(node, ast.Call) and any(isinstance(a, ast.Constant) and a.value == _KEY for a in node.args):
++                wrong.append(f"{node.lineno} key as an argument")
++        return len(values), wrong + [f"{v.lineno} {ast.unparse(v)}" for v in values if not self._is_ref(v)]
++
++    def _bindings(self, name: ast.Name) -> tuple[ast.AST | None, list[ast.AST]]:
++        """The innermost function around ``name`` that binds it, and every node there that does."""
++        scope = self.parent.get(name)
++        while scope is not None:
++            if isinstance(scope, _FUNCTION):
++                found = [n for n in ast.walk(scope) if name.id == (
++                    n.arg if isinstance(n, ast.arg) else n.id if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
++                    else (n.asname or n.name) if isinstance(n, ast.alias)
++                    else getattr(n, "name", None) or getattr(n, "rest", None))]  # fmt: skip
++                if found:
++                    return scope, found
++            scope = self.parent.get(scope)
++        return None, []
++
++    def _parameter(self, name: ast.Name) -> tuple[ast.AST | None, str | None]:
++        """The function and the annotation when ``name`` is one of its parameters and never bound again."""
++        scope, found = self._bindings(name)
++        if len(found) == 1 and isinstance(found[0], ast.arg) and isinstance(scope, ast.FunctionDef | ast.AsyncFunctionDef):
++            if found[0] in (*scope.args.posonlyargs, *scope.args.args, *scope.args.kwonlyargs):
++                return scope, ast.unparse(found[0].annotation) if found[0].annotation else None
++        return None, None
++
++    def _is_ref(self, value: ast.AST) -> bool:
++        if isinstance(value, ast.Attribute) and value.attr == "ref":
++            return self._is_episode(value.value)
++        if isinstance(value, ast.Name):
++            function, _ = self._parameter(value)
++            return value.id == _KEY and function is not None and self._always_given_a_ref(function)
++        if ast.unparse(value) != "str(alert_id)[:8]":
++            return False
++        (alert_id,) = (n for n in ast.walk(value) if isinstance(n, ast.Name) and n.id == "alert_id")
++        return self._parameter(alert_id)[1] == "UUID"
++
++    def _always_given_a_ref(self, function: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
++        names = [a.arg for a in function.args.args if a.arg not in ("self", "cls")]
++        used = [n for n in self.nodes if function.name in (getattr(n, "attr", None), getattr(n, "id", None))]
++        if not function.name.startswith("_") or function.args.defaults or _KEY not in names or not used:
++            return False
++        for node in used:
++            call = self.parent[node]
++            if not isinstance(call, ast.Call) or call.func is not node:  # handed on as a function: its calls are unseen
++                return False
++            given = dict(zip(names, call.args, strict=False)) | {k.arg: k.value for k in call.keywords}
++            if any(isinstance(a, ast.Starred) for a in call.args) or _KEY not in given or not self._is_ref(given[_KEY]):
++                return False
++        return True
++
++    def _is_episode(self, value: ast.AST) -> bool:
++        if isinstance(value, ast.Name):
++            _, found = self._bindings(value)
++            return bool(found) and all(self._binds_an_episode(n) for n in found)
++        if isinstance(value, ast.Subscript):
++            return self._holds_episodes(value.value, r"dict\[(?:\w+|tuple\[[\w, ]+\]), CrisisEpisode\]")
++        return (isinstance(value, ast.Attribute) and value.attr == "episode" and isinstance(value.value, ast.Name)
++                and "CrisisEpisode" in self.imported and self._parameter(value.value)[1] in self.with_episode)
++
++    def _holds_episodes(self, container: ast.AST, annotation: str) -> bool:
++        if not isinstance(container, ast.Name) or "CrisisEpisode" not in self.imported:
++            return False
++        declared = [ast.unparse(self.parent[n].annotation) for n in self._bindings(container)[1]
++                    if isinstance(self.parent[n], ast.AnnAssign)]  # fmt: skip
++        return len(declared) == 1 and re.fullmatch(annotation, declared[0]) is not None
++
++    def _binds_an_episode(self, node: ast.AST) -> bool:
++        parent = self.parent[node]
++        if isinstance(node, ast.arg):
++            return (node.annotation is not None and ast.unparse(node.annotation) == "CrisisEpisode"
++                    and "CrisisEpisode" in self.imported)
++        if isinstance(parent, ast.comprehension) and parent.target is node:
++            return self._holds_episodes(parent.iter, r"list\[CrisisEpisode\]")
++        statement = self.parent.get(parent)
++        if not (isinstance(parent, ast.Tuple) and isinstance(statement, ast.Assign) and parent in statement.targets):
++            return False
++        at, value = parent.elts.index(node), statement.value
++        if isinstance(value, ast.Tuple) and len(value.elts) == len(parent.elts):
++            return isinstance(value.elts[at], ast.Attribute) and self._is_episode(value.elts[at])
++        return (isinstance(value, ast.Call) and ast.unparse(value.func) == "decide_episode" and at == 1
++                and "decide_episode" in self.imported)
 +
 +
 +def test_ws09_f5_every_place_that_logs_an_alert_reference_takes_it_from_the_alert_id():
-+    logged, wrong = 0, []
-+    for path, module in _product_modules():
-+        functions = [n for n in ast.walk(module) if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)]
-+        for node in ast.walk(module):
-+            if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store) and "'alert_ref'" in ast.unparse(node):
-+                wrong.append(f"{path.name}:{node.lineno} assigned by key")
-+        for function in functions:
-+            values = [k.value for call in ast.walk(function) if isinstance(call, ast.Call)
-+                      for k in call.keywords if k.arg == "alert_ref"]  # fmt: skip
-+            values += [v for d in ast.walk(function) if isinstance(d, ast.Dict)
-+                       for k, v in zip(d.keys, d.values, strict=True)
-+                       if isinstance(k, ast.Constant) and k.value == "alert_ref"]  # fmt: skip
-+            for value in values:
-+                logged += 1
-+                text = ast.unparse(value)
-+                ok = bool(_REF_OF_EPISODE.fullmatch(text))
-+                ok |= text == _START_OF_ALERT_ID and _annotation(function, "alert_id") == "UUID"
-+                if text == _PASSED_ON:
-+                    given = list(_handed_over(module, function))
-+                    ok = bool(given) and all(g == _PASSED_ON or _REF_OF_EPISODE.fullmatch(g) for g in given)
-+                if not ok:
-+                    wrong.append(f"{path.name}:{value.lineno} {text}")
-+            if _annotation(function, "alert_ref"):
-+                given = list(_handed_over(module, function))
-+                wrong += [f"{path.name} {function.name}({g})" for g in given
-+                          if g != _PASSED_ON and not _REF_OF_EPISODE.fullmatch(g)]  # fmt: skip
-+    assert wrong == []
-+    assert logged >= 9
++    found = [(path.name, *_Places(module).wrong()) for path, module in _product_modules()]
++    assert [f"{name}:{place}" for name, _, wrong in found for place in wrong] == []
++    assert sum(logged for _, logged, _ in found) >= 9
++
++
++_SAFE_PLACES = """
++from .episodes import CrisisEpisode, decide_episode
++
++class _Mail:
++    episode: CrisisEpisode
++    result: Result
++
++class Pager:
++    async def handle(self, signal, result):
++        action, episode = decide_episode(signal)
++        logger.info("handled", alert_ref=episode.ref)
++
++    async def sweep(self, results):
++        waiting: dict[tuple[UUID, int], CrisisEpisode] = {}
++        for key in results:
++            self._retry(waiting[key].ref)
++
++    async def repage(self, results):
++        due: list[CrisisEpisode] = []
++        due = await self._episodes.due_for_repage()
++        await gather(*(self._retry(e.ref) for e in due))
++
++    async def _retry(self, alert_ref: str):
++        self._log_error(alert_ref, 1)
++
++    @staticmethod
++    def _log_error(alert_ref: str, error):
++        logger.error("failed", alert_ref=alert_ref)
++
++    async def deliver(self, episode: CrisisEpisode, result):
++        logger.error("undelivered", alert_ref=episode.ref)
++
++    async def send(self, mail: _Mail):
++        episode, is_page = mail.episode, True
++        logger.info("attempt", alert_ref=episode.ref)
++
++def content(episode: CrisisEpisode, result):
++    return {"alert_ref": episode.ref}
++
++def acknowledged(alert_id: UUID, result):
++    logger.info("acknowledged", alert_ref=str(alert_id)[:8])
++"""
++
++
++def test_ws09_f5_the_check_of_the_places_accepts_the_safe_forms():
++    assert _Places(ast.parse(_SAFE_PLACES)).wrong() == (6, [])
++
++
++@pytest.mark.parametrize(
++    ("safe", "unsafe"),
++    [
++        # the reference of something that is no episode
++        ('"undelivered", alert_ref=episode.ref', '"undelivered", alert_ref=result.ref'),
++        ('{"alert_ref": episode.ref}', '{"alert_ref": result.ref}'),
++        ('"attempt", alert_ref=episode.ref', '"attempt", alert_ref=mail.ref'),
++        ("self._retry(waiting[key].ref)", "self._retry(results[key].ref)"),
++        ("self._retry(waiting[key].ref)", "self._retry(key.ref)"),
++        # the name of an episode, bound to something else
++        ("self, episode: CrisisEpisode, result", "self, episode: Request, result"),
++        ("self, episode: CrisisEpisode, result", "self, episode, result"),
++        ('logger.error("undelivered"', 'episode = result\n        logger.error("undelivered"'),
++        ('logger.error("undelivered"', 'if (episode := result):\n            logger.error("undelivered"'),
++        ('logger.error("undelivered"', 'for episode in result:\n            logger.error("undelivered"'),
++        ('logger.error("undelivered"', 'with result as episode:\n            logger.error("undelivered"'),
++        ('logger.error("undelivered"',
++         'try:\n            pass\n        except E as episode:\n            logger.error("undelivered"'),
++        ('logger.error("undelivered", alert_ref=episode.ref)', '(lambda episode: log(alert_ref=episode.ref))(result)'),
++        ("action, episode = decide_episode", "episode, action = decide_episode"),
++        ("decide_episode(signal)", "result.decide_episode(signal)"),
++        ("= mail.episode, True", "= mail.result, True"),
++        ("= mail.episode, True", "= True, mail.episode"),
++        ("mail: _Mail", "mail: Other"),
++        ("episode: CrisisEpisode\n    result", "episode: Request\n    result"),
++        ("for e in due", "for e in results"),
++        ("due: list[CrisisEpisode]", "due: list[Result]"),
++        ("int], CrisisEpisode]", "int], Result]"),
++        ("dict[tuple[UUID, int], CrisisEpisode]", "dict[CrisisEpisode, Result]"),
++        ("from .episodes import", "from .provider import"),
++        # what is handed on
++        ('logger.error("failed"', 'alert_ref = error.ref\n        logger.error("failed"'),
++        ("self._log_error(alert_ref, 1)", "alert_ref = other\n        self._log_error(alert_ref, 1)"),
++        ("self._log_error(alert_ref, 1)", "self._log_error(error=1, alert_ref=other.ref)"),
++        ("self._log_error(alert_ref, 1)", "self._log_error(*other)"),
++        ("self._log_error(alert_ref, 1)", "self._log_error(alert_ref, 1)\n        map(self._log_error, other)"),
++        ("_retry(self, alert_ref: str)", "_retry(self, alert_ref=other)"),
++        ("_log_error", "log_error"),  # another module can call it
++        # the id
++        ("alert_id: UUID", "alert_id: str"),
++        ('logger.info("acknowledged"', 'alert_id = result\n    logger.info("acknowledged"'),
++        ("str(alert_id)[:8]", "str(result)[:8]"),
++        # outside a function, and by key
++        ("class Pager:", "logger.info(alert_ref=episode.ref)\n\nclass Pager:"),
++        ('return {"alert_ref"', 'fields["alert_ref"] = result\n    return {"alert_ref"'),
++        ('return {"alert_ref"', 'fields.setdefault("alert_ref", result)\n    return {"alert_ref"'),
++    ],
++)  # fmt: skip
++def test_ws09_f5_the_check_of_the_places_refuses_everything_else(safe, unsafe):
++    assert safe in _SAFE_PLACES
++    assert _Places(ast.parse(_SAFE_PLACES.replace(safe, unsafe))).wrong()[1] != []
 +
 +
 +def test_ws09_f5_the_reference_of_an_episode_is_the_start_of_a_random_uuid():

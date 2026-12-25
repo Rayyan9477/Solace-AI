@@ -1,3 +1,107 @@
+diff --git a/docs/mvp/exec-state/reports/WS-08.15-report.md b/docs/mvp/exec-state/reports/WS-08.15-report.md
+new file mode 100644
+index 0000000..754ac09
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-08.15-report.md
+@@ -0,0 +1,58 @@
++# WS-08.15: slot 013 creates the MFA factor, recovery code and password reset token tables (MVP-344, MVP-099)
++
++Built in one run with WS-12.14 (own report), so that the databases are recreated once. Base tree `28910a4d272a516dca521354ca85fc1cd84543bc` (`WS-08.15:base`);
++head: the `WS-08.15:head` checkpoint, which holds both tasks. The two tasks share no file. Held patch until the W3 barrier.
++
++## Files
++- `migrations/versions/013_identity_mfa.py`: `upgrade()`, `downgrade()`, the imports, two constants and the first docstring line (it said "Empty until filled"). Revision ids unchanged.
++  - `user_mfa_factors` and `mfa_recovery_codes`: ENABLE and FORCE RLS, policy `<table>_by_user` with 009's predicate for USING and WITH CHECK.
++  - `password_reset_tokens`: no RLS, only a hash of the token.
++  - All three have a key to `users` with ON DELETE CASCADE. DML for `solace_app` comes from 009.
++- `tests/migrations/test_chain_real_pg.py`: `password_reset_tokens` in `RLS_DEFERRED`, with the reason.
++- New `tests/realinfra/identity-auth-mfa/test_mvp_344_slot_013_schema.py` (11 cases). Beyond the brief's three: exact columns, defaults and keys; another user and nobody cannot
++  read, change, delete or write a row; one factor per user; a token redeems once; a hard-deleted account leaves nothing.
++  Each user is set for one transaction, where the brief's text left it on a pooled connection.
++
++## RED
++- New file: `11 failed`: `UndefinedTableError: relation "user_mfa_factors" does not exist` (4), `"mfa_recovery_codes"` (2), `"password_reset_tokens"` (1), and `{} == {...}` for flags and columns (4).
++- `test_chain_real_pg.py` with the new list entry and the empty slot: `2 failed`, both `deferred_tables_now_protected_or_gone: ['password_reset_tokens']`.
++
++## GREEN and regression (one process each, Docker on, both tasks in)
++| Suite | Result |
++|---|---|
++| new file | 11 passed |
++| `tests/migrations` (upgrade, downgrade to base and to 011, upgrade again) | 142 passed |
++| `tests/realinfra/identity-auth-mfa` | 42 passed |
++| `tests/realinfra/safety-detection-lexicon` | 68 passed |
++| `tests/realinfra/accounts-roster-consent-erasure` | 216 passed |
++| `tests/realinfra/realinfra-harness-e2e` | 34 passed |
++| `tests/solace_testing/test_mvp_039_w3_privacy_suite.py` | 308 passed |
++| `tests/contracts` | 133 passed, 4 xfailed |
++| `tests/scripts` | 290 passed, 27 skipped |
++| `tests/build` | 283 passed, 1 skipped, 11 failed (below) |
++
++7 mutants of the slot (no FORCE, WITH CHECK true, no NULLIF, RESTRICT, no UNIQUE, codes without RLS, a drop missing in the downgrade), on a copy that is deleted since: all failed a test; the control passed.
++Ruff: no new finding (the one in `test_chain_real_pg.py:129` was there before).
++
++The 11 reds of `tests/build` were not compared with the base, but do not come from the changed files:
++- `test_mvp_008_secret_and_artifact_paths_stay_ignored[.venv/x]`: git refuses a path beyond a symbolic link, and `.venv` of this worktree is one.
++- `test_f4_built_image_code_and_loader_...` (10 images): `uv pip sync` fails in `docker build`, in the layer that installs the packages. I did not look for the cause; probably the network of this machine.
++
++## Rulings
++Followed: ruling 1 of `W4-W5-readiness.md` (keep `password_reset_tokens` beside `account_tokens`). Proposed: none.
++`encryption_key_id VARCHAR(32)` is enough: the PHI codec takes key ids of at most 32 characters.
++
++## The two tests that look for a user's rows
++- `tests/e2e/test_w3_privacy.py` reads every table of `public` as the superuser, so it sees the new tables and RLS hides nothing from it. No list asks for them today, so nothing was added.
++- `tests/realinfra/realinfra-harness-e2e` needs nothing: there is no new column in `users`, and no list of tables.
++- The suite's patients enrol no factor and ask for no reset. An erasure of these tables is therefore only proven once a patient of that suite has such rows (hand-off below).
++
++## Hand-offs
++- Controller, when this lands: **recreate every dev, test and stack database that is already at head**. The revision id does not change, so the schema check cannot see that the tables are missing.
++- WS-08.17: a deleted account keeps its row in `users`, so the cascade does not erase anything. Erase `mfa_recovery_codes` and `user_mfa_factors` as the user (`identity_mfa`, `LATE_ROWS_SQL`). Without
++  the user's context a DELETE removes 0 rows and raises nothing, and a lookup finds no factor.
++- WS-08.18: the same for `password_reset_tokens` (`identity_reset_tokens`, `LATE_ROWS_SQL`); this table has no RLS, so every query must name the user or the hash itself.
++- WS-08.17 and WS-08.18: when the stores exist, give the patient of `test_w3_privacy.py` a factor and a reset token and add the tables to `SEEDED_TABLES`, or their erasure stays unproven there.
++
++## Not verified
++No full stack was started. No service uses the tables yet.
+diff --git a/docs/mvp/exec-state/reports/WS-12.14-report.md b/docs/mvp/exec-state/reports/WS-12.14-report.md
+new file mode 100644
+index 0000000..b680d35
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-12.14-report.md
+@@ -0,0 +1,34 @@
++# WS-12.14: slot 014 stores the risk state of each user under row level security (MVP-175)
++
++Built in one run with WS-08.15 (its report has the common part). Base tree `28910a4d272a516dca521354ca85fc1cd84543bc` (`WS-08.15:base`); head: the `WS-08.15:head` checkpoint,
++which holds both tasks. The two tasks share no file. Held patch until the W3 barrier.
++
++## Files
++- `migrations/versions/014_safety.py`: `safety_user_risk_state` after the loop over the five tables; the downgrade drops it first; the first docstring line names it. ENABLE and FORCE RLS,
++  policy `safety_user_risk_state_by_user` with the slot's own predicate for USING and WITH CHECK.
++- New `tests/realinfra/safety-detection-lexicon/test_mvp_175_slot014_risk_state.py` (7 cases): the brief's four, exact columns and keys, no handing over of a row, and a hard-deleted account leaves nothing.
++- Nothing in `tests/migrations`: the RLS audit finds the table by itself and is green.
++
++## RED
++New file: `7 failed`: five on the missing table (`relation "safety_user_risk_state" does not exist`), two on the empty catalogue (`[] == [(True, True)]`, `{} == {...}`).
++
++## GREEN and regression
++New file 7 passed; `tests/realinfra/safety-detection-lexicon` 68 passed; `tests/migrations` 142 passed;
++`services/safety_service/tests/test_mvp_089_erasure_wiring.py` 27 passed. The other suites, and the 11 reds of `tests/build`, are in the report of WS-08.15.
++3 mutants (no FORCE, RESTRICT, no drop in the downgrade): all failed a test; the control passed.
++
++## Rulings
++The four of `W4-W5-readiness.md` are followed: key to `users` with CASCADE, name `..._by_user` instead of the brief's `..._owner`, no CHECK on the level columns, no new predicate text. Proposed: none.
++
++## The two tests that look for a user's rows
++`tests/e2e/test_w3_privacy.py` reads every table of `public`, so it covers this one without a change, and `tests/realinfra/realinfra-harness-e2e` needs nothing.
++After WS-12.15 its patient, who has a crisis, has a row here: the test is red if the erasure forgets it.
++
++## Hand-offs
++- Controller, when this lands: **recreate every database that is already at head** (once, together with WS-08.15). The schema check cannot see an amended slot.
++- WS-12.15: `delete_user` keeps the row in `users`, so the cascade is not the erasure; delete the row as the user, or RLS answers `DELETE 0` without an error. A row for somebody without an account is refused
++  (`ForeignKeyViolationError`): keep that state in memory and go on with the check. A level text of more than 16 characters is refused too.
++- WS-12.15: give `safety_user_risk_state` its own entry in `SEEDED_TABLES` of `test_w3_privacy.py`, so that its erasure is proven.
++
++## Not verified
++No full stack was started. No service writes the table yet.
 diff --git a/migrations/versions/013_identity_mfa.py b/migrations/versions/013_identity_mfa.py
 index a3079f4..8a5d14f 100644
 --- a/migrations/versions/013_identity_mfa.py

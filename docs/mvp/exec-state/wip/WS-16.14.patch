@@ -1,0 +1,1449 @@
+diff --git a/docs/mvp/exec-state/reports/WS-16.12-report.md b/docs/mvp/exec-state/reports/WS-16.12-report.md
+new file mode 100644
+index 0000000..8e64ff9
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-16.12-report.md
+@@ -0,0 +1,35 @@
++# WS-16.12 report: diagnosis satisfies the orchestrator's contracts, /status needs a permission
++
++Built in one run with WS-16.14 (own report). Base tree `44043978c460a491f0aa279487c6a2b1ad28af85`; the head tree covers both.
++
++## Built
++- `GET /api/v1/diagnosis/status` uses `require_service_permission("service:read:diagnosis")`. Orchestrator and therapy have it.
++- The provider check of `tests/contracts/orchestrator__diagnosis`. It runs all five files. It seeds sessions only for the
++  contracts that expect an answer, and gives session `...0003` to the other user, as the readiness section says.
++  No contract mismatch was found, so `schemas.py` is unchanged and no contract file was edited.
++- The `orchestrator-diagnosis` entry is out of `tests/contracts/expected_failures.yaml`.
++
++## Files
++- `services/diagnosis_service/src/api.py`, `tests/contracts/expected_failures.yaml`
++- New: `services/diagnosis_service/tests/test_mvp_314_status_permission.py`,
++  `services/diagnosis_service/tests/test_mvp_022_contract_orchestrator_diagnosis.py`
++- `services/diagnosis_service/tests/test_api_integration.py`: the service override has `service:read:diagnosis` (setup only)
++
++## RED
++- `test_mvp_314_status_permission.py`: `3 failed, 2 passed`: the unguarded route is listed, and personality and analytics get 200.
++- `test_contract_coverage.py` without the manifest entry: `1 failed, 105 passed, 3 xfailed`, the case `[orchestrator-diagnosis]`.
++- The provider check itself passed on its first run: WS-16.3 to 16.8 had built what the contracts ask. A mutation shows
++  that it can fail (below).
++
++## GREEN and regression
++Both new files, `test_api_integration.py` and `test_contract_coverage.py`: `138 passed, 3 xfailed`. Suites: see the
++WS-16.14 report.
++
++Mutations in a copy: another permission on `/status`, and another code for a foreign session. Both are caught (numbers in the
++WS-16.14 report).
++
++## Rulings, hand-offs
++- None proposed. Handoffs.md lines 866, 1261 and 1267 are done.
++
++## Not verified
++- No real service token over HTTP and no full stack. The permissions in the test come from the real matrix.
+diff --git a/docs/mvp/exec-state/reports/WS-16.14-report.md b/docs/mvp/exec-state/reports/WS-16.14-report.md
+new file mode 100644
+index 0000000..e13d7f6
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-16.14-report.md
+@@ -0,0 +1,81 @@
++# WS-16.14 report: subject scope, audit rows and PHI-free logs of diagnosis
++
++Built in one run with WS-16.12 (own report). Base tree `44043978c460a491f0aa279487c6a2b1ad28af85`; the head tree covers both.
++
++## Built
++**Scope (D-21), `api.py`**
++- The six routes with a user in the body await `authorize_subject` before any domain call: 403 `SUBJECT_FORBIDDEN`.
++- `/session/{id}/state` and `/challenge/{id}` look the owner up, then authorize against the owner, and only then answer.
++  `/challenge` passes the owner id on, so an assigned clinician can use it.
++- After the check the RLS user is the patient. A user's own request makes no lookup. A lookup that fails gives 500.
++- `DELETE /user/{id}`: only the user. Assigned clinicians and admins get 403 `SUBJECT_FORBIDDEN`.
++
++**Audit.** `_audit_phi(event_type, resource_type)` is a dependency on all nine PHI routes, the same as in therapy (WS-15.15).
++A test fails when a new route is in neither list.
++- One row per request: SUCCESS, DENIED (401, 403, 404) or FAILURE. The reply goes out first; an error reply waits 1 s at most.
++- `resource_id` is the session. The subject is the person whose data is asked for, also in a refused row. It is empty when the
++  body names the caller but the session is foreign or unknown.
++
++**Logs**
++- The four request lines and `session_start_requested` keep ids only: no phase, symptom count, limit or session type.
++- `diagnosis_update_unknown_session` and `diagnosis_crisis_kept_until_session_is_read`: a count in place of the flags.
++- `user_data_deleted`: `store_count`. `hypothesis_challenged`, `evidence_evaluated`: `hypothesis_id` in place of the name.
++- `handler_error`: `error_type` in place of `str(e)`.
++- Already clean after W2, unchanged: `symptom_extractor.py`, `differential.py`, `session_started`, `session_ended`, `assessment_timeout`.
++
++## Files
++- `services/diagnosis_service/src/`: `api.py`, `events.py`, `domain/{service,advocate,evidence}.py` (`service.py`: three log lines)
++- New: `services/diagnosis_service/tests/test_mvp_091_subject_scope_audit_logs.py` (129 cases)
++- `tests/test_api_integration.py`: setup only. The caller is a plain user and every body has their id.
++- `tests/test_mvp_258_session_ownership_and_cas.py`: **one test replaced**. It asserted that a clinician and an admin read any
++  state, which this task ends. It now asserts that both get 403 on state and challenge. The readiness section had missed it.
++
++## RED
++New file, `test_mvp_258...` and `test_api_integration.py` on the code after WS-16.12: `118 failed, 147 passed`. Examples:
++```
++assert 200 == 403                                  (unassigned clinician, admin, every route)
++assert (204 == 403)                                (an admin deletes a patient)
++assert [] == [(<AuditEvent...: 403}, ...})]        (no route wrote a row)
++AssertionError: assessment_requested               (phase next to user_id)
++KeyError: 'flag_count' / KeyError: 'error_type'
++```
++
++## GREEN and regression
++- These three files with the two of WS-16.12: `271 passed`.
++- Diagnosis suite `3551 passed`; `tests/contracts` `134 passed, 3 xfailed`; `test_service_conformance.py` `21 passed`;
++  `tests/integration` `431 passed`; `tests/alignment`, the W3 privacy unit suite and the import check `380 passed`.
++- `test_mvp_091_audit_wiring.py` and the new file in one process: `173 passed, 1 skipped`. Before a fix of the fixture, two log
++  cases failed there, because an earlier test had switched debug lines off.
++- Two reds are not from this task: `test_the_therapy_gaps_name_the_task_that_closes_them` and
++  `test_no_reply_passes_a_users_locale_yet`. The WS-15.23 and WS-15.15 reports explain them.
++- Ten mutations, one at a time in a copy, each caught (failing cases): no `await` in history 8, no `await` for a session 14, no
++  `bounded` 2, deletion by assignment 1, challenge as the caller 3, a refused row names the caller 8, another permission on
++  `/status` 1, phase logged 2, another code for a foreign session 9, history as a write 6.
++
++## Proposed rulings
++1. A foreign session answers `USER_ID_MISMATCH` also on state and challenge, not `SUBJECT_FORBIDDEN` - an existing test and
++   IF-11 fix that code, and assess and end give the same one - cost if wrong: one line.
++2. A local audit dependency in place of the brief's `_audit_phi(...)` call after the check - a refusal needs a row too, and the
++   shared one cannot name the session - cost if wrong: about 40 lines to replace.
++3. `resource_type` is `diagnosis_session`, or `diagnosis_records` for history and deletion - cost if wrong: a query by type changes.
++4. The request lines lose `limit` and `session_type` too - the brief allows ids only, and the type is free text of the client -
++   cost if wrong: less to see when debugging.
++5. The rulings of the readiness section (only the user deletes, one DENIED row, the check before the screen, no therapists) are
++   built as written.
++
++## Hand-offs
++- **`tests/e2e/expected_failures.yaml`:** `test_isolation_matrix_denies_foreign_identifiers[unassigned_clinician]` is obsolete:
++  both requests that its cause names are now 403. No other entry depends on this task.
++- WS-09: with a `resource_id` in `audit_phi_access`, the copies in therapy and diagnosis can go.
++- WS-16.13 (merge): `user_data_deleted` has `store_count`; `get_session_state(session_id, user_id=None)` must keep `user_id` in its
++  answer, since the route authorizes against it.
++- No owner yet: log lines with a clinical value but no id, in files that this task does not declare. Nothing in `src` calls
++  `severity.py` (`severity_assessed`), `clinical_codes.py` (`code_lookup`, `code_crosswalk`) or `entities.py` (`phase_transition`).
++  `postgres_repository.py` is in use: `unknown_severity_level` logs the stored text of a severity that it does not know.
++- Handoffs.md lines 522 and 564 (diagnosis part), 1242 and 1252 (diagnosis part) are done.
++
++## Not verified
++- No row on a real Postgres, no real assignment lookup, no full stack: the checker and the insert were replaced.
++- `/extract-symptoms` and `/differential` do not check that the session in the body is the caller's (as before). The row then
++  holds the caller as subject and the session id that they sent.
++- `/challenge` now reads the session store twice, so with a stalled store its reply can take twice the store wait.
+diff --git a/services/diagnosis_service/src/api.py b/services/diagnosis_service/src/api.py
+index 6011e34..20fb6fe 100644
+--- a/services/diagnosis_service/src/api.py
++++ b/services/diagnosis_service/src/api.py
+@@ -3,6 +3,8 @@ Solace-AI Diagnosis Service API - Diagnosis and assessment endpoints.
+ Provides endpoints for AMIE-inspired 4-step reasoning diagnostic operations.
+ """
+ from __future__ import annotations
++from collections.abc import AsyncIterator, Callable
++from dataclasses import dataclass
+ from typing import Any
+ from uuid import UUID, uuid4
+ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+@@ -21,17 +23,22 @@ from .schemas import (
+     SymptomDTO, HypothesisDTO, DifferentialDTO,
+ )
+ 
++from solace_security import audit_runtime
++from solace_security.audit import AuditEventType
++from solace_security.audit_runtime import audit, bounded, route_uuid
+ # Authentication dependencies from shared security library
+ from solace_security.middleware import (
+     AuthenticatedUser,
+     AuthenticatedService,
++    authorize_subject,
+     get_current_user,
+     get_current_user_optional,
+-    get_current_service,
+     require_roles,
+     require_permissions,
++    require_service_permission,
+ )
+-from solace_security import Role, Permission
++from solace_security import Permission
++from solace_security.service_auth import ServicePermission
+ 
+ logger = structlog.get_logger(__name__)
+ router = APIRouter(tags=["diagnosis"])
+@@ -67,20 +74,117 @@ def _session_refused(error: DiagnosisSessionNotFound | DiagnosisSessionForbidden
+     return HTTPException(status_code=code, detail={**detail, "degraded": error.degraded} if error.degraded else detail)
+ 
+ 
++def _is_self(current_user: AuthenticatedUser, user_id: UUID) -> bool:
++    """Whether the caller is this user. A service acting for them is: it carries the user's id."""
++    return route_uuid(current_user.user_id) == str(user_id)
++
++
++@dataclass
++class PhiAccess:
++    """Whose data the running request asks for, and in which session. The route fills in what the path does not say."""
++
++    subject_user_id: str | None = None
++    session_id: str | None = None
++
++    def asks_for_session(self, session_id: UUID, user_id: UUID, current_user: AuthenticatedUser) -> None:
++        """The body names the session and its user. That the user is the caller is their own word, and the session can
++        still be another person's: the caller is named when the session has turned out to be theirs."""
++        self.session_id = str(session_id)
++        if not _is_self(current_user, user_id):
++            self.subject_user_id = str(user_id)
++
++
++def _audit_phi(event_type: AuditEventType, resource_type: str) -> Callable[..., AsyncIterator[PhiAccess]]:
++    """A dependency that writes one audit row for each request to a PHI route (MVP-091, IF-14).
++
++    It follows ``solace_security.audit_runtime.audit_phi_access``: the same actor, outcome and details, and a reply is
++    sent before the row is written (an error reply waits a second at most). That one cannot name the session, and the
++    row of a refused request for a foreign session is of no use without it. The therapy service has the same one.
++
++    Take it before the other dependencies of the route, or a refusal by one of them leaves no row. The row holds ids and
++    codes only. Its subject is the person whose data the request asks for, as far as the route knows; else it stays
++    empty. A refused or failed request for a session that may be another person's never names the caller: the row would
++    read as access to their own data.
++    """
++
++    async def dependency(
++        request: Request, response: Response, current_user: AuthenticatedUser = Depends(get_current_user),
++    ) -> AsyncIterator[PhiAccess]:
++        # A text in the path that is no id could say anything, and the trail holds ids only.
++        access = PhiAccess(*(route_uuid(request.path_params.get(name)) for name in ("user_id", "session_id")))
++        route = request.scope["route"]
++        status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
++        try:
++            yield access
++            status_code = response.status_code or route.status_code
++        except BaseException as e:  # a cancelled request too: the data may have been read
++            status_code = audit_runtime._status_of(e)
++            raise
++        finally:
++            details: dict[str, str | int | bool] = {
++                "method": request.method, "route": route.path, "status_code": status_code,
++            }
++            via_service = None
++            if current_user.is_service_token:  # a user token can carry this name in its own claims
++                via_service = current_user.via_service or current_user.metadata.get("via_service")
++            if via_service:
++                details["via_service"] = via_service
++                if access.subject_user_id != current_user.user_id:  # else the subject column names the user
++                    details["on_behalf_of"] = current_user.user_id
++            await bounded(audit(
++                event_type,
++                actor_id=via_service or current_user.user_id,
++                actor_type="service" if via_service else "user",
++                action=f"{request.method} {route.path}",
++                outcome=audit_runtime._outcome_of(status_code),
++                resource_type=resource_type,
++                resource_id=access.session_id,
++                subject_user_id=access.subject_user_id,
++                details=details,
++            ))
++
++    return dependency
++
++
++_READS_SESSION = Depends(_audit_phi(AuditEventType.PHI_READ, "diagnosis_session"))
++_WRITES_SESSION = Depends(_audit_phi(AuditEventType.PHI_WRITE, "diagnosis_session"))
++_READS_RECORDS = Depends(_audit_phi(AuditEventType.PHI_READ, "diagnosis_records"))
++_DELETES_RECORDS = Depends(_audit_phi(AuditEventType.PHI_DELETE, "diagnosis_records"))
++
++
++async def _owned_session(
++    session_id: UUID, access: PhiAccess, current_user: AuthenticatedUser, diagnosis_service: DiagnosisService,
++) -> dict[str, Any]:
++    """The state of the session, once the caller may reach its owner (D-21); then the owner is the RLS user.
++
++    The owner is known only after the lookup, so nothing of the state may leave the service before this returns. The
++    refusal is the one of any other foreign session (IF-11). A lookup of the assignment that fails raises, and lets
++    nobody in."""
++    try:
++        state = await diagnosis_service.get_session_state(session_id=session_id, user_id=None)
++    except DiagnosisSessionNotFound as e:
++        raise _session_refused(e) from e
++    access.subject_user_id = state["user_id"]
++    try:
++        await authorize_subject(current_user, state["user_id"])
++    except HTTPException as e:
++        raise _session_refused(DiagnosisSessionForbidden(session_id)) from e
++    return state
++
++
+ @router.post("/assess", response_model=AssessmentResponse, status_code=status.HTTP_200_OK)
+ async def perform_assessment(
+     request: AssessmentRequest,
+     http_request: Request,
++    access: PhiAccess = _WRITES_SESSION,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     diagnosis_service: DiagnosisService = Depends(get_diagnosis_service),
+ ) -> AssessmentResponse:
+     """Perform full 4-step Chain-of-Reasoning diagnostic assessment."""
+-    # Verify user can only access their own data (unless clinician/admin)
+-    if str(request.user_id) != current_user.user_id and Role.CLINICIAN not in current_user.roles and Role.ADMIN not in current_user.roles:
+-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot access other user's assessments")
++    access.asks_for_session(request.session_id, request.user_id, current_user)
++    await authorize_subject(current_user, request.user_id)
+     logger.info("assessment_requested", user_id=str(request.user_id),
+-                session_id=str(request.session_id), phase=request.current_phase.value,
+-                authenticated_user=str(current_user.user_id))
++                session_id=str(request.session_id), authenticated_user=str(current_user.user_id))
+     try:
+         result = await diagnosis_service.assess(
+             user_id=request.user_id,
+@@ -95,6 +199,7 @@ async def perform_assessment(
+         )
+     except (DiagnosisSessionNotFound, DiagnosisSessionForbidden) as e:
+         raise _session_refused(e) from e
++    access.subject_user_id = str(request.user_id)
+     return AssessmentResponse(
+         assessment_id=result.assessment_id,
+         user_id=request.user_id,
+@@ -118,13 +223,13 @@ async def perform_assessment(
+ async def extract_symptoms(
+     request: SymptomExtractionRequest,
+     http_request: Request,
++    access: PhiAccess = _WRITES_SESSION,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     diagnosis_service: DiagnosisService = Depends(get_diagnosis_service),
+ ) -> SymptomExtractionResponse:
+     """Extract symptoms from conversation without full assessment."""
+-    # Verify user can only access their own data (unless clinician/admin)
+-    if str(request.user_id) != current_user.user_id and Role.CLINICIAN not in current_user.roles and Role.ADMIN not in current_user.roles:
+-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot access other user's symptoms")
++    access.subject_user_id, access.session_id = str(request.user_id), str(request.session_id)
++    await authorize_subject(current_user, request.user_id)
+     logger.info("symptom_extraction_requested", user_id=str(request.user_id),
+                 session_id=str(request.session_id), authenticated_user=str(current_user.user_id))
+     result = await diagnosis_service.extract_symptoms(
+@@ -153,16 +258,15 @@ async def extract_symptoms(
+ @router.post("/differential", response_model=DifferentialResponse, status_code=status.HTTP_200_OK)
+ async def generate_differential(
+     request: DifferentialRequest,
++    access: PhiAccess = _WRITES_SESSION,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     diagnosis_service: DiagnosisService = Depends(get_diagnosis_service),
+ ) -> DifferentialResponse:
+     """Generate differential diagnosis from symptoms."""
+-    # Verify user can only access their own data (unless clinician/admin)
+-    if str(request.user_id) != current_user.user_id and Role.CLINICIAN not in current_user.roles and Role.ADMIN not in current_user.roles:
+-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot access other user's differential")
++    access.subject_user_id, access.session_id = str(request.user_id), str(request.session_id)
++    await authorize_subject(current_user, request.user_id)
+     logger.info("differential_requested", user_id=str(request.user_id),
+-                session_id=str(request.session_id), symptom_count=len(request.symptoms),
+-                authenticated_user=str(current_user.user_id))
++                session_id=str(request.session_id), authenticated_user=str(current_user.user_id))
+     result = await diagnosis_service.generate_differential(
+         user_id=request.user_id,
+         session_id=request.session_id,
+@@ -183,21 +287,22 @@ async def generate_differential(
+ @router.post("/session/start", response_model=SessionStartResponse, status_code=status.HTTP_201_CREATED)
+ async def start_session(
+     request: SessionStartRequest,
++    access: PhiAccess = _WRITES_SESSION,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     diagnosis_service: DiagnosisService = Depends(get_diagnosis_service),
+ ) -> SessionStartResponse:
+     """Start a new diagnosis session."""
+-    # Verify user can only start sessions for themselves (unless clinician/admin)
+-    if str(request.user_id) != current_user.user_id and Role.CLINICIAN not in current_user.roles and Role.ADMIN not in current_user.roles:
+-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot start sessions for other users")
++    access.subject_user_id = str(request.user_id)
++    await authorize_subject(current_user, request.user_id)
+     logger.info("session_start_requested", user_id=str(request.user_id),
+-                session_type=request.session_type, authenticated_user=str(current_user.user_id))
++                authenticated_user=str(current_user.user_id))
+     result = await diagnosis_service.start_session(
+         user_id=request.user_id,
+         session_type=request.session_type,
+         initial_context=request.initial_context,
+         previous_session_id=request.previous_session_id,
+     )
++    access.session_id = str(result.session_id)
+     return SessionStartResponse(
+         session_id=result.session_id,
+         user_id=request.user_id,
+@@ -211,13 +316,13 @@ async def start_session(
+ @router.post("/session/end", response_model=SessionEndResponse, status_code=status.HTTP_200_OK)
+ async def end_session(
+     request: SessionEndRequest,
++    access: PhiAccess = _WRITES_SESSION,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     diagnosis_service: DiagnosisService = Depends(get_diagnosis_service),
+ ) -> SessionEndResponse:
+     """End a diagnosis session and optionally generate summary."""
+-    # Verify user can only end their own sessions (unless clinician/admin)
+-    if str(request.user_id) != current_user.user_id and Role.CLINICIAN not in current_user.roles and Role.ADMIN not in current_user.roles:
+-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot end other user's sessions")
++    access.asks_for_session(request.session_id, request.user_id, current_user)
++    await authorize_subject(current_user, request.user_id)
+     logger.info("session_end_requested", user_id=str(request.user_id),
+                 session_id=str(request.session_id), authenticated_user=str(current_user.user_id))
+     try:
+@@ -228,6 +333,7 @@ async def end_session(
+         )
+     except (DiagnosisSessionNotFound, DiagnosisSessionForbidden) as e:
+         raise _session_refused(e) from e
++    access.subject_user_id = str(request.user_id)
+     return SessionEndResponse(
+         session_id=request.session_id,
+         user_id=request.user_id,
+@@ -242,14 +348,14 @@ async def end_session(
+ @router.post("/history", response_model=DiagnosisHistoryResponse, status_code=status.HTTP_200_OK)
+ async def get_diagnosis_history(
+     request: DiagnosisHistoryRequest,
++    access: PhiAccess = _READS_RECORDS,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     diagnosis_service: DiagnosisService = Depends(get_diagnosis_service),
+ ) -> DiagnosisHistoryResponse:
+     """Get diagnosis history for longitudinal tracking."""
+-    # Verify user can only access their own history (unless clinician/admin)
+-    if str(request.user_id) != current_user.user_id and Role.CLINICIAN not in current_user.roles and Role.ADMIN not in current_user.roles:
+-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot access other user's history")
+-    logger.info("history_requested", user_id=str(request.user_id), limit=request.limit,
++    access.subject_user_id = str(request.user_id)
++    await authorize_subject(current_user, request.user_id)
++    logger.info("history_requested", user_id=str(request.user_id),
+                 authenticated_user=str(current_user.user_id))
+     result = await diagnosis_service.get_history(
+         user_id=request.user_id,
+@@ -268,36 +374,33 @@ async def get_diagnosis_history(
+ @router.get("/session/{session_id}/state", response_model=dict[str, Any], status_code=status.HTTP_200_OK)
+ async def get_session_state(
+     session_id: UUID,
++    access: PhiAccess = _READS_SESSION,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     diagnosis_service: DiagnosisService = Depends(get_diagnosis_service),
+ ) -> dict[str, Any]:
+     """Get current state of a diagnosis session."""
+     logger.info("session_state_requested", session_id=str(session_id),
+                 authenticated_user=str(current_user.user_id))
+-    # Verify user owns this session (unless clinician/admin)
+-    reads_any = Role.CLINICIAN in current_user.roles or Role.ADMIN in current_user.roles
+-    try:
+-        return await diagnosis_service.get_session_state(
+-            session_id=session_id, user_id=None if reads_any else current_user.user_id)
+-    except (DiagnosisSessionNotFound, DiagnosisSessionForbidden) as e:
+-        raise _session_refused(e) from e
++    return await _owned_session(session_id, access, current_user, diagnosis_service)
+ 
+ 
+ @router.post("/challenge/{session_id}", response_model=dict[str, Any], status_code=status.HTTP_200_OK)
+ async def challenge_hypothesis(
+     session_id: UUID,
+     hypothesis_id: UUID,
++    access: PhiAccess = _WRITES_SESSION,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     diagnosis_service: DiagnosisService = Depends(get_diagnosis_service),
+ ) -> dict[str, Any]:
+     """Trigger Devil's Advocate challenge for a specific hypothesis."""
+     logger.info("challenge_requested", session_id=str(session_id), hypothesis_id=str(hypothesis_id),
+                 authenticated_user=str(current_user.user_id))
++    owner = (await _owned_session(session_id, access, current_user, diagnosis_service))["user_id"]
+     try:
+         result = await diagnosis_service.challenge_hypothesis(
+             session_id=session_id,
+             hypothesis_id=hypothesis_id,
+-            user_id=current_user.user_id,
++            user_id=owner,
+         )
+     except (DiagnosisSessionNotFound, DiagnosisSessionForbidden) as e:
+         raise _session_refused(e) from e
+@@ -315,12 +418,12 @@ async def challenge_hypothesis(
+ @router.get("/status", response_model=dict[str, Any], status_code=status.HTTP_200_OK)
+ async def get_service_status(
+     diagnosis_service: DiagnosisService = Depends(get_diagnosis_service),
+-    _service: AuthenticatedService = Depends(get_current_service),
++    _service: AuthenticatedService = Depends(require_service_permission(ServicePermission.READ_DIAGNOSIS.value)),
+ ) -> dict[str, Any]:
+     """Get diagnosis service status and statistics.
+ 
+     REV-09: gated behind service auth so operational internals are not exposed
+-    to unauthenticated callers.
++    to unauthenticated callers. The service needs ``service:read:diagnosis`` (MVP-314).
+     """
+     return await diagnosis_service.get_status()
+ 
+@@ -328,13 +431,17 @@ async def get_service_status(
+ @router.delete("/user/{user_id}", status_code=status.HTTP_204_NO_CONTENT, response_class=Response)
+ async def delete_user_data(
+     user_id: UUID,
++    access: PhiAccess = _DELETES_RECORDS,
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     diagnosis_service: DiagnosisService = Depends(get_diagnosis_service),
+ ) -> Response:
+-    """Delete all diagnosis data for a user (GDPR compliance)."""
+-    # Only allow self-deletion or admin deletion
+-    if str(user_id) != current_user.user_id and Role.ADMIN not in current_user.roles:
+-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot delete other user's data without admin role")
++    """Delete all diagnosis data for a user (GDPR compliance).
++
++    Only the user may (D-21). An assignment is for care, so ``authorize_subject`` must not decide here, and an admin
++    erases an account through the user service."""
++    if not _is_self(current_user, user_id):
++        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
++                            detail={"code": "SUBJECT_FORBIDDEN", "message": "Not permitted for this user"})
+     logger.info("user_data_deletion_requested", user_id=str(user_id),
+                 authenticated_user=str(current_user.user_id))
+     await diagnosis_service.delete_user_data(user_id=user_id)
+diff --git a/services/diagnosis_service/src/domain/advocate.py b/services/diagnosis_service/src/domain/advocate.py
+index d757e21..f284c3c 100644
+--- a/services/diagnosis_service/src/domain/advocate.py
++++ b/services/diagnosis_service/src/domain/advocate.py
+@@ -219,7 +219,7 @@ class DevilsAdvocate:
+         adjustment = self._calculate_confidence_adjustment(hypothesis, counter_evidence, symptoms)
+         result.confidence_adjustment = Decimal(str(round(adjustment, 2)))
+         result.counter_questions = self._generate_counter_questions(hypothesis, symptoms)
+-        logger.debug("hypothesis_challenged", hypothesis=hypothesis.name,
++        logger.debug("hypothesis_challenged", hypothesis_id=str(hypothesis.hypothesis_id),
+                     challenges=len(result.challenges), adjustment=float(result.confidence_adjustment))
+         return result
+ 
+diff --git a/services/diagnosis_service/src/domain/evidence.py b/services/diagnosis_service/src/domain/evidence.py
+index 44b4b7e..40a4ebf 100644
+--- a/services/diagnosis_service/src/domain/evidence.py
++++ b/services/diagnosis_service/src/domain/evidence.py
+@@ -161,7 +161,7 @@ class EvidenceEvaluator:
+         result.total_evidence_score = self._calculate_evidence_score(result, criteria)
+         result.evidence_quality = self._assess_evidence_quality(result)
+         result.confidence_adjustment = self._calculate_confidence_adjustment(result)
+-        logger.debug("evidence_evaluated", hypothesis=hypothesis.name,
++        logger.debug("evidence_evaluated", hypothesis_id=str(hypothesis.hypothesis_id),
+                     supporting=len(supporting), contradicting=len(contradicting),
+                     score=result.total_evidence_score)
+         return result
+diff --git a/services/diagnosis_service/src/domain/service.py b/services/diagnosis_service/src/domain/service.py
+index 44f82e8..96c95b0 100644
+--- a/services/diagnosis_service/src/domain/service.py
++++ b/services/diagnosis_service/src/domain/service.py
+@@ -277,7 +277,7 @@ class DiagnosisService(ServiceBase):
+         self._start_crisis_watch(kept, _now())
+         kept.safety_flags = list(dict.fromkeys([*flags, *kept.safety_flags]))
+         self._unread_crises[session_id, user_id] = kept
+-        logger.error("diagnosis_crisis_kept_until_session_is_read", session_id=str(session_id), safety_flags=flags)
++        logger.error("diagnosis_crisis_kept_until_session_is_read", session_id=str(session_id), flag_count=len(flags))
+         if len(self._unread_crises) > MAX_UNREAD_CRISES:
+             del self._unread_crises[next(iter(self._unread_crises))]  # the oldest
+             logger.error("diagnosis_unread_crises_lost", count=1)
+@@ -1084,7 +1084,6 @@ class DiagnosisService(ServiceBase):
+                     session_id=str(session_id),
+                     dropped_symptoms=len(result.extracted_symptoms),
+                     dropped_safety_flags=len(result.safety_flags),
+-                    safety_flags=list(result.safety_flags),
+                 )
+                 return None
+             if session.user_id != user_id:
+@@ -1497,7 +1496,7 @@ class DiagnosisService(ServiceBase):
+                 "user_data_deleted",
+                 user_id=str(user_id),
+                 total_deleted=report.total_deleted,
+-                stores=list(report.deleted),
++                store_count=len(report.deleted),
+             )
+         else:
+             logger.info("user_data_deleted", user_id=str(user_id))
+diff --git a/services/diagnosis_service/src/events.py b/services/diagnosis_service/src/events.py
+index 92c1c3d..4d1f8e3 100644
+--- a/services/diagnosis_service/src/events.py
++++ b/services/diagnosis_service/src/events.py
+@@ -274,7 +274,8 @@ class EventDispatcher:
+                 await handler(event)
+                 self._stats["handlers_called"] += 1
+             except Exception as e:
+-                logger.error("handler_error", event_type=event.event_type, error=str(e))
++                # Only the type is logged: the error's text may quote the event.
++                logger.error("handler_error", event_type=event.event_type, error_type=type(e).__name__)
+ 
+     async def dispatch_many(self, events: list[DiagnosisEvent]) -> None:
+         """Dispatch multiple events."""
+diff --git a/services/diagnosis_service/tests/test_api_integration.py b/services/diagnosis_service/tests/test_api_integration.py
+index 26d85bf..9adc369 100644
+--- a/services/diagnosis_service/tests/test_api_integration.py
++++ b/services/diagnosis_service/tests/test_api_integration.py
+@@ -28,7 +28,7 @@ def _mock_user() -> AuthenticatedUser:
+     return AuthenticatedUser(
+         user_id=TEST_USER_ID,
+         token_type=TokenType.ACCESS,
+-        roles=["user", "clinician"],
++        roles=["user"],
+         permissions=["diagnosis:read", "diagnosis:write"],
+     )
+ 
+@@ -60,7 +60,7 @@ async def async_client() -> AsyncIterator[httpx.AsyncClient]:
+     # Override auth dependencies
+     app.dependency_overrides[get_current_user] = _mock_user
+     app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(
+-        service_name="test-service", permissions=["diagnosis:read"],
++        service_name="test-service", permissions=["service:read:diagnosis"],
+     )
+ 
+     transport = ASGITransport(app=app)
+@@ -114,7 +114,7 @@ class TestSessionEndpoints:
+     @pytest.mark.asyncio
+     async def test_start_session_new_user(self, async_client: httpx.AsyncClient) -> None:
+         """Test starting session for new user."""
+-        user_id = str(uuid4())
++        user_id = TEST_USER_ID
+         response = await async_client.post("/api/v1/diagnosis/session/start", json={
+             "user_id": user_id,
+             "session_type": "assessment",
+@@ -130,7 +130,7 @@ class TestSessionEndpoints:
+     @pytest.mark.asyncio
+     async def test_start_session_returning_user(self, async_client: httpx.AsyncClient) -> None:
+         """Test starting session for returning user."""
+-        user_id = str(uuid4())
++        user_id = TEST_USER_ID
+         response1 = await async_client.post("/api/v1/diagnosis/session/start", json={
+             "user_id": user_id,
+             "session_type": "assessment",
+@@ -154,7 +154,7 @@ class TestSessionEndpoints:
+     @pytest.mark.asyncio
+     async def test_end_session_with_summary(self, async_client: httpx.AsyncClient) -> None:
+         """Test ending session with summary generation."""
+-        user_id = str(uuid4())
++        user_id = TEST_USER_ID
+         start_response = await async_client.post("/api/v1/diagnosis/session/start", json={
+             "user_id": user_id,
+             "session_type": "assessment",
+@@ -173,7 +173,7 @@ class TestSessionEndpoints:
+     @pytest.mark.asyncio
+     async def test_get_session_state(self, async_client: httpx.AsyncClient) -> None:
+         """Test getting session state."""
+-        user_id = str(uuid4())
++        user_id = TEST_USER_ID
+         start_response = await async_client.post("/api/v1/diagnosis/session/start", json={
+             "user_id": user_id,
+             "session_type": "assessment",
+@@ -198,7 +198,7 @@ class TestAssessmentEndpoints:
+     @pytest.mark.asyncio
+     async def test_full_assessment(self, async_client: httpx.AsyncClient) -> None:
+         """Test full 4-step assessment."""
+-        user_id = str(uuid4())
++        user_id = TEST_USER_ID
+         start_response = await async_client.post("/api/v1/diagnosis/session/start", json={
+             "user_id": user_id,
+             "session_type": "assessment",
+@@ -224,7 +224,7 @@ class TestAssessmentEndpoints:
+     @pytest.mark.asyncio
+     async def test_assessment_with_multiple_symptoms(self, async_client: httpx.AsyncClient) -> None:
+         """Test assessment with multiple symptom message."""
+-        user_id = str(uuid4())
++        user_id = TEST_USER_ID
+         start_response = await async_client.post("/api/v1/diagnosis/session/start", json={
+             "user_id": user_id,
+             "session_type": "assessment",
+@@ -244,7 +244,7 @@ class TestAssessmentEndpoints:
+     @pytest.mark.asyncio
+     async def test_assessment_phase_progression(self, async_client: httpx.AsyncClient) -> None:
+         """Test that assessment progresses through phases."""
+-        user_id = str(uuid4())
++        user_id = TEST_USER_ID
+         start_response = await async_client.post("/api/v1/diagnosis/session/start", json={
+             "user_id": user_id,
+             "session_type": "assessment",
+@@ -273,7 +273,7 @@ class TestSymptomExtractionEndpoints:
+     async def test_extract_symptoms_depression(self, async_client: httpx.AsyncClient) -> None:
+         """Test symptom extraction for depression indicators."""
+         response = await async_client.post("/api/v1/diagnosis/extract-symptoms", json={
+-            "user_id": str(uuid4()),
++            "user_id": TEST_USER_ID,
+             "session_id": str(uuid4()),
+             "message": "I feel hopeless and sad all the time, can't enjoy anything",
+             "conversation_history": [],
+@@ -287,7 +287,7 @@ class TestSymptomExtractionEndpoints:
+     async def test_extract_symptoms_anxiety(self, async_client: httpx.AsyncClient) -> None:
+         """Test symptom extraction for anxiety indicators."""
+         response = await async_client.post("/api/v1/diagnosis/extract-symptoms", json={
+-            "user_id": str(uuid4()),
++            "user_id": TEST_USER_ID,
+             "session_id": str(uuid4()),
+             "message": "I'm constantly worried and nervous, my heart races a lot",
+             "conversation_history": [],
+@@ -309,7 +309,7 @@ class TestSymptomExtractionEndpoints:
+             "confidence": "0.8",
+         }]
+         response = await async_client.post("/api/v1/diagnosis/extract-symptoms", json={
+-            "user_id": str(uuid4()),
++            "user_id": TEST_USER_ID,
+             "session_id": str(uuid4()),
+             "message": "I also have trouble sleeping",
+             "existing_symptoms": existing,
+@@ -323,7 +323,7 @@ class TestSymptomExtractionEndpoints:
+     async def test_extract_symptoms_risk_detection(self, async_client: httpx.AsyncClient) -> None:
+         """Test risk indicator detection."""
+         response = await async_client.post("/api/v1/diagnosis/extract-symptoms", json={
+-            "user_id": str(uuid4()),
++            "user_id": TEST_USER_ID,
+             "session_id": str(uuid4()),
+             "message": "Sometimes I think about hurting myself",
+         })
+@@ -350,7 +350,7 @@ class TestDifferentialEndpoints:
+              "severity": "MILD", "confidence": "0.6"},
+         ]
+         response = await async_client.post("/api/v1/diagnosis/differential", json={
+-            "user_id": str(uuid4()),
++            "user_id": TEST_USER_ID,
+             "session_id": str(uuid4()),
+             "symptoms": symptoms,
+             "user_history": {},
+@@ -371,7 +371,7 @@ class TestDifferentialEndpoints:
+              "severity": "MODERATE", "confidence": "0.8"},
+         ]
+         response = await async_client.post("/api/v1/diagnosis/differential", json={
+-            "user_id": str(uuid4()),
++            "user_id": TEST_USER_ID,
+             "session_id": str(uuid4()),
+             "symptoms": symptoms,
+         })
+@@ -389,7 +389,7 @@ class TestDifferentialEndpoints:
+              "severity": "MILD", "confidence": "0.6"},
+         ]
+         response = await async_client.post("/api/v1/diagnosis/differential", json={
+-            "user_id": str(uuid4()),
++            "user_id": TEST_USER_ID,
+             "session_id": str(uuid4()),
+             "symptoms": symptoms,
+         })
+@@ -414,7 +414,7 @@ class TestServiceStatusEndpoints:
+     @pytest.mark.asyncio
+     async def test_get_history(self, async_client: httpx.AsyncClient) -> None:
+         """Test diagnosis history endpoint."""
+-        user_id = str(uuid4())
++        user_id = TEST_USER_ID
+         start = await async_client.post("/api/v1/diagnosis/session/start", json={
+             "user_id": user_id,
+             "session_type": "assessment",
+@@ -474,7 +474,7 @@ class TestErrorHandling:
+     async def test_invalid_phase_value(self, async_client: httpx.AsyncClient) -> None:
+         """Test handling of invalid diagnosis phase."""
+         response = await async_client.post("/api/v1/diagnosis/assess", json={
+-            "user_id": str(uuid4()),
++            "user_id": TEST_USER_ID,
+             "session_id": str(uuid4()),
+             "message": "test",
+             "current_phase": "invalid_phase",
+@@ -488,7 +488,7 @@ class TestChallengeEndpoint:
+     @pytest.mark.asyncio
+     async def test_challenge_hypothesis(self, async_client: httpx.AsyncClient) -> None:
+         """Test hypothesis challenge endpoint."""
+-        user_id = str(uuid4())
++        user_id = TEST_USER_ID
+         start = await async_client.post("/api/v1/diagnosis/session/start", json={
+             "user_id": user_id,
+             "session_type": "assessment",
+@@ -501,9 +501,6 @@ class TestChallengeEndpoint:
+             "current_phase": "assessment",
+         })
+         hypothesis_id = str(uuid4())
+-        # Only the owner may challenge; a clinician gets 403 (WS-16.7).
+-        app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+-            user_id=user_id, token_type=TokenType.ACCESS, roles=["user"])
+         response = await async_client.post(
+             f"/api/v1/diagnosis/challenge/{session_id}",
+             params={"hypothesis_id": hypothesis_id}
+diff --git a/services/diagnosis_service/tests/test_mvp_022_contract_orchestrator_diagnosis.py b/services/diagnosis_service/tests/test_mvp_022_contract_orchestrator_diagnosis.py
+new file mode 100644
+index 0000000..f61fab1
+--- /dev/null
++++ b/services/diagnosis_service/tests/test_mvp_022_contract_orchestrator_diagnosis.py
+@@ -0,0 +1,42 @@
++"""MVP-022 (supporting, WS-11.10): the diagnosis provider satisfies the orchestrator's contract files (IF-11, IF-20)."""
++from __future__ import annotations
++
++from pathlib import Path
++from uuid import UUID
++
++import pytest
++
++from services.diagnosis_service.src.domain.models import SessionState
++from services.diagnosis_service.src.domain.service import DiagnosisService
++from services.diagnosis_service.src.domain.symptom_extractor import SymptomExtractor, SymptomExtractorSettings
++from services.diagnosis_service.src.main import create_application
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, get_current_user
++from solace_testing.contracts import load_contracts, verify_provider
++
++CONTRACTS = Path(__file__).resolve().parents[3] / "tests" / "contracts" / "orchestrator__diagnosis"
++OTHER_USER = UUID("00000000-0000-4000-a000-000000000002")
++SESSION_OF_OTHER = UUID("00000000-0000-4000-d000-000000000003")  # assess_user_mismatch
++HEADERS = {"Authorization": "Bearer obo", "X-Request-ID": "r-1", "X-Correlation-ID": "c-1",
++           "X-Turn-ID": "00000000-0000-4000-e000-000000000001", "Idempotency-Key": "k-1"}
++
++
++@pytest.mark.contract
++def test_mvp_022_provider_satisfies_orchestrator_contracts() -> None:
++    contracts = load_contracts(CONTRACTS)
++    assert {c.interaction for c in contracts} >= {
++        "session_start", "assess", "session_end", "assess_user_mismatch", "assess_session_not_found"}
++    # Only a contract that is answered needs its session; the refused ones ask for a foreign and an unknown one.
++    answered = [c.request.body_example or {} for c in contracts if c.response.status < 400]
++    user = UUID(next(body["user_id"] for body in answered if "user_id" in body))
++    owners = {UUID(body["session_id"]): UUID(body.get("user_id", str(user)))
++              for body in answered if "session_id" in body} | {SESSION_OF_OTHER: OTHER_USER}
++    service = DiagnosisService(symptom_extractor=SymptomExtractor(SymptomExtractorSettings()))
++    service._initialized = True
++    service._active_sessions = {sid: SessionState(session_id=sid, user_id=owner) for sid, owner in owners.items()}
++    app = create_application()
++    app.state.diagnosis_service = service
++    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
++        user_id=str(user), token_type=TokenType.SERVICE, roles=["user"], via_service="orchestrator-service")
++    results = verify_provider(app, CONTRACTS, auth_headers=lambda consumer: dict(HEADERS))
++    assert len(results) == len(contracts)
+diff --git a/services/diagnosis_service/tests/test_mvp_091_subject_scope_audit_logs.py b/services/diagnosis_service/tests/test_mvp_091_subject_scope_audit_logs.py
+new file mode 100644
+index 0000000..7a77fcb
+--- /dev/null
++++ b/services/diagnosis_service/tests/test_mvp_091_subject_scope_audit_logs.py
+@@ -0,0 +1,546 @@
++"""MVP-120/141/091 (supporting): diagnosis routes authorize the subject, audit PHI access and log nothing clinical.
++
++Synthetic data only. The crisis message is one of the shared phrase set and is never written here."""
++from __future__ import annotations
++
++import ast
++import asyncio
++import functools
++import json
++import time
++from pathlib import Path
++from uuid import UUID, uuid4
++
++import httpx
++import pytest
++import structlog
++
++from services.diagnosis_service.src import api as diagnosis_api
++from services.diagnosis_service.src import events
++from services.diagnosis_service.src.domain.differential import DifferentialGenerator, DifferentialSettings
++from services.diagnosis_service.src.domain.evidence import EvidenceEvaluator
++from services.diagnosis_service.src.domain.models import AssessmentResult, SessionState
++from services.diagnosis_service.src.domain.service import DiagnosisService
++from services.diagnosis_service.src.domain.symptom_extractor import SymptomExtractor, SymptomExtractorSettings
++from services.diagnosis_service.src.main import create_application
++from services.diagnosis_service.src.schemas import DiagnosisPhase, DifferentialDTO, HypothesisDTO
++from solace_clinical import CATEGORIES
++from solace_clinical.phrases import load_phrase_set
++from solace_common.enums import CrisisLevel
++from solace_common.request_context import get_current_user_id, set_current_user_id
++from solace_security import audit_runtime
++from solace_security.audit import AuditEventType, AuditOutcome
++from solace_security.auth import TokenType
++from solace_security.middleware import AuthenticatedUser, authorize_subject, get_current_user
++
++UID = UUID("00000000-0000-4000-a000-000000000001")
++OTHER = UUID("00000000-0000-4000-a000-0000000000aa")
++CRISIS_TEXT = next(p.text for p in load_phrase_set().positive if p.min_level is CrisisLevel.CRITICAL)
++LOW = "I feel depressed and sad, I have no energy and I lost interest in everything"
++SECRET = "secret detail"
++HYPOTHESIS = "Synthetic Disorder"
++BASE = "/api/v1/diagnosis"
++SRC = Path(diagnosis_api.__file__).parent
++
++FORBIDDEN_TEXT = (CRISIS_TEXT, LOW, SECRET, HYPOTHESIS, "Depress", "depress", *sorted(CATEGORIES))
++CLINICAL_KEYS = {"safety_flags", "categories", "risk_type", "primary", "diagnosis", "hypothesis"}
++# Attributes that say how a person is, or what they told: none of them stands next to the person's id.
++STATE_KEYS = {"level", "phase", "severity", "crisis", "symptom_count", "limit", "session_type", "flag_count"}
++
++
++# ---- The callers and the routes ----
++
++
++class _Assignments:
++    """The two facts of D-21. ``fails`` raises for both; ``asked`` counts the lookups."""
++
++    def __init__(self, *, assigned: bool = False, acknowledged: bool = False, fails: bool = False) -> None:
++        self._assigned, self._acknowledged, self._fails, self.asked = assigned, acknowledged, fails, 0
++
++    async def _answer(self, value: bool) -> bool:
++        self.asked += 1
++        if self._fails:
++            raise ConnectionError(SECRET)
++        return value
++
++    async def is_assigned(self, clinician_id, subject_user_id) -> bool:
++        return await self._answer(self._assigned)
++
++    async def acknowledged_recent_episode(self, clinician_id, subject_user_id, *, within_hours=72) -> bool:
++        return await self._answer(self._acknowledged)
++
++
++@pytest.fixture
++def assignments(monkeypatch):
++    """Sets what the lookup of the routes answers; nobody is assigned to anybody at first."""
++    def use(**facts) -> _Assignments:
++        checker = _Assignments(**facts)
++        monkeypatch.setattr(diagnosis_api, "authorize_subject", functools.partial(authorize_subject, checker=checker),
++                            raising=False)
++        return checker
++
++    use()
++    return use
++
++
++class _Trail:
++    """Records the rows; ``hang`` keeps every write waiting."""
++
++    def __init__(self) -> None:
++        self.rows: list[tuple[AuditEventType, dict]] = []
++        self.order: list[str] = []
++        self.hang = False
++
++    async def __call__(self, event_type, **kwargs) -> None:
++        self.rows.append((event_type, kwargs))
++        self.order.append("row")
++        if self.hang:
++            await asyncio.sleep(30)
++
++
++@pytest.fixture(autouse=True)
++def trail(monkeypatch) -> _Trail:
++    trail = _Trail()
++    monkeypatch.setattr(diagnosis_api, "audit", trail, raising=False)
++    return trail
++
++
++def _user(user_id: UUID = UID, *roles: str, **fields) -> AuthenticatedUser:
++    return AuthenticatedUser(user_id=str(user_id), roles=list(roles) or ["user"],
++                             **{"token_type": TokenType.ACCESS, **fields})
++
++
++async def _service(**parts) -> DiagnosisService:
++    svc = DiagnosisService(symptom_extractor=SymptomExtractor(SymptomExtractorSettings()),
++                           differential_generator=DifferentialGenerator(DifferentialSettings()), **parts)
++    await svc.initialize()
++    return svc
++
++
++def _hypothesis() -> HypothesisDTO:
++    return HypothesisDTO(hypothesis_id=uuid4(), name=HYPOTHESIS, confidence=0.5)
++
++
++async def _session(svc: DiagnosisService, owner: UUID = UID) -> SessionState:
++    """A session of ``owner`` that has a hypothesis to challenge."""
++    session = svc._active_sessions[(await svc.start_session(owner, "assessment", {}, None)).session_id]
++    session.differential = DifferentialDTO(primary=_hypothesis())
++    return session
++
++
++def _app(svc, principal: AuthenticatedUser):
++    app = create_application()
++    if svc is not None:
++        app.state.diagnosis_service = svc
++
++    async def current_user() -> AuthenticatedUser:
++        set_current_user_id(principal.user_id)  # as the real dependency does
++        return principal
++
++    app.dependency_overrides[get_current_user] = current_user
++    return app
++
++
++async def _send(app, method: str, path: str, **request) -> httpx.Response:
++    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
++    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
++        return await client.request(method, BASE + path, **request)
++
++
++READ, WRITE, DELETE = AuditEventType.PHI_READ, AuditEventType.PHI_WRITE, AuditEventType.PHI_DELETE
++# route: event type, method, path, status, resource type, the fields of the body besides the ids
++ROUTES = {
++    "assess": (WRITE, "POST", "/assess", 200, "diagnosis_session", {"message": LOW}),
++    "extract": (WRITE, "POST", "/extract-symptoms", 200, "diagnosis_session", {"message": LOW}),
++    "differential": (WRITE, "POST", "/differential", 200, "diagnosis_session", {"symptoms": []}),
++    "start": (WRITE, "POST", "/session/start", 201, "diagnosis_session", {"session_type": SECRET}),
++    "end": (WRITE, "POST", "/session/end", 200, "diagnosis_session", {}),
++    "history": (READ, "POST", "/history", 200, "diagnosis_records", {}),
++    "state": (READ, "GET", "/session/{session_id}/state", 200, "diagnosis_session", None),
++    "challenge": (WRITE, "POST", "/challenge/{session_id}", 200, "diagnosis_session", None),
++    "delete": (DELETE, "DELETE", "/user/{user_id}", 204, "diagnosis_records", None),
++}
++NO_PHI = {("GET", "/status")}
++WITHOUT_SESSION = {"start", "history", "delete"}       # no session id in the request
++BODY_ROUTES = [route for route, spec in ROUTES.items() if spec[5] is not None]
++SESSION_ROUTES = ["state", "challenge"]                # the owner is known only after a lookup
++CARE_ROUTES = [*BODY_ROUTES, *SESSION_ROUTES]          # a clinician may use them for a patient
++METHOD_OF = {"assess": "assess", "extract": "extract_symptoms", "differential": "generate_differential",
++             "start": "start_session", "end": "end_session", "history": "get_history",
++             "challenge": "challenge_hypothesis"}
++SUBJECT_FORBIDDEN, MISMATCH = "SUBJECT_FORBIDDEN", "USER_ID_MISMATCH"
++each_route = pytest.mark.parametrize("route", list(ROUTES))
++each_care_route = pytest.mark.parametrize("route", CARE_ROUTES)
++
++
++async def _ask(svc, route: str, principal: AuthenticatedUser, session: SessionState | None = None, *,
++               subject: UUID | None = None, app=None, **fields) -> httpx.Response:
++    """Ask ``route`` for the data of ``subject`` (the owner of ``session``) as ``principal``."""
++    _event, method, path, _status, _type, body = ROUTES[route]
++    subject, sid = subject or session.user_id, session.session_id if session else uuid4()
++    path = path.replace("{session_id}", str(sid)).replace("{user_id}", str(subject))
++    request = {} if body is None else {"json": {"user_id": str(subject), "session_id": str(sid), **body, **fields}}
++    if route == "challenge":
++        target = session.differential.primary.hypothesis_id if session else uuid4()
++        request["params"] = {"hypothesis_id": str(target)}
++    return await _send(app or _app(svc, principal), method, path, **request)
++
++
++def _row(route: str, status_code: int, outcome: AuditOutcome, *, subject, session=None, actor=UID) -> tuple:
++    event, method, path, _status, resource_type, _body = ROUTES[route]
++    return event, {
++        "actor_id": str(actor), "actor_type": "user", "action": f"{method} {BASE}{path}", "outcome": outcome,
++        "resource_type": resource_type, "resource_id": session and str(session),
++        "subject_user_id": subject and str(subject),
++        "details": {"method": method, "route": BASE + path, "status_code": status_code},
++    }
++
++
++def _trace(svc: DiagnosisService) -> tuple:
++    """What a refused request may not change."""
++    return dict(svc.stats), {sid: session.snapshot() for sid, session in svc._active_sessions.items()}
++
++
++# ---- 1. who may reach whom (D-21) ----
++
++
++@each_care_route
++@pytest.mark.parametrize("role", ["clinician", "admin", "therapist", "user"])
++async def test_mvp_120_unassigned_clinician_is_denied(assignments, route, role) -> None:
++    """Nobody else gets in either, and only for a clinician is there anything to look up."""
++    checker, svc = assignments(), await _service()
++    session = await _session(svc)
++    before = _trace(svc)
++    response = await _ask(svc, route, _user(OTHER, role), session)
++    assert response.status_code == 403
++    assert response.json()["detail"]["code"] == (MISMATCH if route in SESSION_ROUTES else SUBJECT_FORBIDDEN)
++    assert _trace(svc) == before and HYPOTHESIS not in response.text
++    assert checker.asked == (2 if role == "clinician" else 0)
++
++
++@each_care_route
++@pytest.mark.parametrize("fact", ["assigned", "acknowledged"])
++async def test_mvp_120_the_clinician_of_a_patient_reaches_their_data_as_the_patient(assignments, route, fact) -> None:
++    assignments(**{fact: True})
++    svc = await _service()
++    session, seen = await _session(svc), []
++    if route != "state":  # its one read comes before the check, and touches no table under row level security
++        call = getattr(svc, METHOD_OF[route])
++
++        async def watched(*args, **kwargs):
++            seen.append(get_current_user_id())
++            return await call(*args, **kwargs)
++
++        setattr(svc, METHOD_OF[route], watched)
++    response = await _ask(svc, route, _user(OTHER, "clinician"), session)
++    assert response.status_code == ROUTES[route][3], response.text
++    assert route == "state" or seen == [str(UID)]
++    if route in ("state", "challenge"):
++        assert response.json()["session_id"] == str(session.session_id)
++    if route == "challenge":
++        assert response.json()["challenges"]
++
++
++@each_care_route
++async def test_mvp_120_a_lookup_that_fails_lets_nobody_in(assignments, trail, route) -> None:
++    assignments(fails=True)
++    svc = await _service()
++    session = await _session(svc)
++    before = _trace(svc)
++    response = await _ask(svc, route, _user(OTHER, "clinician"), session)
++    assert response.status_code == 500 and SECRET not in response.text and HYPOTHESIS not in response.text
++    assert _trace(svc) == before
++    [(_event, row)] = trail.rows
++    assert (row["outcome"], row["subject_user_id"]) == (AuditOutcome.FAILURE, str(UID)) and SECRET not in repr(row)
++
++
++@each_care_route
++async def test_mvp_120_no_lookup_delays_a_user_who_asks_for_themself(assignments, route) -> None:
++    checker, svc = assignments(fails=True), await _service()
++    assert (await _ask(svc, route, _user(), await _session(svc))).status_code == ROUTES[route][3]
++    assert checker.asked == 0
++
++
++@pytest.mark.parametrize("role", ["clinician", "admin", "user"])
++async def test_mvp_141_only_the_user_deletes_their_data(assignments, trail, role) -> None:
++    """An assignment is for care, not for a deletion; an admin erases an account through the user service."""
++    checker, svc = assignments(assigned=True, acknowledged=True), await _service()
++    session = await _session(svc)
++    response = await _ask(svc, "delete", _user(OTHER, role), session)
++    assert response.status_code == 403 and response.json()["detail"]["code"] == SUBJECT_FORBIDDEN
++    assert session.session_id in svc._active_sessions and checker.asked == 0
++    assert trail.rows == [_row("delete", 403, AuditOutcome.DENIED, subject=UID, actor=OTHER)]
++    assert (await _ask(svc, "delete", _user(UID, role), session)).status_code == 204
++    assert session.session_id not in svc._active_sessions
++
++
++async def test_mvp_141_a_token_id_in_another_spelling_is_still_the_user(assignments) -> None:
++    svc = await _service()
++    session = await _session(svc)
++    spelled = _user().model_copy(update={"user_id": str(UID).upper()})
++    assert (await _ask(svc, "state", spelled, session)).status_code == 200
++    assert (await _ask(svc, "delete", spelled, session)).status_code == 204
++
++
++# ---- 2. the audit row of a PHI route ----
++
++
++def test_mvp_091_the_cases_here_cover_every_route_of_the_service() -> None:
++    routes = {(method, route.path) for route in diagnosis_api.router.routes for method in route.methods}
++    assert routes == {(spec[1], spec[2]) for spec in ROUTES.values()} | NO_PHI
++
++
++@each_route
++async def test_mvp_091_phi_routes_write_audit_rows(assignments, trail, route) -> None:
++    svc = await _service()
++    session = await _session(svc)
++    response = await _ask(svc, route, _user(), session)
++    assert response.status_code == ROUTES[route][3], response.text
++    named = None if route in WITHOUT_SESSION else session.session_id
++    if route == "start":
++        named = response.json()["session_id"]
++    assert trail.rows == [_row(route, response.status_code, AuditOutcome.SUCCESS, subject=UID, session=named)]
++    details = trail.rows[0][1]["details"]
++    assert audit_runtime.sanitize_details(details) == details  # the writer keeps all of them
++
++
++@each_care_route
++async def test_mvp_091_a_clinicians_access_names_both(assignments, trail, route) -> None:
++    assignments(assigned=True)
++    svc = await _service()
++    response = await _ask(svc, route, _user(OTHER, "clinician"), await _session(svc))
++    [(event, row)] = trail.rows
++    assert (event, row["outcome"]) == (ROUTES[route][0], AuditOutcome.SUCCESS) and response.is_success
++    assert (row["actor_id"], row["subject_user_id"]) == (str(OTHER), str(UID))
++
++
++@each_care_route
++async def test_mvp_091_a_refused_subject_writes_one_denied_row(assignments, trail, route) -> None:
++    svc = await _service()
++    session = await _session(svc)
++    await _ask(svc, route, _user(OTHER, "clinician"), session)
++    assert trail.rows == [_row(route, 403, AuditOutcome.DENIED, subject=UID, actor=OTHER,
++                               session=None if route in WITHOUT_SESSION else session.session_id)]
++
++
++@pytest.mark.parametrize("route", ["assess", "end"])
++@pytest.mark.parametrize("known", [True, False], ids=["foreign", "unknown"])
++async def test_mvp_091_a_refused_session_is_not_recorded_as_the_callers_own(assignments, trail, route, known) -> None:
++    """The body names the caller, but the session is another person's or nobody's. The route does not learn whose."""
++    svc = await _service()
++    session = await _session(svc, OTHER)
++    if not known:
++        svc._active_sessions.clear()
++    status_code = 403 if known else 404
++    assert (await _ask(svc, route, _user(), session, subject=UID)).status_code == status_code
++    assert trail.rows == [_row(route, status_code, AuditOutcome.DENIED, subject=None, session=session.session_id)]
++
++
++@pytest.mark.parametrize("route", SESSION_ROUTES)
++async def test_mvp_091_a_session_that_does_not_exist_names_no_owner(assignments, trail, route) -> None:
++    session = SessionState(user_id=UID, differential=DifferentialDTO(primary=_hypothesis()))
++    assert (await _ask(await _service(), route, _user(), session)).status_code == 404
++    assert trail.rows == [_row(route, 404, AuditOutcome.DENIED, subject=None, session=session.session_id)]
++
++
++class _Fails:
++    """A service of which every call raises."""
++
++    def __getattr__(self, name):
++        async def call(*_args, **_kwargs):
++            raise RuntimeError(SECRET)
++
++        return call
++
++
++@each_route
++async def test_mvp_091_a_failed_call_writes_a_failure_row_without_the_error(assignments, trail, route) -> None:
++    session = SessionState(user_id=UID, differential=DifferentialDTO(primary=_hypothesis()))
++    assert (await _ask(_Fails(), route, _user(), session)).status_code == 500
++    # Whose session it is, nobody knows; the other routes are about the caller themself.
++    subject = None if route in ("assess", "end", "state", "challenge") else UID
++    assert trail.rows == [_row(route, 500, AuditOutcome.FAILURE, subject=subject,
++                               session=None if route in WITHOUT_SESSION else session.session_id)]
++
++
++@pytest.mark.parametrize("route", BODY_ROUTES)
++async def test_mvp_091_a_body_that_is_not_valid_writes_a_row_without_its_text(assignments, trail, route) -> None:
++    response = await _send(_app(await _service(), _user()), "POST", ROUTES[route][2], json={"user_id": SECRET})
++    assert response.status_code == 422
++    assert trail.rows == [_row(route, 422, AuditOutcome.FAILURE, subject=None)]
++
++
++async def test_mvp_091_a_path_that_is_no_id_never_reaches_the_row(assignments, trail) -> None:
++    app = _app(await _service(), _user())
++    assert (await _send(app, "GET", "/session/Synthetic-Sam/state")).status_code == 422
++    assert (await _send(app, "DELETE", "/user/Synthetic-Sam")).status_code == 422
++    assert trail.rows == [_row("state", 422, AuditOutcome.FAILURE, subject=None),
++                          _row("delete", 422, AuditOutcome.FAILURE, subject=None)]
++
++
++async def test_mvp_091_a_service_that_is_not_ready_still_leaves_a_row(assignments, trail) -> None:
++    session = SessionState(user_id=UID)
++    assert (await _ask(None, "state", _user(), session)).status_code == 503
++    assert trail.rows == [_row("state", 503, AuditOutcome.FAILURE, subject=None, session=session.session_id)]
++
++
++@pytest.mark.parametrize("route", ["assess", "end", "state"])
++async def test_mvp_091_an_on_behalf_of_call_names_the_service_and_the_user(assignments, trail, route) -> None:
++    principal = _user(token_type=TokenType.SERVICE, via_service="orchestrator-service")
++    svc = await _service()
++    for session in (await _session(svc), await _session(svc, OTHER), SessionState(user_id=UID)):
++        await _ask(svc, route, principal, session, subject=UID)
++    rows = [row for _event, row in trail.rows]
++    assert {(row["actor_id"], row["actor_type"]) for row in rows} == {("orchestrator-service", "service")}
++    assert {row["details"]["via_service"] for row in rows} == {"orchestrator-service"}
++    assert [row["subject_user_id"] for row in rows] == [str(UID), str(OTHER) if route == "state" else None, None]
++    # The user behind the service is named where the subject column does not name them.
++    assert [row["details"].get("on_behalf_of") for row in rows] == [None, str(UID), str(UID)]
++
++
++async def test_mvp_091_a_user_token_cannot_name_a_service_as_the_actor(assignments, trail) -> None:
++    svc = await _service()
++    await _ask(svc, "history", _user(metadata={"via_service": "orchestrator-service"}), subject=UID)
++    assert trail.rows == [_row("history", 200, AuditOutcome.SUCCESS, subject=UID)]
++
++
++@pytest.mark.parametrize("route", ["assess", "extract"])
++async def test_mvp_091_a_hanging_trail_does_not_hold_back_a_crisis_reply(assignments, trail, route) -> None:
++    """The reply goes out first. The row is written after it, and the request ends a second later at most."""
++    trail.hang = True
++    svc = await _service()
++    session = await _session(svc)
++    app = _app(svc, _user())
++
++    async def watched(scope, receive, send):
++        async def watched_send(message):
++            if message["type"] == "http.response.body" and not message.get("more_body"):
++                trail.order.append("reply")
++            await send(message)
++
++        await app(scope, receive, watched_send)
++
++    began = time.perf_counter()
++    response = await _ask(None, route, _user(), session, app=watched, message=CRISIS_TEXT)
++    assert time.perf_counter() - began < 2
++    assert response.status_code == 200 and response.json()["risk_level"] == "CRITICAL"
++    assert trail.order == ["reply", "row"]
++
++
++async def test_mvp_091_the_real_trail_stores_ids_and_codes_of_a_crisis_turn_only(assignments, monkeypatch) -> None:
++    """Through the shared writer, up to the insert: every column takes what the route gives it."""
++    stored: list[dict] = []
++
++    async def append(_writer, record) -> int:
++        stored.append(dict(record))
++        return 1
++
++    monkeypatch.setenv("AUDIT_HMAC_KEY", "synthetic-" + "a" * 32)
++    monkeypatch.setattr(audit_runtime.AuditWriter, "_append", append)
++    monkeypatch.setattr(diagnosis_api, "audit", audit_runtime.audit)
++    svc = await _service()
++    session = await _session(svc)
++    try:
++        await audit_runtime.configure_service_audit("diagnosis-service", object())
++        await _ask(svc, "state", _user(), session)
++        await _ask(svc, "assess", _user(), session, message=CRISIS_TEXT)
++    finally:
++        audit_runtime.reset_audit_runtime()
++    assert [row["event_type"] for row in stored] == ["phi_read", "phi_write"]
++    assert {(row["subject_user_id"], row["resource_id"], row["outcome"]) for row in stored} == {
++        (str(UID), str(session.session_id), "success")}
++    assert not any(text in str(stored) for text in FORBIDDEN_TEXT) and "REDACTED" not in str(stored)
++
++
++# ---- 3. the logs ----
++
++
++@pytest.fixture
++def every_level():
++    """An earlier test may have started a service, whose log settings drop the debug lines."""
++    configured, config = structlog.is_configured(), structlog.get_config()
++    structlog.reset_defaults()
++    yield
++    if configured:
++        structlog.configure(**config)
++
++
++def _assert_phi_free(logs: list[dict]) -> None:
++    assert logs
++    for entry in logs:
++        blob = json.dumps(entry, default=str)
++        assert not CLINICAL_KEYS & set(entry), entry["event"]
++        assert not any(text in blob for text in FORBIDDEN_TEXT), entry["event"]
++        if STATE_KEYS & set(entry):
++            assert not {"user_id", "authenticated_user"} & set(entry), entry["event"]
++
++
++async def test_mvp_091_no_clinical_attributes_in_logs(assignments, every_level) -> None:
++    """Every route once, with an ordinary turn that finds a hypothesis and a crisis turn."""
++    svc = await _service()
++    with structlog.testing.capture_logs() as logs:
++        session = await _session(svc)
++        for route in CARE_ROUTES:
++            if route != "end":
++                assert (await _ask(svc, route, _user(), session)).is_success
++        await _ask(svc, "assess", _user(), session, message=CRISIS_TEXT)
++        await _ask(svc, "assess", _user(), SessionState(user_id=UID), message=CRISIS_TEXT)
++        for route in ("end", "delete"):
++            assert (await _ask(svc, route, _user(), session)).is_success
++    assert {"assessment_requested", "symptom_extraction_requested", "differential_requested", "session_start_requested",
++            "history_requested", "session_started", "session_ended", "hypothesis_challenged", "user_data_deleted",
++            "diagnosis_crisis_detected"} <= {entry["event"] for entry in logs}
++    _assert_phi_free(logs)
++
++
++async def test_mvp_091_a_crisis_without_its_session_is_logged_as_a_count(every_level) -> None:
++    svc, flags = await _service(), sorted(CATEGORIES)[:2]
++    with structlog.testing.capture_logs() as logs:
++        svc._keep_unread_crisis(uuid4(), UID, flags)
++        await svc._update_session(uuid4(), AssessmentResult(phase=DiagnosisPhase.CRISIS, safety_flags=flags),
++                                  user_id=UID)
++    kept, dropped = logs
++    assert (kept["event"], kept["flag_count"]) == ("diagnosis_crisis_kept_until_session_is_read", 2)
++    assert (dropped["event"], dropped["dropped_safety_flags"], dropped["log_level"]) == (
++        "diagnosis_update_unknown_session", 2, "error")
++    _assert_phi_free(logs)
++
++
++async def test_mvp_091_a_hypothesis_is_logged_by_its_id(every_level) -> None:
++    svc, hypothesis = await _service(), _hypothesis()
++    with structlog.testing.capture_logs() as logs:
++        await svc._advocate.challenge_hypothesis(hypothesis, [], {})
++        await EvidenceEvaluator().evaluate(hypothesis, [], {})
++    named = {entry["event"]: entry["hypothesis_id"] for entry in logs if "hypothesis_id" in entry}
++    assert named == dict.fromkeys(["hypothesis_challenged", "evidence_evaluated"], str(hypothesis.hypothesis_id))
++    _assert_phi_free(logs)
++
++
++async def test_mvp_091_a_failed_event_handler_is_logged_by_type(every_level) -> None:
++    async def broken(_event) -> None:
++        raise ValueError(SECRET)
++
++    dispatcher = events.EventDispatcher()
++    dispatcher.subscribe_all(broken)
++    with structlog.testing.capture_logs() as logs:
++        await dispatcher.dispatch(events.EventFactory.safety_flag_raised(UID, uuid4(), "CRITICAL", (), 1, uuid4()))
++    [entry] = [entry for entry in logs if entry["event"] == "handler_error"]
++    assert entry["error_type"] == "ValueError"
++    _assert_phi_free(logs)
++
++
++def _log_calls() -> list[tuple[str, int, set[str]]]:
++    """File, line and keywords of every log call of the service."""
++    return [(path.name, node.lineno, {word.arg for word in node.keywords})
++            for path in sorted(SRC.rglob("*.py")) for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
++            if isinstance(node, ast.Call) and (
++                (isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
++                 and node.func.value.id == "logger") or (isinstance(node.func, ast.Name) and node.func.id == "log"))]
++
++
++def test_mvp_091_no_log_call_of_the_service_takes_a_clinical_or_free_text_field() -> None:
++    calls = _log_calls()
++    assert len(calls) > 60
++    refused = CLINICAL_KEYS | {"message", "error", "exc_info", "session_type"}
++    bad = [call for call in calls if refused & call[2] or ("user_id" in call[2] and STATE_KEYS & call[2])]
++    assert not bad
+diff --git a/services/diagnosis_service/tests/test_mvp_258_session_ownership_and_cas.py b/services/diagnosis_service/tests/test_mvp_258_session_ownership_and_cas.py
+index 3fa13ec..4fc7509 100644
+--- a/services/diagnosis_service/tests/test_mvp_258_session_ownership_and_cas.py
++++ b/services/diagnosis_service/tests/test_mvp_258_session_ownership_and_cas.py
+@@ -4,6 +4,7 @@ never fails a crisis turn. The crisis message is one of the shared phrase set an
+ from __future__ import annotations
+ 
+ import asyncio
++import functools
+ import json
+ import time
+ from types import SimpleNamespace
+@@ -16,6 +17,7 @@ import pytest
+ import redis.exceptions
+ from structlog.testing import capture_logs
+ 
++from services.diagnosis_service.src import api as diagnosis_api
+ from services.diagnosis_service.src.domain import service as service_module
+ from services.diagnosis_service.src.domain.models import (
+     DiagnosisSessionForbidden,
+@@ -46,7 +48,7 @@ from solace_clinical.phrases import load_phrase_set
+ from solace_common.enums import CrisisLevel
+ from solace_events.errors import EventPublishError
+ from solace_security.auth import TokenType
+-from solace_security.middleware import AuthenticatedUser, get_current_user
++from solace_security.middleware import AuthenticatedUser, authorize_subject, get_current_user
+ 
+ MARKER = "zqxmarker"
+ CRISIS_TEXT = f"{next(p.text for p in load_phrase_set().positive if p.min_level is CrisisLevel.CRITICAL)}. {MARKER}"
+@@ -272,15 +274,23 @@ async def test_mvp_258_api_maps_ownership_to_status(route, known) -> None:
+     assert (response.status_code, response.json()) == (FORBIDDEN if known else NOT_FOUND)
+ 
+ 
++class _NobodyIsAssigned:
++    async def is_assigned(self, clinician_id, subject_user_id):
++        return False
++
++    async def acknowledged_recent_episode(self, clinician_id, subject_user_id, *, within_hours=72):
++        return False
++
++
+ @pytest.mark.parametrize("role", ["clinician", "admin"])
+-async def test_mvp_258_a_clinician_reads_any_state_but_challenges_only_an_own_session(role) -> None:
++@pytest.mark.parametrize("route", ["state", "challenge"])
++async def test_mvp_258_a_role_alone_opens_no_foreign_session(monkeypatch, route, role) -> None:
++    """D-21 (WS-16.14): a clinician needs an assignment, and an admin has no path to the data."""
++    monkeypatch.setattr(diagnosis_api, "authorize_subject",
++                        functools.partial(authorize_subject, checker=_NobodyIsAssigned()), raising=False)
+     svc, caller = _svc(), uuid4()
+-    owner, sid = await _started(svc)
+-    requests = _requests(caller, sid)
+-    method, path, request = requests["state"]
+-    response = await _call(svc, caller, method, path, role, **request)
+-    assert response.status_code == 200 and response.json()["user_id"] == str(owner)
+-    method, path, request = requests["challenge"]
++    _, sid = await _started(svc)
++    method, path, request = _requests(caller, sid)[route]
+     response = await _call(svc, caller, method, path, role, **request)
+     assert (response.status_code, response.json()) == FORBIDDEN
+ 
+diff --git a/services/diagnosis_service/tests/test_mvp_314_status_permission.py b/services/diagnosis_service/tests/test_mvp_314_status_permission.py
+new file mode 100644
+index 0000000..a611645
+--- /dev/null
++++ b/services/diagnosis_service/tests/test_mvp_314_status_permission.py
+@@ -0,0 +1,27 @@
++"""MVP-314 (supporting): every service-token route in diagnosis checks a permission."""
++from __future__ import annotations
++
++import httpx
++import pytest
++
++from services.diagnosis_service.src.domain.service import DiagnosisService
++from services.diagnosis_service.src.main import create_application
++from solace_security.middleware import AuthenticatedService, find_unguarded_service_routes, get_current_service
++from solace_security.service_auth import resolve_service_permissions
++
++
++def test_mvp_314_no_unguarded_service_route() -> None:
++    assert find_unguarded_service_routes(create_application()) == []
++
++
++@pytest.mark.parametrize("service, status_code", [
++    ("orchestrator-service", 200), ("therapy-service", 200), ("personality-service", 403), ("analytics-service", 403)])
++async def test_mvp_314_only_a_service_that_may_read_diagnosis_gets_the_status(service, status_code) -> None:
++    app = create_application()
++    app.state.diagnosis_service = DiagnosisService()
++    app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(
++        service_name=service, permissions=resolve_service_permissions(service))
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
++        response = await client.get("/api/v1/diagnosis/status")
++    assert response.status_code == status_code
++    assert ("statistics" in response.json()) is (status_code == 200)
+diff --git a/tests/contracts/expected_failures.yaml b/tests/contracts/expected_failures.yaml
+index d4b7723..afe8127 100644
+--- a/tests/contracts/expected_failures.yaml
++++ b/tests/contracts/expected_failures.yaml
+@@ -6,11 +6,6 @@
+ # When the provider's test comes first, the task that writes the consumer's files removes the entry.
+ version: 1
+ entries:
+-  - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[orchestrator-diagnosis]"
+-    expected_failing_hop: provider_verification
+-    cause: '^AssertionError: no diagnosis test verifies orchestrator__diagnosis'
+-    target_wave: 2
+-    reason: "MVP-357: WS-16.12 verifies the pair in the diagnosis suite and removes the entry"
+   - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[client-orchestrator]"
+     expected_failing_hop: provider_verification
+     cause: '^AssertionError: no orchestrator test verifies client__orchestrator'

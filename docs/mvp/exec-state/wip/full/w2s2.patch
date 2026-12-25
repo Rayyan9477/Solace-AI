@@ -8684,36 +8684,22 @@ index 0c82288..32837ec 100644
              else:
                  merged[symptom.name] = symptom
 diff --git a/services/diagnosis_service/src/events.py b/services/diagnosis_service/src/events.py
-index cb0c719..43d6319 100644
+index cb0c719..92c1c3d 100644
 --- a/services/diagnosis_service/src/events.py
 +++ b/services/diagnosis_service/src/events.py
-@@ -3,10 +3,12 @@ Solace-AI Diagnosis Service - Domain Events.
- Event definitions and dispatcher for diagnosis workflow.
- """
- from __future__ import annotations
-+import re
- from collections.abc import Iterable
- from dataclasses import dataclass, field, replace
- from datetime import datetime, timezone
- from decimal import Decimal
-+from functools import lru_cache
- from typing import Any, Callable, Awaitable
- from uuid import UUID, uuid4
- import structlog
-@@ -23,6 +25,12 @@ SERVICE_NAME = "diagnosis-service"
+@@ -23,6 +23,11 @@ SERVICE_NAME = "diagnosis-service"
  # Safety flags whose name differs from the solace_clinical category code of the same risk (used by ``domain.risk``).
  _FLAG_TO_CATEGORY = {"harm_to_others": "homicidal_ideation"}
  
 +# ``diagnosis.completed`` knows three severities.
 +_COMPLETED_SEVERITY = {"MINIMAL": "MILD", "MILD": "MILD", "MODERATE": "MODERATE", "MODERATELY_SEVERE": "MODERATE",
 +                       "SEVERE": "SEVERE"}
-+_CODE_PATTERN = re.compile(r"[A-Z][0-9]{2}(\.[0-9]{1,3})?")
-+_UNSPECIFIED = "unspecified"
++_REDACTED = "redacted"  # the value that the outbox filter puts there too
 +
  EventHandler = Callable[["DiagnosisEvent"], Awaitable[None]]
  
  
-@@ -119,6 +127,7 @@ class DiagnosisRecordedEvent(DiagnosisEvent):
+@@ -119,6 +124,7 @@ class DiagnosisRecordedEvent(DiagnosisEvent):
      dsm5_code: str | None = None
      severity: SeverityLevel = SeverityLevel.MILD
      confidence: Decimal = Decimal("0.5")
@@ -8721,36 +8707,22 @@ index cb0c719..43d6319 100644
  
  
  @dataclass
-@@ -172,11 +181,23 @@ def _without_user_text(event: DiagnosisEvent) -> DiagnosisEvent:
-     return event
- 
- 
-+@lru_cache(maxsize=1)
-+def _own_disorders() -> frozenset[str]:
-+    """The disorder names of the rule-based generator. Any other name is free text of the model."""
-+    from .domain.differential import DifferentialGenerator  # the domain package imports this module
-+    generator = DifferentialGenerator()
-+    return frozenset(generator._format_disorder_name(disorder) for disorder in generator._dsm5_criteria)
-+
-+
- def to_kafka_event(event: DiagnosisEvent) -> Any:
-     """Convert local diagnosis event to canonical Kafka event for inter-service messaging.
+@@ -177,6 +183,10 @@ def to_kafka_event(event: DiagnosisEvent) -> Any:
  
      Maps diagnosis completion events to canonical schemas. Returns None for internal-only events, a safety flag
      included (the service publishes the crisis event itself), or if solace_events is not available.
 +
-+    ``diagnosis.completed`` leaves the service, so it holds no free text: a name that the model has made up can quote
-+    the user, and is sent as "unspecified", like anything that does not look like a code. The record keeps both.
++    ``diagnosis.completed`` leaves the service, so it holds neither the name nor the code of a diagnosis (D-24): the
++    outbox would replace and count them (``solace_events.payload_policy``). The record keeps both.
 +    ``stepped_care_level`` 0 means "not instrument-assessed": this service scores no questionnaire.
      """
      try:
          from solace_events.schemas import (
-@@ -201,17 +222,25 @@ def to_kafka_event(event: DiagnosisEvent) -> Any:
+@@ -201,17 +211,24 @@ def to_kafka_event(event: DiagnosisEvent) -> Any:
          primary = None
          if event.primary_diagnosis:
              severity_str = event.severity.value if hasattr(event.severity, "value") else str(event.severity)
 -            severity_map = {"MILD": "MILD", "MODERATE": "MODERATE", "SEVERE": "SEVERE"}
-+            known, code = event.primary_diagnosis in _own_disorders(), event.dsm5_code or ""
 +            if event.confidence < Decimal("0.50"):
 +                confidence = Confidence.LOW
 +            elif event.confidence < Decimal("0.70"):
@@ -8763,8 +8735,8 @@ index cb0c719..43d6319 100644
 -                condition_code=event.dsm5_code or "unspecified",
 -                condition_name=event.primary_diagnosis,
 -                confidence=Confidence.MODERATE,
-+                condition_code=code if _CODE_PATTERN.fullmatch(code) else _UNSPECIFIED,
-+                condition_name=event.primary_diagnosis if known else _UNSPECIFIED,
++                condition_code=_REDACTED,
++                condition_name=_REDACTED,
 +                confidence=confidence,
                  evidence_summary="",
 -                severity=severity_map.get(severity_str.upper(), "MODERATE"),
@@ -10260,7 +10232,7 @@ index 6159fa1..841bbea 100644
  
      @pytest.mark.asyncio
 diff --git a/services/diagnosis_service/tests/test_end_session_persistence.py b/services/diagnosis_service/tests/test_end_session_persistence.py
-index c103117..02fe70a 100644
+index c103117..3d152ff 100644
 --- a/services/diagnosis_service/tests/test_end_session_persistence.py
 +++ b/services/diagnosis_service/tests/test_end_session_persistence.py
 @@ -1,20 +1,29 @@
@@ -10296,7 +10268,7 @@ index c103117..02fe70a 100644
  from services.diagnosis_service.src.domain.differential import (
      DifferentialGenerator,
      DifferentialSettings,
-@@ -27,24 +36,62 @@ from services.diagnosis_service.src.domain.symptom_extractor import (
+@@ -27,24 +36,63 @@ from services.diagnosis_service.src.domain.symptom_extractor import (
      SymptomExtractor,
      SymptomExtractorSettings,
  )
@@ -10323,6 +10295,7 @@ index c103117..02fe70a 100644
 +    CapturingPublisher,
 +    fake_runtime,
 +)
++from solace_events.payload_policy import redact_payload
 +from solace_infrastructure.runtime import StartupDependencyError
 +
 +MARKER = "zqxmarker"
@@ -10363,7 +10336,7 @@ index c103117..02fe70a 100644
  @pytest.mark.asyncio
  async def test_end_session_propagates_persistence_failure() -> None:
      service = _service_with_repo(_FailingRepo())
-@@ -56,9 +103,229 @@ async def test_end_session_propagates_persistence_failure() -> None:
+@@ -56,9 +104,217 @@ async def test_end_session_propagates_persistence_failure() -> None:
          initial_context={},
          previous_session_id=None,
      )
@@ -10405,7 +10378,7 @@ index c103117..02fe70a 100644
 +    [event], [record] = publisher.events, await repo.list_user_records(owner)
 +    assert (event.event_type, event.assessment_id, event.session_id, event.user_id) == (
 +        "diagnosis.completed", record.id, sid, owner)
-+    assert record.primary_diagnosis == end.final_differential.primary.name == event.primary_hypothesis.condition_name
++    assert record.primary_diagnosis == end.final_differential.primary.name != event.primary_hypothesis.condition_name
 +    # In this process the event is dispatched as before.
 +    [local] = [e for e in dispatcher.events if isinstance(e, DiagnosisRecordedEvent)]
 +    assert local.record_id == record.id and local.event_id == event.metadata.event_id
@@ -10488,27 +10461,15 @@ index c103117..02fe70a 100644
 +    assert _kafka(primary_diagnosis="").primary_hypothesis is None
 +
 +
-+@pytest.mark.parametrize(("name", "code", "sent"), [
-+    ("Panic Disorder", "F41.0", ("Panic Disorder", "F41.0")),
-+    ("Generalized Anxiety Disorder", None, ("Generalized Anxiety Disorder", "unspecified")),
-+    (f"Grief: {MARKER}", "F43.21", ("unspecified", "F43.21")),
-+    (f"Panic Disorder {MARKER}", f"F41.0 {MARKER}", ("unspecified", "unspecified")),
-+    ("Panic Disorder", MARKER, ("Panic Disorder", "unspecified")),
-+    ("Panic Disorder", "F41.0\n", ("Panic Disorder", "unspecified")),
-+    (f"{MARKER}", "", ("unspecified", "unspecified"))])
-+def test_mvp_253_the_free_text_of_the_model_never_leaves_the_service(name, code, sent) -> None:
++@pytest.mark.parametrize(("name", "code"), [
++    ("Panic Disorder", "F41.0"), ("Generalized Anxiety Disorder", None), (f"Grief: {MARKER}", f"F43.21 {MARKER}")])
++def test_mvp_253_no_diagnosis_leaves_the_service(name, code) -> None:
++    """D-24: neither its name nor its code. The service sends the fixed value itself, so the filter of the outbox has
++    nothing to replace, to count or to log (WS-06.12)."""
 +    event = _kafka(primary_diagnosis=name, dsm5_code=code)
-+    assert (event.primary_hypothesis.condition_name, event.primary_hypothesis.condition_code) == sent
-+    assert MARKER not in str(event.to_dict())
-+
-+
-+@pytest.mark.asyncio
-+async def test_mvp_253_every_disorder_of_the_rules_keeps_its_name() -> None:
-+    generator = DifferentialGenerator(DifferentialSettings())
-+    for disorder, criteria in generator._dsm5_criteria.items():
-+        sent = _kafka(primary_diagnosis=generator._format_disorder_name(disorder), dsm5_code=criteria["dsm5_code"])
-+        assert sent.primary_hypothesis.condition_name == generator._format_disorder_name(disorder)
-+        assert sent.primary_hypothesis.condition_code == criteria["dsm5_code"]
++    assert (event.primary_hypothesis.condition_name, event.primary_hypothesis.condition_code) == ("redacted", "redacted")
++    assert name not in str(event.to_dict()) and MARKER not in str(event.to_dict())
++    assert redact_payload(event.event_type, event.to_dict())[1] == []
 +
 +
 +@pytest.mark.asyncio
@@ -69400,7 +69361,7 @@ index 0000000..f28ec26
 +    assert {row["event_payload"]["erasure_request_id"] for row in reports} == {str(request_id)} and len(reports) == 2
 diff --git a/tests/realinfra/diagnosis-service/test_mvp_128_records_real_pg.py b/tests/realinfra/diagnosis-service/test_mvp_128_records_real_pg.py
 new file mode 100644
-index 0000000..992d74e
+index 0000000..dbf40fa
 --- /dev/null
 +++ b/tests/realinfra/diagnosis-service/test_mvp_128_records_real_pg.py
 @@ -0,0 +1,568 @@
@@ -69565,7 +69526,7 @@ index 0000000..992d74e
 +    assert event["source_service"] == "diagnosis-service"
 +    payload, primary = event["event_payload"], end.final_differential.primary
 +    assert payload["assessment_id"] == str(rrow["id"]) and payload["session_id"] == str(sid)
-+    assert payload["primary_hypothesis"]["condition_name"] == primary.name
++    assert payload["primary_hypothesis"]["condition_name"] == "redacted" and primary.name not in str(payload)
 +    with acting_as_user(str(user_a)):
 +        [record], stored = await repo.list_user_records(user_a), await repo.get_session(sid)
 +    assert (record.primary_diagnosis, record.dsm5_code, record.icd11_code) == (

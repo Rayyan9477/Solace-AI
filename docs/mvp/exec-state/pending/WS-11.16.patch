@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-11.16-report.md b/docs/mvp/exec-state/reports/WS-11.16-report.md
 new file mode 100644
-index 0000000..721a2e1
+index 0000000..edb4976
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-11.16-report.md
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,154 @@
 +# WS-11.16: every WebSocket frame checks the token again; re-auth and close 4401 (MVP-163)
 +
 +One run with WS-11.17 and WS-11.19 (own reports). Trees: `WS-11.16:base` 69a975c5, `WS-11.16:done` 19017751 (this task alone), `WS-11.16:head` (all three). No git writes.
@@ -127,6 +127,37 @@ index 0000000..721a2e1
 +- The 4 reds: `072 ..large_refused_frame_is_read_quickly[names]`, `160 ..flood_of_long_messages..[many_users]`, `297 ..never_holds_the_event_loop[one_message]`, `297 ..fails_late..`. Each is a limit on the clock; none of them is in a file of this round, and the service code did not change. The same four tests failed in fix round 1. Run on their own, all 4 passed.
 +
 +Open: `158 ..without_redis_the_chat_stays_open[_hangs]` has an upper bound of 1.0 s for two waits of 0.2 s. It fails when each wake-up is 0.3 s late and passes at 0.15 s. I left it: it is a limit on how long the user waits, not a count that needs time, and a higher bound would weaken it.
++
++## Fix round 3
++Trees: `WS-11.16:fix3-base` 00cc86dc, `WS-11.16:fix3-head`. The one finding (R2-SPEC-1) is closed. Only two test files changed: `test_mvp_163_ws_token_lifecycle.py` and `ws_wire.py`; the service code is that of `fix2-head`, and no case was added or removed.
++
++| Test | Change |
++|---|---|
++| `163 ..an_idle_socket_closes_when_its_token_ends` | the 0.2 s and the upper bound both count from `connected`, taken after the handshake |
++| `163 ..the_checks_do_not_put_off_the_idle_close` (same weakness, not in the finding) | the 1.0 s count from the first frame that the server sent (`Wire.greeted_at`), not from before the handshake |
++
++One difference from the proposed fix: it left the upper bound as it was, counted from before the handshake. Then a slow handshake raises the bound, and the mutant lives. Handshakes of 0.07 s and 0.23 s occurred among 60 runs here; most took 2 to 20 ms. The new bound is safe for correct code: one check in the handshake, one at the start of the wait, then one for each 0.05 s.
++
++RED: these are gaps in the tests, so the RED is the mutant (on a copy, removed). "Slow" is a pytest plugin outside the repo that makes the handshake 0.3 s longer.
++
++| Mutant | Handshake | Before | Proposed fix | Now |
++|---|---|---|---|---|
++| checks twice as often | normal | killed 12 of 20 | 20 of 20 | 20 of 20 |
++| checks twice as often | slow | 0 of 3 | 0 of 3 | 3 of 3 |
++| idle close after 80 % of its time | slow | 0 of 3 | not changed by it | 3 of 3 |
++
++GREEN: both tests passed 20 of 20 runs: 5 each with a normal handshake, a slow one, every timer 0.3 s late, and both together. The other time limits in the test files of the three tasks were read: their clock starts after the handshake, or they have an upper bound only, which a slow handshake makes stricter.
++
++Regression (load 8 to 16 on 4 cores, two processes):
++| Suite | Result |
++|---|---|
++| `services/orchestrator_service/tests` (two parts) | 7968 passed, 8 failed |
++| `tests/integration` | 435 passed |
++| `tests/contracts`, `test_service_conformance.py` | 152 passed, 6 xfailed |
++| `test_mvp_211_container_entry.py` without the image builds | 42 passed |
++
++- The 8 reds: `072 ..large_refused_frame_is_read_quickly` (strings, quotes, escaped_quotes), `160 ..flood_of_long_messages..[many_users]`, `160 ..refused_callers_cannot_keep..[many_users]`, `297 ..refused_batch_of_tiny_messages..`, `297 ..high_message_does_not_wait_long..[30.0-CRITICAL]`, `297 ..fails_late..`. None of these files uses `ws_wire.py`, and the service code did not change. Each passed in two runs on its own.
++- The real-infrastructure tests were not run again: nothing that they use changed.
 diff --git a/docs/mvp/exec-state/reports/WS-11.17-report.md b/docs/mvp/exec-state/reports/WS-11.17-report.md
 new file mode 100644
 index 0000000..e8dee51

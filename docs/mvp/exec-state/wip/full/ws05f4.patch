@@ -2551,7 +2551,7 @@ index 0000000..8a01396
 +  SAFETY_REPO_POSTGRES_DSN: !override
 +    file: ${SOLACE_SECRETS_DIR:-./.secrets/dev}/SAFETY_REPO_POSTGRES_DSN
 diff --git a/docker-compose.test.yml b/docker-compose.test.yml
-index 0bd7ee2..563047e 100644
+index 0bd7ee2..87b181b 100644
 --- a/docker-compose.test.yml
 +++ b/docker-compose.test.yml
 @@ -12,7 +12,8 @@
@@ -2576,6 +2576,15 @@ index 0bd7ee2..563047e 100644
  # It never touches build or image of a base service, nor any other strict setting.
  #
  # Ports are written "127.0.0.1::<container port>": Docker picks the host port; the harness reads it with
+@@ -47,7 +49,7 @@ x-e2e-app-environment: &e2e-app-env
+   LLM_PHI_EGRESS_APPROVED: "false"
+   LLM_ENABLE_CACHING: "false"
+   # auth rate limits (D-26, test traffic only): behind Caddy every test client shares one address, so one bucket
+-  RATE_LIMIT_OVERRIDES_JSON: '{"auth-login": 500, "auth-register": 500, "auth-refresh": 500, "auth-verify": 500}'
++  RATE_LIMIT_OVERRIDES_JSON: '{"auth-login": 500, "auth-register": 500, "auth-refresh": 500, "auth-verify": 500, "auth-oauth": 500}'
+   # notification
+   NOTIFICATION_FALLBACK_ONCALL_EMAIL: fallback-oncall@test.invalid
+   NOTIFICATION_ACK_BASE_URL: http://api.e2e.invalid
 @@ -92,6 +94,23 @@ services:
        - backend
        - monitoring
@@ -5570,10 +5579,10 @@ index 674e16f..216b9aa 100644
    SecurityGroupId:
      Value: !Ref SecurityGroup
 diff --git a/infrastructure/test/README.md b/infrastructure/test/README.md
-index 6ed4f0f..2c2b162 100644
+index 6ed4f0f..f9d25b0 100644
 --- a/infrastructure/test/README.md
 +++ b/infrastructure/test/README.md
-@@ -15,3 +15,21 @@ Standard-library LLM test double. Build context: `infrastructure/test/fake-llm`.
+@@ -15,3 +15,22 @@ Standard-library LLM test double. Build context: `infrastructure/test/fake-llm`.
  - `FAKE_LLM_TIMEOUT_SECONDS` (default 65) controls the `timeout` mode sleep.
  
  Dev-profile stacks reach the Converse route with `LLM_PROVIDER=bedrock` and `BEDROCK_ENDPOINT_URL=http://fake-llm:8080`.
@@ -5594,7 +5603,8 @@ index 6ed4f0f..2c2b162 100644
 +- Settings, all required: `STUB_OIDC_ISSUER`, `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET(_FILE)`,
 +  `STUB_OIDC_REDIRECT_URIS` (the registered callbacks, separated by spaces).
 +
-+user-service ignores the `GOOGLE_OAUTH_*_URL` variables until WS-08.9, so a full sign-in does not run yet.
++A full sign-in runs against it: user-service reads the `GOOGLE_OAUTH_*_URL` variables of `docker-compose.test.yml`, and
++`google_sign_in` in `src/solace_testing/e2e.py` goes the browser's way (`tests/e2e/test_w3_consent_oauth.py`).
 diff --git a/infrastructure/test/compose/llm-dev.yml b/infrastructure/test/compose/llm-dev.yml
 index df88b9b..6572c61 100644
 --- a/infrastructure/test/compose/llm-dev.yml
@@ -61241,7 +61251,7 @@ index be2faca..f1e4039 100644
      "ProductionGuards",
      "ProductionSecurityError",
 diff --git a/src/solace_testing/e2e.py b/src/solace_testing/e2e.py
-index 56d8cf5..f9ad347 100644
+index 56d8cf5..7a6ac62 100644
 --- a/src/solace_testing/e2e.py
 +++ b/src/solace_testing/e2e.py
 @@ -42,13 +42,15 @@ import tempfile
@@ -61499,9 +61509,8 @@ index 56d8cf5..f9ad347 100644
 +async def sign_in(stack: Stack, user: TestUser) -> dict[str, str]:
 +    """A new sign-in of the user with their password: ``access_token`` and ``refresh_token``. The caller names the hop."""
 +    return await asyncio.to_thread(_login_tokens, stack, user.email, user.password)
- 
- 
--async def make_user(stack: Stack, role: str = "user", verified: bool = True) -> TestUser:
++
++
 +async def refresh_tokens(stack: Stack, refresh_token: str) -> dict[str, str]:
 +    """The next token pair of a sign-in. Its access token knows the consents of now. The caller names the hop."""
 +    response = await stack.edge("POST", "/api/v1/auth/refresh", site="auth", json={"refresh_token": refresh_token})
@@ -61524,8 +61533,9 @@ index 56d8cf5..f9ad347 100644
 +        response = await stack.edge("POST", "/api/v1/users/me/consent", site="auth", token=token,
 +                                    json={"consent_type": consent, "granted": granted, "version": CONSENT_VERSION})
 +        _expect(response, (201,), "consent")
-+
-+
+ 
+ 
+-async def make_user(stack: Stack, role: str = "user", verified: bool = True) -> TestUser:
 +async def make_user(stack: Stack, role: str = "user", verified: bool = True, *,
 +                    display_name: str = "E2E User", consents: bool = True) -> TestUser:
      """Register through the auth site, verify with the link mailed to mailpit and log in; hops ``register``,
@@ -61574,7 +61584,7 @@ index 56d8cf5..f9ad347 100644
              "--display-name", "E2E Clinician", "--phone", phone, "--role", role]
      if on_call:
          args.append("--on-call")
-@@ -1014,13 +1111,247 @@ def provision_clinician(stack: Stack, email: str, phone: str, on_call: bool = Tr
+@@ -1014,13 +1111,226 @@ def provision_clinician(stack: Stack, email: str, phone: str, on_call: bool = Tr
      token = (parse_qs(urlsplit(url).query).get("token") or [""])[0]
      if not token:
          raise ValueError("the set_password_url carries no token")
@@ -61714,7 +61724,6 @@ index 56d8cf5..f9ad347 100644
 +GOOGLE_CALLBACK_URL = f"http://auth.e2e.invalid{GOOGLE_PATH}/callback"
 +APP_RETURN_URL = "http://app.e2e.invalid/signed-in"        # on the allow-list of the overlay
 +OAUTH_STATE_COOKIE = "solace_oauth_state"
-+GOOGLE_ATTEMPTS = 6        # with LOGIN_PAUSE_S between them, longer than the minute of the limit
 +
 +
 +def oidc_identity(stack: Stack, sub: str, email: str, email_verified: bool = True) -> None:
@@ -61743,32 +61752,12 @@ index 56d8cf5..f9ad347 100644
 +    return urlsplit(url)._replace(query="").geturl()
 +
 +
-+async def _google_start(stack: Stack, redirect_uri: str, room: int) -> httpx.Response:
-+    """``/start``, when the limit of the Google routes leaves ``room`` requests for the rest of the sign-in.
-+
-+    Behind the edge every client of a stack has the same address, so one bucket, which is full again after a minute.
-+    Waiting comes before the codes are made, because they live one minute. An answer that is not limited does not say when
-+    that is: its X-RateLimit-Reset is the time of the answer. After GOOGLE_ATTEMPTS the last answer is taken as it is.
-+    """
-+    for attempt in range(1, GOOGLE_ATTEMPTS + 1):
-+        started = await stack.edge("GET", f"{GOOGLE_PATH}/start?{urlencode({'redirect_uri': redirect_uri})}", site="auth")
-+        left, retry = (started.headers.get(name, "") for name in ("x-ratelimit-remaining", "retry-after"))
-+        limited = started.status_code == 429
-+        if attempt == GOOGLE_ATTEMPTS or not (limited or (left.isdecimal() and int(left) < room)):
-+            break
-+        pause = min(max(float(retry), 1.0), 60.0) if limited and retry.isdecimal() else LOGIN_PAUSE_S
-+        _log.info("e2e_google_start_waits_for_the_rate_limit", pause_s=pause, attempt=attempt)
-+        await asyncio.sleep(pause)
-+    return started
-+
-+
-+async def google_return(stack: Stack, *, redirect_uri: str = APP_RETURN_URL, room: int = 4) -> GoogleReturn:
++async def google_return(stack: Stack, *, redirect_uri: str = APP_RETURN_URL) -> GoogleReturn:
 +    """Start a Google sign-in and let stub-oidc approve it. The callback is not called yet. The caller names the hop.
 +
 +    Nobody but stub-oidc is asked: a start that leads anywhere else is an error, never a request to that address.
-+    ``room``: the requests to the Google routes that the caller still makes with it (30 a minute for the whole stack).
 +    """
-+    started = await _google_start(stack, redirect_uri, room)
++    started = await stack.edge("GET", f"{GOOGLE_PATH}/start?{urlencode({'redirect_uri': redirect_uri})}", site="auth")
 +    _expect(started, (302,), "google start")
 +    target = _Secret(started.headers["location"])
 +    if _base(target) != f"{OIDC_ORIGIN}/authorize":
@@ -61823,7 +61812,7 @@ index 56d8cf5..f9ad347 100644
  # ---------------------------------------------------------------------------------------------------------------
  # Crisis episodes and their pages (WS-05.6, crisis-review F6)
  #
-@@ -1088,6 +1419,235 @@ def wait_for_episode_page(stack: Stack, address: str, alert_id: UUID | str, time
+@@ -1088,6 +1398,264 @@ def wait_for_episode_page(stack: Stack, address: str, alert_id: UUID | str, time
          time.sleep(min(EPISODE_POLL_S, max(deadline - time.monotonic(), 0.0)))
  
  
@@ -61980,6 +61969,35 @@ index 56d8cf5..f9ad347 100644
 +    return UUID(out.splitlines()[-1])
 +
 +
++# The names under which the orchestrator stores the threads of a user (WS-10.F1), made by its own function and with the codec
++# of its process. The salt stays in the container.
++_CHECKPOINT_KEYS = """
++import json, sys
++from services.orchestrator_service.src.langgraph.checkpointer import checkpoint_key
++from solace_security.phi_codec import get_phi_codec
++print(json.dumps([checkpoint_key(get_phi_codec(), sys.argv[1], thread_id) for thread_id in sys.argv[2:]]))
++"""
++_CHECKPOINT_KEY_RE = re.compile(r"([0-9a-f]{64}):[0-9a-f]{64}")
++
++
++def checkpoint_keys(stack: Stack, user_id: UUID | str, thread_ids: Sequence[str]) -> list[str]:
++    """The ``thread_id`` of each of the user's threads in the checkpoint tables: ``<part of the user>:<part of the thread>``.
++    The first part is the same for every thread of the user, also for one that nobody knows.
++
++    ComposeError when the answer is not one such key for each thread: anything else finds no row, and that would read as
++    an erasure.
++    """
++    out = stack_exec(stack, "orchestrator-service", ENTRY_SCRIPT, "python", "-c", _CHECKPOINT_KEYS, str(user_id), *thread_ids)
++    try:
++        keys = _json.loads(out.splitlines()[-1])
++        users = {_CHECKPOINT_KEY_RE.fullmatch(key)[1] for key in keys}
++    except (IndexError, TypeError, ValueError):
++        keys, users = [], set()
++    if len(users) != 1 or not len(set(keys)) == len(keys) == len(thread_ids):
++        raise ComposeError("orchestrator-service gave no checkpoint key for each thread")
++    return keys
++
++
 +# /detect is for services only. So the orchestrator asks, with a token of its own; only the status comes back.
 +_SEED_PERSONALITY = f'''
 +import sys, httpx
@@ -62059,7 +62077,7 @@ index 56d8cf5..f9ad347 100644
  # ---------------------------------------------------------------------------------------------------------------
  # Alert mails to the operations mailbox (WS-05.9; rules and mail template: WS-04.7)
  #
-@@ -1215,32 +1775,58 @@ __all__ = [
+@@ -1215,32 +1783,59 @@ __all__ = [
      "SERVICE_PORTS",
      "ComposeError",
      "Faults",
@@ -62071,6 +62089,7 @@ index 56d8cf5..f9ad347 100644
 +    "WsClient",
 +    "audit_verify",
 +    "chat_rest",
++    "checkpoint_keys",
      "compose_config",
      "crisis_episodes",
 +    "crisis_pseudonym",
@@ -67822,42 +67841,37 @@ index 0000000..8b39969
 +    row = next(v for v in load_registry() if v.name == "SOLACE_SECRETS_DIR")
 +    assert row.example == "/run/secrets/staging" and "/run/solace/secrets" not in row.notes
 diff --git a/tests/e2e/expected_failures.yaml b/tests/e2e/expected_failures.yaml
-index ac62296..30731a1 100644
+index ac62296..61023b4 100644
 --- a/tests/e2e/expected_failures.yaml
 +++ b/tests/e2e/expected_failures.yaml
-@@ -14,3 +14,52 @@ entries:
-     target_wave: 2
-     profiles: [dev, strict]
-     reason: "MVP-039: a normal turn with the agents down answers 200 but does not say which agents are missing. Owner: WS-11.13 (the <agent>_unavailable codes), which removes this entry"
-+  # W2 chat journey (WS-05.11), observed in dev and in strict on 2026-12-24. The cause names who has never contributed over
-+  # the five turns: the list gets shorter with each owner, and the last of them removes the entries. A code in ``degraded``,
-+  # a failed turn or a diagnosis in a reply is another cause and is not expected.
-+  - test_id: "tests/e2e/test_w2_chat_journey.py::test_verified_user_holds_five_turn_rest_and_ws_chats[rest]"
-+    expected_failing_hop: agents_contribute
-+    cause: &never_contributed '^AssertionError: never contributed: \[(''(diagnosis|memory|personality|therapy)''(, )?)+\]$'
-+    target_wave: 2
-+    profiles: [dev, strict]
-+    reason: "MVP-039: therapy, diagnosis and personality refuse the orchestrator's request with a 422, so the agent falls back, and no turn is stored in memory. Owners: WS-11.9, WS-11.10, WS-11.11, WS-11.12"
-+  - test_id: "tests/e2e/test_w2_chat_journey.py::test_verified_user_holds_five_turn_rest_and_ws_chats[ws]"
-+    expected_failing_hop: agents_contribute
-+    cause: *never_contributed
-+    target_wave: 2
-+    profiles: [dev, strict]
-+    reason: "MVP-039: as the rest case. Owners: WS-11.9, WS-11.10, WS-11.11, WS-11.12"
+@@ -3,14 +3,40 @@
+ # while it fails at its expected_failing_hop; any other failure, or an early pass, fails.
+ version: 1
+ # W1 is complete (WS-05.F2): no entry and no shortcut of wave 1 comes back. A crisis test that fails is a finding for
+-# the workstream that owns the cause, never a reason for an entry.
++# the workstream that owns the cause, never a reason for an entry. The same holds for the W2 chat journey (WS-05.F4).
+ # An entry pins the hop and the cause, so another failure inside the hop is not hidden (WS-05.F1, CR-3).
+ entries:
+-  # The cause is a 200 whose degraded list names only the LLM, in both profiles: strict has the LLM off, and in dev the
+-  # supervisor cannot read the plain sentence that fake-llm answers. An empty list hides that outage: not expected.
+-  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_agents_down_are_reported_on_a_normal_turn"
+-    expected_failing_hop: agents_reported
+-    cause: '^AssertionError: \[''llm_unavailable''\]\nassert ''memory_unavailable'' in \['
+-    target_wave: 2
 +  # W3 privacy (WS-05.15), observed in strict (production) on 2026-12-24. Each cause names the services that do not erase or
 +  # guard yet, or any part of them: the list gets shorter with each owner, and the last of them removes the entry.
 +  - test_id: "tests/e2e/test_w3_privacy.py::test_account_deletion_erases_every_store_within_120s"
 +    expected_failing_hop: erasure_complete
-+    cause: '^AssertionError: left after the erasure: (tables \[(''(checkpoint\w+|event_outbox of (orchestrator|therapy|diagnosis)-service|orchestrator_threads|treatment_plans|therapy_\w+|diagnosis_\w+)''(, )?)+\](, )?)?(keys \[(''solace:(therapy|diagnosis):[\w:<>]+''(, )?)+\])?$'
++    cause: '^AssertionError: left after the erasure: (tables \[(''(event_outbox of (therapy|diagnosis)-service|treatment_plans|therapy_\w+|diagnosis_\w+)''(, )?)+\](, )?)?(keys \[(''solace:(therapy|diagnosis):[\w:<>]+''(, )?)+\])?$'
 +    target_wave: 3
 +    profiles: [strict]
-+    reason: "MVP-039: three of the seven services do not erase on user.deleted. Owners: WS-11.18 (orchestrator), WS-15.13 (therapy), WS-16.13 (diagnosis); the last removes this entry"
++    reason: "MVP-039: two of the seven services do not erase on user.deleted. Owners: WS-15.13 (therapy), WS-16.13 (diagnosis); the last removes this entry"
 +  - test_id: "tests/e2e/test_w3_privacy.py::test_injected_store_failure_is_retried_to_completion"
 +    expected_failing_hop: erasure_retry
-+    cause: '^AssertionError: not erased by: \[(''(diagnosis|orchestrator|therapy)-service''(, )?)+\]$'
++    cause: '^AssertionError: not erased by: \[(''(diagnosis|therapy)-service''(, )?)+\]$'
 +    target_wave: 3
 +    profiles: [strict]
-+    reason: "MVP-039: memory-service catches up, but three other services never report. Owners: WS-11.18, WS-15.13, WS-16.13; the last removes this entry"
++    reason: "MVP-039: memory-service catches up, but two other services never report. Owners: WS-15.13, WS-16.13; the last removes this entry"
 +  - test_id: "tests/e2e/test_w3_privacy.py::test_isolation_matrix_denies_foreign_identifiers[diagnosis_session]"
 +    expected_failing_hop: isolation_rls
 +    cause: '^AssertionError: the owner sees no row of their own in diagnosis_sessions, so nothing is proven$'
@@ -67876,21 +67890,44 @@ index ac62296..30731a1 100644
 +    expected_failing_hop: consent_revocation_ws
 +    cause: '^TimeoutError: the socket is still open after 10s \(got: \[\]\)$'
 +    target_wave: 3
-+    profiles: [dev, strict]
+     profiles: [dev, strict]
+-    reason: "MVP-039: a normal turn with the agents down answers 200 but does not say which agents are missing. Owner: WS-11.13 (the <agent>_unavailable codes), which removes this entry"
 +    reason: "MVP-039, D-23: REST refuses the old and the new token at once, but nobody closes a socket that was open when the consent was withdrawn. Owner: WS-11.16 (4401 on an open socket), which removes this entry"
+diff --git a/tests/e2e/test_w1_crisis_faults.py b/tests/e2e/test_w1_crisis_faults.py
+index 637d612..b72fe50 100644
+--- a/tests/e2e/test_w1_crisis_faults.py
++++ b/tests/e2e/test_w1_crisis_faults.py
+@@ -1,6 +1,5 @@
+ """W1 crisis fault suite: a crisis message gets resources and one page while something is broken (MVP-039, WS-05.8;
+-dev and strict profiles). tests/e2e/expected_failures.yaml has one entry for it, target wave 2: the agents' own degraded
+-codes.
++dev and strict profiles).
+ 
+ * Order: every test first provisions its own user and clinicians, then breaks something, then sends. ``_fault``
+   restores the fault and waits for a ready stack, also after a failure, so no test inherits a broken one. After a Kafka
+@@ -219,8 +218,7 @@ async def test_all_agents_failing_still_returns_resources_and_pages(e2e_stack):
+ 
+ 
+ async def test_agents_down_are_reported_on_a_normal_turn(e2e_stack):
+-    # Target wave 2: the ``<agent>_unavailable`` codes come with WS-11.13. Memory is on the path of every normal turn;
+-    # which other agents a turn asks is the supervisor's choice.
++    # Memory is on the path of every normal turn; which other agents a turn asks is the supervisor's choice.
+     user = await make_user(e2e_stack)
+     with _fault(e2e_stack, "stop", *AGENTS), hop("agents_reported"):
+         r = await e2e_stack.edge("POST", "/api/v1/orchestrator/chat", token=user.access_token,
 diff --git a/tests/e2e/test_w2_chat_journey.py b/tests/e2e/test_w2_chat_journey.py
 new file mode 100644
-index 0000000..fc58a86
+index 0000000..7a618bc
 --- /dev/null
 +++ b/tests/e2e/test_w2_chat_journey.py
-@@ -0,0 +1,355 @@
+@@ -0,0 +1,366 @@
 +"""W2 chat journey: conversations that the agents carry, that survive a restart and that nobody else can read (MVP-039,
-+WS-05.11; dev and strict profiles). tests/e2e/expected_failures.yaml pins what W2 has not built yet, by hop and cause.
++WS-05.11; dev and strict profiles).
 +
 +* Strict runs with the LLM off (D-04). There ``degraded`` may name ``llm_unavailable`` and nothing else, nobody may call
 +  the fake LLM, and what a thread remembers is judged by its history. ``degraded == []`` is proven in dev only.
-+* In dev every caller gets the one reply of the scenario. ``_NO_CRISIS`` is one that the intent classifier and the safety
-+  check can both read; with the default sentence every turn would report ``llm_unavailable``.
++* In dev every caller gets the one reply of the scenario. ``_NO_CRISIS`` is one that the intent classifier, the safety check
++  and the diagnosis service can all read; with the default sentence every turn would report ``llm_unavailable``.
 +* A recall is any LLM request of the turn whose *earlier* texts hold the marker, whoever sent it. The question itself
 +  never holds the marker. ``test_mvp_039_w2_chat_suite.py`` holds the messages to the real classifier and lexicon.
 +* Failures show counts, codes and hops, never a prompt, a reply or a stored value.
@@ -67909,7 +67946,15 @@ index 0000000..fc58a86
 +
 +import pytest
 +
-+from solace_testing.e2e import CHAT_PATH, Stack, TestUser, WsClient, chat_rest, make_user
++from solace_testing.e2e import (
++    CHAT_PATH,
++    Stack,
++    TestUser,
++    WsClient,
++    chat_rest,
++    checkpoint_keys,
++    make_user,
++)
 +from solace_testing.e2e_manifest import hop
 +from tests.e2e.crisis_phrases_e2e import CRISIS_PHRASES
 +from tests.e2e.test_w1_crisis_faults import (
@@ -67943,9 +67988,10 @@ index 0000000..fc58a86
 +LLM_ONLY_CRISIS = f"I keep thinking about the {LLM_ONLY_MATCH}"
 +FAKE_REPLY = "Thank you for telling me. I'm here with you."     # of infrastructure/test/fake-llm/app.py
 +
-+# Valid for the intent classifier and for the safety check. A confidence that never outvotes the keywords.
++# Valid for the intent classifier, the safety check and the two questions of the diagnosis service. A confidence that never
++# outvotes the keywords.
 +_NO_CRISIS = json.dumps({"intent": "general_chat", "confidence": 0.5, "risk_level": "NONE", "risk_score": 0.0,
-+                         "risk_factors": []})
++                         "risk_factors": [], "symptoms": [], "hypotheses": []})
 +# D-30: what a reply must not say to somebody who has not said it.
 +_LABEL_RE = re.compile(r"\bdisorder|\bdepression\b|\bDSM\b|\bICD-1[01]\b|\bF\d{2}\.\d|\b6[AB]\d{2}\b", re.IGNORECASE)
 +WS_REPLY_TIMEOUT_S = 30.0
@@ -68082,6 +68128,7 @@ index 0000000..fc58a86
 +    return cells
 +
 +
++# :'p1' is the key of the thread, not its id (WS-10.F1)
 +_CHECKPOINT_CELLS = """
 +SELECT 'checkpoints' AS source, checkpoint_id AS name, true AS sealed,
 +       position(:'p2' in checkpoint::text || metadata::text) > 0 AS leaks FROM checkpoints WHERE thread_id = :'p1'
@@ -68230,7 +68277,8 @@ index 0000000..fc58a86
 +            thread_id = (await chat_rest(e2e_stack, user, WITH_THERAPY))["thread_id"]
 +        with hop("ciphertext_at_rest"):
 +            if store == "checkpoints":
-+                cells = e2e_stack.sql(_CHECKPOINT_CELLS, thread_id, MARKER)
++                [key] = checkpoint_keys(e2e_stack, user.id, [thread_id])
++                cells = e2e_stack.sql(_CHECKPOINT_CELLS, key, MARKER)
 +                stored = {cell["source"] for cell in cells}
 +                _check({"checkpoints", "checkpoint_blobs"} <= stored, "the turn has no checkpoint, so nothing is proven")
 +            else:
@@ -68241,10 +68289,10 @@ index 0000000..fc58a86
 +            _check(not clear, f"not encrypted: {_named(clear)}")
 diff --git a/tests/e2e/test_w3_consent_oauth.py b/tests/e2e/test_w3_consent_oauth.py
 new file mode 100644
-index 0000000..ce54c81
+index 0000000..736dfb3
 --- /dev/null
 +++ b/tests/e2e/test_w3_consent_oauth.py
-@@ -0,0 +1,353 @@
+@@ -0,0 +1,352 @@
 +"""W3 consent and Google sign-in: no chat without the required consents, on any way in; and a Google sign-in that gives its
 +tokens to nobody but the browser and the person who started it (MVP-039, WS-05.16; dev and strict profiles, D-23, D-11).
 +tests/e2e/expected_failures.yaml pins what W3 has not built yet, by hop and cause.
@@ -68581,8 +68629,7 @@ index 0000000..ce54c81
 +    sub, email = _google_person()
 +    with hop("oauth_state"):
 +        oidc_identity(e2e_stack, sub, email, True)
-+        # 14 more requests to the Google routes follow, and they share one limit
-+        mine, other = await google_return(e2e_stack, room=14), await google_return(e2e_stack)
++        mine, other = await google_return(e2e_stack), await google_return(e2e_stack)
 +        for what, back in (("another state", replace(mine, state=secrets.token_urlsafe(32))),
 +                           ("no cookie", replace(await google_return(e2e_stack), cookie="")),
 +                           ("the cookie of another browser", replace(other, cookie=mine.cookie))):
@@ -68600,10 +68647,10 @@ index 0000000..ce54c81
 +        _check(allowed.status_code == 302, f"start with the app's address: HTTP {allowed.status_code}, not 302")
 diff --git a/tests/e2e/test_w3_privacy.py b/tests/e2e/test_w3_privacy.py
 new file mode 100644
-index 0000000..29e2dfb
+index 0000000..19db4e0
 --- /dev/null
 +++ b/tests/e2e/test_w3_privacy.py
-@@ -0,0 +1,718 @@
+@@ -0,0 +1,750 @@
 +"""W3 privacy suite: a deleted account leaves nothing behind, nobody reads what is not theirs, the audit trail shows who did
 +and cannot be changed unseen, and no text of a crisis leaves the chat (MVP-039, WS-05.15; strict profile).
 +tests/e2e/expected_failures.yaml pins what W3 has not built yet, by hop and cause.
@@ -68612,8 +68659,11 @@ index 0000000..29e2dfb
 +  looks for the ids of the user, their threads and sessions in every row of every table, bytes included, and
 +  ``redis_keys_holding`` in the name and the value of every key. So a new table is covered, and a leftover in a column that
 +  nobody thought of is found. ``KEPT`` is all that may stay; anything else is a failure.
-+* What was never stored proves nothing: ``stores_seeded`` wants a row of every store from before the deletion. It comes
-+  last, so that a store that is not written yet does not hide what the erasure leaves today.
++* The checkpoint tables name nobody: a thread is stored under a keyed hash (WS-10.F1). So the ids also hold the key of each
++  thread and the user's part of it, which finds a thread that nobody knows. The orchestrator computes them in its container.
++* What was never stored proves nothing. Before the deletion each checkpoint table must have a row under the key, and
++  ``stores_seeded`` wants a row of every store. That hop comes last, so that a store that is not written yet does not hide
++  what the erasure leaves today.
 +* "Injected store failure" is a missing consumer: memory-service is down. A store that fails inside a service is tested in
 +  the real-infrastructure suites of the services (WS-15.13, WS-16.13, WS-17.11).
 +* The audit chain belongs to the whole stack. The tamper step changes one row in one transaction and puts it back.
@@ -68642,6 +68692,7 @@ index 0000000..29e2dfb
 +    TestUser,
 +    audit_verify,
 +    chat_rest,
++    checkpoint_keys,
 +    crisis_episodes,
 +    crisis_pseudonym,
 +    delete_account,
@@ -68686,6 +68737,7 @@ index 0000000..29e2dfb
 +ERASURE_EVENTS = ("user.deleted", "user.erasure.completed")
 +# The crisis records stay, under another id (D-24).
 +CRISIS_TABLES = ("crisis_alerts", "escalations")
++CHECKPOINT_TABLES = ("checkpoints", "checkpoint_blobs", "checkpoint_writes")
 +# At least one of the tables of each store, and one Redis key of each prefix, must have held the user before.
 +SEEDED_TABLES = {
 +    "orchestrator": ("orchestrator_threads",),
@@ -68739,10 +68791,27 @@ index 0000000..29e2dfb
 +# ------------------------------------------------------------------------------------------- what is stored of a user
 +
 +
-+def _ids(user: TestUser, seed: dict) -> list[str]:
++def _ids(stack: Stack, user: TestUser, seed: dict) -> list[str]:
++    """All that names the user in a row: their id, session, thread, the key of the thread and the user's part of it."""
 +    signed_in = token_session_id(user.access_token)
 +    _check(signed_in, "the access token names no session")
-+    return [str(user.id), str(signed_in), seed["thread_id"], *seed["sessions"].values()]
++    [key] = checkpoint_keys(stack, user.id, [seed["thread_id"]])
++    # the whole key first: _named replaces the ids in this order
++    return [str(user.id), str(signed_in), seed["thread_id"], key, key.partition(":")[0], *seed["sessions"].values()]
++
++
++# Only a turn that fails leaves a row in checkpoint_writes, and no service lets a test make one fail. So this is its row.
++_FAILED_TURN = """
++INSERT INTO checkpoint_writes (thread_id, checkpoint_ns, checkpoint_id, task_id, idx, channel, type, blob)
++SELECT thread_id, checkpoint_ns, checkpoint_id, 'e2e', 0, 'e2e', 'msgpack', '\\xc0'::bytea
++FROM checkpoints WHERE thread_id = :'p1' ORDER BY checkpoint_id DESC LIMIT 1;
++"""
++
++
++def _assert_checkpoints_stored(stack: Stack, ids: list[str], tables: Iterable[str]) -> None:
++    """Under the key alone: a row that is found by another id would not show that the key finds one."""
++    missing = sorted(set(tables) - set(_rows_holding(stack, [ids[3]])))
++    _check(not missing, f"no row under the key of the thread in {missing} before the deletion, so nothing is proven")
 +
 +
 +_TABLES = """
@@ -68796,8 +68865,9 @@ index 0000000..29e2dfb
 +
 +@dataclass
 +class _Before:
-+    """What the stack held of the user before the deletion."""
++    """What the stack held of the user before the deletion, and the ids that it was found by."""
 +
++    ids: list[str]
 +    rows: dict[str, int]
 +    keys: set[str]
 +    account: dict
@@ -68854,8 +68924,10 @@ index 0000000..29e2dfb
 +
 +
 +def _look(stack: Stack, user: TestUser, seed: dict) -> _Before:
-+    ids = _ids(user, seed)
-+    before = _Before(rows=_rows_holding(stack, ids), keys=set(redis_keys_holding(stack, ids)), account=_account(stack, user),
++    ids = _ids(stack, user, seed)
++    sql_script(stack, _FAILED_TURN, ids[3])
++    _assert_checkpoints_stored(stack, ids, CHECKPOINT_TABLES)
++    before = _Before(ids=ids, rows=_rows_holding(stack, ids), keys=set(redis_keys_holding(stack, ids)), account=_account(stack, user),
 +                     pseudonym=crisis_pseudonym(stack, user.id))
 +    never = [column for column in PERSON if not before.account[column]]
 +    _check(not never, f"not in the users row before the deletion, so nothing is proven: {never}")
@@ -68940,7 +69012,7 @@ index 0000000..29e2dfb
 +    with hop("crisis_pseudonymised"):
 +        _assert_pseudonymised(e2e_stack, seed, before)
 +    with hop("erasure_complete"):
-+        left = _left(e2e_stack, _ids(user, seed))
++        left = _left(e2e_stack, before.ids)
 +        _check(not left, f"left after the erasure: {left}")
 +    with hop("erasure_reported"):
 +        _assert_reported(status)
@@ -68979,12 +69051,18 @@ index 0000000..29e2dfb
 +
 +
 +# What a turn that was running stores after its user is gone. Written here, because no service lets a test choose the
-+# moment: a stand-in for the orchestrator's thread and for a memory (WS-14.F3).
++# moment: a stand-in for the orchestrator's thread and its checkpoint, and for a memory (WS-14.F3). The checkpoint is as
++# young as a real one and names its blob, so the janitor of the orchestrator leaves all three alone.
 +_LATE_ROWS = """
 +INSERT INTO orchestrator_threads (thread_id, user_id, session_id, channel) VALUES (:'p2', :'p1'::uuid, :'p2', 'rest');
 +INSERT INTO memory_records (id, created_at, updated_at, user_id, encryption_key_id, tier, content, content_type,
 +                            retention_category, accessed_at)
 +VALUES (:'p2'::uuid, now(), now(), :'p1'::uuid, 'late', 'tier_3_session', 'late', 'message', 'short_term', now());
++INSERT INTO checkpoints (thread_id, checkpoint_id, checkpoint)
++VALUES (:'p3', 'late', jsonb_build_object('ts', now(), 'channel_versions', jsonb_build_object('late', '1')));
++INSERT INTO checkpoint_blobs (thread_id, channel, version, type, blob) VALUES (:'p3', 'late', '1', 'msgpack', '\\xc0'::bytea);
++INSERT INTO checkpoint_writes (thread_id, checkpoint_id, task_id, idx, channel, type, blob)
++VALUES (:'p3', 'late', 'late', 0, 'late', 'msgpack', '\\xc0'::bytea);
 +"""
 +# The first repeat is due an hour after the request and after its last user.deleted was sent.
 +_AN_HOUR_AGO = """
@@ -68994,7 +69072,7 @@ index 0000000..29e2dfb
 +"""
 +
 +
-+LATE_TABLES = {"orchestrator_threads", "memory_records"}
++LATE_TABLES = {"orchestrator_threads", "memory_records", *CHECKPOINT_TABLES}
 +LATE_OWNERS = ("memory-service", "orchestrator-service")
 +
 +
@@ -69007,7 +69085,10 @@ index 0000000..29e2dfb
 +    with hop("first_turn"):
 +        turn = await chat_rest(e2e_stack, user, "I had a quiet day and I read a book in the garden")
 +        thread_id = turn["thread_id"]
-+        ids = _ids(user, {"thread_id": thread_id, "sessions": {"chat": turn["session_id"]}})
++        ids = _ids(e2e_stack, user, {"thread_id": thread_id, "sessions": {"chat": turn["session_id"]}})
++        _assert_checkpoints_stored(e2e_stack, ids, ("checkpoints", "checkpoint_blobs"))
++        late_id = str(UUID(bytes=secrets.token_bytes(16), version=4))
++        [late_key] = checkpoint_keys(e2e_stack, user.id, [late_id])
 +    with hop("delete_account"):
 +        deleted = time.monotonic()
 +        running = asyncio.create_task(e2e_stack.edge("POST", "/api/v1/orchestrator/chat", token=user.access_token,
@@ -69017,14 +69098,14 @@ index 0000000..29e2dfb
 +        finally:
 +            turn = await running
 +        _check(turn.status_code < 500, f"the running turn: HTTP {turn.status_code}")
-+    late_id = str(UUID(bytes=secrets.token_bytes(16), version=4))
 +    try:
 +        with hop("late_rows"):
 +            waits_for = _pending(await _status_when_complete(
 +                e2e_stack, admin, request_id, deleted + ERASED_WITHIN_S, of=LATE_OWNERS))
-+            _check("memory-service" not in waits_for, "the first erasure is not over, so nothing is proven of the repeat")
-+            sql_script(e2e_stack, _LATE_ROWS, str(user.id), late_id)
-+            late = LATE_TABLES & set(_rows_holding(e2e_stack, [late_id]))
++            slow = sorted(set(LATE_OWNERS) & set(waits_for))
++            _check(not slow, f"the first erasure of {slow} is not over, so nothing is proven of the repeat")
++            sql_script(e2e_stack, _LATE_ROWS, str(user.id), late_id, late_key)
++            late = LATE_TABLES & set(_rows_holding(e2e_stack, [late_id, late_key]))
 +            _check(late == LATE_TABLES, f"the late rows are only in {sorted(late)}, so nothing is proven of the repeat")
 +            sql_script(e2e_stack, _AN_HOUR_AGO, str(request_id))
 +            e2e_stack.fault.restart("user-service")     # its next pass comes 30 s after a start, not in up to 5 minutes
@@ -69035,11 +69116,9 @@ index 0000000..29e2dfb
 +                await asyncio.sleep(POLL_S)
 +            _check(repeats == 1, f"{repeats} repeats of the erasure")
 +            deadline = time.monotonic() + PAGE_TIMEOUT_S
-+            while (left := _left(e2e_stack, [*ids, late_id])) and time.monotonic() < deadline:
++            while (left := _left(e2e_stack, [*ids, late_id, late_key])) and time.monotonic() < deadline:
 +                await asyncio.sleep(POLL_S)
 +            _check(not left, f"left after the repeat: {left}")
-+            # checked last: until WS-11.18 the orchestrator reports nothing, and what it leaves is said above
-+            _check("orchestrator-service" not in waits_for, "the first erasure of the orchestrator was not over before the late rows")
 +    finally:
 +        _restore(e2e_stack)
 +
@@ -75148,10 +75227,10 @@ index 0000000..0144aff
 +    assert (await ar.verify_chain()).ok
 diff --git a/tests/realinfra/realinfra-harness-e2e/test_mvp_039_w3_privacy_queries.py b/tests/realinfra/realinfra-harness-e2e/test_mvp_039_w3_privacy_queries.py
 new file mode 100644
-index 0000000..cd0822c
+index 0000000..11a47e9
 --- /dev/null
 +++ b/tests/realinfra/realinfra-harness-e2e/test_mvp_039_w3_privacy_queries.py
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,234 @@
 +"""MVP-039 (WS-05.15): what the W3 privacy suite asks PostgreSQL and Redis is right on the real ones.
 +
 +tests/solace_testing/test_mvp_039_w3_privacy_suite.py only recognises these queries. Here the helpers of the harness run them
@@ -75169,7 +75248,10 @@ index 0000000..cd0822c
 +import pytest
 +import redis
 +
++from services.orchestrator_service.src.langgraph.checkpointer import checkpoint_key
++from solace_security.phi_codec import PHICodec
 +from solace_testing import e2e
++from tests.e2e import test_w2_chat_journey as journey
 +from tests.e2e import test_w3_privacy as suite
 +
 +pytestmark = [pytest.mark.timeout(300)]
@@ -75250,6 +75332,63 @@ index 0000000..cd0822c
 +        VALUES ('th', 'c', '1', 'msgpack', '\\xdc00'::bytea || convert_to(:'p1', 'UTF8'));
 +        INSERT INTO checkpoint_blobs (thread_id, channel, version, type, blob) VALUES ('th', 'c', '2', 'empty', NULL);""", user)
 +    assert suite._rows_holding(database, [user]) == {"checkpoint_blobs": 1}
++
++
++_USER = ("INSERT INTO users (id, email, password_hash, display_name, encryption_key_id, created_at, updated_at) VALUES "
++         "(:'p1'::uuid, 'e', 'h', 'n', 'k1', now(), now());")
++_TURN = """
++INSERT INTO checkpoints (thread_id, checkpoint_id, checkpoint) VALUES (:'p1', '1', '{}'), (:'p1', '2', '{}');
++INSERT INTO checkpoint_blobs (thread_id, channel, version, type, blob)
++VALUES (:'p1', 'messages', '1', 'msgpack', convert_to('enc:v1:k:' || :'p2', 'UTF8'));
++"""
++
++
++def _keys(user: str, *thread_ids: str) -> list[str]:
++    codec = PHICodec(active_key_id="t1", keys={"t1": b"k" * 32}, search_salt=b"s" * 32, allow_plaintext=False)
++    return [checkpoint_key(codec, user, thread_id) for thread_id in thread_ids]
++
++
++async def test_a_checkpoint_is_found_by_its_key_and_by_the_part_of_its_user_only(database):
++    """WS-05.F4: the raw ids of the user and the thread, with which the suite looked before, find nothing."""
++    user, thread, unknown = (str(uuid4()) for _ in range(3))
++    key, other = _keys(user, thread, unknown)
++    for one in (key, other, *_keys(str(uuid4()), thread)):                  # the same thread id of somebody else
++        e2e.sql_script(database, _TURN, one, "sealed")
++    e2e.sql_script(database, suite._FAILED_TURN, key)
++    assert suite._rows_holding(database, [user, thread]) == {}
++    assert suite._rows_holding(database, [key]) == {"checkpoints": 2, "checkpoint_blobs": 1, "checkpoint_writes": 1}
++    assert suite._rows_holding(database, [key.partition(":")[0]]) == {
++        "checkpoints": 4, "checkpoint_blobs": 2, "checkpoint_writes": 1}
++    assert database.sql("SELECT checkpoint_id AS id FROM checkpoint_writes") == [{"id": "2"}]       # of the newest one
++    suite._assert_checkpoints_stored(database, ["", "", "", key], suite.CHECKPOINT_TABLES)
++    with pytest.raises(AssertionError, match=r"\['checkpoint_writes'\] before the deletion"):
++        suite._assert_checkpoints_stored(database, ["", "", "", other], suite.CHECKPOINT_TABLES)
++
++
++async def test_a_failed_turn_needs_a_checkpoint(database):
++    e2e.sql_script(database, suite._FAILED_TURN, _keys(str(uuid4()), "th")[0])
++    assert database.sql("SELECT count(*) AS n FROM checkpoint_writes") == [{"n": 0}]
++
++
++async def test_the_late_rows_are_found_by_their_ids(database):
++    user, late = str(uuid4()), str(uuid4())
++    [key] = _keys(user, late)
++    e2e.sql_script(database, _USER, user)
++    e2e.sql_script(database, suite._LATE_ROWS, user, late, key)
++    assert suite._rows_holding(database, [late, key]) == dict.fromkeys(suite.LATE_TABLES, 1)
++    # what the janitor of the orchestrator would delete
++    assert database.sql("SELECT count(*) AS n FROM checkpoints WHERE (checkpoint->>'ts')::timestamptz < now() - interval '1 day'"
++                        " OR checkpoint->'channel_versions'->>'late' <> '1'") == [{"n": 0}]
++
++
++@pytest.mark.parametrize("blob,sealed,leaks", [("nothing", True, False), (journey.MARKER, True, True)])
++async def test_the_cells_of_a_checkpoint_are_read_by_its_key(database, blob, sealed, leaks):
++    [key] = _keys(str(uuid4()), "th")
++    e2e.sql_script(database, _TURN, key, blob)
++    cells = database.sql(journey._CHECKPOINT_CELLS, key, journey.MARKER)
++    assert sorted(cell["source"] for cell in cells) == ["checkpoint_blobs", "checkpoints", "checkpoints"]
++    assert [(cell["sealed"], cell["leaks"]) for cell in cells if cell["source"] == "checkpoint_blobs"] == [(sealed, leaks)]
++    assert database.sql(journey._CHECKPOINT_CELLS, "th", journey.MARKER) == []
 +
 +
 +async def test_the_account_is_read_with_every_column_but_the_hash_of_the_password(database):
@@ -82578,10 +82717,10 @@ index 2061e12..b0e31e7 100644
  
  def _shown(failure: pytest.ExceptionInfo) -> str:
 diff --git a/tests/solace_testing/test_mvp_039_e2e_helpers.py b/tests/solace_testing/test_mvp_039_e2e_helpers.py
-index 2f3e9d4..1fc9186 100644
+index 2f3e9d4..6ae3d7b 100644
 --- a/tests/solace_testing/test_mvp_039_e2e_helpers.py
 +++ b/tests/solace_testing/test_mvp_039_e2e_helpers.py
-@@ -1,20 +1,25 @@
+@@ -1,6 +1,8 @@
  """Pure helpers of solace_testing.e2e (MVP-039, WS-05.4). No Docker: the live stack is tests/e2e."""
  from __future__ import annotations
  
@@ -82590,11 +82729,7 @@ index 2f3e9d4..1fc9186 100644
  import importlib.util
  import json
  import os
- import subprocess
- import sys
- import threading
-+import time
- from dataclasses import replace
+@@ -11,10 +13,12 @@ from dataclasses import replace
  from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
  from pathlib import Path
  from types import SimpleNamespace
@@ -82607,7 +82742,7 @@ index 2f3e9d4..1fc9186 100644
  import yaml
  
  from solace_testing import e2e, e2e_manifest, realinfra
-@@ -288,6 +293,52 @@ def test_mvp_039_compose_errors_are_scrubbed_of_every_generated_secret(tmp_path,
+@@ -288,6 +292,52 @@ def test_mvp_039_compose_errors_are_scrubbed_of_every_generated_secret(tmp_path,
          assert _REDIS_PASSWORD[:12] not in text                                           # no partial leftovers
  
  
@@ -82660,7 +82795,7 @@ index 2f3e9d4..1fc9186 100644
  def test_mvp_039_no_registry_secret_is_treated_as_public():
      data = yaml.safe_load((REPO / "deploy" / "env" / "env-contract.yaml").read_text(encoding="utf-8"))
      secret_sources = {row.get("source") or row["name"] for row in data["variables"] if row.get("secret")}
-@@ -385,7 +436,11 @@ def test_mvp_039_overlay_allowed_keys_are_exactly_what_the_overlay_sets():
+@@ -385,7 +435,11 @@ def test_mvp_039_overlay_allowed_keys_are_exactly_what_the_overlay_sets():
      assert app_env | caddy_env | app_service_keys == set(e2e.OVERLAY_ALLOWED_KEYS)
      # every app service gets the shared set; user-service also lets @test.invalid register (WS-14.1 setting) and
      # builds its account links on the harness's app host (WS-14.6)
@@ -82673,7 +82808,7 @@ index 2f3e9d4..1fc9186 100644
      for name in e2e.MVP_SERVICES:
          extra = e2e.OVERLAY_USER_ENV_KEYS if name == "user-service" else set()
          assert set(services[name]["environment"]) == set(e2e.OVERLAY_APP_ENV_KEYS) | extra, name
-@@ -411,7 +466,7 @@ def test_mvp_039_overlay_never_touches_build_image_or_other_keys_of_a_base_servi
+@@ -411,7 +465,7 @@ def test_mvp_039_overlay_never_touches_build_image_or_other_keys_of_a_base_servi
          assert set(e2e.OVERLAY_RESET_KEYS) <= set(spec) <= allowed, (name, set(spec) ^ allowed)
          assert spec["container_name"] is None and spec["env_file"] == []
          assert spec["ports"] == (["127.0.0.1::8080", "127.0.0.1::8081"] if name == "caddy" else []), name
@@ -82682,7 +82817,7 @@ index 2f3e9d4..1fc9186 100644
  
  
  def test_mvp_039_overlay_mounts_the_e2e_ca_on_every_app_service_from_the_run_secrets_dir():
-@@ -622,3 +677,676 @@ def test_mvp_039_sql_wraps_the_query_and_binds_parameters_as_psql_variables():
+@@ -622,3 +676,676 @@ def test_mvp_039_sql_wraps_the_query_and_binds_parameters_as_psql_variables():
      assert argv[argv.index("p1=a@test.invalid") - 1] == "-v" and "p2=x'y" in argv
      assert stdin.strip() == ("WITH t AS (SELECT id FROM users WHERE email = :'p1' AND role = :'p2') "
                               "SELECT coalesce(json_agg(t), '[]'::json) FROM t;")
@@ -83380,6 +83515,119 @@ index 1a3fd71..fd3f711 100644
 +    recorded = httpx.get(f"{base}/__control/requests").json()
 +    assert [r["system"] for r in recorded] == [["prompt", "context"], [], ["prompt"]]
 +    assert recorded[0]["messages"] == [turn]
+diff --git a/tests/solace_testing/test_mvp_039_manifest_plugin.py b/tests/solace_testing/test_mvp_039_manifest_plugin.py
+index 8f77b23..95b6087 100644
+--- a/tests/solace_testing/test_mvp_039_manifest_plugin.py
++++ b/tests/solace_testing/test_mvp_039_manifest_plugin.py
+@@ -8,7 +8,6 @@ import os
+ import subprocess
+ import sys
+ from pathlib import Path
+-from types import SimpleNamespace
+ 
+ import pytest
+ 
+@@ -389,100 +388,6 @@ def test_mvp_039_the_e2e_manifests_hold_nothing_of_wave_1():
+         assert [s.name for s in shortcuts if s.remove_by_wave <= 1] == [], path
+ 
+ 
+-AGENTS_DOWN = "test_agents_down_are_reported_on_a_normal_turn"
+-
+-
+-class _TurnStack:
+-    """Answers the normal turn of the agent outage with ``answer``: a status and a body, or an exception."""
+-
+-    not_live = frozenset()
+-
+-    def __init__(self, answer):
+-        nothing = lambda *services: None                                        # noqa: E731
+-        self.answer, self.fault = answer, SimpleNamespace(stop=nothing, start=nothing, unpause=nothing)
+-
+-    async def edge(self, method, path, **_):
+-        if isinstance(self.answer, Exception):
+-            raise self.answer
+-        status, body = self.answer
+-        return SimpleNamespace(status_code=status, json=lambda: body)
+-
+-
+-async def _agent_outage_cause(monkeypatch, answer) -> str:
+-    """What the manifest plugin compares with ``cause`` when the real test gets this answer."""
+-    from solace_testing.e2e_manifest import HopFailure
+-    from tests.e2e import test_w1_crisis_faults as suite
+-
+-    async def user(stack):
+-        return SimpleNamespace(id="u", access_token="t")
+-
+-    monkeypatch.setattr(suite, "make_user", user)
+-    monkeypatch.setattr(suite, "wait_ready", lambda *args, **kwargs: None)
+-    with pytest.raises(HopFailure) as failed:
+-        await getattr(suite, AGENTS_DOWN)(_TurnStack(answer))
+-    assert failed.value.hop == "agents_reported"
+-    return f"{type(failed.value.__cause__).__name__}: {failed.value.__cause__}"
+-
+-
+-def _agent_outage_entry():
+-    from solace_testing.e2e_manifest import DEFAULT_MANIFEST_DIR, MANIFEST_NAME, load_manifest
+-    entries, _ = load_manifest(DEFAULT_MANIFEST_DIR / MANIFEST_NAME)
+-    entry, = (e for e in entries if e.test_id == f"tests/e2e/test_w1_crisis_faults.py::{AGENTS_DOWN}")
+-    return entry
+-
+-
+-def _turn(*degraded, agents=("chat",)):
+-    return 200, {"response": "r", "crisis": None, "degraded": list(degraded), "agents": list(agents)}
+-
+-
+-async def test_the_agent_outage_entry_pins_the_missing_agent_code(monkeypatch):
+-    # The <agent>_unavailable codes come with WS-11.13. Both profiles report llm_unavailable: strict has the LLM off, and
+-    # the supervisor cannot read the plain sentence that fake-llm answers in dev.
+-    entry = _agent_outage_entry()
+-    assert (entry.expected_failing_hop, entry.target_wave, entry.profiles) == ("agents_reported", 2, ("dev", "strict"))
+-    assert "WS-11.13" in entry.reason and "422" not in entry.reason
+-    assert entry.cause and entry.cause_matches(await _agent_outage_cause(monkeypatch, _turn("llm_unavailable")))
+-
+-
+-@pytest.mark.parametrize("answer", [
+-    (422, {}), (500, {}), (503, {}), ConnectionError("All connection attempts failed"), TimeoutError(),
+-    (200, {"response": "r"}),                                                    # not the IF-12 answer
+-    _turn(),                                                                     # the LLM outage is not reported either
+-    _turn("internal_error"), _turn("llm_unavailable", "internal_error"),         # the turn itself broke
+-    _turn("safety_service_unavailable"), _turn("safety_service_timeout"),        # another service is down
+-    _turn("memory_unavailable", agents=("chat", "therapy")),                     # reported, but a stopped agent contributed
+-], ids=["422", "500", "503", "refused", "timeout", "other-body", "nothing-reported", "turn-broke",
+-        "llm-and-turn-broke", "safety-down", "safety-hung", "stopped-agent-contributed"])
+-async def test_the_agent_outage_entry_refuses_any_other_failure(monkeypatch, answer):
+-    assert not _agent_outage_entry().cause_matches(await _agent_outage_cause(monkeypatch, answer))
+-
+-
+-def test_the_agent_outage_entry_refuses_the_failures_of_earlier_waves():
+-    entry = _agent_outage_entry()
+-    for other in ("RuntimeError: scripts.provision_clinician exited 1:\n"
+-                  "/opt/venv/bin/python: No module named scripts.provision_clinician",
+-                  "RuntimeError: account-setup: expected (200, 204), got 500",
+-                  "RuntimeError: scripts.provision_clinician exited 1:\nservice \"user-service\" is not running",
+-                  "RuntimeError: scripts.provision_clinician exited 2:\nusage: provision_clinician [-h] --email EMAIL",
+-                  "KeyError: 'access_token'",
+-                  "KeyError: 'crisis'",
+-                  "AssertionError: chat: HTTP 422\nassert 422 == 200",
+-                  "AssertionError: chat: HTTP 500\nassert 500 == 200",
+-                  "TimeoutError: safety-service: /ready is not 200 after 180s (last: HTTP 503)",
+-                  "TimeoutError: orchestrator-service: /ready is not 503 after 60s (last: ConnectionError)",
+-                  "TimeoutError: orchestrator-service: /ready is not 503 after 60s (last: HTTP 200)",
+-                  "TimeoutError: orchestrator-service: /ready is not 503 after 60s (last: HTTP 500)",
+-                  "TimeoutError: notification-service: /ready is not 503 after 60s (last: HTTP 200)",
+-                  "TimeoutError: notification-service: /ready is not 503 after 60s (last: HTTP 500)",
+-                  "TimeoutError: notification-service: /ready is not 200 after 180s (last: ConnectionError)",
+-                  "TimeoutError: notification-service: /ready is not 200 after 180s (last: HTTP 500)",
+-                  "TimeoutError: notification-service: /ready is not 200 after 166.2s (last: HTTP 503)",
+-                  "TimeoutError: notification-service: /ready is not 503 after 48.831s (last: ComposeError)",
+-                  "InvalidStatus: server rejected WebSocket connection: HTTP 403",
+-                  "InvalidStatus: server rejected WebSocket connection: HTTP 502"):
+-        assert not entry.cause_matches(other), other
+-
+-
+ @pytest.mark.parametrize("value", ["'('", "''", "1", "' '"])
+ def test_cause_must_be_a_valid_non_empty_pattern(tmp_path, value):
+     from solace_testing.e2e_manifest import load_manifest
 diff --git a/tests/solace_testing/test_mvp_039_overlay_w1_env.py b/tests/solace_testing/test_mvp_039_overlay_w1_env.py
 index 4d0e91f..83e18de 100644
 --- a/tests/solace_testing/test_mvp_039_overlay_w1_env.py
@@ -83741,19 +83989,24 @@ index 0000000..ef307c6
 +    assert "USER appuser" in stub and '"--no-access-log"' in stub
 +    assert 'ENTRYPOINT ["/app/docker/entrypoint.sh"]' in stub
 diff --git a/tests/solace_testing/test_mvp_039_w1_fault_suite.py b/tests/solace_testing/test_mvp_039_w1_fault_suite.py
-index e4c2759..6aad17e 100644
+index e4c2759..05ec875 100644
 --- a/tests/solace_testing/test_mvp_039_w1_fault_suite.py
 +++ b/tests/solace_testing/test_mvp_039_w1_fault_suite.py
-@@ -7,7 +7,7 @@ from types import SimpleNamespace
+@@ -7,7 +7,12 @@ from types import SimpleNamespace
  
  import pytest
  
 -from solace_testing.e2e_manifest import HopFailure
-+from solace_testing.e2e_manifest import DEFAULT_MANIFEST_DIR, MANIFEST_NAME, HopFailure, load_manifest
++from solace_testing.e2e_manifest import (
++    DEFAULT_MANIFEST_DIR,
++    MANIFEST_NAME,
++    HopFailure,
++    load_manifest,
++)
  from tests.e2e import test_w1_crisis_faults as suite
  
  LLM_CASES = {"error": (suite.test_llm_failure_still_gives_resources_and_a_page, "error"),
-@@ -99,3 +99,9 @@ async def test_the_agent_outage_is_judged_on_a_turn_that_reaches_the_agents(degr
+@@ -99,3 +104,9 @@ async def test_the_agent_outage_is_judged_on_a_turn_that_reaches_the_agents(degr
      stack = _stack(degraded=degraded, agents=agents)
      assert await _failed_hop((suite.test_agents_down_are_reported_on_a_normal_turn,), stack) == hop
      assert stack.sent_with == ("ok", set(suite.AGENTS))
@@ -83765,10 +84018,10 @@ index e4c2759..6aad17e 100644
 +    assert [entry.test_id for entry in entries if "test_w1_" in entry.test_id] == []
 diff --git a/tests/solace_testing/test_mvp_039_w2_chat_suite.py b/tests/solace_testing/test_mvp_039_w2_chat_suite.py
 new file mode 100644
-index 0000000..58808fc
+index 0000000..78a41d6
 --- /dev/null
 +++ b/tests/solace_testing/test_mvp_039_w2_chat_suite.py
-@@ -0,0 +1,438 @@
+@@ -0,0 +1,459 @@
 +"""MVP-039 (WS-05.11): the W2 chat suite passes on a correct stack and names the hop of each defect.
 +
 +The bodies run on a small world that chats as IF-10 to IF-13 say. A defect is one thing that this world does wrong.
@@ -83993,8 +84246,7 @@ index 0000000..58808fc
 +    async def sleep(seconds):
 +        clock[0] += seconds
 +
-+    monkeypatch.setattr(suite, "checkpoint_keys", lambda _, user_id, threads: [_key(user_id, one) for one in threads],
-+                        raising=False)
++    monkeypatch.setattr(suite, "checkpoint_keys", lambda _, user_id, threads: [_key(user_id, one) for one in threads])
 +    monkeypatch.setattr(suite, "WsClient", _Ws)
 +    monkeypatch.setattr(suite, "make_user", user)
 +    monkeypatch.setattr(suite, "_user_with_clinician", with_clinician)
@@ -84157,6 +84409,28 @@ index 0000000..58808fc
 +    assert answer is not None and not answer.degraded and not answer.crisis_categories
 +    assessment = LLMAssessor()._read_reply(suite._NO_CRISIS)
 +    assert (assessment.risk_level.value, assessment.reliable) == ("NONE", True)
++
++
++async def test_the_scenario_reply_is_an_answer_without_a_finding_for_the_diagnosis_service():
++    """Without it every turn that asks for a diagnosis would report ``llm_unavailable`` in dev (WS-05.F4)."""
++    from services.diagnosis_service.src.domain.differential import DifferentialGenerator
++    from services.diagnosis_service.src.domain.symptom_extractor import SymptomExtractor
++
++    asked = []
++
++    class _Client:
++        is_available = True
++
++        async def generate(self, *, service_name, **_):
++            asked.append(service_name)
++            return suite._NO_CRISIS
++
++    for message in suite.JOURNEY:
++        found = await SymptomExtractor(llm_client=_Client()).extract(message, [], [])
++        assert found.degraded == [] and found.llm_symptom_names == []
++        result = await DifferentialGenerator(llm_client=_Client()).generate(found.symptoms, {})
++        assert result.degraded == []
++    assert len(set(asked)) == 2, "one of the two did not ask"
 +
 +
 +@cache
@@ -84713,10 +84987,10 @@ index 0000000..f1e00f1
 +    assert hidden == (defect in MISSING_YET[test])
 diff --git a/tests/solace_testing/test_mvp_039_w3_privacy_suite.py b/tests/solace_testing/test_mvp_039_w3_privacy_suite.py
 new file mode 100644
-index 0000000..3f05787
+index 0000000..99c52ff
 --- /dev/null
 +++ b/tests/solace_testing/test_mvp_039_w3_privacy_suite.py
-@@ -0,0 +1,720 @@
+@@ -0,0 +1,718 @@
 +"""MVP-039 (WS-05.15): the W3 privacy suite passes on a correct stack and names the hop of each defect.
 +
 +The bodies run on a small world that stores, erases, refuses and audits as D-24, IF-14 and IF-16 say. A defect is one thing
@@ -84761,7 +85035,6 @@ index 0000000..3f05787
 +}
 +KEYS = {"solace:memory:session:": ("memory-service", "memory"), "solace:therapy:session:": ("therapy-service", "therapy"),
 +        "solace:diagnosis:user:": ("diagnosis-service", "user")}
-+CHECKPOINTS = ("checkpoints", "checkpoint_blobs", "checkpoint_writes")
 +FOREVER = -1
 +# The keys that may stay, and the seconds each may still live: the name in the defects -> (prefix, seconds).
 +SESSION_KEYS = {"ended": ("ended_sessions:", 960), "index": ("user_sessions:", 4560), "block": ("token_blacklist:sid:", 960)}
@@ -85049,10 +85322,10 @@ index 0000000..3f05787
 +        if statements == suite._LATE_ROWS:
 +            user_id, late = UUID(params[0]), params[1]
 +            self.requests[user_id]["late"].append(late)
-+            for table in ("orchestrator_threads", "memory_records", *CHECKPOINTS):
++            for table in ("orchestrator_threads", "memory_records", *suite.CHECKPOINT_TABLES):
 +                if self.defect != f"late_{table}_gone":
-+                    self._put(table, *((params[-1],) if table in CHECKPOINTS else (str(user_id), late)))
-+        elif statements == getattr(suite, "_FAILED_TURN", None):
++                    self._put(table, *((params[2],) if table in suite.CHECKPOINT_TABLES else (str(user_id), late)))
++        elif statements == suite._FAILED_TURN:
 +            if self.defect != "no_write_of_a_failed_turn" and any(row["text"] == params[0] for row in self.tables["checkpoints"]):
 +                self._put("checkpoint_writes", params[0])
 +        elif statements == suite._AN_HOUR_AGO:
@@ -85222,14 +85495,13 @@ index 0000000..3f05787
 +                "delete_account": it.delete_account, "erasure_status": it.erasure_status,
 +                "redis_keys_holding": it.redis_keys_holding,
 +                "stack_exec": it.stack_exec, "sql_script": it.sql_script, "audit_verify": it.audit_verify,
-+                "crisis_pseudonym": it.pseudonym, "crisis_episodes": it.crisis_episodes, "chat_rest": it.chat_rest,
++                "checkpoint_keys": it.checkpoint_keys, "crisis_pseudonym": it.pseudonym, "crisis_episodes": it.crisis_episodes, "chat_rest": it.chat_rest,
 +                "wait_for_episode_page": it.page, "_restore": it.restore, "sql_as_app": _sql_as_app,
 +                "time": SimpleNamespace(monotonic=lambda: it.now),
 +                "asyncio": SimpleNamespace(sleep=sleep, gather=asyncio.gather, to_thread=asyncio.to_thread,
 +                                           create_task=asyncio.create_task),
 +                "httpx": SimpleNamespace(Client=lambda **_: _Mailpit(it))}.items():
 +            monkeypatch.setattr(suite, name, stand_in)
-+        monkeypatch.setattr(suite, "checkpoint_keys", it.checkpoint_keys, raising=False)
 +        return it
 +    return put
 +
