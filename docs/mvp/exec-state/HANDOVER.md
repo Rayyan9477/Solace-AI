@@ -4,7 +4,7 @@ Written by the scribe agent, documentation only. State at 15:15 UTC on 2026-12-2
 
 ## 1. Where things stand (15:36 UTC, 2026-12-25)
 
-- **Landed:** the W2 and W3 landing is pushed as `8e17f4d` (15:28 UTC). Tracker: 276 of 334 done (W0 65, W1 70, W2 77, W3 64). The W0 to W3 tasks are all done. Last save `54cca94` (16:29 UTC). `main` is `1a720d3`; do not touch it without the owner. [git log; tracker]
+- **Landed:** the W2 and W3 landing is pushed as `8e17f4d` (15:28 UTC). Tracker: 276 of 334 done (W0 65, W1 70, W2 77, W3 64). The W0 to W3 tasks are all done. Last save `9e4ad61` (17:30 UTC). `main` is `1a720d3`; do not touch it without the owner. [git log; tracker]
 - **CORRECTION (stated plainly):** the W3 exit criterion "every PHI access has a row in the audit trail" was **not met** at the barrier. A sweep of all 148 routes of the ten services (`exec-state/reviews/phi-audit-sweep-2026-12-25.json`) confirmed 13 routes or cases without an audit row, 6 of them important, in notification, user, safety and orchestrator. Therapy, memory, personality, diagnosis, analytics and config are clean. All planned W3 tasks are still 64 of 64 done; the gap is a missing exit criterion, not a missing task. [controller; sweep file]
 - **Priority before any other new work:** WS-13.F5 (notification, user and safety; running; brief `briefs/WS-13.F5-brief.md`) and WS-11.F4 (orchestrator; running, `wf_831e6a04-b7b`; brief `briefs/WS-11.F4-brief.md`). [controller]
 - **Withdrawn hand-off:** WS-17.F2 was wrong and is withdrawn. The memory cache has been encrypted since WS-17.F1. Do not bring the old trap back. [controller]
@@ -55,7 +55,7 @@ The live list is `docs/mvp/exec-state/tools/cloud/controller/lanes.txt` (saved a
 ## 5. Next steps
 
 1. **First:** close the PHI-audit gap. WS-13.F5 (notification, user, safety; running) and WS-11.F4 (orchestrator; next). Then re-run the 148-route sweep and keep the result in `reviews/`. Add the audit-row check to the W3 exit criterion in the tracker's barrier note (controller).
-2. The last save is `54cca94` (16:29 UTC); the next is due at 17:30 UTC.
+2. The last save is `9e4ad61` (17:30 UTC); the next is due at 18:31 UTC. After a restart of the container run `service docker start` first.
 3. The W4 and W5 lanes in section 3, then the next free places (`plan/W4-W5-order.md`). `W4-JOIN-codec-list.patch` lands after WS-08.16 and WS-08.18.
 4. Before the pilot: WS-08.F1 (lost second factor) must be landed; WS-07.11 is the second factor for staff.
 5. Repeat the regression and live runs on the final tree before the pilot.

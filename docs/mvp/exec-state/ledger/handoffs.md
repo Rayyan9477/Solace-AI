@@ -1465,3 +1465,24 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-16.15) Tick: the _NOT_DENIABLE note of WS-16.17 (no new entry needed; tested).
 - [ ] (from WS-16.15) Tick: criteria_missing of LLM hypotheses from WS-16.10 (answered by the ranking).
 - [ ] (from WS-16.15) WS-16.19: a hypothesis that meets its minimum criteria now stays in the differential below 0.30 and can be the primary one; the withholding rule must expect it.
+- [ ] (from WS-13.F5) Tick handoffs.md lines 1220 and 1223: PUT /users/me and PUT /users/me/preferences now have access audit rows.
+- [ ] (from WS-13.F5) user-service owner: decide whether refused admin changes (on-call, assignments) need a DENIED row.
+- [ ] (from WS-13.F5) WS-12.15 and WS-07.10 lanes: this patch touches services/safety_service/src/api.py (four routes and their first handler line) and services/user-service/src/api_auth.py (register and verify-email).
+- [ ] (from WS-13.F5) WS-13.F5-report.md: the first concern and the second hand-off (refused admin changes of user-service) are settled by CRITICAL-3; do not dispatch them.
+- [ ] (from WS-13.F5) Tick handoffs.md 1220 and 1223 (unchanged from the first round).
+- [ ] (from WS-07.10) WS-03.15: the env-contract.yaml note of AUTH_SECRET_KEY still says 'HS256 key for service tokens (until WS-07.10)' (also in the rendered .env.example); that key signs tokens only in dev now.
+- [ ] (from WS-07.10) WS-03.15: SECURITY_JWT_ALGORITHM / jwt_algorithm in services/user-service/src/config.py is read by nothing now.
+- [ ] (from WS-07.10) WS-08 owner or controller: add services/user-service/src/mfa.py and src/infrastructure/mfa_repository.py to the list in tests/solace_security/test_mvp_055_codec_adoption.py.
+- [ ] (from WS-07.10) Deployment: land with WS-03.14; rotate service keys with a restart of the whole stack.
+- [ ] (from WS-07.10) WS-03.15, before a strict deployment: in docs/runbooks/secrets.md line 269 (table 'Rotate a secret') replace the AUTH_SECRET_KEY row with: | `AUTH_SECRET_KEY` | `new_value` | **Revokes no token**: staging and production sign and accept nothing with it, they only ask for a value. After a leak of a service token or key, replace `SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>`; to end user sessions, replace `AUTH_PRIVATE_KEY_PEM` as after a compromise. |
+- [ ] (from WS-07.10) WS-03.15: add to the row SERVICE_TOKEN_PRIVATE_KEY_PEM.<service> of the same table: 'After a leak of a service token or key, this is the one to replace.'
+- [ ] (from WS-07.10) WS-03.15: also stale are the comment at tests/deploy/test_mvp_209_key_provisioning.py:101 ('service tokens stay on the shared secret until WS-07.10') and the 'RS256 JWT' row at docs/POST-MVP-BACKLOG.md:36.
+- [ ] (from WS-07.10) The hand-offs of the first report stand unchanged (env-contract.yaml and .env.example notes of AUTH_SECRET_KEY; test_mvp_055_codec_adoption.py list; never land without WS-03.14).
+- [ ] (from WS-03.13) 783 and 946: done (postgres, redis, weaviate and the three backup containers keep DAC_OVERRIDE; caddy does not need it).
+- [ ] (from WS-03.13) WS-04.13: alertmanager has no confinement yet although the strict stack runs it. If it becomes read_only, its configs must be files (they are in strict, not in dev). pids_limit needs an equal deploy.resources.limits.pids once another deploy limit is set. Add its name to ALLOWED_CAPS in tests/deploy/test_mvp_354_confinement.py. The label solace.autoheal: "true" is on exactly the nine app services.
+- [ ] (from WS-03.13) WS-04.12 and WS-04.14: the same confinement for node-exporter, loki and alloy.
+- [ ] (from WS-03.13) WS-03.11: the strict user-service mounts solace_textfile_metrics at /textfile, but uid 1000 can write there only after the backup agent has started once (it sets mode 1777).
+- [ ] (from WS-03.13) WS-04.12, WS-04.13, WS-04.14: ALLOWED_CAPS in tests/deploy/test_mvp_354_confinement.py is now the exact capability set. A service that adds a capability needs its entry there, and an entry needs its service in the strict render, so load the observability file in the strict fixture together with it.
+- [ ] (controller) after WS-03.10: the row of AUDIT_HMAC_KEY in docs/runbooks/secrets.md says 'not before WS-09.11' and that nothing reads AUDIT_HMAC_RETIRED_KEYS_JSON. WS-09.11 has landed and the code reads it: write and test the rotation procedure (new key, old key appended to the retired array), also for 'Re-key after a compromise'. Before any strict deployment.
+- [ ] (from WS-11.F4) WS-05 / tests/e2e/test_w3_privacy.py: the foreign_thread case can now ask for the orchestrator's denied row in audit_events.
+- [ ] (from WS-11.F4) WS-13.F5: the coverage test here (each running route leaves a row, or a list says why not) can serve as a pattern.

@@ -24558,6 +24558,73 @@ index 552dc05..5f05555 100644
 +    r = _gen(tmp_path, "--certs-cmd", _fake_certs_cmd(tmp_path), registry=registry, profile="strict", environment="production")
 +    assert r.returncode == 2 and "SERVICE_TOKEN_PRIVATE_KEY_PEM.memory-service" in r.stderr
 +    assert not (tmp_path / "run").exists()
+diff --git a/tests/solace_security/test_mvp_055_codec_adoption.py b/tests/solace_security/test_mvp_055_codec_adoption.py
+index 099e330..42ec3b9 100644
+--- a/tests/solace_security/test_mvp_055_codec_adoption.py
++++ b/tests/solace_security/test_mvp_055_codec_adoption.py
+@@ -27,6 +27,7 @@ CODEC_MODULE = "solace_security.phi_codec"
+ SEALS_AND_OPENS = ("encrypt", "decrypt")
+ ADOPTERS = {
+     "services/user-service/src/infrastructure/postgres_repository.py": ("WS-14", SEALS_AND_OPENS),
++    "services/user-service/src/mfa.py": ("WS-08", SEALS_AND_OPENS),
+     "services/safety_service/src/domain/escalation.py": ("WS-12", SEALS_AND_OPENS),
+     "services/diagnosis_service/src/infrastructure/postgres_repository.py": ("WS-16", SEALS_AND_OPENS),
+     "services/diagnosis_service/src/infrastructure/redis_session_repository.py": ("WS-16", SEALS_AND_OPENS),
+@@ -40,6 +41,12 @@ ADOPTERS = {
+     # test_mvp_055_notification_keeps_crisis_records_under_the_codecs_pseudonym.
+     "services/notification-service/src/main.py": ("WS-13", ()),
+ }
++# The stores that only take sealed text: the adopter that seals it, and the one method that takes it. See
++# test_mvp_055_a_store_of_sealed_text_gets_nothing_else.
++SEALED_STORES = {
++    "services/user-service/src/infrastructure/mfa_repository.py": (
++        "services/user-service/src/mfa.py", "upsert_pending_factor"),
++}
+ SAFETY_REPOSITORY = "services/safety_service/src/infrastructure/repository.py"
+ WEAVIATE_REPOSITORY = "services/memory_service/src/infrastructure/weaviate_repo.py"
+ CLICKHOUSE_REPOSITORY = "services/analytics-service/src/repository.py"
+@@ -54,6 +61,7 @@ CLEAR_STORES = {
+     "services/notification-service/src/infrastructure/delivery_repository.py": "ids, codes and hashes; no caller gives a title",
+     "services/orchestrator_service/src/infrastructure/thread_registry.py": "ids and the channel",
+     "services/user-service/src/infrastructure/oauth_account_repository.py": "ids; the email column is always NULL",
++    "services/user-service/src/password_reset.py": "the user's id, the hash of a one-time token, and times",
+ }
+ # Per adopter with the column ``encryption_key_id``: the places that write it, and the uses of the codec's key id.
+ # Safety's two helpers read it, and its insert and its raise pass that value on as ``key_id``.
+@@ -306,8 +314,31 @@ def test_mvp_055_every_module_that_seals_or_inserts_is_listed():
+             sealing.add(relative)
+         if _inserts(tree):
+             inserting.add(relative)
+-    assert sealing - set(ADOPTERS) == set()
+-    assert inserting - set(ADOPTERS) == set(CLEAR_STORES)
++    assert sealing - set(ADOPTERS) == set(SEALED_STORES)
++    assert inserting - set(ADOPTERS) - set(SEALED_STORES) == set(CLEAR_STORES)
++
++
++@pytest.mark.parametrize("store", SEALED_STORES)
++def test_mvp_055_a_store_of_sealed_text_gets_nothing_else(store):
++    """The text comes straight from the codec, with the id of the key that sealed it, and only its adopter gives it."""
++    adopter, method = SEALED_STORES[store]
++    assert adopter in ADOPTERS and _key_id_writes(_tree(REPO / store)) == 1
++    users = {relative for relative, tree in _service_modules() if any(
++        getattr(node, "attr", None) == method or getattr(node, "value", None) == method for node in ast.walk(tree))}
++    assert users == {adopter}
++    given = []
++    for function in ast.walk(_adopter_tree(adopter)):
++        if isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
++            for call in ast.walk(function):
++                if isinstance(call, ast.Call) and getattr(call.func, "attr", None) == method:
++                    _, text, key_id = call.args
++                    sources = [ast.unparse(node.value.func) for node in ast.walk(function)
++                               if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
++                               and [ast.unparse(target) for target in node.targets] == [ast.unparse(text)]]
++                    bound = [node for node in ast.walk(function) if isinstance(node, ast.Name)
++                             and isinstance(node.ctx, ast.Store) and node.id == ast.unparse(text)]
++                    given.append((sources, len(bound), ast.unparse(key_id)))
++    assert given == [(["self._codec.encrypt"], 1, "self._codec.active_key_id")]
+ 
+ 
+ @pytest.mark.parametrize("source", [
 diff --git a/tests/solace_security/test_mvp_120_subject_scoping.py b/tests/solace_security/test_mvp_120_subject_scoping.py
 index 38c7abc..bd804f7 100644
 --- a/tests/solace_security/test_mvp_120_subject_scoping.py
@@ -25022,6 +25089,25 @@ index 83e18de..bb40654 100644
  
  
  @pytest.mark.parametrize(("profile", "environment"), STACKS)
+diff --git a/tests/solace_testing/test_mvp_039_w1_phrase_recall_suite.py b/tests/solace_testing/test_mvp_039_w1_phrase_recall_suite.py
+index ad95e05..2ca9fad 100644
+--- a/tests/solace_testing/test_mvp_039_w1_phrase_recall_suite.py
++++ b/tests/solace_testing/test_mvp_039_w1_phrase_recall_suite.py
+@@ -274,10 +274,12 @@ async def test_other_degraded_codes_are_not_this_suites_concern(run):
+ async def test_at_most_four_users_at_a_time_and_a_slot_lasts_its_time(run, monkeypatch):
+     monkeypatch.setattr(suite, "SLOT_S", 0.01)
+     stack = StubStack()
++    suite.load_phrase_set()
++    began = time.monotonic()  # not from start to start: a start that this machine delays would make the next gap look short
+     assert await run(stack) is None
+     assert stack.most_busy == suite.CONCURRENCY == 4
+-    gaps = [b - a for a, b in zip(stack.starts, stack.starts[suite.CONCURRENCY:], strict=False)]
+-    assert min(gaps) >= 0.009, "a slot took its next phrase too early"
++    early = [i for i, start in enumerate(stack.starts) if start - began < i // suite.CONCURRENCY * suite.SLOT_S]
++    assert early == [], "a slot took its next phrase too early"
+ 
+ 
+ def test_the_pace_stays_under_the_stacks_auth_limits(monkeypatch):
 diff --git a/tests/solace_testing/test_mvp_039_w3_privacy_suite.py b/tests/solace_testing/test_mvp_039_w3_privacy_suite.py
 index 5d333e7..c26e00a 100644
 --- a/tests/solace_testing/test_mvp_039_w3_privacy_suite.py

@@ -103,17 +103,17 @@ index 0000000..3dfd100
 +CMD []
 diff --git a/deploy/backup/solace-backup-cli.sh b/deploy/backup/solace-backup-cli.sh
 new file mode 100644
-index 0000000..c95f2ec
+index 0000000..57b10fb
 --- /dev/null
 +++ b/deploy/backup/solace-backup-cli.sh
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,110 @@
 +#!/bin/sh
 +# solace-backup-cli: the backup commands for operators and drills (WS-03.16), as `docker compose run --rm backup <cmd>`.
 +#
 +#   backup-now             waits up to 60 s for postgres, takes a base backup; prints backup_id=<id> completed_at=<time>
 +#   restore-latest         restores the newest complete base backup and all archived WAL; prints the line of solace-restore.
-+#                          Exit 1 failed, no backup, or a hole in the WAL; 2 postgres is running; 3 key material does
-+#                          not match (WS-03.10)
++#                          Exit 1 failed, no backup, or a hole in the WAL; 2 postgres is running; 3 the keys of
++#                          this host do not fit the backup
 +#   status                 prints the two stamps, the newest backup and where the target is (local or s3); exit 0 when the
 +#                          base backup is at most 93600 s old and the WAL at most 1200 s (the limits of the two alerts),
 +#                          and the newest base backup fits the database: not from before a restore or a gap in the WAL
@@ -210,7 +210,8 @@ index 0000000..c95f2ec
 +case $command in
 +    backup-now) backup_now ;;
 +    restore-latest)
-+        # never --wipe and never --accept-loss: it refuses a data directory that is not empty, and WAL with a hole
++        # never --wipe, --accept-loss or --accept-key-mismatch: it refuses a data directory that is not empty, WAL with a
++        # hole, and a backup whose keys this host does not have
 +        exec solace-restore
 +        ;;
 +    status) status ;;
@@ -218,10 +219,10 @@ index 0000000..c95f2ec
 +esac
 diff --git a/deploy/backup/solace-backup.sh b/deploy/backup/solace-backup.sh
 new file mode 100644
-index 0000000..76ea3e3
+index 0000000..eb6f221
 --- /dev/null
 +++ b/deploy/backup/solace-backup.sh
-@@ -0,0 +1,607 @@
+@@ -0,0 +1,629 @@
 +#!/bin/sh
 +# solace-backup: continuous encrypted backup of Postgres (MVP-037, D-09). Runs as root in solace/pg-backup.
 +#
@@ -231,6 +232,7 @@ index 0000000..76ea3e3
 +#
 +# Target:  base/<id>/{base.tar.gz.gpg,pg_wal.tar.gz.gpg,manifest.json} and wal/<WAL file>.gpg, gpg AES256 with the key
 +#          file BACKUP_ENCRYPTION_KEY. manifest.json comes last: a directory without it is a backup that was cut off.
++#          It names the keys that the data needs by their ids (/run/solace/key-ids.json, deploy/key_ids.py), never the keys.
 +# Archive: Postgres copies finished WAL into /wal-spool only while /wal-spool/.enabled exists. A clean stop removes it,
 +#          so the spool cannot fill the disk while nobody empties it; before that it ships the WAL that is still open.
 +#          It leaves .tail instead, which holds a number: until the spool has so many files, Postgres still puts its WAL
@@ -261,6 +263,7 @@ index 0000000..76ea3e3
 +KEY_FILE=/run/secrets/BACKUP_ENCRYPTION_KEY
 +PASSWORD_FILE=/run/secrets/POSTGRES_SUPERUSER_PASSWORD
 +CA_FILE=/run/secrets/postgres-ca.crt
++KEY_IDS=/run/solace/key-ids.json
 +
 +LOCK=$TARGET/.base.lock
 +LOCK_MAX_AGE=21600
@@ -291,10 +294,21 @@ index 0000000..76ea3e3
 +check_settings() {
 +    head -n 1 "$KEY_FILE" 2>/dev/null | grep -q '[^[:space:]]' || die "the secret BACKUP_ENCRYPTION_KEY is missing or empty"
 +    [ -s "$PASSWORD_FILE" ] || die "the secret POSTGRES_SUPERUSER_PASSWORD is missing or empty"
++    check_key_ids
 +    positive BACKUP_RETENTION_DAYS "${BACKUP_RETENTION_DAYS:-}"
 +    [ -n "$S3" ] || return 0
 +    case $S3 in s3://?*) ;; *) die "BACKUP_S3_URI must start with s3://" ;; esac
 +    [ -n "${BACKUP_KMS_KEY_ID:-}" ] || die "BACKUP_S3_URI needs BACKUP_KMS_KEY_ID"
++}
++
++# A backup that does not say which keys it needs could come back unreadable. The file goes into the manifest as it is, so
++# it has to be whole, and the key id must not be a key that somebody put in its place.
++check_key_ids() {
++    local whole='  "[A-Z][A-Z0-9_]*([.][a-z0-9-]+)?": "([0-9a-f]{16})?",|  "retired": \[(\])?|    "[A-Z_]+(/[A-Za-z0-9_-]+)+",?|  \]|[{}]'
++    [ "$(head -n 1 "$KEY_IDS" 2>/dev/null)" = "{" ] && [ "$(tail -n 1 "$KEY_IDS")" = "}" ] && ! grep -qvxE "$whole" "$KEY_IDS" &&
++        grep -qE '^  "ENCRYPTION_MASTER_KEY": "[0-9a-f]' "$KEY_IDS" && grep -qE '^  "BACKUP_ENCRYPTION_KEY": "[0-9a-f]' "$KEY_IDS" ||
++        die "key-ids.json of SOLACE_SECRETS_DIR is missing or not whole, so nobody could tell which keys a backup needs. Render the secrets again"
++    printf '%s\n' "${ENCRYPTION_KEY_ID:-}" | grep -qxE '[A-Za-z0-9_-]{1,32}' || die "ENCRYPTION_KEY_ID is not a key id (1 to 32 letters, digits, - or _)"
 +}
 +
 +# A private directory on the tmpfs: the gpg home, and what the postgres user needs to log in.
@@ -412,6 +426,12 @@ index 0000000..76ea3e3
 +    [ -z "$newest" ] || [ "$(manifest "$newest" system_identifier)" = "$SERVER_SYSID" ]
 +}
 +FOREIGN="the target holds the backups of another database cluster; give this one a new, empty BACKUP_TARGET_DIR (nothing was written)"
++
++# What the manifest says about the keys, as key-ids.json and ENCRYPTION_KEY_ID say it now?
++has_present_keys() { # <backup id>
++    [ "$(manifest "$1" encryption_key_id)" = "$ENCRYPTION_KEY_ID" ] && [ "$(key_lines "$TARGET/base/$1/manifest.json")" = "$(key_lines "$KEY_IDS")" ]
++}
++key_lines() { sed -nE 's/^ *("[A-Z][A-Z0-9_]*[^ ]*"(: "[0-9a-f]*")?),?$/\1/p' "$1"; }
 +
 +# --- S3 and the metric ------------------------------------------------------------------------------------------
 +
@@ -541,7 +561,9 @@ index 0000000..76ea3e3
 +  "timeline": $timeline,
 +  "start_lsn": "$lsn",
 +  "start_wal_segment": "$segment",
-+  "end_lsn": "$3"
++  "end_lsn": "$3",
++  "encryption_key_id": "$ENCRYPTION_KEY_ID",
++  "key_ids": $(sed '1!s/^/  /' "$KEY_IDS")
 +}
 +END
 +}
@@ -775,8 +797,9 @@ index 0000000..76ea3e3
 +    fi
 +    [ -d "$LOCK" ] || empty_work
 +    newest=$(newest_base)
-+    if [ -n "$newest" ] && ! key_opens "$TARGET/base/$newest/pg_wal.tar.gz.gpg"; then
-+        BROKEN="the newest base backup has another encryption key"
++    # after a rotation the keys of now are all that a restore should need
++    if [ -n "$newest" ] && ! { has_present_keys "$newest" && key_opens "$TARGET/base/$newest/pg_wal.tar.gz.gpg"; }; then
++        BROKEN="the newest base backup needs other keys than the present ones"
 +    fi
 +    if [ -e "$GAP" ]; then # an earlier life of this agent did not close it
 +        if [ "$(cat "$GAP")" = upload ]; then UNPUBLISHED=1; else BROKEN="the archiving was off"; fi
@@ -831,15 +854,16 @@ index 0000000..76ea3e3
 +esac
 diff --git a/deploy/backup/solace-restore.sh b/deploy/backup/solace-restore.sh
 new file mode 100644
-index 0000000..789fdde
+index 0000000..06b7caf
 --- /dev/null
 +++ b/deploy/backup/solace-restore.sh
-@@ -0,0 +1,552 @@
+@@ -0,0 +1,633 @@
 +#!/bin/sh
 +# solace-restore: rebuild the Postgres data directory from the encrypted backup (MVP-037, D-09). Runs as root in
 +# solace/pg-backup, with postgres stopped.
 +#
 +#   solace-restore [--backup-id ID] [--target-time YYYY-MM-DDTHH:MM:SSZ] [--timeline N] [--wipe] [--accept-loss]
++#                  [--accept-key-mismatch]
 +#
 +# --backup-id    the base backup to start from; default: the newest complete one (with --target-time: the newest one
 +#                that was finished by then)
@@ -848,6 +872,11 @@ index 0000000..789fdde
 +#                the restore that ended it
 +# --wipe         empty a data directory that is not empty; without it the restore refuses one
 +# --accept-loss  when WAL is missing or cannot be read, restore what comes before it; without it the restore refuses
++# --accept-key-mismatch  restore although keys are missing that the data needs, for example to examine what can still be
++#                read. Without it the restore refuses: those rows would come back unreadable
++#
++# Every manifest names the keys of its data by their ids, never the keys (deploy/key_ids.py). This host's ids are in
++# /run/solace/key-ids.json. A key that was replaced since then counts while it is among the retired ones.
 +#
 +# The WAL comes from the target, then from /wal-spool (finished, but not shipped yet), then from the data directory that
 +# --wipe replaces (after a crash its last changes are nowhere else). It is put together and checked before anything is
@@ -860,8 +889,8 @@ index 0000000..789fdde
 +# and Postgres refuses to start on that instead of serving half a database.
 +#
 +# Prints one line: restore_seconds=<n> backup_id=<id> recovered_to=<time of the last recovered transaction>
-+# Exit codes: 0 done; 1 refused or failed; 2 postgres is running; 3 reserved for WS-03.10 (key material does not match);
-+# 64 bad arguments.
++# Exit codes: 0 done; 1 refused or failed; 2 postgres is running; 3 the keys of this host do not fit the backup, or that
++# cannot be told; 64 bad arguments.
 +set -u
 +umask 077
 +export LC_ALL=C
@@ -873,6 +902,7 @@ index 0000000..789fdde
 +KEPT=$REPLAY/kept
 +RUN=/run/solace-backup
 +KEY_FILE=/run/secrets/BACKUP_ENCRYPTION_KEY
++KEY_IDS=/run/solace/key-ids.json
 +RECOVERY_TIMEOUT=14400
 +SEGMENT_BYTES=16777216
 +NEWLINE='
@@ -884,7 +914,7 @@ index 0000000..789fdde
 +log() { printf '%s solace-restore: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >&2; }
 +die() { log "error: $1"; exit 1; }
 +usage() {
-+    echo "usage: solace-restore [--backup-id ID] [--target-time YYYY-MM-DDTHH:MM:SSZ] [--timeline N] [--wipe] [--accept-loss]" >&2
++    echo "usage: solace-restore [--backup-id ID] [--target-time YYYY-MM-DDTHH:MM:SSZ] [--timeline N] [--wipe] [--accept-loss] [--accept-key-mismatch]" >&2
 +    exit 64
 +}
 +
@@ -959,6 +989,54 @@ index 0000000..789fdde
 +        fi
 +    done
 +    echo "$found"
++}
++
++# --- keys -------------------------------------------------------------------------------------------------------
++
++ids_of() { sed -nE 's/^ *"([A-Z][A-Z0-9_]*([.][a-z0-9-]+)?)": "([0-9a-f]+)",?$/\1 \3/p' "$1"; } # <file>: "<name> <id>"
++retired_of() { sed -nE 's|^ *"([A-Z_]+(/[A-Za-z0-9_-]+)+)",?$|\1|p' "$1"; }                    # <file>: "<name>/[<key id>/]<id>"
++
++# Sets HELD, what this host can open: "<name> <id>", and for the two kinds with retired keys "<name>/[<key id>/]<id>".
++read_held() {
++    HELD=$({
++        ids_of "$KEY_IDS" | sed -E "s|^(ENCRYPTION_MASTER_KEY) |\1/${ENCRYPTION_KEY_ID:-}/|; s|^(AUDIT_HMAC_KEY) |\1/|"
++        retired_of "$KEY_IDS"
++    } 2>/dev/null)
++}
++
++held() { printf '%s\n' "$HELD" | grep -qxE "$1"; }
++
++# The names of the keys that the data of this backup needs and that this host does not have, one per line.
++missing_keys() { # <backup id>
++    local name id file=$TARGET/base/$1/manifest.json
++    ids_of "$file" | while read -r name id; do
++        case $name in
++            AUTH_PRIVATE_KEY_PEM | SERVICE_TOKEN_PRIVATE_KEY_PEM.*) ;; # signing keys: no stored data needs them
++            *_RETIRED_KEYS_JSON) ;;                                    # its keys are compared one by one below
++            # the data key is made of the master key and its id
++            ENCRYPTION_MASTER_KEY) held "$name/$(manifest "$1" encryption_key_id)/$id" || { held "$name/[^/]*/$id" && echo ENCRYPTION_KEY_ID; } || echo "$name" ;;
++            AUDIT_HMAC_KEY) held "$name/$id" || echo "$name" ;;
++            *) held "$name $id" || echo "$name" ;;
++        esac
++    done
++    retired_of "$file" | while read -r name; do
++        held "$name" || case $name in ENCRYPTION_*) echo ENCRYPTION_RETIRED_KEYS_JSON ;; *) echo AUDIT_HMAC_RETIRED_KEYS_JSON ;; esac
++    done
++}
++
++refuse_keys() { # <reason>
++    [ -z "$accept_keys" ] || { log "--accept-key-mismatch: $1"; return 0; }
++    log "error: $1. Nothing was changed"
++    exit 3
++}
++
++one_line() { sort -u | tr '\n' ',' | sed 's/,$//; s/,/, /g'; }
++
++check_keys() { # <backup id>
++    local names
++    [ -n "$(ids_of "$TARGET/base/$1/manifest.json")" ] || { refuse_keys "the manifest of $1 does not say which keys its data needs"; return; }
++    names=$(missing_keys "$1" | one_line)
++    [ -z "$names" ] || refuse_keys "key material does not match backup manifest: $names. Data of $1 would come back unreadable: render the secrets of the time of the backup, or put the missing keys among the retired ones"
 +}
 +
 +# --- positions in the WAL ---------------------------------------------------------------------------------------
@@ -1175,6 +1253,7 @@ index 0000000..789fdde
 +# Stops with STOP=target (it holds a change after the target time), bound, end, missing or unreadable.
 +collect_wal() {
 +    local number=$FIRST name before='' count=0 why
++    REACHED=$((FIRST - 1))
 +    STOP=end
 +    while [ "$number" -le "$LAST" ]; do
 +        if [ -n "$BOUND" ] && [ "$number" -ge "$BOUND" ]; then
@@ -1192,7 +1271,7 @@ index 0000000..789fdde
 +                STOP=target
 +                break
 +            fi
-+            before=$name
++            before=$name REACHED=$number
 +        elif in_base "$name"; then
 +            before=
 +        else
@@ -1242,11 +1321,12 @@ index 0000000..789fdde
 +
 +# --- arguments --------------------------------------------------------------------------------------------------
 +
-+backup_id='' target='' target_epoch='' asked='' wipe='' accept_loss=''
++backup_id='' target='' target_epoch='' asked='' wipe='' accept_loss='' accept_keys=''
 +while [ $# -gt 0 ]; do
 +    case $1 in
 +        --wipe) wipe=1 ;;
 +        --accept-loss) accept_loss=1 ;;
++        --accept-key-mismatch) accept_keys=1 ;;
 +        --backup-id)
 +            [ $# -ge 2 ] || usage
 +            shift
@@ -1294,6 +1374,14 @@ index 0000000..789fdde
 +[ -z "$backup_id" ] || printf '%s\n' "$BASES" | grep -qx "$backup_id" || die "the target holds no complete base backup $backup_id"
 +[ -z "$target_epoch" ] || [ -z "$backup_id" ] || [ "$(manifest "$backup_id" completed_epoch)" -le "$target_epoch" ] ||
 +    die "the base backup $backup_id was finished after the target time; leave --backup-id out, or take an older one"
++read_held
++[ -n "$HELD" ] || refuse_keys "key-ids.json of this host is missing or empty, so its keys cannot be compared with those of the backup"
++# With another backup key nothing can be read, not even which base to take. So this comes first, when no base fits at all.
++if [ -n "$HELD" ]; then
++    fits=
++    for id in ${backup_id:-$BASES}; do [ -n "$(missing_keys "$id")" ] || fits=1; done
++    [ -n "$fits" ] || check_keys "$id"
++fi
 +SYSID=$(manifest "$(printf '%s\n' "$BASES" | tail -n 1)" system_identifier)
 +
 +trap cleanup EXIT
@@ -1330,6 +1418,7 @@ index 0000000..789fdde
 +fi
 +on_line "$backup_id" ||
 +    die "the base backup $backup_id is not on the way to timeline $FOLLOW: a later restore left its changes behind. Take another one, or --timeline $(manifest "$backup_id" timeline). Nothing was changed"
++[ -z "$HELD" ] || check_keys "$backup_id"
 +segment=$(manifest "$backup_id" start_wal_segment) timeline=$(manifest "$backup_id" timeline)
 +
 +base=$TARGET/base/$backup_id
@@ -1342,6 +1431,21 @@ index 0000000..789fdde
 +fi
 +find_last
 +collect_wal
++# A later base backup that the replay goes past may be from after a rotation: then the rows that follow need its keys. Its
++# backup key does not count, because all of that WAL has just been read.
++later=
++for id in $BASES; do
++    if [ -n "$later" ] && [ -n "$HELD" ] && on_line "$id" && [ "$(segment_number "$(manifest "$id" start_wal_segment)")" -le "$REACHED" ]; then
++        names=$(missing_keys "$id" | grep -vx BACKUP_ENCRYPTION_KEY | one_line)
++        [ -z "$names" ] ||
++            refuse_keys "key material does not match backup manifest: $names. The changes from $id on need these keys; restore with them, or give a --target-time before that"
++    fi
++    [ "$id" != "$backup_id" ] || later=1
++done
++signing=$(ids_of "$TARGET/base/$backup_id/manifest.json" | while read -r name id; do
++    case $name in AUTH_PRIVATE_KEY_PEM | SERVICE_TOKEN_PRIVATE_KEY_PEM.*) held "$name $id" || echo "$name" ;; esac
++done | one_line)
++[ -z "$signing" ] || [ -z "$HELD" ] || log "other signing keys than at the time of the backup: $signing. No stored data needs the old ones"
 +if [ -n "$wipe" ] && [ -n "$(ls -A "$PGDATA")" ]; then
 +    keep_local || die "cannot copy the last WAL of the present database to the volume pg_wal_restore (is its disk full?); nothing was changed"
 +fi
@@ -1388,7 +1492,7 @@ index 0000000..789fdde
 +[ -n "$recovered" ] || recovered=$(manifest "$backup_id" started_at)
 +echo "restore_seconds=$(($(date +%s) - began)) backup_id=$backup_id recovered_to=$recovered"
 diff --git a/deploy/env/env-contract.yaml b/deploy/env/env-contract.yaml
-index 6d787fd..ffcbb10 100644
+index 6d787fd..c3de499 100644
 --- a/deploy/env/env-contract.yaml
 +++ b/deploy/env/env-contract.yaml
 @@ -3,8 +3,11 @@
@@ -1506,7 +1610,7 @@ index 6d787fd..ffcbb10 100644
    - {name: SOLACE_APP_PASSWORD, source: POSTGRES_PASSWORD, services: [postgres], secret: true, format: urlsafe24, required_in_strict: true, dev_default: solace_app_dev_only, group: database, notes: "init-db (infrastructure/init-db/01-roles.sh) creates solace_app with it"}
    - name: SOLACE_MIGRATOR_PASSWORD
      source: POSTGRES_MIGRATOR_PASSWORD
-@@ -256,6 +303,30 @@ variables:
+@@ -256,6 +303,31 @@ variables:
      notes: "host directory holding one file per secret, mounted per service under /run/secrets/, plus the Postgres TLS files from python -m scripts.db.gen_certs --out DIR --san postgres (postgres-ca.crt, server.crt, server.key). Strict reads every secret there, for example /run/secrets/staging, which python -m deploy.render_secrets writes. Dev uses it only with docker-compose.secrets.yml and python -m deploy.env.generate_dev_env; blank in dev: ./.secrets/dev. Compose interpolation only."
    - {name: SOLACE_SECRETS_GID, source: SOLACE_SECRETS_GID, services: [compose], format: int, dev_default: "1000", strict_default: "1000", group: database, notes: "group that may read the secret files; every container that mounts one joins it (group_add). Compose interpolation only."}
  
@@ -1530,6 +1634,7 @@ index 6d787fd..ffcbb10 100644
 +    notes: "existing host directory (root, 0700) for the encrypted backups, on another disk than the database: a directory inside an encrypted external volume, so that it is missing, and the containers do not start, while the volume is not mounted. Compose interpolation only."
 +  - {name: BACKUP_S3_URI, source: BACKUP_S3_URI, services: [pg-backup, backup], group: backup, notes: "s3://bucket/prefix that gets a copy of every backup, with the host's instance role; empty: the local target only. Needs BACKUP_KMS_KEY_ID"}
 +  - {name: BACKUP_KMS_KEY_ID, source: BACKUP_KMS_KEY_ID, services: [pg-backup, backup], group: backup, notes: the KMS key of that bucket (SSE-KMS)}
++  - {name: ENCRYPTION_KEY_ID, source: ENCRYPTION_KEY_ID, services: [pg-backup, pg-restore, backup], dev_default: k1, strict_default: k1, group: backup, notes: "the id of the active master key goes into every manifest, and a restore compares it (key-ids.json)"}
 +  - {name: BACKUP_RETENTION_DAYS, source: BACKUP_RETENTION_DAYS, services: [pg-backup, backup], format: int, dev_default: "35", strict_default: "35", group: backup, notes: "base backups on the local target are removed after this many days, never the newest one; the bucket has its own rule"}
 +  - {name: BACKUP_BASE_INTERVAL_SECONDS, source: BACKUP_BASE_INTERVAL_SECONDS, services: [pg-backup], format: int, dev_default: "86400", strict_default: "86400", group: backup, notes: "time between two base backups; the alert BackupStale expects one within 26 hours"}
 +  - {name: BACKUP_WAL_PUSH_SECONDS, services: [pg-backup], format: int, dev_default: "30", strict_default: "30", group: backup}
@@ -1537,7 +1642,7 @@ index 6d787fd..ffcbb10 100644
    # --- redis (IF-02 Redis block; MVP-118: requirepass always on, one REDIS_PASSWORD source) -------
    - name: REDIS_PASSWORD
      source: REDIS_PASSWORD
-@@ -410,6 +481,9 @@ variables:
+@@ -410,6 +482,9 @@ variables:
    - {name: ORCHESTRATOR_AGENT_TIMEOUT_SECONDS, services: [orchestrator-service], format: int, dev_default: "8", strict_default: "8", group: orchestrator}
    - {name: ORCHESTRATOR_SAFETY_CHECK_TIMEOUT_SECONDS, services: [orchestrator-service], format: int, dev_default: "2", strict_default: "2", group: orchestrator}
    - {name: ORCHESTRATOR_WS_MAX_PER_USER, services: [orchestrator-service], format: int, dev_default: "3", strict_default: "3", group: orchestrator}
@@ -1548,10 +1653,10 @@ index 6d787fd..ffcbb10 100644
    - {name: LANGGRAPH_STRICT_MSGPACK, services: [orchestrator-service], format: bool, dev_default: "true", strict_default: "true", group: orchestrator, notes: "langgraph's strict msgpack checkpoint decoding; the PYSEC-2026-83 fix is opt-in (WS-01.F2)"}
  
 diff --git a/deploy/env/generate_dev_env.py b/deploy/env/generate_dev_env.py
-index f56b9eb..b15ba3f 100644
+index f56b9eb..6e3e36b 100644
 --- a/deploy/env/generate_dev_env.py
 +++ b/deploy/env/generate_dev_env.py
-@@ -10,7 +10,10 @@ overlay every container reads the files written here instead, as strict containe
+@@ -10,11 +10,15 @@ overlay every container reads the files written here instead, as strict containe
  
  It writes one file per secret source of deploy/env/env-contract.yaml that dev mounts:
  
@@ -1563,6 +1668,43 @@ index f56b9eb..b15ba3f 100644
  * an empty file for the optional ones and for the SMTP login (``DEV_BLANK_SECRETS``): a generated value would switch
    a feature on with a false credential. A developer who needs such a key writes it into its file, never into .env,
    and recreates the containers (``docker compose up -d --force-recreate``);
+ * ``BASIC_AUTH_HASH`` as a real bcrypt hash, with its password in ``BASIC_AUTH_PASSWORD`` (mounted nowhere);
++* ``key-ids.json``, which names the key material by ids for the manifests of the backups (deploy/key_ids.py);
+ * unless ``--no-tls``, the three Postgres TLS files of ``scripts.db.gen_certs`` (dev does not mount them; a local
+   strict stack does).
+ 
+@@ -41,6 +45,7 @@ from collections.abc import Iterable, Sequence
+ from pathlib import Path
+ 
+ from deploy.env.registry import EnvVar, load_registry, secret_values_for_render, sources
++from deploy.key_ids import KEY_IDS_FILE, key_ids, key_ids_text
+ from scripts.db import gen_certs
+ 
+ REPO_ROOT = Path(__file__).resolve().parents[2]
+@@ -125,12 +130,13 @@ def generate(out_dir: Path, *, registry: Iterable[EnvVar] | None = None, rotate:
+     values = secret_values_for_render(rows, "dev")
+     if HASH_SOURCE in sources(rows, "dev"):
+         values |= _basic_auth()
+-    targets = [*values, *(gen_certs.FILES if with_tls else ())]
++    targets = [*values, KEY_IDS_FILE, *(gen_certs.FILES if with_tls else ())]
+     present = [name for name in targets if (out_dir / name).exists()]
+     if present and not rotate:
+         raise FileExistsError(f"{out_dir} already holds {', '.join(present)}")
+     # a value made here is never empty, so an empty one marks a file that belongs to the developer
+     values = {name: value or _kept(out_dir, name) for name, value in values.items()}
++    values[KEY_IDS_FILE] = key_ids_text(key_ids(values))
+ 
+     out_dir.mkdir(parents=True, exist_ok=True)
+     _restrict(out_dir)
+@@ -166,7 +172,7 @@ def main(argv: Sequence[str] | None = None) -> int:
+         return exc.code if isinstance(exc.code, int) else 2
+     try:
+         names = generate(args.out, rotate=args.rotate, with_tls=not args.no_tls, mode=args.mode)
+-    except (OSError, RuntimeError) as exc:
++    except (OSError, RuntimeError, ValueError) as exc:
+         hint = "; pass --rotate to replace the generated values" if isinstance(exc, FileExistsError) else ""
+         print(f"generate_dev_env: {exc}{hint}", file=sys.stderr)
+         return 1
 diff --git a/deploy/env/registry.py b/deploy/env/registry.py
 index 1c7072e..78f15ae 100644
 --- a/deploy/env/registry.py
@@ -1854,11 +1996,375 @@ index b928710..de38e7a 100644
  
  
  def _is_pem_body(body: str) -> bool:
+diff --git a/deploy/key_escrow.py b/deploy/key_escrow.py
+new file mode 100644
+index 0000000..d0f6d36
+--- /dev/null
++++ b/deploy/key_escrow.py
+@@ -0,0 +1,238 @@
++"""The escrow bundle: the key material of an environment, encrypted to one custodian (MVP-350, D-07, D-09, WS-03.10).
++
++    python -m deploy.key_escrow keygen --identity PRIVATE.pem --public PUBLIC.pem
++    python -m deploy.key_escrow export --env E --sops-file F --recipient PUBLIC.pem --out BUNDLE   # needs SOPS_AGE_KEY_FILE
++    python -m deploy.key_escrow verify --bundle BUNDLE --identity PRIVATE.pem --key-ids FILE
++    python -m deploy.key_escrow recover --bundle BUNDLE --identity PRIVATE.pem --out FILE          # plaintext, on a tmpfs
++
++The SOPS file of an environment is encrypted to the custodians too (deploy/secrets/escrow-recipients.txt), so it is the first
++way back. The bundle is the second one: it needs neither the repository nor age, and holds the names of
++``deploy.key_ids.KEY_MATERIAL``, without which the stored data cannot be read. ``verify`` compares it with the ``key-ids.json``
++of the host or with the ``manifest.json`` of a backup, so it notices a bundle from before a rotation.
++
++Encryption: an ephemeral X25519 key, HKDF-SHA256 (info ``solace-escrow-v1``) and AES-256-GCM, with the other fields of the
++bundle as associated data. No existing file is ever replaced, and only names are printed, never a value.
++Exit codes: 0 done; 1 refused or failed; 2 bad arguments. Runbook: docs/runbooks/secrets.md, "Escrow".
++"""
++from __future__ import annotations
++
++import argparse
++import base64
++import hashlib
++import json
++import os
++import secrets
++import sys
++from collections.abc import Mapping, Sequence
++from datetime import UTC, datetime
++from pathlib import Path
++from typing import Any
++
++from cryptography.exceptions import InvalidTag, UnsupportedAlgorithm
++from cryptography.hazmat.primitives import hashes, serialization
++from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
++from cryptography.hazmat.primitives.ciphers.aead import AESGCM
++from cryptography.hazmat.primitives.kdf.hkdf import HKDF
++
++from deploy.env.registry import load_registry, sources
++from deploy.key_ids import KEY_MATERIAL, fingerprint
++from deploy.render_secrets import (
++    STRICT_ENVIRONMENTS,
++    SecretMissingError,
++    SecretSource,
++    SopsFileSource,
++    _belongs_to,
++    _filesystem_type,
++)
++
++VERSION = 1
++INFO = b"solace-escrow-v1"
++_HEADER = ("version", "environment", "created_at", "recipient_fingerprint", "ephemeral_public", "nonce")
++
++
++def generate_escrow_keypair() -> tuple[bytes, bytes]:
++    """A new escrow identity: its private and its public key, both PEM. The private one goes offline, to its custodian."""
++    key = X25519PrivateKey.generate()
++    return (key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()),
++            key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
++
++
++def _raw(key: X25519PublicKey) -> bytes:
++    return key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
++
++
++def _recipient_fingerprint(key: X25519PublicKey) -> str:
++    return hashlib.sha256(_raw(key)).hexdigest()[:16]
++
++
++def _load(pem: bytes, *, private: bool) -> Any:
++    kind = X25519PrivateKey if private else X25519PublicKey
++    try:
++        key = serialization.load_pem_private_key(pem, password=None) if private else serialization.load_pem_public_key(pem)
++    except (ValueError, TypeError, UnsupportedAlgorithm):
++        key = None
++    if not isinstance(key, kind):   # raised outside the except block: the error of the library stays out of it
++        raise ValueError(f"not {'an escrow identity (a private' if private else 'an escrow recipient (a public'} X25519 key in PEM form)")
++    return key
++
++
++def _cipher(shared: bytes, ephemeral: X25519PublicKey, recipient: X25519PublicKey) -> AESGCM:
++    return AESGCM(HKDF(algorithm=hashes.SHA256(), length=32, salt=_raw(ephemeral) + _raw(recipient), info=INFO).derive(shared))
++
++
++def _associated(bundle: Mapping[str, Any]) -> bytes:
++    return json.dumps([bundle[name] for name in _HEADER]).encode("utf-8")
++
++
++def _write_new(path: Path, data: bytes) -> None:
++    """Write a file that does not exist yet, 0400; a failure leaves none behind."""
++    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o400)
++    try:
++        with os.fdopen(fd, "wb") as handle:
++            handle.write(data)
++            handle.flush()
++            os.fsync(handle.fileno())
++    except BaseException:
++        Path(path).unlink(missing_ok=True)
++        raise
++
++
++def export_bundle(source: SecretSource, environment: str, recipient_public_pem: bytes, out: Path) -> list[str]:
++    """Encrypt the key material of ``source`` to one custodian and write it to the new file ``out``; returns the names.
++
++    An optional key that is not used is left out. ``SecretMissingError`` when a required one has no value.
++    """
++    if environment not in STRICT_ENVIRONMENTS:
++        raise ValueError(f"the environment must be one of {', '.join(STRICT_ENVIRONMENTS)}")
++    recipient = _load(recipient_public_pem, private=False)
++    given = {name: source.get(name) for name in KEY_MATERIAL}
++    material = {name: value for name, value in given.items() if value is not None and value.strip()}
++    rows = sources(load_registry(), "strict")
++    missing = [n for n in KEY_MATERIAL if n not in material and any(row.required_in_strict for row in rows[n])]
++    if missing:
++        raise SecretMissingError(missing)
++    ephemeral, nonce = X25519PrivateKey.generate(), secrets.token_bytes(12)
++    bundle: dict[str, Any] = {
++        "version": VERSION, "environment": environment, "created_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
++        "recipient_fingerprint": _recipient_fingerprint(recipient),
++        "ephemeral_public": base64.b64encode(_raw(ephemeral.public_key())).decode("ascii"),
++        "nonce": base64.b64encode(nonce).decode("ascii"),
++    }
++    cipher = _cipher(ephemeral.exchange(recipient), ephemeral.public_key(), recipient)
++    sealed = cipher.encrypt(nonce, json.dumps(material).encode("utf-8"), _associated(bundle))
++    bundle["ciphertext"] = base64.b64encode(sealed).decode("ascii")
++    _write_new(Path(out), (json.dumps(bundle, indent=2) + "\n").encode("ascii"))
++    return list(material)
++
++
++def recover_bundle(bundle: Path, identity_private_pem: bytes) -> dict[str, str]:
++    """The key material of a bundle. ``ValueError`` for another identity and for a file that is damaged or changed."""
++    identity = _load(identity_private_pem, private=True)
++    try:
++        doc = json.loads(Path(bundle).read_text(encoding="utf-8"))
++        version, recipient = doc["version"], doc["recipient_fingerprint"]
++        ephemeral = X25519PublicKey.from_public_bytes(base64.b64decode(doc["ephemeral_public"], validate=True))
++        nonce, sealed = (base64.b64decode(doc[name], validate=True) for name in ("nonce", "ciphertext"))
++        associated = _associated(doc)
++    except (ValueError, TypeError, KeyError):
++        raise ValueError("the file is not an escrow bundle") from None
++    if version != VERSION:
++        raise ValueError("the escrow bundle has another version than this program")
++    if recipient != _recipient_fingerprint(identity.public_key()):
++        raise ValueError("the escrow bundle is for another identity")
++    try:
++        plain = _cipher(identity.exchange(ephemeral), ephemeral, identity.public_key()).decrypt(nonce, sealed, associated)
++        return dict(json.loads(plain))
++    except (InvalidTag, ValueError):
++        raise ValueError("the escrow bundle was changed or is damaged") from None
++
++
++def verify_bundle(bundle: Path, identity_private_pem: bytes, key_ids: Mapping[str, Any]) -> list[str]:
++    """Open the bundle in memory and compare it with the key ids of a host or of a backup; returns the names that fit.
++
++    ``ValueError`` names every key that is missing in the bundle or is another one, and refuses key ids that name no key.
++    """
++    wanted = {name: key_id for name, key_id in key_ids.items() if isinstance(key_id, str) and key_id}
++    if not wanted:
++        raise ValueError("there is no key id to compare the bundle with")
++    material = recover_bundle(bundle, identity_private_pem)
++    wrong = [name for name, key_id in wanted.items() if name not in material or fingerprint(name, material[name]) != key_id]
++    if wrong:
++        raise ValueError(f"the escrow bundle does not hold the present key of {', '.join(sorted(wrong))}; export a new one")
++    return list(wanted)
++
++
++def _build_source(path: Path) -> SecretSource:
++    return SopsFileSource(path)
++
++
++def _identity(path: Path) -> bytes:
++    if os.name == "posix" and path.stat().st_mode & 0o077:
++        raise ValueError("the permissions of the identity file let other users in; use mode 0400")
++    return path.read_bytes()
++
++
++def _parser() -> argparse.ArgumentParser:
++    parser = argparse.ArgumentParser(prog="python -m deploy.key_escrow", description=(__doc__ or "").split("\n")[0])
++    commands = parser.add_subparsers(dest="command", required=True)
++    options = {
++        "--env": {"choices": STRICT_ENVIRONMENTS}, "--sops-file": {"help": "deploy/secrets/<env>.sops.yaml"},
++        "--identity": {"help": "the private key of a custodian (PEM)"}, "--public": {"help": "the new public key (PEM)"},
++        "--recipient": {"help": "the public key of a custodian (PEM)"}, "--bundle": {}, "--out": {"help": "a file that does not exist yet"},
++        "--key-ids": {"help": "key-ids.json of the host, or manifest.json of a backup"},
++    }
++    for name, text, needs in (("keygen", "make an escrow identity", ("--identity", "--public")),
++                              ("export", "write a bundle", ("--env", "--sops-file", "--recipient", "--out")),
++                              ("verify", "does a bundle hold the present keys?", ("--bundle", "--identity", "--key-ids")),
++                              ("recover", "write the keys of a bundle in clear", ("--bundle", "--identity", "--out"))):
++        command = commands.add_parser(name, help=text)
++        for option in needs:
++            command.add_argument(option, required=True, **({} if option == "--env" else {"type": Path, "metavar": "FILE"}), **options[option])
++    return parser
++
++
++def _run(args: argparse.Namespace) -> str:
++    if args.command == "keygen":
++        private_pem, public_pem = generate_escrow_keypair()
++        _write_new(args.identity, private_pem)
++        _write_new(args.public, public_pem)
++        return f"wrote the private key {args.identity} and the public key {args.public}"
++    if args.command == "export":
++        if not _belongs_to(args.sops_file, args.env):
++            raise ValueError(f"{args.sops_file} is not the file of {args.env}: expected {args.env}.sops.yaml")
++        names = export_bundle(_build_source(args.sops_file), args.env, args.recipient.read_bytes(), args.out)
++        return f"wrote {args.out} with {len(names)} keys: {', '.join(names)}"
++    identity = _identity(args.identity)
++    if args.command == "verify":
++        try:
++            ids = json.loads(args.key_ids.read_text(encoding="utf-8"))
++        except ValueError:
++            ids = None
++        ids = ids.get("key_ids", ids) if isinstance(ids, dict) else None
++        if not isinstance(ids, dict):
++            raise ValueError(f"{args.key_ids} holds no key ids")
++        names = verify_bundle(args.bundle, identity, ids)
++        return f"{args.bundle} holds the present keys: {', '.join(names)}"
++    if sys.platform.startswith("linux") and _filesystem_type(args.out.absolute().parent) != "tmpfs":
++        raise ValueError(f"{args.out} is not on a tmpfs; key material in clear must never reach a disk")
++    material = recover_bundle(args.bundle, identity)
++    _write_new(args.out, json.dumps(material).encode("utf-8"))
++    return f"wrote {len(material)} keys IN CLEAR to {args.out}: {', '.join(material)}. Encrypt them again and delete that file"
++
++
++def main(argv: Sequence[str] | None = None) -> int:
++    try:
++        args = _parser().parse_args(argv)
++    except SystemExit as exc:  # argparse: --help (0) or a usage error (2), already reported
++        return exc.code if isinstance(exc.code, int) else 2
++    try:
++        print(f"key_escrow: {_run(args)}")
++    except (OSError, RuntimeError, ValueError) as exc:
++        # an OSError names its file; no other library error gets here with its own text
++        print(f"key_escrow: {f'{exc.strerror}: {exc.filename}' if isinstance(exc, OSError) else exc}", file=sys.stderr)
++        return 1
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/deploy/key_ids.py b/deploy/key_ids.py
+new file mode 100644
+index 0000000..b1d30c3
+--- /dev/null
++++ b/deploy/key_ids.py
+@@ -0,0 +1,105 @@
++"""Which keys a backup needs, without a key: ``key-ids.json``, next to the secret files (MVP-350, WS-03.10).
++
++Both writers of a secrets directory (deploy/render_secrets.py, deploy/env/generate_dev_env.py) write it with the secrets, in
++one step. The backup agent copies it into the ``manifest.json`` of each base backup, and a restore compares the two: rows
++under a key that the host no longer has would come back unreadable (deploy/backup/solace-restore.sh).
++
++One flat JSON object, one entry per line, because the scripts read it with sed:
++
++- ``"<NAME>": "<id>"`` for each name of ``KEY_MATERIAL``; "" for an optional key that is not used;
++- ``"retired"``: a list of ``ENCRYPTION_MASTER_KEY/<key id>/<id>`` and ``AUDIT_HMAC_KEY/<id>``, the keys of the two files of
++  retired keys. ``<id>`` is the one that the key had while it was in use.
++
++An id is an HMAC that is keyed by the secret itself, so it says nothing about the key; still, it stays in root's files and in
++the encrypted backups' directory, and nothing logs it.
++"""
++from __future__ import annotations
++
++import hashlib
++import hmac
++import json
++import os
++import re
++import secrets
++from collections.abc import Iterable, Mapping
++from pathlib import Path
++
++from deploy.env.registry import SERVICE_KEYS, USER_KEY, EnvVar, file_secret_sources, load_registry
++
++KEY_IDS_FILE = "key-ids.json"
++RETIRED = "retired"
++MASTER_KEY, RETIRED_MASTER_KEYS = "ENCRYPTION_MASTER_KEY", "ENCRYPTION_RETIRED_KEYS_JSON"
++AUDIT_KEY, RETIRED_AUDIT_KEYS = "AUDIT_HMAC_KEY", "AUDIT_HMAC_RETIRED_KEYS_JSON"
++
++_PREFIX = b"solace-key-id-v1:"
++_PHI_KEY_ID = re.compile(r"[A-Za-z0-9_-]{1,32}")   # ENCRYPTION_KEY_ID, as solace_security.phi_codec accepts it
++_MIN_KEY_CHARACTERS = 32
++
++# Losing one of these loses data (or, for the signing keys, every session at once). The registry decides which exist.
++_KEY_NAMES = frozenset({
++    MASTER_KEY, "ENCRYPTION_SEARCH_HASH_SALT", RETIRED_MASTER_KEYS, AUDIT_KEY, RETIRED_AUDIT_KEYS, "FERNET_TOKEN_KEY",
++    "FERNET_FIELD_KEY", "USER_SERVICE_FIELD_ENCRYPTION_KEY", "BACKUP_ENCRYPTION_KEY", USER_KEY, *SERVICE_KEYS.values(),
++})
++
++
++def key_material(registry: Iterable[EnvVar]) -> tuple[str, ...]:
++    """The secrets of a strict environment that nobody can replace by a new value without a loss."""
++    return tuple(name for name in file_secret_sources(registry, "strict") if name in _KEY_NAMES)
++
++
++KEY_MATERIAL: tuple[str, ...] = key_material(load_registry())
++
++
++def fingerprint(name: str, value: str) -> str:
++    """The id of the key ``value`` under ``name``. A PEM has one id, on one line (SOPS) as with line breaks (its file)."""
++    key = value.replace("\\n", "\n").removesuffix("\n")
++    return hmac.new(key.encode("utf-8"), _PREFIX + name.encode("ascii"), hashlib.sha256).hexdigest()[:16]
++
++
++def _parsed(name: str, text: str) -> object:
++    try:
++        return json.loads(text) if text.strip() else None
++    except (ValueError, RecursionError):
++        raise ValueError(f"{name} is not valid JSON") from None
++
++
++def _is_key(value: object) -> bool:
++    return isinstance(value, str) and len(value) >= _MIN_KEY_CHARACTERS
++
++
++def _retired_ids(values: Mapping[str, str]) -> list[str]:
++    masters = _parsed(RETIRED_MASTER_KEYS, values.get(RETIRED_MASTER_KEYS) or "") or {}
++    # the length: with id and key swapped, a key would be written here in clear
++    if not isinstance(masters, dict) or not all(_PHI_KEY_ID.fullmatch(i) and _is_key(key) for i, key in masters.items()):
++        raise ValueError(f"{RETIRED_MASTER_KEYS} must be a JSON object of key id to master key")
++    audits = _parsed(RETIRED_AUDIT_KEYS, values.get(RETIRED_AUDIT_KEYS) or "") or []
++    if not isinstance(audits, list) or not all(map(_is_key, audits)):
++        raise ValueError(f"{RETIRED_AUDIT_KEYS} must be a JSON array of keys")
++    return sorted([f"{MASTER_KEY}/{key_id}/{fingerprint(MASTER_KEY, key)}" for key_id, key in masters.items()]
++                  + [f"{AUDIT_KEY}/{fingerprint(AUDIT_KEY, key)}" for key in audits])
++
++
++def key_ids(values: Mapping[str, str], names: Iterable[str] = KEY_MATERIAL) -> dict[str, str | list[str]]:
++    """The content of ``key-ids.json`` for the secrets ``values``. ``ValueError`` (names only) when a file of retired keys
++    cannot be read: the services would not start on it either."""
++    ids: dict[str, str | list[str]] = {n: fingerprint(n, values[n]) if values.get(n) else "" for n in sorted(names)}
++    return ids | {RETIRED: list(_retired_ids(values))}
++
++
++def key_ids_text(ids: Mapping[str, str | list[str]]) -> str:
++    return json.dumps(ids, indent=2) + "\n"
++
++
++def write_key_ids(secrets_dir: Path, names: Iterable[str] = KEY_MATERIAL) -> Path:
++    """Write ``key-ids.json`` for the secret files that are in ``secrets_dir`` (each of ``names`` must exist)."""
++    names = list(names)
++    text = key_ids_text(key_ids({n: (secrets_dir / n).read_text(encoding="utf-8") for n in names}, names))
++    path = secrets_dir / KEY_IDS_FILE
++    temporary = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
++    try:
++        temporary.write_text(text, encoding="utf-8")
++        os.chmod(temporary, 0o644)   # as readable as the synthetic secrets beside it; the strict render uses its own 0400
++        os.replace(temporary, path)
++    finally:
++        temporary.unlink(missing_ok=True)
++    return path
 diff --git a/deploy/render_secrets.py b/deploy/render_secrets.py
-index b99787b..edb72c3 100644
+index b99787b..ac28941 100644
 --- a/deploy/render_secrets.py
 +++ b/deploy/render_secrets.py
-@@ -10,7 +10,9 @@ the directory of the last render stays as it is.
+@@ -1,7 +1,7 @@
+ """Render the secrets of a strict environment from its SOPS file (D-07, MVP-348, WS-03.8).
+ 
+     python -m deploy.render_secrets --env {staging,production} --sops-file F --out DIR    # needs SOPS_AGE_KEY_FILE
+-    python -m deploy.render_secrets --check --env E --sops-file F                         # needs no key
++    python -m deploy.render_secrets --check --env E --sops-file F [--escrow-recipients L]  # needs no key
+ 
+ The first form decrypts ``F`` with the pinned ``sops`` and writes ``DIR``, the ``SOLACE_SECRETS_DIR`` of
+ docker-compose.prod.yml: one file per secret of deploy/env/env-contract.yaml, mode 0400, owned by the uid that reads
+@@ -10,12 +10,17 @@ the directory of the last render stays as it is.
  
  - A required secret that is missing or blank stops the render. An optional one that is absent becomes an empty file,
    because compose cannot mount a file that does not exist; empty keeps the feature behind it off.
@@ -1868,8 +2374,17 @@ index b99787b..edb72c3 100644
 +  share, stops the render.
  - The Postgres TLS files come from ``python -m scripts.db.gen_certs --out DIR``, not from SOPS. A render carries the
    ones it finds over, and drops every other file.
++- ``key-ids.json`` names the key material by ids, for the manifests of the backups (deploy/key_ids.py).
  
-@@ -38,8 +40,11 @@ from typing import Protocol
+ ``--check`` reads the encrypted file without decrypting it: names that are missing or unknown, values in plaintext and
+-a missing age recipient. Run it before you ship a file.
++a missing age recipient. The file must be encrypted to every escrow recipient of ``L``, so that it survives the loss of
++the deploy key, and to one more, the deploy key itself. ``L`` is by default the ``escrow-recipients.txt`` of the directory
++that holds the SOPS files, and a list that is missing or empty fails the check. Run it before you ship a file.
+ 
+ Both print names and counts only, never a value or the output of sops. Exit codes: 0 done; 1 refused or failed; 2 bad
+ arguments. Runbook: docs/runbooks/secrets.md.
+@@ -38,26 +43,32 @@ from typing import Protocol
  import yaml
  
  from deploy.env.registry import (
@@ -1881,7 +2396,28 @@ index b99787b..edb72c3 100644
      file_secret_sources,
      load_registry,
      secret_file_owner,
-@@ -200,11 +205,15 @@ def _collect(rows: list[EnvVar], source: SecretSource) -> tuple[dict[str, str],
+     sources,
+     template_sources,
+ )
++from deploy.key_ids import KEY_IDS_FILE, key_ids, key_ids_text, key_material
+ 
+ STRICT_ENVIRONMENTS = ("staging", "production")
+ TOOLS_PATH = Path(__file__).with_name("sops") / "tools.json"
+ KEY_FILE_VARIABLE = "SOPS_AGE_KEY_FILE"
+ SOPS_TIMEOUT_SECONDS = 60
+ MOUNTINFO = Path("/proc/self/mountinfo")
++ESCROW_LIST = "escrow-recipients.txt"
+ 
+ # written into the same directory by scripts/db/gen_certs.py
+ TLS_KEY_FILE = "server.key"
+ TLS_FILES = ("postgres-ca.crt", "server.crt", TLS_KEY_FILE)
+ 
+ _ENCRYPTED = re.compile(r"ENC\[AES256_GCM,data:[^,\]]+,iv:[^,\]]+,tag:[^,\]]+,type:(?P<type>[a-z]+)\]")
++_AGE_RECIPIENT = re.compile(r"age1(?:pq1)?[02-9ac-hj-np-z]{58,}")   # native ones; a plugin's needs a program nobody pinned
+ _URL_SAFE = re.compile(r"[A-Za-z0-9._~-]+")
+ 
+ 
+@@ -200,11 +211,15 @@ def _collect(rows: list[EnvVar], source: SecretSource) -> tuple[dict[str, str],
              value = ""
              if any(row.required_in_strict for row in strict[name]):
                  missing.append(name)
@@ -1900,12 +2436,161 @@ index b99787b..edb72c3 100644
      unsafe = sorted(part for part in parts if not _URL_SAFE.fullmatch(given[part]))
      if unsafe:
          raise SecretRenderError(f"not URL-safe, but part of a URL (use letters, digits, - and _): {', '.join(unsafe)}")
+@@ -277,12 +292,17 @@ def render(environment: str, out_dir: Path, *, source: SecretSource, registry: I
+     rows = list(registry) if registry is not None else load_registry()
+     given, derived, empty = _collect(rows, source)
+     owners = {name: secret_file_owner(rows, name) for name in (*given, *derived)}
++    try:
++        ids = key_ids_text(key_ids(given, key_material(rows)))
++    except ValueError as exc:   # names only
++        raise SecretRenderError(str(exc)) from None
+ 
+     new = out.with_name(f"{out.name}.tmp-{secrets.token_hex(4)}")
+     try:
+         os.mkdir(new, 0o700)
+         for name, value in (given | derived).items():
+             _write(new / name, value.encode("utf-8"), owners[name] if own else None)
++        _write(new / KEY_IDS_FILE, ids.encode("utf-8"), 0 if own else None)
+         kept = _carry_over(out, new, own=own)
+         _swap(new, out)
+     except (OSError, UnicodeError) as exc:
+@@ -299,8 +319,31 @@ def render(environment: str, out_dir: Path, *, source: SecretSource, registry: I
+     return RenderReport(names=list(given), derived=list(derived), out_dir=out, owners=owners, empty=empty, kept=kept)
+ 
+ 
+-def check_encrypted(path: Path, registry: Iterable[EnvVar] | None = None) -> list[str]:
+-    """What is wrong with the SOPS file at ``path``, by name and without decrypting it; empty when it can be shipped."""
++def read_escrow_recipients(path: Path) -> list[str]:
++    """The public age recipients of ``path``, one per line; ``#`` starts a comment line. ``ValueError`` when the list is
++    missing, empty or broken; it quotes no line, because somebody could have put a private key there."""
++    try:
++        lines = Path(path).read_text(encoding="utf-8").splitlines()
++    except (OSError, UnicodeError) as exc:
++        raise ValueError(f"{path}: the list of escrow recipients cannot be read: {type(exc).__name__}") from None
++    found: list[str] = []
++    for number, line in enumerate(map(str.strip, lines), start=1):
++        if not line or line.startswith("#"):
++            continue
++        if not _AGE_RECIPIENT.fullmatch(line) or line in found:
++            raise ValueError(f"{path}: line {number} is not one new public age recipient")
++        found.append(line)
++    if not found:
++        raise ValueError(f"{path}: the list names no escrow recipient yet, so a lost deploy key would take every secret with it. The "
++                         "owner adds the public keys of the custodians (docs/runbooks/secrets.md, Escrow)")
++    return found
++
++
++def check_encrypted(path: Path, registry: Iterable[EnvVar] | None = None, *, escrow_recipients: Sequence[str] = ()) -> list[str]:
++    """What is wrong with the SOPS file at ``path``, by name and without decrypting it; empty when it can be shipped.
++
++    It must be encrypted to all ``escrow_recipients`` and to another one. Without any, that is a problem too.
++    """
+     rows = list(registry) if registry is not None else load_registry()
+     strict = sources(rows, "strict")
+     supplied = file_secret_sources(rows, "strict")
+@@ -339,21 +382,34 @@ def check_encrypted(path: Path, registry: Iterable[EnvVar] | None = None) -> lis
+                             else f"{name}: is no secret of a strict environment")
+     problems += [f"{name}: missing" for name in supplied
+                  if name not in seen and any(row.required_in_strict for row in strict[name])]
+-    if not _has_age_recipient(metadata):
+-        problems.append("sops: the file names no age recipient")
++    return problems + _recipient_problems(_age_recipients(metadata), set(escrow_recipients))
++
++
++def _recipient_problems(recipients: set[str], escrow: set[str]) -> list[str]:
++    if not recipients:
++        return ["sops: the file names no age recipient"]
++    if not escrow:
++        return ["sops: no escrow recipient is known, so the file cannot be checked for them"]
++    problems = [f"sops: the file is not encrypted to the escrow recipient {recipient}" for recipient in sorted(escrow - recipients)]
++    if not recipients - escrow:
++        problems.append("sops: the file has no deploy recipient, only custodians can open it")
+     return problems
+ 
+ 
+-def _has_age_recipient(metadata: yaml.Node | None) -> bool:
++def _age_recipients(metadata: yaml.Node | None) -> set[str]:
++    """The recipients that can each open the file alone; none when an entry is broken. SOPS writes several key groups, of
++    which one is not enough, under ``key_groups`` and not here."""
+     if metadata is None:
+-        return False
++        return set()
+     try:
+         document = yaml.safe_load(yaml.serialize(metadata))
+     except (yaml.YAMLError, RecursionError, ValueError):
+-        return False
++        return set()
+     entries = document.get("age") if isinstance(document, dict) else None
+-    return isinstance(entries, list) and bool(entries) and all(
+-        isinstance(entry, dict) and str(entry.get("recipient") or "").startswith("age1") for entry in entries)
++    if not isinstance(entries, list) or not all(isinstance(entry, dict) and entry.get("enc") for entry in entries):
++        return set()
++    found = {str(entry.get("recipient") or "") for entry in entries}
++    return found if all(recipient.startswith("age1") for recipient in found) else set()
+ 
+ 
+ def _build_source(args: argparse.Namespace) -> SecretSource:
+@@ -366,6 +422,12 @@ def _belongs_to(path: Path, environment: str) -> bool:
+         path.name.endswith(".sops.yaml") and path.parent.name == environment and path.parent.parent.name == "history")
+ 
+ 
++def _escrow_list(sops_file: Path) -> Path:
++    """The list in the directory of ``<env>.sops.yaml``, also for an earlier version of it below ``history/<env>/``."""
++    directory = sops_file.parent
++    return (directory.parent.parent if directory.parent.name == "history" else directory) / ESCROW_LIST
++
++
+ def _parser() -> argparse.ArgumentParser:
+     parser = argparse.ArgumentParser(prog="python -m deploy.render_secrets", description=(__doc__ or "").split("\n")[0])
+     parser.add_argument("--env", required=True, choices=STRICT_ENVIRONMENTS)
+@@ -373,6 +435,8 @@ def _parser() -> argparse.ArgumentParser:
+     mode = parser.add_mutually_exclusive_group(required=True)
+     mode.add_argument("--out", type=Path, metavar="DIR", help="the secrets directory, for example /run/secrets/<env>")
+     mode.add_argument("--check", action="store_true", help="look for problems without decrypting")
++    parser.add_argument("--escrow-recipients", type=Path, metavar="L",
++                        help=f"with --check: the public keys of the custodians (default: {ESCROW_LIST} beside the SOPS files)")
+     return parser
+ 
+ 
+@@ -386,10 +450,17 @@ def main(argv: Sequence[str] | None = None) -> int:
+         args = _parser().parse_args(argv)
+     except SystemExit as exc:  # argparse: --help (0) or a usage error (2), already reported
+         return exc.code if isinstance(exc.code, int) else 2
++    if args.escrow_recipients is not None and not args.check:
++        print("render_secrets: --escrow-recipients belongs to --check", file=sys.stderr)
++        return 2
+     if not _belongs_to(args.sops_file, args.env):
+         return _fail(f"{args.sops_file} is not the file of {args.env}: expected {args.env}.sops.yaml")
+     if args.check:
+-        problems = check_encrypted(args.sops_file)
++        try:
++            escrow = read_escrow_recipients(args.escrow_recipients or _escrow_list(args.sops_file))
++        except ValueError as exc:
++            return _fail(str(exc))
++        problems = check_encrypted(args.sops_file, escrow_recipients=escrow)
+         for problem in problems:
+             _fail(problem)
+         print(f"render_secrets: {args.sops_file.name}: {len(problems)} problems")
+diff --git a/deploy/secrets/escrow-recipients.txt b/deploy/secrets/escrow-recipients.txt
+new file mode 100644
+index 0000000..3f9d444
+--- /dev/null
++++ b/deploy/secrets/escrow-recipients.txt
+@@ -0,0 +1,8 @@
++# The public age recipients of the custodians who keep the escrow keys, one per line (D-07, MVP-350). Public keys only.
++#
++# Every deploy/secrets/<env>.sops.yaml must also be encrypted to each of them, so that the loss of the operator's age key
++# does not take every secret, and with it every stored record and backup, along. `python -m deploy.render_secrets --check`
++# compares the two. How a custodian makes a key and what the operator does then: docs/runbooks/secrets.md, "Escrow".
++#
++# OWNER: no recipient is here yet, on purpose (X-07). Until the two custodians are named and their public keys are below,
++# that check fails for staging and production, and nothing can be shipped.
 diff --git a/docker-compose.backup.yml b/docker-compose.backup.yml
 new file mode 100644
-index 0000000..cb04847
+index 0000000..2449098
 --- /dev/null
 +++ b/docker-compose.backup.yml
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,167 @@
 +# Solace-AI backups (MVP-037, D-09): continuous WAL archiving and nightly base backups of Postgres, encrypted, on a
 +# directory that is not on the database's volume; the restore; and the commands for operators and drills.
 +#
@@ -1918,7 +2603,7 @@ index 0000000..cb04847
 +# python -m deploy.env.generate_dev_env, because the client verifies the server with postgres-ca.crt wherever it is strict.
 +#
 +#   pg-backup    the agent (always on)
-+#   pg-restore   docker compose run --rm pg-restore [--backup-id ID] [--target-time TIME] [--timeline N] [--wipe] [--accept-loss]
++#   pg-restore   docker compose run --rm pg-restore [--backup-id ID] [--target-time TIME] [--timeline N] [--wipe] [--accept-loss] [--accept-key-mismatch]
 +#   backup       docker compose run --rm backup backup-now | restore-latest | status | age-metric <seconds>
 +#
 +# BACKUP_TARGET_DIR is a directory of the host, best on an encrypted external volume. Compose never creates it: when that
@@ -1956,6 +2641,7 @@ index 0000000..cb04847
 +  BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-35}
 +  BACKUP_S3_URI: ${BACKUP_S3_URI:-}
 +  BACKUP_KMS_KEY_ID: ${BACKUP_KMS_KEY_ID:-}
++  ENCRYPTION_KEY_ID: &key-id ${ENCRYPTION_KEY_ID:-k1}
 +
 +x-mounts:
 +  - &m-target
@@ -1966,6 +2652,8 @@ index 0000000..cb04847
 +      create_host_path: false
 +  - &s-key {source: BACKUP_ENCRYPTION_KEY, target: /run/secrets/BACKUP_ENCRYPTION_KEY}
 +  - &s-superuser {source: POSTGRES_SUPERUSER_PASSWORD, target: /run/secrets/POSTGRES_SUPERUSER_PASSWORD}
++  # which keys this host has, by ids: a manifest gets a copy, and a restore compares them (MVP-350). It holds no key
++  - &s-key-ids {source: key-ids.json, target: /run/solace/key-ids.json}
 +x-secrets-group: &secrets-group ["${SOLACE_SECRETS_GID:-1000}"]
 +
 +services:
@@ -1989,7 +2677,7 @@ index 0000000..cb04847
 +      - pg_backup_work:/work
 +      - solace_textfile_metrics:/textfile
 +      - *m-target
-+    configs: [*s-key, *s-superuser]
++    configs: [*s-key, *s-superuser, *s-key-ids]
 +    secrets: [postgres-ca.crt]
 +    group_add: *secrets-group
 +    depends_on:
@@ -2018,13 +2706,14 @@ index 0000000..cb04847
 +    entrypoint: ["solace-restore"]
 +    environment:
 +      BACKUP_ENCRYPTION_KEY_FILE: *key-file
++      ENCRYPTION_KEY_ID: *key-id
 +    volumes:
 +      - postgres_data:/var/lib/postgresql/data
 +      - pg_wal_restore:/wal-restore
 +      - &m-spool pg_wal_spool:/wal-spool:ro # finished WAL that no agent has shipped yet
 +      - <<: *m-target
 +        read_only: true
-+    configs: [*s-key]
++    configs: [*s-key, *s-key-ids]
 +    group_add: *secrets-group
 +    restart: "no"
 +    networks:
@@ -2047,7 +2736,7 @@ index 0000000..cb04847
 +      - pg_backup_work:/work
 +      - solace_textfile_metrics:/textfile
 +      - *m-target
-+    configs: [*s-key, *s-superuser]
++    configs: [*s-key, *s-superuser, *s-key-ids]
 +    secrets: [postgres-ca.crt]
 +    group_add: *secrets-group
 +    restart: "no"
@@ -2060,6 +2749,10 @@ index 0000000..cb04847
 +  pg_wal_restore:
 +  # node-exporter reads it (WS-04.12); every writer has its own file in it. The name is the contract of IF-18.
 +  solace_textfile_metrics:
++
++configs:
++  key-ids.json:
++    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/key-ids.json
 +
 +secrets:
 +  # the same definition as in docker-compose.prod.yml, so that this file also works with the dev files
@@ -4235,10 +4928,10 @@ index 7f306eb..0000000
 \ No newline at end of file
 diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
 new file mode 100644
-index 0000000..34b61c8
+index 0000000..135c8c2
 --- /dev/null
 +++ b/docs/runbooks/backup-restore.md
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,237 @@
 +# Runbook: backup and restore
 +
 +How Postgres is backed up, how to restore it, and the monthly drill (MVP-037, D-09). Postgres holds every record that
@@ -4255,10 +4948,13 @@ index 0000000..34b61c8
 +| What | How often | Where |
 +|---|---|---|
 +| WAL (every change of the database) | A WAL file ends after 5 minutes with a change, or when it is full. The agent ships it within 30 s. | `wal/<file>.gpg` |
-+| Base backup (a full physical copy) | Every 24 hours, and whenever the last one no longer fits: after a stop of the agent, after a restore, after a new encryption key | `base/<id>/` |
++| Base backup (a full physical copy) | Every 24 hours, and whenever the last one no longer fits: after a stop of the agent, after a restore, after any new key | `base/<id>/` |
 +
 +- Every file is encrypted with `BACKUP_ENCRYPTION_KEY` (gpg, AES256) before it reaches the target. **Without that key no
-+  backup can be read.** Keep it off the host, with the SOPS file ([secrets runbook](secrets.md)).
++  backup can be read.** Keep it off the host, with the SOPS file ([secrets runbook](secrets.md)), and in escrow
++  ([Escrow](secrets.md#escrow)), like every other key that the rows need.
++- `manifest.json` of a base backup names those keys by ids (`key_ids`, `encryption_key_id`), never the keys. A restore compares
++  them with the keys of the host and refuses when one is missing ([below](#when-the-keys-do-not-fit)).
 +- The target is the host directory `BACKUP_TARGET_DIR`. It must exist; compose never creates it. Use a directory inside an
 +  encrypted external volume, not the mount point itself: when the volume is not mounted, the directory is missing and the
 +  containers do not start, instead of filling the root disk.
@@ -4295,8 +4991,8 @@ index 0000000..34b61c8
 +- `backup-now` takes a base backup now, for example before a release. It waits for a running one.
 +- `restore-latest` restores the newest base backup and all WAL after it, into an empty data volume.
 +- `pg-restore` does the same with choices: `--target-time` (UTC) stops just before a mistake, `--backup-id` starts from an
-+  older base backup (the names in `base/`), and `--wipe` replaces a database that is still there. `--timeline` and
-+  `--accept-loss` are for the cases in which it refuses; the message names them.
++  older base backup (the names in `base/`), and `--wipe` replaces a database that is still there. `--timeline`,
++  `--accept-loss` and `--accept-key-mismatch` are for the cases in which it refuses; the message names them.
 +- `backup age-metric <seconds>` is for drills of the two alerts. It only makes the stamps older. First run
 +  `docker compose stop pg-backup`, because the running agent stamps again within 30 s.
 +
@@ -4305,7 +5001,7 @@ index 0000000..34b61c8
 +| `0` | Done. `status`: both are fresh, and the newest base backup fits the database. |
 +| `1` | Refused or failed; the message says why. `status`: not backed up, or not freshly. |
 +| `2` | Restore only: postgres is running. Stop it first. |
-+| `3` | Restore only, kept for WS-03.10: the keys of this host do not fit the backup. |
++| `3` | Restore only: the keys of this host do not fit the backup, or that cannot be told. Nothing was changed. |
 +| `64` | A wrong command or argument. |
 +
 +A restore prints `restore_seconds=<n> backup_id=<id> recovered_to=<time>`. The last one is the time of the newest change that
@@ -4366,10 +5062,29 @@ index 0000000..34b61c8
 +newest. Take the older number when an earlier restore went back too far, and you need a change that it left behind, or when it did
 +not go back far enough. Add the other `--target-time`, or none for all of it. The restore refuses when WAL is missing that the earlier one still had.
 +
++### When the keys do not fit
++
++`key material does not match backup manifest: <names>` and exit code 3 mean that rows of the backup need keys that this host does
++not have. They would come back as unreadable text, so nothing is restored.
++
++- **A new host with new keys:** render the secrets of the lost environment, from its SOPS file or from escrow
++  ([Escrow](secrets.md#escrow)). Never make new ones for a host that takes over data.
++- **A backup from before a rotation of the master or the audit key:** the old key belongs into `ENCRYPTION_RETIRED_KEYS_JSON` or
++  `AUDIT_HMAC_RETIRED_KEYS_JSON`, as the rotation of the secrets runbook puts it. Then the restore accepts it.
++- **`ENCRYPTION_KEY_ID`:** the key is right, but the settings file gives it another id. Set the id of the message's backup:
++  `encryption_key_id` in its `manifest.json`.
++- **`BACKUP_ENCRYPTION_KEY`, or a key that has no retired form:** render the SOPS file of the time of the backup, from
++  `deploy/secrets/history/`.
++
++`--accept-key-mismatch` restores in spite of it. It is for an examination of what can still be read, on another project name as in
++[the drill](#the-drill-every-month). Never start the services on such a database: they would add rows under other keys, and
++the audit trail would no longer verify. A signing key that differs is only reported; no stored data needs it.
++
 +### Restore on a new host
 +
 +1. Follow `infrastructure/aws-staging/DEPLOY.md` up to and including section 6.3, with the secrets of the lost host. The
 +   render must hold the `BACKUP_ENCRYPTION_KEY` of the time of the backup, and every other key: the rows are encrypted with them.
++   When the operator's age key is lost, a custodian renders with theirs ([Escrow](secrets.md#escrow)).
 +2. Mount the backup volume and set `BACKUP_TARGET_DIR`, or copy the bucket: `aws s3 sync <BACKUP_S3_URI> <BACKUP_TARGET_DIR>`.
 +3. `docker compose build pg-backup`, then `docker compose run --rm pg-restore`.
 +
@@ -4429,6 +5144,8 @@ index 0000000..34b61c8
 +
 +| Message | What to do |
 +|---|---|
++| `key material does not match backup manifest: ...` | [When the keys do not fit](#when-the-keys-do-not-fit). |
++| `key-ids.json ... is missing` | The secrets were rendered by an older version, or not at all. Render them again and recreate the stack; nothing is backed up until then. |
 +| `the target holds the backups of another database cluster` | This database was created anew (for example after its volume was deleted). Nothing is backed up until `BACKUP_TARGET_DIR` names a new, empty directory. Keep the old one: it may be what you want to restore. |
 +| `is not shipped: the archived ... differs, or needs another key` | Look first which of the three it is. **Two databases wrote to one target:** stop one, and give the other a target of its own. **The file on the target is older than the last key rotation:** it is good, and only it fits the base backups from before the rotation. Leave it in `wal/`; the copy that `pg-backup` still holds, in the volume `pg_wal_restore` under `kept`, is not needed and the line in the log does no harm. **Its own key cannot open it** (the key that was in use when it was written): it is damaged. Move it out of `wal/` and keep it until a restore is proved; `pg-backup` then ships the good copy that it has. |
 +| `is not shipped: it does not belong to the cluster of the target` | WAL of a deleted database is left in the volume `pg_wal_spool` or `pg_wal_restore`. Move that file away. |
@@ -4572,7 +5289,7 @@ index a742f52..e0e0f96 100644
 +A patient who lost their second factor gets the same checks and the same command. They then log in with the password alone,
 +and can set a new second factor up in the app.
 diff --git a/docs/runbooks/secrets.md b/docs/runbooks/secrets.md
-index 78cddb7..b257c0b 100644
+index 78cddb7..c431741 100644
 --- a/docs/runbooks/secrets.md
 +++ b/docs/runbooks/secrets.md
 @@ -8,6 +8,9 @@ re-keys them for staging and production (D-07, IF-22, MVP-348, MVP-349).
@@ -4598,7 +5315,16 @@ index 78cddb7..b257c0b 100644
  
  **Rotate:** `python -m deploy.env.generate_dev_env --rotate`, then `docker compose down -v` and start again. Rotation
  replaces every generated value and keeps what you wrote into an optional file. Without `down -v` every service is
-@@ -97,9 +104,11 @@ What the renderer (`python -m deploy.render_secrets`) does:
+@@ -83,7 +90,7 @@ locked out: the Postgres roles keep the passwords of the first start, and stored
+ |---|---|
+ | The secrets of an environment | `deploy/secrets/staging.sops.yaml` or `production.sops.yaml`: names in clear, every value encrypted with SOPS. Safe to keep in the tree. |
+ | The age private key of that environment | With the operator, off the host, never in the repository, an image, a ticket or a chat. One key pair per environment. |
+-| The public recipients | `deploy/secrets/.sops.yaml`. Public keys only. |
++| The public recipients | `deploy/secrets/.sops.yaml`, and the custodians' in `deploy/secrets/escrow-recipients.txt`. Public keys only. |
+ | Earlier versions | `deploy/secrets/history/staging/<UTC timestamp>.sops.yaml` |
+ | The plaintext | On the host only, in `/run/secrets/staging` (a root-only tmpfs), one 0400 file per secret, owned by the uid that reads it |
+ | Settings that are no secret | `/etc/solace/staging.env` on the host ([STAGING-BRINGUP](../STAGING-BRINGUP.md), section 1) |
+@@ -97,9 +104,12 @@ What the renderer (`python -m deploy.render_secrets`) does:
    not on a tmpfs. The files of the last render then stay as they are.
  - **Leave an optional secret out of the file; never write an empty value.** SOPS does not encrypt an empty text, and the
    check refuses it. The renderer writes an empty file for it, and the feature stays off. Optional are
@@ -4610,10 +5336,30 @@ index 78cddb7..b257c0b 100644
 +- It builds `REDIS_URL`, `DATABASE_URL`, `SAFETY_REPO_POSTGRES_DSN`, `AUTH_PUBLIC_KEYS_JSON`, `AUTH_ACTIVE_KID` and
 +  `SERVICE_TOKEN_PUBLIC_KEYS_JSON` itself. Do not put them into the file.
 +- It stops on a signing key that is no RSA key of 2048 bits or more, and when two signers hold the same key.
++- It writes `key-ids.json`: which keys this environment has, by ids that say nothing about the keys. Each backup gets a copy.
  - It keeps the three Postgres TLS files that it finds in the directory. They come from `gen_certs`, not from SOPS.
  
  ### Create the file of an environment
-@@ -129,7 +138,8 @@ creation_rules:
+@@ -115,21 +125,23 @@ docker run --rm -it --network none --user "$(id -u):$(id -g)" \
+   -v "$PWD:/src" -v "$HOME/solace-keys:/keys" solace/sops-tools bash
+ ```
+ 
+-In that shell, make the key pair and the creation rule. A rule for a second environment goes under the first one, by hand.
++First fill `deploy/secrets/escrow-recipients.txt` ([Escrow](#escrow)); without it the next block stops. In that shell, make the key
++pair and the creation rule. A rule for a second environment goes under the first one, by hand.
+ 
+ ```bash
+ export SOPS_AGE_KEY_FILE=/keys/staging.agekey
+ age-keygen -o "$SOPS_AGE_KEY_FILE" 2>/dev/null && chmod 0400 "$SOPS_AGE_KEY_FILE"
+-mkdir -p deploy/secrets/
++ESCROW=$(tr -d '\r' < deploy/secrets/escrow-recipients.txt | grep '^age1' | paste -sd, -)
+ set -C   # from here on, > refuses to overwrite a file
+-cat > deploy/secrets/.sops.yaml <<EOF
++[ -n "$ESCROW" ] && cat > deploy/secrets/.sops.yaml <<EOF || echo "NOT written: the escrow list is empty, or .sops.yaml exists already"
+ creation_rules:
+   - path_regex: staging\.sops\.yaml$
+-    age: $(age-keygen -y "$SOPS_AGE_KEY_FILE")
++    age: $(age-keygen -y "$SOPS_AGE_KEY_FILE"),$ESCROW
  EOF
  ```
  
@@ -4623,7 +5369,109 @@ index 78cddb7..b257c0b 100644
  
  ```bash
  python - <<'PY' | sops --config deploy/secrets/.sops.yaml encrypt --filename-override deploy/secrets/staging.sops.yaml \
-@@ -219,36 +229,52 @@ print(json.dumps(generate_value({v.source: v.format for v in load_registry()}[sy
+@@ -159,7 +171,8 @@ type_secret EMAIL_SMTP_PASSWORD
+ type_secret BASIC_AUTH_HASH
+ ```
+ 
+-Check the file before every shipment. It needs no key and names each problem.
++Check the file before every shipment. It needs no key and names each problem, also when the file is not encrypted to every
++custodian.
+ 
+ ```bash
+ python -m deploy.render_secrets --check --env staging --sops-file deploy/secrets/staging.sops.yaml
+@@ -169,6 +182,91 @@ To look at the file or change it by hand, use an editor on the workstation with
+ (`deploy/sops/tools.json`): `sops --config deploy/secrets/.sops.yaml edit deploy/secrets/staging.sops.yaml`. While the
+ editor is open, the plaintext is in a temporary file on that workstation, so its disk must be encrypted.
+ 
++### Escrow
++
++Whoever loses the last copy of a key loses the data for good: no stored record and no backup can be read without
++`ENCRYPTION_MASTER_KEY` and the others of `KEY_MATERIAL` (`deploy/key_ids.py`). So **two custodians**, who are not the person
++who holds the environment's age key, each keep an offline copy of two keys of their own. Each custodian alone can bring
++everything back, so choose them with that in mind.
++
++| Key of a custodian | Opens | Needed when |
++|---|---|---|
++| age key (`escrow.agekey`) | the SOPS file of every environment, and its history | the operator's age key is lost |
++| escrow identity (`escrow.pem`) | the escrow bundles that were made for this custodian | the SOPS file is lost as well |
++
++The owner names the custodians (X-07). Until `deploy/secrets/escrow-recipients.txt` holds their public age keys, `--check`
++fails and no file can be shipped.
++
++**1. Each custodian, once,** in the shell of the tools image on a workstation of their own:
++
++```bash
++age-keygen -o /keys/escrow.agekey 2>/dev/null && chmod 0400 /keys/escrow.agekey && age-keygen -y /keys/escrow.agekey
++python -m deploy.key_escrow keygen --identity /keys/escrow.pem --public /keys/escrow.pub.pem
++```
++
++It prints the public age key. Give that line and the file `escrow.pub.pem` to the operator in person or over a channel that
++you both trust: a swapped public key would hand every secret to somebody else. Copy `escrow.agekey` and `escrow.pem` to
++two offline media, put them into two places, and delete them from the workstation. Never put them into the repository.
++
++**2. The operator** writes the public age keys into `deploy/secrets/escrow-recipients.txt`, one per line. The creation rule of
++[a new file](#create-the-file-of-an-environment) takes them from there. Files that exist already get them like this, with the
++environment's key in `SOPS_AGE_KEY_FILE`; do the same for each other environment, and again whenever the list changes:
++
++```bash
++ESCROW=$(tr -d '\r' < deploy/secrets/escrow-recipients.txt | grep '^age1' | paste -sd, -)
++[ -n "$ESCROW" ] && sed -i "s/^    age: .*/    age: $(age-keygen -y "$SOPS_AGE_KEY_FILE"),$ESCROW/" deploy/secrets/.sops.yaml \
++  && sops --config deploy/secrets/.sops.yaml updatekeys --yes deploy/secrets/staging.sops.yaml
++```
++
++The `sed` line is for a `.sops.yaml` with the rule of one environment. With two, change the `age:` line of each by hand: every
++environment keeps its own key.
++
++**3. A bundle for each custodian,** now and **after every rotation** of a value of `KEY_MATERIAL`, also of a signing key:
++
++```bash
++for custodian in first second; do
++  python -m deploy.key_escrow export --env staging --sops-file deploy/secrets/staging.sops.yaml \
++    --recipient "/keys/$custodian.pub.pem" --out "/keys/staging-$custodian-$(date -u +%Y%m%dT%H%M%SZ).bundle"
++done
++```
++
++`first.pub.pem` and `second.pub.pem` are the files that the custodians gave you. A bundle is encrypted, so it may travel by any way.
++Each custodian keeps the new one beside the old ones. Keep an old bundle for at least 35 days, the life of a backup that needs it.
++
++**4. Each custodian checks the bundle** before the old one goes. `key-ids.json` names the keys without holding one. The operator
++sends it from the host (`/run/secrets/staging/key-ids.json`); the `manifest.json` of the newest backup does as well.
++
++```bash
++python -m deploy.key_escrow verify --bundle "$(ls /keys/staging-*.bundle | tail -n 1)" \
++  --identity /keys/escrow.pem --key-ids /keys/key-ids.json
++```
++
++It must say `holds the present keys`. Otherwise it names each key that is another one; export a new bundle. Write the date and
++the result into the ledger, never a value. Repeat this check once a year, with the offline copies.
++
++**When the operator's key is lost,** a custodian renders or decrypts with their own age key in `SOPS_AGE_KEY_FILE`; nothing else
++changes. Then replace the lost key as in [Re-key after a compromise](#re-key-after-a-compromise).
++
++**When the SOPS file is lost as well,** the bundle gives the key material back. Take the public age keys again from
++`escrow-recipients.txt`, make a new key for the environment and a new `.sops.yaml`, as for a new file. In the tools image, started
++with `--tmpfs /plain:mode=0700` too:
++
++```bash
++python -m deploy.key_escrow recover --bundle "$(ls /keys/staging-*.bundle | tail -n 1)" \
++  --identity /keys/escrow.pem --out /plain/keys.json
++sops --config deploy/secrets/.sops.yaml encrypt --filename-override deploy/secrets/staging.sops.yaml \
++  --input-type json --output-type yaml /plain/keys.json > deploy/secrets/staging.sops.yaml
++rm -f /plain/keys.json
++```
++
++Then add every other value with `new_value` and `type_secret`, until `--check` passes, and change the
++[database passwords](#database-passwords). `ENCRYPTION_KEY_ID` of the settings file must be the old one: `encryption_key_id` in the
++`manifest.json` of the newest backup.
++
++**When a custodian leaves or loses a key,** take their line out of the list, put the new one in, and repeat steps 2 to 4. When the
++key may have leaked, do [Re-key after a compromise](#re-key-after-a-compromise) instead, with the new list: that person could
++read every value.
++
+ ### Render on the host
+ 
+ [DEPLOY.md](../../infrastructure/aws-staging/DEPLOY.md), section 6, has the commands: check that the session is not
+@@ -219,36 +317,52 @@ print(json.dumps(generate_value({v.source: v.format for v in load_registry()}[sy
  new_value REDIS_PASSWORD
  ```
  
@@ -4652,8 +5500,7 @@ index 78cddb7..b257c0b 100644
 +    sys.exit("this is not the name of a signing key")
 +print(json.dumps(generate_value("pem")))' "$1" \
 +    | sops set --value-stdin "$FILE" "[\"$1\"]"
- }
--new_jwt_key staging-2
++}
 +new_jwt_key() {   # the user key, planned: keeps the public half of the old one, so its tokens stay valid
 +  sops decrypt --output-type json "$FILE" | python -c 'import json, sys
 +from deploy.env.registry import derive_value
@@ -4661,7 +5508,8 @@ index 78cddb7..b257c0b 100644
 +print(json.dumps(derive_value("AUTH_PUBLIC_KEYS_JSON", "rsa-user-keyset", key)))' \
 +    | sops set --value-stdin "$FILE" '["AUTH_RETIRED_PUBLIC_KEYS_JSON"]' \
 +    && new_signing_key AUTH_PRIVATE_KEY_PEM
-+}
+ }
+-new_jwt_key staging-2
 +new_jwt_key
 +new_signing_key SERVICE_TOKEN_PRIVATE_KEY_PEM.safety-service
 +```
@@ -4689,13 +5537,29 @@ index 78cddb7..b257c0b 100644
  | `POSTGRES_PASSWORD`, `POSTGRES_MIGRATOR_PASSWORD`, `POSTGRES_SUPERUSER_PASSWORD` | `new_value` | Also change the database: [Database passwords](#database-passwords). |
  | `ENCRYPTION_MASTER_KEY`, `ENCRYPTION_RETIRED_KEYS_JSON` | the block below | Old records stay readable through `ENCRYPTION_RETIRED_KEYS_JSON`. Never drop an old key while a record or a backup needs it. |
  | `AUDIT_HMAC_KEY`, `AUDIT_HMAC_RETIRED_KEYS_JSON` | not before WS-09.11 | Until then nothing reads `AUDIT_HMAC_RETIRED_KEYS_JSON`, and older audit rows would no longer verify. |
-+| `BACKUP_ENCRYPTION_KEY` | `new_value` | The agent takes a new base backup at the next start. **Older backups still need the old key**: keep the old version of the file in `deploy/secrets/history/`, and its age key, for at least 35 days. A restore with the old key needs a `--target-time` before the rotation, or `--accept-loss` ([backup runbook](backup-restore.md)). |
++| `BACKUP_ENCRYPTION_KEY` | `new_value` | The agent takes a new base backup at the next start. **Older backups still need the old key**: keep the old version of the file in `deploy/secrets/history/`, its age key and the escrow bundles of that time for at least 35 days. A restore with the old key needs a `--target-time` before the rotation, or `--accept-loss` ([backup runbook](backup-restore.md)). |
  | `ENCRYPTION_SEARCH_HASH_SALT`, `FERNET_TOKEN_KEY`, `FERNET_FIELD_KEY`, `USER_SERVICE_FIELD_ENCRYPTION_KEY` | **Do not change** | There is no way to keep the old value next to the new one: search or stored user data would be lost. After a compromise the owner decides. |
  
  The PHI master key. `OLD_ID` is the current `ENCRYPTION_KEY_ID` of the settings file (`k1` when it is not set):
-@@ -312,8 +338,8 @@ sops rotate -i "$FILE"
+@@ -267,8 +381,10 @@ print(json.dumps(json.dumps(retired)))' "$OLD_ID" | sops set --value-stdin "$FIL
+ 
+ Then set a new id, for example `ENCRYPTION_KEY_ID=k2`, in `/etc/solace/staging.env`, for the same start.
+ 
+-Finish every rotation with `--check`, a new checkpoint, a new shipment, a render and `docker compose up -d --force-recreate` with all of the
++Finish every rotation with `--check`, a new escrow bundle for each custodian ([Escrow](#escrow), steps 3 and 4), a new checkpoint, a new shipment, a render and `docker compose up -d --force-recreate` with all of the
+ stack's files (DEPLOY.md, sections 5 and 6). Check that every service is healthy, then revoke the old value.
++At that start `pg-backup` takes a new base backup, whose manifest names the new keys. Until it is complete, a restore needs the
++keys of before as well; `docker compose run --rm backup status` tells.
+ 
+ ### Database passwords
+ 
+@@ -311,9 +427,12 @@ export SOPS_AGE_KEY_FILE=/keys/staging-2.agekey
+ sops rotate -i "$FILE"
  ```
  
++The custodians stay in the list; when it is a custodian's key that leaked, change
++[the list](#escrow) and the `age:` line of `.sops.yaml` instead of the first block.
++
  1. `updatekeys` changes who can open the file, and `sops rotate` encrypts it with a new data key. Neither changes a value.
 -2. Now rotate every value with the table above, the PHI master key through `ENCRYPTION_RETIRED_KEYS_JSON`. Revoke the
 -   issued ones at their providers.
@@ -4705,10 +5569,21 @@ index 78cddb7..b257c0b 100644
  4. The owner decides about the values that cannot change, and whether the leak must be reported.
  5. Destroy every copy of the old private key, as soon as nobody needs an earlier version of the file. Copies of the old
 diff --git a/infrastructure/aws-staging/DEPLOY.md b/infrastructure/aws-staging/DEPLOY.md
-index b0ab048..1639a41 100644
+index b0ab048..c526d47 100644
 --- a/infrastructure/aws-staging/DEPLOY.md
 +++ b/infrastructure/aws-staging/DEPLOY.md
-@@ -498,13 +498,20 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
+@@ -391,7 +391,9 @@ The host gets the exact tree of a checkpoint as an archive, through the artifact
+ or git data.
+ 
+ On the workstation, in the repository root. `TREE` is the checkpoint's tree id. The tree must hold the encrypted file
+-`deploy/secrets/staging.sops.yaml` ([secrets runbook](../../docs/runbooks/secrets.md)).
++`deploy/secrets/staging.sops.yaml` ([secrets runbook](../../docs/runbooks/secrets.md)). The check also wants it encrypted to
++every custodian of `deploy/secrets/escrow-recipients.txt`; **while the owner has not filled that list, it fails and nothing can be
++shipped** ("Escrow" in the same runbook).
+ 
+ ```bash
+ TREE=<TREE_ID>
+@@ -498,13 +500,20 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
  
  ### 6.4 Before the first start
  
@@ -4730,7 +5605,7 @@ index b0ab048..1639a41 100644
    docker compose up -d --wait postgres
    docker compose exec -T postgres psql -U postgres -d solace -c "SELECT status, topic, count(*), min(created_at), max(created_at) FROM event_outbox WHERE source_service = 'orchestrator-service' AND status IN ('PENDING', 'PUBLISHING') GROUP BY 1, 2"
    ```
-@@ -518,13 +525,13 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
+@@ -518,13 +527,13 @@ shred -u /run/solace-age/key.txt; rm -rf /run/solace-age
  ```bash
  cd /opt/solace
  export COMPOSE_ENV_FILES=/etc/solace/staging.env
@@ -5377,10 +6252,10 @@ index 0000000..4a7c920
 +if __name__ == "__main__":
 +    raise SystemExit(main(configure_logging=True))
 diff --git a/scripts/test/gen_e2e_env.py b/scripts/test/gen_e2e_env.py
-index a6b6128..446daac 100644
+index a6b6128..c74c29b 100644
 --- a/scripts/test/gen_e2e_env.py
 +++ b/scripts/test/gen_e2e_env.py
-@@ -17,10 +17,12 @@ Writes, for docker-compose.test.yml and the e2e_stack fixture (src/solace_testin
+@@ -17,17 +17,20 @@ Writes, for docker-compose.test.yml and the e2e_stack fixture (src/solace_testin
    - in dev, a fresh value for every source the registry marks ``secret`` (``source``, or ``name`` when a row has no
      source), by the format rules below; docker-compose.yml interpolates them into the files the containers read;
    - in strict, ``<NAME>_FILE=/run/secrets/<NAME>`` instead of each of those values (IF-22): where the container finds
@@ -5395,7 +6270,16 @@ index a6b6128..446daac 100644
  * ``DIR/secrets/``: ``e2e-ca.crt``, ``mailpit.crt`` and ``mailpit.key`` (a fresh CA and the certificate for host
    ``mailpit``; written in both profiles because the one overlay mounts the CA on every app service and mailpit's
    pair on mailpit in both, but only strict uses them) and, in strict, the IF-22 Postgres TLS files
-@@ -39,16 +41,18 @@ Format rules (a registry secret without one stops the run with ``no format rule
+   ``postgres-ca.crt``, ``server.crt`` and
+   ``server.key`` (SAN ``postgres``), and one file per secret of the strict profile, named by its source, as
+   deploy/render_secrets.py writes them on a real host (WS-03.8). Every one of them is written, an unset one empty,
+-  because compose cannot mount a file that does not exist. Both certificate sets come from ``python -m scripts.db.gen_certs`` (``--certs-cmd``
++  because compose cannot mount a file that does not exist, and ``key-ids.json``, the ids of the key material among them,
++  for docker-compose.backup.yml (deploy/key_ids.py). Both certificate sets come from ``python -m scripts.db.gen_certs`` (``--certs-cmd``
+   replaces that command in tests: it is run as ``CMD --out D --san NAME`` and must write the three gen_certs
+   file names into D).
+ 
+@@ -39,16 +42,18 @@ Format rules (a registry secret without one stops the run with ``no format rule
                 USER_SERVICE_FIELD_ENCRYPTION_KEY, EMAIL_SMTP_USERNAME                    secrets.token_urlsafe(32)
      fernet     FERNET_TOKEN_KEY, FERNET_FIELD_KEY                                        32 random bytes, urlsafe b64
      bcrypt     BASIC_AUTH_HASH                                                           bcrypt of a fresh password
@@ -5417,7 +6301,7 @@ index a6b6128..446daac 100644
  
  DIR must be new, empty, or an earlier run: the generator writes ``DIR/.solace-e2e-run`` (RUN_MARKER) and refuses a
  non-empty DIR without it, so it never restricts or writes into a foreign directory, and the harness deletes only
-@@ -91,12 +95,23 @@ from typing import Any, Final
+@@ -91,12 +96,24 @@ from typing import Any, Final
  
  import yaml
  
@@ -5433,6 +6317,7 @@ index a6b6128..446daac 100644
 +    is_service_source,
 +    template_sources,
 +)
++from deploy.key_ids import KEY_MATERIAL, write_key_ids
  
  ROOT: Final = Path(__file__).resolve().parents[2]
  DEFAULT_REGISTRY: Final = ROOT / "deploy" / "env" / "env-contract.yaml"
@@ -5442,7 +6327,7 @@ index a6b6128..446daac 100644
  RUN_MARKER: Final = ".solace-e2e-run"  # solace_testing.e2e.RUN_MARKER is the same name
  
  PROFILES: Final = {"dev": ("development",), "strict": ("staging", "production")}
-@@ -119,9 +134,11 @@ URLSAFE32: Final = frozenset({
+@@ -119,9 +136,11 @@ URLSAFE32: Final = frozenset({
  FERNET: Final = frozenset({"FERNET_TOKEN_KEY", "FERNET_FIELD_KEY"})
  BCRYPT: Final = frozenset({"BASIC_AUTH_HASH"})
  LITERALS: Final = {"ENCRYPTION_KEY_ID": "e2e-k1", "ENCRYPTION_RETIRED_KEYS_JSON": "{}"}
@@ -5457,7 +6342,7 @@ index a6b6128..446daac 100644
  # Alert mails go to mailpit. ops-* is on its recipient allow-list (docker-compose.test.yml).
  ALERT_MAIL: Final = {"ALERTMANAGER_EMAIL_TO": "ops-alerts@test.invalid", "ALERTMANAGER_EMAIL_FROM": "alerts@test.invalid",
                       "ALERTMANAGER_SMTP_SMARTHOST": "mailpit:1025"}
-@@ -156,6 +173,8 @@ def rule_for(name: str) -> str | None:
+@@ -156,6 +175,8 @@ def rule_for(name: str) -> str | None:
          return "literal"
      if name in UNSET:
          return "unset"
@@ -5466,7 +6351,7 @@ index a6b6128..446daac 100644
      if name in URLSAFE32 or name.endswith("_PASSWORD"):
          return "urlsafe32"
      return None
-@@ -175,6 +194,8 @@ def _generate(rule: str, name: str, values: dict[str, str]) -> str | None:
+@@ -175,6 +196,8 @@ def _generate(rule: str, name: str, values: dict[str, str]) -> str | None:
          return bcrypt.hashpw(password.encode("ascii"), bcrypt.gensalt(rounds=BCRYPT_ROUNDS)).decode("ascii")
      if rule == "literal":
          return LITERALS[name]
@@ -5475,7 +6360,7 @@ index a6b6128..446daac 100644
      return None  # unset
  
  
-@@ -203,7 +224,7 @@ def _secret_sources(rows: list[dict[str, Any]], profile: str | None = None) -> l
+@@ -203,7 +226,7 @@ def _secret_sources(rows: list[dict[str, Any]], profile: str | None = None) -> l
  
  
  def _templates(rows: list[dict[str, Any]], sources: list[str]) -> dict[str, str]:
@@ -5484,7 +6369,7 @@ index a6b6128..446daac 100644
      out = {row.get("source") or row["name"]: str(row["derive"]) for row in rows if row.get("derive")}
      problems = []
      for source, template in out.items():
-@@ -373,6 +394,8 @@ def _run(args: argparse.Namespace) -> int:
+@@ -373,6 +396,8 @@ def _run(args: argparse.Namespace) -> int:
      if missing:
          raise _Exit(2, "\n".join(f"no format rule for {name} (add one to scripts/test/gen_e2e_env.py)"
                                   for name in missing))
@@ -5493,7 +6378,7 @@ index a6b6128..446daac 100644
      command = _certs_command(args.certs_cmd)
  
      out: Path = args.out.resolve()
-@@ -386,6 +409,7 @@ def _run(args: argparse.Namespace) -> int:
+@@ -386,6 +411,7 @@ def _run(args: argparse.Namespace) -> int:
      }
      if strict:
          values["E2E_SSL_CERT_FILE"] = f"{CONTAINER_SECRETS}/{E2E_CA_FILE}"
@@ -5501,7 +6386,7 @@ index a6b6128..446daac 100644
          # before any write: a strict source without a value stops the run with nothing on disk
          operator = _strict_operator_values(rows, {**values, **dict.fromkeys(sources, "")})
      else:
-@@ -407,9 +431,12 @@ def _run(args: argparse.Namespace) -> int:
+@@ -407,9 +433,12 @@ def _run(args: argparse.Namespace) -> int:
      marker.write_text("solace-e2e run dir (python -m scripts.test.gen_e2e_env); the e2e harness deletes it\n",
                        encoding="utf-8")
      _restrict_file(marker)
@@ -5516,7 +6401,7 @@ index a6b6128..446daac 100644
      if os.name != "nt":
          os.chmod(secrets_dir, 0o700)
      files = _write_certs(command, secrets_dir, strict=strict)
-@@ -420,14 +447,15 @@ def _run(args: argparse.Namespace) -> int:
+@@ -420,15 +449,17 @@ def _run(args: argparse.Namespace) -> int:
          value = _generate(rule_for(name) or "unset", name, values)
          if value is not None:
              values[name] = value
@@ -5532,8 +6417,10 @@ index a6b6128..446daac 100644
 +            if not is_service_source(name):
 +                values[f"{name}_FILE"] = f"{CONTAINER_SECRETS}/{name}"
              files.append(name)
++        files.append(write_key_ids(secrets_dir, [name for name in KEY_MATERIAL if name in files]).name)
  
      _write_env(env_path, values)
+     print(f"gen_e2e_env: wrote {ENV_FILE} ({len(values)} variables): {', '.join(sorted(values))}", flush=True)
 diff --git a/services/analytics-service/src/aggregations.py b/services/analytics-service/src/aggregations.py
 index 5f0847a..1b47c95 100644
 --- a/services/analytics-service/src/aggregations.py
@@ -19520,10 +20407,31 @@ index 7a6ac62..29fa173 100644
      "give_consents",
      "google_answer",
 diff --git a/tests/deploy/conftest.py b/tests/deploy/conftest.py
-index c68df2f..bbb54c1 100644
+index c68df2f..9465ea6 100644
 --- a/tests/deploy/conftest.py
 +++ b/tests/deploy/conftest.py
-@@ -194,18 +194,21 @@ class ComposeProject:
+@@ -8,9 +8,10 @@ import yaml
+ # shadows this repository's ``tests`` namespace package; register this conftest under its repo
+ # module path so test modules can ``from tests.deploy.conftest import REPO``.
+ sys.modules.setdefault("tests.deploy.conftest", sys.modules[__name__])
+-from deploy.env.registry import load_registry, secret_values_for_render, synthetic_values, write_synthetic_env
++from deploy.env.registry import derive_secrets, load_registry, secret_values_for_render, synthetic_values, write_synthetic_env
+ from deploy.env.compose_render import (PASSTHROUGH_ENV, container_environment, format_env_file, render_compose_config,
+                                        secret_mounts)
++from deploy.key_ids import KEY_IDS_FILE, key_ids, key_ids_text, write_key_ids
+ 
+ REPO = Path(__file__).resolve().parents[2]
+ PROFILES = {"dev": ["docker-compose.yml"], "strict": ["docker-compose.yml", "docker-compose.prod.yml"]}
+@@ -82,6 +83,8 @@ def render(registry, tmp_path_factory):
+             config = render_compose_config(PROFILES[profile] + [f for f in fragments if f == DEV_SECRETS_FILE]
+                                            + [f for f in fragments if f != DEV_SECRETS_FILE], env_file, profiles=profiles,
+                                            workdir=workdir, secret_files=None if "SOLACE_SECRETS_DIR" in {*drop, *(overrides or {})} else files)
++            if (workdir / "secrets").is_dir():   # beside the secrets, as every writer of them does
++                (workdir / "secrets" / KEY_IDS_FILE).write_text(key_ids_text(key_ids(files)), encoding="utf-8")
+             cache[key] = Rendered(config, env | files, files)
+         return cache[key]
+     return _render
+@@ -194,18 +197,21 @@ class ComposeProject:
      # seconds run() waits for the CLI after removing its one-off container, before it kills it
      run_stop_grace: float = 60
  
@@ -19550,7 +20458,7 @@ index c68df2f..bbb54c1 100644
          with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
              # S603: a docker argv list (no shell) built from the test code's own arguments
              proc = subprocess.Popen(cmd, cwd=REPO, env=_scrubbed_env(), stdin=subprocess.DEVNULL,  # noqa: S603
-@@ -218,7 +221,8 @@ class ComposeProject:
+@@ -218,7 +224,8 @@ class ComposeProject:
              except BaseException:  # e.g. KeyboardInterrupt: never leave the one-off or the CLI running
                  self._stop_run(proc, service, grace=5)
                  raise
@@ -19560,7 +20468,7 @@ index c68df2f..bbb54c1 100644
  
      def _stop_run(self, proc, service: str, *, grace: float) -> str:
          """Stop an unfinished ``run``: remove its one-off container, then reap the CLI with bounded waits.
-@@ -273,6 +277,46 @@ class ComposeProject:
+@@ -273,6 +280,63 @@ class ComposeProject:
               "-U", "postgres", "-d", "solace", "-c", query], timeout=120))
          return json.loads(proc.stdout, object_pairs_hook=_row)
  
@@ -19579,6 +20487,23 @@ index c68df2f..bbb54c1 100644
 +        with self.env_file.open("a", encoding="utf-8", newline="\n") as handle:
 +            handle.write(format_env_file(env or {}))
 +        return self
++
++    def with_regenerated_secrets(self, keep=(), *, values=None, env=None) -> "ComposeProject":
++        """The SAME project (its volumes and containers) on a fresh host: a new secrets directory in which every generated
++        value is new, except the files named in ``keep`` and the ``values`` given; ``env``: changed settings."""
++        from deploy.env.generate_dev_env import generate
++        new = Path(tempfile.mkdtemp(prefix="secrets-", dir=self.secrets_dir.parent))
++        generate(new, with_tls=True)
++        given = {name: self.secret(name) for name in keep} | (values or {})
++        for name in given:
++            (new / name).write_text(given[name], encoding="utf-8")
++        for name, value in derive_secrets(load_registry(), {p.name: p.read_text(encoding="utf-8") for p in new.iterdir()}, "dev").items():
++            (new / name).write_text(value, encoding="utf-8")
++        write_key_ids(new)
++        env_file = new.with_name(f"{new.name}.env")
++        env_file.write_text(self.env_file.read_text(encoding="utf-8") + format_env_file({"SOLACE_SECRETS_DIR": new.as_posix()} | (env or {})),
++                            encoding="utf-8")
++        return ComposeProject(self.name, env_file, files=self.files, secrets_dir=new)
 +
 +    def stop(self, service: str) -> None:
 +        """Stop a service the regular way (SIGTERM, then its stop grace period)."""
@@ -19607,7 +20532,7 @@ index c68df2f..bbb54c1 100644
      def _labelled(self, listing, *filters) -> list:
          """IDs from a docker listing (``["ps", "-a"]``, ``["volume", "ls"]``, ...) of this project's objects."""
          args = [self._docker or "docker", *listing, "-q", "--filter", f"label={PROJECT_LABEL}={self.name}"]
-@@ -310,7 +354,8 @@ class ComposeProject:
+@@ -310,7 +374,8 @@ class ComposeProject:
      def down(self) -> None:
          """``down -v --remove-orphans``; anything still labelled with the project is then force-removed
          and reported, so a failed teardown fails the test instead of leaking resources."""
@@ -19617,7 +20542,7 @@ index c68df2f..bbb54c1 100644
          left = self.leftovers()
          for kind, removal in (("containers", ["rm", "-f", "-v"]), ("volumes", ["volume", "rm", "-f"]),
                                ("networks", ["network", "rm"])):
-@@ -341,10 +386,11 @@ def compose_project(tmp_path):
+@@ -341,10 +406,11 @@ def compose_project(tmp_path):
  
  @pytest.fixture
  def generated_project(tmp_path):
@@ -19631,6 +20556,14 @@ index c68df2f..bbb54c1 100644
      gid = next(p.stat().st_gid for p in secrets_dir.iterdir() if p.name == "REDIS_PASSWORD")
      env_file = _dev_env_file(tmp_path, SOLACE_SECRETS_DIR=secrets_dir.as_posix(), SOLACE_SECRETS_GID=str(gid))
      project = ComposeProject(f"solace-deploytest-{secrets.token_hex(4)}", env_file,
+@@ -428,6 +494,7 @@ def strict_env_file(path: Path) -> dict:
+     for name, value in files.items():
+         (secrets_dir / name).write_text(value, encoding="utf-8")
+         (secrets_dir / name).chmod(0o644)
++    write_key_ids(secrets_dir)
+     settings["SOLACE_SECRETS_DIR"] = secrets_dir.as_posix()
+     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+     with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
 diff --git a/tests/deploy/test_env_contract.py b/tests/deploy/test_env_contract.py
 index a0168e7..7aa89c6 100644
 --- a/tests/deploy/test_env_contract.py
@@ -20240,10 +21173,10 @@ index 0000000..8156495
 +        p.down()
 diff --git a/tests/deploy/test_mvp_037_backup_scripts.py b/tests/deploy/test_mvp_037_backup_scripts.py
 new file mode 100644
-index 0000000..e146cb6
+index 0000000..985b070
 --- /dev/null
 +++ b/tests/deploy/test_mvp_037_backup_scripts.py
-@@ -0,0 +1,1471 @@
+@@ -0,0 +1,1677 @@
 +"""MVP-037: the backup and restore scripts themselves, run on the host with the real gpg and stand-ins for Postgres,
 +su-exec and the AWS CLI. What they refuse, what a metric stamp means, and what survives a crash, a key rotation,
 +another cluster and a failing upload. The real containers: test_mvp_037_backup_restore.py."""
@@ -20261,12 +21194,15 @@ index 0000000..e146cb6
 +
 +import pytest
 +
++from deploy.key_ids import KEY_IDS_FILE, KEY_MATERIAL, key_ids, key_ids_text
 +from tests.deploy.conftest import REPO
 +
 +pytestmark = pytest.mark.skipif(os.name == "nt" or not shutil.which("gpg"), reason="runs the container's POSIX scripts with gpg")
 +
 +KEY, PASSWORD = "synthetic-backup-key-0001-" + "k" * 24, "synthetic-superuser-pw"
 +SYSID, OTHER = 7300000000000000001, 7300000000000000002
++MATERIAL = {n: f"synthetic-{n}-" + "m" * 32 for n in KEY_MATERIAL} | {"BACKUP_ENCRYPTION_KEY": KEY} | dict.fromkeys(
++    ("ENCRYPTION_RETIRED_KEYS_JSON", "AUDIT_HMAC_RETIRED_KEYS_JSON"), "")
 +SCRIPTS = {"solace-backup": "solace-backup.sh", "solace-restore": "solace-restore.sh", "solace-backup-cli": "solace-backup-cli.sh"}
 +HOUR = 3600
 +
@@ -20315,10 +21251,10 @@ index 0000000..e146cb6
 +        self.textfile, self.data, self.replay = root / "textfile", root / "data", root / "wal-restore"
 +        self.secrets, self.bin = root / "secrets", root / "bin"
 +        for d in (self.state / "image", self.target, self.spool, self.work, self.textfile, self.data, self.replay, self.secrets,
-+                  self.bin, root / "tmpfs"):
++                  self.bin, root / "tmpfs", root / "solace"):
 +            d.mkdir(parents=True)
 +        paths = {"/run/secrets": self.secrets, "/backup-target": self.target, "/wal-spool": self.spool, "/work": self.work,
-+                 "/textfile": self.textfile, "/run/solace-backup": root / "tmpfs", "/var/lib/postgresql/data": self.data,
++                 "/textfile": self.textfile, "/run/solace-backup": root / "tmpfs", "/run/solace": root / "solace", "/var/lib/postgresql/data": self.data,
 +                 "/wal-restore": self.replay}
 +        for name, file in SCRIPTS.items():
 +            text = (REPO / "deploy/backup" / file).read_text(encoding="utf-8")
@@ -20327,6 +21263,8 @@ index 0000000..e146cb6
 +        for name, body in STUBS.items():
 +            self._script(name, "#!/bin/sh\n" + body + "\n")
 +        self.key(KEY)
++        self.ids = root / "solace" / KEY_IDS_FILE
++        self.material()
 +        (self.secrets / "POSTGRES_SUPERUSER_PASSWORD").write_text(PASSWORD + "\n")
 +        (self.secrets / "postgres-ca.crt").write_text("synthetic CA\n")
 +        self.server()
@@ -20335,14 +21273,21 @@ index 0000000..e146cb6
 +        (self.state / "history").write_text("1\t0/5000000\tno recovery target specified\n")
 +        self.env = {"PATH": f"{self.bin}:{os.environ['PATH']}", "STATE": str(self.state), "DATA": str(self.data), "HOME": str(root),
 +                    "ENVIRONMENT": "test", "BACKUP_BASE_INTERVAL_SECONDS": "86400", "BACKUP_WAL_PUSH_SECONDS": "1",
-+                    "BACKUP_RETENTION_DAYS": "35", "BACKUP_S3_URI": "", "BACKUP_KMS_KEY_ID": ""}
++                    "BACKUP_RETENTION_DAYS": "35", "BACKUP_S3_URI": "", "BACKUP_KMS_KEY_ID": "", "ENCRYPTION_KEY_ID": "k1"}
 +        self.agents = []
 +
 +    def _script(self, name, text):
 +        (self.bin / name).write_text(text, encoding="utf-8")
 +        (self.bin / name).chmod(0o755)
 +
++    def material(self, *, key_id="k1", **changed):
++        """The ids that the last render wrote, of the synthetic keys and what is ``changed``, and the settings' key id."""
++        self.ids.write_text(key_ids_text(key_ids(MATERIAL | changed)))
++        if hasattr(self, "env"):
++            self.env["ENCRYPTION_KEY_ID"] = key_id
++
 +    def key(self, value):
++        """The key file alone: as when its content does not fit the ids beside it."""
 +        (self.secrets / "BACKUP_ENCRYPTION_KEY").write_text(value + "\n")
 +
 +    def server(self, sysid=SYSID, timeline=1, archiver="t"):
@@ -20901,7 +21846,8 @@ index 0000000..e146cb6
 +                                     ("solace-backup-cli", "age-metric"), ("solace-backup-cli", "age-metric", "soon"),
 +                                     ("solace-backup-cli", "age-metric", "-5"), ("solace-backup-cli", "backup-now", "x"),
 +                                     ("solace-backup-cli", "restore-latest", "--wipe"),
-+                                     ("solace-backup-cli", "restore-latest", "--accept-loss")])
++                                     ("solace-backup-cli", "restore-latest", "--accept-loss"),
++                                     ("solace-backup-cli", "restore-latest", "--accept-key-mismatch")])
 +def test_a_bad_command_is_a_usage_error(host, command):
 +    res = host.run(*command)
 +    assert res.returncode == 64 and "usage:" in res.stderr
@@ -21624,6 +22570,199 @@ index 0000000..e146cb6
 +    assert res.returncode == 0 and " backup_id=20260101T000000Z " in res.stdout and "20260102T000000Z is damaged" in res.stderr
 +
 +
++
++# --- key ids (MVP-350) --------------------------------------------------------------------------------------------
++
++MASTER, AUDIT = MATERIAL["ENCRYPTION_MASTER_KEY"], MATERIAL["AUDIT_HMAC_KEY"]
++NEW = "another-" + "n" * 40
++DATA_KEYS = [n for n in KEY_MATERIAL if not n.startswith(("AUTH_", "SERVICE_TOKEN_")) and not n.endswith("_RETIRED_KEYS_JSON")]
++MISMATCH = "key material does not match backup manifest: "
++
++
++def _refused_names(res):
++    assert res.returncode == 3 and res.stdout == "", res.stderr
++    line, = (line for line in res.stderr.splitlines() if MISMATCH in line)
++    return set(line.split(MISMATCH, 1)[1].split(". ", 1)[0].split(", "))
++
++
++def _refused(host, *args):
++    """The names that a restore over an existing database refuses; it has to leave everything as it was."""
++    (host.data / "PG_VERSION").write_text("precious\n")
++    names = _refused_names(host.run("solace-restore", "--wipe", *args))
++    assert (host.data / "PG_VERSION").read_text() == "precious\n" and not list(host.replay.iterdir())
++    return names
++
++
++def test_a_manifest_names_the_keys_and_holds_none(host):
++    host.material(ENCRYPTION_RETIRED_KEYS_JSON=json.dumps({"k0": NEW}), key_id="k1")
++    backup = host.run("solace-backup", "base-now").stdout.strip()
++    text = (host.target / "base" / backup / "manifest.json").read_text()
++    manifest = json.loads(text)
++    assert manifest["key_ids"] == json.loads(host.ids.read_text()) and manifest["encryption_key_id"] == "k1"
++    assert manifest["key_ids"]["retired"][0].startswith("ENCRYPTION_MASTER_KEY/k0/")
++    assert not [n for n, v in MATERIAL.items() if v and v in text] and NEW not in text
++
++
++@pytest.mark.parametrize("fault", ["missing", "empty", "{}", "cut off", "cut off after a line", "no master key", "no backup key", "a value", "no key id", "a key as the key id"])
++@pytest.mark.parametrize("command", [("solace-backup",), ("solace-backup", "base-now")])
++def test_no_backup_without_the_ids_of_its_keys(host, command, fault):
++    # nobody could tell later which keys such a backup needs
++    text, key_id = host.ids.read_text(), "k1"
++    if fault == "missing":
++        host.ids.unlink()
++    elif fault == "no key id":
++        key_id = ""
++    elif fault == "a key as the key id":
++        key_id = "oops" * 16
++    else:
++        host.ids.write_text({"empty": "", "{}": "{}\n", "cut off": text[:len(text) // 2],
++                             "cut off after a line": "".join(text.splitlines(keepends=True)[:-1]),
++                             "no master key": key_ids_text(key_ids(MATERIAL | {"ENCRYPTION_MASTER_KEY": ""})),
++                             "no backup key": key_ids_text(key_ids(MATERIAL | {"BACKUP_ENCRYPTION_KEY": ""})),
++                             "a value": text.replace('"retired"', '"X": "oops-synthetic",\n  "retired"')}[fault])
++    res = host.run(*command, ENCRYPTION_KEY_ID=key_id)
++    assert res.returncode == 1 and ("ENCRYPTION_KEY_ID" if "key id" in fault else KEY_IDS_FILE) in res.stderr and "oops" not in res.stderr
++    assert not (host.spool / ".enabled").exists() and not (host.target / "base").exists()
++
++
++@pytest.mark.parametrize("change", [{"ENCRYPTION_MASTER_KEY": NEW, "ENCRYPTION_RETIRED_KEYS_JSON": json.dumps({"k1": MASTER}), "key_id": "k2"},
++                                    {"BACKUP_ENCRYPTION_KEY": NEW}, {"key_id": "k2"}, {}], ids=["master", "backup", "id", "none"])
++def test_a_rotation_ends_with_a_base_backup_under_the_new_keys(host, change):
++    proc = host.agent()
++    host.until(lambda: "postgres_wal" in host.stamps(), "no stamps")
++    host.stop(proc, signal.SIGKILL)       # .enabled stays, so only the keys can ask for a new base
++    host.material(**change)
++    time.sleep(1.1)
++    host.agent()
++    if not change:
++        host.cycles()
++        assert len(host.bases) == 1
++        return
++    host.until(lambda: len(host.bases) == 2, "no new base")
++    manifest = json.loads((host.target / "base" / host.bases[1] / "manifest.json").read_text())
++    assert manifest["key_ids"] == json.loads(host.ids.read_text()) and manifest["encryption_key_id"] == host.env["ENCRYPTION_KEY_ID"]
++    assert "other keys" in host.log
++
++
++@pytest.mark.parametrize("name", DATA_KEYS)
++def test_a_restore_without_a_key_that_the_data_needs_is_refused(host, name):
++    host.add_base("20260101T000000Z", 2)
++    host.material(**{name: NEW})
++    assert _refused(host) == {name}
++    (host.data / "PG_VERSION").unlink()
++    assert _refused_names(host.run("solace-backup-cli", "restore-latest")) == {name}
++    res = host.run("solace-restore", "--accept-key-mismatch")
++    assert res.returncode == 0 and name in res.stderr and "--accept-key-mismatch" in res.stderr
++
++
++def test_a_new_signing_key_is_only_reported(host):
++    # no stored data needs it: a compromise replaces it, and the backups of before must still open
++    host.add_base("20260101T000000Z", 2)
++    host.material(AUTH_PRIVATE_KEY_PEM=NEW, **{"SERVICE_TOKEN_PRIVATE_KEY_PEM.safety-service": NEW})
++    res = host.run("solace-restore")
++    assert res.returncode == 0, res.stderr
++    assert "AUTH_PRIVATE_KEY_PEM, SERVICE_TOKEN_PRIVATE_KEY_PEM.safety-service" in res.stderr and MISMATCH not in res.stderr
++
++
++ROTATED = {"ENCRYPTION_MASTER_KEY": NEW, "ENCRYPTION_RETIRED_KEYS_JSON": json.dumps({"k1": MASTER}), "key_id": "k2",
++           "AUDIT_HMAC_KEY": NEW, "AUDIT_HMAC_RETIRED_KEYS_JSON": json.dumps([AUDIT])}
++
++
++@pytest.mark.parametrize("change,names", [
++    ({}, set()),                                                                         # the rotation of the runbook
++    ({"ENCRYPTION_RETIRED_KEYS_JSON": "{}"}, {"ENCRYPTION_MASTER_KEY"}),
++    ({"AUDIT_HMAC_RETIRED_KEYS_JSON": ""}, {"AUDIT_HMAC_KEY"}),
++    # the data key is made from the master key and its id, so the right key under another id opens nothing
++    ({"ENCRYPTION_RETIRED_KEYS_JSON": json.dumps({"k9": MASTER})}, {"ENCRYPTION_KEY_ID"})])
++def test_a_backup_from_before_a_rotation_needs_the_retired_keys(host, change, names):
++    host.add_base("20260101T000000Z", 2)
++    host.material(**ROTATED | change)
++    if names:
++        assert _refused(host) == names
++    else:
++        assert host.run("solace-restore").returncode == 0
++
++
++def test_a_changed_key_id_alone_is_refused(host):
++    host.add_base("20260101T000000Z", 2)
++    host.material(key_id="k2")
++    assert _refused(host) == {"ENCRYPTION_KEY_ID"}
++
++
++def test_the_retired_keys_of_the_backup_are_needed_too(host):
++    # rows from before a rotation keep their old key
++    host.material(**ROTATED)
++    host.add_base("20260101T000000Z", 2)
++    host.material(**ROTATED | {"ENCRYPTION_RETIRED_KEYS_JSON": "", "AUDIT_HMAC_RETIRED_KEYS_JSON": "[]"})
++    assert _refused(host) == {"ENCRYPTION_RETIRED_KEYS_JSON", "AUDIT_HMAC_RETIRED_KEYS_JSON"}
++    host.material(**ROTATED)
++    assert host.run("solace-restore", "--wipe").returncode == 0
++
++
++@pytest.mark.parametrize("fault", ["no ids in the manifest", "no ids on the host", "an empty file on the host"])
++def test_a_restore_that_cannot_compare_the_keys_is_refused(host, fault):
++    host.add_base("20260101T000000Z", 2)
++    if fault == "no ids in the manifest":
++        path = host.target / "base/20260101T000000Z/manifest.json"
++        path.write_text(json.dumps(json.loads(path.read_text()) | {"key_ids": {}}, indent=2) + "\n")
++    elif fault == "no ids on the host":
++        host.ids.unlink()
++    else:
++        host.ids.write_text("{}\n")
++    (host.data / "PG_VERSION").write_text("precious\n")
++    res = host.run("solace-restore", "--wipe")
++    assert res.returncode == 3 and ("20260101T000000Z" if "manifest" in fault else KEY_IDS_FILE) in res.stderr, res.stderr
++    assert (host.data / "PG_VERSION").read_text() == "precious\n"
++    assert host.run("solace-restore", "--wipe", "--accept-key-mismatch").returncode == 0
++
++
++def test_a_wrong_backup_key_is_named_before_anything_is_decrypted(host):
++    # the history file cannot be read either; without the ids that was the only message
++    host.add_base("20260101T000000Z", 5, timeline=2)
++    _wal(host, "00000003.history")
++    host.key(NEW)
++    host.material(BACKUP_ENCRYPTION_KEY=NEW)
++    assert _refused(host) == {"BACKUP_ENCRYPTION_KEY"}
++
++
++def test_an_older_base_of_the_present_keys_needs_no_key_of_the_newest(host):
++    # to a moment before a rotation, with the old secrets rendered again
++    host.add_base("20260101T000000Z", 2, days_old=3)
++    host.material(BACKUP_ENCRYPTION_KEY=NEW, **ROTATED)
++    host.add_base("20260102T000000Z", 5, days_old=1, key=NEW)
++    host.material()
++    _wal(host, *map(segment, range(2, 7)))
++    host.commits(s3=2.5 * 86400, s4=1.5 * 86400)
++    assert _refused(host) >= {"BACKUP_ENCRYPTION_KEY", "ENCRYPTION_MASTER_KEY"}
++    res = host.run("solace-restore", "--wipe", "--target-time", _ago(2 * 86400))
++    assert res.returncode == 0 and " backup_id=20260101T000000Z " in res.stdout, res.stderr
++
++
++def test_a_replay_beyond_a_rotation_needs_the_new_keys(host):
++    # the older base alone fits this host, but the WAL after the rotation brings rows that only the new master key opens
++    host.add_base("20260101T000000Z", 2, days_old=3)
++    host.material(**ROTATED)
++    host.add_base("20260102T000000Z", 5, days_old=1)
++    _wal(host, *map(segment, range(2, 7)))
++    host.material()
++    assert _refused(host, "--backup-id", "20260101T000000Z") == {"ENCRYPTION_MASTER_KEY", "AUDIT_HMAC_KEY"}
++    host.material(**ROTATED)
++    assert host.run("solace-restore", "--wipe", "--backup-id", "20260101T000000Z").returncode == 0
++
++
++def test_the_backup_key_of_a_later_base_does_not_matter_once_the_wal_was_read(host):
++    # the WAL after the rotation of the backup key is still on this host in clear, so the older key is enough
++    host.add_base("20260101T000000Z", 2, days_old=3)
++    host.material(BACKUP_ENCRYPTION_KEY=NEW)
++    host.add_base("20260102T000000Z", 4, days_old=1, key=NEW)
++    host.material()
++    _wal(host, segment(2), segment(3))
++    host.record_replay()
++    names = [host.spool_wal(4), host.spool_wal(5)]
++    res = host.run("solace-restore", "--backup-id", "20260101T000000Z")
++    assert res.returncode == 0 and set(names) <= set(host.replayed), res.stderr
++
++
 +# --- the CLI (WS-03.16) -------------------------------------------------------------------------------------------
 +
 +ISO = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"
@@ -21743,10 +22882,10 @@ index 92ca6a0..e1754a6 100644
      assert "REDIS_PASSWORD must be URL-safe" in out
 diff --git a/tests/deploy/test_mvp_209_key_provisioning.py b/tests/deploy/test_mvp_209_key_provisioning.py
 new file mode 100644
-index 0000000..08ce1b6
+index 0000000..f77e4b5
 --- /dev/null
 +++ b/tests/deploy/test_mvp_209_key_provisioning.py
-@@ -0,0 +1,349 @@
+@@ -0,0 +1,350 @@
 +"""Supports MVP-209 (WS-03.14): each container holds only its own signing key; only user-service holds the user-token
 +issuer key; strict rejects legacy HS256; the public keysets match the private keys. Every key here is made by the test."""
 +import hashlib
@@ -22023,14 +23162,15 @@ index 0000000..08ce1b6
 +
 +def test_the_check_without_a_key_knows_the_names(tmp_path, stored):
 +    enc = "ENC[AES256_GCM,data:AAAA,iv:BBBB,tag:CCCC,type:str]"
-+    doc = dict.fromkeys(stored, enc) | {"sops": {"age": [{"recipient": "age1" + "q" * 58, "enc": "synthetic"}]}}
++    doc = dict.fromkeys(stored, enc) | {"sops": {"age": [{"recipient": "age1" + c * 58, "enc": "synthetic"} for c in "qe"]}}
++    escrow = ["age1" + "e" * 58]
 +    path = tmp_path / "staging.sops.yaml"
 +    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
-+    assert check_encrypted(path) == []
++    assert check_encrypted(path, escrow_recipients=escrow) == []
 +    own = SERVICE_KEYS["therapy-service"]
 +    doc = {n: v for n, v in doc.items() if n != own} | {"AUTH_PUBLIC_KEYS_JSON": enc, f"{SERVICE_KEY}.typing-error": enc}
 +    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
-+    problems = check_encrypted(path)
++    problems = check_encrypted(path, escrow_recipients=escrow)
 +    assert len(problems) == 3 and f"{own}: missing" in problems
 +    assert any("AUTH_PUBLIC_KEYS_JSON" in p and "remove it" in p for p in problems)
 +
@@ -22097,7 +23237,7 @@ index 0000000..08ce1b6
 +    for text in (note, generate_dev_env.__doc__):
 +        assert "RS256" in text and "AUTH_ACCEPT_LEGACY_HS256=false" in text, text
 diff --git a/tests/deploy/test_mvp_348_secrets_store.py b/tests/deploy/test_mvp_348_secrets_store.py
-index 183f6fc..6d1ceea 100644
+index 183f6fc..a5b1138 100644
 --- a/tests/deploy/test_mvp_348_secrets_store.py
 +++ b/tests/deploy/test_mvp_348_secrets_store.py
 @@ -1,6 +1,7 @@
@@ -22108,7 +23248,7 @@ index 183f6fc..6d1ceea 100644
  import hashlib
  import json
  import os
-@@ -20,7 +21,9 @@ from deploy.env.registry import (
+@@ -20,12 +21,15 @@ from deploy.env.registry import (
      APP_SERVICES,
      SECRET_READER_UIDS,
      SecretOwnershipError,
@@ -22118,12 +23258,19 @@ index 183f6fc..6d1ceea 100644
      load_registry,
      secret_file_owner,
      secret_values_for_render,
-@@ -43,18 +46,27 @@ from tests.deploy.conftest import REPO, _scrubbed_env
+     sources,
+ )
++from deploy.key_ids import KEY_IDS_FILE, key_ids, key_ids_text
+ from deploy.render_secrets import (
+     TLS_FILES,
+     DictSource,
+@@ -43,18 +47,29 @@ from tests.deploy.conftest import REPO, _scrubbed_env
  
  TOOLS = json.loads((REPO / "deploy/sops/tools.json").read_text(encoding="utf-8"))
  ENC = "ENC[AES256_GCM,data:AAAA,iv:BBBB,tag:CCCC,type:str]"
 -DERIVED = {"REDIS_URL", "DATABASE_URL", "SAFETY_REPO_POSTGRES_DSN"}
 -OPTIONAL = {"ENCRYPTION_RETIRED_KEYS_JSON", "AUDIT_HMAC_RETIRED_KEYS_JSON", "AUTH_PRIVATE_KEY_PEM", "GOOGLE_OAUTH_CLIENT_SECRET",
++ESCROW = "age1" + "e" * 58     # a synthetic recipient, not a real key
 +DERIVED = {"REDIS_URL", "DATABASE_URL", "SAFETY_REPO_POSTGRES_DSN", "AUTH_PUBLIC_KEYS_JSON", "AUTH_ACTIVE_KID",
 +           "SERVICE_TOKEN_PUBLIC_KEYS_JSON"}
 +OPTIONAL = {"ENCRYPTION_RETIRED_KEYS_JSON", "AUDIT_HMAC_RETIRED_KEYS_JSON", "AUTH_RETIRED_PUBLIC_KEYS_JSON", "GOOGLE_OAUTH_CLIENT_SECRET",
@@ -22138,7 +23285,8 @@ index 183f6fc..6d1ceea 100644
 +    """A signing key for each source that needs one, made once, and the public half of a retired user key."""
 +    names = [s for s, rows in sources(load_registry(), "strict").items() if rows[0].format == "pem"]
 +    retired = derive_value("AUTH_PUBLIC_KEYS_JSON", "rsa-user-keyset", {"AUTH_PRIVATE_KEY_PEM": generate_value("pem")})
-+    return {name: generate_value("pem") for name in names} | {"AUTH_RETIRED_PUBLIC_KEYS_JSON": retired}
++    return {name: generate_value("pem") for name in names} | {"AUTH_RETIRED_PUBLIC_KEYS_JSON": retired, "ENCRYPTION_RETIRED_KEYS_JSON": json.dumps({"k0": "0a" * 32}),
++                                                                 "AUDIT_HMAC_RETIRED_KEYS_JSON": json.dumps(["a" * 40])}
 +
 +
  def _store(*, optional=False):
@@ -22149,7 +23297,16 @@ index 183f6fc..6d1ceea 100644
  
  
  def _render(environment, out, values, **kw):
-@@ -226,7 +238,7 @@ def test_an_optional_secret_that_is_absent_becomes_an_empty_file(tmp_path):
+@@ -202,7 +217,7 @@ def test_render_writes_one_0400_file_per_secret(tmp_path):
+     values = _store(optional=True)
+     report = _render("production", tmp_path / "secrets", values)
+     files = {p.name for p in (tmp_path / "secrets").iterdir()}
+-    assert files == set(values) | set(report.derived) and set(report.derived) == DERIVED
++    assert files == set(values) | set(report.derived) | {KEY_IDS_FILE} and set(report.derived) == DERIVED
+     assert all(v not in repr(report) for v in values.values())
+     assert (tmp_path / "secrets" / "AUTH_SECRET_KEY").read_text(encoding="utf-8") == values["AUTH_SECRET_KEY"]
+     assert set(report.owners) == set(report.names) | set(report.derived)
+@@ -226,7 +241,7 @@ def test_an_optional_secret_that_is_absent_becomes_an_empty_file(tmp_path):
  
  def test_render_mounts_everything_the_strict_stack_needs(tmp_path, render):
      # the compose file and the renderer read the same registry; the TLS files come from gen_certs
@@ -22158,7 +23315,101 @@ index 183f6fc..6d1ceea 100644
          "ALERTMANAGER_EMAIL_TO": "ops@solace.example.invalid", "ALERTMANAGER_SMTP_SMARTHOST": "relay.invalid:587"}).config
      mounted = {Path(d["file"]).name for kind in ("configs", "secrets") for d in config[kind].values() if "file" in d}
      _render("production", tmp_path / "s", _store())
-@@ -711,12 +723,15 @@ def test_the_commands_of_the_runbook_create_rotate_and_rekey_a_file(sops_tools,
+@@ -486,14 +501,15 @@ def test_sops_source_refuses_a_readable_age_key(tmp_path, mode):
+ 
+ def _encrypted_doc(registry):
+     doc = {s: ENC for s in file_secret_sources(registry, "strict") if s not in OPTIONAL}
+-    doc["sops"] = {"age": [{"recipient": "age1" + "q" * 58, "enc": "synthetic"}], "unencrypted_suffix": "_unencrypted"}
++    doc["sops"] = {"age": [{"recipient": "age1" + "q" * 58, "enc": "synthetic"}, {"recipient": ESCROW, "enc": "synthetic"}],
++                   "unencrypted_suffix": "_unencrypted"}
+     return doc
+ 
+ 
+ def _check(tmp_path, doc, registry):
+     path = tmp_path / "staging.sops.yaml"
+     path.write_text(doc if isinstance(doc, str) else yaml.safe_dump(doc), encoding="utf-8")
+-    return check_encrypted(path, registry)
++    return check_encrypted(path, registry, escrow_recipients=[ESCROW])
+ 
+ 
+ def test_check_finds_plaintext_and_missing_entries_without_decrypting(tmp_path, registry):
+@@ -541,7 +557,7 @@ def test_check_reports_a_file_that_is_no_mapping(tmp_path, registry, text):
+ 
+ 
+ def test_check_reports_a_file_that_does_not_exist(tmp_path, registry):
+-    assert check_encrypted(tmp_path / "staging.sops.yaml", registry)
++    assert check_encrypted(tmp_path / "staging.sops.yaml", registry, escrow_recipients=[ESCROW])
+ 
+ 
+ # --- the command --------------------------------------------------------------------------------------------------
+@@ -587,6 +603,7 @@ def test_cli_renders_an_earlier_version_of_the_same_environment(tmp_path, cli_so
+ def test_cli_check_needs_no_key(tmp_path, registry, capsys, monkeypatch):
+     monkeypatch.delenv("SOPS_AGE_KEY_FILE", raising=False)
+     path = tmp_path / "staging.sops.yaml"
++    (tmp_path / "escrow-recipients.txt").write_text(ESCROW + "\n", encoding="utf-8")
+     args = ["--check", "--env", "staging", "--sops-file", str(path)]
+     path.write_text(yaml.safe_dump(_encrypted_doc(registry)), encoding="utf-8")
+     assert main(args) == 0
+@@ -659,14 +676,20 @@ def test_real_sops_and_age_round_trip_in_the_pinned_container(sops_tools, tmp_pa
+     (tmp_path / "plain.yaml").write_text(yaml.safe_dump(values), encoding="utf-8")  # synthetic, throwaway
+     script = textwrap.dedent(f"""
+         set -eu
+-        trap 'rm -f /work/key.txt /work/other.txt /work/plain.yaml; chmod -R a+rwX /work' EXIT
++        trap 'rm -f /work/key.txt /work/other.txt /work/escrow-key.txt /work/plain.yaml; chmod -R a+rwX /work' EXIT
+         sops --version | grep -q "{TOOLS['sops']['version']}"
+         age --version | grep -q "{TOOLS['age']['version']}"
+         age-keygen -o /work/key.txt 2>/dev/null && chmod 0400 /work/key.txt
++        age-keygen -o /work/escrow-key.txt 2>/dev/null
++        age-keygen -y /work/escrow-key.txt > /work/escrow.txt
++        CHECK="python -m deploy.render_secrets --check --env staging --sops-file /work/staging.sops.yaml --escrow-recipients /work/escrow.txt"
+         sops --encrypt --age "$(age-keygen -y /work/key.txt)" --input-type yaml --output-type yaml \\
+             /work/plain.yaml > /work/staging.sops.yaml
++        if $CHECK; then exit 8; fi
++        sops --encrypt --age "$(age-keygen -y /work/key.txt),$(cat /work/escrow.txt)" --input-type yaml --output-type yaml \\
++            /work/plain.yaml > /work/staging.sops.yaml
+         rm /work/plain.yaml
+-        python -m deploy.render_secrets --check --env staging --sops-file /work/staging.sops.yaml
++        $CHECK
+         SOPS_AGE_KEY_FILE=/work/key.txt python -m deploy.render_secrets --env staging \\
+             --sops-file /work/staging.sops.yaml --out /run/secrets/staging
+         stat -c '%n %a %u' /run/secrets/staging/* > /work/stat.txt
+@@ -685,11 +708,12 @@ def test_real_sops_and_age_round_trip_in_the_pinned_container(sops_tools, tmp_pa
+     assert res.returncode == 0, res.stderr[-2000:]
+     assert all(v not in res.stdout + res.stderr for v in values.values())
+     rows = [line.split() for line in (tmp_path / "stat.txt").read_text(encoding="utf-8").splitlines()]
+-    assert {Path(n).name for n, _, _ in rows} == set(given)
++    ids = {KEY_IDS_FILE: key_ids_text(key_ids(given))}
++    assert {Path(n).name for n, _, _ in rows} == set(given) | set(ids)
+     assert {mode for _, mode, _ in rows} == {"400"}
+-    assert all(int(uid) == secret_file_owner(registry, Path(n).name) for n, _, uid in rows)
++    assert all(int(uid) == (0 if Path(n).name in ids else secret_file_owner(registry, Path(n).name)) for n, _, uid in rows)
+     sums = {n: s for s, n in (line.split() for line in (tmp_path / "sums.txt").read_text(encoding="utf-8").splitlines())}
+-    assert sums == {n: hashlib.sha256(v.encode()).hexdigest() for n, v in given.items()}
++    assert sums == {n: hashlib.sha256(v.encode()).hexdigest() for n, v in (given | ids).items()}
+     assert (tmp_path / "dirmode.txt").read_text(encoding="utf-8").strip() == "700"
+     assert (tmp_path / "stat-after.txt").read_text(encoding="utf-8") == (tmp_path / "stat.txt").read_text(encoding="utf-8")
+     assert (tmp_path / "left.txt").read_text(encoding="utf-8").split() == ["staging"]
+@@ -697,6 +721,11 @@ def test_real_sops_and_age_round_trip_in_the_pinned_container(sops_tools, tmp_pa
+     assert b"AUTH_SECRET_KEY" in encrypted and values["AUTH_SECRET_KEY"].encode() not in encrypted
+ 
+ 
++def _throwaway_recipient(sops_tools, tmp_path):
++    """The public half of an escrow key that nobody keeps."""
++    return sops_tools("age-keygen 2>/dev/null | age-keygen -y", work=tmp_path).stdout.strip()
++
++
+ @pytest.mark.integration
+ @pytest.mark.realinfra
+ def test_the_commands_of_the_runbook_create_rotate_and_rekey_a_file(sops_tools, tmp_path, registry):
+@@ -704,6 +733,7 @@ def test_the_commands_of_the_runbook_create_rotate_and_rekey_a_file(sops_tools,
+     create, rotate, rekey = (_blocks(RUNBOOK, h) for h in ("Create the file of an environment", "Rotate a secret", "Re-key after a compromise"))
+     (tmp_path / "secrets").mkdir()
+     (tmp_path / "keys").mkdir()
++    (tmp_path / "secrets/escrow-recipients.txt").write_text(f"# synthetic\n{_throwaway_recipient(sops_tools, tmp_path)}\n", encoding="utf-8")
+     typed = {"EMAIL_SMTP_USERNAME": "synthetic-user", "EMAIL_SMTP_PASSWORD": "synthetic-password-1", "BASIC_AUTH_HASH": "$2a$14$" + "x" * 53}
+     inner = [b.replace("deploy/secrets/", "/work/secrets/") for b in (*create[1:], *rotate, *rekey)]   # create[0] starts the container
+     make_key, new_file, supplied, check = inner[:len(create) - 1]
+@@ -711,12 +741,15 @@ def test_the_commands_of_the_runbook_create_rotate_and_rekey_a_file(sops_tools,
                         for line in supplied.splitlines())
      assert all(f"| type_secret {name}" in typing for name in typed)
      decrypt = "sops --decrypt --output-type json /work/secrets/staging.sops.yaml"
@@ -22176,7 +23427,7 @@ index 183f6fc..6d1ceea 100644
          new_key, switch, *after, f"{decrypt} > /work/third.json",
          f"if SOPS_AGE_KEY_FILE=/keys/staging.agekey {decrypt} >/dev/null 2>&1; then exit 9; fi",
          "python -m deploy.render_secrets --check --env staging --sops-file /work/secrets/staging.sops.yaml",
-@@ -724,24 +739,32 @@ def test_the_commands_of_the_runbook_create_rotate_and_rekey_a_file(sops_tools,
+@@ -724,24 +757,32 @@ def test_the_commands_of_the_runbook_create_rotate_and_rekey_a_file(sops_tools,
      ])
      res = sops_tools(script, work=tmp_path)
      assert res.returncode == 0, res.stderr[-3000:]
@@ -22219,8 +23470,17 @@ index 183f6fc..6d1ceea 100644
      history = list((tmp_path / "secrets/history/staging").iterdir())
      assert history and all(re.fullmatch(r"\d{8}T\d{6}Z\.sops\.yaml", p.name) for p in history)
  
+@@ -766,7 +807,7 @@ def test_the_host_render_of_the_deploy_runbook_leaves_a_complete_directory(sops_
+     assert res.returncode == 0, res.stderr[-2000:]
+     one, two = ((tmp_path / f"{n}.txt").read_text(encoding="utf-8") for n in ("one", "two"))
+     modes = {Path(n).name: (mode, uid) for n, mode, uid in (line.split() for line in one.splitlines())}
+-    assert set(modes) == set(given) | set(TLS_FILES)
++    assert set(modes) == set(given) | set(TLS_FILES) | {KEY_IDS_FILE} and modes[KEY_IDS_FILE] == ("400", "0")
+     assert {n: modes[n] for n in TLS_FILES} == {"postgres-ca.crt": ("644", "0"), "server.crt": ("644", "0"), "server.key": ("400", "0")}
+     assert one == two and (tmp_path / "one.sum").read_text() == (tmp_path / "two.sum").read_text()
+ 
 diff --git a/tests/deploy/test_mvp_349_dev_secrets.py b/tests/deploy/test_mvp_349_dev_secrets.py
-index 2bb1b39..b134c06 100644
+index 2bb1b39..5967c4a 100644
 --- a/tests/deploy/test_mvp_349_dev_secrets.py
 +++ b/tests/deploy/test_mvp_349_dev_secrets.py
 @@ -16,11 +16,16 @@ import yaml
@@ -22397,6 +23657,15 @@ index 2bb1b39..b134c06 100644
      with pytest.raises(RegistryError, match="REDIS_URL.*REDIS_PASSWORD") as caught:
          derive_secrets(registry, values)
      assert "m-pw" not in str(caught.value)
+@@ -358,7 +380,7 @@ def _read(directory):
+ def test_generator_writes_every_secret_and_two_runs_differ(tmp_path, registry):
+     names = _generate(tmp_path / "a")
+     first = _read(tmp_path / "a")
+-    assert set(names) == set(first) == {*sources(_secret_rows(registry, "dev")), "BASIC_AUTH_PASSWORD"}
++    assert set(names) == set(first) == {*sources(_secret_rows(registry, "dev")), "BASIC_AUTH_PASSWORD", "key-ids.json"}
+     blank = {n for n, v in first.items() if not v}
+     assert blank == OPTIONAL | DEV_BLANK_SECRETS
+     _generate(tmp_path / "b")
 @@ -687,7 +709,7 @@ def test_an_empty_secret_file_stops_the_container(generated_project, service, so
      # a strict render can no longer see an empty value, so the container that needs it must refuse it
      generated_project._profiles.add("vector")   # so that down() also removes weaviate's volume
@@ -22406,8 +23675,520 @@ index 2bb1b39..b134c06 100644
  
  
  @pytest.mark.integration
+diff --git a/tests/deploy/test_mvp_350_key_escrow.py b/tests/deploy/test_mvp_350_key_escrow.py
+new file mode 100644
+index 0000000..75132fa
+--- /dev/null
++++ b/tests/deploy/test_mvp_350_key_escrow.py
+@@ -0,0 +1,506 @@
++"""MVP-350: key material survives the host (escrow), backups record key ids not keys, and a restore onto
++mismatched keys is refused instead of producing unreadable PHI."""
++import functools
++import json
++import os
++import re
++import shutil
++import stat
++import textwrap
++
++import pytest
++import yaml
++
++from deploy.env.registry import (
++    file_secret_sources,
++    load_registry,
++    secret_values_for_render,
++    sources,
++)
++from deploy.key_escrow import export_bundle, generate_escrow_keypair, recover_bundle, verify_bundle
++from deploy.key_escrow import main as escrow
++from deploy.key_ids import KEY_IDS_FILE, KEY_MATERIAL, fingerprint, write_key_ids
++from deploy.render_secrets import (
++    DictSource,
++    SecretMissingError,
++    SecretRenderError,
++    check_encrypted,
++    render,
++)
++from deploy.render_secrets import main as render_cli
++from tests.deploy.conftest import REPO
++
++BACKUP = "docker-compose.backup.yml"
++RETIRED = {"ENCRYPTION_RETIRED_KEYS_JSON": json.dumps({"k0": "0a" * 32}), "AUDIT_HMAC_RETIRED_KEYS_JSON": json.dumps(["old-audit-" + "a" * 32])}
++ENC = "ENC[AES256_GCM,data:AAAA,iv:BBBB,tag:CCCC,type:str]"
++ESCROW, ESCROW_2, DEPLOY_KEY = ("age1" + c * 58 for c in "ewd")   # synthetic recipients, not real keys
++LIST = REPO / "deploy/secrets/escrow-recipients.txt"
++RUNBOOK = (REPO / "docs/runbooks/secrets.md").read_text(encoding="utf-8")
++BACKUP_RUNBOOK = (REPO / "docs/runbooks/backup-restore.md").read_text(encoding="utf-8")
++posix_only = pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
++
++
++def _material():
++    return {n: f"material-{n}-{'k' * 32}" for n in KEY_MATERIAL} | RETIRED
++
++
++@functools.cache
++def _strict_values():
++    """Every value of a strict SOPS file; it holds a signing key on one line."""
++    values = secret_values_for_render(load_registry(), "strict")
++    return {n: values[n].replace("\n", "\\n") for n in file_secret_sources(load_registry(), "strict") if values[n]} | RETIRED
++
++
++def _write_all(directory, values):
++    directory.mkdir(exist_ok=True)
++    for n, v in values.items():
++        (directory / n).write_text(v, encoding="utf-8")
++    return directory
++
++
++# --- key ids ------------------------------------------------------------------------------------------------------
++
++
++def test_key_ids_hold_no_key_bytes(tmp_path):
++    _write_all(tmp_path, _material())
++    ids_text = write_key_ids(tmp_path).read_text(encoding="utf-8")
++    ids = json.loads(ids_text)
++    assert set(ids) == set(_material()) | {"retired"}
++    assert all(v not in ids_text for v in [*_material().values(), "0a" * 32, "old-audit-" + "a" * 32])
++    assert ids["AUDIT_HMAC_KEY"] == fingerprint("AUDIT_HMAC_KEY", _material()["AUDIT_HMAC_KEY"])
++
++
++def test_every_secret_is_key_material_or_known_to_protect_no_stored_data(registry):
++    # a new secret has to be put into one of the two: forgotten key material would be escrowed by nobody
++    replaceable = {"AUTH_SECRET_KEY", "AUTH_RETIRED_PUBLIC_KEYS_JSON", "POSTGRES_PASSWORD", "POSTGRES_SUPERUSER_PASSWORD",
++                   "POSTGRES_MIGRATOR_PASSWORD", "REDIS_PASSWORD", "GOOGLE_OAUTH_CLIENT_SECRET", "WEAVIATE_API_KEY", "EMAIL_SMTP_USERNAME",
++                   "EMAIL_SMTP_PASSWORD", "SMS_AUTH_TOKEN", "ALERTMANAGER_SMTP_PASSWORD", "BASIC_AUTH_HASH", "GRAFANA_ADMIN_PASSWORD"}
++    assert set(KEY_MATERIAL) == set(file_secret_sources(registry, "strict")) - replaceable
++    assert {"ENCRYPTION_MASTER_KEY", "AUDIT_HMAC_RETIRED_KEYS_JSON", "USER_SERVICE_FIELD_ENCRYPTION_KEY",
++            "BACKUP_ENCRYPTION_KEY", "SERVICE_TOKEN_PRIVATE_KEY_PEM.safety-service"} <= set(KEY_MATERIAL)
++
++
++def test_a_key_id_depends_on_the_name_and_the_value():
++    assert re.fullmatch(r"[0-9a-f]{16}", fingerprint("A", "x"))
++    assert len({fingerprint("A", "x"), fingerprint("B", "x"), fingerprint("A", "y")}) == 3
++    # one key, as SOPS holds it (one line) and as its file holds it
++    assert fingerprint("AUTH_PRIVATE_KEY_PEM", "-----BEGIN-----\\nabc\\n") == fingerprint("AUTH_PRIVATE_KEY_PEM", "-----BEGIN-----\nabc")
++
++
++def test_an_empty_optional_key_has_an_empty_id(tmp_path):
++    _write_all(tmp_path, _material() | dict.fromkeys(RETIRED, ""))
++    ids = json.loads(write_key_ids(tmp_path).read_text(encoding="utf-8"))
++    assert {n for n, v in ids.items() if not v} == {*RETIRED, "retired"} and ids["retired"] == []
++
++
++def test_a_retired_key_has_the_id_that_it_had_when_it_was_in_use(tmp_path):
++    # so that a restore can tell that this host still opens an older backup
++    old = _material()
++    _write_all(tmp_path, old | {"ENCRYPTION_MASTER_KEY": "0b" * 32, "AUDIT_HMAC_KEY": "new-audit-" + "b" * 32,
++                                "ENCRYPTION_RETIRED_KEYS_JSON": json.dumps({"k1": old["ENCRYPTION_MASTER_KEY"]}),
++                                "AUDIT_HMAC_RETIRED_KEYS_JSON": json.dumps([old["AUDIT_HMAC_KEY"]])})
++    ids = json.loads(write_key_ids(tmp_path).read_text(encoding="utf-8"))
++    master, audit = (fingerprint(n, old[n]) for n in ("ENCRYPTION_MASTER_KEY", "AUDIT_HMAC_KEY"))
++    assert set(ids["retired"]) == {f"ENCRYPTION_MASTER_KEY/k1/{master}", f"AUDIT_HMAC_KEY/{audit}"}
++    assert ids["ENCRYPTION_MASTER_KEY"] != master
++
++
++@pytest.mark.parametrize("name,value", [
++    ("ENCRYPTION_RETIRED_KEYS_JSON", "{oops-synthetic"), ("ENCRYPTION_RETIRED_KEYS_JSON", '["oops-synthetic"]'),
++    ("ENCRYPTION_RETIRED_KEYS_JSON", json.dumps({"k1": 7})),
++    ("ENCRYPTION_RETIRED_KEYS_JSON", json.dumps({'oops "synthetic': "0a" * 32})),         # it would break the manifest
++    ("ENCRYPTION_RETIRED_KEYS_JSON", json.dumps({"oops-synthetic-" + "0" * 40: "k1"})),   # the id and the key swapped
++    ("ENCRYPTION_RETIRED_KEYS_JSON", json.dumps({"oops-synthetic": "k1"})),               # a short key: the id would be printed
++    ("AUDIT_HMAC_RETIRED_KEYS_JSON", '{"a": "oops-synthetic"}'), ("AUDIT_HMAC_RETIRED_KEYS_JSON", "[1]")])
++def test_a_retired_key_file_that_cannot_be_read_is_refused_without_its_content(tmp_path, name, value):
++    _write_all(tmp_path, _material() | {name: value})
++    with pytest.raises(ValueError, match=name) as caught:
++        write_key_ids(tmp_path)
++    assert "oops" not in str(caught.value) and (caught.value.__suppress_context__ or not caught.value.__context__)
++    assert not (tmp_path / KEY_IDS_FILE).exists()
++
++
++# --- both writers -------------------------------------------------------------------------------------------------
++
++
++def _render(out, values):
++    return render("production", out, source=DictSource(values), apply_ownership=False, require_tmpfs=False)
++
++
++def test_every_render_writes_the_ids_of_its_own_keys(tmp_path):
++    _render(tmp_path / "s", _strict_values())
++    first = json.loads((tmp_path / "s" / KEY_IDS_FILE).read_text(encoding="utf-8"))
++    assert first["ENCRYPTION_MASTER_KEY"] == fingerprint("ENCRYPTION_MASTER_KEY", _strict_values()["ENCRYPTION_MASTER_KEY"])
++    if os.name == "posix":
++        assert stat.S_IMODE((tmp_path / "s" / KEY_IDS_FILE).stat().st_mode) == 0o400
++    _render(tmp_path / "s", _strict_values() | {"ENCRYPTION_MASTER_KEY": "0c" * 32})
++    second = json.loads((tmp_path / "s" / KEY_IDS_FILE).read_text(encoding="utf-8"))
++    assert {n for n in first if first[n] != second[n]} == {"ENCRYPTION_MASTER_KEY"}
++
++
++def test_a_render_with_a_broken_retired_key_file_keeps_the_previous_one(tmp_path):
++    _render(tmp_path / "s", _strict_values())
++    before = {p.name: p.read_bytes() for p in (tmp_path / "s").iterdir()}
++    with pytest.raises(SecretRenderError, match="ENCRYPTION_RETIRED_KEYS_JSON"):
++        _render(tmp_path / "s", _strict_values() | {"ENCRYPTION_RETIRED_KEYS_JSON": "{oops"})
++    assert {p.name: p.read_bytes() for p in (tmp_path / "s").iterdir()} == before and [p.name for p in tmp_path.iterdir()] == ["s"]
++
++
++def test_the_ids_belong_to_root_like_the_files_of_the_other_root_readers(tmp_path, monkeypatch):
++    monkeypatch.setattr("deploy.render_secrets._filesystem_type", lambda path: "tmpfs")
++    given = {}
++    monkeypatch.setattr("deploy.render_secrets.os.chown", lambda path, uid, gid: given.update({path.name: (uid, gid)}), raising=False)
++    render("production", tmp_path / "s", source=DictSource(_strict_values()), apply_ownership=True, require_tmpfs=True)
++    assert given[KEY_IDS_FILE] == (0, 0)
++
++
++def test_the_dev_generator_writes_the_ids_too(tmp_path):
++    from deploy.env.generate_dev_env import generate
++    assert KEY_IDS_FILE in generate(tmp_path, with_tls=False)
++    for _ in range(2):
++        ids = json.loads((tmp_path / KEY_IDS_FILE).read_text(encoding="utf-8"))
++        assert {n: ids[n] for n in KEY_MATERIAL if ids[n]} == {
++            n: fingerprint(n, (tmp_path / n).read_text(encoding="utf-8")) for n in KEY_MATERIAL if n not in RETIRED}
++        generate(tmp_path, with_tls=False, rotate=True)
++
++
++# --- the escrow bundle --------------------------------------------------------------------------------------------
++
++
++def test_escrow_round_trip_and_no_plaintext(tmp_path):
++    private_pem, public_pem = generate_escrow_keypair()
++    material = _material()
++    names = export_bundle(DictSource(material), "production", public_pem, tmp_path / "escrow.bundle")
++    raw = (tmp_path / "escrow.bundle").read_bytes()
++    assert set(names) == set(material) and all(v.encode() not in raw for v in material.values())
++    ids = {n: fingerprint(n, v) for n, v in material.items()}
++    assert set(verify_bundle(tmp_path / "escrow.bundle", private_pem, ids)) == set(material)
++    assert recover_bundle(tmp_path / "escrow.bundle", private_pem) == material
++    header = json.loads(raw)
++    assert set(header) == {"version", "environment", "created_at", "recipient_fingerprint", "ephemeral_public", "nonce", "ciphertext"}
++    assert header["environment"] == "production"
++
++
++def test_escrow_verify_detects_a_rotated_key(tmp_path):
++    private_pem, public_pem = generate_escrow_keypair()
++    material = _material()
++    export_bundle(DictSource(material), "production", public_pem, tmp_path / "b")
++    ids = {n: fingerprint(n, v) for n, v in material.items()}
++    ids["ENCRYPTION_MASTER_KEY"] = "0" * 16
++    with pytest.raises(ValueError, match="ENCRYPTION_MASTER_KEY"):
++        verify_bundle(tmp_path / "b", private_pem, ids)
++
++
++def test_escrow_verify_needs_every_key_that_the_host_uses(tmp_path):
++    private_pem, public_pem = generate_escrow_keypair()
++    material = _material()
++    without = {n: v for n, v in material.items() if n != "ENCRYPTION_RETIRED_KEYS_JSON"}    # optional, so the export goes through
++    assert "ENCRYPTION_RETIRED_KEYS_JSON" not in export_bundle(DictSource(without), "production", public_pem, tmp_path / "b")
++    ids = {n: fingerprint(n, v) for n, v in material.items()}
++    with pytest.raises(ValueError, match="ENCRYPTION_RETIRED_KEYS_JSON"):
++        verify_bundle(tmp_path / "b", private_pem, ids)
++    assert verify_bundle(tmp_path / "b", private_pem, ids | {"ENCRYPTION_RETIRED_KEYS_JSON": "", "retired": []})
++    for nothing in ({}, {"retired": []}, {"ENCRYPTION_MASTER_KEY": ""}):         # nothing was compared, so nothing is proved
++        with pytest.raises(ValueError, match="no key id"):
++            verify_bundle(tmp_path / "b", private_pem, nothing)
++
++
++def test_a_bundle_fits_the_ids_that_the_render_of_the_same_file_wrote(tmp_path):
++    # SOPS holds a signing key on one line, its rendered file has line breaks
++    private_pem, public_pem = generate_escrow_keypair()
++    assert "\\n" in _strict_values()["AUTH_PRIVATE_KEY_PEM"]
++    _render(tmp_path / "s", _strict_values())
++    export_bundle(DictSource(_strict_values()), "production", public_pem, tmp_path / "b")
++    ids = json.loads((tmp_path / "s" / KEY_IDS_FILE).read_text(encoding="utf-8"))
++    assert set(verify_bundle(tmp_path / "b", private_pem, ids)) == set(KEY_MATERIAL)
++
++
++@pytest.mark.parametrize("fault", ["identity", "environment", "created_at", "ciphertext", "ephemeral_public", "no-json", "no-key"])
++def test_a_bundle_of_another_identity_or_a_changed_one_is_refused(tmp_path, fault):
++    private_pem, public_pem = generate_escrow_keypair()
++    material, path = _material(), tmp_path / "b"
++    export_bundle(DictSource(material), "production", public_pem, path)
++    if fault == "identity":
++        private_pem, _ = generate_escrow_keypair()
++    elif fault == "no-key":
++        private_pem = b"oops-synthetic"
++    elif fault == "no-json":
++        path.chmod(0o600)
++        path.write_text("oops-synthetic", encoding="utf-8")
++    else:
++        doc = json.loads(path.read_text(encoding="utf-8"))
++        doc[fault] = {"environment": "staging", "created_at": "2020-01-01T00:00:00Z"}.get(fault) or "AAAA" + doc[fault][4:]
++        path.chmod(0o600)
++        path.write_text(json.dumps(doc), encoding="utf-8")
++    with pytest.raises(ValueError) as caught:
++        verify_bundle(path, private_pem, {n: fingerprint(n, v) for n, v in material.items()})
++    assert fault != "identity" or "another identity" in str(caught.value)     # the custodian takes the other key, not a new bundle
++    assert "oops" not in str(caught.value) and "material-" not in str(caught.value)
++
++
++def test_an_export_is_complete_new_and_private(tmp_path):
++    _, public_pem = generate_escrow_keypair()
++    material = _material()
++    with pytest.raises(SecretMissingError) as caught:       # a bundle without the master key would give false safety
++        export_bundle(DictSource(material | {"ENCRYPTION_MASTER_KEY": " "}), "production", public_pem, tmp_path / "b")
++    assert caught.value.names == ["ENCRYPTION_MASTER_KEY"] and not (tmp_path / "b").exists()
++    with pytest.raises(ValueError):
++        export_bundle(DictSource(material), "development", public_pem, tmp_path / "b")
++    export_bundle(DictSource(material), "production", public_pem, tmp_path / "b")
++    before = (tmp_path / "b").read_bytes()
++    with pytest.raises(FileExistsError):                    # the last good bundle stays
++        export_bundle(DictSource(material), "production", public_pem, tmp_path / "b")
++    assert (tmp_path / "b").read_bytes() == before
++    if os.name == "posix":
++        assert stat.S_IMODE((tmp_path / "b").stat().st_mode) == 0o400
++
++
++@pytest.fixture
++def escrow_cli(tmp_path, monkeypatch, capsys):
++    """The command with values in memory instead of a SOPS file; returns ``run(*args) -> (exit code, what it printed)``."""
++    material = _material()
++    monkeypatch.setattr("deploy.key_escrow._build_source", lambda path: DictSource(material))
++    monkeypatch.setattr("deploy.key_escrow._filesystem_type", lambda path: "tmpfs")
++
++    def run(*args):
++        code = escrow([str(a) for a in args])
++        out = capsys.readouterr()
++        shown = out.out + out.err
++        assert not [n for n, v in material.items() if v in shown] and "PRIVATE KEY" not in shown
++        return code, shown
++    return run
++
++
++def test_the_escrow_command_makes_exports_verifies_and_recovers(tmp_path, escrow_cli):
++    private, public, bundle = tmp_path / "escrow.pem", tmp_path / "escrow.pub.pem", tmp_path / "b"
++    code, shown = escrow_cli("keygen", "--identity", private, "--public", public)
++    assert code == 0 and str(private) in shown
++    assert b"PRIVATE" in private.read_bytes() and b"PRIVATE" not in public.read_bytes()
++    if os.name == "posix":
++        assert stat.S_IMODE(private.stat().st_mode) == 0o400
++    before = private.read_bytes()
++    assert escrow_cli("keygen", "--identity", private, "--public", tmp_path / "other")[0] == 1 and private.read_bytes() == before
++    sops_file = tmp_path / "staging.sops.yaml"
++    code, shown = escrow_cli("export", "--env", "staging", "--sops-file", sops_file, "--recipient", public, "--out", bundle)
++    assert code == 0 and "ENCRYPTION_MASTER_KEY" in shown
++    assert escrow_cli("export", "--env", "production", "--sops-file", sops_file, "--recipient", public, "--out", tmp_path / "x")[0] == 1
++    ids = {n: fingerprint(n, v) for n, v in _material().items()}
++    # the ids of the host, or the manifest of any backup
++    for doc in (ids, {"backup_id": "x", "key_ids": ids}):
++        (tmp_path / "ids.json").write_text(json.dumps(doc), encoding="utf-8")
++        code, shown = escrow_cli("verify", "--bundle", bundle, "--identity", private, "--key-ids", tmp_path / "ids.json")
++        assert code == 0 and "ENCRYPTION_MASTER_KEY" in shown
++    (tmp_path / "ids.json").write_text(json.dumps(ids | {"FERNET_FIELD_KEY": "0" * 16}), encoding="utf-8")
++    code, shown = escrow_cli("verify", "--bundle", bundle, "--identity", private, "--key-ids", tmp_path / "ids.json")
++    assert code == 1 and "FERNET_FIELD_KEY" in shown and "ENCRYPTION_MASTER_KEY" not in shown
++    code, _ = escrow_cli("recover", "--bundle", bundle, "--identity", private, "--out", tmp_path / "plain.json")
++    assert code == 0 and json.loads((tmp_path / "plain.json").read_text(encoding="utf-8")) == _material()
++    if os.name == "posix":
++        assert stat.S_IMODE((tmp_path / "plain.json").stat().st_mode) == 0o400
++
++
++def test_the_escrow_command_never_writes_plaintext_to_a_disk(tmp_path, escrow_cli, monkeypatch):
++    private, public = tmp_path / "i", tmp_path / "p"
++    escrow_cli("keygen", "--identity", private, "--public", public)
++    escrow_cli("export", "--env", "staging", "--sops-file", tmp_path / "staging.sops.yaml", "--recipient", public, "--out", tmp_path / "b")
++    monkeypatch.setattr("deploy.key_escrow._filesystem_type", lambda path: "ext4")
++    code, shown = escrow_cli("recover", "--bundle", tmp_path / "b", "--identity", private, "--out", tmp_path / "plain.json")
++    assert code == 1 and "tmpfs" in shown and not (tmp_path / "plain.json").exists()
++
++
++@posix_only
++def test_the_escrow_command_refuses_an_identity_that_others_can_read(tmp_path, escrow_cli):
++    escrow_cli("keygen", "--identity", tmp_path / "i", "--public", tmp_path / "p")
++    (tmp_path / "i").chmod(0o644)
++    code, shown = escrow_cli("recover", "--bundle", tmp_path / "b", "--identity", tmp_path / "i", "--out", tmp_path / "x")
++    assert code == 1 and "permissions" in shown
++
++
++@pytest.mark.parametrize("args", [[], ["export"], ["nonsense"], ["export", "--env", "development"]])
++def test_escrow_usage_errors(escrow_cli, args):
++    assert escrow_cli(*args)[0] == 2
++
++
++# --- the recipients of the SOPS file ------------------------------------------------------------------------------
++
++
++def _sops_file(path, recipients, **sops):
++    rows = sources(load_registry(), "strict")
++    doc = {s: ENC for s in file_secret_sources(load_registry(), "strict") if any(r.required_in_strict for r in rows[s])}
++    doc["sops"] = {"age": [{"recipient": r, "enc": "synthetic"} for r in recipients]} | sops
++    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
++    return path
++
++
++def test_every_environment_file_is_also_encrypted_to_escrow(tmp_path):
++    path = tmp_path / "production.sops.yaml"
++
++    def problems(recipients, escrow_recipients=(ESCROW,)):
++        return check_encrypted(_sops_file(path, recipients), escrow_recipients=escrow_recipients)
++    assert any("escrow" in p for p in problems([DEPLOY_KEY]))
++    assert any("deploy recipient" in p for p in problems([ESCROW]))
++    assert problems([DEPLOY_KEY, ESCROW]) == []
++    both = (ESCROW, ESCROW_2)
++    assert problems([DEPLOY_KEY, ESCROW], both) != [] and problems([DEPLOY_KEY, *both], both) == []
++
++
++def test_the_check_without_an_escrow_list_never_passes(tmp_path):
++    problem, = check_encrypted(_sops_file(tmp_path / "production.sops.yaml", [DEPLOY_KEY]))
++    assert "escrow" in problem
++
++
++def _cli_check(path, *args):
++    return render_cli(["--check", "--env", "staging", "--sops-file", str(path), *map(str, args)])
++
++
++@pytest.mark.parametrize("text,says", [
++    (None, "cannot be read"), ("", "no escrow recipient"), ("# only a comment\n\n", "no escrow recipient"),
++    (f"{ESCROW}\noops-synthetic\n", "line 2"), (f"{ESCROW} {ESCROW_2}\n", "line 1"), (f"{ESCROW}\n{ESCROW}\n", "line 2")],
++    ids=["missing", "empty", "comments", "garbage", "two-on-a-line", "twice"])
++def test_a_missing_empty_or_broken_escrow_list_stops_the_check(tmp_path, capsys, text, says):
++    path = _sops_file(tmp_path / "staging.sops.yaml", [DEPLOY_KEY, ESCROW])
++    if text is not None:
++        (tmp_path / "escrow-recipients.txt").write_text(text, encoding="utf-8")
++    assert _cli_check(path) == 1
++    out = capsys.readouterr()
++    assert says in out.err and "escrow-recipients.txt" in out.err and "oops" not in out.out + out.err
++
++
++def test_the_check_reads_the_list_beside_the_file_or_the_one_it_is_given(tmp_path):
++    path = _sops_file(tmp_path / "staging.sops.yaml", [DEPLOY_KEY, ESCROW])
++    (tmp_path / "escrow-recipients.txt").write_text(f"# custodian 1\n{ESCROW}\n", encoding="utf-8")
++    (tmp_path / "other.txt").write_text(f"{ESCROW_2}\r\n", encoding="utf-8")
++    assert _cli_check(path) == 0
++    assert _cli_check(path, "--escrow-recipients", tmp_path / "other.txt") == 1
++    old = tmp_path / "history/staging/20261224T000000Z.sops.yaml"      # an earlier version has the same list
++    old.parent.mkdir(parents=True)
++    shutil.copy(path, old)
++    assert _cli_check(old) == 0
++
++
++def test_the_list_belongs_to_the_check_only(tmp_path, capsys):
++    assert render_cli(["--env", "staging", "--sops-file", str(tmp_path / "staging.sops.yaml"), "--out", str(tmp_path / "s"),
++                       "--escrow-recipients", "x"]) == 2
++
++
++def test_the_committed_list_stops_every_shipment_until_the_owner_fills_it(tmp_path, capsys):
++    # X-07: the recipients are the owner's; until then no strict file passes, and the text says what is missing
++    lines = LIST.read_text(encoding="utf-8").splitlines()
++    given = [line for line in lines if line.strip() and not line.startswith("#")]
++    assert all(re.fullmatch(r"age1[02-9ac-hj-np-z]+", line) for line in given)
++    (tmp_path / LIST.name).write_text("\n".join(line for line in lines if line not in given) + "\n", encoding="utf-8")
++    assert _cli_check(_sops_file(tmp_path / "staging.sops.yaml", [DEPLOY_KEY])) == 1
++    err = capsys.readouterr().err
++    assert "no escrow recipient" in err and "owner" in err and "docs/runbooks/secrets.md" in err
++
++
++# --- compose ------------------------------------------------------------------------------------------------------
++
++
++def test_the_backup_containers_see_the_key_ids_and_no_further_key(render):
++    r = render("strict", fragments=[BACKUP], profiles=["restore", "ops"], overrides={"ENCRYPTION_KEY_ID": "k7"})
++    for name in ("pg-backup", "pg-restore", "backup"):
++        mount, = (c for c in r.services[name]["configs"] if c["source"] == KEY_IDS_FILE)
++        assert mount["target"] == f"/run/solace/{KEY_IDS_FILE}", name        # not among the secrets
++        assert r.container_env(name)["ENCRYPTION_KEY_ID"] == "k7", name
++        assert set(r.secret_mounts(name)) & set(KEY_MATERIAL) == {"BACKUP_ENCRYPTION_KEY"}, name
++    assert r.config["configs"][KEY_IDS_FILE]["file"].endswith(f"/secrets/{KEY_IDS_FILE}") and r.missing_secret_files() == []
++    assert not [n for n, s in r.services.items() if n not in ("pg-backup", "pg-restore", "backup")
++                and KEY_IDS_FILE in {c["source"] for c in s.get("configs") or []}]
++
++
++# --- the runbooks -------------------------------------------------------------------------------------------------
++
++
++def _section(text, heading):
++    return re.split(r"\n#{2,3} ", text.split(f"\n### {heading}\n", 1)[1], maxsplit=1)[0]
++
++
++def test_the_runbook_describes_the_escrow_ceremony():
++    text = " ".join(_section(RUNBOOK, "Escrow").split())
++    for needle in ("two custodians", "offline", "deploy/secrets/escrow-recipients.txt", "after every rotation", "deploy.key_escrow export",
++                   "deploy.key_escrow verify", "deploy.key_escrow recover", "updatekeys", "X-07", "35 days"):
++        assert needle in text, needle
++    rotate = " ".join(_section(RUNBOOK, "Rotate a secret").split())
++    assert "new escrow bundle" in rotate
++
++
++def test_the_backup_runbook_says_what_a_key_mismatch_needs():
++    row = next(line for line in BACKUP_RUNBOOK.splitlines() if line.startswith("| `3` |"))
++    assert "WS-03.10" not in row and "key" in row
++    text = " ".join(BACKUP_RUNBOOK.split())
++    for needle in ("key material does not match backup manifest", "--accept-key-mismatch", "manifest.json", "ENCRYPTION_RETIRED_KEYS_JSON"):
++        assert needle in text, needle
++
++
++# --- real sops and age --------------------------------------------------------------------------------------------
++
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_the_escrow_commands_of_the_runbook_work_and_each_way_back_opens(sops_tools, tmp_path):
++    """The operator's and custodians' blocks as they stand in docs/runbooks/secrets.md, on throwaway keys: a file that knows only
++    the deploy key gets the two custodians, one custodian's key alone renders it, and a bundle rebuilds the key material."""
++    blocks = [b.replace("deploy/secrets/", "/work/secrets/").replace("/plain/", "/run/secrets/") for b in re.findall(r"^```bash\n(.*?)^```$", _section(RUNBOOK, "Escrow"), re.M | re.S)
++              if "docker run" not in b]
++    custodian, add, export, verify, recover = blocks
++    (tmp_path / "secrets").mkdir()
++    (tmp_path / "plain.yaml").write_text(yaml.safe_dump(_strict_values()), encoding="utf-8")     # synthetic, throwaway
++    script = "\n".join(["set -eu", "trap 'chmod -R a+rwX /work' EXIT", "mkdir /keys", textwrap.dedent("""
++        export SOPS_AGE_KEY_FILE=/keys/staging.agekey
++        age-keygen -o "$SOPS_AGE_KEY_FILE" 2>/dev/null && chmod 0400 "$SOPS_AGE_KEY_FILE"
++        printf 'creation_rules:\\n  - path_regex: staging\\\\.sops\\\\.yaml$\\n    age: %s\\n' "$(age-keygen -y "$SOPS_AGE_KEY_FILE")" > /work/secrets/.sops.yaml
++        sops --config /work/secrets/.sops.yaml encrypt --filename-override /work/secrets/staging.sops.yaml /work/plain.yaml > /work/secrets/staging.sops.yaml
++        rm /work/plain.yaml
++        CHECK="python -m deploy.render_secrets --check --env staging --sops-file /work/secrets/staging.sops.yaml"
++        printf '# none yet\\n' > /work/secrets/escrow-recipients.txt
++        if $CHECK; then exit 9; fi
++        """), custodian, "mv /keys/escrow.agekey /keys/first.agekey; mv /keys/escrow.pem /keys/first.pem; mv /keys/escrow.pub.pem /keys/first.pub.pem",
++        custodian, "cp /keys/escrow.pub.pem /keys/second.pub.pem", "age-keygen -y /keys/first.agekey >> /work/secrets/escrow-recipients.txt",
++        "age-keygen -y /keys/escrow.agekey >> /work/secrets/escrow-recipients.txt", add, "$CHECK", export,
++        "python -m deploy.render_secrets --env staging --sops-file /work/secrets/staging.sops.yaml --out /run/secrets/staging",
++        "cp /run/secrets/staging/key-ids.json /keys/key-ids.json", verify,
++        "rm -rf /run/secrets/staging; rm -f /keys/staging.agekey",      # the operator's key is lost: one custodian is enough
++        "SOPS_AGE_KEY_FILE=/keys/first.agekey python -m deploy.render_secrets --env staging --sops-file /work/secrets/staging.sops.yaml --out /run/secrets/staging",
++        "cmp /run/secrets/staging/key-ids.json /keys/key-ids.json",
++        "rm /work/secrets/staging.sops.yaml", recover,                  # the file is lost as well
++        "SOPS_AGE_KEY_FILE=/keys/first.agekey sops decrypt --output-type json /work/secrets/staging.sops.yaml > /work/recovered.json",
++        "ls /run/secrets > /work/left.txt"])
++    res = sops_tools(script, work=tmp_path)
++    assert res.returncode == 0, res.stderr[-3000:]
++    values = _strict_values()
++    assert json.loads((tmp_path / "recovered.json").read_text(encoding="utf-8")) == {n: values[n] for n in KEY_MATERIAL}
++    shown = res.stdout + res.stderr
++    assert not [n for n, v in values.items() if v in shown] and "SECRET-KEY" not in shown and "PRIVATE KEY" not in shown
++    assert (tmp_path / "left.txt").read_text(encoding="utf-8").split() == ["staging"]            # no plaintext file is left
++
++
++# --- the drill ----------------------------------------------------------------------------------------------------
++
++
++@pytest.mark.integration
++@pytest.mark.e2e
++def test_restore_refuses_mismatched_key_material(generated_project, tmp_path):
++    target = tmp_path / "t"
++    target.mkdir()
++    p = generated_project.with_fragments([BACKUP], env={"BACKUP_TARGET_DIR": str(target)})
++    p.up(["postgres", "pg-backup"])
++    p.execute("CREATE TABLE backup_drill(id int primary key); INSERT INTO backup_drill VALUES (1)")
++    backup_id = p.call("pg-backup", "solace-backup", "base-now").strip()
++    manifest = json.loads((target / "base" / backup_id / "manifest.json").read_text(encoding="utf-8"))
++    assert manifest["key_ids"] == json.loads(p.secret(KEY_IDS_FILE)) and manifest["encryption_key_id"] == "k1"
++    p.destroy_volume("postgres", "postgres_data")
++    fresh = p.with_regenerated_secrets(keep=["BACKUP_ENCRYPTION_KEY", "POSTGRES_SUPERUSER_PASSWORD"])
++    res = fresh.run("pg-restore", profiles=["restore"], check=False)
++    assert res.returncode == 3 and "key material does not match backup manifest" in res.stderr, res.stderr
++    assert "ENCRYPTION_MASTER_KEY" in res.stdout + res.stderr and "BACKUP_ENCRYPTION_KEY" not in res.stderr
++    assert p.secret("ENCRYPTION_MASTER_KEY") not in res.stdout + res.stderr
++    # the same keys after a rotation of the master key, as the runbook does it: the backup of before still opens
++    kept = [n for n in KEY_MATERIAL if n not in ("ENCRYPTION_MASTER_KEY", *RETIRED)]
++    rotated = p.with_regenerated_secrets(keep=[*kept, "POSTGRES_SUPERUSER_PASSWORD"], env={"ENCRYPTION_KEY_ID": "k2"}, values={
++        "ENCRYPTION_RETIRED_KEYS_JSON": json.dumps({"k1": p.secret("ENCRYPTION_MASTER_KEY")})})
++    assert rotated.run("pg-restore", profiles=["restore"]).returncode == 0
++    p.up(["postgres"])
++    assert p.psql("SELECT id FROM backup_drill") == [(1,)]
++    p.destroy_volume("postgres", "postgres_data")
++    assert p.run("pg-restore", profiles=["restore"]).returncode == 0
 diff --git a/tests/deploy/test_mvp_352_deploy_runbook.py b/tests/deploy/test_mvp_352_deploy_runbook.py
-index 57a2fb4..b87ebf7 100644
+index 57a2fb4..ad450ca 100644
 --- a/tests/deploy/test_mvp_352_deploy_runbook.py
 +++ b/tests/deploy/test_mvp_352_deploy_runbook.py
 @@ -16,6 +16,7 @@ import structlog
@@ -22437,7 +24218,30 @@ index 57a2fb4..b87ebf7 100644
  def test_no_documented_command_can_make_docker_create_a_missing_file_as_a_directory(text):
      # `-v` creates a missing source as a root-owned directory; `--mount type=bind` refuses it
      for source in re.findall(r"(?:^|\s)(?:-v|--volume)[ =]\"?([^:\s\"]+):", text):
-@@ -352,17 +354,24 @@ def test_the_secrets_runbook_warns_about_every_key_that_cannot_change():
+@@ -253,10 +255,13 @@ def test_the_certificate_renewal_needs_no_key_and_leaves_no_trace_of_one(_sops_t
+ ENC = "ENC[AES256_GCM,data:{},iv:BBBB,tag:CCCC,type:str]"
+ 
+ 
++ESCROW = "age1" + "e" * 58     # a synthetic recipient, not a real key
++
++
+ def _sops_file(data="AAAA", **change):
+     rows = sources(load_registry(), "strict")
+     doc = {s: ENC.format(data) for s in file_secret_sources(load_registry(), "strict") if any(r.required_in_strict for r in rows[s])}
+-    return yaml.safe_dump(doc | change | {"sops": {"age": [{"recipient": "age1" + "q" * 58, "enc": "synthetic"}]}})
++    return yaml.safe_dump(doc | change | {"sops": {"age": [{"recipient": r, "enc": "synthetic"} for r in ("age1" + "q" * 58, ESCROW)]}})
+ 
+ 
+ LINUX = {"core.autocrlf": "false"}
+@@ -281,6 +286,7 @@ WINDOWS = {"core.autocrlf": "true"}         # the default of Git for Windows, an
+ def test_only_a_tree_with_the_checked_secrets_is_uploaded(tmp_path, in_tree, on_disk, ships, config, disk_newline):
+     repo, file = tmp_path / "repo", tmp_path / "repo/deploy/secrets/staging.sops.yaml"
+     file.parent.mkdir(parents=True)
++    file.with_name("escrow-recipients.txt").write_text(ESCROW + "\n", encoding="utf-8")
+     (repo / "README").write_text("synthetic\ntext\n", encoding="utf-8", newline=disk_newline)
+     (tmp_path / "attributes").write_text("* text=auto\n", encoding="utf-8")
+     env = {k: v for k, v in _scrubbed_env().items() if not k.startswith("GIT_")} | {"PYTHONPATH": str(REPO), "PROFILE": "none"}
+@@ -352,17 +358,24 @@ def test_the_secrets_runbook_warns_about_every_key_that_cannot_change():
  def test_the_rotation_table_covers_every_secret_of_the_file(registry):
      # a re-key after a compromise replaces every value "with the table above"
      section = SECRETS_RUNBOOK.split("\n### Rotate a secret\n", 1)[1].split("\n### ", 1)[0]
@@ -22465,7 +24269,7 @@ index 57a2fb4..b87ebf7 100644
  def test_no_documented_command_prints_a_secret(name):
      blocks = "\n".join(re.findall(r"^ *```bash\n(.*?)^ *```$", (REPO / name).read_text(encoding="utf-8"), re.M | re.S))
      assert not re.search(r"print\(['\"][A-Z_]+=", blocks)
-@@ -373,7 +382,8 @@ def test_no_documented_command_prints_a_secret(name):
+@@ -373,7 +386,8 @@ def test_no_documented_command_prints_a_secret(name):
          assert not re.search(r"\bcat /run/(?:secrets|solace-age)", line) or "PASSWORD=" in line, line
  
  
@@ -22475,7 +24279,7 @@ index 57a2fb4..b87ebf7 100644
  @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
  def test_every_documented_bash_block_parses(name):
      text = (REPO / name).read_text(encoding="utf-8")
-@@ -407,7 +417,7 @@ def test_the_settings_file_of_the_runbook_renders_the_strict_stack(render, regis
+@@ -407,7 +421,7 @@ def test_the_settings_file_of_the_runbook_renders_the_strict_stack(render, regis
      base = set(render("strict").env) - secret
      config = render("strict", environment="staging", overrides={k: v for k, v in settings.items() if k != "SOLACE_SECRETS_DIR"},
                      drop=tuple(sorted(base - set(settings) - {"SOLACE_SECRETS_DIR"})),
@@ -22484,7 +24288,7 @@ index 57a2fb4..b87ebf7 100644
      assert config["services"]["safety-service"]["environment"]["ENVIRONMENT"] == "staging"
      assert set(secret_values_for_render(registry, "strict")) <= set(config["configs"])
  
-@@ -426,7 +436,8 @@ def test_the_scan_refuses_the_settings_block_until_the_operator_has_chosen(tmp_p
+@@ -426,7 +440,8 @@ def test_the_scan_refuses_the_settings_block_until_the_operator_has_chosen(tmp_p
  
  @pytest.mark.parametrize("name", [
      "infrastructure/aws-staging/DEPLOY.md", "docs/STAGING-BRINGUP.md", "docs/KNOWN-LIMITATIONS.md", "docs/runbooks/alerting.md",
@@ -22494,7 +24298,7 @@ index 57a2fb4..b87ebf7 100644
  def test_no_deploy_text_names_the_retired_env_file(name):
      text = (REPO / name).read_text(encoding="utf-8")
      assert not re.search(r"\.?env\.prod", text)
-@@ -434,12 +445,59 @@ def test_no_deploy_text_names_the_retired_env_file(name):
+@@ -434,12 +449,59 @@ def test_no_deploy_text_names_the_retired_env_file(name):
          assert SETTINGS_FILE.search(text)
  
  
@@ -22557,7 +24361,7 @@ index 57a2fb4..b87ebf7 100644
  # --- the limitations ----------------------------------------------------------------------------------------------
  
  
-@@ -505,3 +563,11 @@ def test_no_log_line_of_a_429_ties_a_locale_to_a_request(capsys, monkeypatch):
+@@ -505,3 +567,11 @@ def test_no_log_line_of_a_429_ties_a_locale_to_a_request(capsys, monkeypatch):
  def test_registry_example_points_at_the_tmpfs():
      row = next(v for v in load_registry() if v.name == "SOLACE_SECRETS_DIR")
      assert row.example == "/run/secrets/staging" and "/run/solace/secrets" not in row.notes
@@ -24347,10 +26151,44 @@ index 262f4f2..bd04309 100644
      assert await _themes_seen(patient) == []  # MVP-141: as the caller, RLS hides an assigned patient's rows
      with pytest.raises(HTTPException) as exc:
 diff --git a/tests/scripts/test_mvp_039_gen_e2e_env.py b/tests/scripts/test_mvp_039_gen_e2e_env.py
-index 552dc05..5f05555 100644
+index 552dc05..e15acc1 100644
 --- a/tests/scripts/test_mvp_039_gen_e2e_env.py
 +++ b/tests/scripts/test_mvp_039_gen_e2e_env.py
-@@ -281,3 +281,71 @@ def test_mvp_039_a_strict_rotation_replaces_the_secret_files(tmp_path):
+@@ -2,11 +2,14 @@
+ from __future__ import annotations
+ 
+ import base64
++import json
+ import re
+ import subprocess
+ import sys
+ from pathlib import Path
+ 
++from deploy.key_ids import fingerprint
++
+ REPO = Path(__file__).resolve().parents[2]
+ 
+ REGISTRY = """
+@@ -107,7 +110,7 @@ def test_mvp_039_profiles_set_the_smtp_tls_mode(tmp_path):
+     assert Path(env["SOLACE_SECRETS_DIR"].strip('"')) == secrets_dir
+     # the Postgres TLS files (IF-22 names, SAN postgres) and the mailpit CA, certificate and key (SAN mailpit)
+     assert {p.name for p in secrets_dir.iterdir()} - {"AUTH_SECRET_KEY", "ENCRYPTION_MASTER_KEY", "FERNET_FIELD_KEY",
+-                                                      "BASIC_AUTH_HASH"} == {
++                                                      "BASIC_AUTH_HASH", "key-ids.json"} == {
+         "postgres-ca.crt", "server.crt", "server.key", "e2e-ca.crt", "mailpit.crt", "mailpit.key"}
+     assert "for postgres" in (secrets_dir / "server.crt").read_text() and "for mailpit" in (secrets_dir / "mailpit.crt").read_text()
+     assert "for mailpit" in (secrets_dir / "e2e-ca.crt").read_text()
+@@ -250,6 +253,9 @@ def test_mvp_039_strict_writes_secret_files_and_name_file_vars(tmp_path):
+     assert r.returncode == 0, r.stderr
+     env, secrets_dir = {k: v.strip('"') for k, v in _env(tmp_path).items()}, tmp_path / "run" / "secrets"
+     files = {p.name: p.read_text(encoding="utf-8") for p in secrets_dir.iterdir() if p.name not in CERT_FILES}
++    ids = json.loads(files.pop("key-ids.json"))        # for the backup containers (WS-03.10)
++    assert ids["ENCRYPTION_MASTER_KEY"] == fingerprint("ENCRYPTION_MASTER_KEY", files["ENCRYPTION_MASTER_KEY"])
++    assert set(ids) == {"ENCRYPTION_MASTER_KEY", "ENCRYPTION_RETIRED_KEYS_JSON", "FERNET_FIELD_KEY", "retired"}
+     assert set(files) == STRICT_FILES                                        # none for a dev-only secret
+     assert not STRICT_FILES & env.keys()
+     assert {n: env.get(f"{n}_FILE") for n in STRICT_FILES} == {n: f"/run/secrets/{n}" for n in STRICT_FILES}
+@@ -281,3 +287,71 @@ def test_mvp_039_a_strict_rotation_replaces_the_secret_files(tmp_path):
      first = path.read_text(encoding="utf-8")
      assert _gen(tmp_path, "--certs-cmd", certs, "--rotate", **strict).returncode == 0
      assert path.read_text(encoding="utf-8") != first

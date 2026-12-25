@@ -25632,16 +25632,17 @@ index 552dc05..5f05555 100644
 +    assert not (tmp_path / "run").exists()
 diff --git a/tests/security/test_mvp_314_service_routes_guarded.py b/tests/security/test_mvp_314_service_routes_guarded.py
 new file mode 100644
-index 0000000..64b66f5
+index 0000000..4584db2
 --- /dev/null
 +++ b/tests/security/test_mvp_314_service_routes_guarded.py
-@@ -0,0 +1,157 @@
+@@ -0,0 +1,302 @@
 +"""MVP-314 acceptance: every route that accepts a service token enforces a receiver-side permission.
 +
 +Also (Ruling WS-07.11 2): a route that asks for a staff role also asks staff for a second factor, and
 +(Ruling WS-07.4) no service of the nine reads permissions from a token with ``AuthenticatedService.from_payload``.
-+The role checks made inside a handler (``has_role_with_mfa``, ``can_access_subject``) carry no marker and
-+are outside this file.
++A route with no authentication dependency (none at all, a check only inside the handler, a plain Starlette
++route) must be in ``RUNTIME_ROUTES`` or ``PUBLIC_ROUTES``. The role checks made inside a handler
++(``has_role_with_mfa``, ``can_access_subject``) carry no marker and are outside this file.
 +
 +Each app is imported in a fresh interpreter: this file, run as a script, is that probe.
 +"""
@@ -25654,26 +25655,87 @@ index 0000000..64b66f5
 +import subprocess
 +import sys
 +import tempfile
-+from functools import lru_cache
-+from pathlib import Path
++from functools import cache
 +
 +import pytest
 +from fastapi import Depends, FastAPI
 +from fastapi.routing import APIRoute, APIWebSocketRoute
-+from starlette.routing import Mount
++from starlette.responses import PlainTextResponse
++from starlette.routing import Host, Mount, WebSocketRoute
 +
 +from solace_security.middleware import (
 +    find_unguarded_service_routes,
 +    get_current_service,
 +    get_current_user,
++    get_current_user_optional,
 +    require_mfa_for_roles,
 +    require_roles,
++    require_service_permission,
 +)
++from solace_security.service_auth import SERVICE_PERMISSIONS
 +from tests.bootstrap.test_service_conformance import REPO, SERVICES, _probe_env
 +
 +STAFF_ROLES = frozenset({"clinician", "admin", "superadmin"})
 +# The apps that have staff routes today: the MFA check must see them, or it checks nothing.
 +STAFF_APPS = {"analytics-service", "notification-service", "user-service"}
++# What the runtime serves without a token: probes, metrics and the API docs, which strict switches off.
++RUNTIME_ROUTES = ["GET /live", "GET /ready", "GET /health", "GET /metrics", "GET,HEAD /openapi.json",
++                  "GET,HEAD /docs", "GET,HEAD /docs/oauth2-redirect", "GET,HEAD /redoc"]
++# Every other route that no dependency authenticates. Written out, so that a new one is added on purpose:
++# an entry needs a reason why a caller without a token may reach the handler.
++PUBLIC_ROUTES = {
++    "analytics-service": [],
++    "diagnosis-service": ["GET /"],  # service name and version
++    "memory-service": [],
++    "notification-service": [
++        "GET /api/v1/notifications/health",
++        # The one-time token in the link of the crisis page is the credential.
++        "GET /api/v1/notifications/crisis-alerts/ack/{token}",
++        "POST /api/v1/notifications/crisis-alerts/ack/{token}",
++    ],
++    "orchestrator-service": [
++        "GET /api/v1/orchestrator/agents",  # static list
++        "WEBSOCKET /api/v1/orchestrator/ws/{session_id}",  # the handler checks the token (subprotocol or query)
++    ],
++    "personality-service": ["GET /api/v1/personality/traits", "GET /api/v1/personality/styles"],  # static lists
++    "safety-service": [],
++    "therapy-service": ["GET /", "GET /api/v1/therapy/techniques"],  # name and version, static list
++    "user-service": [
++        "GET /.well-known/jwks.json",  # public keys
++        # Before a login there is no access token: a password, a one-time token or a code is the credential.
++        "POST /api/v1/auth/register",
++        "POST /api/v1/auth/login",
++        "POST /api/v1/auth/refresh",
++        "POST /api/v1/auth/revoke-token",  # the token to revoke is the credential
++        "POST /api/v1/auth/verify-email",
++        "POST /api/v1/auth/resend-verification",
++        "POST /api/v1/auth/mfa/verify",
++        "POST /api/v1/auth/password/forgot",
++        "POST /api/v1/auth/password/reset",
++        "GET /api/v1/auth/oauth/google/start",
++        "GET /api/v1/auth/oauth/google/callback",
++        "POST /api/v1/auth/oauth/google/exchange",
++        "POST /api/v1/auth/oauth/google/link",
++        "POST /api/v1/users/account-setup",
++    ],
++}
++# The authentication dependencies that a service has of its own, next to the two shared ones.
++OWN_AUTH = {"user-service": ("src.api_deps:get_current_user", "src.mfa:_enrolling")}
++# Who holds each permission that a route of the nine apps asks for. Written out for the same reason. therapy-service
++# calls neither personality nor diagnosis, and diagnosis and personality do not call memory: the owner of the matrix
++# decides on those four grants (hand-off of WS-07.9). Take the name out here when a grant goes.
++HOLDERS = {
++    "service:escalate": {"safety-service"},
++    "service:read:diagnosis": {"orchestrator-service", "therapy-service"},
++    "service:read:memory": {"diagnosis-service", "orchestrator-service", "personality-service", "therapy-service"},
++    "service:read:oncall": {"notification-service"},
++    "service:read:personality": {"orchestrator-service", "therapy-service"},
++    "service:read:safety": {"orchestrator-service"},
++    "service:read:therapy": {"orchestrator-service"},
++    "service:write:analytics": set(),  # events reach analytics over Kafka
++    "service:write:notification": {"user-service"},
++    "service:write:personality": {"orchestrator-service"},
++}
 +_MARK = "REPORT="
 +
 +
@@ -25684,34 +25746,50 @@ index 0000000..64b66f5
 +
 +
 +def _routes(routes, prefix=""):
-+    """``("<METHODS> <path>", dependency calls)`` of every HTTP and WebSocket route, mounted ones included."""
++    """``("<METHODS> <path>", dependency calls)`` of every route, those of mounted applications included.
++
++    A route of another kind (a plain Starlette route, a mounted application without routes) has no calls.
++    """
 +    for route in routes:
-+        if isinstance(route, Mount):
-+            yield from _routes(route.routes, prefix + route.path)
++        path = prefix + getattr(route, "path", getattr(route, "host", ""))
++        if isinstance(route, Mount | Host) and route.routes:
++            yield from _routes(route.routes, path)
 +        elif isinstance(route, APIRoute | APIWebSocketRoute):
 +            methods = ",".join(sorted(getattr(route, "methods", None) or ())) or "WEBSOCKET"
-+            yield f"{methods} {prefix}{route.path}", list(_calls(route.dependant))
++            yield f"{methods} {path}", list(_calls(route.dependant))
++        else:
++            methods = ",".join(sorted(getattr(route, "methods", None) or ())) or type(route).__name__.upper()
++            yield f"{methods} {path}", []
 +
 +
 +def _marked(calls, marker: str) -> set[str]:
 +    return {str(getattr(role, "value", role)) for call in calls for role in getattr(call, marker, ())}
 +
 +
-+def inspect_app(app: FastAPI) -> dict:
++def inspect_app(app: FastAPI, own_auth=()) -> dict:
++    """What the tests below check. Every list is made route by route from the same walk, never from a dict by label."""
 +    routes = list(_routes(app.routes))
-+    staff = {label: _marked(calls, "__solace_roles__") & STAFF_ROLES for label, calls in routes}
++    authentication = [get_current_user, get_current_service, *own_auth]
++    staff = [(label, _marked(calls, "__solace_roles__") & STAFF_ROLES, calls) for label, calls in routes]
 +    return {
-+        "unguarded": find_unguarded_service_routes(app),
++        "unguarded": sorted(label for label, calls in routes if get_current_service in calls
++                            and not _marked(calls, "__solace_service_permissions__")),
++        # The helper that the services' own tests use. It does not walk Host routes.
++        "helper": find_unguarded_service_routes(app),
 +        # Without the shared dependencies (a stub, a scan that sees no route) the two lists are empty for nothing.
 +        "authenticated": sum(any(call in (get_current_user, get_current_service) for call in calls)
 +                             for _label, calls in routes),
-+        "staff": sorted(label for label, roles in staff.items() if roles),
-+        "no_mfa": sorted(label for label, calls in routes
-+                         if not staff[label] <= _marked(calls, "__solace_mfa_roles__")),
++        "staff": sorted(label for label, roles, _ in staff if roles),
++        "no_mfa": sorted(label for label, roles, calls in staff
++                         if not roles <= _marked(calls, "__solace_mfa_roles__")),
++        # A list and not a set: a second open route under a known label counts too.
++        "open": sorted(label for label, calls in routes if not any(call in authentication for call in calls)),
++        "permissions": sorted(set().union(*(_marked(calls, "__solace_service_permissions__")
++                                            for _label, calls in routes))),
 +    }
 +
 +
-+@lru_cache(maxsize=None)
++@cache
 +def _report(service: str) -> dict:
 +    svc = SERVICES[service]
 +    env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "TEMP", "TMP", "USERPROFILE", "HOME") if k in os.environ}
@@ -25719,7 +25797,7 @@ index 0000000..64b66f5
 +               TELEMETRY_ENABLED="false")
 +    # The working directory has no .env file, so that no settings class reads one.
 +    with tempfile.TemporaryDirectory() as empty:
-+        out = subprocess.run([sys.executable, __file__, svc.module], cwd=empty, env=env,
++        out = subprocess.run([sys.executable, __file__, svc.module, *OWN_AUTH.get(service, ())], cwd=empty, env=env,
 +                             capture_output=True, text=True, timeout=240)
 +    assert out.returncode == 0, out.stderr[-3000:]
 +    return json.loads([line for line in out.stdout.splitlines() if line.startswith(_MARK)][-1][len(_MARK):])
@@ -25729,7 +25807,65 @@ index 0000000..64b66f5
 +def test_every_service_token_route_enforces_a_permission(service):
 +    report = _report(service)
 +    assert report["authenticated"], f"{service}: the scan sees no route with authentication"
-+    assert report["unguarded"] == [], f"{service} has service-token routes without a permission"
++    assert report["unguarded"] == report["helper"] == [], f"{service} has service-token routes without a permission"
++
++
++@pytest.mark.parametrize("service", sorted(SERVICES))
++def test_a_route_without_authentication_is_a_known_public_one(service):
++    assert _report(service)["open"] == sorted(RUNTIME_ROUTES + PUBLIC_ROUTES[service]), (
++        f"{service}: a route lost its authentication dependency, or the list of public routes is out of date")
++
++
++def test_each_permission_that_a_route_asks_for_has_only_its_known_holders():
++    asked = set().union(*(_report(service)["permissions"] for service in SERVICES))
++    granted = {permission: {identity.value for identity, grants in SERVICE_PERMISSIONS.items()
++                            if permission in {grant.value for grant in grants}} for permission in asked}
++    assert granted == HOLDERS
++
++
++def test_the_scan_reports_every_route_without_an_authentication_dependency():
++    app = FastAPI(openapi_url=None)
++
++    async def handler():
++        return None
++
++    async def own_auth():
++        return None
++
++    async def in_the_handler(request):
++        await get_current_service(request, None)
++
++    async def asgi(scope, receive, send):
++        await PlainTextResponse("")(scope, receive, send)
++
++    app.add_api_route("/none", handler, methods=["POST"])
++    app.add_api_route("/optional", handler, dependencies=[Depends(get_current_user_optional)])
++    app.add_api_route("/own", handler, dependencies=[Depends(own_auth)])
++    app.add_api_route("/user", handler, dependencies=[Depends(get_current_user)])
++    app.add_api_route("/role", handler, dependencies=[Depends(require_roles("admin"))])
++    app.add_api_route("/service", handler, dependencies=[Depends(require_service_permission("service:x"))])
++    app.add_api_route("/twice", handler)
++    app.add_api_route("/twice", handler)
++    app.add_api_websocket_route("/socket", handler)
++    app.add_route("/plain", in_the_handler, methods=["POST"])
++    app.router.routes.append(WebSocketRoute("/plain-socket", in_the_handler))
++    app.mount("/asgi", asgi)
++    sub = FastAPI(openapi_url=None)
++    sub.add_api_route("/none", handler)
++    app.mount("/sub", sub)
++    app.host("internal.test", sub)
++    # Two handlers on one path: the router serves the first, whichever of them has the guard.
++    guarded, bare = Depends(require_service_permission("service:x")), Depends(get_current_service)
++    for path, dependency in (("/first", bare), ("/first", guarded), ("/last", guarded), ("/last", bare)):
++        app.add_api_route(path, handler, dependencies=[dependency])
++    sub.add_api_route("/token", handler, dependencies=[bare])
++
++    expected = ["GET /optional", "GET /sub/none", "GET /twice", "GET /twice", "GET internal.test/none",
++                "MOUNT /asgi", "POST /none", "POST /plain", "WEBSOCKET /socket", "WEBSOCKETROUTE /plain-socket"]
++    assert inspect_app(app, [own_auth])["open"] == expected
++    assert inspect_app(app)["open"] == sorted([*expected, "GET /own"])
++    assert inspect_app(app)["permissions"] == ["service:x"]
++    assert inspect_app(app)["unguarded"] == ["GET /first", "GET /last", "GET /sub/token", "GET internal.test/token"]
 +
 +
 +@pytest.mark.parametrize("service", sorted(SERVICES))
@@ -25758,8 +25894,15 @@ index 0000000..64b66f5
 +    sub = FastAPI()
 +    sub.add_api_route("/bare", bare, dependencies=[Depends(require_roles("clinician"))])
 +    app.mount("/sub", sub)
++    app.host("internal.test", sub)
++    # Two handlers on one path: each one is checked, and neither hides the other.
++    staff, user = Depends(require_roles("admin")), Depends(get_current_user)
++    for path, dependency in (("/first", staff), ("/first", user), ("/last", user), ("/last", staff)):
++        app.add_api_route(path, bare, dependencies=[dependency])
 +
-+    assert inspect_app(app)["no_mfa"] == ["GET /bare", "GET /half", "GET /sub/bare"]
++    no_mfa = ["GET /bare", "GET /first", "GET /half", "GET /last", "GET /sub/bare", "GET internal.test/bare"]
++    assert inspect_app(app)["no_mfa"] == no_mfa
++    assert inspect_app(app)["staff"] == sorted([*no_mfa, "GET /covered"])
 +
 +
 +def _from_payload_uses(source: str) -> list[int]:
@@ -25792,7 +25935,9 @@ index 0000000..64b66f5
 +
 +if __name__ == "__main__":
 +    sys.path.pop(0)  # this directory: the app is found on PYTHONPATH alone
-+    print(_MARK + json.dumps(inspect_app(importlib.import_module(sys.argv[1]).app)))
++    checked = importlib.import_module(sys.argv[1]).app
++    own = [getattr(importlib.import_module(name.partition(":")[0]), name.partition(":")[2]) for name in sys.argv[2:]]
++    print(_MARK + json.dumps(inspect_app(checked, own)))
 diff --git a/tests/solace_security/test_mvp_055_codec_adoption.py b/tests/solace_security/test_mvp_055_codec_adoption.py
 index 099e330..42ec3b9 100644
 --- a/tests/solace_security/test_mvp_055_codec_adoption.py

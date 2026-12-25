@@ -10744,7 +10744,7 @@ index 0000000..319648d
 +    async def save(self, state: RiskState) -> None:
 +        """Store ``state``, merged as ``RiskState.merged_with`` does it."""
 diff --git a/services/safety_service/src/domain/service.py b/services/safety_service/src/domain/service.py
-index 2a933cf..4eef0e2 100644
+index 2a933cf..e4b0440 100644
 --- a/services/safety_service/src/domain/service.py
 +++ b/services/safety_service/src/domain/service.py
 @@ -7,12 +7,14 @@ from __future__ import annotations
@@ -10881,7 +10881,7 @@ index 2a933cf..4eef0e2 100644
 +        self._recent_turns: dict[UUID, deque[tuple[UUID, bytes, bool]]] = {}
 +        self._digest_key = secrets.token_bytes(32)
 +        self._risk_saves: dict[UUID, asyncio.Task[None]] = {}  # the running save of each user
-+        self._unsaved_risks: dict[UUID, _UserRisk] = {}  # those whose save failed, for the next attempt
++        self._unsaved_risks: dict[UUID, _UserRisk] = {}  # those whose save failed, until the retry finds them stored
 +        self._risk_load_slots = asyncio.Semaphore(_RISK_LOADS_AT_ONCE)
 +        self._risk_save_slots = asyncio.Semaphore(_RISK_SAVES_AT_ONCE)
 +        self._risk_load_timeout_seconds = _RISK_LOAD_TIMEOUT_SECONDS
@@ -10970,7 +10970,7 @@ index 2a933cf..4eef0e2 100644
  
      async def _attempt_next(self) -> bool:
          """Wait for a slot, and then try the decision that is the first of the queue by now."""
-@@ -720,26 +817,130 @@ class SafetyService(ServiceBase):
+@@ -720,26 +817,129 @@ class SafetyService(ServiceBase):
              del self._pending_records[key]
          return recorded
  
@@ -11057,7 +11057,6 @@ index 2a933cf..4eef0e2 100644
 +                            operation, state = "save", risk.state
 +                        await repository.save(state)
 +                    risk.saved, risk.failures = state, 0
-+                    self._unsaved_risks.pop(state.user_id, None)
 +                except Exception as e:
 +                    self._risk_state_unavailable(operation, state.user_id, e)
 +                    self._risk_save_failed(risk, e)
@@ -11104,7 +11103,7 @@ index 2a933cf..4eef0e2 100644
          A crisis record of the user that is not stored yet is tried once more now, whatever its backoff says, and is
          never dropped. Returns the number of dropped entries. Safe to repeat.
  
-@@ -749,12 +950,19 @@ class SafetyService(ServiceBase):
+@@ -749,12 +949,19 @@ class SafetyService(ServiceBase):
          """
          uid = UUID(str(user_id))
          # First, because the records wait for the database, and the erasure cuts off a store that hangs.
@@ -11126,7 +11125,7 @@ index 2a933cf..4eef0e2 100644
          for entry in self._open_records_of(uid):
              if not entry.attempting:
                  entry.attempting = True
-@@ -785,6 +993,9 @@ class SafetyService(ServiceBase):
+@@ -785,6 +992,9 @@ class SafetyService(ServiceBase):
                  await self._wait_until(round_ends, fresh)
                  if self._pending_records:
                      await asyncio.sleep(max(0.0, round_ends - monotonic()))
@@ -11136,7 +11135,7 @@ index 2a933cf..4eef0e2 100644
              # Also the publishes in the background, and the clean-up of attempts that were given up: the event plane and
              # the pool stop after this service.
              await self._wait_until(deadline, self._background)
-@@ -993,7 +1204,7 @@ class SafetyService(ServiceBase):
+@@ -993,7 +1203,7 @@ class SafetyService(ServiceBase):
              "initialized": self._initialized,
              "statistics": self._stats,
              "escalation_statistics": escalation_stats,
@@ -11145,7 +11144,7 @@ index 2a933cf..4eef0e2 100644
              "cached_assessments": len(self._assessment_cache),
              "settings": {
                  "pre_check_enabled": self._settings.enable_pre_check,
-@@ -1007,27 +1218,16 @@ class SafetyService(ServiceBase):
+@@ -1007,27 +1217,16 @@ class SafetyService(ServiceBase):
          """Get service statistics counters."""
          return self._stats
  
@@ -11267,10 +11266,10 @@ index 3546ec7..36ec9b9 100644
      erasure.register(STORE_SAFETY_EVENTS, clinical_tables.delete_events)
 diff --git a/services/safety_service/src/infrastructure/risk_state_repository.py b/services/safety_service/src/infrastructure/risk_state_repository.py
 new file mode 100644
-index 0000000..732a1ba
+index 0000000..59e2e82
 --- /dev/null
 +++ b/services/safety_service/src/infrastructure/risk_state_repository.py
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,100 @@
 +"""The risk state of a user in ``safety_user_risk_state`` (slot 014, WS-12.15, MVP-175).
 +
 +Levels, one time and a count, so nothing is encrypted. The module is apart from ``repository``, whose classes write PHI in
@@ -11279,7 +11278,6 @@ index 0000000..732a1ba
 +from __future__ import annotations
 +
 +import asyncio
-+import contextlib
 +from collections.abc import Awaitable, Callable
 +from contextlib import AbstractAsyncContextManager
 +from typing import Any
@@ -11322,13 +11320,10 @@ index 0000000..732a1ba
 +    When the caller is cancelled, this ends after the clean-up: the statement is over and the connection is back in the
 +    pool, or it was silent and is closed. The statement can have been committed all the same.
 +    """
-+    held: Any = None
-+
 +    async def run() -> Any:
-+        nonlocal held
 +        with acting_as_user(user_id):
-+            async with acquire() as held:
-+                return await statement(held)
++            async with acquire() as conn:
++                return await statement(conn)
 +
 +    def retrieve_error(done: asyncio.Task[Any]) -> None:
 +        if not done.cancelled():  # else asyncio logs the text of the error, which can quote the row
@@ -11340,24 +11335,14 @@ index 0000000..732a1ba
 +        await asyncio.wait({task})
 +    finally:
 +        if not task.done():
-+            await _give_up(task, lambda: held)
-+    return task.result()
-+
-+
-+async def _give_up(task: asyncio.Task[Any], connection: Callable[[], Any]) -> None:
-+    """Cancel ``task`` and wait for its clean-up. After the limit its connection is closed, which ends the clean-up."""
-+    task.cancel()
-+    try:
-+        await asyncio.wait({task}, timeout=_CLEAN_UP_TIMEOUT_SECONDS)
-+    finally:
-+        if not task.done():
-+            if (conn := connection()) is not None:
-+                with contextlib.suppress(Exception):  # it is back in the pool already
-+                    conn.terminate()
-+            # A connection that hung before it was handed over is not known here. The pool manager closes it when the
-+            # reset of its user is cancelled.
 +            task.cancel()
-+            await asyncio.wait({task}, timeout=_CLEAN_UP_TIMEOUT_SECONDS)
++            try:
++                await asyncio.wait({task}, timeout=_CLEAN_UP_TIMEOUT_SECONDS)
++            finally:
++                if not task.done():  # the reset of the user hangs: when that is cancelled, the pool closes the connection
++                    task.cancel()
++                    await asyncio.wait({task}, timeout=_CLEAN_UP_TIMEOUT_SECONDS)
++    return task.result()
 +
 +
 +class PostgresRiskStateRepository:
@@ -11624,10 +11609,10 @@ index cbc1e40..636da60 100644
  def test_mvp_089_the_caches_are_purged_by_the_service(adopted_dev_app, monkeypatch):  # noqa: F811 - the fixture
 diff --git a/services/safety_service/tests/test_mvp_175_durable_risk_state.py b/services/safety_service/tests/test_mvp_175_durable_risk_state.py
 new file mode 100644
-index 0000000..eeff4e6
+index 0000000..aba38a7
 --- /dev/null
 +++ b/services/safety_service/tests/test_mvp_175_durable_risk_state.py
-@@ -0,0 +1,929 @@
+@@ -0,0 +1,989 @@
 +"""MVP-175 (WS-12.15): the crisis watch and the last levels of a user outlive a restart, and no message text is kept.
 +
 +The database is a fake here; tests/realinfra/safety-detection-lexicon/test_mvp_175_risk_state_restart.py has the real one.
@@ -11636,6 +11621,7 @@ index 0000000..eeff4e6
 +
 +import asyncio
 +import dataclasses
++import gc
 +import time
 +from collections import deque
 +from contextlib import asynccontextmanager
@@ -12045,6 +12031,10 @@ index 0000000..eeff4e6
 +        await asyncio.sleep(0.01)
 +        service.start_due_records()
 +    assert 2 <= repo.saves <= 4  # due 0.2 s, 0.6 s, 1.4 s and 3 s after the first
++    for error in (None, repo.save_error):
++        repo.save_error = error
++        await _check(service)
++    assert service._unsaved_risks[U].failures == 1  # a save that worked starts the count again
 +
 +
 +async def test_mvp_175_a_row_that_the_database_refuses_is_not_tried_again_by_itself():
@@ -12389,6 +12379,23 @@ index 0000000..eeff4e6
 +    assert repo.rows == {} and _stores_with(service, U) == []
 +
 +
++async def test_mvp_175_a_save_that_fails_when_the_erasure_ends_it_is_not_planned_again():
++    class _LosesTheConnection(_GatedRepo):
++        async def save(self, state):
++            try:
++                await super().save(state)
++            except asyncio.CancelledError:
++                raise ConnectionError("synthetic detail") from None
++
++    repo = _LosesTheConnection()
++    service = _service(repo, L.LOW)
++    service._record_timeout_seconds = 0.01
++    await _check(service)
++    await asyncio.wait_for(repo.started.wait(), 5)
++    await asyncio.wait_for(service.purge_user_count(U), 10)
++    assert _stores_with(service, U) == []
++
++
 +async def test_mvp_175_the_erasure_forgets_a_save_that_waits_for_its_next_attempt():
 +    repo = _Repo()
 +    repo.save_error = ConnectionError("synthetic detail")
@@ -12493,15 +12500,10 @@ index 0000000..eeff4e6
 +        self.closed.set()
 +
 +
-+@pytest.mark.parametrize("silent_from", [1, 2, 3], ids=["the-user-is-set", "the-statement", "the-reset"])
-+@pytest.mark.parametrize("operation", ["load", "save", "delete"])
-+async def test_mvp_175_a_silent_connection_is_closed_soon(monkeypatch, operation, silent_from):
-+    """The pool has eight, and the crisis records use the same ones."""
-+    monkeypatch.setattr(repository_module, "_CLEAN_UP_TIMEOUT_SECONDS", 0.05, raising=False)
-+    conn, given_back = _SilentConnection(silent_from), []
-+
++def _pool_of(conn, given_back):
++    """``acquire`` as ConnectionPoolManager does it: a reset that fails or is cancelled closes the connection."""
 +    @asynccontextmanager
-+    async def acquire():  # as ConnectionPoolManager does it
++    async def acquire():
 +        try:
 +            try:
 +                await conn.statement()
@@ -12515,6 +12517,16 @@ index 0000000..eeff4e6
 +        finally:
 +            given_back.append(conn.closed.is_set())
 +
++    return acquire
++
++
++@pytest.mark.parametrize("silent_from", [1, 2, 3], ids=["the-user-is-set", "the-statement", "the-reset"])
++@pytest.mark.parametrize("operation", ["load", "save", "delete"])
++async def test_mvp_175_a_silent_connection_is_closed_soon(monkeypatch, operation, silent_from):
++    """The pool has eight, and the crisis records use the same ones."""
++    monkeypatch.setattr(repository_module, "_CLEAN_UP_TIMEOUT_SECONDS", 0.05, raising=False)
++    given_back = []
++    acquire = _pool_of(_SilentConnection(silent_from), given_back)
 +    repo, eraser = PostgresRiskStateRepository(acquire=acquire), SafetyClinicalTablesEraser(acquire=acquire)
 +    call = {"load": lambda: repo.load(U), "save": lambda: repo.save(RiskState(U)),
 +            "delete": lambda: eraser.delete_risk_state(U)}[operation]
@@ -12528,6 +12540,39 @@ index 0000000..eeff4e6
 +    assert attempt.done(), "the clean-up has no limit"
 +    assert isinstance(attempt.exception(), TimeoutError)
 +    assert given_back == [True] and time.monotonic() - began < 2
++
++
++async def test_mvp_175_a_second_cancellation_still_closes_the_connection():
++    given_back = []
++    load = asyncio.create_task(
++        PostgresRiskStateRepository(acquire=_pool_of(_SilentConnection(2), given_back)).load(U))
++    for _ in range(2):  # the second one comes during the clean-up, and its limit is the real one
++        await asyncio.sleep(0.02)
++        load.cancel()
++    await asyncio.wait({load}, timeout=0.5)
++    assert load.cancelled() and given_back == [True]
++
++
++async def test_mvp_175_an_error_of_the_clean_up_is_not_logged_with_its_text():
++    class _Fails:
++        async def fetchrow(self, sql, *args):
++            try:
++                await asyncio.sleep(60)
++            finally:
++                raise ConnectionError("synthetic detail")
++
++    @asynccontextmanager
++    async def acquire():
++        yield _Fails()
++
++    logged = []
++    asyncio.get_running_loop().set_exception_handler(lambda loop, context: logged.append(context))
++    with pytest.raises(TimeoutError):
++        async with asyncio.timeout(0.05):
++            await PostgresRiskStateRepository(acquire=acquire).load(U)
++    gc.collect()
++    await asyncio.sleep(0)
++    assert logged == []
 +
 +
 +async def test_mvp_175_a_connection_that_answers_the_cancellation_is_kept():

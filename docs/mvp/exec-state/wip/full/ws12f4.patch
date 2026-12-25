@@ -11849,16 +11849,17 @@ index 0000000..9cd6020
 +    assert all("pytest" in cmd for cmd in _run(monkeypatch, *argv))
 diff --git a/tests/clinical/test_lexicon_compiled_file.py b/tests/clinical/test_lexicon_compiled_file.py
 new file mode 100644
-index 0000000..cc46735
+index 0000000..5cb0522
 --- /dev/null
 +++ b/tests/clinical/test_lexicon_compiled_file.py
-@@ -0,0 +1,651 @@
+@@ -0,0 +1,687 @@
 +"""The compiled file of crisis lexicon v1 (WS-12.F4): a service start that does not compile 986 patterns.
 +
 +An image carries the compiled patterns in a file made from its own YAML, code and Python. These tests hold three things:
 +the file gives exactly the lexicon that a full load gives; anything but exactly the right file gives a full load and one
 +WARNING; and nothing is left to do at the first message. The unit tests use a small lexicon of made-up words.
 +"""
++import dataclasses
 +import datetime
 +import gc
 +import json
@@ -11932,7 +11933,7 @@ index 0000000..cc46735
 +    """All that a screen can see of a lexicon. ``==`` of two patterns compares their text, flags and code, and leaves
 +    the groups and their names out (``pattern_richcompare`` in CPython's ``Modules/_sre/sre.c``)."""
 +    return (dict(lexicon.metadata), lexicon.rules, [getattr(lexicon, name) for name in _LAZY],
-+            [(p.pattern, p.flags, p.groups, dict(p.groupindex)) for rule in lexicon.rules for p in rule.compiled])
++            [p and (p, p.pattern, p.flags, p.groups, dict(p.groupindex)) for rule in lexicon.rules for p in (*rule.compiled, *rule.cores)])
 +
 +
 +def _fresh(path):
@@ -12250,42 +12251,77 @@ index 0000000..cc46735
 +    assert sorted(path.name for path in small.parent.iterdir()) == ["small.compiled", "small.lint.sha256", "small.yaml"]
 +
 +
-+@pytest.mark.parametrize("difference", ["code", "groups", "names", "anchors", "words", "metadata", "no core", "groups of a core"])
++_CORES, _COMPILED = 8, 9  # the places in a rule of the file: the fields of ``Rule`` in the order of ``_facts_of``
++
++
++def _other_code(place):
++    """Pattern ``place`` of the first rule gets the code of another text with as many groups; its size stays right."""
++    def change(rule, facts, codes):
++        assert [part is None for part in rule[_CORES]] == [False, True]  # so the codes are: core 0, pattern 0, pattern 1
++        codes[place] = compiled_form.code_of("\\b(zorp|quuz) (?:the|a) blip\\b", int(re.MULTILINE))
++        (rule[_CORES][0], rule[_COMPILED][0])[place][-1] = len(codes[place])
++    return change
++
++
++def _no_core(rule, facts, codes):
++    rule[_CORES][0] = None
++    codes.pop(0)
++
++
++_DIFFERENT = {  # name: a change of one thing in the content of the file, which still can be read as a lexicon
++    "id": lambda rule, facts, codes: rule.__setitem__(0, "T-TWO"),
++    "category": lambda rule, facts, codes: rule.__setitem__(1, "violence"),
++    "level": lambda rule, facts, codes: rule.__setitem__(2, "ELEVATED"),
++    "requires_first_person": lambda rule, facts, codes: rule.__setitem__(3, True),
++    "negation_policy": lambda rule, facts, codes: rule.__setitem__(4, "none"),
++    "patterns": lambda rule, facts, codes: rule.__setitem__(5, ("\\bzorp blip\\b", rule[5][1])),
++    "anchors": lambda rule, facts, codes: rule.__setitem__(6, [["quuz"], ["blip"]]),
++    "further": lambda rule, facts, codes: rule.__setitem__(7, [[["quuz"]], []]),
++    "text": lambda rule, facts, codes: rule[_COMPILED][0].__setitem__(0, "\\bzorp blip\\b"),
++    "flags": lambda rule, facts, codes: rule[_COMPILED][0].__setitem__(1, rule[_COMPILED][0][1] | int(re.VERBOSE)),
++    "groups": lambda rule, facts, codes: rule[_COMPILED][1].__setitem__(2, 7),
++    "names": lambda rule, facts, codes: rule[_COMPILED][0].__setitem__(3, {"q": 1}),
++    "code": _other_code(1),
++    "no core": _no_core,
++    "text of a core": lambda rule, facts, codes: rule[_CORES][0].__setitem__(0, "\\bzorp blip\\b"),
++    "flags of a core": lambda rule, facts, codes: rule[_CORES][0].__setitem__(1, rule[_CORES][0][1] | int(re.VERBOSE)),
++    "groups of a core": lambda rule, facts, codes: rule[_CORES][0].__setitem__(2, 7),
++    "names of a core": lambda rule, facts, codes: rule[_CORES][0].__setitem__(3, {"q": 1}),
++    "code of a core": _other_code(0),
++    "words": lambda rule, facts, codes: facts["words"].pop(),
++    "metadata": lambda rule, facts, codes: facts["metadata"].__setitem__("approved_by", "somebody"),
++}
++
++
++@pytest.mark.parametrize("difference", _DIFFERENT)
 +def test_a_file_that_would_not_give_the_same_lexicon_is_not_written(small, monkeypatch, difference):
 +    """The maker reads its own file back, and compares the whole of it with the lexicon of the full load."""
-+    if "core" in difference:
-+        _write(small, _document(_rule(patterns=["\\b(zorp|quux) blip\\b(?! of plugh\\Z)", "\\bblip$"])))
-+        loader.renew_lint_digest(small)
-+    real = loader._facts_of
++    _write(small, _document(_rule(patterns=["\\b(zorp|quux) (?:the|a) blip\\b(?! of plugh\\Z)", "\\bblip\\b"])))
++    loader.renew_lint_digest(small)
++    real, read = loader._facts_of, []
 +
 +    def wrong(lexicon):
 +        facts, codes = real(lexicon)
-+        patterns = facts["rules"][0][-1]
-+        if difference == "code":
-+            assert [core is None for core in facts["rules"][0][-2]] == [True, False]  # so the code of pattern 0 is the second
-+            codes[1] = compiled_form.code_of("\\b(zorp|quuz) (?:the|a) blip\\b", int(re.MULTILINE))
-+            patterns[0][-1] = len(codes[1])
-+        elif difference == "groups":
-+            patterns[1][2] = 7
-+        elif difference == "no core":
-+            facts["rules"][0][-2][0] = None
-+            codes.pop(0)
-+        elif difference == "groups of a core":
-+            facts["rules"][0][-2][0][2] = 7
-+        elif difference == "names":
-+            patterns[0][3] = {"q": 1}
-+        elif difference == "anchors":
-+            facts["rules"][0][6] = [["quuz"], ["blip"]]
-+        elif difference == "words":
-+            facts["words"].pop()
-+        else:
-+            facts["metadata"]["approved_by"] = "somebody"
++        _DIFFERENT[difference](facts["rules"][0], facts, codes)
 +        return facts, codes
 +
++    def noted(facts, codes, make=loader._from_facts):
++        read.append(make(facts, codes))
++        return read[-1]
++
 +    monkeypatch.setattr(loader, "_facts_of", wrong)
++    monkeypatch.setattr(loader, "_from_facts", noted)
 +    with pytest.raises(LexiconError, match="would not give the same"):
 +        loader.write_compiled_lexicon(small)
++    assert len(read) == 1  # it could be read: the comparison refused it, not the reader
 +    assert not loader.compiled_lexicon_path(small).exists()
++
++
++def test_every_field_of_a_rule_has_a_case_that_the_maker_must_refuse():
++    """A field that is new, or that ``==`` of two rules leaves out, is one that a wrong file could change unseen."""
++    fields = {field.name: field.compare for field in dataclasses.fields(loader.Rule)}
++    assert all(fields.values())
++    assert fields.keys() - {"compiled", "cores"} <= _DIFFERENT.keys()  # these two have a case for each of their parts
 +
 +
 +@pytest.mark.parametrize("what", ["the code", "the YAML"])
@@ -12411,8 +12447,8 @@ index 0000000..cc46735
 +    for rule, own in zip(fresh.rules, quick.rules, strict=True):
 +        assert rule == own, rule.id  # the text, the flags and the code of each pattern, the anchors and all the rest
 +        for index, (one, two) in enumerate(zip(rule.compiled, own.compiled, strict=True)):
-+            assert one is not two and (one.pattern, one.flags, one.groups, one.groupindex) == (
-+                two.pattern, two.flags, two.groups, two.groupindex), (rule.id, index)
++            assert one is not two and (one, one.pattern, one.flags, one.groups, one.groupindex) == (
++                two, two.pattern, two.flags, two.groups, two.groupindex), (rule.id, index)
 +            count += 1
 +            said = loader.without_exclusions(one.pattern)
 +            right = None if said == one.pattern else re.compile(said, re.MULTILINE)

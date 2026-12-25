@@ -1,0 +1,31 @@
+diff --git a/tests/e2e/test_w3_secrets_injection.py b/tests/e2e/test_w3_secrets_injection.py
+index 7287252..fabe93e 100644
+--- a/tests/e2e/test_w3_secrets_injection.py
++++ b/tests/e2e/test_w3_secrets_injection.py
+@@ -20,8 +20,9 @@ from solace_testing.e2e_manifest import hop
+ pytestmark = [pytest.mark.e2e, pytest.mark.integration, pytest.mark.timeout(900, func_only=True)]
+ 
+ SECRET_ROWS = [row for row in load_registry() if row.secret and row.source and not row.retired]
+-# every container of the stack that reads a secret (weaviate needs the vector profile, which the stack never sets)
+-READERS = tuple(sorted({s for row in SECRET_ROWS for s in row.services} - {"weaviate"}))
++# Readers that the stack does not start: weaviate needs the vector profile, and the backup file joins with WS-05.17.
++NOT_STARTED = {"weaviate", "backup", "pg-backup", "pg-restore"}
++READERS = tuple(sorted({s for row in SECRET_ROWS for s in row.services} - NOT_STARTED))
+ CADDY_VARIABLES = {"DOMAIN", "CADDY_ADMIN_EMAIL", "BASIC_AUTH_HASH_FILE", "CADDY_API_SITE", "CADDY_AUTH_SITE"}
+ KEY_ID = "AUTH_ACTIVE_KID"   # public, in the header of every user token; user-service logs it when it starts
+ FAULT_TIMEOUT_S = 120.0
+@@ -60,6 +61,14 @@ def test_every_signer_of_a_strict_run_has_a_key(e2e_stack):
+         assert [name for name in sorted(names) if (e2e_stack.secret_exists(name) and bool(e2e_stack.secret_value(name))) is not strict] == []
+ 
+ 
++def test_a_reader_is_left_out_only_while_the_stack_does_not_have_it(e2e_stack):
++    """A container that joins the stack must also join the checks below."""
++    with hop("readers_covered"):
++        services = set(e2e_stack.compose("config", "--services", timeout=60).stdout.split())
++        assert services >= set(READERS)
++        assert services & NOT_STARTED == set()
++
++
+ def test_no_container_carries_a_secret_value_in_its_config(e2e_stack):
+     with hop("no_secret_env"):
+         values = _values(e2e_stack)

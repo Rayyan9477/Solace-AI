@@ -1,0 +1,90 @@
+diff --git a/.env.example b/.env.example
+index 3e452bb..9e0e133 100644
+--- a/.env.example
++++ b/.env.example
+@@ -14,7 +14,7 @@
+ ENVIRONMENT=development
+ 
+ # --- auth ---
+-# secret: yes | required in strict: as a file | format: urlsafe48 | HS256 key for service tokens (until WS-07.10) and, in dev, user tokens; at least 32 characters. Replaces the JWT_SECRET_KEY interpolation name (IF-22).
++# secret: yes | required in strict: as a file | format: urlsafe48 | HS256 key for user and service tokens in dev. Strict signs and accepts nothing with it, but still asks for a value; at least 32 characters. Replaces the JWT_SECRET_KEY interpolation name (IF-22).
+ AUTH_SECRET_KEY=
+ # secret: no | required in strict: no | format: text | how user tokens are signed (D-03). Dev: HS256, or RS256 with the generated files of docker-compose.secrets.yml (with AUTH_ACCEPT_LEGACY_HS256=false to check as strict does). Strict is always RS256 and ignores this value
+ AUTH_ALGORITHM=HS256
+diff --git a/deploy/env/env-contract.yaml b/deploy/env/env-contract.yaml
+index 7895e7c..44959c2 100644
+--- a/deploy/env/env-contract.yaml
++++ b/deploy/env/env-contract.yaml
+@@ -96,7 +96,7 @@ variables:
+     required_in_strict: true
+     dev_default: dev-jwt-secret-key-minimum-32-chars
+     group: auth
+-    notes: HS256 key for service tokens (until WS-07.10) and, in dev, user tokens; at least 32 characters. Replaces the JWT_SECRET_KEY interpolation name (IF-22).
++    notes: HS256 key for user and service tokens in dev. Strict signs and accepts nothing with it, but still asks for a value; at least 32 characters. Replaces the JWT_SECRET_KEY interpolation name (IF-22).
+   - {name: USER_SERVICE_JWT_SECRET_KEY, source: AUTH_SECRET_KEY, services: [user-service], secret: true, format: urlsafe48, required_in_strict: true, dev_default: dev-jwt-secret-key-minimum-32-chars, group: auth, notes: equals AUTH_SECRET_KEY}
+   - name: AUTH_ALGORITHM
+     source: AUTH_ALGORITHM
+diff --git a/docs/POST-MVP-BACKLOG.md b/docs/POST-MVP-BACKLOG.md
+index d20c023..2385de9 100644
+--- a/docs/POST-MVP-BACKLOG.md
++++ b/docs/POST-MVP-BACKLOG.md
+@@ -33,7 +33,7 @@ issue ID so traceability to `docs/MVP-ISSUES.md` is preserved.
+ 
+ | ID | Item |
+ |----|------|
+-| RS256 JWT | Replace HMAC HS256 with asymmetric RS256, JWKS rotation |
++| RS256 JWT | Done in the MVP (WS-07.10, WS-08.19): strict signs and accepts RS256 only, with a JWKS and one key per service |
+ | mTLS | Istio service mesh with mutual TLS for service-to-service |
+ | HashiCorp Vault | Secret rotation + auditable issuance for all service credentials |
+ | Kubernetes | Migration off docker-compose for multi-AZ failover |
+diff --git a/docs/runbooks/secrets.md b/docs/runbooks/secrets.md
+index b257c0b..650ec8f 100644
+--- a/docs/runbooks/secrets.md
++++ b/docs/runbooks/secrets.md
+@@ -266,11 +266,11 @@ new_signing_key AUTH_PRIVATE_KEY_PEM
+ | Secret | How | What happens |
+ |---|---|---|
+ | `REDIS_PASSWORD`, `WEAVIATE_API_KEY`, `GRAFANA_ADMIN_PASSWORD` | `new_value` | Nothing else to do. |
+-| `AUTH_SECRET_KEY` | `new_value` | Service tokens only, and the whole stack starts again at the same time. It ends no user session: for that, replace `AUTH_PRIVATE_KEY_PEM` as after a compromise. |
++| `AUTH_SECRET_KEY` | `new_value` | **Revokes no token**: staging and production sign and accept nothing with it, they only ask for a value. After a leak of a service token or key, replace `SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>`; to end user sessions, replace `AUTH_PRIVATE_KEY_PEM` as after a compromise. |
+ | `EMAIL_SMTP_USERNAME`, `EMAIL_SMTP_PASSWORD`, `BASIC_AUTH_HASH`, `ALERTMANAGER_SMTP_PASSWORD`, `SMS_AUTH_TOKEN`, `GOOGLE_OAUTH_CLIENT_SECRET` | `type_secret` | Never `new_value`: a wrong SMTP login stops every crisis page. Send a test mail afterwards. |
+ | `AUTH_PRIVATE_KEY_PEM` | `new_jwt_key` | Nobody has to log in again. The old public key stays in `AUTH_RETIRED_PUBLIC_KEYS_JSON` until the next rotation. **After a compromise take it out at once**: `new_signing_key AUTH_PRIVATE_KEY_PEM` and the block above. |
+ | `AUTH_RETIRED_PUBLIC_KEYS_JSON` | `new_jwt_key` writes it | Only the user key before the current one, and only its public half: a second rotation within 30 days, the longest session, ends the older sessions. `sops unset` it when those 30 days are over. |
+-| `SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>` | `new_signing_key` | One of each service. The whole stack starts again at the same time, so the old key needs no overlap. |
++| `SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>` | `new_signing_key` | One of each service. After a leak of a service token or key, this is the one to replace. The whole stack starts again at the same time, so the old key needs no overlap. |
+ | `POSTGRES_PASSWORD`, `POSTGRES_MIGRATOR_PASSWORD`, `POSTGRES_SUPERUSER_PASSWORD` | `new_value` | Also change the database: [Database passwords](#database-passwords). |
+ | `ENCRYPTION_MASTER_KEY`, `ENCRYPTION_RETIRED_KEYS_JSON` | the block below | Old records stay readable through `ENCRYPTION_RETIRED_KEYS_JSON`. Never drop an old key while a record or a backup needs it. |
+ | `AUDIT_HMAC_KEY`, `AUDIT_HMAC_RETIRED_KEYS_JSON` | not before WS-09.11 | Until then nothing reads `AUDIT_HMAC_RETIRED_KEYS_JSON`, and older audit rows would no longer verify. |
+diff --git a/tests/deploy/test_mvp_209_key_provisioning.py b/tests/deploy/test_mvp_209_key_provisioning.py
+index 08ce1b6..35be807 100644
+--- a/tests/deploy/test_mvp_209_key_provisioning.py
++++ b/tests/deploy/test_mvp_209_key_provisioning.py
+@@ -98,7 +98,7 @@ def test_every_strict_service_accepts_the_issuers_tokens_and_no_forged_one(rende
+         manager = JWTManager(_auth(r.container_env(name)), token_blacklist=InMemoryTokenBlacklist())
+         assert manager.decode_token(token, TokenType.ACCESS).success, name
+         assert not manager.decode_token(forged, TokenType.ACCESS).success, name
+-        # service tokens stay on the shared secret until WS-07.10: they must still work between any two services
++        # service tokens must work between any two services
+         assert manager.decode_token(issuer.create_service_token("safety-service", []), TokenType.SERVICE).success, name
+         if name != "user-service":
+             with pytest.raises(RuntimeError):
+diff --git a/tests/deploy/test_mvp_352_deploy_runbook.py b/tests/deploy/test_mvp_352_deploy_runbook.py
+index b87ebf7..d0c2fea 100644
+--- a/tests/deploy/test_mvp_352_deploy_runbook.py
++++ b/tests/deploy/test_mvp_352_deploy_runbook.py
+@@ -360,6 +360,15 @@ def test_the_rotation_table_covers_every_secret_of_the_file(registry):
+     assert named == set(file_secret_sources(registry, "strict"))
+ 
+ 
++def test_the_shared_secret_row_does_not_claim_to_revoke_a_token():
++    """Strict signs and accepts nothing with it (WS-07.10): whoever rotates it after a leak has revoked nothing."""
++    rows = {line.split("`")[1]: line for line in SECRETS_RUNBOOK.splitlines() if line.startswith("| `")}
++    shared = rows["AUTH_SECRET_KEY"]
++    assert "Service tokens only" not in shared and "**Revokes no token**" in shared
++    assert "`SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>`" in shared and "`AUTH_PRIVATE_KEY_PEM`" in shared
++    assert "After a leak" in rows["SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>"]
++
++
+ def test_the_signing_key_row_says_what_a_compromise_needs():
+     row = next(line for line in SECRETS_RUNBOOK.splitlines() if line.startswith("| `AUTH_PRIVATE_KEY_PEM`"))
+     for needle in ("new_jwt_key", "AUTH_RETIRED_PUBLIC_KEYS_JSON", "new_signing_key AUTH_PRIVATE_KEY_PEM", "compromise", "at once"):
