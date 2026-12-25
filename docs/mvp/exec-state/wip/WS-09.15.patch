@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-09.15-report.md b/docs/mvp/exec-state/reports/WS-09.15-report.md
 new file mode 100644
-index 0000000..b39ff95
+index 0000000..6857377
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-09.15-report.md
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,125 @@
 +# WS-09.15: codec adoption lock (MVP-055)
 +
 +Status: done, with one expected red until the controller joins WS-15.16.
@@ -15,10 +15,17 @@ index 0000000..b39ff95
 +
 +## What the lock checks
 +- Each of 11 adopters imports `solace_security.phi_codec` (all three import forms) and calls `encrypt` and `decrypt` on a codec.
-+  Notification stores no encrypted text, so it must call `crisis_pseudonym`.
++  Notification stores no encrypted text, so it must hand `crisis_pseudonym` to its erasure (changed in fix round 2).
 +- Beyond the brief's eight: therapy `redis_session_repository.py` (15.16), memory `redis_cache.py`, notification `main.py`.
 +  Orchestrator and diagnosis stores were already listed; the orchestrator thread registry holds ids only.
-+- A file that names `encryption_key_id` reads `active_key_id` (hand-offs 478, 1063; MVP-055's constant 'primary').
++- The writes of `encryption_key_id` and the uses of the codec's key id are counted per adopter, and no adopter holds
++  the constant 'primary' (hand-offs 478, 1063; changed in fix round 1).
++- Every service module that seals text or inserts rows is listed (fix round 1, more forms in fix round 2).
++- Three exceptions write PHI in clear, each held where it is by a case: the safety repositories below, memory's Weaviate
++  vectors (off by default, refused in strict, D-04) and analytics' ClickHouse tables (never configured, D-18); see fix
++  round 2 for the last two.
++- Safety `infrastructure/repository.py` writes assessments, plans, incidents and risk profiles in clear.
++  Nothing builds these repositories; a case keeps it so until they use the codec (fix round 1).
 +- No service code imports or calls the retired listener path; bootstrap calls `get_phi_codec` (a call, not the text).
 +
 +## RED
@@ -43,20 +50,85 @@ index 0000000..b39ff95
 +## Proposed rulings
 +- ADOPTERS gains therapy Redis, memory `redis_cache.py` and notification `main.py` (CR-10 needs a ledger line) -
 +  they are PHI paths on the codec - cost if wrong: a false red on a refactor, fixed by one line.
-+- `encrypt`/`decrypt` count only when the receiver is named `codec` - Fernet ciphers have the same methods - cost if
-+  wrong: a renamed attribute turns the case red (fails closed).
++- `encrypt`/`decrypt` count only when the receiver is named `codec` or the call has the codec's argument `owner_id` (fix
++  round 2) - Fernet ciphers have the same methods - cost if wrong: a false red on another codec-like class.
 +
 +## Hand-offs
-+- Controller: join WS-15.16, then re-run the new file (expected all green). If 15.16 does not call its codec `codec`, the case stays red.
++- Controller: join WS-15.16, then re-run the new file (expected all green).
 +- WS-03 (rotation runbook), from 925: keep a retired key at least the 30-day checkpoint TTL, longer for live threads.
 +- No owner: user-service `infrastructure/encryption_service.py` (Fernet) is still exported and has no caller in
 +  `services/user-service/src` outside its own package exports. Not deleted.
 +- 528 needs no lock here: the raw-SQL suite of therapy owns column coverage.
 +
 +## Not verified
-+- One codec call per file satisfies the lock; it does not prove every column is ciphertext. Mark MVP-055 fixed only
++- One `encrypt` and one `decrypt` call per file satisfy the lock; it does not prove every column is ciphertext. Mark MVP-055 fixed only
 +  with the raw-SQL proof of every lane. No Docker here, no real-infrastructure run.
 +- The readiness file says the last 20 messages (memory tier 2) are clear text in Redis with no owner; not re-checked.
++
++## Fix round 1
++
++All three findings closed; none disputed. Only the test file and this report changed.
++
++- **SPEC-1, CRITICAL-2 (key id stamps).** `KEY_ID_WRITES_AND_STAMPS` pins, per adopter, the exact number of writes of
++  the column and of uses of the key id: user 3/3, diagnosis 2/2, therapy 3/3, memory 1/1, personality 1/1, safety 3/4
++  (its two helpers, and the two binds of their `key_id`). The user-service comparison does not count. The string
++  'primary' is refused in every adopter. The earlier mutation proof used personality, which has one stamp, so it hid the gap.
++- **CRITICAL-4 (safety repositories, closed list).** The docstring and this report name the exception. New case
++  `..._the_clear_safety_repositories_stay_unwired`: no other safety module names a factory or a `Postgres*` class of
++  that file. New case `..._every_module_that_seals_or_inserts_is_listed`: a module that calls the codec must be in
++  ADOPTERS; one with an `INSERT INTO` must be there or in `CLEAR_STORES`, with its reason (7 entries).
++
++RED, on a `cp -r` copy without the WS-15.16 entry (base: old and new file green). 32 mutations, each run against the
++file of round 0 and the new one:
++- 26 that replace one stamp or bind by a constant ('primary' or 'k1'): round 0 caught 4 (memory, personality), now 26.
++- A new clear write of the column; an unlisted codec module; an unlisted clear INSERT; three ways to wire the safety
++  repositories (package export, module attribute, one class): round 0 caught none, now all 6, each by its own case.
++
++GREEN and regression: `tests/solace_security` `2 failed, 5385 passed` (the two are the WS-15.16 cases above,
++which name only the therapy Redis file); `tests/build` pair `18 passed`; activation file `8 passed`; ruff clean.
++
++Limits: the counts do not prove that a stamp and its write belong together. The INSERT scan reads SQL text: a Redis store,
++an `UPDATE` alone or a SQLAlchemy `insert()` in a new module that never calls the codec is not seen.
++
++Proposed ruling: CLEAR_STORES beside ADOPTERS, amended by a ledger line only - a new store must be a decision - cost if
++wrong: one line for each new store.
++
++Hand-off: WS-12: `services/safety_service/src/infrastructure/repository.py` binds `content_assessed`, `reasons_to_live`,
++`emergency_contacts`, `clinician_notes` and incident descriptions in clear. Before anything builds it, use the codec there
++and move the file from CLEAR_STORES to ADOPTERS.
++
++## Fix round 2
++
++All three findings closed; none disputed. Only the test file and this report changed.
++
++- **CRITICAL-1 (notification).** New case `..._notification_keeps_crisis_records_under_the_codecs_pseudonym`:
++  `build_notification_erasure` gets `pseudonym=crisis_pseudonym`, and that name is the codec's function, bound by nothing
++  else in the module. It replaces the call check, which saw only the startup salt check. That one has its own test in
++  notification (`test_mvp_029_strict_lifespan_without_the_search_salt_is_refused`).
++- **CRITICAL-2 (forms that the scan missed).** Sealing now counts `encrypt_fields` and `decrypt_fields` (method, module
++  attribute, import with or without an alias), a codec method handed on as a function, and a codec under another name
++  (its argument `owner_id` gives it away). An INSERT counts in any case and spacing, also in the key id count. SQLAlchemy's
++  `insert`, asyncpg's `copy_records*`, and the writes of the Weaviate and ClickHouse clients count too.
++- **CRITICAL-3 (Weaviate).** Named in the docstring, above, and in `CLEAR_STORES`. New case
++  `..._only_the_guarded_branch_builds_weaviate`: only memory's `main.py` builds it, under its flag, after the refusal in strict.
++- **Found by the wider scan:** analytics' `ClickHouseRepository` would store whole event payloads in clear. Nothing calls
++  `configure_repository`, so the service keeps them in process. Named as the third exception, with a case of its own.
++
++RED, on a copy without the WS-15.16 entry (base: both files green), round 1's file against the new one: 24 mutations, of which
++22 are new and 2 are controls that round 1 already caught. Six on the notification erasure (another function, a lambda, no
++keyword, three ways to rebind the name), 14 unlisted modules (one per form), three on Weaviate, one on ClickHouse. Round 1
++caught the 2 controls only; the new file catches all 24, each by its own case. Removing only the salt check turned round 1
++red and leaves the new file green. The forms are also permanent cases of the test file. The copy was deleted.
++
++GREEN and regression: `tests/solace_security` `2 failed, 5414 passed` (the two WS-15.16 cases, which name only the therapy
++Redis file); `tests/build` pair `18 passed`; activation file `8 passed`; ruff clean.
++
++Limits that remain: a clear Redis write, or an `UPDATE` alone, in a new module that never calls the codec is not seen.
++
++Proposed ruling: `CLEAR_STORES` gains Weaviate and ClickHouse - both are refused or unconfigured today - cost if wrong:
++none until someone wires one, and then its case turns red.
++
++Hand-off: whoever configures ClickHouse (out of scope, D-18) must first drop or seal the `payload` column.
 diff --git a/tests/integration/test_phi_encryption_activation.py b/tests/integration/test_phi_encryption_activation.py
 index 79a52fa..407d722 100644
 --- a/tests/integration/test_phi_encryption_activation.py
@@ -91,20 +163,33 @@ index 79a52fa..407d722 100644
      "config_service",
 diff --git a/tests/solace_security/test_mvp_055_codec_adoption.py b/tests/solace_security/test_mvp_055_codec_adoption.py
 new file mode 100644
-index 0000000..2813d48
+index 0000000..8b4d103
 --- /dev/null
 +++ b/tests/solace_security/test_mvp_055_codec_adoption.py
-@@ -0,0 +1,114 @@
-+"""MVP-055 closure: every PHI repository uses the IF-13 codec; nothing uses the ORM-only listeners.
+@@ -0,0 +1,348 @@
++"""MVP-055 closure: every wired PHI repository uses the IF-13 codec; nothing uses the ORM-only listeners.
++
++Three stores would write PHI in clear, and a case here holds each of them where it is until it uses the codec:
++
++- the safety service's Postgres repositories for assessments, plans, incidents and risk profiles
++  (``SAFETY_REPOSITORY``): nothing builds them;
++- the memory service's Weaviate vectors (``WEAVIATE_REPOSITORY``), which hold the text of memories and crisis events:
++  off by default, and a strict service refuses to start with them (D-04);
++- the analytics service's ClickHouse tables (``CLICKHOUSE_REPOSITORY``), which hold whole event payloads: out of scope
++  (D-18), and nothing configures them.
 +
 +This is a source lock (AST, so comments and docstrings do not count). It does not show that every column is
 +ciphertext: the per-service real-infrastructure suites that read raw SQL do that. ADOPTERS is the contract of
-+CR-10 and is amended only by a ledger Ruling.
++CR-10; it and CLEAR_STORES are amended only by a ledger Ruling.
 +"""
 +from __future__ import annotations
 +
 +import ast
 +import pathlib
++import re
++from collections.abc import Iterator
++
++import pytest
 +
 +REPO = pathlib.Path(__file__).resolve().parents[2]
 +CODEC_MODULE = "solace_security.phi_codec"
@@ -120,9 +205,38 @@ index 0000000..2813d48
 +    "services/memory_service/src/infrastructure/redis_cache.py": ("WS-17", SEALS_AND_OPENS),
 +    "services/personality_service/src/infrastructure/postgres_repository.py": ("WS-18", SEALS_AND_OPENS),
 +    "services/orchestrator_service/src/langgraph/checkpointer.py": ("WS-10", SEALS_AND_OPENS),
-+    # Stores no encrypted text: it keeps crisis records past an erasure under the codec's pseudonym (D-24).
-+    "services/notification-service/src/main.py": ("WS-13", ("crisis_pseudonym",)),
++    # Stores no encrypted text: it keeps crisis records past an erasure under the codec's pseudonym (D-24). See
++    # test_mvp_055_notification_keeps_crisis_records_under_the_codecs_pseudonym.
++    "services/notification-service/src/main.py": ("WS-13", ()),
 +}
++SAFETY_REPOSITORY = "services/safety_service/src/infrastructure/repository.py"
++WEAVIATE_REPOSITORY = "services/memory_service/src/infrastructure/weaviate_repo.py"
++CLICKHOUSE_REPOSITORY = "services/analytics-service/src/repository.py"
++# The other modules that insert rows, and why they do not use the codec.
++CLEAR_STORES = {
++    SAFETY_REPOSITORY: "PHI in clear, never built: see test_mvp_055_the_clear_safety_repositories_stay_unwired",
++    WEAVIATE_REPOSITORY: "PHI in clear, refused in strict: see test_mvp_055_only_the_guarded_branch_builds_weaviate",
++    CLICKHOUSE_REPOSITORY: "PHI in clear, never configured: see test_mvp_055_nothing_configures_clickhouse",
++    "services/safety_service/src/infrastructure/database.py": "the catalogue of contraindication rules, no user data",
++    "services/safety_service/src/db/contraindication_db.py": "the catalogue of contraindication rules, no user data",
++    "services/notification-service/src/infrastructure/crisis_alert_repository.py": "ids, codes, hashes and times",
++    "services/notification-service/src/infrastructure/delivery_repository.py": "ids, codes and hashes; no caller gives a title",
++    "services/orchestrator_service/src/infrastructure/thread_registry.py": "ids and the channel",
++    "services/user-service/src/infrastructure/oauth_account_repository.py": "ids; the email column is always NULL",
++}
++# Per adopter with the column ``encryption_key_id``: the places that write it, and the uses of the codec's key id.
++# Safety's two helpers read it, and its insert and its raise pass that value on as ``key_id``.
++KEY_ID_WRITES_AND_STAMPS = {
++    "services/user-service/src/infrastructure/postgres_repository.py": (3, 3),
++    "services/safety_service/src/domain/escalation.py": (3, 4),
++    "services/diagnosis_service/src/infrastructure/postgres_repository.py": (2, 2),
++    "services/therapy_service/src/infrastructure/postgres_repository.py": (3, 3),
++    "services/memory_service/src/infrastructure/postgres_repo.py": (1, 1),
++    "services/personality_service/src/infrastructure/postgres_repository.py": (1, 1),
++}
++INSERT = re.compile(r"\binsert\s+into\b", re.IGNORECASE)
++# The writes of the database clients that take no SQL text: asyncpg, and the batches of Weaviate.
++CLIENT_INSERTS = {"copy_records_to_table", "copy_records", "add_object", "insert_many"}
 +LEGACY = {"configure_phi_encryption", "get_phi_encryptor", "FieldEncryptor", "create_field_encryptor"}
 +
 +
@@ -142,18 +256,105 @@ index 0000000..2813d48
 +    return False
 +
 +
++def _from_codec(tree: ast.Module, names: tuple[str, ...]) -> set[str]:
++    """The local names under which the module imports ``names`` from the codec's module."""
++    return {alias.asname or alias.name for node in ast.walk(tree)
++            if isinstance(node, ast.ImportFrom) and node.module == CODEC_MODULE
++            for alias in node.names if alias.name in names}
++
++
++def _seals(tree: ast.Module, name: str) -> list[ast.expr]:
++    """Every use of the codec's ``name`` or ``name``_fields, called or handed on as a function.
++
++    A Fernet cipher has ``encrypt`` and ``decrypt`` too, so these two count only on something called a codec, or with
++    the codec's own argument ``owner_id``.
++    """
++    imported = _from_codec(tree, (f"{name}_fields",))
++    owned = {id(part) for node in ast.walk(tree) if isinstance(node, ast.Call)
++             and any(keyword.arg == "owner_id" for keyword in node.keywords) for part in (node.func, *node.args)}
++    return [node for node in ast.walk(tree)
++            if (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in imported)
++            or (isinstance(node, ast.Attribute) and (node.attr == f"{name}_fields" or (
++                node.attr == name and (id(node) in owned or "codec" in ast.unparse(node.value).lower()))))]
++
++
 +def _calls(tree: ast.Module, name: str) -> bool:
-+    """A call of ``name``. ``encrypt`` and ``decrypt`` count only on a codec: a Fernet cipher has them too."""
++    called = [node.func for node in ast.walk(tree) if isinstance(node, ast.Call)]
++    if name in SEALS_AND_OPENS:
++        return bool({id(func) for func in called} & {id(node) for node in _seals(tree, name)})
++    return any((getattr(func, "id", None) or getattr(func, "attr", None)) == name for func in called)
++
++
++def _texts(tree: ast.Module) -> list[str]:
++    """Every string of the code without the docstrings. An f-string is one text, with ``?`` for its values."""
++    texts, seen = [], set()
++    for node in ast.walk(tree):  # a parent comes before its children
++        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
++            seen.add(id(node.value))
++        elif isinstance(node, ast.JoinedStr):
++            seen |= {id(part) for part in node.values}
++            texts.append("".join(str(part.value) if isinstance(part, ast.Constant) else "?" for part in node.values))
++        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in seen:
++            texts.append(node.value)
++    return texts
++
++
++def _key_id_writes(tree: ast.Module) -> int:
++    """The places that write ``encryption_key_id``: SQL statements, dict entries, item assignments and keywords."""
++    count = sum(bool(re.search(r"\binsert\s+into\b[^;]*encryption_key_id|encryption_key_id\s*=", text, re.IGNORECASE))
++                for text in _texts(tree))
 +    for node in ast.walk(tree):
-+        if not isinstance(node, ast.Call):
-+            continue
-+        func = node.func
-+        if name in SEALS_AND_OPENS:
-+            if isinstance(func, ast.Attribute) and func.attr == name and "codec" in ast.unparse(func.value).lower():
++        if isinstance(node, ast.Dict):
++            count += sum(getattr(key, "value", None) == "encryption_key_id" for key in node.keys)
++        elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store):
++            count += getattr(node.slice, "value", None) == "encryption_key_id"
++        elif isinstance(node, ast.keyword):
++            count += node.arg == "encryption_key_id"
++    return count
++
++
++def _key_id_stamps(tree: ast.Module) -> int:
++    """The uses of the codec's ``active_key_id``, or of a ``key_id`` taken from it. A comparison writes nothing."""
++    compared = {id(n) for node in ast.walk(tree) if isinstance(node, ast.Compare) for n in (node.left, *node.comparators)}
++    return sum(isinstance(n.ctx, ast.Load) and id(n) not in compared for n in ast.walk(tree)
++               if (isinstance(n, ast.Attribute) and n.attr == "active_key_id")
++               or (isinstance(n, ast.Name) and n.id == "key_id"))
++
++
++def _inserts(tree: ast.Module) -> bool:
++    """SQL text with an INSERT in any spelling, SQLAlchemy's ``insert``, or a write of a database client."""
++    if any(INSERT.search(text) for text in _texts(tree)):
++        return True
++    called = {id(node.func): node for node in ast.walk(tree) if isinstance(node, ast.Call)}
++    for node in ast.walk(tree):
++        if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("sqlalchemy"):
++            if any(alias.name == "insert" for alias in node.names):
 +                return True
-+        elif (getattr(func, "id", None) or getattr(func, "attr", None)) == name:
++        elif isinstance(node, ast.Attribute) and node.attr == "insert":
++            call = called.get(id(node))  # ``list.insert`` always has two arguments, ``table.insert`` one at most
++            if (call and len(call.args) < 2) or ast.unparse(node.value).endswith(("client", ".data")):
++                return True
++        elif isinstance(node, ast.Attribute) and node.attr in CLIENT_INSERTS:
 +            return True
 +    return False
++
++
++def _users(names: set[str], *but: str) -> list[str]:
++    """The service modules, without ``but``, that import or name one of ``names``, a type hint included."""
++    users = []
++    for relative, tree in _service_modules():
++        used = {getattr(n, "id", None) or getattr(n, "attr", None) for n in ast.walk(tree)}
++        used |= {alias.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for alias in n.names}
++        users += [f"{relative}: {name}" for name in sorted(names & used) if relative not in but]
++    return users
++
++
++def _service_modules() -> Iterator[tuple[str, ast.Module]]:
++    """The path and the tree of every service module. ``config_service`` is frozen (D-19)."""
++    for path in (REPO / "services").rglob("*.py"):
++        relative = path.relative_to(REPO)
++        if not {"tests", "__pycache__", "config_service"} & set(relative.parts):
++            yield relative.as_posix(), _tree(path)
 +
 +
 +def _adopter_tree(relative: str) -> ast.Module:
@@ -176,32 +377,137 @@ index 0000000..2813d48
 +    assert missing == []
 +
 +
++def test_mvp_055_notification_keeps_crisis_records_under_the_codecs_pseudonym():
++    """The erasure gets the codec's own function, not one that only has its name or that returns the real id."""
++    tree = _adopter_tree("services/notification-service/src/main.py")
++    built = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
++             and getattr(node.func, "id", None) == "build_notification_erasure"]
++    given = [ast.unparse(keyword.value) for call in built for keyword in call.keywords if keyword.arg == "pseudonym"]
++    assert given == ["crisis_pseudonym"]
++    # Nothing else in the module binds the name.
++    assert _from_codec(tree, ("crisis_pseudonym",)) == {"crisis_pseudonym"}
++    imports = {(node.module, alias.name) for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
++               for alias in node.names if "crisis_pseudonym" in (alias.name, alias.asname)}
++    assert imports == {(CODEC_MODULE, "crisis_pseudonym")}
++    rebound = [node.lineno for node in ast.walk(tree)
++               if (isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load) and node.id == "crisis_pseudonym")
++               or (isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == "crisis_pseudonym")
++               or (isinstance(node, ast.arg) and node.arg == "crisis_pseudonym")]
++    assert rebound == []
++
++
 +def test_mvp_055_every_key_id_column_is_stamped_from_the_codec():
-+    """A row's ``encryption_key_id`` names the key that sealed it, never a constant such as 'primary'."""
-+    offenders, stamping = [], 0
-+    for relative in ADOPTERS:
-+        nodes = list(ast.walk(_adopter_tree(relative)))
-+        if not any(isinstance(n, ast.Constant) and "encryption_key_id" in str(n.value) for n in nodes):
-+            continue
-+        stamping += 1
-+        if not any(isinstance(n, ast.Attribute) and n.attr == "active_key_id" for n in nodes):
-+            offenders.append(relative)
-+    assert offenders == []
-+    assert stamping >= 6, "the scan no longer finds the repositories that write a key id"
++    """A row's ``encryption_key_id`` names the key that sealed it, never a constant such as 'primary'.
++
++    The counts are exact: a stamp that turns into a constant, and a new write of the column, both need a look here.
++    """
++    trees = {relative: _adopter_tree(relative) for relative in ADOPTERS}
++    counts = {relative: (_key_id_writes(tree), _key_id_stamps(tree)) for relative, tree in trees.items()}
++    assert {relative: found for relative, found in counts.items() if found[0]} == KEY_ID_WRITES_AND_STAMPS
++    constant = [relative for relative, tree in trees.items()
++                if any(text == "primary" or "'primary'" in text for text in _texts(tree))]
++    assert constant == []
++
++
++def test_mvp_055_every_module_that_seals_or_inserts_is_listed():
++    """The list is not closed: a new store is an adopter, or CLEAR_STORES says why its rows need no codec."""
++    sealing, inserting = set(), set()
++    for relative, tree in _service_modules():
++        if any(_seals(tree, name) for name in SEALS_AND_OPENS) or _key_id_writes(tree):
++            sealing.add(relative)
++        if _inserts(tree):
++            inserting.add(relative)
++    assert sealing - set(ADOPTERS) == set()
++    assert inserting - set(ADOPTERS) == set(CLEAR_STORES)
++
++
++@pytest.mark.parametrize("source", [
++    "codec.encrypt(a)",
++    "get_phi_codec().encrypt_fields(row, ())",
++    "self._phi.encrypt(a, field=f, owner_id=o)",
++    "asyncio.to_thread(self._phi.encrypt, a, field=f, owner_id=o)",
++    "seal = self._codec.encrypt",
++    "phi_codec.encrypt_fields(row, (), owner_id=o)",
++    "from solace_security.phi_codec import encrypt_fields\nencrypt_fields(row, (), owner_id=o)",
++    "from solace_security.phi_codec import encrypt_fields as seal\nseal(row, (), owner_id=o)",
++])
++def test_mvp_055_the_scan_sees_every_form_of_sealing(source):
++    assert _seals(ast.parse(source), "encrypt")
++    assert _seals(ast.parse(source.replace("encrypt", "decrypt")), "decrypt")
++
++
++@pytest.mark.parametrize("source", [
++    "self.cipher.encrypt(a)", "def encrypt(self, a, *, owner_id): ...", "'codec.encrypt(a)'",
++])
++def test_mvp_055_the_scan_does_not_take_another_cipher_for_the_codec(source):
++    assert _seals(ast.parse(source), "encrypt") == []
++
++
++@pytest.mark.parametrize("source", [
++    "q = 'INSERT INTO t (a) VALUES ($1)'",
++    "q = 'insert into t (a) values ($1)'",
++    "q = 'INSERT  INTO t (a) VALUES ($1)'",
++    "q = f'Insert\\n      into {table} (a)'",
++    "from sqlalchemy.dialects.postgresql import insert as pg_insert",
++    "sa.insert(table).values(a=1)",
++    "table.insert().values(a=1)",
++    "asyncio.to_thread(coll.data.insert, properties=p)",
++    "self._client.insert('t', rows)",
++    "conn.copy_records_to_table('t', records=rows)",
++    "batch.add_object(properties=p)",
++    "coll.data.insert_many(rows)",
++])
++def test_mvp_055_the_scan_sees_every_form_of_insert(source):
++    assert _inserts(ast.parse(source))
++
++
++@pytest.mark.parametrize("source", ["items.insert(0, a)", "'INSERT INTO t'", "q = 'reinsert into'"])
++def test_mvp_055_the_scan_takes_nothing_else_for_an_insert(source):
++    assert not _inserts(ast.parse(source))
++
++
++def test_mvp_055_only_the_guarded_branch_builds_weaviate():
++    """Its vectors hold the text in clear. Seal it before strict may turn Weaviate on, or anything else builds it."""
++    main = "services/memory_service/src/main.py"
++    type_hint = "services/memory_service/src/domain/service.py"  # the import is for the type checker only
++    users = _users({"WeaviateRepository"}, WEAVIATE_REPOSITORY)
++    assert sorted(users) == [f"{type_hint}: WeaviateRepository", f"{main}: WeaviateRepository"]
++    assert not _calls(_adopter_tree(type_hint), "WeaviateRepository")
++    branches = [node for node in ast.walk(_adopter_tree(main)) if isinstance(node, ast.If)
++                and any(_calls(part, "WeaviateRepository") for part in node.body)]
++    assert [ast.unparse(node.test) for node in branches] == ["weaviate_settings.enabled"]
++    refusal = branches[0].body[0]
++    assert isinstance(refusal, ast.If) and ast.unparse(refusal.test) == "strict"
++    assert isinstance(refusal.body[0], ast.Raise)
++
++
++def test_mvp_055_nothing_configures_clickhouse():
++    """Its events table holds whole event payloads in clear. Not configured, the service keeps them in process."""
++    names = {"ClickHouseRepository", "configure_repository", "create_repository"}
++    assert names <= {getattr(node, "name", None) for node in ast.walk(_adopter_tree(CLICKHOUSE_REPOSITORY))}
++    assert _users(names, CLICKHOUSE_REPOSITORY) == []
++
++
++def test_mvp_055_the_clear_safety_repositories_stay_unwired():
++    """They bind crisis text, safety plans and contacts as they are. Make them use the codec before anything builds one."""
++    names = {node.name for node in ast.walk(_adopter_tree(SAFETY_REPOSITORY))
++             if isinstance(node, ast.ClassDef | ast.FunctionDef)
++             and (node.name.startswith("Postgres") or node.name.lower().endswith("factory"))}
++    assert {"get_repository_factory", "PostgresSafetyRepositoryFactory", "PostgresSafetyPlanRepository"} <= names
++    package = SAFETY_REPOSITORY.replace("repository.py", "__init__.py")  # only exports them
++    users = [user for user in _users(names, SAFETY_REPOSITORY, package) if user.startswith("services/safety_service/")]
++    assert SAFETY_REPOSITORY in ADOPTERS or users == []
 +
 +
 +def test_mvp_055_no_service_uses_the_retired_orm_listener_path():
 +    offenders, scanned = [], 0
-+    for path in (REPO / "services").rglob("*.py"):
-+        if {"tests", "__pycache__", "config_service"} & set(path.relative_to(REPO).parts):
-+            continue
++    for relative, tree in _service_modules():
 +        scanned += 1
-+        tree = _tree(path)
 +        names = {alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) for alias in node.names}
 +        names |= {getattr(node.func, "id", None) or getattr(node.func, "attr", None)
 +                  for node in ast.walk(tree) if isinstance(node, ast.Call)}
 +        if names & LEGACY:
-+            offenders.append(path.relative_to(REPO).as_posix())
++            offenders.append(relative)
 +    assert scanned > 0
 +    assert offenders == []
 +

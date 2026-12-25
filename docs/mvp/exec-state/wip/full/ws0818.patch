@@ -53841,15 +53841,16 @@ index c1fafeb..8d608e0 100644
 +            logger.warning("erasure_repeat_pass_failed", error_type=type(exc).__name__)
 +        await asyncio.sleep(interval_seconds)
 diff --git a/services/user-service/src/domain/service.py b/services/user-service/src/domain/service.py
-index e968668..22837ad 100644
+index e968668..bd35530 100644
 --- a/services/user-service/src/domain/service.py
 +++ b/services/user-service/src/domain/service.py
-@@ -12,12 +12,12 @@ from __future__ import annotations
+@@ -12,12 +12,13 @@ from __future__ import annotations
  import asyncio
  import ipaddress
  import secrets
 -from collections.abc import Callable
 +from collections.abc import Awaitable, Callable, Sequence
++from contextlib import AbstractAsyncContextManager
  from dataclasses import dataclass, field
 -from datetime import datetime, timedelta
 +from datetime import timedelta
@@ -53860,7 +53861,7 @@ index e968668..22837ad 100644
  
  import httpx
  import structlog
-@@ -25,24 +25,37 @@ from pydantic import Field
+@@ -25,24 +26,37 @@ from pydantic import Field
  from pydantic_settings import BaseSettings, SettingsConfigDict
  
  from solace_common.request_context import acting_as_user
@@ -53904,7 +53905,7 @@ index e968668..22837ad 100644
          UserPreferencesRepository,
          UserRepository,
      )
-@@ -63,6 +76,7 @@ PROVISIONING_FAILED = "The account could not be created"
+@@ -63,6 +77,7 @@ PROVISIONING_FAILED = "The account could not be created"
  ACCOUNT_SETUP_FAILED = "Account setup failed"
  PREFERENCES_UPDATE_FAILED = "Preferences update failed"
  CONSENT_RECORD_FAILED = "Consent could not be recorded"
@@ -53912,7 +53913,7 @@ index e968668..22837ad 100644
  ON_CALL_UPDATE_FAILED = "On-call update failed"
  CLINICIAN_NOT_ACTIVE = "The clinician's account is not active"
  
-@@ -74,6 +88,9 @@ ACCOUNT_SETUP_TTL = timedelta(hours=72)
+@@ -74,6 +89,9 @@ ACCOUNT_SETUP_TTL = timedelta(hours=72)
  # so the clinicians, already read by then, still arrive.
  CONSENT_READ_TIMEOUT_SECONDS = 1.0
  
@@ -53922,7 +53923,7 @@ index e968668..22837ad 100644
  
  def _is_reachable_host(url: str) -> bool:
      """Whether ``url`` names a host that a link opened on someone else's device could reach."""
-@@ -104,10 +121,6 @@ def _is_encrypted_or_unroutable(url: str) -> bool:
+@@ -104,10 +122,6 @@ def _is_encrypted_or_unroutable(url: str) -> bool:
  class ServiceIntegrationSettings(BaseSettings):
      """Configuration for inter-service communication."""
  
@@ -53933,7 +53934,7 @@ index e968668..22837ad 100644
      notification_service_url: str = Field(
          default="http://notification-service:8003",
          validation_alias="SERVICE_NOTIFICATION_SERVICE_URL",
-@@ -194,16 +207,18 @@ class UpdateUserResult:
+@@ -194,16 +208,18 @@ class UpdateUserResult:
  
  @dataclass
  class DeleteUserResult:
@@ -53954,7 +53955,7 @@ index e968668..22837ad 100644
      error: str | None = None
      error_code: str | None = None
  
-@@ -232,19 +247,7 @@ class ConsentResult:
+@@ -232,19 +248,7 @@ class ConsentResult:
      consent: ConsentRecord | None = None
      error: str | None = None
      error_code: str | None = None
@@ -53975,10 +53976,12 @@ index e968668..22837ad 100644
  
  
  # --- Domain Service ---
-@@ -281,6 +284,14 @@ class UserService:
+@@ -280,7 +284,15 @@ class UserService:
+         lockout_duration_minutes: int = 30,
          verification_token_expiry_hours: int = 24,
          account_token_repository: AccountTokenRepository | None = None,
-         http_client_factory: Callable[[], httpx.AsyncClient] | None = None,
+-        http_client_factory: Callable[[], httpx.AsyncClient] | None = None,
++        http_client_factory: Callable[[], AbstractAsyncContextManager[httpx.AsyncClient]] | None = None,
 +        erasure_request_repository: ErasureRequestRepository | None = None,
 +        event_plane: ServiceEventPlane | None = None,
 +        erase_events: Callable[[UUID], Awaitable[int]] | None = None,
@@ -53990,10 +53993,13 @@ index e968668..22837ad 100644
      ) -> None:
          """
          Initialize user service.
-@@ -297,6 +308,15 @@ class UserService:
+@@ -296,7 +308,17 @@ class UserService:
+             lockout_duration_minutes: Duration of account lockout
              verification_token_expiry_hours: Email verification token expiry
              account_token_repository: One-time tokens; without it no verification link can be issued
-             http_client_factory: Builds the client that sends verification emails
+-            http_client_factory: Builds the client that sends verification emails
++            http_client_factory: The client of one email, as a context. ``main`` lends one client to all of them: without a
++                factory each email builds its own, and that holds every other request up
 +            erasure_request_repository: Erasure requests and what each service reported (MVP-029)
 +            event_plane: Publishes ``user.deleted`` in the transaction of the erasure request, and
 +                ``user.consent_changed``
@@ -54006,7 +54012,7 @@ index e968668..22837ad 100644
          """
          self._user_repo = user_repository
          self._prefs_repo = preferences_repository
-@@ -309,18 +329,18 @@ class UserService:
+@@ -309,18 +331,18 @@ class UserService:
          self._verification_token_expiry_hours = verification_token_expiry_hours
          self._account_tokens = account_token_repository
          self._http_client_factory = http_client_factory
@@ -54033,7 +54039,7 @@ index e968668..22837ad 100644
          # Statistics tracking
          self._stats = {
              "users_created": 0,
-@@ -330,22 +350,6 @@ class UserService:
+@@ -330,22 +352,6 @@ class UserService:
              "email_verifications": 0,
          }
  
@@ -54056,7 +54062,7 @@ index e968668..22837ad 100644
      # --- User CRUD Operations ---
  
      async def create_user(
-@@ -358,6 +362,7 @@ class UserService:
+@@ -358,6 +364,7 @@ class UserService:
          role: UserRole = UserRole.USER,
          *,
          send_verification_email: bool = True,
@@ -54064,7 +54070,7 @@ index e968668..22837ad 100644
      ) -> CreateUserResult:
          """
          Create a new user account.
-@@ -365,7 +370,8 @@ class UserService:
+@@ -365,7 +372,8 @@ class UserService:
          Business Rules:
          - Email must be unique; the insert alone decides it, so that a store which only reads, or cannot decrypt the
            stored row, gives a known address the same result as a new one (MVP-217)
@@ -54074,7 +54080,7 @@ index e968668..22837ad 100644
          - Password must already be hashed by caller
          - Initial status is PENDING_VERIFICATION
          - A one-time verification token is issued and emailed once the account is saved
-@@ -379,14 +385,18 @@ class UserService:
+@@ -379,14 +387,18 @@ class UserService:
              locale: User locale (ll or ll-CC)
              role: Initial user role
              send_verification_email: False if the caller sends it itself, with ``send_verification_email``
@@ -54093,7 +54099,7 @@ index e968668..22837ad 100644
              # Create user entity. Before the insert: an invalid value must fail alike for a known address.
              user = User(
                  email=email.lower().strip(),
-@@ -398,14 +408,17 @@ class UserService:
+@@ -398,14 +410,17 @@ class UserService:
                  status=AccountStatus.PENDING_VERIFICATION,
              )
  
@@ -54113,7 +54119,7 @@ index e968668..22837ad 100644
                  )
  
              # Update statistics
-@@ -436,6 +449,12 @@ class UserService:
+@@ -436,6 +451,12 @@ class UserService:
                  error="Email already registered",
                  error_code="EMAIL_EXISTS",
              )
@@ -54126,7 +54132,7 @@ index e968668..22837ad 100644
          except Exception as e:
              logger.error("user_creation_failed", error_type=type(e).__name__)
              return CreateUserResult(
-@@ -645,19 +664,32 @@ class UserService:
+@@ -645,19 +666,32 @@ class UserService:
      def _get_user_data_erasure(self) -> "UserDataErasure":
          """Lazily build the service's GDPR right-to-erasure orchestrator (REV-17).
  
@@ -54164,7 +54170,7 @@ index e968668..22837ad 100644
      async def delete_user(
          self,
          user_id: UUID,
-@@ -669,57 +701,80 @@ class UserService:
+@@ -669,57 +703,80 @@ class UserService:
          Business Rules:
          - Drives ALL of the user's PHI stores through the shared
            ``UserDataErasure`` orchestrator (fail-loud: a partial erasure is
@@ -54270,7 +54276,7 @@ index e968668..22837ad 100644
          except Exception as e:
              logger.error("user_deletion_failed", user_id=str(user_id), error_type=type(e).__name__)
              return DeleteUserResult(
-@@ -727,6 +782,97 @@ class UserService:
+@@ -727,6 +784,97 @@ class UserService:
                  error_code="DELETE_FAILED",
              )
  
@@ -54368,7 +54374,7 @@ index e968668..22837ad 100644
      # --- Password Management ---
  
      async def change_password(
-@@ -831,7 +977,7 @@ class UserService:
+@@ -831,7 +979,7 @@ class UserService:
  
              self._stats["password_changes"] += 1
              logger.info("account_setup_completed", user_id=str(user_id))
@@ -54377,7 +54383,7 @@ index e968668..22837ad 100644
  
          except Exception as e:
              logger.error("account_setup_failed", error_type=type(e).__name__)
-@@ -1158,6 +1304,8 @@ class UserService:
+@@ -1158,6 +1306,8 @@ class UserService:
          """
          Update user preferences.
  
@@ -54386,7 +54392,7 @@ index e968668..22837ad 100644
          Args:
              user_id: User identifier
              **updates: Preference field updates
-@@ -1165,7 +1313,13 @@ class UserService:
+@@ -1165,7 +1315,13 @@ class UserService:
          Returns:
              UpdatePreferencesResult with updated preferences or error
          """
@@ -54400,7 +54406,7 @@ index e968668..22837ad 100644
              # Every step runs as the preferences' owner (per-user RLS, MVP-034). Read as anyone else, an
              # existing row is hidden, and the default create below would reset the user's stored choices.
              with acting_as_user(user_id):
-@@ -1191,6 +1345,9 @@ class UserService:
+@@ -1191,6 +1347,9 @@ class UserService:
  
              return UpdatePreferencesResult(success=True, preferences=updated_prefs)
  
@@ -54410,7 +54416,7 @@ index e968668..22837ad 100644
          except ValueError as e:
              logger.warning("preferences_update_rejected", user_id=str(user_id), error_type=type(e).__name__)
              return UpdatePreferencesResult(error=PREFERENCES_UPDATE_FAILED, error_code="VALIDATION_ERROR")
-@@ -1217,6 +1374,24 @@ class UserService:
+@@ -1217,6 +1376,24 @@ class UserService:
              return []
          return await self._consent_repo.get_by_user_id(user_id)
  
@@ -54435,7 +54441,7 @@ index e968668..22837ad 100644
      async def record_consent(
          self,
          user_id: UUID,
-@@ -1233,6 +1408,9 @@ class UserService:
+@@ -1233,6 +1410,9 @@ class UserService:
          - Creates immutable consent record
          - Supports both grant and revoke
          - Includes audit metadata
@@ -54445,7 +54451,7 @@ index e968668..22837ad 100644
  
          Args:
              user_id: User identifier
-@@ -1251,8 +1429,16 @@ class UserService:
+@@ -1251,8 +1431,16 @@ class UserService:
                  error_code="SERVICE_UNAVAILABLE",
              )
  
@@ -54463,7 +54469,7 @@ index e968668..22837ad 100644
  
              consent = ConsentRecord(
                  consent_id=uuid4(),
-@@ -1272,9 +1458,13 @@ class UserService:
+@@ -1272,9 +1460,13 @@ class UserService:
                  consent_type=consent_type.value,
                  granted=granted,
              )
@@ -54477,7 +54483,7 @@ index e968668..22837ad 100644
          except Exception as e:
              logger.error("consent_record_failed", user_id=str(user_id), error_type=type(e).__name__)
              return ConsentResult(
-@@ -1282,6 +1472,21 @@ class UserService:
+@@ -1282,6 +1474,21 @@ class UserService:
                  error_code="RECORD_FAILED",
              )
  
@@ -54499,7 +54505,7 @@ index e968668..22837ad 100644
      async def check_consent(
          self,
          user_id: UUID,
-@@ -1483,7 +1688,9 @@ class UserService:
+@@ -1483,7 +1690,9 @@ class UserService:
          if not patient:
              return UpdateUserResult(error="Patient not found", error_code="NOT_FOUND")
  
@@ -54510,7 +54516,7 @@ index e968668..22837ad 100644
          logger.info("patient_assigned", clinician_id=str(clinician_id), patient_id=str(patient_id))
          return UpdateUserResult(success=True)
  
-@@ -1518,92 +1725,6 @@ class UserService:
+@@ -1518,92 +1727,6 @@ class UserService:
          """Get all patient IDs assigned to a clinician."""
          return await self._user_repo.get_assigned_patients(clinician_id)
  
@@ -56643,22 +56649,24 @@ index ffb2a74..dcb603c 100644
          # Not an HTTPException: that would nest the code under "detail", and the pager's contract has it at the
          # top level, where a missing route's 404 cannot be mistaken for it.
 diff --git a/services/user-service/src/main.py b/services/user-service/src/main.py
-index ba98412..f1f67be 100644
+index ba98412..fb8009e 100644
 --- a/services/user-service/src/main.py
 +++ b/services/user-service/src/main.py
-@@ -18,21 +18,25 @@ Architecture: Clean Architecture with DDD
+@@ -18,21 +18,26 @@ Architecture: Clean Architecture with DDD
  """
  from __future__ import annotations
  
 +import asyncio
  import os
  from collections.abc import AsyncIterator
- from contextlib import asynccontextmanager
+-from contextlib import asynccontextmanager
++from contextlib import asynccontextmanager, nullcontext
  from datetime import datetime, timezone
 +from functools import partial
  from typing import Any
  
  from fastapi import APIRouter, FastAPI
++import httpx
  import structlog
  
 +from solace_events.service_plane import erase_user_events
@@ -56672,7 +56680,7 @@ index ba98412..f1f67be 100644
  
  from .config import ServiceConfig, UserServiceSettings, allow_special_use_tlds
  from .api import router as api_router
-@@ -42,7 +46,8 @@ from .identity_wiring import _is_strict, start_identity, stop_identity
+@@ -42,7 +47,8 @@ from .identity_wiring import _is_strict, start_identity, stop_identity
  from .infrastructure.jwt_service import JWTService, TokenBlacklist
  from .infrastructure.password_service import PasswordService
  from .infrastructure.token_service import TokenService, create_token_service
@@ -56682,7 +56690,7 @@ index ba98412..f1f67be 100644
  from .infrastructure.repository import (
      RepositoryFactory,
      RepositoryConfig,
-@@ -51,8 +56,10 @@ from .infrastructure.repository import (
+@@ -51,8 +57,10 @@ from .infrastructure.repository import (
      ConsentRepository,
      reset_repositories,
  )
@@ -56694,7 +56702,18 @@ index ba98412..f1f67be 100644
  
  logger = structlog.get_logger(__name__)
  
-@@ -107,14 +114,28 @@ class ServiceState:
+@@ -81,6 +89,10 @@ async def _event_bridge_unavailable() -> tuple[bool, str]:
+     return False, "unavailable"
+ 
+ 
++# uvicorn, which serves notification-service, closes an idle connection after 5 s. A mail that met the close would be lost.
++_MAIL_KEEPALIVE_SECONDS = 3.0
++
++
+ class ServiceState:
+     """Container for service dependencies following Clean Architecture."""
+ 
+@@ -107,14 +119,28 @@ class ServiceState:
          self.session_manager: SessionManager | None = None
          self.session_revoker: SessionRevoker | None = None
          self.rotation_store: RefreshRotationStore | None = None
@@ -56723,7 +56742,7 @@ index ba98412..f1f67be 100644
  
          # State tracking
          self.initialized: bool = False
-@@ -139,6 +160,8 @@ class ServiceState:
+@@ -139,6 +165,8 @@ class ServiceState:
              **self._stats,
              **user_service_stats,
              **session_stats,
@@ -56732,10 +56751,27 @@ index ba98412..f1f67be 100644
              "uptime_seconds": (datetime.now(timezone.utc) - self.start_time).total_seconds(),
          }
  
-@@ -246,6 +269,14 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
+@@ -235,6 +263,15 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
+     preferences_repository = repository_factory.get_preferences_repository()
+     consent_repository = repository_factory.get_consent_repository()
+ 
++    # One client for every mail, built before the first request. Building one makes a TLS context, which holds all other requests
++    # up for some 10 ms. Only an address with an account gets a mail, so that would tell a stranger which one has (MVP-099).
++    mail_client = httpx.AsyncClient(
++        timeout=integration_settings.request_timeout, limits=httpx.Limits(keepalive_expiry=_MAIL_KEEPALIVE_SECONDS))
++    runtime.register_shutdown("mail_client", mail_client.aclose)
++
++    def shared_mail_client() -> nullcontext[httpx.AsyncClient]:
++        return nullcontext(mail_client)  # a mail must not close it
++
+     # --- 4. Domain Layer ---
+     user_service = UserService(
+         user_repository=user_repository,
+@@ -246,6 +283,15 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
          lockout_duration_minutes=settings.security.lockout_duration_minutes,
          verification_token_expiry_hours=settings.service.email_verification_expiry_hours,
          account_token_repository=PostgresAccountTokenRepository(),
++        http_client_factory=shared_mail_client,
 +        erasure_request_repository=PostgresErasureRequestRepository(),
 +        event_plane=runtime.event_plane,
 +        erase_events=erase_user_events if runtime.event_plane is not None else None,
@@ -56747,18 +56783,18 @@ index ba98412..f1f67be 100644
      )
  
      # --- Store in App State ---
-@@ -255,6 +286,10 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
+@@ -255,6 +301,10 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
      state.preferences_repository = preferences_repository
      state.consent_repository = consent_repository
      state.user_service = user_service
 +    state.password_reset = PasswordResetService(
 +        state.password_reset_store, user_repository, password_service, state.session_revoker,
-+        PasswordResetMailer(settings=integration_settings),
++        PasswordResetMailer(settings=integration_settings, http_client_factory=shared_mail_client),
 +    )
  
      state.initialized = True
      app.state.service = state
-@@ -306,6 +341,31 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+@@ -306,6 +356,31 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
          if bridge is not None:
              state.event_bridge = bridge
              runtime.register_shutdown("user_event_bridge", bridge.stop)
@@ -58616,10 +58652,10 @@ index 0ac7621..748c3de 100644
  async def _mark_email_verified(svc: Any, user: Any) -> Any:
 diff --git a/services/user-service/src/password_reset.py b/services/user-service/src/password_reset.py
 new file mode 100644
-index 0000000..6be428c
+index 0000000..25a4b57
 --- /dev/null
 +++ b/services/user-service/src/password_reset.py
-@@ -0,0 +1,475 @@
+@@ -0,0 +1,478 @@
 +"""
 +Solace-AI User Service - the forgotten password (MVP-099).
 +
@@ -58640,7 +58676,7 @@ index 0000000..6be428c
 +import hashlib
 +import secrets
 +from collections.abc import AsyncIterator, Callable
-+from contextlib import asynccontextmanager
++from contextlib import AbstractAsyncContextManager, asynccontextmanager
 +from dataclasses import dataclass
 +from datetime import datetime, timedelta, timezone
 +from typing import Literal, Protocol
@@ -58885,12 +58921,13 @@ index 0000000..6be428c
 +    """Sends the link through notification-service (IF-09, template ``password_reset``)."""
 +
 +    def __init__(
-+        self, *, settings: ServiceIntegrationSettings | None = None,
-+        http_client_factory: Callable[[], httpx.AsyncClient] | None = None,
++        self, *, settings: ServiceIntegrationSettings,
++        http_client_factory: Callable[[], AbstractAsyncContextManager[httpx.AsyncClient]],
 +    ) -> None:
-+        self._settings = settings or ServiceIntegrationSettings()
-+        self._http_client_factory = http_client_factory or (
-+            lambda: httpx.AsyncClient(timeout=httpx.Timeout(self._settings.request_timeout)))
++        """``http_client_factory`` gives the client of one mail. It must not build one each time: that holds every other request
++        up, and only for an address that has an account."""
++        self._settings = settings
++        self._http_client_factory = http_client_factory
 +
 +    async def send(self, user: User, token: str, *, expiry_minutes: int) -> bool:
 +        """Whether the mail was accepted. Never raises, and logs neither the token nor the address."""
@@ -59057,7 +59094,9 @@ index 0000000..6be428c
 +) -> ForgotPasswordResponse:
 +    """Mail a link that sets a new password, at most 3 an hour to one address.
 +
-+    The answer is always the same. The account is looked up after it, so not even its time tells whether there is one.
++    The answer is always the same, and the account is looked up after it, so neither its text nor its time tells whether there
++    is one. The work after it is not the same: an account gets a token and a mail, which costs the process a millisecond or two
++    more. So nothing here may hold the event loop up for longer.
 +    """
 +    from .api_auth import _login_address, _resend_email_allowed
 +
@@ -60601,16 +60640,17 @@ index 3f6626e..56be480 100644
  @pytest.mark.asyncio
 diff --git a/services/user-service/tests/test_mvp_099_password_reset.py b/services/user-service/tests/test_mvp_099_password_reset.py
 new file mode 100644
-index 0000000..a9e775e
+index 0000000..3a41099
 --- /dev/null
 +++ b/services/user-service/tests/test_mvp_099_password_reset.py
-@@ -0,0 +1,646 @@
+@@ -0,0 +1,713 @@
 +"""MVP-099: a locked-out or forgetful user can recover the account by email, safely."""
 +from __future__ import annotations
 +
 +import asyncio
 +import json
 +import re
++import ssl
 +from datetime import datetime, timedelta, timezone
 +from types import SimpleNamespace
 +from typing import Any
@@ -60620,7 +60660,7 @@ index 0000000..a9e775e
 +import httpx
 +import pytest
 +from fastapi import FastAPI
-+from fixtures import InMemoryErasureRequestRepository
++from fixtures import InMemoryAccountTokenRepository, InMemoryErasureRequestRepository
 +from identity_testkit import (
 +    PASSWORD,
 +    bearer,
@@ -60637,6 +60677,7 @@ index 0000000..a9e775e
 +from runtime_fakes import fake_runtime
 +from structlog.testing import capture_logs
 +
++import src.domain.service as domain_service
 +import src.password_reset as password_reset
 +from solace_infrastructure.runtime import StartupDependencyError
 +from solace_security.audit import AuditEventType as E
@@ -60644,6 +60685,7 @@ index 0000000..a9e775e
 +from src import api_auth, identity_wiring, main
 +from src.api import router as users_router
 +from src.config import UserServiceSettings
++from src.domain.entities import User
 +from src.domain.service import ServiceIntegrationSettings, UserService
 +from src.domain.value_objects import AccountStatus, UserRole
 +from src.infrastructure.oauth_google import GoogleIdentity
@@ -60848,6 +60890,16 @@ index 0000000..a9e775e
 +    assert [email for email, _token, _minutes in _mailbox(state)] == ["doc@clinic.invalid"]
 +
 +
++async def test_mvp_099_an_international_domain_gets_its_link_in_either_spelling():
++    """Registration stores such a domain in its ASCII form; its owner types it as they write it."""
++    app, state = build_identity_app()
++    await seed_user(state, email="kim@xn--bcher-kva.example")
++    async with client_for(app) as c:
++        for typed in ("kim@b\u00fccher.example", "Kim@B\u00dcCHER.example", "kim@xn--bcher-kva.example"):
++            assert (await c.post(FORGOT, json={"email": typed})).status_code == 202
++    assert [email for email, _token, _minutes in _mailbox(state)] == ["kim@xn--bcher-kva.example"] * 3
++
++
 +@pytest.mark.parametrize("broken", ["lookup", "issue", "mail"])
 +async def test_mvp_099_a_failure_behind_forgot_changes_no_answer_and_logs_no_secret(monkeypatch, broken):
 +    app, state = build_identity_app()
@@ -60932,6 +60984,60 @@ index 0000000..a9e775e
 +    assert await mailer.send(SimpleNamespace(email=ALICE, display_name="A"), "a+b&c", expiry_minutes=30)
 +    link = bodies[0]["variables"]["reset_link"]
 +    assert link.startswith("https://app.example/reset-password?") and parse_qs(urlsplit(link).query) == {"token": ["a+b&c"]}
++
++
++async def test_mvp_099_no_mail_builds_a_client_or_a_tls_context_of_its_own(monkeypatch):
++    """Building one holds every other request up for some 10 ms, and only for an address that has an account: a stranger who
++    asks for something else right after ``forgot`` could tell. The mails of register, login and resend are sent in the same way."""
++    built: list[str] = []
++    sent: list[str] = []
++    new_client, new_context = httpx.AsyncClient.__init__, ssl.create_default_context
++
++    def client_init(self, *args, **kwargs):
++        built.append("client")
++        new_client(self, *args, **kwargs)
++
++    def tls_context(*args, **kwargs):
++        built.append("tls")
++        return new_context(*args, **kwargs)
++
++    async def handle(self, request: httpx.Request) -> httpx.Response:
++        sent.append(json.loads(request.content)["template_type"])
++        return httpx.Response(202)
++
++    async def fake_headers(target_service, *, on_behalf_of=None):
++        return {}
++
++    monkeypatch.setattr(httpx.AsyncClient, "__init__", client_init)
++    monkeypatch.setattr(ssl, "create_default_context", tls_context)
++    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
++    monkeypatch.setattr(password_reset, "service_auth_headers", fake_headers)
++    monkeypatch.setattr(domain_service, "service_auth_headers", fake_headers)
++    runtime = fake_runtime(redis=None)
++    state = await main.build_user_service_state(runtime, FastAPI())
++    monkeypatch.setattr(state.user_service, "_account_tokens", InMemoryAccountTokenRepository())
++    assert built.count("client") == 1 and "tls" in built  # at the start-up, where nobody waits
++    built.clear()
++    user = User(email=ALICE, password_hash="h", display_name="Alice")
++    for _ in range(2):
++        assert await state.password_reset._mailer.send(user, "raw-token", expiry_minutes=30)
++        assert await state.user_service.send_verification_email(user)
++        assert await state.user_service.send_account_exists_email(user)
++    assert sent == ["password_reset", "email_verification", "account_exists"] * 2 and built == []
++    await runtime.shutdowns["mail_client"]()
++    assert await state.password_reset._mailer.send(user, "raw-token", expiry_minutes=30) is False  # closed
++
++
++async def test_mvp_099_the_mail_client_drops_an_idle_connection_before_the_other_side_does():
++    """uvicorn closes one after 5 s. A mail that met the close would be lost: nothing sends it again."""
++    runtime = fake_runtime(redis=None)
++    state = await main.build_user_service_state(runtime, FastAPI())
++    async with state.password_reset._mailer._http_client_factory() as client:
++        assert client._transport._pool._keepalive_expiry < 5
++        assert client.timeout == httpx.Timeout(state.user_service._integration_settings.request_timeout)
++    assert not client.is_closed
++    await runtime.shutdowns["mail_client"]()
++    assert client.is_closed
 +
 +
 +# --- Setting the password ---
@@ -66396,10 +66502,10 @@ index 0000000..ad31616
 +        assert "stub-oidc" not in repr(warnings)
 diff --git a/services/user-service/tests/test_mvp_226_password_change_guard.py b/services/user-service/tests/test_mvp_226_password_change_guard.py
 new file mode 100644
-index 0000000..0af5671
+index 0000000..01c659e
 --- /dev/null
 +++ b/services/user-service/tests/test_mvp_226_password_change_guard.py
-@@ -0,0 +1,336 @@
+@@ -0,0 +1,356 @@
 +"""MVP-226: a stolen access token cannot brute-force the current password through POST /users/me/password."""
 +from __future__ import annotations
 +
@@ -66432,6 +66538,8 @@ index 0000000..0af5671
 +
 +CHANGE = "/api/v1/users/me/password"
 +REFRESH = "/api/v1/auth/refresh"
++FORGOT = "/api/v1/auth/password/forgot"
++RESET = "/api/v1/auth/password/reset"
 +WRONG = "Wrong-Horse-1"
 +NEW = "Another-Horse-7"
 +RIGHT = {"current_password": PASSWORD, "new_password": NEW}
@@ -66601,6 +66709,18 @@ index 0000000..0af5671
 +# --- Refusals and outages ---
 +
 +
++@pytest.mark.parametrize("weak", ["Short-1", "no-capital-1", "NO-SMALL-1", "No-Digit-Here", "aaaaaaaa", "Aa1" + "x" * 126])
++async def test_mvp_226_a_weak_new_password_is_refused_even_with_the_right_current_one(weak):
++    app, state = build_identity_app()
++    user = await seed_user(state)
++    async with client_for(app) as c:
++        auth = bearer((await login(c))["access_token"])
++        r = await c.post(CHANGE, headers=auth, json={"current_password": PASSWORD, "new_password": weak})
++        assert _error(r) == (422, "VALIDATION_ERROR") and weak not in r.text
++        assert (await state.user_repository.get_by_id(user.user_id)).password_hash == user.password_hash
++        await login(c)
++
++
 +async def test_mvp_226_a_token_without_a_session_is_refused_before_the_password_is_looked_at():
 +    """Nobody could count its guesses."""
 +    app, state = build_identity_app()
@@ -66734,8 +66854,14 @@ index 0000000..0af5671
 +        tokens = await login(c)
 +        assert (await c.post(CHANGE, headers=bearer(tokens["access_token"]), json=RIGHT)).status_code == 204
 +        assert state.stats["password_changes"] == 1
++        await c.post(FORGOT, json={"email": "alice@example.com"})
++        [(_email, token, _minutes)] = identity.reset_mailer.sent
++        assert state.stats["password_changes"] == 1  # a link is no change yet
++        for expected in (200, 400):  # the second use is refused and not counted
++            assert (await c.post(RESET, json={"token": token, "new_password": "Third-Horse-9"})).status_code == expected
++        assert state.stats["password_changes"] == 2
 +        state.user_service._stats["password_changes"] += 1  # as an account setup counts itself
-+    assert state.stats["password_changes"] == 2
++    assert state.stats["password_changes"] == 3
 diff --git a/services/user-service/tests/test_mvp_229_reauth_and_account_deletion.py b/services/user-service/tests/test_mvp_229_reauth_and_account_deletion.py
 new file mode 100644
 index 0000000..5068159
@@ -88821,10 +88947,10 @@ index ffc95c9..c87ec5d 100644
 +    return insert
 diff --git a/tests/realinfra/identity-auth-mfa/test_mvp_099_reset_tokens_real_pg.py b/tests/realinfra/identity-auth-mfa/test_mvp_099_reset_tokens_real_pg.py
 new file mode 100644
-index 0000000..d16ec79
+index 0000000..c820c66
 --- /dev/null
 +++ b/tests/realinfra/identity-auth-mfa/test_mvp_099_reset_tokens_real_pg.py
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,276 @@
 +"""tests/realinfra/identity-auth-mfa/test_mvp_099_reset_tokens_real_pg.py
 +MVP-099 on the migrated schema as solace_app: single use under concurrency, expiry by database time, hash at rest."""
 +from __future__ import annotations
@@ -89006,6 +89132,19 @@ index 0000000..d16ec79
 +    token_hash = await _issued(user_id)
 +    results = await asyncio.gather(*(_complete(token_hash, f"hash-{i}") for i in range(5)))
 +    assert sorted(map(str, results)) == sorted([str(user_id)] + ["None"] * 4)
++    assert (await _row(su, user_id))["password_hash"] == f"hash-{results.index(user_id)}"
++
++
++async def test_mvp_099_a_reset_that_waited_for_the_account_does_not_use_the_link_again(su, insert_minimal_user):
++    """Both have found the unused token before either may go on."""
++    user_id = await _user(su, insert_minimal_user)
++    token_hash = await _issued(user_id)
++    async with su.transaction():
++        await su.execute("SELECT 1 FROM users WHERE id = $1 FOR UPDATE", user_id)
++        both = [asyncio.create_task(_complete(token_hash, f"hash-{i}")) for i in range(2)]
++        assert [await _is_waiting(one) for one in both] == [True, True]
++    results = await asyncio.wait_for(asyncio.gather(*both), 10)
++    assert sorted(map(str, results)) == sorted([str(user_id), "None"])
 +    assert (await _row(su, user_id))["password_hash"] == f"hash-{results.index(user_id)}"
 +
 +

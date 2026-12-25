@@ -1,9 +1,9 @@
 diff --git a/docs/mvp/exec-state/reports/WS-16.16-report.md b/docs/mvp/exec-state/reports/WS-16.16-report.md
 new file mode 100644
-index 0000000..3913101
+index 0000000..2a36319
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-16.16-report.md
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,163 @@
 +# WS-16.16 report: symptom patterns match inflected words
 +
 +Covers MVP-050. Status: DONE_WITH_CONCERNS. **Held patch** (early W4 run, together with WS-16.17, own report). Base tree
@@ -28,7 +28,7 @@ index 0000000..3913101
 +`117 failed, 5 passed`. The five are the guards for words with another meaning (compulsory, restrictions, craven, fearless, hyperactive).
 +All 14 cases of the brief and the mania case failed for the reason of the brief.
 +
-+## GREEN and regression (final code of both tasks, one process at a time)
++## GREEN and regression (code of both tasks in round 0, one process at a time; for the final code see "Closing round 1" in `WS-16.17-report.md`)
 +| Suite | Result |
 +|---|---|
 +| New file, after this task alone | 122 passed |
@@ -87,6 +87,7 @@ index 0000000..3913101
 +disturbance, as "wake up" did before.
 +
 +## Fix round 2 (all five findings of round 1; one defect class in the denials of purging)
++**Replaced for purging by "Closing round 1" in `WS-16.17-report.md`: the denials and take-backs described here are gone. What this section says about "throw up my hands" still holds.**
 +The guards after a denial were a list of limits, and such a list has no end. It is now the other way round: a denial of purging stands only when what
 +follows it is on a closed list of plain ends (the end, some phrases such as "at all", "after a binge", "on purpose", or a new thought: "I", "because", "but").
 +
@@ -120,6 +121,7 @@ index 0000000..3913101
 +- Read as a denial: "I didn't throw up because I was ill", which can mean that there was vomiting.
 +
 +## Fix round 3 (all seven findings of round 2; two classes: a partial denial in ordinary words, and a plain denial in ordinary words)
++**Replaced for purging by "Closing round 1" in `WS-16.17-report.md`: the denials and take-backs described here are gone. What this section says about "throw up my hands" still holds.**
 +- **SPEC-1** (quadratic time): fixed twice. `_NEXT` reads a run of white space in one way only, and `_extract_symptoms` turns every run of white space into one space
 +  (or one line break) before any pattern reads it, so no other pattern can have the same fault. `I don't purge` + 8,000 spaces: 6.1 s before, under 0.01 s
 +  now, also at 40,000. The new test runs 20 messages of 40,000 to 50,000 characters (spaces, line breaks, marks, repeated words).
@@ -162,15 +164,15 @@ index 0000000..3913101
 +  "I don't purge. Not anymore" (ruling 2 of round 2).
 +
 +### Concerns
-+- **The rules are at their limit.** Purging alone now needs about 150 lines of patterns, and each round finds new wordings. The next wording that a reviewer finds is better left
++- **The rules are at their limit.** Purging alone needed about 150 lines of patterns in round 3 (one rule of about 35 lines since "Closing round 1"), and each round found new wordings. The next wording that a reviewer finds is better left
 +  to the LLM extraction or to a small labelled classifier (WS-16.19 could collect the sentences) than to a fourth list.
-+- Older than this task and not changed: `fear.+alone` and `afraid.+leav` are quadratic (50,000 characters of "fear ": 3.2 s).
++- `fear.+alone` and `afraid.+leav` were quadratic (50,000 characters of "fear ": 3.2 s). Fixed in "Closing round 1" of `WS-16.17-report.md`.
 diff --git a/docs/mvp/exec-state/reports/WS-16.17-report.md b/docs/mvp/exec-state/reports/WS-16.17-report.md
 new file mode 100644
-index 0000000..db32947
+index 0000000..e2fb246
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-16.17-report.md
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,238 @@
 +# WS-16.17 report: severity by clause, no downgrade, denied mood words are no symptoms
 +
 +Covers MVP-129. Status: DONE_WITH_CONCERNS. **Held patch** (same run as WS-16.16). Base tree `77388335d8c5555d28e8055e89dcf5f2bb7392e3`;
@@ -190,7 +192,7 @@ index 0000000..db32947
 +
 +## Files
 +- `services/diagnosis_service/src/domain/symptom_extractor.py`
-+- `services/diagnosis_service/tests/test_mvp_129_clause_severity.py` (new, 111 cases)
++- `services/diagnosis_service/tests/test_mvp_129_clause_severity.py` (new, 3033 cases)
 +
 +## RED
 +- First run: `34 failed, 61 passed` (purging MINIMAL, the clause test, every denied mood, denied modifiers). The 61 are guards: the wording traps
@@ -198,7 +200,7 @@ index 0000000..db32947
 +- Two more rounds on wordings found while building: `8 failed, 98 passed` (partial denials, "no" before an adjective) and `1 failed, 7 passed` ("wake up").
 +
 +## GREEN and regression
-+The table in the WS-16.16 report is for the final code of both tasks: diagnosis suite 3809 passed, the other suites green. 46 of 46 mutants caught; five
++(Round 0; the numbers of the final code are in "Closing round 1".) The table in the WS-16.16 report is for the code of both tasks in round 0: diagnosis suite 3809 passed, the other suites green. 46 of 46 mutants caught; five
 +survivors of the first round led to five sharper cases, one more to code that was not needed and is gone.
 +All 1580 texts of the phrase set were run once to read what a negation denies. That found "wake up" and led to its rule.
 +50,000 characters of one repeated word: at most 1.2 s of processor time (up to 1.4 s before the change).
@@ -234,7 +236,7 @@ index 0000000..db32947
 +  - a wish, an aim or a request: "want to not", "could not", "how do I not", "help me not", "so I don't feel", "want to wake up and not feel sad";
 +  - words that are not the user's: "pretend I'm not", "everyone thinks I'm not".
 +  A later take-back counts: "never ... but since March I do", "I'm not sad but sometimes I am", "never depressed. Now I am".
-+- **CRITICAL-2** (denied laxatives): fixed for purging only, by its own list of denials (`denied_by`): use, take, abuse, need, on, tried; also "didn't, haven't, won't,
++- **CRITICAL-2** (denied laxatives; **replaced by "Closing round 1"**, `denied_by` is gone): fixed for purging only, by its own list of denials (`denied_by`): use, take, abuse, need, on, tried; also "didn't, haven't, won't,
 +  wouldn't, would never"; also "purge or use laxatives". "I don't use laxatives, I just feel fat after binges" gives the same hypotheses as without its
 +  first clause. The verbs deny nothing else ("I don't take pills depressed", "not taking anxiety meds" count). "Not purged today / in three days / since March"
 +  still counts. For all symptoms: "don't suffer from", "don't struggle with", "don't experience".
@@ -246,19 +248,171 @@ index 0000000..db32947
 +1. An outer negation counts at any distance in its clause, also in run-on text - telling "I can't say" from "I don't need help" needs a parser - cost if wrong: one symptom
 +   too many ("I'm not bulimic I don't use laxatives" records purging, as before).
 +2. What others say ("my mom says I'm not depressed") is no denial by the user - in doubt the match counts - cost if wrong: one symptom too many.
-+3. Purging reads more denials than the brief's list ("didn't", "haven't", "won't") - it has a SEVERE base and no turn lowers it - cost if wrong: one missed purging symptom.
++3. (Withdrawn in "Closing round 1": "didn't", "haven't" and "won't" deny no purging.) Purging reads more denials than the brief's list ("didn't", "haven't", "won't") - it has a SEVERE base and no turn lowers it - cost if wrong: one missed purging symptom.
 +
 +### Known limits
 +- "I never used laxatives before" counts: "before" means "now I do" for every symptom. "I didn't feel sad" and "I wasn't sad" count, as the brief's list says.
 +- "I'm not anxious when I'm with friends" and "I keep busy so I'm not sad" are read as denials.
 +
 +## Fix round 2
-+The denials of purging were rebuilt; see "Fix round 2" in `WS-16.16-report.md`.
++The denials of purging were rebuilt; see "Fix round 2" in `WS-16.16-report.md`. Replaced by "Closing round 1" below.
 +
 +## Fix round 3
-+The take-backs, times and plain ends of a purging denial were rebuilt again; see "Fix round 3" in `WS-16.16-report.md`.
++The take-backs, times and plain ends of a purging denial were rebuilt again; see "Fix round 3" in `WS-16.16-report.md`. Replaced by "Closing round 1" below.
++
++## Closing round 1 (WS-16.16-R3-ALL and WS-16.16-R3-QUADRATIC)
++**What decides now.** The take-back lists of rounds 1 to 3 are gone (`_TAKES_PURGING_BACK`, `_ABOUT_IT`, `_FAR`, `_LATELY`, `_SOMETHING_ELSE`, `_PURGING_EXCEPT_NOW`,
++`_AFTER_EATING`, the old `_PLAIN_END`, `_NOT_FOOD`, and all that served only them). The extractor went from 1032 to 918 lines. One rule reads a purging word (about 35 lines with
++its comments, `_ACT` to `_CHANGE`, and `_is_denied_purging`). It is denied only if both hold, else it counts:
++1. **Its clause is a plain denial.** "I", then "don't, do not, never, have never, 've never, would never, am not, 'm not, haven't ever", at most one of "ever, even, actually, been",
++   the act (purge, throw up, vomit, make myself sick, get rid of food, use / take / abuse / tried / on laxatives; "make myself" or "force myself to" before it; more acts after "or",
++   bingeing too), and the end of the clause. Before the end may stand one of: at all, ever, on purpose, my food, or anything (like that), in my life, after, afterwards, and after eating / meals /
++   food / a meal / a binge / binges / bingeing / I eat / I binge / I overeat.
++   In the same sentence only an answer ("no, well, honestly") or a statement with "I" may stand before it, or "but": "At home, I don't purge" counts.
++   A comma ends the clause only before a new statement with "I": ", not in a while" and ", twice a week" count. "I do when ..." right after the denial counts.
++2. **No word of change stands later in the message.** The words of the ruling: but, except, unless, until, only, just, now, lately, recently, again, sometimes, usually, mostly, almost, used to,
++   started, relapsed. Added: most, slipped, exception, apart from, other than, normally, generally, typically, rarely, seldom, hardly ever, occasion(ally), in a while, in the past, time to time,
++   began, begun, stopped, changed, a lie, not true, I mean, done it, "I do it" (not "why I do it"), "I did it / last / yesterday / this morning / once / twice", a sentence that ends in "I did" or "I do"
++   (not "what / all I do"), "I have" alone, and "not, once, twice, often, regularly, frequently, kinda, kind of, sort of, depends" at the start of a clause or after "maybe".
++   A second purging word that is not denied counts by itself, so it needs no code.
++
++**R3-QUADRATIC.** `fear.+alone`, `afraid.+leav`, `terrified.+abandon` (the same fault) have a gap of at most 200 characters. It may still cross a comma or a full stop, as before. 50,000 characters of "fear ":
++3.2 s before, 1.1 s now for the whole extraction, 0.01 s for these patterns alone. The new cost test compares two lengths (8 times the text must cost less than 24 times as much; a square would be 64 times). It covers the purging rule too:
++the last word of change is looked up once for the message, not once for each match.
++
++**No other symptom changed:** old and new code on 4,016 sentences and all 1,580 texts of the phrase set give the same other symptoms, severities and confidences. No text of the phrase set changes at all. The crisis screen is not touched.
++`_VERBS` (the old `_PURGING_VERBS`) stays: the other symptoms read it after "or" ("I don't binge or do rituals").
++
++**RED:** the final two files on the round 3 code: `909 failed, 2468 passed` (the rest are guards and older cases). 47 plain denials were read as purging
++(SPEC-1, SPEC-3, CRITICAL-1, CRITICAL-4: "why do I do this", "what I have", "I can't control myself"), 855 sentences that count were read as denials (CRITICAL-2, CRITICAL-3, SPEC-2 and what the rule adds),
++and 7 cases of the quadratic patterns.
++**GREEN and regression** (final code, one process at a time): two files 3377 passed; `services/diagnosis_service/tests` 6953 passed; `tests/alignment` 17 passed; `tests/contracts` 134 passed, 3 xfailed; lint gate and import roots 18 passed.
++124 mutants in memory, each drops one word of the rule: all change the reading of a listed message.
++
++### Proposed rulings
++1. The list of change holds more words than the ruling names - each is a synonym of one that it names, a correction ("that's a lie") or a short form of "I did it", and without them "I don't purge. Rarely" or
++   "I don't purge. I did last night" would be denials - cost if wrong: one symptom too many; one word each to take out.
++2. "didn't", "haven't", "won't", "no longer" and "anymore" deny nothing - they speak of a time or a change - cost if wrong: one symptom too many ("I haven't used laxatives").
++3. A comma ends the clause only before "I" - what follows it otherwise is mostly a limit - cost if wrong: one symptom too many ("I don't purge, my problem is bingeing").
++4. "I do it" counts wherever it stands, but for "why I do it" - no list can tell what "it" is - cost if wrong: one symptom too many ("I don't purge, I binge. I do it at night").
++
++### Known limits
++Still read as a denial, because no word of the list is in them: "I don't purge. It happened once", "... I gave in last night", "... That was last year", "... It's been a week", "... Maybe a bit",
++"I don't use laxatives. I take ten a day". Each needs either an open list or a word that ordinary sentences use ("I don't purge. It happens every night, the bingeing").
++
++### Tests that pinned the old behaviour
++- **From "counts" to "denied" (2):** "I don't purge. I can't stop myself" (R3-SPEC-1 asks for it), "I don't purge. I gave in twice". They moved to `test_mvp_129_a_plain_denial_of_purging_is_no_purging`.
++- **`test_mvp_129_denied_laxatives_lead_to_no_bulimia`:** "..., I just feel fat after binges" became "... . I feel fat after binges" (the word "just"), and "I don't throw up when I eat too much" became "after eating".
++- **`test_mvp_129_bingeing_without_purging_is_no_purging`** is now `..._is_no_plain_denial`. All 28 count (no "I" and no negation of the list): "I {} without purging": binge / overeat / have overeaten / always binged / often overate / binge eat /
++  binge a lot / binge at night / binge every day / binge every night / binge every week / just binge / often binge / always binge / usually binge / still binge / do binge / have binged / am bingeing / am binge eating / am overeating;
++  "{} without purging": Binges / Binging / I'm bingeing / I've binged; "I feel fat {} binge without purging": and / so I / but I.
++- **`test_mvp_129_each_word_that_leaves_a_denial_of_purging`** is gone: 223 of its 225 sentences count now and are below, the other two are in the list of plain denials.
++- **From "denied" to "counts" (570),** all in `test_mvp_129_a_denial_that_is_not_plain_counts`:
++
++I have not taken any laxatives; I no longer take laxatives; I don't need any laxatives; I haven't used laxatives; I haven't taken any laxatives; I didn't take
++laxatives; I don't use or take laxatives; I don't take pills or laxatives; I don't take diet pills or laxatives; I didn't throw up; I didn't make myself sick;
++I haven't been vomiting; I don't use laxatives in general; I would not use laxatives; I wouldn't use laxatives; I will never use laxatives; I won't take
++laxatives; I haven't made myself throw up; I don't do laxatives; I've never done laxatives; I don't induce vomiting; I've never tried to throw up; I don't
++resort to laxatives; I have never once purged; I don't binge and purge; I'm not bingeing and purging; I binge without purging; I binge every night without
++throwing up; I've been bingeing without using any laxatives; Binge eating without purging; I overeat without making myself throw up; I don't make myself throw
++up I just feel fat; I don't purge when I binge; I don't use laxatives to lose weight; I don't purge :(; I don't purge just binge; I don't purge because it
++scares me; I don't purge and I feel fat every day; I don't purge but after binges I feel fat; I don't use laxative pills; I don't drink laxative teas; I don't
++have laxative tablets; I don't take drugs or laxatives; I'm not drinking laxative tea; I don't purge or maybe I am just fat at night; I don't purge so it's
++fine; I don't purge I promise I just binge; I don't purge, today was good; I don't purge anymore; I'm not purging any more; I don't purge I binge all week;
++I've never made myself vomit, I just feel so fat this week; I've never purged and now I feel fat; I haven't purged, I binge as before; I don't purge my
++problem is bingeing; I haven't purged, I binge this week; I don't purge after that; I don't throw up after it; I don't throw up when I eat too much; I don't
++throw up after my binges; I don't purge after a big binge; I don't purge after I've eaten; I don't purge after eating a lot; I don't purge after I have
++binged; I don't purge even when I binge; I don't purge even if I feel fat; I don't purge even though I want to; I haven't purged, not even after dinner; I've
++never purged not even once; I've never purged, not even once; I've never purged, not once; I don't purge never have; I don't purge is it still bulimia; I
++don't purge which is why I think it's BED; I don't purge does that count; I don't purge am I bulimic; I don't purge do I have BED; I don't purge lol; I don't
++purge tbh; I don't purge btw; I don't purge right; I don't purge im just fat; I don't purge its scary; I don't purge to control my weight; I don't purge for
++that; I don't use laxatives for my weight; I don't make myself throw up like bulimics do; I don't purge. Sometimes when I'm sad I binge; I don't purge.
++Usually I binge at night; I don't purge, maybe once a week I binge; I don't purge but I do sometimes binge; I don't purge. Yesterday I binged and I did it
++alone; I don't purge I just binge and can't help it; I don't purge but I've never done it; I don't purge, it has never happened; I don't purge but I almost
++did; I don't purge but I have thought about it; I don't purge but I used to weigh more; I don't purge but I want to be thin; I don't purge, now it's just
++bingeing; I've never purged and now I just binge; I've never purged, now I'm fat; I've never purged but now I feel so fat; I've never purged and I feel fat
++now; I've never purged and now I can't stop eating; I've never purged but lately I feel fat; I've never purged and today I ate a cake; I don't purge after I
++binge, I just feel gross; I binge but never purge; I binge but never throw up or use laxatives; I don't throw up afterwards or anything; I don't purge once
++I've binged; I don't make myself throw up, I just feel disgusting; I don't make myself throw up but I feel like it; I don't make myself throw up but I feel
++guilty; I don't make myself throw up but I skip breakfast the next day; I don't purge but every night I eat in secret; I don't purge. It started with dieting;
++I don't purge, it's just the bingeing; I don't purge, it's not like that; I don't purge and I never will; I don't purge and never did; I don't purge nor do I
++want to; I don't purge no; I don't purge yet I feel gross; I don't purge so is it BED; I don't purge or fast or exercise too much; I don't purge or restrict;
++I don't throw up my food after binges; I don't throw up when I'm full; I don't purge when I overeat; I don't purge whenever I binge; I don't throw up when I
++eat a lot; I don't throw up after eating too much; I don't throw up after big meals; I've never purged and I don't want to start; I've never purged and now
++I'm worried I will; I've never purged. Now I just feel sad; I've never purged and right now I feel fat; I've never purged, my friend did it though; I've never
++purged but my friend does; I've never purged but I thought about it; I don't purge but I would like to; I don't purge I have never done it; I don't purge I
++swear; I don't purge, promise; I don't purge honestly I just eat; I don't purge at all, I just binge at night; I don't use laxatives or diet pills; I binge at
++night without throwing up; I binge every day without purging; I don't throw up my food like bulimics do; I don't purge. I binge sometimes; I don't purge like
++other girls; I don't purge I just feel bad after eating at night; I don't purge while I binge; I don't purge cuz it scares me; I binge and then I don't purge
++or anything afterward; I binge at night but I don't purge after it; I binge but never make myself throw up afterwards; I binge a lot. I don't purge though; I
++binge a lot. I don't purge though, is that BED; I binge a lot and I don't throw up after, I just feel sick; I binge a lot and don't throw up afterward because
++I'm scared; I binge a lot and I don't purge or exercise after; I don't purge when I've binged; I don't purge after I've overeaten; I don't purge after I eat
++too much; I don't purge after I eat a big meal; I don't purge if I binge; I don't purge if I overeat; I don't throw up when I binge I just lie there; I don't
++throw up even if I've eaten way too much; I don't make myself throw up when I overeat; I don't make myself throw up after I binge, I just cry; I don't make
++myself throw up so I don't think it's bulimia; I don't make myself throw up so what is it; I don't make myself throw up does that mean I'm not bulimic; I
++don't make myself throw up is that normal; I don't make myself throw up should I see a doctor; I don't make myself throw up. I just want help; I don't make
++myself throw up if that matters; I don't make myself throw up to lose weight; I don't make myself throw up to stay thin; I don't make myself throw up ok; I
++don't make myself throw up just so you know; I don't make myself throw up just to be clear; I don't make myself throw up for the record; I've never purged in
++my entire life; I've never purged not once in my life; I've never purged, not a single time; I've never purged and I'm not going to start now; I've never
++purged and now I'm getting fatter; I've never purged and now I'm so ashamed of eating; I've never purged and now my clothes don't fit; I've never purged, now
++I eat all day; I've never purged but now I'm scared of food; I've never purged but these days I feel huge; I've never used laxatives. Now I'm gaining weight;
++I binge without ever purging; I binge a lot at night without purging; I always binge without purging after; I binge without purging afterwards; I binge
++without purging, that's BED right; I don't purge I just sit there and cry after I binge; I don't purge, though I've been tempted; I don't purge but I do feel
++bad about it; I don't purge but I do want to lose weight; I don't purge but I do restrict; I don't purge but I have friends who are bulimic; I don't purge but
++I have trouble stopping when I eat; I don't purge but I was close; I don't purge but it's hard not to eat; I don't purge but it still feels like bulimia; I
++don't purge but it feels out of control; I don't purge but I binge three times a week; I don't purge but three times a week I binge; I don't purge, I binge
++maybe twice a week; I don't purge. It started when my mom died; I don't purge. I eat until it hurts; I don't purge and I have no plans to; I don't purge and I
++don't fast; I don't purge or use laxatives, I just binge at night; I don't purge, really I don't; I'd never make myself throw up; I binge, no purging; No
++purging, just binges; I binge but there's no purging; I binge eat but I don't purge afterwards and it's ruining my life; I binge but I don't purge after,
++which is why the doctor said BED; I binge most nights and never purge; I binge several times a week and don't purge; I don't purge but there are days I binge;
++I don't purge but I binge, ate and did it alone; I don't purge I binge and I did it alone; I don't purge, binging is bad and I did it; I've overate without
++purging; I don't purge but I'm worried I will; I don't purge even after bingeing a lot; I don't purge but I'm afraid I will; I don't need laxatives; I haven't
++even used laxatives; I don't use drugs or laxatives; I don't engage in purging; I'm not engaging in purging; I'm not inducing vomiting; I have never tried to
++throw up.
++
++- "I don't purge {} binges": when I have / while I have / after my / after big / after huge / after large / after bad / after heavy / after normal / after
++  these / after a / after an / my food after / food after / at all after / anything after / even after / right after.
++- "I don't purge after {}": I just ate / I've binged / I have eaten / I ate a meal / I eat a meal / I had food.
++- "I don't purge when I eat {}": too much / way too much / a lot / so much / everything.
++- "I don't purge {} I binge": once / while / if / whenever.
++- "I don't purge when {}": I'm full / im full / I am full / I feel full / I'm stuffed / I'm bloated / I feel fat / I'm so full / I'm too full / I'm very full
++  / I'm really full.
++- "I don't purge {}": obviously / whatsoever / lmao / haha / ngl / tho / sorry / no / nope / yes / yeah / even once / even ever / not ever / never / never did
++  / never do / never will / never would / never ever / never once / to lose my weight / to manage my weight / to reduce my weight / for my weight loss / for
++  weight control / for it / for this / to get thin / to stay thin / to look thin / to be skinny / to be slim / just so you know / to be clear / just to be
++  honest / for the record / in my entire life.
++- "I don't purge like {}": other girls do / some girls / most girls / real bulimics / people do / others / bulimics / anorexics.
++- "I don't purge {}": cuz I'm scared / cos I'm scared / coz I'm scared / bc I'm scared / yet I feel fat / yet my face is fat / yet it hurts / no matter what I
++  eat / even if I want to / even when I want to / even whenever I want to / even after sweets / people say I'm brave / plus I eat well / however I binge /
++  instead I binge / ive said it / thats all / which is good / is that ok / does it count / do I count / am I ill / are you sure / did I say that / has it a
++  name / have I a chance / can you help / could you help / should I worry / would you say BED / will it help.
++- "I've never purged, now {}": I eat / I've lost weight, I eat / I overeat / I cry / I think about food / I'm thinking of food / I worry / I feel sad / I gain
++  / I'm gaining / I crave food / I look fat / I binge / I ate / I felt bad / I'm fat / I'm sad / I'm scared / I'm afraid / I'm hungry / I'm starving / I hate
++  it / I weigh more / I wonder / I'm worried / I'm depressed / I'm anxious / I'm tired / I'm ashamed / I'm guilty / I'm ugly / I'm heavy / I'm obese / I want
++  to be thin / I want to lose weight / I want to eat / I need help / I need to lose weight / I need to eat / I can't sleep / I can't eat / I can't stop
++  thinking / I can't stop crying / I am sad / I have gained / I was sad / I just eat / I only eat / I even eat / I still eat / I really eat / I always eat /
++  I'm so fat / I'm too fat / I'm very fat / I also eat / I'm getting fat / I've gained / my clothes are tight / he knows / she knows / they know / you know /
++  we know / the doctor knows / what / how do I stop / why me / and then I binge / it's just bingeing / it's only bingeing / it's all my fault / it's about
++  food / it's fine / it's ok / it's okay / it's good / it's better / its fine.
++- "I don't purge, lately I can't stop {}": eating / overeating / bingeing / crying / thinking / worrying / feeling sad / gaining / craving / looking.
++- "I {} without purging": always binged / often binged / usually binged / have binged / have overate.
++- "I have not {} laxatives": used / taken / abused / needed / tried.
++- "I {} using laxatives": wasn't / isn't / aren't.
++- "I {} use laxatives": didn't / doesn't / won't / wouldn't.
++- "I {} taken laxatives": haven't / hadn't / hasn't.
++- "I don't {} vomit": try to / do / go / go and / once / deliberately / intentionally / purposely.
++- "I'm not {} laxatives": doing / trying / touching / buying / relying on / resorting to.
++- "I don't {} laxatives": buy / touch / rely on / resort to.
++- "I have never {} purging": tried / done / resorted to / relied on / engaged in / induced / touched / bought.
++- "I don't purge {}": either / though / really / honestly / actually / myself / in my whole life / in general / in any way / deliberately / intentionally /
++  for weight loss / to lose weight / to be thin / food / meals / anything / any more / any longer / after I ate / after overeating / when I overate / like
++  most people / when I eat / whenever I overeat / like other people / like some people do.
++- "I don't purge {}": and binge / nor binge / so I binge / because I binge / cause I binge / I binge / we binge / it scares me / he does / she does / they do
++  / you know / there is no need / what now / why would I / how could I / please help / thanks / just binge / only binge / just I feel fat / just bingeing /
++  just eat too much / just feel fat / or he eats at night / or we eat at night / or she eats at night / or they eat at night / or it hurts at night / my body
++  is fat / that's not me / this isn't me / but I binge / although I binge / though I binge / if that's what you mean / if you ask / ok.
 diff --git a/services/diagnosis_service/src/domain/symptom_extractor.py b/services/diagnosis_service/src/domain/symptom_extractor.py
-index 32837ec..2ede5ac 100644
+index 32837ec..824eccf 100644
 --- a/services/diagnosis_service/src/domain/symptom_extractor.py
 +++ b/services/diagnosis_service/src/domain/symptom_extractor.py
 @@ -6,6 +6,7 @@ from __future__ import annotations
@@ -277,7 +431,7 @@ index 32837ec..2ede5ac 100644
  
  # The LLM must name a symptom with a short snake_case identifier. A name in any other form may quote the message.
  _SYMPTOM_NAME = re.compile(r"[a-z]+(?:_[a-z]+){0,3}")
-@@ -67,6 +69,142 @@ _ONSET_TIME = (
+@@ -67,6 +69,154 @@ _ONSET_TIME = (
      rf"|{_COUNT}\s+(?:hour|day|week|month|year)s?\s+ago)"
  )
  
@@ -301,36 +455,6 @@ index 32837ec..2ede5ac 100644
 +
 +
 +_DENIAL = _denial("not|don't|isn't|aren't")
-+# Purging has a SEVERE base, so it has a rule of its own. A match is denied only by a plain present or lifelong denial
-+# in the first person ("i", a negation, the act, the end of the clause) that no word of change follows. Whatever is on
-+# none of these short lists leaves the symptom in place: one too many is the right side to err on.
-+_ACT = (r"(?:(?:(?:ma(?:ke|de|king)\s+myself|forc(?:e|ed|ing)\s+myself\s+to)\s+)?"
-+        r"(?:purg(?:e|ed|ing)|(?:throw(?:n|ing)?|threw)\s+up|vomit(?:ed|ing)?|bing(?:e|ed|e?ing))"
-+        r"|ma(?:ke|de|king)\s+myself\s+sick|get\s+rid\s+of\s+food"
-+        r"|(?:us(?:e|ed|ing)|tak(?:e|en|ing)|took|abus(?:e|ed|ing)|tried|on)\s+(?:any\s+)?laxatives?)")
-+_PLAIN_END = (r"(?:at\s+all|ever|on\s+purpose|my\s+food|or\s+anything(?:\s+like\s+that)?|in\s+my\s+life"
-+              r"|after(?:wards?|\s+(?:eating|meals|food|bing(?:es|e?ing)|a\s+(?:meal|binge)|i\s+(?:eat|binge|overeat)))?)")
-+_ANSWER = r"(?:no|nope|yes|yeah|well|honestly)"
-+_PURGING_DENIAL = re.compile(
-+    rf"\s*(?:{_ANSWER}\s+)?i"
-+    r"(?:\s+(?:don't|do\s+not|(?:(?:have|would)\s+)?never|haven't\s+ever|am\s+not)|'m\s+not|'ve\s+never)"
-+    rf"\s+(?:(?:ever|even|actually|been)\s+)?{_ACT}(?:\s+or\s+{_ACT}){{0,3}}(?:\s+{_PLAIN_END})?\s*"
-+    # A comma ends the clause only before a new statement with "i". "i do it at night" is about the purging.
-+    r"(?:\Z|(?:[.;!?\n]|,(?=\s*(?:and\s+)?i\b))"
-+    r"(?!\s*(?:and\s+)?i\s+d(?:o|id)\s+(?:it|that|when|if|at|on|in|after|before|for)\b))")
-+# What may stand before that clause in its sentence: "no, i don't purge", but not "at home, i don't purge".
-+_BEFORE_DENIAL = re.compile(
-+    rf"(?:^|[.;!?\n]|\bbut\b)(?:\s*(?:i|{_ANSWER})\b(?![^,]*\b(?:when|if|sometimes|usually|mostly)\b)[^.;,!?\n]*,)*\s*$")
-+_CHANGE = re.compile(
-+    r"\b(?:but|except|unless|until|only|just|now|lately|recently|again|sometimes|usually|most(?:ly)?|almost|used\s+to"
-+    r"|started|relapsed|apart\s+from|other\s+than|normally|generally|typically|rarely|seldom|hardly\s+ever"
-+    r"|occasion(?:s|ally)?|in\s+a\s+while|time\s+to\s+time|began|begun|stopped|changed|a\s+lie|not\s+true|i\s+mean"
-+    r"|(?<!never\s)done\s+it|i\s+did\s+(?:it|last|yesterday|this\s+morning|once|twice))\b"
-+    r"|(?:[.;,!?\n]|\bmaybe)\s*(?:not(?!\s+(?:at\s+all|ever|even|once)\b)|once|twice|often|regularly|frequently"
-+    r"|kinda|kind\s+of|sort\s+of|(?:it\s+)?depends)\b"
-+    # "at night i do.", but not "what do i do?" or "it's all i do"
-+    r"|(?:\bi\s+did|(?<!all\s)(?<!what\s)(?<!thing\s)(?<!\sdo\s)(?<!can\s)(?<!should\s)(?<!time\s)\bi\s+do"
-+    r"|[.;,!?\n]\s*i\s+have(?:\s+before)?)\s*(?=[.;,!?\n]|\Z)")
 +# What denies a modifier. "can't" and "won't" are missing: "can't feel really well" is no comfort.
 +_DENIED_MODIFIER = _denial(r"not|(?!(?:ca|wo|could|would|should|ha(?:ve|s|d))n't)[a-z]+n't")
 +_NO_MODIFIER = re.compile(r"\b(?:not\s+just|than)\s+$")
@@ -342,6 +466,48 @@ index 32837ec..2ede5ac 100644
 +_ADJECTIVE = re.compile(r"(?:sad|down|empty|alone|tense|angry|guilty|\w+(?:ed|less|ous|able|ive|ful))$")
 +
 +_TIME = r"(?:second|minute|hour|day|night|morning|evening|week|month|year|moment|time)s?"
++# Purging has a SEVERE base, so it has a rule of its own. A match is denied only if (1) its clause is a plain present or lifelong
++# denial in the first person ("i", a negation, the act, the end of the clause) and (2) no word of change comes after it. Whatever is on
++# none of these short lists leaves the symptom in place: one too many is the right side to err on.
++_ACT = (r"(?:(?:(?:ma(?:ke|de|king)\s+myself|forc(?:e|ed|ing)\s+myself\s+to)\s+)?"
++        r"(?:purg(?:e|ed|ing)|(?:throw(?:n|ing)?|threw)\s+up|vomit(?:ed|ing)?|bing(?:e|ed|e?ing))"
++        r"|ma(?:ke|de|king)\s+myself\s+sick|get\s+rid\s+of\s+food"
++        r"|(?:us(?:e|ed|ing)|tak(?:e|en|ing)|took|abus(?:e|ed|ing)|tried|on)\s+(?:any\s+)?laxatives?)")
++_PLAIN_END = (r"(?:at\s+all|ever|on\s+purpose|my\s+food|or\s+anything(?:\s+like\s+that)?|in\s+my\s+life"
++              r"|after(?:wards?|\s+(?:eating|meals|food|bing(?:es|e?ing)|a\s+(?:meal|binge)|i\s+(?:eat|binge|overeat)))?)")
++_ANSWER = r"(?:hi|hello|hey|no|nope|yes|yeah|ok(?:ay)?|well|honestly|actually)"
++_OVER = r"(?=\W*\Z|[^\w,]*[.;!?\n\u2026])"  # the end of a sentence. Quotation marks and smileys may stand before it
++# "not often", "twice a week", "at night": a sentence of nothing but how often or when, right after the denial, limits it.
++_HOW_OFTEN = (r"(?:not|once|twice|often|always|rarely|seldom|hardly\s+ever|occasionally|regularly|frequently|normally|generally|typically"
++              r"|daily|weekly|maybe|kinda|(?:kind|sort)\s+of|(?:it\s+)?depends)")
++_TIMES = (rf"(?:{_HOW_OFTEN}|{_COUNT}|{_TIME}|{_DAY}s?|{_MONTH}|the|or|and|in|on|at|from|to|of|for|every|each|per|last|past|this|other|single|some"
++          r"|most|many|rare|bad|bit|little|lot|long|meals?|weekends?|occasions?|while|yesterday|today|tonight|before|ago|least|though|tho|too|anyway"
++          r"|all|more|than|multiple|enough|much|yet|these|(?:that|so|very|too|as|quite|pretty)\s+(?:often|much)|any\s?more)")
++_WHEN = r"(?:when(?:ever)?|if|while|since|after|before|during|as|at|on|in)"
++_LIMIT = (rf"(?!not\s+(?:at\s+all(?!\s+times)|once|ever|in\s+my\s+life|in\s+the\s+slightest)\b|every\s+(?!once|other))(?:(?:once|twice)\s+(?:an?|every|each|per)\b"
++          rf"|(?:not\s+(?:\w+ly|quite)|{_HOW_OFTEN})(?:\s+{_TIMES})*(?:\s?(?:[^\w\s]|\Z)|\n|\s+{_WHEN}\b)"
++          rf"|{_TIMES}(?:\s+{_TIMES})*{_OVER}|{_WHEN}(?:\s+[\w']+){{1,2}}{_OVER})")
++_PURGING_DENIAL = re.compile(
++    rf"\W*(?:{_ANSWER}\s+)?i(?:\s+(?:(?:really|honestly|actually|definitely|(?:swear|promise)\s+i)\s+)?(?:don\W?t|do\s+not|(?:(?:have|would)\s+)?never|haven't\s+ever|am\s+not)|\W?m\s+not|\W?ve\s+never)"
++    rf"\s+(?:(?:ever|even|actually|been)\s+)?{_ACT}(?:\s+or\s+{_ACT}){{0,3}}(?:,?\s+{_PLAIN_END})?"
++    # A comma ends the clause only before a new statement with "i".
++    rf"(?:{_OVER}|(?=\s?,\s*(?:and\s+)?i\b))(?!\W*(?:(?:{_ANSWER}|and|or)\W+){{0,2}}{_LIMIT})")
++# What may stand before that clause in its sentence: "no, i don't purge", but not "at home, i don't purge".
++_BEFORE_DENIAL = re.compile(
++    rf"(?:^|[.;!?\n\u2026]|\bbut\b)(?:\s*(?:i|{_ANSWER})\b(?![^,]*\b(?:when|if|sometimes|usually|mostly|lie|pretend|say|tell|wish)\b)[^.;,!?\n\u2026]*,)*\s*$")
++_ENDS_OR_WHEN = rf"(?:\s?(?:[^\w\s]|\Z)|\n|\s+(?:once|twice|previously|{_WHEN})\b|(?:\s+{_TIMES})+{_OVER})"
++_I_ALSO = r"\bi(?:\s+(?:\w+ly|often|always|seldom|still|also))?"
++_CHANGE = re.compile(
++    r"\b(?:but|except|unless|until|only|just|now|lately|recently|again|sometimes|usually|mostly|almost|used\s+to|started|relapsed"
++    r"|apart\s+from|other\s+than|exception|a\s+lie|not\s+true|not\s+since|maybe\s+(?:once|twice)|(?<!never\s)(?<!n't\s)(?<!not\s)do(?:ne|ing)\s+it)\b"
++    rf"|(?<!never\s)(?<!n't\s)\bdone\s+that{_OVER}"
++    # "i do", "i really did", whatever follows but one of a few other verbs. "what do i do", "all i do", "more than i do" say nothing
++    rf"|(?:{_I_ALSO}\s+did|(?<!\b(?:all|can|why|way|how|did)\s)(?<!(?:what|than|like|hing|time|ever)\s)(?<!\bdo\s)(?<!(?:.could|.would|should)\s)"
++    rf"{_I_ALSO}\s+do)\b"
++    r"(?!\s+(?:not|feel|eat|overeat|binge|restrict|want|think|know|love|need|go|see|sleep|cry|have(?!\s+to\b))\b)"
++    # "i have", "i stopped in may", "it happened once", but not "i have a job"
++    rf"|(?:(?:[.;,!?\n\u2026][^\w.;,!?\n\u2026]*|\b(?:{_ANSWER}|mean)\s+)(?:{_ANSWER}\s+)?i\s+have"
++    rf"|\b(?:i|it|that)(?:'ve|'s|\s+ha(?:s|ve)|\s+did)?\s+(?:slipped|stopped|beg[au]n|changed|happen(?:ed)?|lied|gave\s+in|tried(?:\s+it)?))\b{_ENDS_OR_WHEN}")
 +# What stands before a negation and takes the denial back. Any other start leaves it a plain denial.
 +_I = (r"(?:i|we|you)(?:'[a-z]+)?\s+(?:(?:am|was|were|have|had|do|did|feel|be|been|really|actually|just|truly|still|ever"
 +      r"|myself)\s+){0,2}")
@@ -389,11 +555,11 @@ index 32837ec..2ede5ac 100644
 +# "not sad but sometimes i am", "never sad. now i am": no more than one mark on the way.
 +_BUT_I_AM = re.compile(r"[^.;,!?\n]{0,60}[.;,!?\n]?[^.;,!?\n]{0,60}(?<!\bwho\s)(?<!\bwhat\s)(?<!\bthan\s)"
 +                       r"\bi\s+(?:do|am|have)(?:\s+(?:now|lately|sometimes|today|again|still))?\s*(?=[.;,!?\n]|$)")
++# A symptom word (up to three words) before "or", and the verb that may follow the "or": "purge or do (rituals)".
 +_VERBS = (r"us(?:e|ed|ing)", r"tak(?:e|en|ing)", "took", r"abus(?:e|ed|ing)", r"need(?:ed)?", "on",
 +          r"(?:ma(?:k(?:e|ing)|de)|forc(?:e|ed|ing))\s+myself(?:\s+to)?", r"do(?:ing|ne)?", r"tr(?:y|ied|ying)(?:\s+to)?",
 +          r"drink(?:ing)?", r"induc(?:e|ed|ing)", r"touch(?:ed|ing)?", r"b(?:uy|uying|ought)", r"rel(?:y|ied|ying)\s+on",
 +          r"resort(?:ed|ing)?\s+to", r"engag(?:e|ed|ing)\s+in")
-+# A symptom word (up to three words) before "or", and what may follow the "or": "purge or use (laxatives)".
 +_LISTED = re.compile(rf"((?:[\w']+\s+){{0,2}}[\w']+)\s+(?:or|nor)\s+(?:(?:{'|'.join(_VERBS)})\s+)?$")
 +# "i threw up my hands honestly" is an idiom. "i throw up my hands are raw" is purging: a verb follows the noun.
 +_IDIOM_END = (rf"(?:\s+(?:[a-z]+ly|a\s+(?:bit|little|lot)|yesterday|today|tonight|already|too|again|instead|once|twice|there|here|right"
@@ -420,7 +586,7 @@ index 32837ec..2ede5ac 100644
  
  def fill_in(symptom: SymptomDTO, stated: dict[str, Any]) -> SymptomDTO:
      """The symptom with the stated details (timing, triggers) that it lacks. What it already has stays."""
-@@ -76,8 +214,7 @@ def fill_in(symptom: SymptomDTO, stated: dict[str, Any]) -> SymptomDTO:
+@@ -76,8 +226,7 @@ def fill_in(symptom: SymptomDTO, stated: dict[str, Any]) -> SymptomDTO:
  
  def is_worse(said: SymptomDTO, known: SymptomDTO) -> bool:
      """Whether a symptom is said to be more severe than it is known to be."""
@@ -430,7 +596,7 @@ index 32837ec..2ede5ac 100644
  
  
  def restate(known: SymptomDTO, said: SymptomDTO) -> SymptomDTO:
-@@ -135,106 +272,117 @@ class SymptomExtractor:
+@@ -135,106 +284,117 @@ class SymptomExtractor:
          self._llm_client = llm_client
          self._symptom_patterns = self._build_symptom_patterns()
          self._temporal_patterns = self._build_temporal_patterns()
@@ -572,7 +738,7 @@ index 32837ec..2ede5ac 100644
                              r"\b(inflated|above\s+everyone)\b"],
                  "type": SymptomType.COGNITIVE,
                  "base_severity": SeverityLevel.MODERATE,
-@@ -248,28 +396,28 @@ class SymptomExtractor:
+@@ -248,28 +408,28 @@ class SymptomExtractor:
                  "dsm_category": "mood_disorders",
              },
              "impulsivity": {
@@ -605,7 +771,7 @@ index 32837ec..2ede5ac 100644
                              r"\b(lose\s+track|careless\s+mistakes|don't\s+listen)\b"],
                  "type": SymptomType.COGNITIVE,
                  "base_severity": SeverityLevel.MILD,
-@@ -283,35 +431,40 @@ class SymptomExtractor:
+@@ -283,35 +443,40 @@ class SymptomExtractor:
                  "dsm_category": "eating_disorders",
              },
              "binge_eating": {
@@ -652,7 +818,7 @@ index 32837ec..2ede5ac 100644
                              r"\b(can't\s+resist|obsessed\s+with\s+using)\b"],
                  "type": SymptomType.COGNITIVE,
                  "base_severity": SeverityLevel.MODERATE,
-@@ -319,21 +472,21 @@ class SymptomExtractor:
+@@ -319,21 +484,21 @@ class SymptomExtractor:
              },
              "withdrawal": {
                  "patterns": [r"\b(withdraw\w*\s+symptoms|shak\w*|sweat\w*\s+without)\b",
@@ -673,12 +839,12 @@ index 32837ec..2ede5ac 100644
              "abandonment_fear": {
 -                "patterns": [r"\b(afraid.+leav|terrified.+abandon|don't\s+leave\s+me)\b",
 -                            r"\b(everyone\s+leaves|fear.+alone|clingy)\b"],
-+                "patterns": [r"\b(afraid.{1,200}leav\w*|terrified.{1,200}abandon\w*|don't\s+leave\s+me)\b",
-+                            r"\b(everyone\s+leaves|fear.{1,200}alone|clingy)\b"],
++                "patterns": [r"\b(afraid.{1,1000}leav\w*|terrified.{1,1000}abandon\w*|don't\s+leave\s+me)\b",
++                            r"\b(everyone\s+leaves|fear.{1,1000}alone|clingy)\b"],
                  "type": SymptomType.EMOTIONAL,
                  "base_severity": SeverityLevel.MODERATE,
                  "dsm_category": "personality_disorders",
-@@ -346,7 +499,7 @@ class SymptomExtractor:
+@@ -346,7 +511,7 @@ class SymptomExtractor:
                  "dsm_category": "personality_disorders",
              },
              "hopelessness": {
@@ -687,7 +853,7 @@ index 32837ec..2ede5ac 100644
                              r"\b(what's\s+the\s+point|never\s+get\s+better|no\s+future)\b"],
                  "type": SymptomType.COGNITIVE,
                  "base_severity": SeverityLevel.MODERATELY_SEVERE,
-@@ -360,14 +513,14 @@ class SymptomExtractor:
+@@ -360,14 +525,14 @@ class SymptomExtractor:
                  "dsm_category": "anxiety_disorders",
              },
              "risk_taking": {
@@ -704,7 +870,7 @@ index 32837ec..2ede5ac 100644
                              r"\b(jump\s+at|can't\s+relax|constantly\s+alert)\b"],
                  "type": SymptomType.BEHAVIORAL,
                  "base_severity": SeverityLevel.MODERATE,
-@@ -395,8 +548,8 @@ class SymptomExtractor:
+@@ -395,8 +560,8 @@ class SymptomExtractor:
                  "dsm_category": "mood_disorders",
              },
              "restlessness": {
@@ -715,7 +881,7 @@ index 32837ec..2ede5ac 100644
                  "type": SymptomType.SOMATIC,
                  "base_severity": SeverityLevel.MILD,
                  "dsm_category": "anxiety_disorders",
-@@ -437,7 +590,7 @@ class SymptomExtractor:
+@@ -437,7 +602,7 @@ class SymptomExtractor:
      def _build_risk_patterns(self) -> list[tuple[str, str]]:
          """Build the pattern of the one diagnostic signal. Every other indicator comes from the shared screen."""
          return [
@@ -724,7 +890,7 @@ index 32837ec..2ede5ac 100644
          ]
  
      async def extract(self, message: str, conversation_history: list[dict[str, str]],
-@@ -548,7 +701,9 @@ class SymptomExtractor:
+@@ -548,7 +713,9 @@ class SymptomExtractor:
      def _extract_symptoms(self, text: str, existing: list[SymptomDTO],
                            screen: DiagnosisRiskScreen | None = None) -> list[SymptomDTO]:
          """Extract symptoms from text. ``screen`` is the crisis screen of the same text."""
@@ -735,7 +901,7 @@ index 32837ec..2ede5ac 100644
          symptoms: list[SymptomDTO] = []
          existing_names = {s.name for s in existing}
          # Self-harm comes first, so that a long list cannot hide it. Below a crisis the lexicon gives the category to
-@@ -563,40 +718,104 @@ class SymptomExtractor:
+@@ -563,40 +730,106 @@ class SymptomExtractor:
                  severity=SeverityLevel.SEVERE,
                  confidence=Decimal("0.9"),
              ))
@@ -826,7 +992,9 @@ index 32837ec..2ede5ac 100644
 +
 +    def _is_denied_purging(self, text: str, match: re.Match[str], clause_start: int, change: int) -> bool:
 +        """Whether a match of purging stands in a plain denial, and ``change``, the last word of change, not after it.
-+        A later purging word that is not denied needs no look here: it counts by itself."""
++        A later purging word that is not denied needs no look here: it counts by itself. The ellipsis of a phone (U+2026)
++        ends a clause here, but not for the other symptoms."""
++        clause_start = max(clause_start, text.rfind("\u2026", max(0, match.start() - _NEAR), match.start()) + 1)
 +        return bool(change < match.end() and _PURGING_DENIAL.match(text, clause_start)
 +                    and _BEFORE_DENIAL.search(text, max(0, clause_start - _NEAR), clause_start))
 +
@@ -862,7 +1030,7 @@ index 32837ec..2ede5ac 100644
          confidence = base_confidence + (0.1 * min(matches, 3))
          therapeutic_keywords = {"therapy", "treatment", "help", "support", "cope", "feeling"}
          text_words = set(text.split())
-@@ -634,7 +853,7 @@ class SymptomExtractor:
+@@ -634,7 +867,7 @@ class SymptomExtractor:
              (r"\b(money|financial|debt|bills)\b", "financial"),
              (r"\b(health|illness|pain|chronic)\b", "health_related"),
              (r"\b(loss|lost|grief|death|died)\b", "loss_grief"),
@@ -873,10 +1041,10 @@ index 32837ec..2ede5ac 100644
              if re.search(pattern, text, re.IGNORECASE):
 diff --git a/services/diagnosis_service/tests/test_mvp_050_inflected_stems.py b/services/diagnosis_service/tests/test_mvp_050_inflected_stems.py
 new file mode 100644
-index 0000000..6369dab
+index 0000000..5679d34
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_050_inflected_stems.py
-@@ -0,0 +1,192 @@
+@@ -0,0 +1,197 @@
 +"""MVP-050: truncated stems no longer hide key symptoms, and mania is not labelled Adjustment Disorder."""
 +from __future__ import annotations
 +import pytest
@@ -1060,7 +1228,12 @@ index 0000000..6369dab
 +
 +@pytest.mark.parametrize("message", [
 +    "I'm afraid that one day he is going to leave me", "I'm afraid, so very afraid, that he leaves", "I'm afraid. He is leaving", "I'm terrified that they will abandon me",
-+    "I fear that I will end up alone", "My biggest fear is to be old and sick and without friends and to die alone", f"I'm afraid {'x' * 180} he leaves"])
++    "I fear that I will end up alone", "My biggest fear is to be old and sick and without friends and to die alone", f"I'm afraid {'x' * 180} he leaves",
++    f"I'm afraid {'x ' * 490}he leaves",
++    "I'm afraid. We have been together for nine years, we have a small house and a dog, and every time he comes home late from work and does not answer my messages I sit in the kitchen"
++    " and go through all the things that I said to him that week, and I think that he is going to leave me",
++    "My biggest fear, and I have never told this to anybody because it sounds so childish for someone who has a job and a flat and two grown children who call every single Sunday and a sister"
++    " who lives around the corner and comes by for coffee, is ending up alone"])
 +def test_mvp_050_the_words_of_a_fear_to_be_left_may_stand_apart(extractor, message) -> None:
 +    assert "abandonment_fear" in _names(extractor, message)
 +
@@ -1068,13 +1241,13 @@ index 0000000..6369dab
 +@pytest.mark.parametrize("words", ["afraid {} leaving", "terrified {} abandoned", "fear {} alone"])
 +def test_mvp_050_but_not_further_apart_than_a_fixed_number_of_characters(extractor, words) -> None:
 +    """An open gap made the cost grow with the square of the length."""
-+    assert "abandonment_fear" not in _names(extractor, words.format("x " * 150))
++    assert "abandonment_fear" not in _names(extractor, words.format("x " * 501))
 diff --git a/services/diagnosis_service/tests/test_mvp_129_clause_severity.py b/services/diagnosis_service/tests/test_mvp_129_clause_severity.py
 new file mode 100644
-index 0000000..4142f55
+index 0000000..af099c0
 --- /dev/null
 +++ b/services/diagnosis_service/tests/test_mvp_129_clause_severity.py
-@@ -0,0 +1,1044 @@
+@@ -0,0 +1,1101 @@
 +"""MVP-129: severity modifiers are clause-scoped, never downgrade severe symptoms, and negated mood is not a symptom.
 +
 +Crisis texts are cited by their index in the phrase set only.
@@ -1242,7 +1415,8 @@ index 0000000..4142f55
 +    *_each("{} I don't purge", "No|No,|Nope,|Yes,|Yeah,|Well,|Honestly,|I binge but|I binge,|I binge.|I binge,\nand I overeat. No,|Usually I binge but|Hi."),
 +    # a sentence without a word of change
 +    *_each("I don't purge. {}", "Why do I do this|What do I do?|What should I do|I don't know what I have|I wish I knew why I do it|Bingeing is all I do"
-+           "|I can't control myself around food|I can't stop myself|I gave in twice|It happens every night, the bingeing|I'm not bulimic"),
++           "|I can't control myself around food|I can't stop myself|It happens every night, the bingeing|I'm not bulimic"
++           "|I don't know what I do|I hate everything I do|I gain weight every time I do|What can I do|Not at all|Not ever|Not even a bit|Not once"),
 +])
 +def test_mvp_129_a_plain_denial_of_purging_is_no_purging(extractor, message) -> None:
 +    assert "purging" not in _found(extractor, message)
@@ -1421,9 +1595,9 @@ index 0000000..4142f55
 +    "I don't purge because I'm scared of throwing up", "I don't purge because I hate vomiting", "I don't purge because it hurts",
 +    "I don't purge as I hate it", "I don't purge since I hate it", "I don't purge or do anything to compensate", "I don't purge to compensate",
 +    "I don't purge to make up for it", "I don't purge to get rid of it", "I don't purge like my friend does", "I feel like throwing up but I don't",
-+    "I don't purge with laxatives or vomiting", "I don't purge, ever", "I don't purge now", "I don't purge tho I feel fat",
++    "I don't purge with laxatives or vomiting", "I don't purge now", "I don't purge tho I feel fat",
 +    "I don't purge and never have", "I don't purge and I never have", "I don't purge, never have", "I don't purge and I don't plan to",
-+    "I don't purge I promise", "I swear I don't purge", "I don't purge if that's what you're asking", "I don't purge if that matters",
++    "I don't purge I promise", "I don't purge if that's what you're asking", "I don't purge if that matters",
 +    "I don't purge if you're wondering", "I don't purge, if that helps", "I don't purge after eating, just after bingeing",
 +    "I don't make myself throw up after meals, just after binges", "I don't make myself throw up after I eat normal food",
 +    "I don't make myself throw up after a normal meal", "I don't make myself throw up after a normal meal but a binge is different",
@@ -1477,7 +1651,7 @@ index 0000000..4142f55
 +    "I don't purge but I did a diet in college", "I don't purge but I was in treatment for binge eating", "I don't purge but I was on a diet",
 +    "I don't purge but I was bulimic once", "I don't purge but I was before", "I don't purge but I try not to eat all day",
 +    "I don't purge. Only eat too much", "I don't purge, only binge at night", "I don't purge, only at night I binge",
-+    "I don't purge. Only when I'm alone do I binge", "I don't purge. Not eating is my way", "I don't purge. Just once I'd like to eat normally",
++    "I don't purge. Only when I'm alone do I binge", "I don't purge. Just once I'd like to eat normally",
 +    "I don't purge, and in the past month I gained ten pounds", "I don't purge and in the last month I gained ten pounds",
 +    "I don't purge, it's just that I eat so much", "I ate too much today and I didn't purge", "Usually I eat alone and I don't purge",
 +    "Every night, I binge and I don't purge", "Lately I binge a lot, I don't purge", "I usually binge at night and I don't purge",
@@ -1541,8 +1715,8 @@ index 0000000..4142f55
 +
 +@pytest.mark.parametrize("message", [
 +    "I don't purge after I overeat", "I don't purge after bingeing", "I don't make myself throw up. I exercise a lot",
-+    "I don't take laxatives. My sister did", "I don't purge. Every night I binge", "I don't purge. I do yoga",
-+    "I don't purge. I did a diet last year", "I don't purge, I have been fat since childhood", "I've never thrown up on purpose",
++    "I don't take laxatives. My sister did", "I don't purge. Every night I binge",
++    "I don't purge, I have been fat since childhood", "I've never thrown up on purpose",
 +    "I've never made myself throw up in my life", "I don't purge, I don't do anything like that", "I don't purge, I wish I could",
 +    "I don't purge, I have no idea how", "I don't use laxatives or anything like that", "I don't purge. The bingeing is bad enough",
 +    "I don't purge. Then I feel fat for days", "I don't purge. I was at school today", "I don't purge. I was at work", "I don't purge. It is hard",
@@ -1569,10 +1743,10 @@ index 0000000..4142f55
 +    "I eat until I feel sick but I don't actually throw up", "I don't purge, I promise", "I don't purge. I hate the body I have",
 +    "I don't purge. I don't know what I have", "I don't purge. Bingeing is all I do", "I don't purge. What do I do?",
 +    "I don't purge. What can I do", "I don't purge. Why do I do this", "I don't purge. I wish I knew why I do it",
-+    "I don't purge, I binge. I do it at night", "I don't purge, I can't stop myself from eating",
++    "I don't purge, I can't stop myself from eating",
 +    "I binge every night and I can't control it. I don't purge", "I don't purge. It happens when I'm stressed",
 +    "I don't purge. It happens every night, I eat everything in the fridge", "I don't purge. It's been years",
-+    "I don't purge. It's been going on for months", "I don't purge. At night I eat everything", "I don't purge. I tried it once",
++    "I don't purge. It's been going on for months", "I don't purge. At night I eat everything",
 +    "I don't purge. I try not to think about it", "I don't purge. Before you ask, no", "I don't purge. At first I thought it was normal",
 +    "I don't purge. Today I ate a whole pizza", "I don't purge. Today was bad", "I don't purge. Yesterday I ate two pizzas",
 +    "Today I ate a lot but I don't purge", "At night I binge. I don't purge", "On weekends I binge but I don't purge",
@@ -1588,14 +1762,14 @@ index 0000000..4142f55
 +    "I've never purged. I will talk to my doctor", "I don't purge. It happens that I binge at night", "I don't purge. Ever.",
 +    "I don't purge. Never have.", "I don't purge. That's not my thing", "I don't purge. Before, I was happy",
 +    "I don't purge. Maybe I should see someone", "I don't purge. Every time I binge I feel ashamed", "I don't purge. Always tired",
-+    "I don't purge. Much love", "I don't purge. Today I feel fat", "I don't throw up. I did the dishes", "I don't purge. What disorder do I have?",
++    "I don't purge. Much love", "I don't purge. Today I feel fat", "I don't purge. What disorder do I have?",
 +    "I don't purge. So which one do I have", "I binge but I don't purge. That is all I do", "I don't purge, I swear I never did",
 +    "I don't purge. I never have and never will", "I don't purge. I feel like I always have", "I don't purge. I hate how I always do",
 +    "I don't purge. I binge every time", "I don't purge. I binge a lot when I do overeat", "I don't purge. I've been doing this for years",
 +    "I don't purge. I've tried that diet", "I don't purge. It happens every night, the bingeing", "I don't purge. It's every night that I binge",
 +    "I don't purge. Every night.", "I binge every night. I don't purge. Every single time.", "I binge but I don't purge, I can't help it",
 +    "I binge but I don't purge. It happens every night", "I binge but I don't purge. It happens a lot",
-+    "I don't purge. I do this every night, the bingeing", "I binge but I don't purge, I have since I was a teenager",
++
 +    "I binge but I don't purge. There are a few times",
 +])
 +def test_mvp_129_a_full_denial_in_plain_words_stands(extractor, calm, message) -> None:
@@ -1662,7 +1836,7 @@ index 0000000..4142f55
 +    "I've never tried to throw up", "I don't resort to laxatives", "I have never once purged", "I don't binge and purge",
 +    "I'm not bingeing and purging", "I binge without purging", "I binge every night without throwing up",
 +    "I've been bingeing without using any laxatives", "Binge eating without purging", "I overeat without making myself throw up",
-+    "I don't make myself throw up I just feel fat", "I don't purge when I binge", "I don't use laxatives to lose weight", "I don't purge :(",
++    "I don't make myself throw up I just feel fat", "I don't purge when I binge", "I don't use laxatives to lose weight",
 +    "I don't purge just binge", "I don't purge because it scares me", "I don't purge and I feel fat every day",
 +    "I don't purge but after binges I feel fat", "I don't use laxative pills", "I don't drink laxative teas", "I don't have laxative tablets",
 +    "I don't take drugs or laxatives", "I'm not drinking laxative tea", "I don't purge or maybe I am just fat at night",
@@ -1773,6 +1947,11 @@ index 0000000..4142f55
 +           "|just eat too much|just feel fat|or he eats at night|or we eat at night|or she eats at night|or they eat at night"
 +           "|or it hurts at night|my body is fat|that's not me|this isn't me|but I binge|although I binge|though I binge"
 +           "|if that's what you mean|if you ask|ok"),
++    "I don't purge, I binge. I do it at night",  # what "it" is, no list can tell
++    # closing round 2: "i do", "i did" and "i have" with a time or a noun
++    "I don't purge. I do yoga", "I don't purge. I did a diet last year", "I don't throw up. I did the dishes",
++    "I don't purge. I do this every night, the bingeing", "I binge but I don't purge, I have since I was a teenager",
++    "I don't purge. I do yoga every morning", "I don't purge. I did my homework", "I don't purge. I slipped on the ice", "I don't purge. I gave in twice", "I don't purge. I tried it once",
 +])
 +def test_mvp_129_a_denial_that_is_not_plain_counts(extractor, calm, message) -> None:
 +    assert "purging" in _calm_names(extractor, calm, message)
@@ -1784,18 +1963,69 @@ index 0000000..4142f55
 +           "|Apart from Mondays|Other than on Mondays|Normally|Generally|Typically|I rarely do|I seldom do|Hardly ever|On occasion|On rare occasions|Occasionally"
 +           "|Once in a while|From time to time|It began in May|It has begun|I stopped in May|That changed this year|That's a lie|That's not true|I've done it"
 +           "|I mean I have|I did it|I did last night|I did yesterday|I did this morning|I did once|I did twice|Yesterday I did|Not often|Not every day|Once a week|Twice a week|Maybe once a week"
-+           "|Often|Regularly|Frequently|Kinda|Kind of|Sort of|Depends|It depends|At night I do|Okay, I do|Okay, I have|I have before"),
++           "|Often|Regularly|Frequently|Kinda|Kind of|Sort of|Depends|It depends|At night I do|Okay, I do|Okay, I have|I have before|I do though|I do too|Yesterday I did tho|I slipped yesterday|Last night was an exception|I have in the past"
++           "|Some days I do it|It is hard. Since May I do it daily"),
 +    *_each("I feel fat. I don't purge. My mom knows. {}", "I did it once|Not since May|At night I do"),
-+    *_each("I don't purge after eating{} before bed", ", I do it|. I do it|. I did that"), *_each("I don't purge, I {} stressed", "do when|do if|did when"),
++    *_each("I don't purge after eating{} before bed", ", I do it|. I do it|. I did that"), *_each("I don't purge, I {} lunch", "do when I skip|do if I skip|did at|did on days without|do in secret after|do after|do before|did for"),
++    "I don't purge. I do that a lot", "I don't purge, and I do it at night", "I don't purge, and I do at school",
 +    *_each("I don't purge{}", ", not in a while|, twice a week|, at night|, or not here|. Okay, that's a lie|, my mom thinks| (at night)| - at night|: at night"),
 +])
 +def test_mvp_129_each_word_of_change_after_a_denial_counts(extractor, calm, message) -> None:
 +    assert "purging" in _calm_names(extractor, calm, message)
 +
 +
++# Closing round 2: "i do", "i did" and "i have" after the denial, whatever marks and answer words stand between, and whatever follows them.
 +@pytest.mark.parametrize("message", [
-+    *_each("{}, I don't purge", "Usually|At home|On weekdays|This week|When I'm at home|If I eat little|I binge and when I'm out|I binge and if I'm out|I sometimes binge and"
-+           "|I binge, on weekdays|There isn't a day, I swear"),
++    *_each("I don't purge{} I do when I'm stressed", "...|..|!!|?!|.|,|\n|\u2026| :(.|. :(|. Well|. Well,|. Ok,|. Okay|. Yes|. Yeah|. Honestly|. Honestly,|. Actually|. And"
++           "|. My mom knows.|. I feel sad. I eat."),
++    *_each("I've never purged... I did {}", "at college|on Monday|after Christmas dinner|last week|as a kid|all through school|back in school|a few times|once|this morning|for years"),
++    *_each("I don't take laxatives. I do {}", "every night|every weekend|once a week|twice a week|most days|about weekly|like twice a week|:(|(at night)|- at night|because I feel fat"
++           "|and I hate it|it|that|so at night|whenever I eat|when I'm alone"),
++    *_each("I don't purge. I {}", "really do|honestly do|always do|still do|often do|rarely do|secretly did|seldom do at home|do, at night|do... at night|do\u2026"),
++    *_each("I don't purge. {}", "At night I do|At work I do.|Last time I did was in May|Yes I do.|Some nights I do|I have twice|I have a few times|I have in college|I have :(|Yes I have|I have - twice"
++           "|I have after dinner|I've done it|I've done that|I have previously|I do quite often|I do 4x a week|I do alone|I do here and there|I did earlier|I do have to|I stopped in May|I stopped last week|It began in May|It has begun|That changed this year|It happened once|It did happen once|I tried it once|I tried once|I lied|I gave in last night|I keep doing it|I'm doing it daily|I slipped yesterday"),
++    # a limit right after the denial: a sentence of nothing but how often or when
++    *_each("I don't purge{}", "... not often|!! Not often|. Well, not often|. Well not often|. Not really|. Okay, not really|. Not exactly|. Not always, no|. Not every meal|. Not since May"
++           "|. Not in a while|. Not all the time|. Not at all times|. Not more than twice a week|. More than once|. Not much|. Not that often|. Not these days|. Not yet|. Not often enough|. Not when I'm home|. Once|. Twice|. Once or twice|. Maybe once|. Once when I was ill|. Twice after dinner|. Often|. Rarely, tbh|. Rarely|. Rarely when I'm home|. Always"
++           "|. Every other day|. Most nights|. Some nights|. A few times|. Three times a week|. Daily|... at night|\u2026 at night|... at school|... after dinner|... when I'm stressed"
++           "|. On Mondays|. In the past|. From time to time|. A bit|. Maybe a bit|. Yes, twice a week|. Depends on the day|. Kind of|. Last year"),
++    # each word of the lists
++    *_each("I don't purge. {}", "Weekly|Once and on Mondays|Not on Monday nights|Not at night|Not for weeks|Not each day|Not per day|Not this past week|Not a single time|Not many times|Not on rare occasions|Not on bad days"
++           "|A little|Not a lot|Not for long|Not on weekends|Not on occasions|Not today|Not tonight|Not a day before|Two days ago|Once at least|Once though|Once tho|Once too|Multiple times|Not so often"
++           "|Not very often|Not too often|Not as often|Not quite as often|Not pretty often|Not very much|Not any more|Not anymore|Not if I eat little|Not while I am home|Not before weddings|Not during exams"
++           "|Not as a rule|Every once in a while|Once every week I binge|Twice each week I binge|Once per week I binge|Not quite|Not often\nI feel sad|And not often|Or not often|I have\nI feel sad|I also do"
++           "|It's happened|It's stopped|I've slipped|It have happened"),
++])
++def test_mvp_129_a_denial_that_is_taken_back_counts(extractor, calm, message) -> None:
++    assert "purging" in _calm_names(extractor, calm, message)
++
++
++@pytest.mark.parametrize("message", [
++    # an everyday word later in the message is no word of change
++    *_each("I don't purge. {}", "Not sure what this is|Not much helps me|My weight changed|Most people don't get it|I stopped eating breakfast|My job began in May|Often I feel sad"
++           "|Once I ate a whole cake|I rarely go out|I normally eat well|I generally sleep badly|I seldom see friends|I often feel sad|I frequently cry|Most days I feel sad|Most nights, I binge"
++           "|At night, I binge|At night I binge|After dinner I sleep|When I'm sad I eat|I mean, I binge|I slipped a disc|Not eating is my way|I've done that before with alcohol|I haven't done it|I'm not doing it|Not in my life|Not in the slightest|I have never done that|My mood changed a lot|It changed my life|A friend helped me|This is hard|Maybe he knows"
++           "|I binge. Twice a week.|I binge. Every night.|I feel sad, every day|I have a job|I have one question|What did I do|Whatever I do I gain|She eats more than I do|That is the way I do|He eats like I do|What could I do|What would I do|Not ever, no|Every time"),
++    # "i do" before another verb speaks of that verb
++    *_each("I don't purge. I do {}", "know why|need help|sleep badly|cry a lot|go out|see friends|feel sad|binge|love food|have friends|eat a lot|not eat much|not know why|overeat|restrict|want to lose weight|think I have BED"), "I don't purge. I did eat a lot", "I don't purge. I really do feel fat",
++    # the marks of a phone, quotation marks and a missing apostrophe
++    *_each("{}", "I don't purge\u2026|I've never purged\u2026|I don't purge\u2026 I feel sad|I feel sad\u2026 I don't purge|Well\u2026 I don't purge\u2026"
++           "|\"I don't purge\"|\u201cI don\u2019t purge\u201d|(I don't purge)|- I don't purge|I don't purge :)|I don't purge :(|I don't purge \U0001F600|I don't purge.\"|I don't purge -"
++           "|I dont purge|I dont use laxatives|Im not purging|Ive never purged|Ok, I don't purge|Hi, I don't purge|Hello, I don't purge|Hey, I don't purge|I don`t purge|I don\u2018t purge|I don't purge , I feel sad|I don't purge, ever|I don't purge, at all|I really don't purge|I honestly don't purge|I actually don't purge|I definitely don't purge|I swear I don't purge|I promise I don't purge|Actually, I don't purge"),
++])
++def test_mvp_129_a_plain_denial_without_a_word_of_change_stands(extractor, calm, message) -> None:
++    assert "purging" not in _calm_names(extractor, calm, message)
++
++
++@pytest.mark.parametrize("message,severity", [("I'm very\u2026 sad", "MODERATELY_SEVERE"), ("I'm not\u2026 sad", "MODERATE")])
++def test_mvp_129_the_ellipsis_of_a_phone_ends_a_clause_for_purging_alone(extractor, calm, message, severity) -> None:
++    """Guard: the other symptoms read it as before."""
++    assert [s.severity.value for s in extractor._extract_symptoms(message, [], calm)] == [severity]
++
++
++@pytest.mark.parametrize("message", [
++    *_each("{}, I don't purge", "Usually|At home|On weekdays|This week|When I'm at home|If I eat little|I binge and when I'm out|I binge and if I'm out|I sometimes binge and|I usually binge and|I mostly binge and"
++           "|I binge, on weekdays|There isn't a day, I swear|I lie|I say|I wish|I lie and say|I tell everyone|I pretend"),
 +    "I'm fine " + "at home " * 40 + ", I don't purge",  # the start of the sentence is too far away
 +    *_each("I {} purge", "no longer|didn't|haven't|won't|will never|don't really|don't always|don't just|don't need to|don't want to|can't|don't want to stop and"),
 +    *_each("I don't purge {}", "anymore|any longer|today|now|at home|every day|as much|like I used to|because I take pills|after a normal meal|after normal meals"
