@@ -24,6 +24,7 @@ from services.diagnosis_service.src.domain.differential import (
     DifferentialGenerator,
     DifferentialSettings,
 )
+from services.diagnosis_service.src.domain.models import DiagnosisSessionForbidden
 from services.diagnosis_service.src.domain.service import DiagnosisService, DiagnosisServiceSettings
 from services.diagnosis_service.src.domain.symptom_extractor import (
     SymptomExtractor,
@@ -238,7 +239,7 @@ async def test_mvp_121_the_page_is_captured_before_the_session_store_answers() -
     publisher, seen = CapturingPublisher(), []
 
     class _Store:
-        async def save_session_cas_merge(self, session):
+        async def save_session_cas_merge(self, session, **_):
             return None
 
         async def get_session(self, session_id):
@@ -255,8 +256,8 @@ async def test_mvp_121_a_crisis_in_another_users_session_pages_for_the_caller() 
     svc = _svc(publisher)
     _, sid = await _started(svc)
     caller = uuid4()
-    result = await _assess(svc, HIGH_TEXT, (caller, sid))
-    assert "unauthorized_session" in result.safety_flags
+    with pytest.raises(DiagnosisSessionForbidden):
+        await _assess(svc, HIGH_TEXT, (caller, sid))
     assert [(e.user_id, e.session_id) for e in publisher.events] == [(caller, sid)]
 
 
@@ -390,8 +391,9 @@ async def test_mvp_253_a_failed_page_of_the_extractor_is_reported_with_the_timeo
 async def test_mvp_253_a_refused_turn_also_reports_the_lost_page() -> None:
     svc = _svc(CapturingPublisher(fail=EventPublishError("synthetic")))
     _, sid = await _started(svc)
-    result = await _assess(svc, HIGH_TEXT, (uuid4(), sid))
-    assert "unauthorized_session" in result.safety_flags and result.degraded == [FAILED]
+    with pytest.raises(DiagnosisSessionForbidden) as refused:
+        await _assess(svc, HIGH_TEXT, (uuid4(), sid))
+    assert refused.value.degraded == [FAILED]
 
 
 async def test_mvp_253_a_page_that_is_not_confirmed_at_the_limit_of_the_turn_is_reported_and_goes_on(monkeypatch) -> None:
@@ -642,9 +644,7 @@ async def test_mvp_121_a_crisis_turn_writes_one_outbox_event_with_the_bridge_att
                                                        ("development", "production")])
 async def test_mvp_121_a_strict_start_without_an_event_plane_is_refused(monkeypatch, service_env, bare_env) -> None:
     monkeypatch.setenv("ENVIRONMENT", bare_env)
-    runtime = fake_runtime(redis=_redis(), environment=service_env)
-    monkeypatch.setattr("services.diagnosis_service.src.infrastructure.repository.RepositoryFactory.get_default",
-                        lambda: object())
+    runtime = fake_runtime(redis=_redis(), environment=service_env, phi_codec=object())
     runtime.pg_pool = object()
     with pytest.raises(StartupDependencyError, match="events"):
         await build_diagnosis_components(runtime, DiagnosisServiceAppSettings(environment=service_env))

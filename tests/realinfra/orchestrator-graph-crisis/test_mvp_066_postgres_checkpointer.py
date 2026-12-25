@@ -88,25 +88,37 @@ async def _turn(b, user, tid, message="hello there friend"):
     return await b.run_turn(user_id=user, thread_id=tid, session_id="s1", message=message, turn_id=uuid4(), channel="rest")
 
 
-async def _count(pg, table, tid):
-    [row] = await pg.superuser_fetch(f"SELECT count(*) AS n FROM {table} WHERE thread_id = $1", tid)  # noqa: S608 - a constant table name
+def _at(user, tid):
+    """The name under which the tables hold the thread."""
+    return cp.checkpoint_key(get_phi_codec(), user, tid)
+
+
+async def _copy(pg, key, to):
+    """What only an error or an attack can do: the thread stands under another name too."""
+    for table in TABLES:
+        await pg.superuser_fetch(f"INSERT INTO {table} SELECT (jsonb_populate_record(t, jsonb_build_object('thread_id', $2::text))).* "  # noqa: S608 - a constant table name
+                                 f"FROM {table} t WHERE thread_id = $1", key, to)
+
+
+async def _count(pg, table, key):
+    [row] = await pg.superuser_fetch(f"SELECT count(*) AS n FROM {table} WHERE thread_id = $1", key)  # noqa: S608 - a constant table name
     return row["n"]
 
 
-async def _raw(pg, tid):
+async def _raw(pg, key):
     """Everything that the three tables hold about the thread, as text."""
-    rows = [row for table in TABLES for row in await pg.superuser_fetch(f"SELECT * FROM {table} WHERE thread_id = $1", tid)]  # noqa: S608 - a constant table name
+    rows = [row for table in TABLES for row in await pg.superuser_fetch(f"SELECT * FROM {table} WHERE thread_id = $1", key)]  # noqa: S608 - a constant table name
     return "".join(v.decode("latin-1") if isinstance(v, bytes) else json.dumps(v) for row in rows for v in row.values())
 
 
-async def _age(pg, tid, age):
+async def _age(pg, key, age):
     """Move the thread's checkpoints back in time."""
     await pg.superuser_fetch("UPDATE checkpoints SET checkpoint = jsonb_set(checkpoint, '{ts}', "
-                             "to_jsonb((now() - $2::text::interval)::text)) WHERE thread_id = $1", tid, age)
+                             "to_jsonb((now() - $2::text::interval)::text)) WHERE thread_id = $1", key, age)
 
 
 async def _settled(b):
-    while b._steps:
+    while b._steps or b._reply_saves:
         await asyncio.sleep(0.02)
 
 
@@ -117,11 +129,11 @@ async def test_mvp_066_ciphertext_at_rest_and_resume_after_restart(monkeypatch, 
     await h.aclose()
     conn = await asyncpg.connect(pg_migrated.dsn_superuser)
     try:
-        dumps = [await conn.fetchval("SELECT coalesce(string_agg(checkpoint::text || metadata::text, ''), '') FROM checkpoints WHERE thread_id=$1", tid),
-                 await conn.fetchval("SELECT coalesce(string_agg(encode(blob, 'escape'), ''), '') FROM checkpoint_blobs WHERE thread_id=$1", tid),
-                 await conn.fetchval("SELECT coalesce(string_agg(encode(blob, 'escape'), ''), '') FROM checkpoint_writes WHERE thread_id=$1", tid)]
-        inline = await conn.fetchval("SELECT checkpoint->'channel_values' FROM checkpoints WHERE thread_id=$1", tid)
-        types = await conn.fetch("SELECT DISTINCT type, left(encode(blob, 'escape'), 15) AS head FROM checkpoint_blobs WHERE thread_id=$1", tid)
+        dumps = [await conn.fetchval("SELECT coalesce(string_agg(checkpoint::text || metadata::text, ''), '') FROM checkpoints WHERE thread_id=$1", _at(user, tid)),
+                 await conn.fetchval("SELECT coalesce(string_agg(encode(blob, 'escape'), ''), '') FROM checkpoint_blobs WHERE thread_id=$1", _at(user, tid)),
+                 await conn.fetchval("SELECT coalesce(string_agg(encode(blob, 'escape'), ''), '') FROM checkpoint_writes WHERE thread_id=$1", _at(user, tid))]
+        inline = await conn.fetchval("SELECT checkpoint->'channel_values' FROM checkpoints WHERE thread_id=$1", _at(user, tid))
+        types = await conn.fetch("SELECT DISTINCT type, left(encode(blob, 'escape'), 15) AS head FROM checkpoint_blobs WHERE thread_id=$1", _at(user, tid))
     finally:
         await conn.close()
     assert all(MARK not in d and user not in d for d in dumps) and any(dumps)
@@ -132,7 +144,9 @@ async def test_mvp_066_ciphertext_at_rest_and_resume_after_restart(monkeypatch, 
     with acting_as_user(user):
         msgs = await b2.get_thread_messages(tid)
     assert [m["content"] for m in msgs if m["role"] == "user"] == [f"my secret {MARK}"]
-    for caller in (str(uuid4()), None):
+    stranger = str(uuid4())
+    await _copy(pg_migrated, _at(user, tid), _at(stranger, tid))
+    for caller in (stranger, None):
         with acting_as_user(caller), pytest.raises(CheckpointAccessError):
             await b2.get_thread_messages(tid)
     await h2.aclose()
@@ -143,23 +157,27 @@ async def test_mvp_066_one_checkpoint_per_turn_prune_and_delete(monkeypatch, pg_
     b, h = await _builder(monkeypatch, pg_migrated, codec_env)
     for _ in range(2):
         await _turn(b, user, tid)
-    assert await _count(pg_migrated, "checkpoints", tid) == 2
-    blobs = await _count(pg_migrated, "checkpoint_blobs", tid)
+    assert await _count(pg_migrated, "checkpoints", _at(user, tid)) == 2
+    blobs = await _count(pg_migrated, "checkpoint_blobs", _at(user, tid))
     report = await CheckpointJanitor(h.pool, ttl_days=30, keep_last=1).run_once()
     assert report.checkpoints_pruned >= 1 and report.threads_deleted == 0
-    assert await _count(pg_migrated, "checkpoints", tid) == 1
-    assert 0 < await _count(pg_migrated, "checkpoint_blobs", tid) < blobs
+    assert await _count(pg_migrated, "checkpoints", _at(user, tid)) == 1
+    assert 0 < await _count(pg_migrated, "checkpoint_blobs", _at(user, tid)) < blobs
     with acting_as_user(user):
         assert len(await b.get_thread_messages(tid)) == 4
-    assert await b.delete_threads([tid, "missing"]) == 1  # needs no user
+    assert await b.delete_threads([tid, "missing"], user_id=user) == 1  # nobody has to act as the user
     for table in TABLES:
-        assert await _count(pg_migrated, table, tid) == 0
+        assert await _count(pg_migrated, table, _at(user, tid)) == 0
     await h.aclose()
 
 
 @pytest.mark.parametrize("failure", ["raises", "times out"])
 async def test_mvp_066_a_turn_that_fails_leaves_only_ciphertext(monkeypatch, pg_migrated, codec_env, failure):
+    chat_works = []
+
     async def chat(state):
+        if chat_works:
+            return {}
         if failure == "times out":
             await asyncio.sleep(30)
         raise RuntimeError(f"failed on {MARK}")
@@ -169,11 +187,19 @@ async def test_mvp_066_a_turn_that_fails_leaves_only_ciphertext(monkeypatch, pg_
     result = await _turn(b, user, tid, f"my secret {MARK}")
     assert {"graph_error", "turn_timeout"} & set(result.degraded)
     await _settled(b)
-    raw = await _raw(pg_migrated, tid)
+    raw = await _raw(pg_migrated, _at(user, tid))
     assert "enc:v1:test-k1:" in raw and MARK not in raw and user not in raw
-    assert await _count(pg_migrated, "checkpoint_writes", tid) > 0
+    assert await _count(pg_migrated, "checkpoint_writes", _at(user, tid)) > 0
     with acting_as_user(user):
-        assert [m["content"] for m in await b.get_thread_messages(tid)] == [f"my secret {MARK}"]
+        assert [m["content"] for m in await b.get_thread_messages(tid)] == [f"my secret {MARK}", result.response_text]
+    # The run writes one checkpoint and the reply that was shown another one, which the janitor prunes (MVP-298).
+    assert await _count(pg_migrated, "checkpoints", _at(user, tid)) == 2
+    await CheckpointJanitor(h.pool, ttl_days=30, keep_last=1).run_once()
+    assert await _count(pg_migrated, "checkpoints", _at(user, tid)) == 1
+    chat_works.append(True)
+    assert (await _turn(b, user, tid)).degraded == []
+    with acting_as_user(user):
+        assert [m["role"] for m in await b.get_thread_messages(tid)] == ["user", "assistant"] * 2
     await h.aclose()
 
 
@@ -191,12 +217,14 @@ async def test_mvp_066_another_user_cannot_go_on_with_the_thread(monkeypatch, pg
     user, tid = str(uuid4()), f"t-{uuid4()}"
     b, h = await _builder(monkeypatch, pg_migrated, codec_env)
     await _turn(b, user, tid, "mine")
-    result = await _turn(b, str(uuid4()), tid, "theirs")
+    stranger = str(uuid4())
+    await _copy(pg_migrated, _at(user, tid), _at(stranger, tid))
+    result = await _turn(b, stranger, tid, "theirs")
     assert "graph_error" in result.degraded and MARK not in result.response_text
     await _settled(b)
     with acting_as_user(user):
         assert [m["content"] for m in await b.get_thread_messages(tid) if m["role"] == "user"] == ["mine"]
-    assert await _count(pg_migrated, "checkpoints", tid) == 1
+    assert await _count(pg_migrated, "checkpoints", _at(user, tid)) == 1
     await h.aclose()
 
 
@@ -205,7 +233,7 @@ async def test_mvp_066_a_plain_value_that_somebody_wrote_into_the_row_is_refused
     b, h = await _builder(monkeypatch, pg_migrated, codec_env)
     await _turn(b, user, tid)
     await pg_migrated.superuser_fetch("UPDATE checkpoints SET checkpoint = jsonb_set(checkpoint, '{channel_values,crisis_level}', "
-                                      "'\"none\"') WHERE thread_id = $1", tid)
+                                      "'\"none\"') WHERE thread_id = $1", _at(user, tid))
     with acting_as_user(user), pytest.raises(CheckpointAccessError):
         await b.get_thread_messages(tid)
     await h.aclose()
@@ -221,14 +249,14 @@ async def test_mvp_066_a_checkpoint_whose_values_are_lost_is_not_an_empty_thread
     await _settled(b)
     assert not b._unsaved_watches
     await pg_migrated.superuser_fetch("DELETE FROM checkpoint_blobs WHERE thread_id = $1 AND ($2 OR channel = 'personality_style')",
-                                      tid, lost == "every value")
+                                      _at(user, tid), lost == "every value")
     with acting_as_user(user), pytest.raises(CheckpointAccessError):
         await b.get_thread_messages(tid)
     after = await _turn(b, user, tid)
     assert {"checkpoint_unavailable", "graph_error"} <= set(after.degraded)
     assert after.crisis_watch_until is not None and after.safety_flags["watch_active"]
     await _settled(b)
-    assert await b.delete_threads([tid]) == 1  # erasure still works
+    assert await b.delete_threads([tid], user_id=user) == 1  # erasure still works
     await h.aclose()
 
 
@@ -237,7 +265,7 @@ async def test_mvp_066_a_row_that_does_not_name_its_values_is_refused(monkeypatc
     user, tid = str(uuid4()), f"t-{uuid4()}"
     b, h = await _builder(monkeypatch, pg_migrated, codec_env)
     await _turn(b, user, tid)
-    await pg_migrated.superuser_fetch("UPDATE checkpoints SET checkpoint = checkpoint - 'sealed_channels' WHERE thread_id = $1", tid)
+    await pg_migrated.superuser_fetch("UPDATE checkpoints SET checkpoint = checkpoint - 'sealed_channels' WHERE thread_id = $1", _at(user, tid))
     with acting_as_user(user), pytest.raises(CheckpointAccessError):
         await b.get_thread_messages(tid)
     await h.aclose()
@@ -280,7 +308,7 @@ async def _blocked(pg, statement, *args):
 
 async def _style(b, user, tid):
     with acting_as_user(user):
-        return (await b.get_compiled_graph().aget_state({"configurable": {"thread_id": tid}})).values.get("personality_style")
+        return (await b.get_compiled_graph().aget_state(cp.checkpoint_config(_at(user, tid)))).values.get("personality_style")
 
 
 async def test_mvp_066_a_janitor_that_runs_during_a_turn_breaks_nothing(monkeypatch, pg_migrated, codec_env):
@@ -299,7 +327,7 @@ async def test_mvp_066_a_janitor_that_runs_during_a_turn_breaks_nothing(monkeypa
     during.append(CheckpointJanitor(h.pool, ttl_days=30))
     await _turn(b, user, tid)
     await during[0].run_once()
-    assert await _count(pg_migrated, "checkpoints", tid) == 1 and await _style(b, user, tid) == {"synthetic": MARK}
+    assert await _count(pg_migrated, "checkpoints", _at(user, tid)) == 1 and await _style(b, user, tid) == {"synthetic": MARK}
     with acting_as_user(user):
         assert len([m for m in await b.get_thread_messages(tid) if m["role"] == "user"]) == 3
     await h.aclose()
@@ -332,12 +360,12 @@ async def test_mvp_066_the_janitor_deletes_idle_threads_whole(monkeypatch, pg_mi
     for tid in (idle, resumed, fresh):
         await _turn(b, user, tid)
     for tid, age in ((idle, "30 days 1 hour"), (resumed, "90 days"), (fresh, "29 days 23 hours")):
-        await _age(pg_migrated, tid, age)
+        await _age(pg_migrated, _at(user, tid), age)
     await _turn(b, user, resumed)
     report = await CheckpointJanitor(h.pool, ttl_days=30).run_once()
     assert report.threads_deleted == 1
     for table in TABLES:
-        assert await _count(pg_migrated, table, idle) == 0
+        assert await _count(pg_migrated, table, _at(user, idle)) == 0
     with acting_as_user(user):
         assert len(await b.get_thread_messages(resumed)) == 4 and len(await b.get_thread_messages(fresh)) == 2
     await h.aclose()
@@ -347,7 +375,7 @@ async def test_mvp_066_an_idle_thread_that_is_resumed_before_its_deletion_is_kep
     user, tid, resumed = str(uuid4()), f"t-{uuid4()}", []
     b, h = await _builder(monkeypatch, pg_migrated, codec_env)
     await _turn(b, user, tid)
-    await _age(pg_migrated, tid, "31 days")
+    await _age(pg_migrated, _at(user, tid), "31 days")
 
     @asynccontextmanager
     async def after_a_turn(thread_id):
@@ -356,7 +384,7 @@ async def test_mvp_066_an_idle_thread_that_is_resumed_before_its_deletion_is_kep
         yield
 
     report = await CheckpointJanitor(h.pool, ttl_days=30, thread_lock=after_a_turn).run_once()
-    assert report.threads_deleted == 0 and resumed == [tid]
+    assert report.threads_deleted == 0 and resumed == [_at(user, tid)]
     with acting_as_user(user):
         assert len(await b.get_thread_messages(tid)) == 4
     assert await _style(b, user, tid) == {"synthetic": MARK}
@@ -368,8 +396,8 @@ async def test_mvp_066_a_turn_that_starts_while_its_idle_thread_is_deleted_waits
     user, tid = str(uuid4()), f"t-{uuid4()}"
     b, h = await _builder(monkeypatch, pg_migrated, codec_env, _nothing)
     await _turn(b, user, tid)
-    await _age(pg_migrated, tid, "31 days")
-    async with _blocked(pg_migrated, "SELECT 1 FROM checkpoints WHERE thread_id = $1 FOR UPDATE", tid) as waiting:
+    await _age(pg_migrated, _at(user, tid), "31 days")
+    async with _blocked(pg_migrated, "SELECT 1 FROM checkpoints WHERE thread_id = $1 FOR UPDATE", _at(user, tid)) as waiting:
         clean_up = asyncio.create_task(CheckpointJanitor(h.pool, ttl_days=30, thread_lock=b._free_thread_lock).run_once())
         await waiting()
         turn = asyncio.create_task(_turn(b, user, tid))
@@ -392,10 +420,10 @@ async def test_mvp_066_the_janitor_drops_the_writes_of_a_pruned_checkpoint(monke
     b, h = await _builder(monkeypatch, pg_migrated, codec_env, chat)
     assert "graph_error" in (await _turn(b, user, tid)).degraded
     await _settled(b)
-    assert await _count(pg_migrated, "checkpoint_writes", tid) > 0
+    assert await _count(pg_migrated, "checkpoint_writes", _at(user, tid)) > 0
     assert (await _turn(b, user, tid)).degraded == []
     await CheckpointJanitor(h.pool, ttl_days=30).run_once()
-    assert await _count(pg_migrated, "checkpoint_writes", tid) == 0
+    assert await _count(pg_migrated, "checkpoint_writes", _at(user, tid)) == 0
     await h.aclose()
 
 
@@ -436,7 +464,7 @@ async def test_mvp_066_a_turn_does_not_wait_long_for_a_connection(pg_migrated, c
     async with h.pool.connection():
         started = time.monotonic()
         with pytest.raises(PoolTimeout):
-            await h.saver.ahas_thread("t")
+            await h.saver.ahas_thread(_at("u", "t"))
         assert time.monotonic() - started < 5
     await h.aclose()
 
@@ -555,7 +583,9 @@ async def test_mvp_066_a_connection_that_goes_silent_in_a_statement_is_given_up(
         assert not h.saver.lock.locked()
         assert ran.count(user) == (0 if given_up else 1)
         with acting_as_user(user):
-            assert [m["role"] for m in await b.get_thread_messages(tid)] == ([] if given_up else ["user", "assistant"])
+            messages = [(m["role"], m["content"]) for m in await b.get_thread_messages(tid)]
+        # Also for the turn that is over: its message, with the reply that the user was shown (MVP-298).
+        assert messages == [("user", "hello there friend"), ("assistant", result.response_text)]
         await h.aclose()
 
 
@@ -572,11 +602,13 @@ async def test_mvp_066_a_turn_that_is_given_up_while_its_connection_is_checked_i
         await _settled(short)
         proxy.silence()
         proxy.refuses = not another
-        assert "turn_timeout" in (await _turn(short, user, tid)).degraded
+        result = await _turn(short, user, tid)
+        assert "turn_timeout" in result.degraded
         [step] = short._steps
         await _within(10, _settled(short))
         assert step.cancelled() and user not in ran and not h.saver.lock.locked()
-        assert await _count(pg_migrated, "checkpoints", tid) == 0
+        # The turn itself wrote nothing. With another connection the reply that the user was shown is stored (MVP-298).
+        assert await _count(pg_migrated, "checkpoints", _at(user, tid)) == (1 if another else 0)
         if another:  # it is back, so the pool still has all of its connections
             together = asyncio.Barrier(h.pool.max_size)
             await _within(10, asyncio.gather(*(_borrow(h.pool, together) for _ in range(h.pool.max_size))))
@@ -618,7 +650,7 @@ async def test_mvp_066_with_postgres_paused_nothing_hangs(monkeypatch, pg_migrat
             result, took = await _timed(_turn(b, user, thread))
             assert took < 12 and "graph_error" in result.degraded
         with acting_as_user(user):
-            for call in (b.get_thread_messages(tid), b.delete_threads([tid]), CheckpointJanitor(h.pool, ttl_days=30).run_once()):
+            for call in (b.get_thread_messages(tid), b.delete_threads([tid], user_id=user), CheckpointJanitor(h.pool, ttl_days=30).run_once()):
                 with pytest.raises((PoolTimeout, OperationalError)):
                     await _within(10, call)
     await asyncio.wait_for(_settled(b), 30)
@@ -638,11 +670,11 @@ async def test_mvp_066_a_call_that_is_given_up_while_postgres_is_paused_ends(pg_
     async with _blocked(pg_migrated, "LOCK TABLE checkpoints IN ACCESS EXCLUSIVE MODE") as waiting:
         started, call = time.monotonic(), None
         if during == "statement":
-            call = asyncio.create_task(h.saver.ahas_thread("a thread"))
+            call = asyncio.create_task(h.saver.ahas_thread(_at("u", "a thread")))
             await waiting()
         async with _paused(pg_migrated):
             if call is None:
-                started, call = time.monotonic(), asyncio.create_task(h.saver.ahas_thread("a thread"))
+                started, call = time.monotonic(), asyncio.create_task(h.saver.ahas_thread(_at("u", "a thread")))
             await asyncio.sleep(started + after - time.monotonic())
             assert h.saver.lock.locked()
             call.cancel()
@@ -747,7 +779,7 @@ async def test_mvp_066_the_janitor_leaves_an_idle_thread_whose_user_is_back(monk
         turns.append(state)
         if len(turns) == 1:
             return {"personality_style": {"synthetic": MARK}}
-        await _age(pg_migrated, tid, "31 days")  # here, so that the running janitor cannot come before the turn
+        await _age(pg_migrated, _at(user, tid), "31 days")  # here, so that the running janitor cannot come before the turn
         await asyncio.sleep(2.5)
         return {}
 
@@ -769,10 +801,10 @@ async def test_mvp_066_from_runtime_uses_postgres_and_closes_it(monkeypatch, pg_
         for _ in range(2):
             assert "graph_error" not in (await _turn(b, user, tid)).degraded
         for _ in range(100):  # the running janitor
-            if await _count(pg_migrated, "checkpoints", tid) == 1:
+            if await _count(pg_migrated, "checkpoints", _at(user, tid)) == 1:
                 break
             await asyncio.sleep(0.1)
-        assert await _count(pg_migrated, "checkpoints", tid) == 1 and runtime.dead_background_task() is None
+        assert await _count(pg_migrated, "checkpoints", _at(user, tid)) == 1 and runtime.dead_background_task() is None
     finally:
         await stop_service_runtime(runtime)
     assert b.get_checkpointer().conn.closed

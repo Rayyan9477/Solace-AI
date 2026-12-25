@@ -1,6 +1,7 @@
 """MVP-352 (+ D-07, D-17): the deploy runbook ships a git-archive of the checkpoint tree, never a token in a
 clone URL, and supplies secrets only through the SOPS render with an off-host age key that is destroyed after use."""
 import ast
+import json
 import os
 import re
 import select
@@ -11,6 +12,7 @@ import time
 import zipfile
 
 import pytest
+import structlog
 import yaml
 
 from deploy.env.registry import (
@@ -21,6 +23,8 @@ from deploy.env.registry import (
 )
 from deploy.env.scan_env_file import main as scan
 from scripts.db.gen_certs import main as gen_certs
+from solace_infrastructure.runtime import logging as runtime_logging
+from solace_infrastructure.runtime.spec import ServiceRuntimeSpec
 from solace_security.rate_limit import _over_limit_body
 from tests.deploy.conftest import REPO, _scrubbed_env
 
@@ -456,24 +460,46 @@ def test_limitations_say_which_crisis_resources_every_user_is_shown():
     assert supported_locales() == {"en-US"} and "en-US" in text
     assert "Find A Helpline" in text and "local emergency number" in text and "D-31" in text
     assert CRISIS_RESOURCES_FALLBACK._name in text and "clinician" in text
-    assert re.search(r"Every user, whatever their country or locale, is shown the US resources \(988, 741741, 911\)", text)
-    assert "no reply passes a user's locale yet" in text and "stays at zero" in text
-    assert re.search(r"Do not admit a user from outside the US before", text)
-    for task in ("WS-07.12", "WS-08.21", "WS-11.21", "WS-14.22", "WS-15.23"):
-        assert task in text, task
+    assert "with the US resources (988, 741741, 911); a profile with the region US gets them in any language" in text
+    assert "Any other locale gets a generic fallback" in text
+    assert "The orchestrator and the therapy service show the crisis resources of that locale" in text
+    assert "those of the rate limit included" in text
+    assert "`en`" in text and "`es-US`" in text and "does not say where the user is" in text
+    assert "Do not admit a user from another country before that country has clinician-verified resources" in text
 
 
-def test_no_reply_passes_a_users_locale_yet():
-    """What KNOWN-LIMITATIONS 1.6 says. When this fails, a locale reaches the crisis replies: rewrite 1.6 with it."""
-    shown = str(_over_limit_body("/api/v1/orchestrator/batch"))
-    assert all(number in shown for number in ("988", "741741", "911"))
-    files = [REPO / "src/solace_security/rate_limit.py"]
+def test_the_safety_service_alone_does_not_use_a_users_locale():
+    """What KNOWN-LIMITATIONS 1.6 says. When this fails, another service uses the locale: rewrite 1.6 with it."""
+    path = "/api/v1/orchestrator/batch"
+    assert all(number in str(_over_limit_body(path)) for number in ("988", "741741", "911"))
+    assert "988" not in str(_over_limit_body(path, "fr-FR")) and "findahelpline" in str(_over_limit_body(path, "fr-FR"))
+    assert _over_limit_body(path, "es-US") == _over_limit_body(path)
+    assert _over_limit_body(path, "en") == _over_limit_body(path, "fr-FR")
+    readers = {}
     for service in ("orchestrator_service", "safety_service", "therapy_service"):
-        files += (REPO / "services" / service / "src").rglob("*.py")
-    assert len(files) > 50
-    readers = {str(p.relative_to(REPO)) for p in files for node in ast.walk(ast.parse(p.read_text(encoding="utf-8")))
-               if isinstance(node, ast.Attribute) and node.attr in ("locale", "loc") and isinstance(node.ctx, ast.Load)}
-    assert not readers, readers
+        files = list((REPO / "services" / service / "src").rglob("*.py"))
+        assert len(files) > 5
+        readers[service] = any(
+            isinstance(node, ast.Attribute) and node.attr in ("locale", "loc") and isinstance(node.ctx, ast.Load)
+            for file in files for node in ast.walk(ast.parse(file.read_text(encoding="utf-8"))))
+    assert readers == {"orchestrator_service": True, "safety_service": False, "therapy_service": True}
+
+
+def test_no_log_line_of_a_429_ties_a_locale_to_a_request(capsys, monkeypatch):
+    """The logging chain of a service adds the ids of the request, and they lead to the user (WS-11.21)."""
+    monkeypatch.setattr(runtime_logging, "_route_stdlib_logging", lambda *_: None)
+    monkeypatch.setattr(runtime_logging, "_capture_warnings", lambda: None)
+    before = structlog.get_config()
+    try:
+        runtime_logging.configure_service_logging(
+            ServiceRuntimeSpec(service_name="orchestrator-service", environment="production"))
+        with structlog.contextvars.bound_contextvars(request_id="0b7e2a10-0000-4000-8000-00000000000a"):
+            _over_limit_body("/api/v1/orchestrator/chat", "fr-FR")
+    finally:
+        structlog.configure(**before)
+    (line,) = (json.loads(row) for row in capsys.readouterr().out.splitlines() if "locale_fallback" in row)
+    assert line["request_id"] and line["reason"] == "unsupported_locale"
+    assert "fr-fr" not in repr(line).lower().replace("_", "-")
 
 
 def test_registry_example_points_at_the_tmpfs():

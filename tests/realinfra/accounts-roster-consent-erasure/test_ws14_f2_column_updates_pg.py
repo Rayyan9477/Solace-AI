@@ -51,7 +51,7 @@ class _Recorder:
         self.sessions: list[object] = []
         self.verified: list[object] = []
 
-    async def create_session(self, *, user, ip_address, user_agent) -> SimpleNamespace:
+    async def create_session(self, *, user, ip_address, user_agent, displaced) -> SimpleNamespace:
         self.sessions.append(user.user_id)
         return SimpleNamespace(session_id=uuid4())
 

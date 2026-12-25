@@ -26,7 +26,8 @@ from .schemas import (
 )
 
 from solace_infrastructure.gdpr import ErasureIncomplete
-from solace_security.audit_runtime import audit_phi_access
+from solace_security.audit import AuditEventType
+from solace_security.audit_runtime import audit_phi_access, route_uuid
 from solace_security.middleware import (
     AuthenticatedUser,
     AuthenticatedService,
@@ -51,18 +52,16 @@ _requested_subject: ContextVar[str | None] = ContextVar("memory_requested_subjec
 def _audited_subject(request: Request) -> str | None:
     """The patient of the request, also when it was refused; None when it never named one.
 
-    Always the canonical id: the audit writer does not take every form that a route does, and the caller
-    must not be able to choose one that leaves the patient out of the row. The path decides only when the
-    handler never ran. The value is taken, not read: another request in the same task must not find it.
+    Always the canonical id. The path decides only when the handler never ran, and it is read as the
+    route reads it, so the caller cannot choose a spelling that leaves the patient out of the row, and a
+    text that the route refuses names nobody. The value is taken, not read: another request in the same
+    task must not find it.
     """
     checked = _requested_subject.get()
     _requested_subject.set(None)
     if checked is not None:
         return checked
-    try:
-        return str(UUID(request.path_params["user_id"]))
-    except (KeyError, ValueError):
-        return None
+    return route_uuid(request.path_params.get("user_id"))
 
 
 # Metadata that only this API writes, on what staff store about a patient
@@ -70,6 +69,8 @@ _STAFF_MARKS = frozenset({"author", "about_session"})
 
 # On every route with a subject, first in its list: a refusal by an earlier dependency would leave no row.
 _AUDITED = [Depends(audit_phi_access("memory", subject=_audited_subject))]
+# A read that is sent as a POST: the method alone would record a write.
+_AUDITED_READ = [Depends(audit_phi_access("memory", subject=_audited_subject, event_type=AuditEventType.PHI_READ))]
 
 
 def get_memory_service(request: Request) -> MemoryService:
@@ -207,7 +208,8 @@ async def store_memory(
     )
 
 
-@router.post("/retrieve", response_model=RetrieveMemoryResponse, dependencies=_AUDITED, status_code=status.HTTP_200_OK)
+@router.post("/retrieve", response_model=RetrieveMemoryResponse,
+             dependencies=_AUDITED_READ, status_code=status.HTTP_200_OK)
 async def retrieve_memories(
     request: RetrieveMemoryRequest,
     current_user: AuthenticatedUser = Depends(get_current_user),
@@ -238,7 +240,8 @@ async def retrieve_memories(
     )
 
 
-@router.post("/context", response_model=ContextAssemblyResponse, dependencies=_AUDITED, status_code=status.HTTP_200_OK)
+@router.post("/context", response_model=ContextAssemblyResponse,
+             dependencies=_AUDITED_READ, status_code=status.HTTP_200_OK)
 async def assemble_context(
     request: ContextAssemblyRequest,
     current_user: AuthenticatedUser = Depends(get_current_user),

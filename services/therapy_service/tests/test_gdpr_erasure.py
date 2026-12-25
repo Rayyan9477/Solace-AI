@@ -39,7 +39,8 @@ from solace_infrastructure.gdpr.erasure import (
     ErasureReport,
     UserDataErasure,
 )
-from solace_security.middleware import get_current_user
+from solace_security.auth import TokenType
+from solace_security.middleware import AuthenticatedUser, get_current_user
 from solace_security.phi_codec import PHICodec
 
 
@@ -53,8 +54,12 @@ class _FakeConn:
     def __init__(self, rows: list[dict]) -> None:
         self.rows = rows
         self.executed: list[tuple] = []
+        self.locks: list[tuple] = []
 
     async def execute(self, query: str, *args):
+        if "advisory_xact_lock" in query:
+            self.locks.append((query, args))
+            return "SELECT 1"
         self.executed.append((query, args))
         if "DELETE FROM" in query and "user_id = $1" in query:
             uid = args[0]
@@ -83,6 +88,7 @@ def default_pool(monkeypatch):
             assert pool_name == "default"
             return _FakeAcquire(conn)
         monkeypatch.setattr(pr.ConnectionPoolManager, "acquire", _acquire)
+        monkeypatch.setattr(pr.ConnectionPoolManager, "transaction", _acquire)
     return _serve
 
 
@@ -239,6 +245,12 @@ def test_factory_registers_all_four_stores() -> None:
     }
 
 
+def test_factory_registers_redis_first_and_the_sessions_before_their_plans() -> None:
+    """Redis sets the marker of the erasure, and a deleted plan takes its sessions along uncounted (MVP-097)."""
+    erasure, _ = _build()
+    assert erasure.store_names == ("therapy_redis", "therapy_sessions", "treatment_plans", "outcome_measures")
+
+
 @pytest.mark.asyncio
 async def test_factory_erase_fans_out_to_all_stores() -> None:
     erasure, repos = _build()
@@ -319,13 +331,8 @@ class _FakeOrchestrator:
         return self._report
 
 
-class _FakeUser:
-    def __init__(self, user_id, roles=()) -> None:
-        self.user_id = str(user_id)
-        self._roles = list(roles)
-
-    def has_any_role(self, roles) -> bool:
-        return bool(set(self._roles) & set(roles))
+def _user(user_id, roles=()) -> AuthenticatedUser:
+    return AuthenticatedUser(user_id=str(user_id), token_type=TokenType.ACCESS, roles=list(roles))
 
 
 def _client(orchestrator, user) -> TestClient:
@@ -344,7 +351,7 @@ def test_endpoint_owner_can_erase_own_data() -> None:
         complete=True,
     )
     orch = _FakeOrchestrator(report=report)
-    client = _client(orch, _FakeUser(user_id))
+    client = _client(orch, _user(user_id))
 
     resp = client.delete(f"/api/v1/therapy/users/{user_id}")
 
@@ -358,7 +365,7 @@ def test_endpoint_owner_can_erase_own_data() -> None:
 def test_endpoint_rejects_non_owner_non_admin() -> None:
     user_id = uuid4()
     orch = _FakeOrchestrator(report=ErasureReport(user_id=str(user_id), complete=True))
-    client = _client(orch, _FakeUser(uuid4()))  # a different, non-admin user
+    client = _client(orch, _user(uuid4()))  # a different, non-admin user
 
     resp = client.delete(f"/api/v1/therapy/users/{user_id}")
 
@@ -371,7 +378,7 @@ def test_endpoint_admin_can_erase_other_user() -> None:
     user_id = uuid4()
     report = ErasureReport(user_id=str(user_id), deleted={"therapy_redis": 1}, complete=True)
     orch = _FakeOrchestrator(report=report)
-    client = _client(orch, _FakeUser(uuid4(), roles=["admin"]))
+    client = _client(orch, _user(uuid4(), roles=["admin"]))
 
     resp = client.delete(f"/api/v1/therapy/users/{user_id}")
 
@@ -388,7 +395,7 @@ def test_endpoint_reports_partial_erasure_as_conflict() -> None:
         complete=False,
     )
     orch = _FakeOrchestrator(exc=ErasureIncomplete(partial))
-    client = _client(orch, _FakeUser(user_id))
+    client = _client(orch, _user(user_id))
 
     resp = client.delete(f"/api/v1/therapy/users/{user_id}")
 

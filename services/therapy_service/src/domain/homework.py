@@ -231,8 +231,7 @@ class HomeworkManager:
             self._user_assignments[user_id] = []
         self._user_assignments[user_id].append(assignment.homework_id)
         self._stats["assigned"] += 1
-        logger.info("homework_assigned", homework_id=str(assignment.homework_id),
-                    user_id=str(user_id), template=template_name)
+        logger.info("homework_assigned", homework_id=str(assignment.homework_id), template=template_name)
         return assignment
 
     def create_custom_homework(
@@ -260,7 +259,7 @@ class HomeworkManager:
             self._user_assignments[user_id] = []
         self._user_assignments[user_id].append(assignment.homework_id)
         self._stats["assigned"] += 1
-        logger.info("custom_homework_created", homework_id=str(assignment.homework_id), title=title)
+        logger.info("custom_homework_created", homework_id=str(assignment.homework_id))
         return assignment
 
     def get_assignment(self, homework_id: UUID) -> HomeworkAssignment | None:
@@ -282,6 +281,14 @@ class HomeworkManager:
             now = datetime.now(timezone.utc)
             assignments = [a for a in assignments if not a.due_date or a.due_date > now]
         return sorted(assignments, key=lambda x: x.assigned_date, reverse=True)
+
+    def purge_user(self, user_id: UUID) -> int:
+        """Forget every assignment of an erased user. Returns their number."""
+        purged = [aid for aid, assignment in self._assignments.items() if assignment.user_id == user_id]
+        for homework_id in purged:
+            del self._assignments[homework_id]
+        self._user_assignments.pop(user_id, None)
+        return len(purged)
 
     def start_homework(self, homework_id: UUID) -> bool:
         """Mark homework as started."""

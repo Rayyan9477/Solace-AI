@@ -41,7 +41,7 @@ from services.safety_service.src.domain.crisis_detector import (
     Layer4ContinuousMonitor,
 )
 from services.safety_service.src.domain.service import _PROTECTIVE_STATEMENTS, _SHUTDOWN_TIMEOUT_SECONDS
-from solace_clinical import crisis_resources
+from solace_clinical import crisis_resources, resolve_locale, supported_locales
 from solace_clinical.phrases import load_phrase_set
 from solace_common.enums import CrisisLevel
 from solace_infrastructure.runtime.spec import ServiceRuntimeSpec
@@ -267,6 +267,19 @@ def test_the_record_says_that_every_user_gets_the_us_resources_while_nothing_pas
     assert ("the access token carries no locale" in _known_gaps()) == (not issued)
 
 
+def test_the_record_says_which_locales_get_the_fallback():
+    """Also a language alone. A new entry of the registry changes the gap, question 24 and the line above."""
+    assert supported_locales() == {"en-US"}
+    for shown_the_fallback in ("en", "es", "fr-FR", "und"):
+        assert "988" not in str(crisis_resources(resolve_locale(shown_the_fallback)))
+    assert crisis_resources(resolve_locale(None)) == crisis_resources(resolve_locale("es-US")) == US
+
+
+def test_the_record_says_that_the_therapy_reply_follows_the_locale_while_it_does():
+    passes = "message_locale(current_user, request)" in _source("therapy_service", "src", "api.py")
+    assert ("It names the crisis resources of the locale in the user's access token." in _known_gaps()) == passes
+
+
 def test_the_record_says_that_the_safety_service_serves_the_us_resources_only():
     calls = [call for part in ("api.py", "domain/service.py")
              for call in _calls(_source("safety_service", "src", part), "crisis_resource_set", "crisis_resources")]
@@ -301,10 +314,7 @@ def test_the_record_says_that_nobody_sees_the_protective_factors_while_nothing_c
     assert "reported to clinicians" not in _flat(DOC)
 
 
-def test_the_therapy_gaps_name_the_task_that_closes_them():
-    """The locale of a therapy reply waits for WS-15.23. The sentence about all hours waits for the clinician."""
-    passes = "locale" in _source("therapy_service", "src", "api.py")
-    assert ("(until WS-15.23, wave W3)" in _known_gaps()) == (not passes)
+def test_the_therapy_gap_about_all_hours_waits_for_the_clinician():
     all_hours = "24/7" in _source("therapy_service", "src", "domain", "response_generator.py")
     asked = [text for text in _questions().values() if "D-29" in text and "at all hours" in text]
     assert ("available at all hours" in _known_gaps(), bool(asked)) == (all_hours, all_hours)
@@ -508,10 +518,15 @@ STATEMENTS = [
     "The therapy service tries a page once, for 2 s. When that fails, only its log names the user",
     "the orchestrator screens the same message first and sends a page of its own.",
     "No task changes that sentence: it waits for the clinician",
-    "A user outside the US is shown 988, 741741 and 911, which are US numbers and do not work in most other countries.",
-    "The fallback of §11.6, with the local emergency number and Find A Helpline, reaches nobody yet",
-    "the access token carries the locale of the user's profile (WS-08.21), but the orchestrator does not use it yet, "
-    "neither for a turn nor for the screen of a refused message.",
+    "The orchestrator shows the crisis resources of the locale in the user's access token: in a turn, and in the answer to "
+    "a refused message, a rate limit (HTTP 429) included.",
+    "Only en-US has resources of its own. A person whose profile names the US gets them in any language (es-US), in "
+    "English. Every other locale gets the fallback of §11.6, with the local emergency number and Find A Helpline.",
+    "It names the crisis resources of the locale in the user's access token.",
+    "It does not say where the user is. A token without a locale counts as en-US, and so does a rate limit that is met "
+    "without a valid token",
+    "a person in the US whose profile names no country (en) gets the fallback, without 988",
+    "gets the same texts with the lines of §11.6 for that locale: today that is always the generic fallback",
     "The orchestrator does not show those lists to the user.",
     "a long message or a batch is not screened when another one of the same user is still being screened, or when all "
     "places are taken; neither is a body that takes over",
@@ -548,8 +563,7 @@ def test_11_10_makes_each_statement(statement):
 def test_each_known_gap_is_checked_here():
     """A new or reworded gap needs its own check."""
     gaps = [_flat(gap) for gap in _part("**Known gaps of W1**", "**Later:**").split("\n- ")[1:]]
-    checked = [*STATEMENTS, "Every user gets the en-US resources today"]
-    assert len(gaps) >= 8 and [gap[:40] for gap in gaps if not any(text in gap for text in checked)] == []
+    assert len(gaps) >= 8 and [gap[:40] for gap in gaps if not any(text in gap for text in STATEMENTS)] == []
 
 
 def test_11_4_states_the_watch_and_the_raises_of_the_safety_service():
@@ -589,7 +603,7 @@ def test_the_questions_are_numbered_and_each_names_its_decision():
     ("D-06", "reopens"), ("D-28", "closing sentences"), ("D-05", "SH-HURT-SELF"), ("D-05", "case index 1"),
     ("D-05", "floors"), ("D-05", "clinical_negative"), ("D-29", "therapy"), ("D-22", "refused"),
     ("D-05", "protective"), ("D-06", "restart"), ("D-05", "ordinary replies", "22 of 70", "27 of 75"),
-    ("D-29", "outside the US"), ("D-29", "at all hours"),
+    ("D-29", "es-US", "no country (en)", "not 988"), ("D-29", "at all hours"),
     ("D-06", "wait for the database", "crash", "normal stop", "redeploy", "lost"),
     ("D-05", "supportive replies", "11 of 16", "7 of 10"),
 ], ids=lambda markers: "-".join(re.sub(r"\W+", "", marker) for marker in markers))

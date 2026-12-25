@@ -1,24 +1,21 @@
 """
 Solace-AI Orchestrator Service - WebSocket Management.
-WebSocket connection lifecycle, message routing, and session management.
+The frames of a socket, its access token and its limits.
 """
 from __future__ import annotations
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from enum import Enum
 from itertools import chain
 from typing import Any, ClassVar, Literal
-from uuid import UUID, uuid4
 import asyncio
 import json
 import re
+import time
 import structlog
 from fastapi import WebSocket, WebSocketDisconnect
+from prometheus_client import Counter
 
-from .config import WebSocketSettings, get_config
-from .events import EventFactory, get_event_bus
 from .langgraph import CrisisInfo, TurnResult
 from .replay_buffer import InMemoryReplayBufferStore
 
@@ -28,6 +25,25 @@ logger = structlog.get_logger(__name__)
 WS_SUBPROTOCOL = "solace.v1"
 _BEARER_SUBPROTOCOL = "bearer."
 MAX_MESSAGE_LENGTH = 4000
+WS_TOKEN_EXPIRED = 4401
+# How long a frame waits for the revocation store. Then the signature and the expiry of the token decide (D13), and for a
+# message that shows a risk already after the first time: a crisis reply is due within 3 s.
+TOKEN_CHECK_URGENT_SECONDS = 0.2
+TOKEN_CHECK_SECONDS = 1.0
+# Over a limit: too many sockets, or messages after a first warning.
+WS_TOO_MANY = 4429
+LIMIT_WINDOW_SECONDS = 60
+# How many frames that are no message one socket may send in a window: each costs a look at the revocation store.
+OTHER_FRAMES_PER_MINUTE = 120
+# A socket counts for this long after its server has last said that it is open. So a server that crashed or was replaced
+# does not lock its users out.
+SOCKET_TTL_SECONDS = 60
+RENEW_SECONDS = 20.0
+# How long a socket or a message waits for Redis. Then it is let through (D-26: the chat stays open).
+LIMITER_REDIS_SECONDS = 0.2
+_RENEW_LIMIT_SECONDS = 2.0
+# Without Redis, in development and test: the user whose count began first makes room.
+MAX_COUNTED_USERS = 10_000
 
 # The frames that a client gets again when it reconnects.
 _REPLAYED_FRAMES = frozenset({"safety.alert", "chat.response"})
@@ -47,16 +63,24 @@ _BARE_VALUE = re.compile(r":\s*+[\w$.+-]++(?=\s*+[,}\]])")
 _JSON_BRACKET = re.compile(r'[\[{]\s*+"|"\s*+[\]}]')
 # A text of a frame, after the name of the field that it is in.
 _Named = tuple[str, str]
+# Ends a socket with a close code.
+Closer = Callable[[int], Awaitable[None]]
 
-ErrorCode = Literal["UNSUPPORTED_FRAME", "INVALID_FRAME", "INTERNAL"]
+WS_LIMITER_ERRORS = Counter(
+    "solace_ws_limiter_errors_total", "Calls of the WebSocket limiter that Redis did not answer, so that nothing was limited."
+)
+
+ErrorCode = Literal["UNSUPPORTED_FRAME", "INVALID_FRAME", "INTERNAL", "AUTH_EXPIRED", "RATE_LIMITED",
+                    "CONSENT_REQUIRED"]
 
 
 @dataclass(frozen=True)
 class ClientFrame:
-    """A client frame that is answered (IF-12). ``content`` is empty for a ping."""
-    type: Literal["chat.message", "ping"]
+    """A client frame that is answered (IF-12). ``content`` is empty when it is no message."""
+    type: Literal["chat.message", "ping", "auth"]
     content: str = ""
     client_message_id: str | None = None
+    token: str = field(default="", repr=False)
 
 
 class ClientFrameError(Exception):
@@ -215,12 +239,19 @@ def parse_client_frame(raw: str) -> ClientFrame:
     kind = data.get("type", "message")
     if kind == "ping":
         return ClientFrame("ping")
+    if kind == "auth":
+        token = data.get("token")
+        if not is_text(token) or len(token.split()) != 1:
+            raise refused("INVALID_FRAME", "token must be an access token")
+        if "content" in data or "message" in data:  # it would get no answer
+            raise refused("INVALID_FRAME", "An auth frame carries no message")
+        return ClientFrame("auth", token=token)
     if kind not in ("chat.message", "message"):
         raise refused("UNSUPPORTED_FRAME", "The frame type is not supported")
-    field = "content" if kind == "chat.message" else "message"
-    content, message_id = data.get(field), data.get("client_message_id")
+    written = "content" if kind == "chat.message" else "message"
+    content, message_id = data.get(written), data.get("client_message_id")
     if not content or not is_text(content) or len(content) > MAX_MESSAGE_LENGTH:
-        raise refused("INVALID_FRAME", f"{field} must be a text of 1 to {MAX_MESSAGE_LENGTH} characters")
+        raise refused("INVALID_FRAME", f"{written} must be a text of 1 to {MAX_MESSAGE_LENGTH} characters")
     if message_id is not None and not is_text(message_id):
         raise refused("INVALID_FRAME", "client_message_id must be a text")
     return ClientFrame("chat.message", content, message_id)
@@ -255,6 +286,213 @@ def bearer_token(websocket: WebSocket) -> str | None:
         if offered.startswith(_BEARER_SUBPROTOCOL):
             return offered[len(_BEARER_SUBPROTOCOL):] or None
     return None
+
+
+class WsToken:
+    """
+    The access token of one socket. A socket can outlive it, so it is checked again with every frame (D-27).
+
+    ``claims`` is the payload of the token that was accepted last, and ``checked_at`` when that was (monotonic).
+    """
+
+    def __init__(self, token: str, user_id: str, claims: Any) -> None:
+        self._token, self._user_id, self.claims = token, user_id, claims
+        self.checked_at = time.monotonic()
+
+    async def holds(self, shows_risk: Callable[[], Awaitable[bool]]) -> bool:
+        """
+        Whether the token is still valid. Never raises; a check that fails is a no.
+
+        ``shows_risk`` tells whether the message that waits for the answer shows a risk. It is only asked when the
+        revocation store is slow.
+        """
+        return await self._accept(self._token, shows_risk)
+
+    async def replace(self, token: str, shows_risk: Callable[[], Awaitable[bool]]) -> bool:
+        """Take over a new token of the same user, also when the old one is no longer valid. False when it does not fit."""
+        return await self._accept(token, shows_risk)
+
+    async def _accept(self, token: str, shows_risk: Callable[[], Awaitable[bool]]) -> bool:
+        try:
+            result = await self._validated(token, shows_risk)
+        except Exception as e:  # the class only: the text can quote the token
+            logger.error("websocket_token_check_failed", error_type=type(e).__name__)
+            return False
+        if not result.success or not result.payload or result.user_id != self._user_id:
+            return False
+        self._token, self.claims, self.checked_at = token, result.payload, time.monotonic()
+        return True
+
+    @staticmethod
+    async def _validated(token: str, shows_risk: Callable[[], Awaitable[bool]]) -> Any:
+        from solace_security.middleware import _get_jwt_manager
+
+        manager, started = _get_jwt_manager(), time.monotonic()
+        check = asyncio.ensure_future(manager.validate_access_token_async(token))
+        try:
+            await asyncio.wait({check}, timeout=TOKEN_CHECK_URGENT_SECONDS)
+            if not check.done() and not await shows_risk():
+                await asyncio.wait({check}, timeout=max(0.0, started + TOKEN_CHECK_SECONDS - time.monotonic()))
+            return check.result() if check.done() else manager.validate_access_token(token)
+        finally:
+            check.cancel()  # nothing happens to a check that is done
+
+
+class _Count:
+    """How often something happened in a window. The first time after a window begins the next one."""
+
+    def __init__(self) -> None:
+        self._until, self._times = 0.0, 0
+
+    def add(self) -> int:
+        now = time.monotonic()
+        if now >= self._until:
+            self._until, self._times = now + LIMIT_WINDOW_SECONDS, 0
+        self._times += 1
+        return self._times
+
+
+class WsLimiter:
+    """
+    How many sockets a user may have, and how many messages they may send in a window (D-26).
+
+    The counts are in Redis, for all processes. Without one (development and test) they are in this process. While Redis
+    does not answer, everything is let through.
+    """
+
+    def __init__(self, redis: Any, *, max_per_user: int, max_frame_bytes: int, messages_per_minute: int) -> None:
+        self._redis = redis
+        self._max_per_user, self._max_frame_bytes, self._max_messages = max_per_user, max_frame_bytes, messages_per_minute
+        self._sockets: dict[str, dict[str, Closer | None]] = {}  # those of this process
+        self._counts: dict[str, _Count] = {}
+        self._releases: set[asyncio.Task[None]] = set()
+        self._down = False
+
+    @staticmethod
+    def _key(kind: str, user: str) -> str:
+        return f"orchestrator:ws:{kind}:{user}"
+
+    def frame_too_large(self, raw: str) -> bool:
+        """Whether a frame has more bytes than allowed, in UTF-8."""
+        return len(raw) > self._max_frame_bytes or len(raw.encode(errors="surrogatepass")) > self._max_frame_bytes
+
+    async def register(self, user_id: str, connection_id: str, *, closer: Closer | None = None) -> bool:
+        """
+        Count a socket that opens, with an id that was never used before. False when the user has too many. ``closer`` is
+        for ``close_user``.
+        """
+        user = str(user_id).lower()
+        if self._redis is None and len(self._sockets.get(user, {})) >= self._max_per_user:
+            return False
+        self._sockets.setdefault(user, {})[connection_id] = closer
+        if self._redis is None:
+            return True
+        key, now = self._key("sockets", user), time.time()
+        pipe = self._redis.pipeline()
+        pipe.zremrangebyscore(key, "-inf", now)
+        pipe.zadd(key, {connection_id: now + SOCKET_TTL_SECONDS})
+        pipe.zcard(key)
+        pipe.expire(key, SOCKET_TTL_SECONDS)
+        found = await self._ask(pipe.execute())
+        if found is None or found[2] <= self._max_per_user:
+            return True
+        # Nobody waits for it: a message that the socket has sent is still to be screened.
+        release = asyncio.create_task(self.release(user, connection_id))
+        self._releases.add(release)
+        release.add_done_callback(self._releases.discard)
+        return False
+
+    async def release(self, user_id: str, connection_id: str) -> None:
+        """Stop to count a socket. Nothing happens for one that is not registered."""
+        user = str(user_id).lower()
+        mine = self._sockets.get(user, {})
+        mine.pop(connection_id, None)
+        if not mine:
+            self._sockets.pop(user, None)
+        if self._redis is not None:
+            await self._ask(self._redis.zrem(self._key("sockets", user), connection_id))
+
+    async def allow_message(self, user_id: str) -> bool:
+        """Count one message. False when the user has sent too many in this window, over all sockets."""
+        user = str(user_id).lower()
+        if self._redis is None:
+            if user not in self._counts and len(self._counts) >= MAX_COUNTED_USERS:
+                self._counts.pop(next(iter(self._counts)))
+            return self._counts.setdefault(user, _Count()).add() <= self._max_messages
+        key = self._key("messages", user)
+        pipe = self._redis.pipeline()  # one transaction: the count never stays without its end
+        pipe.set(key, 0, ex=LIMIT_WINDOW_SECONDS, nx=True)
+        pipe.incr(key)
+        found = await self._ask(pipe.execute())
+        return found is None or found[1] <= self._max_messages
+
+    async def close_user(self, user_id: str, code: int) -> None:
+        """End every socket that the user has in this process."""
+        closers = [closer for closer in self._sockets.get(str(user_id).lower(), {}).values() if closer]
+        for failure in await asyncio.gather(*(closer(code) for closer in closers), return_exceptions=True):
+            if isinstance(failure, Exception):
+                logger.error("websocket_close_failed", code=code, error_type=type(failure).__name__)
+
+    async def renew(self) -> None:
+        """Say that the sockets of this process are still open. Those of an outage of Redis are counted from now on."""
+        if self._redis is None or not self._sockets:
+            return
+        until = time.time() + SOCKET_TTL_SECONDS
+        held = {user: list(mine) for user, mine in self._sockets.items()}
+        pipe = self._redis.pipeline(transaction=False)
+        for user, connections in held.items():
+            pipe.zadd(self._key("sockets", user), dict.fromkeys(connections, until))
+            pipe.expire(self._key("sockets", user), SOCKET_TTL_SECONDS)
+        if await self._ask(pipe.execute(), _RENEW_LIMIT_SECONDS) is None:
+            return
+        for user, connections in held.items():
+            for ended in set(connections) - set(self._sockets.get(user, {})):  # while Redis was asked
+                await self._ask(self._redis.zrem(self._key("sockets", user), ended))
+
+    async def run(self) -> None:
+        """Renew the sockets of this process until cancelled."""
+        while True:
+            await asyncio.sleep(RENEW_SECONDS)
+            try:
+                await self.renew()
+            except Exception as e:
+                logger.error("ws_limiter_renew_failed", error_type=type(e).__name__)
+
+    async def _ask(self, call: Awaitable[Any], seconds: float | None = None) -> Any:
+        """The answer of Redis, or None when it fails or takes too long. One warning for each outage."""
+        asked = asyncio.ensure_future(call)
+        try:
+            await asyncio.wait({asked}, timeout=LIMITER_REDIS_SECONDS if seconds is None else seconds)
+            error = asked.exception() if asked.done() else TimeoutError()
+        finally:
+            asked.cancel()  # nothing happens to a call that is done
+        if error is None:
+            self._down = False
+            return asked.result()
+        WS_LIMITER_ERRORS.inc()
+        if not self._down:  # the class only: the text can hold the Redis URL
+            logger.warning("ws_limiter_unavailable", error_type=type(error).__name__)
+        self._down = True
+        return None
+
+
+class SocketLimits:
+    """What one socket may still send. Without a limiter only the frames that are no message are limited."""
+
+    def __init__(self, limiter: WsLimiter | None, user_id: str) -> None:
+        self._limiter, self._user_id = limiter, user_id
+        self._others, self._breaches = _Count(), _Count()
+
+    def frame_too_large(self, raw: str) -> bool:
+        return self._limiter is not None and self._limiter.frame_too_large(raw)
+
+    async def admit(self, *, message: bool) -> Literal["ok", "refuse", "close"]:
+        """Count one frame. The first message over the limit is refused; a second one in the same window ends the socket."""
+        if not message:
+            return "ok" if self._others.add() <= OTHER_FRAMES_PER_MINUTE else "close"
+        if self._limiter is None or await self._limiter.allow_message(self._user_id):
+            return "ok"
+        return "refuse" if self._breaches.add() == 1 else "close"
 
 
 async def receive_frame(websocket: WebSocket) -> str:
@@ -341,332 +579,3 @@ class SocketOutbox:
         sockets.discard(self)
         if not sockets:
             self._open.pop(self._thread_id, None)
-
-
-class ConnectionState(str, Enum):
-    """WebSocket connection states."""
-    CONNECTING = "connecting"
-    CONNECTED = "connected"
-    AUTHENTICATED = "authenticated"
-    DISCONNECTING = "disconnecting"
-    DISCONNECTED = "disconnected"
-
-
-class MessageType(str, Enum):
-    """WebSocket message types."""
-    CHAT = "chat"
-    PING = "ping"
-    PONG = "pong"
-    SYSTEM = "system"
-    ERROR = "error"
-    TYPING = "typing"
-    STREAM_START = "stream_start"
-    STREAM_CHUNK = "stream_chunk"
-    STREAM_END = "stream_end"
-
-
-@dataclass
-class WebSocketConnection:
-    """Represents an active WebSocket connection."""
-    connection_id: UUID
-    websocket: WebSocket
-    user_id: UUID
-    session_id: UUID
-    state: ConnectionState
-    connected_at: datetime
-    last_activity: datetime
-    metadata: dict[str, Any] = field(default_factory=dict)
-
-    def to_dict(self) -> dict[str, Any]:
-        """Convert to dictionary."""
-        return {
-            "connection_id": str(self.connection_id),
-            "user_id": str(self.user_id),
-            "session_id": str(self.session_id),
-            "state": self.state.value,
-            "connected_at": self.connected_at.isoformat(),
-            "last_activity": self.last_activity.isoformat(),
-        }
-
-
-@dataclass
-class WebSocketMessage:
-    """WebSocket message structure."""
-    message_id: UUID
-    message_type: MessageType
-    payload: dict[str, Any]
-    timestamp: datetime
-    connection_id: UUID | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        """Serialize to dictionary."""
-        return {
-            "message_id": str(self.message_id),
-            "type": self.message_type.value,
-            "payload": self.payload,
-            "timestamp": self.timestamp.isoformat(),
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any], connection_id: UUID | None = None) -> WebSocketMessage:
-        """Create from dictionary."""
-        return cls(
-            message_id=UUID(data.get("message_id", str(uuid4()))),
-            message_type=MessageType(data.get("type", "chat")),
-            payload=data.get("payload", {}),
-            timestamp=datetime.fromisoformat(data["timestamp"]) if data.get("timestamp") else datetime.now(timezone.utc),
-            connection_id=connection_id,
-        )
-
-    @classmethod
-    def chat(cls, content: str, connection_id: UUID | None = None) -> WebSocketMessage:
-        """Create chat message."""
-        return cls(uuid4(), MessageType.CHAT, {"content": content}, datetime.now(timezone.utc), connection_id)
-
-    @classmethod
-    def system(cls, message: str) -> WebSocketMessage:
-        """Create system message."""
-        return cls(uuid4(), MessageType.SYSTEM, {"message": message}, datetime.now(timezone.utc))
-
-    @classmethod
-    def error(cls, error: str, code: str = "UNKNOWN") -> WebSocketMessage:
-        """Create error message."""
-        return cls(uuid4(), MessageType.ERROR, {"error": error, "code": code}, datetime.now(timezone.utc))
-
-    @classmethod
-    def pong(cls) -> WebSocketMessage:
-        """Create pong response."""
-        return cls(uuid4(), MessageType.PONG, {}, datetime.now(timezone.utc))
-
-
-class ConnectionManager:
-    """Manages WebSocket connections for the orchestrator.
-
-    Note: _connections and _user_connections are process-local dicts. In a
-    multi-worker deployment (uvicorn --workers N), each worker maintains its
-    own set of connections. Cross-worker messaging (e.g., via Redis pub/sub)
-    is not yet implemented — deploy with a single worker or use sticky sessions
-    until Redis pub/sub fan-out is added.
-    """
-
-    def __init__(self, settings: WebSocketSettings | None = None, jwt_manager: Any = None) -> None:
-        self._settings = settings or get_config().websocket()
-        self._connections: dict[UUID, WebSocketConnection] = {}
-        self._user_connections: dict[UUID, set[UUID]] = {}
-        self._event_bus = get_event_bus()
-        self._jwt_manager = jwt_manager
-        self._heartbeat_task: asyncio.Task[None] | None = None
-
-    async def authenticate_token(self, token: str | None) -> dict[str, Any] | None:
-        """Validate JWT token. Returns decoded payload or None on failure."""
-        if not token:
-            return None
-        if self._jwt_manager is None:
-            logger.warning("websocket_jwt_manager_not_configured")
-            return None
-        try:
-            # REV-06 (M1 gate): use the async validator so the Redis token
-            # blacklist is consulted — the sync path can't see revocations.
-            result = await self._jwt_manager.decode_token_async(token)
-            if result.success and result.payload:
-                return {"sub": result.payload.sub, "user_id": result.payload.sub}
-            logger.warning("websocket_auth_failed", error=result.error_message)
-            return None
-        except Exception as e:
-            logger.warning("websocket_auth_error", error=str(e))
-            return None
-
-    async def connect(
-        self,
-        websocket: WebSocket,
-        user_id: UUID,
-        session_id: UUID,
-        token: str | None = None,
-    ) -> WebSocketConnection:
-        """Accept and register a new WebSocket connection.
-
-        Args:
-            websocket: FastAPI WebSocket instance.
-            user_id: User identifier.
-            session_id: Session identifier.
-            token: JWT token for authentication (from query param).
-                   When jwt_manager is configured, token is required.
-        """
-        # Authenticate if jwt_manager is configured
-        if self._jwt_manager is not None:
-            auth_payload = await self.authenticate_token(token)
-            if auth_payload is None:
-                await websocket.close(code=1008, reason="Authentication required")
-                raise ConnectionError("WebSocket authentication failed")
-
-        user_conns = self._user_connections.get(user_id, set())
-        if len(user_conns) >= self._settings.max_connections_per_user:
-            await websocket.close(code=4003, reason="Too many connections")
-            raise ConnectionError(f"User {user_id} has too many connections")
-        await websocket.accept()
-        connection_id = uuid4()
-        now = datetime.now(timezone.utc)
-        initial_state = ConnectionState.AUTHENTICATED if self._jwt_manager else ConnectionState.CONNECTED
-        connection = WebSocketConnection(
-            connection_id=connection_id, websocket=websocket, user_id=user_id, session_id=session_id,
-            state=initial_state, connected_at=now, last_activity=now,
-        )
-        self._connections[connection_id] = connection
-        if user_id not in self._user_connections:
-            self._user_connections[user_id] = set()
-        self._user_connections[user_id].add(connection_id)
-        await self._event_bus.publish(EventFactory.session_started(session_id, user_id))
-        logger.info("websocket_connected", connection_id=str(connection_id), user_id=str(user_id))
-        return connection
-
-    async def disconnect(self, connection_id: UUID, reason: str = "normal") -> None:
-        """Disconnect and cleanup a WebSocket connection."""
-        connection = self._connections.get(connection_id)
-        if not connection:
-            return
-        connection.state = ConnectionState.DISCONNECTING
-        try:
-            await connection.websocket.close(code=1000, reason=reason)
-        except Exception as e:
-            logger.warning("websocket_close_failed", connection_id=str(connection_id), error=str(e))
-        self._connections.pop(connection_id, None)
-        user_conns = self._user_connections.get(connection.user_id)
-        if user_conns:
-            user_conns.discard(connection_id)
-            if not user_conns:
-                self._user_connections.pop(connection.user_id, None)
-        await self._event_bus.publish(EventFactory.session_ended(connection.session_id, connection.user_id, reason))
-        logger.info("websocket_disconnected", connection_id=str(connection_id), reason=reason)
-
-    async def send(self, connection_id: UUID, message: WebSocketMessage) -> bool:
-        """Send message to specific connection."""
-        connection = self._connections.get(connection_id)
-        if not connection or connection.state not in (ConnectionState.CONNECTED, ConnectionState.AUTHENTICATED):
-            return False
-        try:
-            await connection.websocket.send_json(message.to_dict())
-            connection.last_activity = datetime.now(timezone.utc)
-            return True
-        except Exception as e:
-            logger.error("websocket_send_error", connection_id=str(connection_id), error=str(e))
-            return False
-
-    async def broadcast_to_user(self, user_id: UUID, message: WebSocketMessage) -> int:
-        """Broadcast message to all user's connections."""
-        user_conns = self._user_connections.get(user_id, set())
-        sent_count = 0
-        for conn_id in list(user_conns):
-            if await self.send(conn_id, message):
-                sent_count += 1
-        return sent_count
-
-    async def receive(self, connection_id: UUID) -> WebSocketMessage | None:
-        """Receive message from connection."""
-        connection = self._connections.get(connection_id)
-        if not connection:
-            return None
-        try:
-            data = await asyncio.wait_for(
-                connection.websocket.receive_json(),
-                timeout=self._settings.connection_timeout_seconds,
-            )
-            connection.last_activity = datetime.now(timezone.utc)
-            return WebSocketMessage.from_dict(data, connection_id)
-        except asyncio.TimeoutError:
-            logger.warning("websocket_timeout", connection_id=str(connection_id))
-            return None
-        except WebSocketDisconnect:
-            return None
-
-    def get_connection(self, connection_id: UUID) -> WebSocketConnection | None:
-        """Get connection by ID."""
-        return self._connections.get(connection_id)
-
-    def get_user_connections(self, user_id: UUID) -> list[WebSocketConnection]:
-        """Get all connections for a user."""
-        conn_ids = self._user_connections.get(user_id, set())
-        return [self._connections[cid] for cid in conn_ids if cid in self._connections]
-
-    def get_connection_count(self) -> int:
-        """Get total connection count."""
-        return len(self._connections)
-
-    async def start_heartbeat(self) -> None:
-        """Start background heartbeat loop that pings connections every interval."""
-        if self._heartbeat_task is not None:
-            return
-        interval = self._settings.heartbeat_interval_seconds
-
-        async def _heartbeat_loop() -> None:
-            while True:
-                try:
-                    await asyncio.sleep(interval)
-                    await self._ping_all()
-                    await self.cleanup_stale()
-                except asyncio.CancelledError:
-                    break
-                except Exception as e:
-                    logger.error("heartbeat_error", error=str(e))
-
-        self._heartbeat_task = asyncio.create_task(_heartbeat_loop())
-        logger.info("websocket_heartbeat_started", interval_seconds=interval)
-
-    async def stop_heartbeat(self) -> None:
-        """Stop the heartbeat loop."""
-        if self._heartbeat_task:
-            self._heartbeat_task.cancel()
-            try:
-                await self._heartbeat_task
-            except asyncio.CancelledError:
-                pass
-            self._heartbeat_task = None
-
-    async def _ping_all(self) -> None:
-        """Send ping to all active connections."""
-        for conn_id in list(self._connections.keys()):
-            conn = self._connections.get(conn_id)
-            if conn and conn.state in (ConnectionState.CONNECTED, ConnectionState.AUTHENTICATED):
-                try:
-                    await conn.websocket.send_json(
-                        {"type": "ping", "timestamp": datetime.now(timezone.utc).isoformat()}
-                    )
-                except Exception:
-                    logger.debug("ping_failed_marking_stale", connection_id=str(conn_id))
-
-    async def cleanup_stale(self) -> int:
-        """Disconnect connections that have been idle beyond the timeout."""
-        now = datetime.now(timezone.utc)
-        timeout = self._settings.connection_timeout_seconds
-        stale_ids: list[UUID] = []
-        for conn_id, conn in self._connections.items():
-            idle_seconds = (now - conn.last_activity).total_seconds()
-            if idle_seconds > timeout:
-                stale_ids.append(conn_id)
-        for conn_id in stale_ids:
-            logger.info("disconnecting_stale_connection", connection_id=str(conn_id))
-            await self.disconnect(conn_id, reason="idle_timeout")
-        if stale_ids:
-            logger.info("stale_connections_cleaned", count=len(stale_ids))
-        return len(stale_ids)
-
-    def get_statistics(self) -> dict[str, Any]:
-        """Get connection statistics."""
-        return {
-            "total_connections": len(self._connections),
-            "unique_users": len(self._user_connections),
-            "connections_by_state": {
-                state.value: sum(1 for c in self._connections.values() if c.state == state)
-                for state in ConnectionState
-            },
-        }
-
-
-_connection_manager: ConnectionManager | None = None
-
-
-def get_connection_manager() -> ConnectionManager:
-    """Get singleton connection manager instance."""
-    global _connection_manager
-    if _connection_manager is None:
-        _connection_manager = ConnectionManager()
-    return _connection_manager

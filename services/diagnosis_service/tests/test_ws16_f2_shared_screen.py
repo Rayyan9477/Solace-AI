@@ -29,8 +29,7 @@ from services.diagnosis_service.src.infrastructure.redis_session_repository impo
     DiagnosisSessionStore, SessionPersistConflict)
 from services.diagnosis_service.src.schemas import DiagnosisPhase, SeverityLevel, SymptomDTO, SymptomType
 from services.diagnosis_service.tests.runtime_fakes import CapturingPublisher, fake_runtime
-from services.orchestrator_service.src.agents.assessment_agent import AssessmentAgentSettings
-from services.orchestrator_service.src.agents.diagnosis_agent import DiagnosisAgentSettings
+from services.orchestrator_service.src.infrastructure.clients import AgentTransportSettings
 from solace_clinical import CATEGORIES, level_rank, screen_text
 from solace_clinical import lexicon as lexicon_module
 from solace_clinical.phrases import load_phrase_set
@@ -383,8 +382,10 @@ async def test_a_cancelled_turn_still_writes_every_flag_event(monkeypatch, sourc
 
     service = DiagnosisService(symptom_extractor=_Stub(*codes) if source == "extractor" else None,
                                event_publisher=_write)
+    user_id = uuid4()
+    session_id = (await service.start_session(user_id, "assessment", {}, None)).session_id
     turn = asyncio.create_task(service.assess(
-        user_id=uuid4(), session_id=uuid4(), message=CALM, conversation_history=[], existing_symptoms=[],
+        user_id=user_id, session_id=session_id, message=CALM, conversation_history=[], existing_symptoms=[],
         current_phase=DiagnosisPhase.RAPPORT, current_differential=None, user_context={}))
     await asyncio.wait_for(started.wait(), 10)
     for _ in range(cancels):
@@ -415,9 +416,11 @@ class _StalledWrites:
 
     async def turn(self):
         """The result of one turn, or None if it still waits after 5 s, and the log."""
+        user_id = uuid4()
+        session_id = (await self.service.start_session(user_id, "assessment", {}, None)).session_id
         with capture_logs() as logs:
             task = asyncio.create_task(self.service.assess(
-                user_id=uuid4(), session_id=uuid4(), message=CALM, conversation_history=[], existing_symptoms=[],
+                user_id=user_id, session_id=session_id, message=CALM, conversation_history=[], existing_symptoms=[],
                 current_phase=DiagnosisPhase.RAPPORT, current_differential=None, user_context={}))
             await asyncio.wait({task}, timeout=5)
         if not task.done():
@@ -484,7 +487,7 @@ async def test_a_finished_write_is_not_reported_as_unfinished() -> None:
 
 
 def test_the_longest_turn_ends_before_the_orchestrators_clients_give_up() -> None:
-    gives_up = min(s.model_fields["timeout_seconds"].default for s in (AssessmentAgentSettings, DiagnosisAgentSettings))
+    gives_up = AgentTransportSettings.model_fields["timeout_seconds"].default
     reasoning = DiagnosisServiceSettings.model_fields["max_reasoning_time_ms"].default / 1000
     assert reasoning < service_module.TURN_LIMIT_SECONDS <= gives_up - 1
 
@@ -541,8 +544,10 @@ async def test_the_stop_ends_the_open_page_before_it_stops_the_event_bridge(monk
     async with diagnosis_main.lifespan(app):
         service = app.state.diagnosis_service
         service._symptom_extractor = _Stub("self_harm")
+        user_id = uuid4()
+        session_id = (await service.start_session(user_id, "assessment", {}, None)).session_id
         turn = asyncio.create_task(service.assess(
-            user_id=uuid4(), session_id=uuid4(), message=CALM, conversation_history=[], existing_symptoms=[],
+            user_id=user_id, session_id=session_id, message=CALM, conversation_history=[], existing_symptoms=[],
             current_phase=DiagnosisPhase.RAPPORT, current_differential=None, user_context={}))
         await asyncio.wait({turn}, timeout=5)
     asyncio.get_running_loop().call_later(0.2, release.set)
@@ -555,7 +560,7 @@ async def test_the_stop_ends_the_open_page_before_it_stops_the_event_bridge(monk
 class _ConflictStore(DiagnosisSessionStore):
     """Every save ends in a conflict, so the crisis of the turn is not in the durable session."""
 
-    async def save_session_cas_merge(self, session):
+    async def save_session_cas_merge(self, session, **_):
         raise SessionPersistConflict("synthetic")
 
 
@@ -571,16 +576,17 @@ async def _assess_with_conflicts(extractor):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("code", sorted(CATEGORIES | {"harm_to_others"}))
-async def test_a_crisis_turn_of_any_category_that_cannot_be_stored_fails_loudly(code) -> None:
-    with pytest.raises(SessionPersistConflict):
-        await _assess_with_conflicts(_Stub(code, level=CrisisLevel.HIGH))
+async def test_a_crisis_turn_of_any_category_that_cannot_be_stored_says_so(code) -> None:
+    """WS-16.7 reverses P2-9: the reply stays, and ``degraded`` names the failure."""
+    result = await _assess_with_conflicts(_Stub(code, level=CrisisLevel.HIGH))
+    assert result.phase is DiagnosisPhase.CRISIS and "session_persist_failed" in result.degraded
 
 
 @pytest.mark.asyncio
-async def test_a_turn_with_a_failed_screen_that_cannot_be_stored_fails_loudly(monkeypatch) -> None:
+async def test_a_turn_with_a_failed_screen_that_cannot_be_stored_says_so(monkeypatch) -> None:
     _break_the_screen(monkeypatch)
-    with pytest.raises(SessionPersistConflict):
-        await _assess_with_conflicts(None)
+    result = await _assess_with_conflicts(None)
+    assert result.phase is DiagnosisPhase.CRISIS and "session_persist_failed" in result.degraded
 
 
 @pytest.mark.asyncio
@@ -667,12 +673,10 @@ async def test_a_broken_lexicon_stops_the_start(monkeypatch, tmp_path, environme
     broken = tmp_path / "crisis_lexicon_v1.yaml"
     broken.write_text("rules: not a list\n", encoding="utf-8")
     monkeypatch.setattr(lexicon_module, "LEXICON_PATH", broken)
-    monkeypatch.setattr("services.diagnosis_service.src.infrastructure.repository.RepositoryFactory.get_default",
-                        lambda: object())
     with pytest.raises(lexicon_module.LexiconError):
         await diagnosis_main.build_diagnosis_components(
             fake_runtime(redis=fakeredis.aioredis.FakeRedis(decode_responses=True), pg_pool=object(),
-                         event_plane=CapturingPublisher(), environment=environment),
+                         event_plane=CapturingPublisher(), environment=environment, phi_codec=object()),
             diagnosis_main.DiagnosisServiceAppSettings(environment=environment))
 
 

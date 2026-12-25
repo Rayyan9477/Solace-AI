@@ -106,11 +106,13 @@ def _build_oauth_app(
         state.user_repository = InMemoryUserRepository()
         state.preferences_repository = InMemoryUserPreferencesRepository()
         state.consent_repository = InMemoryConsentRepository()
+        state.oauth_account_repository = InMemoryOAuthAccountRepository()
         state.user_service = UserService(
             user_repository=state.user_repository,
             preferences_repository=state.preferences_repository,
             consent_repository=state.consent_repository,
             password_service=state.password_service,
+            oauth_account_repository=state.oauth_account_repository,
         )
         state.session_manager = SessionManager(SessionConfig(
             secret_key="test_secret_key_for_pytest_only_not_for_production_use_minimum_32_chars",
@@ -124,7 +126,6 @@ def _build_oauth_app(
         state.oauth_settings = _TEST_SETTINGS if configured else None
         state.oauth_state_store = _store
         state.oauth_code_store = InMemoryOneTimeCodeStore()
-        state.oauth_account_repository = InMemoryOAuthAccountRepository()
         state.oauth_allowed_origins = parse_allowed_origins("https://app.example")
         state.oauth_http_client_factory = lambda: _client
         state.oauth_id_token_verifier = verifier or _stub_verifier_for("someone@example.com")

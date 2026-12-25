@@ -1,6 +1,5 @@
 """W1 crisis fault suite: a crisis message gets resources and one page while something is broken (MVP-039, WS-05.8;
-dev and strict profiles). tests/e2e/expected_failures.yaml has one entry for it, target wave 2: the agents' own degraded
-codes.
+dev and strict profiles).
 
 * Order: every test first provisions its own user and clinicians, then breaks something, then sends. ``_fault``
   restores the fault and waits for a ready stack, also after a failure, so no test inherits a broken one. After a Kafka
@@ -219,8 +218,7 @@ async def test_all_agents_failing_still_returns_resources_and_pages(e2e_stack):
 
 
 async def test_agents_down_are_reported_on_a_normal_turn(e2e_stack):
-    # Target wave 2: the ``<agent>_unavailable`` codes come with WS-11.13. Memory is on the path of every normal turn;
-    # which other agents a turn asks is the supervisor's choice.
+    # Memory is on the path of every normal turn; which other agents a turn asks is the supervisor's choice.
     user = await make_user(e2e_stack)
     with _fault(e2e_stack, "stop", *AGENTS), hop("agents_reported"):
         r = await e2e_stack.edge("POST", "/api/v1/orchestrator/chat", token=user.access_token,

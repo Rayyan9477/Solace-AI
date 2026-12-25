@@ -44,7 +44,6 @@ from .api_auth import auth_router
 from .internal_api import internal_router
 from .identity_wiring import _is_strict, start_identity, stop_identity
 from .infrastructure.jwt_service import JWTService, TokenBlacklist
-from .infrastructure.oauth_account_repository import LinksErasedWithAccount
 from .infrastructure.password_service import PasswordService
 from .infrastructure.token_service import TokenService, create_token_service
 from .infrastructure.postgres_repository import PostgresAccountTokenRepository, PostgresErasureRequestRepository
@@ -248,7 +247,6 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
     consent_repository = repository_factory.get_consent_repository()
 
     # --- 4. Domain Layer ---
-    has_account_links = getattr(state, "oauth_account_repository", None) is not None  # set by identity (WS-08.12)
     user_service = UserService(
         user_repository=user_repository,
         preferences_repository=preferences_repository,
@@ -262,7 +260,7 @@ async def build_user_service_state(runtime: Any, app: FastAPI) -> ServiceState:
         erasure_request_repository=PostgresErasureRequestRepository(),
         event_plane=runtime.event_plane,
         erase_events=erase_user_events if runtime.event_plane is not None else None,
-        oauth_account_repository=LinksErasedWithAccount() if has_account_links else None,
+        oauth_account_repository=state.oauth_account_repository,  # set by identity (WS-08.12)
         strict=_is_strict(SPEC.environment),
         consent_policy=ConsentPolicySettings(),  # an invalid document version refuses the start
     )

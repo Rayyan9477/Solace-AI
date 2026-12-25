@@ -15,10 +15,13 @@ from services.diagnosis_service.src.schemas import (
 from services.diagnosis_service.src.domain.service import (
     DiagnosisService, DiagnosisServiceSettings,
 )
-from services.diagnosis_service.src.domain.models import SessionState, AssessmentResult
+from services.diagnosis_service.src.domain.models import (
+    AssessmentResult, DiagnosisSessionNotFound, SessionState,
+)
 from services.diagnosis_service.src.domain.symptom_extractor import (
     SymptomExtractor, SymptomExtractorSettings, ExtractionResult,
 )
+from services.diagnosis_service.tests.fixtures import InMemoryDiagnosisRepository
 from services.diagnosis_service.src.domain.differential import (
     DifferentialGenerator, DifferentialSettings, DifferentialResult,
 )
@@ -444,8 +447,8 @@ class TestDiagnosisService:
     async def test_get_session_state_not_found(self) -> None:
         """Test getting non-existent session state."""
         await self.service.initialize()
-        state = await self.service.get_session_state(uuid4())
-        assert state is None
+        with pytest.raises(DiagnosisSessionNotFound):
+            await self.service.get_session_state(uuid4())
         await self.service.shutdown()
 
     @pytest.mark.asyncio
@@ -521,6 +524,7 @@ class TestDiagnosisService:
     @pytest.mark.asyncio
     async def test_delete_user_data(self) -> None:
         """Test GDPR-compliant user data deletion."""
+        self.service._repository = InMemoryDiagnosisRepository()  # WS-16.13: without a store it would be an error
         await self.service.initialize()
         user_id = uuid4()
         await self.service.start_session(user_id, "assessment", {}, None)

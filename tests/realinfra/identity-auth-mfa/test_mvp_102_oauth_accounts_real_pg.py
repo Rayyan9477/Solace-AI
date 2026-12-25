@@ -14,7 +14,6 @@ from identity_testkit import (
     PASSWORD,
     EntityNotFoundError,
     GoogleIdentity,
-    LinksErasedWithAccount,
     OAuthSubjectAlreadyLinked,
     PostgresAccountTokenRepository,
     PostgresErasureRequestRepository,
@@ -181,7 +180,7 @@ def _pg_app(**service):
     state.user_service = type(state.user_service)(
         user_repository=users, preferences_repository=prefs, password_service=state.password_service,
         account_token_repository=PostgresAccountTokenRepository(),
-        oauth_account_repository=LinksErasedWithAccount(),  # as in ``main``
+        oauth_account_repository=accounts,  # as in ``main``
         erasure_request_repository=PostgresErasureRequestRepository(), event_plane=_Plane(), **service)
     identity = GoogleIdentity(f"g-{uuid4()}", f"pat-{uuid4().hex[:12]}@example.com", True)
     enable_google_oauth(state, identity=identity)

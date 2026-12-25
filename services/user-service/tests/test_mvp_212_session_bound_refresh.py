@@ -486,13 +486,13 @@ async def test_mvp_212_a_wrong_current_password_ends_nothing():
 
 def _lose_the_answer(monkeypatch, state) -> None:
     """The last step of the erasure is stored, but its answer never arrives: the service reports a failure."""
-    anonymize = state.user_repository.anonymize
+    last_step = state.user_repository.anonymize_with_links
 
     async def stored_but_unanswered(*args, **kwargs):
-        await anonymize(*args, **kwargs)
+        await last_step(*args, **kwargs)
         raise ConnectionError("synthetic-secret")
 
-    monkeypatch.setattr(state.user_repository, "anonymize", stored_but_unanswered)
+    monkeypatch.setattr(state.user_repository, "anonymize_with_links", stored_but_unanswered)
 
 
 @pytest.mark.parametrize("failing, answer", [

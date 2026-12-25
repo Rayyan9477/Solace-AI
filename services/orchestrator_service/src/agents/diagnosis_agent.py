@@ -1,9 +1,11 @@
 """
 Solace-AI Orchestrator Service - Diagnosis Agent.
-Coordinates with the Diagnosis Service for symptom assessment and differential diagnosis.
+Coordinates with the Diagnosis Service, one session for each thread. The turn gets symptoms and risk only: hypotheses and
+the provider's texts are neither shown nor kept (D-30).
 """
 from __future__ import annotations
-from dataclasses import dataclass, field
+import asyncio
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from enum import Enum
@@ -13,37 +15,65 @@ import httpx
 import structlog
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from solace_security.service_auth import service_auth_headers
 
-from ..events import session_uuid
+from ..infrastructure.clients import (
+    agent_client,
+    agent_node_budget,
+    fallback_reason,
+    idempotency_key,
+    invalid_settings,
+    record_fallback,
+)
 from ..langgraph.state_schema import (
     OrchestratorState,
     AgentType,
     AgentResult,
 )
+from .provider_sessions import (
+    ProviderRisk,
+    answer_body,
+    conversation_history,
+    reason_codes,
+    store_provider_session,
+    thread_binding,
+)
 
 logger = structlog.get_logger(__name__)
 
 _DIAGNOSIS_SERVICE = "diagnosis-service"
+# How long anybody waits for the end of a session. The provider drops one that is never ended.
+END_SECONDS = 2.0
+MAX_CALM_SESSIONS = 10_000
+
+# The sessions whose last message was assessed without a crisis, with their number of assessments, oldest first. Only
+# these are ended for an absent user: the provider's crisis watch lives in the session, and the binding has no phase.
+# This works in one orchestrator process only: a message that another one still assesses, or that failed there, does not
+# change the binding. Before a second worker or replica runs, the registry must hold a mark from before each assessment.
+_calm_after: dict[UUID, int] = {}
+
+
+class DiagnosisSessionRefused(Exception):  # noqa: N818 - says what happened, like ThreadNotOwned
+    """The provider does not let this user use the session (403)."""
 
 
 class DiagnosisPhase(str, Enum):
-    """Phases in the diagnosis conversation."""
-    RAPPORT = "RAPPORT"
-    HISTORY = "HISTORY"
-    ASSESSMENT = "ASSESSMENT"
-    DIAGNOSIS = "DIAGNOSIS"
-    CLOSURE = "CLOSURE"
+    """Phases in the diagnosis conversation, as the provider writes them."""
+    RAPPORT = "rapport"
+    HISTORY = "history"
+    ASSESSMENT = "assessment"
+    DIAGNOSIS = "diagnosis"
+    CLOSURE = "closure"
+    CRISIS = "crisis"
 
 
 class SymptomType(str, Enum):
-    """Types of symptoms."""
-    POSITIVE = "POSITIVE"
-    NEGATIVE = "NEGATIVE"
-    COGNITIVE = "COGNITIVE"
-    BEHAVIORAL = "BEHAVIORAL"
-    SOMATIC = "SOMATIC"
-    EMOTIONAL = "EMOTIONAL"
+    """Types of symptoms, as the provider writes them."""
+    POSITIVE = "positive"
+    NEGATIVE = "negative"
+    COGNITIVE = "cognitive"
+    BEHAVIORAL = "behavioral"
+    SOMATIC = "somatic"
+    EMOTIONAL = "emotional"
 
 
 from solace_common.enums import SeverityLevel  # noqa: E402
@@ -56,12 +86,14 @@ class DiagnosisAgentSettings(BaseSettings):
         default="http://localhost:8004",
         validation_alias=AliasChoices("SERVICE_DIAGNOSIS_SERVICE_URL", "service_url"),
     )
-    timeout_seconds: float = Field(default=15.0, ge=1.0, le=60.0)
-    max_retries: int = Field(default=2, ge=0, le=5)
     enable_differential: bool = Field(default=True)
     enable_reasoning_chain: bool = Field(default=True)
-    fallback_on_service_error: bool = Field(default=True)
     min_confidence_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
+    # The successful assessments of one provider session; then the next message starts another one.
+    session_max_turns: int = Field(
+        default=12, ge=1,
+        validation_alias=AliasChoices("ORCHESTRATOR_DIAGNOSIS_SESSION_MAX_TURNS", "session_max_turns"),
+    )
     model_config = SettingsConfigDict(
         env_prefix="ORCHESTRATOR_DIAGNOSIS_AGENT_",
         env_file=".env",
@@ -85,7 +117,7 @@ class SymptomDTO:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SymptomDTO:
-        return cls(symptom_id=data.get("symptom_id", str(uuid4())), name=data.get("name", ""), description=data.get("description", ""), symptom_type=SymptomType(data.get("symptom_type", "EMOTIONAL")), severity=SeverityLevel(data.get("severity", "MILD")), confidence=float(data.get("confidence", 0.5)), onset=data.get("onset"), duration=data.get("duration"), frequency=data.get("frequency"), triggers=data.get("triggers", []))
+        return cls(symptom_id=data.get("symptom_id", str(uuid4())), name=data.get("name", ""), description=data.get("description", ""), symptom_type=SymptomType(data.get("symptom_type", "emotional")), severity=SeverityLevel(data.get("severity", "MILD")), confidence=float(data.get("confidence", 0.5)), onset=data.get("onset"), duration=data.get("duration"), frequency=data.get("frequency"), triggers=data.get("triggers", []))
 
     def to_dict(self) -> dict[str, Any]:
         return {"symptom_id": self.symptom_id, "name": self.name, "description": self.description, "symptom_type": self.symptom_type.value, "severity": self.severity.value, "confidence": self.confidence, "onset": self.onset, "duration": self.duration, "frequency": self.frequency, "triggers": self.triggers}
@@ -130,75 +162,103 @@ class DifferentialDTO:
         return {"primary": self.primary.to_dict() if self.primary else None, "alternatives": [h.to_dict() for h in self.alternatives], "ruled_out": self.ruled_out, "missing_info": self.missing_info}
 
 
+def _readable_symptoms(listed: list[Any]) -> list[SymptomDTO]:
+    """The symptoms that can be read. The provider would refuse any other one (422), with each later message."""
+    symptoms = []
+    for data in listed:
+        try:
+            symptom = SymptomDTO.from_dict(data)
+            UUID(symptom.symptom_id)
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if isinstance(symptom.name, str):
+            symptoms.append(symptom)
+    if len(symptoms) < len(listed):
+        logger.warning("diagnosis_symptoms_not_read", count=len(listed) - len(symptoms))
+    return symptoms
+
+
+def _restated(known: SymptomDTO, said: SymptomDTO) -> SymptomDTO:
+    """A known symptom that is named again, as the provider merges it: the higher severity, and the details it lacked."""
+    details = {name: getattr(known, name) or getattr(said, name) for name in ("onset", "duration", "frequency", "triggers")}
+    return replace(known, severity=max(known.severity, said.severity, key=list(SeverityLevel).index), **details)
+
+
+def _phase(value: Any) -> DiagnosisPhase | None:
+    """The phase, or None: a value that is new to us must not cost the turn its signals."""
+    try:
+        return DiagnosisPhase(value)
+    except ValueError:
+        return None
+
+
 @dataclass
 class AssessmentResult:
-    """Result from diagnosis assessment."""
+    """The signals of an assessment. What it says in words, and its hypotheses, are not read (D-30)."""
+    # Only what the message added: the provider keeps the rest itself.
     extracted_symptoms: list[SymptomDTO]
-    differential: DifferentialDTO
-    next_question: str | None
-    response_text: str
     confidence_score: float
-    safety_flags: list[str]
-    current_phase: DiagnosisPhase
-    reasoning_steps: list[dict[str, Any]] = field(default_factory=list)
+    current_phase: DiagnosisPhase | None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AssessmentResult:
-        return cls(extracted_symptoms=[SymptomDTO.from_dict(s) for s in data.get("extracted_symptoms", [])], differential=DifferentialDTO.from_dict(data.get("differential", {})), next_question=data.get("next_question"), response_text=data.get("response_text", ""), confidence_score=float(data.get("confidence_score", 0.0)), safety_flags=data.get("safety_flags", []), current_phase=DiagnosisPhase(data.get("current_phase", "RAPPORT")), reasoning_steps=data.get("reasoning_chain", []))
+        """
+        Read an answer of the provider.
+
+        Raises:
+            AttributeError, TypeError, ValueError: It has no list of symptoms, or a confidence that is no number.
+        """
+        listed = data.get("extracted_symptoms")
+        if not isinstance(listed, list):
+            raise TypeError("the answer of the diagnosis service has no symptoms")
+        return cls(extracted_symptoms=_readable_symptoms(listed), confidence_score=float(data.get("confidence_score", 0.0)), current_phase=_phase(data.get("phase")))
 
 
 class DiagnosisServiceClient:
-    """HTTP client for Diagnosis Service communication."""
+    """The calls to the Diagnosis Service. The transport, with its token and its limits, is ``agent_client``."""
 
-    def __init__(self, settings: DiagnosisAgentSettings) -> None:
-        self._settings = settings
-        self._base_url = settings.service_url.rstrip("/")
+    async def start_session(self, user_id: str, *, idempotency_key: str | None = None) -> httpx.Response:
+        """Start a session."""
+        return await agent_client(_DIAGNOSIS_SERVICE).post_json(
+            "/api/v1/diagnosis/session/start", {"user_id": user_id}, user_id=user_id, idempotency_key=idempotency_key
+        )
 
     async def assess(
         self,
         user_id: str,
         session_id: str,
         message: str,
-        conversation_history: list[dict[str, Any]],
+        conversation_history: list[dict[str, str]],
         existing_symptoms: list[dict[str, Any]] | None = None,
-        current_phase: str | None = None,
-    ) -> AssessmentResult:
-        """Perform full diagnostic assessment."""
+        current_phase: str = DiagnosisPhase.RAPPORT.value,
+        *,
+        idempotency_key: str | None = None,
+    ) -> httpx.Response:
+        """Have a message assessed in a session. Any answer is returned: a failure can carry the risk of the message."""
         # REV-31: diagnosis service mounts under /api/v1/diagnosis (main.py). The
         # bare /assess path 404'd (sibling assessment_agent already used the prefix).
-        url = f"{self._base_url}/api/v1/diagnosis/assess"
-        payload = {
-            "user_id": user_id,
-            "session_id": session_id,
-            "message": message,
-            "conversation_history": conversation_history,
-            "existing_symptoms": existing_symptoms or [],
-            "current_phase": current_phase,
-        }
-        headers = await service_auth_headers(_DIAGNOSIS_SERVICE, on_behalf_of=user_id)
-        async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
-            for attempt in range(self._settings.max_retries + 1):
-                try:
-                    response = await client.post(url, json=payload, headers=headers)
-                    response.raise_for_status()
-                    return AssessmentResult.from_dict(response.json())
-                except httpx.HTTPStatusError as e:
-                    logger.warning(
-                        "diagnosis_service_http_error",
-                        status_code=e.response.status_code,
-                        attempt=attempt + 1,
-                    )
-                    if attempt == self._settings.max_retries:
-                        raise
-                except httpx.RequestError as e:
-                    logger.warning(
-                        "diagnosis_service_request_error",
-                        error=str(e),
-                        attempt=attempt + 1,
-                    )
-                    if attempt == self._settings.max_retries:
-                        raise
-        raise RuntimeError("Diagnosis service assessment failed after retries")
+        return await agent_client(_DIAGNOSIS_SERVICE).post_json(
+            "/api/v1/diagnosis/assess",
+            {
+                "user_id": user_id,
+                "session_id": session_id,
+                "message": message,
+                "conversation_history": conversation_history,
+                "existing_symptoms": existing_symptoms or [],
+                "current_phase": current_phase,
+            },
+            user_id=user_id,
+            idempotency_key=idempotency_key,
+        )
+
+    async def end_session(self, user_id: str, session_id: str, *, idempotency_key: str | None = None) -> httpx.Response:
+        """End a session, without the summary: it names a hypothesis (D-30)."""
+        return await agent_client(_DIAGNOSIS_SERVICE).post_json(
+            "/api/v1/diagnosis/session/end",
+            {"user_id": user_id, "session_id": session_id, "generate_summary": False},
+            user_id=user_id,
+            idempotency_key=idempotency_key,
+        )
 
     async def extract_symptoms(
         self,
@@ -207,28 +267,196 @@ class DiagnosisServiceClient:
         user_id: str | None = None,
     ) -> list[SymptomDTO]:
         """Extract symptoms from message without full assessment, on behalf of ``user_id`` when given."""
-        url = f"{self._base_url}/api/v1/diagnosis/extract-symptoms"
-        payload = {
-            "message": message,
-            "conversation_history": conversation_history,
-        }
-        headers = await service_auth_headers(_DIAGNOSIS_SERVICE, on_behalf_of=user_id)
-        async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
-            response = await client.post(url, json=payload, headers=headers)
-            response.raise_for_status()
-            data = response.json()
-            return [SymptomDTO.from_dict(s) for s in data.get("symptoms", [])]
+        response = await agent_client(_DIAGNOSIS_SERVICE).post_json(
+            "/api/v1/diagnosis/extract-symptoms",
+            {"message": message, "conversation_history": conversation_history},
+            user_id=user_id,
+        )
+        response.raise_for_status()
+        return [SymptomDTO.from_dict(s) for s in response.json().get("symptoms", [])]
+
+
+async def _end_session(state: OrchestratorState, user_id: str, session_id: UUID, *, key: str | None = None) -> None:
+    """
+    Forget the session of the thread, then end it at the provider. Never raises.
+
+    In this order, so that a message that comes meanwhile starts a session, and an end that fails leaves no dead id.
+    """
+    _calm_after.pop(session_id, None)
+    await store_provider_session(state, "diagnosis", None, diagnosis_turns=0)
+    try:
+        # Not the limit of the client, which counts as a failure of the provider: after a few slow ends nobody would
+        # ask it about a message.
+        async with asyncio.timeout(END_SECONDS):
+            response = await DiagnosisServiceClient().end_session(user_id, str(session_id), idempotency_key=key)
+        response.raise_for_status()
+    except Exception as e:
+        logger.warning("diagnosis_session_not_ended", error_type=type(e).__name__)
+
+
+async def end_provider_sessions(thread_id: str, user_id: str) -> None:
+    """
+    End the diagnosis session of a thread that its user has left. Never raises, and takes ``END_SECONDS`` at most.
+
+    A session stays, until its user comes back or the provider drops it, unless this process knows that the last message
+    that it sent there was calm, and no other process has had one assessed since (see ``_calm_after`` for what that
+    misses). The therapy session goes on too: the active treatment stays with the thread.
+    """
+    state = OrchestratorState(thread_id=thread_id, user_id=user_id)
+    try:
+        async with asyncio.timeout(END_SECONDS):
+            binding = await thread_binding(state)
+            if binding is None or binding.diagnosis_session_id is None:
+                return
+            if _calm_after.get(binding.diagnosis_session_id) != binding.diagnosis_turns:
+                logger.info("diagnosis_session_left_open")
+                return
+            await _end_session(state, binding.user_id, binding.diagnosis_session_id)
+    except TimeoutError:
+        logger.warning("diagnosis_session_not_ended", error_type="TimeoutError")
+
+
+class DiagnosisTurn:
+    """One turn with the provider: the session of the thread, and what the answers say about the message."""
+
+    def __init__(self, state: OrchestratorState, max_turns: int, *, operation: str = "assess") -> None:
+        """``operation`` names the assessment in its idempotency key."""
+        self._client = DiagnosisServiceClient()
+        self._state = state
+        self._user_id = str(UUID(state.get("user_id", "")))
+        self._max_turns = max_turns
+        self._operation = operation
+        known = state.get("metadata", {}).get("existing_symptoms") or []
+        self._symptoms = _readable_symptoms(known)
+        self._phase = DiagnosisPhase.RAPPORT
+        self._assessed = 0  # messages of this session, with a successful assessment
+        self._risk = ProviderRisk("diagnosis", ("safety_flags", "risk_categories"))
+        self._degraded: list[str] = []
+        self.result: AssessmentResult | None = None
+
+    async def assess(self) -> None:
+        """
+        Have the current message assessed, in the session of the thread; ``result`` holds the outcome.
+
+        A lost session is replaced once, and the message sent again: only that starts the provider's crisis watch.
+
+        Raises:
+            DiagnosisSessionRefused: The session is not this user's, or the provider refuses the user.
+            Exception: No session could be started, the message got no answer that can be read, or the node's time was
+                over. ``result`` stands when that came after the assessment.
+        """
+        session_id = await self._session_of_the_thread() or await self._start("start")
+        response, body = await self._send(session_id)
+        if response.status_code == 404:
+            logger.warning("diagnosis_session_lost")
+            await self._forget()  # first, so that a start that fails does not leave the dead id
+            session_id = await self._start("restart")
+            response, body = await self._send(session_id)
+            if response.status_code == 404:
+                await self._forget()
+        if response.status_code == 403:
+            raise DiagnosisSessionRefused
+        response.raise_for_status()
+        self._keep(AssessmentResult.from_dict(body))
+        await self._store_or_end(session_id)
+
+    def update(self) -> dict[str, Any]:
+        """The state updates of the turn, whether or not the message was assessed."""
+        update: dict[str, Any] = {}
+        if self.result:
+            update["metadata"] = {
+                "diagnosis_phase": self._phase.value,
+                "existing_symptoms": [s.to_dict() for s in self._symptoms],
+            }
+        if self._degraded:
+            update["degraded"] = list(dict.fromkeys(self._degraded))
+        if flags := self._risk.safety_flags():
+            logger.warning("diagnosis_risk_reported", risk_level=flags["risk_level"], categories=flags["categories"])
+            update["safety_flags"] = flags
+        return update
+
+    def signals(self) -> dict[str, Any]:
+        """What the result of an agent says about the assessment."""
+        return {"symptoms_count": len(self.result.extracted_symptoms), "phase": self._phase.value} if self.result else {}
+
+    async def _session_of_the_thread(self) -> UUID | None:
+        binding = await thread_binding(self._state)
+        if binding is None or binding.diagnosis_session_id is None:
+            return None
+        _calm_after.pop(binding.diagnosis_session_id, None)  # until the answer to this message
+        self._assessed = binding.diagnosis_turns
+        if self._assessed:  # else the state still has the phase of the session before
+            self._phase = _phase(self._state.get("metadata", {}).get("diagnosis_phase")) or self._phase
+        return binding.diagnosis_session_id
+
+    async def _start(self, operation: str) -> UUID:
+        response = await self._client.start_session(self._user_id, idempotency_key=self._key(operation))
+        response.raise_for_status()
+        started = response.json()
+        session_id = UUID(started["session_id"])
+        self._phase, self._assessed = _phase(started.get("initial_phase")) or DiagnosisPhase.RAPPORT, 0
+        await store_provider_session(self._state, "diagnosis", session_id, diagnosis_turns=0)
+        return session_id
+
+    async def _send(self, session_id: UUID) -> tuple[httpx.Response, Any]:
+        response = await self._client.assess(
+            user_id=self._user_id,
+            session_id=str(session_id),
+            message=self._state.get("current_message", ""),
+            conversation_history=conversation_history(self._state),
+            existing_symptoms=[s.to_dict() for s in self._symptoms],
+            current_phase=self._phase.value,
+            idempotency_key=self._key(self._operation),
+        )
+        body = answer_body(response)
+        # Before anything that can fail: the risk must not depend on the rest of the answer.
+        self._risk.note(body)
+        self._degraded += reason_codes(body)
+        return response, body
+
+    def _keep(self, result: AssessmentResult) -> None:
+        self.result = result
+        self._phase = result.current_phase or self._phase
+        self._assessed += 1
+        # A new session of the provider knows none of them, so a symptom can come again milder or without its details.
+        merged: dict[str, SymptomDTO] = {}
+        for symptom in [*self._symptoms, *result.extracted_symptoms]:
+            name = symptom.name.lower()
+            merged[name] = _restated(merged[name], symptom) if name in merged else symptom
+        self._symptoms = list(merged.values())
+
+    async def _store_or_end(self, session_id: UUID) -> None:
+        """Keep the session for the next message, unless it is over. A crisis holds it: its watch lives in there."""
+        in_crisis = self._phase is DiagnosisPhase.CRISIS or self._risk.is_crisis
+        if not in_crisis and (self._assessed >= self._max_turns or self._phase is DiagnosisPhase.CLOSURE):
+            await _end_session(self._state, self._user_id, session_id, key=self._key("end"))
+            return
+        await store_provider_session(self._state, "diagnosis", session_id, diagnosis_turns=self._assessed)
+        if not in_crisis:
+            _calm_after[session_id] = self._assessed
+            if len(_calm_after) > MAX_CALM_SESSIONS:
+                del _calm_after[next(iter(_calm_after))]
+
+    async def _forget(self) -> None:
+        await store_provider_session(self._state, "diagnosis", None, diagnosis_turns=0)
+
+    def _key(self, operation: str) -> str | None:
+        return idempotency_key(self._state, "diagnosis", operation)
+
+
+def without_provider(agent: str, error: Exception, update: dict[str, Any]) -> dict[str, Any]:
+    """The ``update`` of a turn whose message nobody has assessed: counted, and with the code of ``agent``."""
+    return {**update, "degraded": [*update.get("degraded", []), record_fallback(agent, fallback_reason(error))]}
 
 
 class DiagnosisAgent:
     """
     Diagnosis coordination agent for the orchestrator.
-    Coordinates with Diagnosis Service for symptom assessment and differential diagnosis.
+    Coordinates with Diagnosis Service for symptoms and risk; it has no reply of its own.
     """
 
     def __init__(self, settings: DiagnosisAgentSettings | None = None) -> None:
         self._settings = settings or DiagnosisAgentSettings()
-        self._client = DiagnosisServiceClient(self._settings)
         self._assessment_count = 0
 
     async def process(self, state: OrchestratorState) -> dict[str, Any]:
@@ -243,85 +471,44 @@ class DiagnosisAgent:
             State updates dictionary
         """
         self._assessment_count += 1
-        user_id = state.get("user_id", "")
-        session_id = str(session_uuid(str(state.get("session_id", ""))))
         message = state.get("current_message", "")
-        messages = state.get("messages", [])
-        metadata = state.get("metadata", {})
         logger.info(
             "diagnosis_agent_processing",
-            user_id=user_id,
+            user_id=state.get("user_id", ""),
             message_length=len(message),
         )
+        turn: DiagnosisTurn | None = None
         try:
-            result = await self._perform_assessment(
-                user_id=user_id,
-                session_id=session_id,
-                message=message,
-                messages=messages,
-                metadata=metadata,
-            )
-            return self._build_state_update(result)
+            async with agent_node_budget():
+                turn = DiagnosisTurn(state, self._settings.session_max_turns)
+                await turn.assess()
         except Exception as e:
-            logger.error("diagnosis_agent_error", error=str(e))
-            if self._settings.fallback_on_service_error:
-                return self._build_fallback_response(message)
-            raise
+            logger.error("diagnosis_agent_error", error_type=type(e).__name__)
+            update = turn.update() if turn else {}
+            if turn is None or turn.result is None:
+                refused = isinstance(e, DiagnosisSessionRefused)
+                failed = self._build_failed_result("session_refused") if refused else self._build_fallback_response(message)
+                return {**failed, **without_provider("diagnosis", e, update)}
+        return {**self._build_result(turn), **turn.update()}
 
-    async def _perform_assessment(
-        self,
-        user_id: str,
-        session_id: str,
-        message: str,
-        messages: list[dict[str, Any]],
-        metadata: dict[str, Any],
-    ) -> AssessmentResult:
-        """Perform diagnostic assessment via Diagnosis Service."""
-        existing_symptoms = metadata.get("existing_symptoms", [])
-        current_phase = metadata.get("diagnosis_phase")
-        return await self._client.assess(
-            user_id=user_id,
-            session_id=session_id,
-            message=message,
-            conversation_history=messages[-10:] if messages else [],
-            existing_symptoms=existing_symptoms,
-            current_phase=current_phase,
-        )
+    @staticmethod
+    def _build_failed_result(error: str) -> dict[str, Any]:
+        """The result of a message that nobody has assessed, and that no other try would help."""
+        return {"agent_results": [AgentResult(agent_type=AgentType.DIAGNOSIS, success=False, error=error).to_dict()]}
 
-    def _build_state_update(self, result: AssessmentResult) -> dict[str, Any]:
-        """Build state update from assessment result."""
-        response_content = result.response_text
-        if result.next_question:
-            response_content = f"{result.response_text}\n\n{result.next_question}"
-        differential_data = result.differential.to_dict() if result.differential else None
-        symptoms_data = [s.to_dict() for s in result.extracted_symptoms]
+    @staticmethod
+    def _build_result(turn: DiagnosisTurn) -> dict[str, Any]:
+        """The result of an assessed message. It has no text: the other agents of the turn answer the user (D-30)."""
+        signals = turn.signals()
+        logger.info("diagnosis_agent_complete", **signals)
         agent_result = AgentResult(
             agent_type=AgentType.DIAGNOSIS,
             success=True,
-            response_content=response_content,
-            confidence=result.confidence_score,
-            metadata={
-                "symptoms_count": len(result.extracted_symptoms),
-                "differential": differential_data,
-                "current_phase": result.current_phase.value,
-                "safety_flags": result.safety_flags,
-                "reasoning_steps_count": len(result.reasoning_steps),
-            },
+            response_content=None,
+            confidence=turn.result.confidence_score if turn.result else 0.0,
+            metadata=signals,
         )
-        logger.info(
-            "diagnosis_agent_complete",
-            symptoms_found=len(result.extracted_symptoms),
-            confidence=result.confidence_score,
-            phase=result.current_phase.value,
-        )
-        return {
-            "agent_results": [agent_result.to_dict()],
-            "metadata": {
-                "diagnosis_phase": result.current_phase.value,
-                "existing_symptoms": symptoms_data,
-                "differential": differential_data,
-            },
-        }
+        return {"agent_results": [agent_result.to_dict()]}
 
     def _build_fallback_response(self, message: str) -> dict[str, Any]:
         """Build fallback response when Diagnosis Service is unavailable."""
@@ -373,6 +560,8 @@ async def diagnosis_agent_node(state: OrchestratorState) -> dict[str, Any]:
     """
     LangGraph node function for diagnosis agent processing.
 
+    It never fails the graph, not even with an invalid setting: the replies of the other agents would be lost with it.
+
     Args:
         state: Current orchestrator state
 
@@ -380,6 +569,12 @@ async def diagnosis_agent_node(state: OrchestratorState) -> dict[str, Any]:
         State updates dictionary
     """
     global _cached_diagnosis_agent
-    if _cached_diagnosis_agent is None:
-        _cached_diagnosis_agent = DiagnosisAgent()
-    return await _cached_diagnosis_agent.process(state)
+    try:
+        if _cached_diagnosis_agent is None:
+            _cached_diagnosis_agent = DiagnosisAgent()
+        return await _cached_diagnosis_agent.process(state)
+    except Exception as e:
+        logger.error("diagnosis_agent_node_failed", error_type=type(e).__name__, invalid_settings=invalid_settings(e))
+        # With the declared defaults, whatever the environment says.
+        agent = DiagnosisAgent(DiagnosisAgentSettings.model_construct())
+        return {**agent._build_fallback_response(state.get("current_message", "")), **without_provider("diagnosis", e, {})}

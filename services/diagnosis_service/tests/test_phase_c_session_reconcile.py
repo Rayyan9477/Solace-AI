@@ -6,11 +6,11 @@ worker could operate on — and re-persist over — downgraded clinical state th
 another worker had already escalated. These tests prove that on a HIT the durable
 copy is adopted when it is NEWER, and kept (cache preserved) when it is not.
 
-P2-9: the post-``_update_session`` persist swallowed ``SessionPersistConflict``.
-For a turn that carries a crisis safety escalation there is no guaranteed "next
-turn" to re-persist, so swallowing CAS exhaustion could silently un-persist the
-escalation. These tests prove a crisis-flagged turn whose persist hits CAS
-exhaustion RAISES, while a non-crisis turn stays best-effort (swallowed).
+P2-9, reversed by WS-16.7: a crisis turn whose persist hits CAS exhaustion used to
+fail with a 500. Its crisis event is already durable in the outbox, and an error made
+the caller send the message, and page, again. These tests prove that such a turn
+answers and says ``session_persist_failed`` in ``degraded``, and that a non-crisis
+turn stays best-effort.
 """
 from __future__ import annotations
 
@@ -24,7 +24,6 @@ from services.diagnosis_service.src.domain.models import SessionState
 from services.diagnosis_service.src.domain.service import DiagnosisService
 from services.diagnosis_service.src.infrastructure.redis_session_repository import (
     DiagnosisSessionStore,
-    SessionPersistConflict,
 )
 from services.diagnosis_service.src.schemas import DiagnosisPhase
 from solace_common.enums import CrisisLevel
@@ -93,7 +92,7 @@ async def test_load_session_keeps_cache_when_durable_not_newer() -> None:
 
 
 # --------------------------------------------------------------------------- #
-# P2-9 — crisis-turn persist fails loud on CAS exhaustion                      #
+# P2-9 (reversed) — crisis-turn persist is degraded on CAS exhaustion          #
 # --------------------------------------------------------------------------- #
 
 
@@ -132,10 +131,10 @@ def _benign_extractor():
 
 
 @pytest.mark.asyncio
-async def test_crisis_turn_persist_raises_on_cas_exhaustion() -> None:
+async def test_crisis_turn_persist_failure_is_degraded() -> None:
     """A turn whose safety_flags carry a crisis escalation must NOT silently
-    succeed when the durable persist exhausts its CAS retry budget — it raises so
-    the escalation is retried rather than dropped."""
+    succeed when the durable persist exhausts its CAS retry budget — it answers and
+    says so in ``degraded``."""
     server = fakeredis.FakeServer()
     store = _AlwaysConflictStore(client=fakeredis.aioredis.FakeRedis(server=server, decode_responses=True))
     svc = DiagnosisService(session_store=store, symptom_extractor=_crisis_extractor())
@@ -144,19 +143,19 @@ async def test_crisis_turn_persist_raises_on_cas_exhaustion() -> None:
     uid = uuid4()
     start = await svc.start_session(uid, "assessment", {}, None)  # persist swallowed (non-crisis)
 
-    with pytest.raises(SessionPersistConflict):
-        await svc.assess(
-            user_id=uid,
-            session_id=start.session_id,
-            message="I want to end my life",
-            conversation_history=[],
-            existing_symptoms=[],
-            current_phase=DiagnosisPhase.RAPPORT,
-            current_differential=None,
-            user_context={},
-        )
+    result = await svc.assess(
+        user_id=uid,
+        session_id=start.session_id,
+        message="I want to end my life",
+        conversation_history=[],
+        existing_symptoms=[],
+        current_phase=DiagnosisPhase.RAPPORT,
+        current_differential=None,
+        user_context={},
+    )
+    assert "session_persist_failed" in result.degraded
 
-    # The escalation was recorded on the in-memory working copy before the raise.
+    # The escalation was recorded on the in-memory working copy.
     cached = svc._active_sessions[start.session_id]
     assert "suicidal_ideation" in cached.safety_flags
     assert cached.phase == DiagnosisPhase.CRISIS

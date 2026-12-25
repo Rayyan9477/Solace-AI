@@ -48,10 +48,12 @@ if TYPE_CHECKING:
     from solace_events.service_plane import ServiceEventPlane
     from solace_infrastructure.gdpr.erasure import UserDataErasure
 
+    from ..infrastructure.oauth_account_repository import OAuthAccountRepository
     from ..infrastructure.repository import (
         AccountTokenRepository,
         ConsentRepository,
         ErasureRequestRepository,
+        ExternalIdentity,
         UserPreferencesRepository,
         UserRepository,
     )
@@ -282,7 +284,7 @@ class UserService:
         erasure_request_repository: ErasureRequestRepository | None = None,
         event_plane: ServiceEventPlane | None = None,
         erase_events: Callable[[UUID], Awaitable[int]] | None = None,
-        oauth_account_repository: Any = None,
+        oauth_account_repository: OAuthAccountRepository | None = None,
         strict: bool = False,
         consent_policy: ConsentPolicySettings | None = None,
     ) -> None:
@@ -305,7 +307,7 @@ class UserService:
             event_plane: Publishes ``user.deleted`` in the transaction of the erasure request, and
                 ``user.consent_changed``
             erase_events: Deletes this service's event rows about a user
-            oauth_account_repository: The links to external accounts, erased with the user
+            oauth_account_repository: The links to external accounts, which begin and end with the account
             strict: Refuse an erasure that the other services would not hear of
             consent_policy: The document version that the required consents must have
         """
@@ -351,6 +353,7 @@ class UserService:
         role: UserRole = UserRole.USER,
         *,
         send_verification_email: bool = True,
+        external_identity: ExternalIdentity | None = None,
     ) -> CreateUserResult:
         """
         Create a new user account.
@@ -358,7 +361,8 @@ class UserService:
         Business Rules:
         - Email must be unique; the insert alone decides it, so that a store which only reads, or cannot decrypt the
           stored row, gives a known address the same result as a new one (MVP-217)
-        - The user and the default preferences are saved together or not at all (MVP-106)
+        - The user, the default preferences and the link to an external identity are saved together or not at all
+          (MVP-106, WS-14.F4)
         - Password must already be hashed by caller
         - Initial status is PENDING_VERIFICATION
         - A one-time verification token is issued and emailed once the account is saved
@@ -372,14 +376,18 @@ class UserService:
             locale: User locale (ll or ll-CC)
             role: Initial user role
             send_verification_email: False if the caller sends it itself, with ``send_verification_email``
+            external_identity: The identity that signs in to the account; IDENTITY_LINKED if it has an account already
 
         Returns:
             CreateUserResult with user or error
         """
         # Imported here: infrastructure.repository imports this package.
+        from ..infrastructure.oauth_account_repository import OAuthSubjectAlreadyLinked
         from ..infrastructure.repository import DuplicateEntityError
 
         try:
+            if external_identity is not None and self._oauth_accounts is None:
+                raise RuntimeError("there is no store for the link")
             # Create user entity. Before the insert: an invalid value must fail alike for a known address.
             user = User(
                 email=email.lower().strip(),
@@ -391,14 +399,17 @@ class UserService:
                 status=AccountStatus.PENDING_VERIFICATION,
             )
 
-            # Persist the user with default preferences, in one transaction. Registration has no
-            # authenticated request, and user_preferences is under per-user RLS, so both rows are
+            # Persist the user with default preferences and the link, in one transaction. Registration has
+            # no authenticated request, and user_preferences is under per-user RLS, so the rows are
             # written as the new user (MVP-034, MVP-106).
+            link = {} if external_identity is None else {
+                "external_identity": external_identity, "oauth_account_repository": self._oauth_accounts}
             with acting_as_user(user.user_id):
                 saved_user = await self._user_repo.save_with_preferences(
                     user,
                     UserPreferences(user_id=user.user_id),
                     preferences_repository=self._prefs_repo,
+                    **link,
                 )
 
             # Update statistics
@@ -428,6 +439,12 @@ class UserService:
             return CreateUserResult(
                 error="Email already registered",
                 error_code="EMAIL_EXISTS",
+            )
+        except OAuthSubjectAlreadyLinked:
+            # Another sign-up of the same person was first, perhaps under another address.
+            return CreateUserResult(
+                error=REGISTRATION_FAILED,
+                error_code="IDENTITY_LINKED",
             )
         except Exception as e:
             logger.error("user_creation_failed", error_type=type(e).__name__)
@@ -648,7 +665,6 @@ class UserService:
                 self._prefs_repo,
                 account_token_repository=self._account_tokens,
                 erase_events=self._erase_events,
-                oauth_account_repository=self._oauth_accounts,
             )
         return self._user_data_erasure
 
@@ -679,6 +695,8 @@ class UserService:
         - The users row is anonymized last, and only after every store succeeded
           (RETAINED for FK integrity + legal/audit retention). After a failure the
           account is therefore still live, and the same call again finishes the job.
+        - The links to external accounts go in that last step as well: one can be the
+          user's only way in, so it stays while the account does (WS-14.F4).
         - That last step, the erasure request and ``user.deleted``, which tells the
           other services to erase, commit together or not at all (MVP-029).
         - Without a request repository or an event plane no other service would hear
@@ -714,12 +732,13 @@ class UserService:
             with acting_as_user(user_id):
                 report = await self._get_user_data_erasure().erase(str(user_id))
 
+            stores = dict(report.deleted)  # the last step adds the rows that it deletes
             request_id = uuid4() if fanout else None
             if request_id is not None:
-                erased = await self._finalize_erasure(user_id, request_id, reason, report.deleted)
+                erased = await self._finalize_erasure(user_id, request_id, reason, stores)
             else:
                 logger.warning("erasure_fanout_unavailable", user_id=str(user_id))
-                erased = await self._user_repo.anonymize(user_id)
+                erased = await self._finish_local_erasure(user_id, stores)
             if not erased:
                 return DeleteUserResult(
                     error="User not found",
@@ -732,8 +751,8 @@ class UserService:
                 user_id=str(user_id),
                 request_id=str(request_id) if request_id else None,
                 reason=reason,
-                stores={**report.deleted, "user_profile": 1},
-                total_deleted=report.total_deleted + 1,
+                stores={**stores, "user_profile": 1},
+                total_deleted=sum(stores.values()) + 1,
             )
 
             # Update statistics
@@ -753,7 +772,7 @@ class UserService:
             )
 
         # The row of the users table is not in "stores": it is anonymised, not erased.
-        details: dict[str, str | int] = {"stores": ",".join(sorted(report.deleted)), "count": report.total_deleted}
+        details: dict[str, str | int] = {"stores": ",".join(sorted(stores)), "count": sum(stores.values())}
         if request_id is not None:
             details["erasure_request_id"] = str(request_id)
         by_user = reason == "user_request"
@@ -765,10 +784,21 @@ class UserService:
         ))
         return DeleteUserResult(success=True, erasure_request_id=request_id)
 
+    async def _finish_local_erasure(self, user_id: UUID, stores: dict[str, int]) -> bool:
+        """Anonymise the user and delete the links together, without a request; False if the user is gone."""
+        if self._oauth_accounts is None:
+            return await self._user_repo.anonymize(user_id)
+        links = await self._user_repo.anonymize_with_links(user_id, oauth_account_repository=self._oauth_accounts)
+        if links is None:
+            return False
+        stores["oauth_accounts"] = links
+        return True
+
     async def _finalize_erasure(
         self, user_id: UUID, request_id: UUID, reason: str, local_stores: dict[str, int],
     ) -> bool:
-        """Anonymise the user, store the request and publish ``user.deleted`` together; False if the user is gone."""
+        """Anonymise the user, delete the links, store the request and publish ``user.deleted`` together; False if the
+        user is gone."""
         event = UserDeletedKafkaEvent(
             user_id=user_id,
             reason=reason,
@@ -786,6 +816,7 @@ class UserService:
             expected_services=EXPECTED_ERASURE_SERVICES,
             publish=_publish,
             user_repository=self._user_repo,
+            oauth_account_repository=self._oauth_accounts,
         )
 
     async def handle_erasure_completed(self, event: BaseEvent) -> None:

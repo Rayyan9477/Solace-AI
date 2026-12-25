@@ -6,25 +6,23 @@ The **method** is in the [master plan](../superpowers/plans/2026-10-18-mvp-remed
 
 ## Current state
 
-*Edit this section by hand when the phase changes. Last updated 2026-12-25 12:35 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
+*Edit this section by hand when the phase changes. Last updated 2026-12-25 15:15 UTC. Full handover for a new session: [exec-state/HANDOVER.md](exec-state/HANDOVER.md).*
 
-- **Phase:** W0 passed (barrier tree `fe7022d`, 2026-11-24). W1 is open: 49 of 69 tasks are done (without the F tasks), and WS-12.3 (crisis lexicon v1) is in its last part and closing batch. No W1 chat task is on the branch yet: they are held patches. W2 is 1 of 77 and W3 is 0 of 64; both are being built and held. Work is on branch `claude/sleepy-bell-1va8qc` (HEAD `337e49c`, pushed at 12:24 UTC; the W3 landing step 1 is `756e308`). `main` is `1a720d3` and is untouched.
-- **Counts (12:28 UTC, from the task rows in TRACKER.md):** 230 of 334 done (W0 65, W1 69 of 70, W2 55 of 77, W3 41 of 64); 51 held in review; 9 in progress; 44 not started. 162 files in `exec-state/pending/`. The tracker still shows WS-12.3 in progress; the controller updates it at landing.
-- **Decided today (owner, 2026-12-23):**
-  - The provisional crisis values are accepted for building (gate R-33 open).
-  - Clinician sign-off (X-15, X-04) comes after a controlled launch.
-  - D13: the shared revocation check fails open on a Redis error for access and service tokens, and refuses refresh and API-key tokens.
-  - Target: W1 to W3 engineering by 2026-12-25 19:00 UTC, with quality first.
-- **WS-12.3 (word list v1): built, reviewed and closed** (all 7 findings, then an independent review with 3 clinical-record corrections; `tests/clinical` 10,483 passed). **W1 candidate `w1cand`:** every suite that uses the list is green; the dev live run is under way (60 passed, 1 expected failure so far), then the phrase recall; then W1 landing step 2. **Rulings:** the strict live run and the staging smoke run once, on the joined W1+W2+W3 tree; danger wording that v1 does not read goes to WS-12.F5 (before launch). **Joined `w3s3`:** all held W2 and W3 work, plus WS-15.13 with WS-15.16 (no expected failure of W1 to W3 is left in `tests/e2e` or `tests/contracts`); its full regression runs (`w3s3-out`). **New base `w4s4`** (`w3s3` plus the held W4 and W5 tasks). **New lanes:** WS-12.F4 (fast load of the word list) and WS-07.11 (second factor for staff). **Running:** WS-09.15 (last review), WS-03.9 with WS-03.16, WS-08.F1, WS-16.16 with WS-16.17. **Owner:** weekly usage is no longer a limit; keep other tasks going when something needs the owner. Dates: W1 on 25 December (evening, Pakistan time), W2 on 26, W3 on 27.
-- **Next:** WS-12.3 final round, then W1 landing step 2, the live runs and the W1 barrier; then the W2 landing step 2 and the W3 landing step 1 (the commit at about 22:05 UTC); then W4 and W5 after W3 (see HANDOVER sections 4 and 5).
-- **Owner actions open:** X-05 (named on-call clinicians; blocks go-live), X-07 (public age keys by the end of W3), X-14 (cloud egress host), X-01, X-03, X-06, X-08 and X-09. See [OPEN-ITEMS.md](OPEN-ITEMS.md).
+- **Phase:** W0 to W3 are done and landed on the branch `claude/sleepy-bell-1va8qc`. The landed tree equals the tested tree `4b6fbe8` outside `docs/mvp`. The hourly commit of the landing (15:28 UTC) was not pushed when this was written; the last pushed commit is `06a7f98`. `main` is `1a720d3` and is untouched; merging to `main` and pull requests stay with the owner.
+- **Counts (15:00 UTC, from the task rows in TRACKER.md):** 276 of 334 done (W0 65, W1 70, W2 77, W3 64); 12 held in review; 11 in progress; 35 not started. 168 files in `exec-state/pending/` (the held W4 and W5 work, and history of landed tasks).
+- **Proof of the landing (controller):** full regression 42,531 cases in 45 suite runs, green except one worktree-only case; strict live run 128 passed, no expected failure; phrase recall passed; staging smoke 35 passed; strict privacy suite 11 passed on the final tree.
+- **Held for W4 and W5:** WS-08.15 with WS-12.14; WS-08.16 with WS-08.17 and WS-05.18a; WS-08.18 with WS-08.20; WS-08.F1 (lost second factor, needed before the pilot); WS-07.11 (second factor for staff); WS-03.9 with WS-03.16; WS-15.17; WS-16.16 with WS-16.17; WS-18.15, WS-18.18, WS-18.19. All joined in worktree `w4b`. WS-03.14 is in its hold check.
+- **Running:** WS-12.F4 (fast load of the word list), WS-03.14, WS-13.16 with WS-14.21, WS-07.10 with WS-08.19, WS-12.15, WS-16.15 with WS-16.18.
+- **Next:** push the landing commit; finish the W4 and W5 lanes in order (`exec-state/plan/W4-W5-order.md`); land WS-08.F1 before the pilot; repeat the regression and live runs on the final tree.
+- **Waiting for the owner (other work continues):** WS-12.13 (deletes about 20 unused files); X-05 (named on-call clinicians; blocks go-live); AWS details and clinician names at the end of W5; X-06 (legal); X-07 (public age recipients for SOPS, now due); merge to `main`.
+- **Owner gates:** X-15 and X-04 come after the controlled launch.
 
 ## Progress
 
 <!-- mvp:summary:start -->
 
-- Tasks done: **231 / 334** (active 61, blocked 0, deferred 0).
-- Register entries fixed: **235 / 351**.
+- Tasks done: **276 / 334** (active 25, blocked 0, deferred 0).
+- Register entries fixed: **283 / 351**.
 - Per-wave and per-workstream counts: [TRACKER.md](TRACKER.md).
 
 <!-- mvp:summary:end -->

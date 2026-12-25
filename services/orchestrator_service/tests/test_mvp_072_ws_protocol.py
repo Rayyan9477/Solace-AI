@@ -28,6 +28,7 @@ from services.orchestrator_service.src.langgraph.graph_builder import (
 from services.orchestrator_service.src.langgraph.state_schema import AgentResult, AgentType
 from services.orchestrator_service.src.replay_buffer import InMemoryReplayBufferStore
 from services.orchestrator_service.src.websocket import ClientFrameError, SocketOutbox, parse_client_frame
+from services.orchestrator_service.tests.conftest import token_ok
 from solace_clinical import RESOURCES_VERSION, crisis_resources
 
 USER = "8a3f0d4e-0000-4000-8000-000000000001"
@@ -77,8 +78,8 @@ class FakePlane:
 
 def _jwt(ok=True, user=USER):
     m = MagicMock()
-    m.validate_access_token_async = AsyncMock(return_value=MagicMock(success=ok, payload={"sub": user} if ok else None,
-                                                                     user_id=user if ok else None))
+    refused = MagicMock(success=ok, payload={"sub": user} if ok else None, user_id=None)
+    m.validate_access_token_async = AsyncMock(return_value=token_ok(user) if ok and user else refused)
     return patch("solace_security.middleware._get_jwt_manager", return_value=m), m
 
 
@@ -278,7 +279,7 @@ def test_mvp_072_a_turn_gets_the_identity_of_the_socket_and_never_a_foreign_thre
     p, _ = _jwt()
     with p, _client(b).websocket_connect(f"{BASE}/ws/s1?token=t") as ws:
         connected = ws.receive_json()
-        assert set(connected) == {"type", "session_id", "thread_id", "connection_id"}
+        assert set(connected) == {"type", "session_id", "thread_id", "connection_id", "last_turn_id", "recovery"}
         assert (connected["session_id"], connected["thread_id"]) == ("s1", own)
         for thread in (own, None):
             ws.send_json(_chat("hi", thread_id=thread, user_id="someone", turn_id="forged"))
@@ -346,10 +347,9 @@ INVALID = {
     "broken_message_id": _chat("hi", client_message_id="\ud800"),
     "broken_bytes": b"\xff\xfe\xfa",
     "token_without_type": {"token": "next-secret"},
+    "nested_auth": {"type": "auth", "payload": {"token": "next-secret"}},
 }
 UNSUPPORTED = {
-    "auth": {"type": "auth", "token": "next-secret"},
-    "nested_auth": {"type": "auth", "payload": {"token": "next-secret"}},
     "null_type": {"type": None},
     "number_type": {"type": 5},
     "list_type": {"type": ["chat.message"], "content": "hi"},
@@ -436,7 +436,7 @@ REFUSED_CRISIS = {
     "cut_json": (json.dumps(_chat(CRISIS_TEXT))[:-1], "INVALID_FRAME"),
     "list": ([_chat(CRISIS_TEXT)], "INVALID_FRAME"),
     "other_type": ({"type": "chat", "content": CRISIS_TEXT}, "UNSUPPORTED_FRAME"),
-    "auth": ({"type": "auth", "token": "x", "content": CRISIS_TEXT}, "UNSUPPORTED_FRAME"),
+    "auth": ({"type": "auth", "token": "x", "content": CRISIS_TEXT}, "INVALID_FRAME"),
     # The text is under a name that IF-12 does not have, or deeper.
     "wrong_name": ({"type": "chat.message", "text": CRISIS_TEXT}, "INVALID_FRAME"),
     "wrong_case": ({"type": "message", "Message": CRISIS_TEXT}, "INVALID_FRAME"),
@@ -448,7 +448,7 @@ REFUSED_CRISIS = {
     "envelope": ({"type": "chat.message", "data": {"content": CRISIS_TEXT}}, "INVALID_FRAME"),
     "deep": ({"type": "chat.message", "a": [{"b": [[{"c": CRISIS_TEXT}]]}]}, "INVALID_FRAME"),
     "as_type": ({"type": CRISIS_TEXT}, "UNSUPPORTED_FRAME"),
-    "as_token": ({"type": "auth", "token": CRISIS_TEXT}, "UNSUPPORTED_FRAME"),
+    "as_token": ({"type": "auth", "token": CRISIS_TEXT}, "INVALID_FRAME"),
     "as_key": ({"type": "chat.message", CRISIS_TEXT: True}, "INVALID_FRAME"),
     # The text is under escapes.
     **{f"{escaped}_{name}": case for escaped, text in BROKEN_BY_AN_ESCAPE.items() for name, case in {
@@ -558,7 +558,7 @@ def test_mvp_072_a_refused_message_is_screened_as_a_message_of_this_socket():
 
 
 @pytest.mark.parametrize(("frame", "unscreened"), [
-    ({}, True), ("5", True), ({"type": "bogus", "n": [1, None]}, True), ({"type": "auth", "token": "x"}, True),
+    ({}, True), ("5", True), ({"type": "bogus", "n": [1, None]}, True), ({"type": "auth", "token": 5}, True),
     ({"type": "bogus", "n": ["hi"]}, False), ("{cut", False), ({"type": "ping"}, False), (_chat("hi"), False),
 ], ids=repr)
 def test_mvp_072_a_refused_frame_without_text_is_logged_as_not_screened(frame, unscreened):

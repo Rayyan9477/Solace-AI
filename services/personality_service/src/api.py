@@ -3,12 +3,10 @@ Solace-AI Personality Service - REST API Endpoints.
 Personality detection, profile management, and style adaptation endpoints.
 """
 from __future__ import annotations
-from collections.abc import AsyncIterator
 from contextvars import ContextVar
 from typing import Annotated
 from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from pydantic import TypeAdapter, ValidationError
 import structlog
 
 from .schemas import (
@@ -27,7 +25,6 @@ from solace_security.middleware import (
     AuthenticatedUser,
     AuthenticatedService,
     get_current_user,
-    get_current_service,
     require_service_permission,
 )
 from solace_security.service_auth import ServicePermission
@@ -54,7 +51,6 @@ OrchestratorDep = Annotated[PersonalityOrchestrator, Depends(get_orchestrator)]
 # WS-18.F1: every route that reads, writes or deletes a person's personality data writes one access audit row.
 # A route that takes the person from its body names them here, as the first line of its handler.
 _requested_subject: ContextVar[str | None] = ContextVar("personality_requested_subject", default=None)
-_PATH_USER_ID = TypeAdapter(UUID)
 
 
 def _body_subject(_request: Request) -> str | None:
@@ -64,57 +60,13 @@ def _body_subject(_request: Request) -> str | None:
     return subject
 
 
-def _path_subject(request: Request) -> str | None:
-    """The person in the path, as the handler reads it: FastAPI also takes ``urn:uuid:<id>`` and ``{<id>}``.
-
-    A text that is no id goes on as it is: the audit writer does not store it, only that it was no id.
-    """
-    raw = request.path_params.get("user_id")
-    try:
-        return str(_PATH_USER_ID.validate_python(raw))
-    except ValidationError:
-        return raw
+def _path_subject(request: Request) -> str:
+    """The person in the path; a text that is no id goes on, so the row says that it was none."""
+    raw = request.path_params["user_id"]
+    return audit_runtime.route_uuid(raw) or raw
 
 
-async def _audit_service_access(
-    request: Request, response: Response, service: AuthenticatedService = Depends(get_current_service),
-) -> AsyncIterator[None]:
-    """``audit_phi_access`` for a route behind a service token, which has no user principal to depend on.
-
-    Status and outcome follow the shared dependency. The actor is the calling service; ``on_behalf_of`` names the
-    user of an on-behalf-of token when the subject column does not.
-    """
-    route = request.scope.get("route")
-    status_code = 500
-    try:
-        yield
-        status_code = response.status_code or getattr(route, "status_code", None) or 200
-    except BaseException as exc:  # a cancelled request too: the data may have been read
-        status_code = audit_runtime._status_of(exc)
-        raise
-    finally:
-        template = getattr(route, "path", None) or audit_runtime._UNMATCHED_ROUTE
-        details: dict[str, str | int | bool] = {
-            "method": request.method, "route": template, "status_code": status_code,
-        }
-        subject = _body_subject(request)
-        if service.on_behalf_of:
-            details["via_service"] = service.service_name
-            if audit_runtime._uuid_or_none(subject) != service.on_behalf_of:  # else the subject column names them
-                details["on_behalf_of"] = service.on_behalf_of
-        await audit_runtime.bounded(audit_runtime.audit(
-            audit_runtime.AuditEventType.PHI_WRITE,  # every service route is a POST
-            actor_id=service.service_name,
-            actor_type="service",
-            action=f"{request.method} {template}",
-            outcome=audit_runtime._outcome_of(status_code),
-            resource_type="personality",
-            subject_user_id=subject,
-            details=details,
-        ))
-
-
-_AUDIT_SERVICE = Depends(_audit_service_access)
+_AUDIT_SERVICE = Depends(audit_runtime.audit_phi_service_access("personality", subject=_body_subject))
 _AUDIT_USER_PATH = Depends(audit_runtime.audit_phi_access("personality", subject=_path_subject))
 
 # WS-18.8: the permissions come from the matrix of solace_security, never from the caller's token.

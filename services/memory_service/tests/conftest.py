@@ -5,7 +5,7 @@
 repository can be exercised without a real Postgres.
 
 ``memory_service_inmem`` is a real ``MemoryService`` with no stores, and ``memory_api`` serves
-it over HTTP to a chosen principal.
+it over HTTP to a chosen principal; ``obo_headers`` signs real on-behalf-of tokens (WS-17.17, WS-17.18).
 
 ``fake_codec`` stands in for the PHI codec: reversible, and bound to field and owner like the real one.
 """
@@ -21,12 +21,16 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+import solace_security.middleware as security_middleware
 from services.memory_service.src.api import router
 from services.memory_service.src.domain.models import MemoryServiceSettings
 from services.memory_service.src.domain.service import MemoryService
 from solace_infrastructure.database.connection_manager import ConnectionPoolManager
-from solace_security.auth import TokenType
+from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager, TokenType
 from solace_security.middleware import AuthenticatedUser, get_current_user
+from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManager
+
+_OBO_SECRET = "synthetic-contract-test-secret-0123456789abcdef"
 
 
 class FakeCodec:
@@ -138,3 +142,22 @@ def memory_api(memory_service_inmem: MemoryService) -> Callable[..., TestClient]
         return TestClient(app)
 
     return _client
+
+
+@pytest.fixture
+def obo_headers(monkeypatch: pytest.MonkeyPatch) -> Callable[[str], dict[str, str]]:
+    """``obo_headers(user_id)``: the orchestrator's token for that user, checked by the real auth path (IF-04).
+
+    Therapy forwards the same token (D-03), so it serves both consumers.
+    """
+    auth = AuthSettings(secret_key=_OBO_SECRET)
+    manager = JWTManager(auth, token_blacklist=InMemoryTokenBlacklist())
+    monkeypatch.setattr(security_middleware, "_get_jwt_manager", lambda: manager)
+    tokens = ServiceTokenManager(auth, ServiceAuthSettings(service_name="orchestrator-service"))
+
+    def _headers(user_id: str) -> dict[str, str]:
+        credentials = tokens.create_service_token(
+            "orchestrator-service", target_service="memory-service", on_behalf_of=user_id)
+        return {"Authorization": f"Bearer {credentials.token}"}
+
+    return _headers

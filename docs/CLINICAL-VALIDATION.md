@@ -746,7 +746,7 @@ yet (WS-13.17). What a person on call has to do is in `docs/runbooks/crisis-esca
 
 | Registry entry | Version | Content |
 |---|---|---|
-| `en-US` | `1.0.0` | 988 Suicide and Crisis Lifeline (call or text 988); Crisis Text Line (text HOME to 741741); Emergency services (call 911 if in immediate danger) |
+| `en-US` (also any other language with the region US or a US territory, such as `es-US` or `es-PR`) | `1.0.0` | 988 Suicide and Crisis Lifeline (call or text 988); Crisis Text Line (text HOME to 741741); Emergency services (call 911 if in immediate danger) |
 | generic fallback (any other or unknown locale) | `fallback-1.0.0` | Local emergency services ("Call your local emergency number if you are in immediate danger"); Find A Helpline international directory (https://findahelpline.com). **Provisional copy.** |
 
 Both entries are in the sign-off table. **Add-a-locale rule:** a country is added only as a new registry entry
@@ -1418,8 +1418,8 @@ the risk. Otherwise the lexicon and the keywords decide. No answer, or none in t
 lexicon. A risk told in words outside the list, in an answer that cannot be read, is not found.
 
 **The texts (`response/safety_copy.py`), word for word, with the en-US resources.** The user reads them as they stand
-here; `**` is bold. Today every user gets these en-US lines, whatever their locale (known gaps, below). The code can use
-the lines of §11.6 for another locale, but nothing tells it the locale yet.
+here; `**` is bold. A user whose access token has another locale gets the same texts with the lines of §11.6 for that
+locale: today that is always the generic fallback, because only en-US has resources of its own.
 
 The crisis reply at HIGH and CRITICAL (the same text):
 
@@ -1580,16 +1580,16 @@ Alert id: <alert id>
 **Known gaps of W1**
 
 - *Therapy.* The user can see the therapy service's own crisis reply, which is not one of the texts above. It names the
-  US services whatever the user's locale (until WS-15.23, wave W3). It also says that the services are available at all
+  crisis resources of the locale in the user's access token. It also says that the services are available at all
   hours. No task changes that sentence: it waits for the clinician (question 25). The therapy service tries a page
   once, for 2 s. When that fails, only its log names the user; the orchestrator screens the same message first and
   sends a page of its own.
-- *Locale* (D-29). Every user gets the en-US resources today, whatever their locale. A user outside the US is shown 988,
-  741741 and 911, which are US numbers and do not work in most other countries. The fallback of §11.6, with the local
-  emergency number and Find A Helpline, reaches nobody yet:
-  - the access token carries the locale of the user's profile (WS-08.21), but the orchestrator does not use it yet,
-    neither for a turn nor for the screen of a refused message. This ends with WS-11.21, in wave W3. A profile whose
-    locale names no country gets the fallback then, not the US list;
+- *Locale* (D-29). The orchestrator shows the crisis resources of the locale in the user's access token: in a turn, and in
+  the answer to a refused message, a rate limit (HTTP 429) included. Only en-US has resources of its own. A person
+  whose profile names the US gets them in any language (es-US), in English. Every other locale gets the fallback of §11.6, with the local emergency number and Find A Helpline. What is left:
+  - the token has the locale of the user's profile at the last sign-in or refresh. It does not say where the user is. A
+    token without a locale counts as en-US, and so does a rate limit that is met without a valid token;
+  - a person in the US whose profile names no country (en) gets the fallback, without 988 (question 24);
   - `/check`, `/resources` and the output filter of the safety service always give the en-US set, and no task changes
     that. The orchestrator does not show those lists to the user.
 - *Restart.* A restart of the safety service forgets its crisis watch (§11.4) and the messages behind the trajectory
@@ -1669,11 +1669,13 @@ Each one names its decision. The words and levels of the lexicon itself are aske
 20. (D-05) Are the floors of `test_legacy_layer1_patterns.py` and `test_legacy_term_frames.py` right?
 21. (D-05) Is the closed set of protective statements in §3.3 right? They change no level, and no page, update or
     summary shows them yet. Should a page show them, and how should it say that an empty list does not mean "none"?
-22. (D-29) The therapy service's crisis reply names US services for every locale until W3. May the launch start before
-    that?
+22. (D-29) The therapy service's crisis reply names the services of the user's country since W3, and for a country
+    without resources of its own the fallback of §11.6. Is its wording right around the fallback?
 23. (D-22) Are the refused messages that nobody screens, and the wait on one WebSocket, acceptable for the pilot?
-24. (D-29) Every user is shown the US numbers, whatever their locale, until W3. May the launch admit users outside the US
-    before that?
+24. (D-29) A person whose profile names the US and another language (es-US) is shown 988, 741741 and 911, in English. So
+    is a person in Puerto Rico, Guam, the US Virgin Islands, American Samoa or the Northern Mariana Islands: 988 covers
+    all five (SAMHSA, FCC), but for 741741 only Puerto Rico is confirmed. One whose profile names no country (en) is
+    shown the generic fallback and not 988. Is each of these right?
 25. (D-29) The therapy service's crisis reply says that its services are available at all hours. Is that right for the US
     services, and may it stay for the fallback of §11.6?
 26. (D-06) Pages that wait for the database are lost at a crash, and at a normal stop or redeploy while the database is

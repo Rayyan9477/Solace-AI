@@ -9,7 +9,7 @@ session isn't dropped from memory on a lie.
 """
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -17,13 +17,14 @@ import pytest
 from services.therapy_service.src.domain.service import TherapyOrchestrator
 from services.therapy_service.src.domain.session_manager import SessionManager
 from services.therapy_service.src.domain.technique_selector import TechniqueSelector
+from services.therapy_service.src.infrastructure.repository import create_unit_of_work
 
 
 @pytest.mark.asyncio
 async def test_end_session_propagates_persistence_failure() -> None:
     selector = TechniqueSelector()
     manager = SessionManager()
-    uow = MagicMock()
+    uow = create_unit_of_work("memory")
     uow.sessions.save = AsyncMock(side_effect=RuntimeError("DB pool exhausted"))
 
     orchestrator = TherapyOrchestrator(

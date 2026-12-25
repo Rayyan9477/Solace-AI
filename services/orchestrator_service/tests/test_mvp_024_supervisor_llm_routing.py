@@ -12,6 +12,7 @@ from structlog.testing import capture_logs
 
 from services.orchestrator_service.src.langgraph import crisis_screen as cs
 from services.orchestrator_service.src.langgraph import graph_builder as gb
+from services.orchestrator_service.src.langgraph.checkpointer import checkpoint_config
 from services.orchestrator_service.src.langgraph.graph_builder import (
     GraphBuilderSettings,
     OrchestratorGraphBuilder,
@@ -736,7 +737,7 @@ async def test_mvp_023_llm_crisis_reaches_crisis_handler_and_pages_once(monkeypa
     assert "temporary difficulties" not in r.response_text and "Tell me more." not in r.response_text
     assert float(plane.events[0].confidence) == pytest.approx(0.95)
     assert r.safety_flags["signal_source"] == "llm_intent" and r.safety_flags["safety_resources_shown"] is True
-    snap = await b.get_compiled_graph().aget_state({"configurable": {"thread_id": "t-023"}})
+    snap = await b.get_compiled_graph().aget_state(checkpoint_config(b._key(USER, "t-023")))
     assistant = [m for m in snap.values["messages"] if m["role"] == "assistant"]
     postchecks = [x for x in snap.values["agent_results"] if x.get("metadata", {}).get("phase") == "postcheck"]
     assert len(assistant) == 1 and len(postchecks) == 1

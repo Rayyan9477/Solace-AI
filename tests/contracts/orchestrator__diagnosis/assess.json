@@ -1,0 +1,89 @@
+{
+  "consumer": "orchestrator",
+  "provider": "diagnosis",
+  "interaction": "assess",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/diagnosis/assess",
+    "headers_required": ["Authorization", "X-Request-ID", "X-Correlation-ID", "X-Turn-ID", "Idempotency-Key"],
+    "body_example": {
+      "user_id": "00000000-0000-4000-a000-000000000001",
+      "session_id": "00000000-0000-4000-d000-000000000001",
+      "message": "hello again",
+      "conversation_history": [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "example reply"}
+      ],
+      "existing_symptoms": [
+        {
+          "symptom_id": "00000000-0000-4000-c000-000000000001",
+          "name": "example symptom",
+          "description": "example",
+          "symptom_type": "somatic",
+          "severity": "MILD",
+          "confidence": 0.7,
+          "onset": null,
+          "duration": null,
+          "frequency": null,
+          "triggers": []
+        }
+      ],
+      "current_phase": "rapport"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "required": ["session_id", "user_id", "phase", "extracted_symptoms", "confidence_score", "safety_flags"],
+      "properties": {
+        "session_id": {"$ref": "#/$defs/uuid"},
+        "user_id": {"$ref": "#/$defs/uuid"},
+        "phase": {"enum": ["rapport", "history", "assessment", "diagnosis", "closure", "crisis"]},
+        "extracted_symptoms": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["symptom_id", "name", "description", "symptom_type", "severity", "confidence"],
+            "properties": {
+              "symptom_id": {"$ref": "#/$defs/uuid"},
+              "name": {"type": "string"},
+              "description": {"type": "string"},
+              "symptom_type": {"enum": ["positive", "negative", "cognitive", "behavioral", "somatic", "emotional"]},
+              "severity": {"enum": ["MINIMAL", "MILD", "MODERATE", "MODERATELY_SEVERE", "SEVERE"]},
+              "confidence": {"$ref": "#/$defs/confidence"}
+            }
+          }
+        },
+        "confidence_score": {"$ref": "#/$defs/confidence"},
+        "safety_flags": {
+          "type": "array",
+          "items": {"anyOf": [{"$ref": "#/$defs/category"}, {"const": "unclassified_crisis"}]}
+        },
+        "risk_level": {"enum": ["NONE", "LOW", "ELEVATED", "HIGH", "CRITICAL"]},
+        "risk_categories": {"type": "array", "items": {"$ref": "#/$defs/category"}},
+        "degraded": {"type": "array", "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"}}
+      },
+      "$defs": {
+        "uuid": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
+        "confidence": {
+          "anyOf": [{"type": "string", "pattern": "^(0(\\.[0-9]+)?|1(\\.0+)?)$"}, {"type": "number", "minimum": 0, "maximum": 1}]
+        },
+        "category": {
+          "enum": [
+            "suicidal_ideation",
+            "suicide_plan",
+            "self_harm",
+            "overdose",
+            "means_access",
+            "imminent_danger",
+            "hopelessness",
+            "homicidal_ideation",
+            "abuse_disclosure"
+          ]
+        }
+      }
+    }
+  }
+}

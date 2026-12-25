@@ -204,6 +204,10 @@ class MessageRequest(BaseModel):
     user_id: UUID
     message: str
     conversation_history: list[dict[str, str]] = Field(default_factory=list)
+    locale: str | None = Field(
+        default=None, max_length=35,
+        description="The user's locale: the relayed token claim from a service, a wish from a direct caller (D-29)",
+    )
 
     @field_validator("conversation_history")
     @classmethod

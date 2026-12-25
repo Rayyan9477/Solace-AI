@@ -1,0 +1,35 @@
+{
+  "consumer": "orchestrator",
+  "provider": "therapy",
+  "interaction": "session_start",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/therapy/sessions/start",
+    "headers_required": ["Authorization", "X-Request-ID", "X-Correlation-ID", "X-Turn-ID", "Idempotency-Key"],
+    "body_example": {
+      "user_id": "00000000-0000-4000-a000-000000000001",
+      "treatment_plan_id": "2677ab39-2416-524f-a9e8-ec53569b55ac",
+      "context": {}
+    }
+  },
+  "response": {
+    "status": 201,
+    "body_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "required": ["session_id", "user_id", "treatment_plan_id", "session_number", "current_phase", "initial_message"],
+      "properties": {
+        "session_id": {"$ref": "#/$defs/uuid"},
+        "user_id": {"$ref": "#/$defs/uuid"},
+        "treatment_plan_id": {"$ref": "#/$defs/uuid"},
+        "session_number": {"type": "integer", "minimum": 1},
+        "current_phase": {"enum": ["pre_session", "opening", "working", "closing", "post_session", "crisis"]},
+        "initial_message": {"type": "string"},
+        "suggested_agenda": {"type": "array", "items": {"type": "string"}}
+      },
+      "$defs": {
+        "uuid": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"}
+      }
+    }
+  }
+}

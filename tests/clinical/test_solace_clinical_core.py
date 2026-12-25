@@ -103,8 +103,7 @@ def test_d29_unsupported_or_unknown_locale_gets_the_generic_fallback(tag, reason
     assert crisis_resources(tag) == FALLBACK and resources_version(tag) == FALLBACK_RESOURCES_VERSION
     assert not any("988" in r["contact"] or "911" in r["contact"] for r in FALLBACK)
     (event,) = [e for e in logs if e["event"] == "crisis_resources_locale_fallback"]
-    assert event["reason"] == reason and set(event) <= {"event", "log_level", "reason", "locale_tag"}
-    assert "script" not in str(event)
+    assert event["reason"] == reason and set(event) == {"event", "log_level", "reason"}
 
 
 def test_d29_a_request_locale_only_refines_within_the_supported_set_and_never_changes_the_country():
@@ -113,6 +112,21 @@ def test_d29_a_request_locale_only_refines_within_the_supported_set_and_never_ch
     assert resolve_locale("en-US", requested="<bad>") == "en-US"
     assert resolve_locale("fr-FR", requested="en-US") == "fr-FR"      # never moves a user to another country's numbers
     assert resolve_locale("english<script>") == "und" and crisis_resources(resolve_locale("fr-FR")) == FALLBACK
+
+
+@pytest.mark.parametrize("tag", ["es-US", "es_us", "zh-US", "es-PR", "en-PR", "en-GU", "en-VI", "en-AS", "en-MP"])
+def test_d29_a_person_in_the_us_gets_the_us_numbers_in_any_language(tag):
+    """The country decides which numbers work, not the language. 988 covers the five territories too."""
+    before = _fallbacks("unsupported_locale")
+    served = crisis_resource_set(resolve_locale(tag))
+    assert [dict(r) for r in served.resources] == EN_US == crisis_resources(tag) and served.fallback is False
+    assert (served.locale, served.version) == ("en-US", RESOURCES_VERSION) and resources_version(tag) == "1.0.0"
+    assert resolve_locale(tag) == canonical_locale(tag) and _fallbacks("unsupported_locale") == before
+
+
+@pytest.mark.parametrize("tag", ["en", "es", "en-GB", "us", "es-UM"])
+def test_d29_a_language_alone_or_another_country_never_gets_the_us_numbers(tag):
+    assert crisis_resources(tag) == FALLBACK
 
 
 def test_d29_every_supported_locale_has_resources_and_its_own_version():
@@ -197,12 +211,12 @@ def test_d29_serving_never_depends_on_the_log_or_the_metric(monkeypatch):
     assert crisis_resources(42) == FALLBACK and crisis_resources("en-US") == EN_US
 
 
-def test_d29_a_well_formed_unsupported_tag_logs_only_its_canonical_code():
+def test_d29_a_well_formed_unsupported_tag_is_not_in_the_log():
     with capture_logs() as logs:
         crisis_resource_set("fr_fr")
     (event,) = [e for e in logs if e["event"] == "crisis_resources_locale_fallback"]
     assert event == {"event": "crisis_resources_locale_fallback", "log_level": "warning",
-                     "reason": "unsupported_locale", "locale_tag": "fr-FR"}
+                     "reason": "unsupported_locale"}
 
 
 def test_risk_signal_level_is_a_crisis_level_and_an_unknown_level_is_refused():

@@ -1,13 +1,14 @@
 """MVP-018 / MVP-019 / MVP-161: graph state is turn-scoped and turns on one thread are serialized."""
 from __future__ import annotations
 import asyncio
-import time
 from typing import Any, get_type_hints
 from uuid import UUID, uuid4
+import httpx
 import pytest
 from langgraph.types import Overwrite
 from services.orchestrator_service.src.langgraph import graph_builder as gb
 from services.orchestrator_service.src.langgraph import state_schema as ss
+from services.orchestrator_service.src.langgraph.checkpointer import checkpoint_config
 from services.orchestrator_service.src.langgraph.graph_builder import GraphBuilderSettings, OrchestratorGraphBuilder
 from services.orchestrator_service.src.langgraph.state_schema import (
     AgentResult, AgentType, TURN_SCOPED_CHANNELS, build_turn_input, create_initial_state,
@@ -177,7 +178,7 @@ async def test_mvp_018_cross_turn_channels_and_history_persist(monkeypatch):
     kept = {"active_treatment": {"plan": "p-1"}, "crisis_watch": {"turns_remaining": 2},
             "personality_style": {"warmth": 0.4}}
     await b.get_compiled_graph().aupdate_state(
-        {"configurable": {"thread_id": "thread-018-keep"}}, kept, as_node="safety_postcheck")
+        checkpoint_config(b._key("user-1", "thread-018-keep")), kept, as_node="safety_postcheck")
     result = await _turn(b, "thread-018-keep", "hello again friend")
     assert {k: result[k] for k in kept} == kept
     assert [m["content"] for m in result["messages"]] == [
@@ -186,33 +187,44 @@ async def test_mvp_018_cross_turn_channels_and_history_persist(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_mvp_018_the_diagnosis_dialogue_continues_on_the_next_turn(monkeypatch):
-    # DiagnosisAgent reads its phase and symptoms from `metadata`, which is reset each turn.
-    from services.orchestrator_service.src.agents.diagnosis_agent import AssessmentResult, DiagnosisAgent
+    # DiagnosisAgent reads its phase and symptoms from `metadata`, which is reset each turn. The registry says that the
+    # provider's session goes on: a new session never gets the phase of the old one (WS-11.10).
+    from services.orchestrator_service.src.agents import configure_agent_runtime
+    from services.orchestrator_service.src.agents.diagnosis_agent import DiagnosisAgent, DiagnosisServiceClient
+    from services.orchestrator_service.src.infrastructure.clients import ServiceClientFactory
+    from services.orchestrator_service.src.infrastructure.thread_registry import InMemoryThreadRegistry
 
     sent: list[tuple[list[str], str | None]] = []
+    user, first, second = (str(uuid4()) for _ in range(3))
+    request = httpx.Request("POST", "http://diagnosis-service")
 
-    class _Client:
-        async def assess(self, **kwargs):
-            sent.append(([s["name"] for s in kwargs["existing_symptoms"]], kwargs["current_phase"]))
-            return AssessmentResult.from_dict({"extracted_symptoms": [{"name": "insomnia"}], "response_text": "ok",
-                                               "current_phase": "ASSESSMENT", "confidence_score": 0.8})
+    async def start_session(self, user_id, **kwargs):
+        return httpx.Response(201, json={"session_id": str(uuid4()), "initial_phase": "rapport"}, request=request)
 
-    agent = DiagnosisAgent()
-    agent._client = _Client()
-    b = _install(monkeypatch, diagnosis=agent.process)
+    async def assess(self, **kwargs):
+        sent.append(([s["name"] for s in kwargs["existing_symptoms"]], kwargs["current_phase"]))
+        return httpx.Response(200, json={"extracted_symptoms": [{"name": "insomnia"}], "response_text": "ok",
+                                         "phase": "assessment", "confidence_score": 0.8}, request=request)
+
+    monkeypatch.setattr(DiagnosisServiceClient, "start_session", start_session)
+    monkeypatch.setattr(DiagnosisServiceClient, "assess", assess)
+    registry = InMemoryThreadRegistry()
+    configure_agent_runtime(clients=ServiceClientFactory(), threads=registry)
+    b = _install(monkeypatch, diagnosis=DiagnosisAgent().process)
     # A chat turn in between does not end the dialogue, and another thread starts its own.
-    for tid, text in (("t-1", "how am i doing"), ("t-1", "hello there friend"), ("t-1", "how am i doing now"),
-                      ("t-2", "how am i doing")):
-        result = await _turn(b, tid, text)
+    for tid, text in ((first, "how am i doing"), (first, "hello there friend"), (first, "how am i doing now"),
+                      (second, "how am i doing")):
+        await registry.bind_or_verify(thread_id=tid, user_id=user, session_id="session-1", channel="rest")
+        result = await b.invoke(create_initial_state(user, "session-1", text, thread_id=tid), thread_id=tid)
         assert ("diagnosis_phase" in result["metadata"]) is (text != "hello there friend")
-    assert sent == [([], None), (["insomnia"], "ASSESSMENT"), ([], None)]
+    assert sent == [([], "rapport"), (["insomnia"], "assessment"), ([], "rapport")]
 
 
 @pytest.mark.asyncio
 async def test_mvp_161_concurrent_turns_on_one_thread_are_serialized(monkeypatch):
     b = _install(monkeypatch, delay=0.05)
     await asyncio.gather(_turn(b, "thread-161", "turn A apples"), _turn(b, "thread-161", "turn B bananas"))
-    snap = await b.get_compiled_graph().aget_state({"configurable": {"thread_id": "thread-161"}})
+    snap = await b.get_compiled_graph().aget_state(checkpoint_config(b._key("user-1", "thread-161")))
     users = sorted(m["content"] for m in snap.values["messages"] if m["role"] == "user")
     assert users == ["turn A apples", "turn B bananas"]
     assert len([m for m in snap.values["messages"] if m["role"] == "assistant"]) == 2
@@ -220,11 +232,19 @@ async def test_mvp_161_concurrent_turns_on_one_thread_are_serialized(monkeypatch
 
 @pytest.mark.asyncio
 async def test_mvp_161_guard_different_threads_still_run_concurrently(monkeypatch):
-    # Guard (passes before and after): the lock must be per thread, never global.
-    b = _install(monkeypatch, delay=0.2)
-    t0 = time.perf_counter()
-    await asyncio.gather(_turn(b, "thread-x", "hello there friend"), _turn(b, "thread-y", "hello there friend"))
-    assert time.perf_counter() - t0 < 0.35
+    # Guard (passes before and after): the lock must be per thread, never global. Each turn waits inside the graph for
+    # the other one, so no clock is needed: behind one lock the second turn never gets there.
+    both = asyncio.Barrier(2)
+
+    async def chat(state):
+        async with asyncio.timeout(10):
+            await both.wait()
+        return {"agent_results": [AgentResult(agent_type=AgentType.CHAT, success=True, response_content="met",
+                                              confidence=0.7).to_dict()]}
+
+    b = _install(monkeypatch, chat=chat)
+    results = await asyncio.gather(_turn(b, "thread-x", "hello there friend"), _turn(b, "thread-y", "hello there friend"))
+    assert [r["final_response"] for r in results] == ["met", "met"]
 
 
 @pytest.mark.asyncio

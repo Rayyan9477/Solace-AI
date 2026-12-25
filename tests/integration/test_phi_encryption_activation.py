@@ -7,10 +7,9 @@ installs a *process-global* encryptor that the SQLAlchemy ``ClinicalBase`` event
 listeners consult, so it only matters in a service process that persists
 ClinicalBase clinical rows.
 
-The six clinical services encrypt their PHI (today through the runtime's PHI codec, IF-13;
-the last legacy call went with WS-12.12); the four flagged services persist **no**
-ClinicalBase PHI and are exempt with a specific, documented reason:
-  * user-service   — own non-ClinicalBase models + dedicated Fernet EncryptionService.
+The six clinical services and user-service encrypt their PHI (today through the runtime's PHI codec,
+IF-13; user-service's PII since WS-14.10, the last legacy call went with WS-12.12); the three other
+flagged services persist **no** ClinicalBase PHI and are exempt with a specific, documented reason:
   * notification   — Postgres used only for the operational event outbox.
   * analytics      — events live in ClickHouse, not SQLAlchemy.
   * config         — system configuration / feature flags / secrets, no PHI.
@@ -50,12 +49,12 @@ _PHI_VIA_RUNTIME = {
     "personality_service",
     "safety_service",
     "therapy_service",
+    "user-service",
 }
 
 # Services deliberately exempt because they persist no ClinicalBase PHI. Explicit
 # so the exemption stays a conscious, reviewed decision (see module docstring).
 _EXEMPT = {
-    "user-service",
     "notification-service",
     "analytics-service",
     "config_service",

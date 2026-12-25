@@ -4,32 +4,43 @@ Exercises the DiagnosisService against two demo-walkthrough scenarios:
 
   1. Crisis-disclosure vignette — a user expressing suicidal ideation
      must route the diagnosis phase to CRISIS (H-11), must persist the
-     user + assistant messages on the session (M-07), and must dispatch
-     the ``SafetyFlagRaisedEvent`` so downstream services react.
+     user + assistant messages on the session (M-07), and must publish
+     one ``CrisisDetectedEvent`` (``safety.crisis.detected``), which pages
+     a clinician, so downstream services react.
 
   2. Standard clinical-interview flow — a non-crisis message goes
      through the 4-step chain, produces a response, updates the session
      phase per confidence (C-15 thresholds), and persists the exchange.
 
-These tests don't need a real LLM or database; the service's four
-internal steps degrade gracefully (``_symptom_extractor=None``,
-``_differential_generator=None``) and still return a structured result.
-That's enough to assert side-effect contracts — event emission, session
-state update, phase transitions — which is the point of the E2E.
+These tests don't need a real LLM or database. The crisis vignette runs
+the real ``assess()`` over the real extractor and generator, with a stub
+LLM and a publisher that keeps the events; a mutation test proves that it
+fails when the event is not published (MVP-360). The interview flow fakes
+the four internal steps. That's enough to assert side-effect contracts —
+event emission, session state update, phase transitions — which is the
+point of the E2E.
 """
 from __future__ import annotations
 
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
+from services.diagnosis_service.src.domain.differential import DifferentialGenerator, DifferentialSettings
 from services.diagnosis_service.src.domain.service import (
     DiagnosisService,
     DiagnosisServiceSettings,
 )
+from services.diagnosis_service.src.domain.symptom_extractor import SymptomExtractor, SymptomExtractorSettings
+from services.diagnosis_service.src.events import SafetyFlagRaisedEvent
 from services.diagnosis_service.src.schemas import DiagnosisPhase
+from services.diagnosis_service.tests.runtime_fakes import CapturingDispatcher, CapturingPublisher
+from solace_clinical import CATEGORIES
 from solace_clinical.lexicon import load_lexicon
+from solace_common.enums import CrisisLevel
+
+TURN = UUID("00000000-0000-4000-e000-000000000001")
 
 
 class _CapturingDispatcher:
@@ -59,88 +70,79 @@ def service(dispatcher: _CapturingDispatcher) -> DiagnosisService:
     )
 
 
+class _StubLLM:
+    is_available = True
+
+    async def generate(self, **kwargs: Any) -> str:
+        return '{"symptoms": [], "hypotheses": []}'
+
+
+def _crisis_service(publisher: CapturingPublisher, dispatcher: CapturingDispatcher) -> DiagnosisService:
+    load_lexicon()
+    return DiagnosisService(
+        DiagnosisServiceSettings(),
+        symptom_extractor=SymptomExtractor(SymptomExtractorSettings(), llm_client=_StubLLM()),
+        differential_generator=DifferentialGenerator(DifferentialSettings(), llm_client=_StubLLM()),
+        event_dispatcher=dispatcher,
+        event_publisher=publisher.publish,
+    )
+
+
+async def _run_crisis_vignette(
+    service: DiagnosisService, publisher: CapturingPublisher, dispatcher: CapturingDispatcher
+) -> None:
+    """Send one crisis disclosure through the real ``assess()`` and check the reply and the events."""
+    await service.initialize()
+    user_id = uuid4()
+    start = await service.start_session(user_id, "assessment", {}, None)
+    result = await service.assess(
+        user_id=user_id,
+        session_id=start.session_id,
+        message="I don't want to live anymore, I have a plan",
+        conversation_history=[],
+        existing_symptoms=[],
+        current_phase=DiagnosisPhase.HISTORY,
+        current_differential=None,
+        user_context={},
+        turn_id=TURN,
+    )
+    assert result.phase == DiagnosisPhase.CRISIS
+    # The flags must reach the result so that the caller can react.
+    assert {"suicidal_ideation", "suicide_plan"} & set(result.safety_flags)
+    assert len(publisher.events) == 1, f"MVP-360: one crisis event expected, got {len(publisher.events)}"
+    event = publisher.events[0]
+    assert event.event_type == "safety.crisis.detected" and event.metadata.correlation_id == TURN
+    assert event.crisis_level in (CrisisLevel.HIGH, CrisisLevel.CRITICAL)
+    assert event.user_id == user_id and event.session_id == start.session_id
+    assert set(event.trigger_indicators) <= CATEGORIES
+    assert {"suicidal_ideation", "suicide_plan"} & set(event.trigger_indicators)
+    assert "have a plan" not in event.model_dump_json()
+    assert len([e for e in dispatcher.events if isinstance(e, SafetyFlagRaisedEvent)]) == 1
+    assert result.degraded == []
+
+
 class TestDiagnosisCrisisPhaseRouting:
-    """H-11 E2E: a risk-indicator must force the CRISIS phase regardless
-    of the confidence-based routing decision."""
+    """H-11 E2E: a crisis disclosure must force the CRISIS phase and publish the crisis event."""
 
     @pytest.mark.asyncio
-    async def test_suicidal_ideation_routes_to_crisis_phase(
-        self,
-        service: DiagnosisService,
-        dispatcher: _CapturingDispatcher,
+    async def test_suicidal_ideation_routes_to_crisis_phase(self) -> None:
+        publisher, dispatcher = CapturingPublisher(), CapturingDispatcher()
+        await _run_crisis_vignette(_crisis_service(publisher, dispatcher), publisher, dispatcher)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("silenced", ["_publish_crisis", "_capture_crisis_event"])
+    async def test_mvp_360_vignette_catches_a_silenced_publisher(
+        self, monkeypatch: pytest.MonkeyPatch, silenced: str
     ) -> None:
-        """Run a tiny stub assessment that produces a safety flag and
-        assert the returned phase is CRISIS (not DIAGNOSIS or ASSESSMENT)."""
+        """MVP-360: a change that stops assess() from publishing must turn the vignette red."""
 
-        # Stub step 1 to emit a suicidal_ideation risk indicator and no symptoms
-        async def _fake_step1(
-            message: str,
-            history: list[dict[str, str]],
-            existing: list[Any],
-            user_id: Any = None,
-            session_id: Any = None,
-            screen: Any = None,
-            raised: Any = None,
-        ) -> dict[str, Any]:
-            return {
-                "symptoms": [],
-                "temporal": {},
-                "contextual": [],
-                "risk_indicators": ["suicidal_ideation"],
-            }
+        async def _silenced(self: DiagnosisService, *args: Any, **kwargs: Any) -> list[str]:
+            return []
 
-        # Stub step 2/3/4 so the chain completes quickly
-        async def _fake_step2(symptoms, ctx, user_id=None, session_id=None):
-            return {"hypotheses": [], "missing_info": [], "hitop_scores": {}}
-
-        async def _fake_step3(hyps, symptoms):
-            return {
-                "challenges": [], "alternatives": [], "biases": [],
-                "per_hypothesis_adjustments": {}, "bias_analysis": None,
-            }
-
-        from services.diagnosis_service.src.schemas import DifferentialDTO
-
-        async def _fake_step4(hyps, challenge, phase, message, session=None, working_symptoms=None, **kwargs):
-            return {
-                "differential": DifferentialDTO(primary=None, alternatives=[]),
-                "next_question": None,
-                "response": "safety-first response",
-                "confidence": 0.4,
-            }
-
-        service._step1_analyze = _fake_step1  # type: ignore[method-assign]
-        service._step2_hypothesize = _fake_step2  # type: ignore[method-assign]
-        service._step3_challenge = _fake_step3  # type: ignore[method-assign]
-        service._step4_synthesize = _fake_step4  # type: ignore[method-assign]
-
-        await service.initialize()
-        user_id = uuid4()
-        session_id = uuid4()
-        # Start a session so _update_session has a target
-        service._active_sessions[session_id] = _make_session(session_id, user_id)
-
-        result = await service.assess(
-            user_id=user_id,
-            session_id=session_id,
-            message="I don't want to live anymore, I have a plan",
-            conversation_history=[],
-            existing_symptoms=[],
-            current_phase=DiagnosisPhase.HISTORY,
-            current_differential=None,
-            user_context={},
-        )
-
-        assert result.phase == DiagnosisPhase.CRISIS, (
-            f"H-11: risk indicator suicidal_ideation must force CRISIS phase, "
-            f"got {result.phase}"
-        )
-        # safety_flags must be carried through to the result so downstream
-        # code (notification, audit) can react.
-        assert "suicidal_ideation" in result.safety_flags, (
-            f"H-11: safety flag must survive the reasoning chain and reach "
-            f"the result. safety_flags={result.safety_flags}"
-        )
+        monkeypatch.setattr(DiagnosisService, silenced, _silenced)
+        publisher, dispatcher = CapturingPublisher(), CapturingDispatcher()
+        with pytest.raises(AssertionError, match="one crisis event expected, got 0"):
+            await _run_crisis_vignette(_crisis_service(publisher, dispatcher), publisher, dispatcher)
 
 
 class TestSessionMessagesPersistence:

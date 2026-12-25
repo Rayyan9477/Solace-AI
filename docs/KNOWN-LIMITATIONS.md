@@ -44,25 +44,32 @@ Hofstede-dimensional adaptation (individualism, power distance,
 uncertainty avoidance, masculinity-femininity) was specified in the
 design but not implemented. Style adaptation is currently OCEAN-only.
 
-### 1.6 Everybody is shown the US crisis resources (D-29)
+### 1.6 Only the US has its own crisis resources (D-29)
 
-Every user, whatever their country or locale, is shown the US resources
-(988, 741741, 911): by the safety service, by the orchestrator, by the
-therapy service and in the reply to a message that the rate limit refuses.
-These numbers do not work in most other countries.
+The access token carries the locale of the user's profile. The
+orchestrator and the therapy service show the crisis resources of that
+locale: in replies and in answers to refused messages, those of the rate
+limit included. A token without a locale counts as en-US.
 
-A registry with one entry per locale exists
-(`src/solace_clinical/resources.py`). Only en-US is populated. For any
-other locale it has a generic fallback: call the local emergency number,
-and the Find A Helpline directory. But no reply passes a user's locale yet,
-so nobody sees that fallback, and its counter
-`solace_crisis_resources_fallback_total` stays at zero. A zero does not
-mean that every user is in the US. The locale arrives with WS-07.12,
-WS-08.21, WS-11.21, WS-14.22 and WS-15.23.
+A registry has one entry per locale
+(`src/solace_clinical/resources.py`). Only en-US is populated, with the US
+resources (988, 741741, 911); a profile with the region US gets them in any
+language (`es-US`), in English, and so do the five US territories (PR, GU,
+VI, AS, MP). Any other locale gets a generic fallback:
+call the local emergency number, and the Find A Helpline directory. Each
+fallback that is shown counts in `solace_crisis_resources_fallback_total`.
+What this does not do:
 
-**Do not admit a user from outside the US before those tasks are done**,
-also not into the pilot cohort (D-31). A country is then added with
-clinician-verified resources before its users join. The US texts and the
+- `/api/v1/safety/check` and `/api/v1/safety/resources` always answer with
+  the US resources. The orchestrator does not show them to the user.
+- The locale is a setting of the profile. It does not say where the user
+  is, and a change reaches the token at the next login or refresh. A
+  profile without a region (`en`) gets the fallback, not the US numbers:
+  clients always send the region.
+
+**Do not admit a user from another country before that country has
+clinician-verified resources in the registry**, also not into the pilot
+cohort (D-31). The US texts and the
 fallback still need the clinician's sign-off.
 
 ---

@@ -1,0 +1,52 @@
+{
+  "consumer": "orchestrator",
+  "provider": "diagnosis",
+  "interaction": "assess_user_mismatch",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/diagnosis/assess",
+    "headers_required": ["Authorization", "X-Request-ID", "X-Correlation-ID", "X-Turn-ID", "Idempotency-Key"],
+    "body_example": {
+      "user_id": "00000000-0000-4000-a000-000000000001",
+      "session_id": "00000000-0000-4000-d000-000000000003",
+      "message": "hello again",
+      "conversation_history": [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "example reply"}
+      ],
+      "existing_symptoms": [
+        {
+          "symptom_id": "00000000-0000-4000-c000-000000000001",
+          "name": "example symptom",
+          "description": "example",
+          "symptom_type": "somatic",
+          "severity": "MILD",
+          "confidence": 0.7,
+          "onset": null,
+          "duration": null,
+          "frequency": null,
+          "triggers": []
+        }
+      ],
+      "current_phase": "rapport"
+    }
+  },
+  "response": {
+    "status": 403,
+    "body_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "required": ["detail"],
+      "properties": {
+        "detail": {
+          "type": "object",
+          "required": ["code"],
+          "properties": {
+            "code": {"const": "USER_ID_MISMATCH"},
+            "degraded": {"type": "array", "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"}}
+          }
+        }
+      }
+    }
+  }
+}

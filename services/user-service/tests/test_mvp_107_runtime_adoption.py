@@ -216,9 +216,9 @@ async def test_mvp_029_dev_without_an_event_plane_boots_without_a_tracker(monkey
 
 
 @pytest.mark.asyncio
-async def test_mvp_029_the_oauth_account_store_is_erased_once_identity_provides_it(monkeypatch) -> None:
+async def test_mvp_029_the_deletion_gets_the_oauth_account_store_that_identity_provides(monkeypatch) -> None:
     class _OAuthAccounts:
-        async def delete_for_user(self, user_id) -> int:
+        async def delete_for_user(self, user_id, *, conn=None) -> int:
             return 0
 
     start_identity = main.start_identity
@@ -229,7 +229,8 @@ async def test_mvp_029_the_oauth_account_store_is_erased_once_identity_provides_
 
     monkeypatch.setattr(main, "start_identity", _with_oauth_accounts)
     state = await main.build_user_service_state(fake_runtime(redis=None), FastAPI())
-    assert "oauth_accounts" in state.user_service._get_user_data_erasure().store_names
+    # Not one of the stores, which are erased while the account is still live (WS-14.F4).
+    assert isinstance(state.user_service._oauth_accounts, _OAuthAccounts)
 
 
 @pytest.mark.asyncio

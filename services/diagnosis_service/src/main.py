@@ -21,6 +21,11 @@ from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from solace_clinical.lexicon import load_lexicon
+from solace_infrastructure.gdpr.consumer import (
+    erasure_group_id,
+    register_user_erasure_consumer,
+    watch_late_consumer,
+)
 from solace_infrastructure.runtime import (
     ServiceRuntime,
     ServiceRuntimeSpec,
@@ -95,12 +100,13 @@ async def build_diagnosis_components(
     """Compose the diagnosis service from the runtime's clients and register its checks and stops.
 
     The session store is built on ``runtime.redis`` and never owns a connection: the runtime
-    closes Redis. In a strict environment a missing event plane, Redis client or Postgres pool
-    is fatal.
+    closes Redis. In a strict environment a missing event plane, Redis client, PHI codec or Postgres
+    pool is fatal. Elsewhere the service runs without a repository if the pool or the codec is
+    missing, and ``/ready`` says so: nothing is ever stored unencrypted.
     """
     from .domain.differential import DifferentialGenerator, DifferentialSettings
     from .domain.symptom_extractor import SymptomExtractor, SymptomExtractorSettings
-    from .infrastructure.repository import RepositoryFactory
+    from .infrastructure.postgres_repository import PostgresDiagnosisRepository
     from services.shared.infrastructure.llm_client import LLMClientSettings, UnifiedLLMClient
 
     strict = is_strict_environment(settings.environment)
@@ -112,17 +118,26 @@ async def build_diagnosis_components(
             "events", "diagnosis crisis events require the event plane in strict environments"
         )
 
-    session_store = build_session_store(runtime.redis)
-    if session_store is None and strict:
+    if runtime.redis is None and strict:
         raise StartupDependencyError(
             "redis", "diagnosis session store requires REDIS_URL in strict environments"
         )
 
-    repository = RepositoryFactory.get_default() if runtime.pg_pool is not None else None
-    if repository is None and strict:
+    if runtime.phi_codec is None and (strict or is_strict_environment()):
+        raise StartupDependencyError("phi_codec", "diagnosis stores no PHI without its codec in strict environments")
+    # Without the codec, which only a dev start can lack, sessions stay in memory.
+    session_store = build_session_store(runtime.redis, codec=runtime.phi_codec) if runtime.phi_codec is not None else None
+
+    missing = [name for name, part in (("postgres", runtime.pg_pool), ("phi_codec", runtime.phi_codec)) if part is None]
+    if "postgres" in missing and strict:
         raise StartupDependencyError(
             "postgres", "diagnosis repository requires Postgres in strict environments"
         )
+    repository = None
+    if missing:
+        logger.warning("diagnosis_persistence_disabled", missing=missing)
+    else:
+        repository = PostgresDiagnosisRepository(codec=runtime.phi_codec)
 
     # The crisis screen reads this lexicon on every message. Loading it is slow, so it happens here, once and off the
     # event loop. A broken lexicon raises and stops the start in every environment.
@@ -143,13 +158,23 @@ async def build_diagnosis_components(
         differential_generator=differential_generator,
         repository=repository,
         event_dispatcher=event_dispatcher,
-        # REV-16: durable live-session store; None when Redis is unavailable outside strict
+        # REV-16: durable live-session store; None when Redis or the PHI codec is unavailable outside strict
         # (the service then keeps sessions in memory and /ready reports not ready).
         session_store=session_store,
-        # Crisis events go straight to the outbox: the dispatcher and the bridge would swallow a failure.
+        # Crisis and completion events go straight to the outbox: the dispatcher and the bridge would swallow a
+        # failure, and a completion event shares the transaction of its record.
         event_publisher=runtime.event_plane.publish if runtime.event_plane is not None else None,
     )
     await service.initialize()
+
+    if runtime.event_plane is not None and repository is not None:
+        register_user_erasure_consumer(runtime.event_plane, service_name=SPEC.service_name,
+                                       erasure=service.build_erasure(), purge_caches=service.purge_user_caches)
+        # This registers a stop of the whole event plane, and closers run in reverse order: it must come before every
+        # closer that still pages at shutdown.
+        watch_late_consumer(runtime, erasure_group_id(SPEC.service_name))
+    else:  # strict does not start without them
+        logger.warning("user_erasure_unavailable", hint="no event plane or no repository; development and test only")
 
     async def _service_ready() -> tuple[bool, str]:
         ok = bool(service._initialized)
@@ -157,13 +182,15 @@ async def build_diagnosis_components(
 
     async def _session_store_ready() -> tuple[bool, str]:
         if session_store is None:
-            return False, "redis unavailable"
+            return False, "redis unavailable" if runtime.redis is None else "phi codec unavailable"
         await session_store._client.ping()
         return True, "ok"
 
     async def _repository_ready() -> tuple[bool, str]:
-        if repository is None or runtime.pg_pool is None:
+        if runtime.pg_pool is None:
             return False, "postgres unavailable"
+        if repository is None:
+            return False, "phi codec unavailable"
         return True, "ok"  # the runtime's own "postgres" check probes this pool
 
     runtime.register_readiness_check("diagnosis_service", _service_ready, critical=True)
@@ -206,7 +233,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if settings.events_enabled:
             from .infrastructure.event_bridge import initialize_event_bridge
             bridge = await initialize_event_bridge(postgres_pool=runtime.pg_pool)
-            components.event_dispatcher.subscribe_all(bridge.bridge_event)
             app.state.event_bridge = bridge
             runtime.register_shutdown("diagnosis_event_bridge", bridge.stop)
             # The runtime stops in reverse order, so the bridge stops before the service. The crisis pages that

@@ -27,7 +27,7 @@ DEV_ONLY_LLM_KEYS = ("BEDROCK_ENDPOINT_URL", "LLM_PORTKEY_API_KEY", "LLM_PORTKEY
 NO_LLM_KEYS = ("LLM_PORTKEY_API_KEY", "LLM_PORTKEY_GATEWAY_URL", "LLM_ANTHROPIC_API_KEY",
                "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE",
                "AWS_BEARER_TOKEN_BEDROCK")
-AUTH_ROUTES = ("auth-login", "auth-register", "auth-refresh", "auth-verify")
+AUTH_ROUTES = ("auth-login", "auth-register", "auth-refresh", "auth-verify", "auth-oauth")
 STACKS = (("dev", "development"), ("strict", "staging"), ("strict", "production"))
 
 

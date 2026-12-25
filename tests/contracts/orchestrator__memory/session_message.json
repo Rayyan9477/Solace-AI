@@ -1,0 +1,61 @@
+{
+  "consumer": "orchestrator",
+  "provider": "memory",
+  "interaction": "session_message",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/memory/session/message",
+    "headers_required": [
+      "Authorization",
+      "X-Request-ID",
+      "X-Correlation-ID",
+      "X-Turn-ID"
+    ],
+    "body_example": {
+      "user_id": "00000000-0000-4000-a000-000000000001",
+      "session_id": "f31dffdc-518d-5aa1-b14c-f480e1cbb0fd",
+      "role": "user",
+      "content": "example message",
+      "metadata": {
+        "turn_id": "00000000-0000-4000-a000-000000000003",
+        "thread_id": "00000000-0000-4000-a000-000000000004"
+      }
+    }
+  },
+  "response": {
+    "status": 201,
+    "body_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "required": [
+        "message_id",
+        "session_id",
+        "stored_to_tier",
+        "working_memory_updated",
+        "storage_time_ms"
+      ],
+      "properties": {
+        "message_id": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "session_id": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "stored_to_tier": {
+          "type": "string"
+        },
+        "working_memory_updated": {
+          "type": "boolean"
+        },
+        "storage_time_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

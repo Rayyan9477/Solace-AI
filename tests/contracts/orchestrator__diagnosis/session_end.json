@@ -1,0 +1,30 @@
+{
+  "consumer": "orchestrator",
+  "provider": "diagnosis",
+  "interaction": "session_end",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/diagnosis/session/end",
+    "headers_required": ["Authorization", "X-Request-ID", "X-Correlation-ID"],
+    "body_example": {
+      "user_id": "00000000-0000-4000-a000-000000000001",
+      "session_id": "00000000-0000-4000-d000-000000000002",
+      "generate_summary": false
+    }
+  },
+  "response": {
+    "status": 200,
+    "body_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "required": ["session_id", "user_id"],
+      "properties": {
+        "session_id": {"$ref": "#/$defs/uuid"},
+        "user_id": {"$ref": "#/$defs/uuid"}
+      },
+      "$defs": {
+        "uuid": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"}
+      }
+    }
+  }
+}

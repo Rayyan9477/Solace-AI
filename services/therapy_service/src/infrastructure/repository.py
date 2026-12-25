@@ -5,6 +5,8 @@ Persistence layer implementing repository pattern for therapy domain entities.
 from __future__ import annotations
 import os
 from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import datetime, timezone, timedelta
 from typing import Any, Generic, Literal, TypeVar
 from uuid import UUID
@@ -14,6 +16,8 @@ from solace_security.phi_codec import PHICodec, PHIConfigError, get_phi_codec
 
 from ..domain.entities import TreatmentPlanEntity, TherapySessionEntity
 from ..domain.value_objects import Technique, OutcomeMeasure
+from ..schemas import RiskLevel
+from .redis_session_repository import max_risk
 
 logger = structlog.get_logger(__name__)
 T = TypeVar("T")
@@ -122,6 +126,11 @@ class TherapySessionRepository(Repository[TherapySessionEntity]):
         if session.session_id not in self._plan_index[session.treatment_plan_id]:
             self._plan_index[session.treatment_plan_id].append(session.session_id)
         return session
+
+    async def raise_risk(self, session_id: UUID, risk: RiskLevel) -> None:
+        """Raise the risk of a record and nothing else, as the Postgres repository does for one that it cannot read."""
+        if (session := self._storage.get(session_id)) is not None:
+            self._storage[session_id] = replace(session, current_risk=max_risk(risk, session.current_risk))
 
     async def delete(self, session_id: UUID) -> bool:
         """Delete therapy session."""
@@ -320,7 +329,8 @@ class UnitOfWork:
 
 
 def create_unit_of_work(backend: str | None = None, *, environment: str | None = None,
-                        codec: PHICodec | None = None) -> UnitOfWork:
+                        codec: PHICodec | None = None,
+                        erased_until: Callable[[UUID], Awaitable[datetime | None]] | None = None) -> UnitOfWork:
     """Factory to create UnitOfWork with the configured backend.
 
     Args:
@@ -330,6 +340,8 @@ def create_unit_of_work(backend: str | None = None, *, environment: str | None =
             bare ``ENVIRONMENT`` is staging/production (MVP-191).
         codec: Encrypts the PHI columns of the Postgres backend (``runtime.phi_codec``). If None:
             the process-wide codec, built with this service's strictness.
+        erased_until: Tells the Postgres backend what of a user is erased
+            (``RedisSessionRepository.erased_until``), so that it stores none of it again.
 
     Raises:
         RuntimeError: in a strict environment when the memory backend is requested or the
@@ -360,10 +372,10 @@ def create_unit_of_work(backend: str | None = None, *, environment: str | None =
             from solace_infrastructure.database import ConnectionPoolManager  # noqa: F401
             codec = codec or get_phi_codec(strict=strict)
             return UnitOfWork(
-                treatment_plans=PostgresTreatmentPlanRepository(codec),
-                sessions=PostgresTherapySessionRepository(codec),
+                treatment_plans=PostgresTreatmentPlanRepository(codec, erased_until=erased_until),
+                sessions=PostgresTherapySessionRepository(codec, erased_until=erased_until),
                 techniques=PostgresTechniqueRepository(codec),
-                outcomes=PostgresOutcomeMeasureRepository(codec),
+                outcomes=PostgresOutcomeMeasureRepository(codec, erased_until=erased_until),
                 backend="postgres",
             )
         except (ImportError, KeyError) as e:

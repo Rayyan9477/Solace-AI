@@ -9,6 +9,9 @@ writes are refused.
 row's ``user_id``. A JSONB column in it holds one JSON string: the encrypted ``json.dumps`` of its
 value. A stored value that cannot be read raises ``PHIDecryptError``; it is never read as empty.
 
+No row of a user is written after their erasure (MVP-198): every write asks for the marker of the erasure
+(``erased_until``, in Redis) under a lock that the deletes take too, and raises ``SessionErased``.
+
 Architecture Layer: Infrastructure
 Principles: Repository Pattern, Dependency Inversion
 """
@@ -16,6 +19,8 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, ClassVar, TypeVar
@@ -33,6 +38,7 @@ from ..domain.entities import (
     TreatmentGoalEntity,
     TreatmentPlanEntity,
 )
+from ..domain.session_manager import SessionErased
 from ..domain.value_objects import OutcomeMeasure, Technique
 from ..schemas import (
     GoalStatus,
@@ -47,6 +53,7 @@ from ..schemas import (
     TherapyModality,
     TreatmentPhase,
 )
+from .redis_session_repository import max_risk
 from .repository import Repository
 
 logger = structlog.get_logger(__name__)
@@ -62,6 +69,13 @@ THERAPY_PHI_FIELDS: dict[str, tuple[str, ...]] = {
     ),
     "outcome_measures": ("notes", "subscale_scores"),
 }
+# Keeps the writes for a user and their erasure apart, until the transaction is over. The writes share it.
+_ERASURE_LOCK = "hashtext('therapy_erasure:' || $1::text)"
+# Taken after that one, by the writes of the same session record.
+_SESSION_LOCK = "hashtext('therapy_session:' || $1::text)"
+
+# What the user began before the time that this returns is erased (``RedisSessionRepository.erased_until``).
+ErasedUntil = Callable[[UUID], Awaitable[datetime | None]]
 
 
 class _PostgresRepository:
@@ -70,15 +84,51 @@ class _PostgresRepository:
     POOL_NAME = "default"
     TABLE: ClassVar[str]
 
-    def __init__(self, codec: PHICodec, schema: str = "public") -> None:
+    def __init__(self, codec: PHICodec, schema: str = "public", *, erased_until: ErasedUntil | None = None) -> None:
         if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", schema):
             raise ValueError(f"Invalid schema name: {schema}")
         self._codec = codec
+        self._erased_until = erased_until
         self._table = f"{schema}.{self.TABLE}"  # table name from config, not user input
 
     def _acquire(self):
         """Get a connection from the service's default pool; it carries the acting user for RLS."""
         return ConnectionPoolManager.acquire(self.POOL_NAME)
+
+    def _transaction(self):
+        """The same connection with an open transaction: every statement of the block is kept, or none."""
+        return ConnectionPoolManager.transaction(self.POOL_NAME)
+
+    async def _refuse_erased(
+        self, conn: Any, entity_id: UUID, user_id: UUID, moment: datetime, *, on_outage_go_on: bool = False
+    ) -> None:
+        """Raise ``SessionErased`` when what the user began at ``moment`` is erased. First in the transaction of a write.
+
+        An erasure cannot see rows that are not committed. So it waits for this transaction and deletes them then, or
+        this one has waited for its delete, and then the marker, which is set before every delete, is there."""
+        await conn.execute(f"SELECT pg_advisory_xact_lock_shared({_ERASURE_LOCK})", str(user_id))
+        if self._erased_until is None:
+            return
+        try:
+            until = await self._erased_until(user_id)
+        except Exception as e:
+            if not on_outage_go_on:
+                raise
+            logger.warning("therapy_erasure_marker_not_read", table=self.TABLE, error_type=type(e).__name__)
+            return
+        if until is not None and moment < until:
+            raise SessionErased(entity_id, until)
+
+    async def _delete_rows_of(self, user_id: UUID) -> int:
+        """Delete every row of the user, also of the writes that are under way. Returns the number of rows, from the
+        asyncpg command tag (``DELETE <n>``)."""
+        async with self._transaction() as conn:
+            await conn.execute(f"SELECT pg_advisory_xact_lock({_ERASURE_LOCK})", str(user_id))
+            result = await conn.execute(f"DELETE FROM {self._table} WHERE user_id = $1", user_id)
+        try:
+            return int(result.split()[-1])
+        except (ValueError, IndexError, AttributeError):
+            return 0
 
     def _encrypt(self, column: str, value: str | None, owner_id: UUID) -> str | None:
         return self._codec.encrypt(value, field=f"{self.TABLE}.{column}", owner_id=owner_id)
@@ -122,7 +172,8 @@ class PostgresTreatmentPlanRepository(_PostgresRepository, Repository[TreatmentP
             return self._row_to_entity(dict(row))
 
     async def save(self, plan: TreatmentPlanEntity) -> TreatmentPlanEntity:
-        """Save or update treatment plan."""
+        """Save or update treatment plan. Without an answer about an erasure it is saved: an erasure is not complete
+        without Redis either, and without a plan the user could start no session during an outage."""
         query = f"""
             INSERT INTO {self._table} (
                 id, user_id, primary_diagnosis, secondary_diagnoses,
@@ -167,7 +218,9 @@ class PostgresTreatmentPlanRepository(_PostgresRepository, Repository[TreatmentP
                 encryption_key_id = EXCLUDED.encryption_key_id
             RETURNING *
         """
-        async with self._acquire() as conn:
+        async with self._transaction() as conn:
+            await self._refuse_erased(
+                conn, plan.plan_id, plan.user_id, datetime.now(timezone.utc), on_outage_go_on=True)
             await conn.fetchrow(
                 query,
                 plan.plan_id,
@@ -217,21 +270,14 @@ class PostgresTreatmentPlanRepository(_PostgresRepository, Repository[TreatmentP
         """GDPR right-to-erasure (REV-17): delete ALL of a user's treatment plans.
 
         Removes every row for ``user_id`` (not a single ``plan_id``) and returns
-        the number of rows deleted, parsed from the asyncpg command tag
-        (``DELETE <n>``). Same ``WHERE user_id = $1`` predicate as get_by_user.
+        the number of rows deleted. Same ``WHERE user_id = $1`` predicate as get_by_user.
         """
-        query = f"DELETE FROM {self._table} WHERE user_id = $1"
-        async with self._acquire() as conn:
-            result = await conn.execute(query, user_id)
-            try:
-                deleted = int(result.split()[-1])
-            except (ValueError, IndexError, AttributeError):
-                deleted = 0
-            logger.info(
-                "treatment_plans_user_data_deleted_postgres",
-                user_id=str(user_id), deleted=deleted,
-            )
-            return deleted
+        deleted = await self._delete_rows_of(user_id)
+        logger.info(
+            "treatment_plans_user_data_deleted_postgres",
+            user_id=str(user_id), deleted=deleted,
+        )
+        return deleted
 
     async def get_by_user(self, user_id: UUID) -> list[TreatmentPlanEntity]:
         """Get all treatment plans for a user."""
@@ -381,7 +427,8 @@ class PostgresTherapySessionRepository(_PostgresRepository, Repository[TherapySe
             return self._row_to_entity(dict(row))
 
     async def save(self, session: TherapySessionEntity) -> TherapySessionEntity:
-        """Save or update therapy session.
+        """Save or update therapy session. An update never lowers the risk of the row, nor drops one of its safety
+        flags: a write that was held up can land after one that knows more (MVP-196). Returns what is stored.
 
         Interventions and homework belong in ``therapy_interventions`` and ``homework_assignments``,
         which nothing writes yet: they are not stored, and read back as ``[]``.
@@ -424,7 +471,16 @@ class PostgresTherapySessionRepository(_PostgresRepository, Repository[TherapySe
                 encryption_key_id = EXCLUDED.encryption_key_id
             RETURNING *
         """
-        async with self._acquire() as conn:
+        async with self._transaction() as conn:
+            await self._refuse_erased(conn, session.session_id, session.user_id, session.started_at)
+            await conn.execute(f"SELECT pg_advisory_xact_lock({_SESSION_LOCK})", str(session.session_id))
+            stored = await conn.fetchrow(
+                f"SELECT user_id, current_risk, safety_flags FROM {self._table} WHERE id = $1", session.session_id)
+            if stored is not None:
+                known = self._decrypt_json(dict(stored), "safety_flags", list)
+                session = replace(
+                    session, current_risk=max_risk(session.current_risk, stored["current_risk"]),
+                    safety_flags=[*known, *(flag for flag in session.safety_flags if flag not in known)])
             await conn.fetchrow(
                 query,
                 session.session_id,
@@ -454,6 +510,21 @@ class PostgresTherapySessionRepository(_PostgresRepository, Repository[TherapySe
             logger.debug("therapy_session_saved_postgres", session_id=str(session.session_id))
             return session
 
+    async def raise_risk(self, session_id: UUID, risk: RiskLevel) -> None:
+        """Raise the risk of a record whose encrypted columns nobody can read; they stay as they are. An erased record
+        is refused as in :meth:`save`. Without a record it does nothing."""
+        async with self._transaction() as conn:
+            owner = await conn.fetchrow(f"SELECT user_id, started_at FROM {self._table} WHERE id = $1", session_id)
+            if owner is None:
+                return
+            await self._refuse_erased(conn, session_id, owner["user_id"], owner["started_at"])
+            await conn.execute(f"SELECT pg_advisory_xact_lock({_SESSION_LOCK})", str(session_id))
+            stored = await conn.fetchrow(f"SELECT current_risk FROM {self._table} WHERE id = $1", session_id)
+            if stored is not None:
+                await conn.execute(
+                    f"UPDATE {self._table} SET current_risk = $2, updated_at = $3 WHERE id = $1",
+                    session_id, max_risk(risk, stored["current_risk"]).value, datetime.now(timezone.utc))
+
     async def delete(self, session_id: UUID) -> bool:
         """Delete therapy session."""
         query = f"DELETE FROM {self._table} WHERE id = $1"
@@ -468,21 +539,14 @@ class PostgresTherapySessionRepository(_PostgresRepository, Repository[TherapySe
         """GDPR right-to-erasure (REV-17): delete ALL of a user's therapy sessions.
 
         Removes every row for ``user_id`` (not a single ``session_id``) and
-        returns the number of rows deleted, parsed from the asyncpg command tag
-        (``DELETE <n>``). Same ``WHERE user_id = $1`` predicate as get_by_user.
+        returns the number of rows deleted. Same ``WHERE user_id = $1`` predicate as get_by_user.
         """
-        query = f"DELETE FROM {self._table} WHERE user_id = $1"
-        async with self._acquire() as conn:
-            result = await conn.execute(query, user_id)
-            try:
-                deleted = int(result.split()[-1])
-            except (ValueError, IndexError, AttributeError):
-                deleted = 0
-            logger.info(
-                "therapy_sessions_user_data_deleted_postgres",
-                user_id=str(user_id), deleted=deleted,
-            )
-            return deleted
+        deleted = await self._delete_rows_of(user_id)
+        logger.info(
+            "therapy_sessions_user_data_deleted_postgres",
+            user_id=str(user_id), deleted=deleted,
+        )
+        return deleted
 
     async def get_by_user(
         self, user_id: UUID, limit: int = 100, offset: int = 0
@@ -814,7 +878,8 @@ class PostgresOutcomeMeasureRepository(_PostgresRepository):
                 updated_at = now()
             RETURNING *
         """
-        async with self._acquire() as conn:
+        async with self._transaction() as conn:
+            await self._refuse_erased(conn, measure.measure_id, user_id, measure.recorded_at)
             await conn.fetchrow(
                 query,
                 measure.measure_id,
@@ -844,21 +909,14 @@ class PostgresOutcomeMeasureRepository(_PostgresRepository):
         """GDPR right-to-erasure (REV-17): delete ALL of a user's outcome measures.
 
         Removes every row for ``user_id`` (not a single ``measure_id``) and
-        returns the number of rows deleted, parsed from the asyncpg command tag
-        (``DELETE <n>``). Same ``WHERE user_id = $1`` predicate as get_history.
+        returns the number of rows deleted. Same ``WHERE user_id = $1`` predicate as get_history.
         """
-        query = f"DELETE FROM {self._table} WHERE user_id = $1"
-        async with self._acquire() as conn:
-            result = await conn.execute(query, user_id)
-            try:
-                deleted = int(result.split()[-1])
-            except (ValueError, IndexError, AttributeError):
-                deleted = 0
-            logger.info(
-                "outcome_measures_user_data_deleted_postgres",
-                user_id=str(user_id), deleted=deleted,
-            )
-            return deleted
+        deleted = await self._delete_rows_of(user_id)
+        logger.info(
+            "outcome_measures_user_data_deleted_postgres",
+            user_id=str(user_id), deleted=deleted,
+        )
+        return deleted
 
     async def get_by_session(self, session_id: UUID) -> list[OutcomeMeasure]:
         """Get outcome measures for a session."""

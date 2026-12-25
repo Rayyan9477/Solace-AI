@@ -95,11 +95,11 @@ class TechniqueSelector:
         Returns:
             Dictionary with selected technique, alternatives, and reasoning
         """
-        logger.debug("technique_selection_started", user_id=str(user_id), modality=modality.value)
+        logger.debug("technique_selection_started", modality=modality.value)
 
         stage1_candidates = self._stage1_clinical_filter(diagnosis, severity, modality)
         if not stage1_candidates:
-            logger.warning("no_clinical_candidates", diagnosis=diagnosis, severity=severity.value)
+            logger.warning("no_clinical_candidates", severity=severity.value)
             return {"selected": None, "alternatives": [], "reasoning": "No suitable techniques for criteria"}
 
         stage2_scores = self._stage2_personalization(stage1_candidates, user_id, user_context)
@@ -126,7 +126,6 @@ class TechniqueSelector:
 
         logger.info(
             "technique_selected",
-            user_id=str(user_id),
             technique=stage4_result["selected"].name if stage4_result["selected"] else None,
             alternatives_count=len(stage4_result["alternatives"])
         )
@@ -297,6 +296,10 @@ class TechniqueSelector:
 
         if len(self._technique_usage_history[user_id]) > 50:
             self._technique_usage_history[user_id] = self._technique_usage_history[user_id][-50:]
+
+    def purge_user(self, user_id: UUID) -> int:
+        """Forget which techniques an erased user has had. Returns the number of entries."""
+        return len(self._technique_usage_history.pop(user_id, []))
 
     def get_techniques_by_modality(self, modality: TherapyModality | None = None) -> list[TechniqueDTO]:
         """

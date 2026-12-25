@@ -9,8 +9,9 @@ security applies also when a caller forgets to act as that user.
 """
 from __future__ import annotations
 
+import asyncio
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -20,6 +21,7 @@ import structlog
 
 from solace_common.request_context import acting_as_user
 from solace_infrastructure.database.connection_manager import ConnectionPoolManager
+from solace_infrastructure.gdpr.erasure import UserDataErasure, run_within
 from solace_infrastructure.runtime import StartupDependencyError
 from solace_infrastructure.runtime.http import spec_is_strict
 from solace_security.production_guards import is_strict_environment
@@ -27,14 +29,24 @@ from solace_security.production_guards import is_strict_environment
 if TYPE_CHECKING:
     from solace_infrastructure.runtime import ServiceRuntime
 
+    from ..langgraph.graph_builder import OrchestratorGraphBuilder
+
 logger = structlog.get_logger(__name__)
 
 COMPONENT = "thread_registry"
 # The width of the columns ``thread_id`` and ``session_id``.
 MAX_ID_LENGTH = 200
+# The names under which an erasure reports the two stores (IF-16, the contract ``orchestrator__user``).
+CHECKPOINTS_STORE = "orchestrator_checkpoints"
+THREADS_STORE = "orchestrator_threads"
+# A close first screens for 1 s what still waits in the socket. An erasure has about 3 s for each of its parts, and a
+# client that is gone never answers a close.
+CLOSE_SOCKETS_SECONDS = 2.0
 
 Channel = Literal["rest", "ws"]
 Provider = Literal["therapy", "diagnosis"]
+# Closes the open sockets of a user id, with 4401.
+CloseSockets = Callable[[str], Awaitable[object]]
 
 _UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 _THREAD_ID = re.compile(rf"({_UUID})(?::(.+))?", re.IGNORECASE | re.ASCII | re.DOTALL)
@@ -289,3 +301,62 @@ async def create_thread_registry(runtime: ServiceRuntime) -> ThreadRegistry:
         raise StartupDependencyError(COMPONENT, "thread ownership needs Postgres")
     logger.warning("thread_registry_in_memory", reason="no Postgres; the owners of threads are lost at a restart")
     return InMemoryThreadRegistry()
+
+
+class CheckpointsNotErasedError(Exception):
+    """The threads of a user are kept, because a checkpoint may be left. The message names no user."""
+
+
+async def close_user_sockets(close_sockets: CloseSockets | None, user_id: str) -> None:
+    """
+    Close the user's sockets, if there is a way to.
+
+    Raises:
+        TimeoutError: They were not closed within ``CLOSE_SOCKETS_SECONDS``.
+    """
+    if close_sockets is not None:
+        await run_within(close_sockets(user_id), CLOSE_SOCKETS_SECONDS)
+
+
+def build_orchestrator_erasure(
+    *,
+    registry: ThreadRegistry,
+    graph_builder: OrchestratorGraphBuilder | asyncio.Future[OrchestratorGraphBuilder],
+    close_sockets: CloseSockets | None = None,
+) -> UserDataErasure:
+    """
+    What the orchestrator erases of a deleted user (D-24): every checkpoint, then the threads.
+
+    The checkpoints are found by their user, so one whose thread was never registered goes as well. The sockets are
+    closed first, because an open one goes on writing to its thread. When a checkpoint may be left, the threads stay
+    too and the erasure is incomplete; it can be repeated.
+
+    Args:
+        registry: The threads
+        graph_builder: The checkpoints, or a future of it for a consumer that starts before the graph
+        close_sockets: How to close the user's sockets. A failure stops nothing here: whoever purges the caches after
+            the stores closes the sockets again, and reports it (``close_user_sockets``).
+    """
+    not_erased: set[str] = set()  # the users whose last deletion of checkpoints has failed, or still runs
+
+    async def checkpoints(user_id: str) -> int:
+        not_erased.add(user_id)
+        try:
+            await close_user_sockets(close_sockets, user_id)
+        except Exception as e:
+            logger.warning("erased_user_sockets_not_closed", error_type=type(e).__name__)
+        # Shielded: an attempt that is cut off would otherwise cancel the future for everybody.
+        graph = await asyncio.shield(graph_builder) if asyncio.isfuture(graph_builder) else graph_builder
+        deleted = await graph.delete_user_checkpoints(user_id)
+        not_erased.discard(user_id)
+        return deleted
+
+    async def threads(user_id: str) -> int:
+        if user_id in not_erased:
+            raise CheckpointsNotErasedError("the checkpoints of the user are not deleted yet")
+        return await registry.delete_user_threads(user_id)
+
+    erasure = UserDataErasure()
+    erasure.register(CHECKPOINTS_STORE, checkpoints)
+    erasure.register(THREADS_STORE, threads)
+    return erasure

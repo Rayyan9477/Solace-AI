@@ -3,7 +3,9 @@ Solace-AI Diagnosis Service - Test Fixtures.
 In-memory repository implementations for testing purposes only.
 """
 from __future__ import annotations
+import asyncio
 import os
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -12,6 +14,7 @@ import structlog
 from services.diagnosis_service.src.domain.entities import (
     DiagnosisSessionEntity, SymptomEntity, DiagnosisRecordEntity,
 )
+from services.diagnosis_service.src.domain.models import SessionEndSuperseded, SessionErased
 from services.diagnosis_service.src.schemas import DiagnosisPhase, SeverityLevel
 from services.diagnosis_service.src.infrastructure.repository import DiagnosisRepositoryPort
 
@@ -28,6 +31,7 @@ class InMemoryDiagnosisRepository(DiagnosisRepositoryPort):
         self._records: dict[UUID, DiagnosisRecordEntity] = {}
         self._user_sessions: dict[UUID, list[UUID]] = {}
         self._user_records: dict[UUID, list[UUID]] = {}
+        self._transaction = asyncio.Lock()  # an end and an erasure wait for each other
         self._stats = {"sessions_saved": 0, "records_saved": 0, "queries": 0, "deletes": 0}
 
     async def save_session(self, session: DiagnosisSessionEntity) -> None:
@@ -44,6 +48,11 @@ class InMemoryDiagnosisRepository(DiagnosisRepositoryPort):
         """Get a session by ID."""
         self._stats["queries"] += 1
         return self._sessions.get(session_id)
+
+    async def get_session_end(self, session_id: UUID) -> datetime | None:
+        """When the stored session ended."""
+        session = self._sessions.get(session_id)
+        return session.ended_at if session else None
 
     async def get_active_session(self, user_id: UUID) -> DiagnosisSessionEntity | None:
         """Get active session for user."""
@@ -86,6 +95,25 @@ class InMemoryDiagnosisRepository(DiagnosisRepositoryPort):
         self._stats["records_saved"] += 1
         logger.debug("record_saved", record_id=str(record.id), user_id=str(record.user_id))
 
+    async def save_completed_session(
+        self, session: DiagnosisSessionEntity, record: DiagnosisRecordEntity | None, *, event: Any = None,
+        publish: Callable[..., Awaitable[UUID]] | None = None,
+        is_erased: Callable[[UUID], Awaitable[bool]] | None = None,
+    ) -> None:
+        """Save an ended session and its record, and publish the event. Nothing is saved if that fails, if a later
+        end of the session is stored, or if the user was erased."""
+        async with self._transaction:
+            if is_erased is not None and await is_erased(session.user_id):
+                raise SessionErased(session.id)
+            stored = self._sessions.get(session.id)
+            if stored is not None and stored.ended_at and session.ended_at and stored.ended_at > session.ended_at:
+                raise SessionEndSuperseded(session.id)
+            if event is not None and publish is not None:
+                await publish(event)
+            await self.save_session(session)
+            if record is not None:
+                await self.save_record(record)
+
     async def get_record(self, record_id: UUID) -> DiagnosisRecordEntity | None:
         """Get a diagnosis record by ID."""
         self._stats["queries"] += 1
@@ -101,6 +129,10 @@ class InMemoryDiagnosisRepository(DiagnosisRepositoryPort):
 
     async def delete_user_data(self, user_id: UUID) -> int:
         """Delete all data for a user (GDPR)."""
+        async with self._transaction:
+            return self._delete_user_data(user_id)
+
+    def _delete_user_data(self, user_id: UUID) -> int:
         deleted_count = 0
         session_ids = self._user_sessions.pop(user_id, [])
         for sid in session_ids:

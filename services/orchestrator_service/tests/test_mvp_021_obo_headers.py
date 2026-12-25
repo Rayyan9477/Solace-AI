@@ -16,6 +16,7 @@ from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManage
 from structlog.testing import capture_logs
 from services.orchestrator_service.src.agents import assessment_agent, diagnosis_agent, personality_agent, therapy_agent
 from services.orchestrator_service.src.events import session_uuid
+from services.orchestrator_service.src.infrastructure import clients
 from services.orchestrator_service.src.infrastructure.clients import MemoryServiceClient
 from services.orchestrator_service.src.langgraph import crisis_screen, graph_builder, memory_node
 from services.orchestrator_service.src.langgraph.state_schema import AgentResult, AgentType, create_initial_state
@@ -23,11 +24,17 @@ from services.orchestrator_service.src.langgraph.state_schema import AgentResult
 USER = "8a3f0d4e-0000-4000-8000-000000000001"
 OTHER_USER = "8a3f0d4e-0000-4000-8000-000000000002"
 SESSION = "5c1d2e3f-0000-4000-8000-000000000004"
+PROVIDER_SESSION = "7d2b9c1e-0000-4000-8000-000000000003"
+THERAPY_START = "/api/v1/therapy/sessions/start"
+DIAGNOSIS_START = "/api/v1/diagnosis/session/start"
+# The start of a session, then the message in it.
+SESSION_PATHS = {
+    "therapy-service": [THERAPY_START, f"/api/v1/therapy/sessions/{PROVIDER_SESSION}/message"],
+    "diagnosis-service": [DIAGNOSIS_START, "/api/v1/diagnosis/assess"],
+}
 LONG = "I have been feeling very low and tired for weeks and I do not know why this keeps happening to me"
 KEY = "synthetic-test-key-of-48-characters-0123456789ab"
 _HTTPX_CLIENT = httpx.AsyncClient
-MODULES = (therapy_agent, diagnosis_agent, personality_agent, assessment_agent, memory_node)
-
 
 def _therapy():
     return therapy_agent.TherapyAgent(therapy_agent.TherapyAgentSettings(service_url="http://therapy-service:8006")).process
@@ -71,14 +78,21 @@ def _served(monkeypatch, handler):
                         lambda *a, **k: _HTTPX_CLIENT(*a, **{**k, "transport": httpx.MockTransport(handler)}))
 
 
+def _refuse(req, status):
+    """Every request is refused, except the start of a provider session: without one, the user's message is never sent."""
+    if req.url.path in (THERAPY_START, DIAGNOSIS_START):
+        return httpx.Response(201, json={"session_id": PROVIDER_SESSION})
+    return httpx.Response(status, json={"detail": "refused"})
+
+
 @pytest.fixture
 def requests(monkeypatch):
-    """The requests made; each is answered with 403, which no caller of these tests waits to repeat."""
+    """The requests made; each is refused with 403, which no caller of these tests waits to repeat."""
     seen = []
 
     def handler(req):
         seen.append(req)
-        return httpx.Response(403, json={"detail": "refused"})
+        return _refuse(req, 403)
     _served(monkeypatch, handler)
     return seen
 
@@ -89,14 +103,13 @@ def wire(monkeypatch):
 
     def handler(req):
         seen.append(req)
-        return httpx.Response(503, json={"detail": "unavailable"})
+        return _refuse(req, 503)
     _served(monkeypatch, handler)
 
     async def fake(target, *, on_behalf_of=None):
         calls.append((target, on_behalf_of))
         return {"Authorization": f"Bearer obo-{target}"}
-    for mod in MODULES:
-        monkeypatch.setattr(mod, "service_auth_headers", fake, raising=False)
+    monkeypatch.setattr(clients, "service_auth_headers", fake)
     return seen, calls
 
 
@@ -117,6 +130,12 @@ def _claims(request):
     return jwt.decode(token, KEY, algorithms=["HS256"], audience="solace-ai-api", issuer="solace-ai")
 
 
+def _assert_the_message_was_sent(target, requests):
+    """Therapy and diagnosis ask twice. A test that sees only the start says nothing about the request with the user's text."""
+    if target in SESSION_PATHS:
+        assert [r.url.path for r in requests] == SESSION_PATHS[target]
+
+
 def _fell_back(update):
     [result] = update["agent_results"]
     return result["metadata"].get("fallback_mode") is True
@@ -129,7 +148,8 @@ async def test_mvp_021_calls_carry_an_obo_token(wire, caller, target):
     await caller()(_state())
     assert seen, "no request was made"
     assert all(r.headers.get("Authorization") == f"Bearer obo-{target}" for r in seen)
-    assert (target, USER) in calls
+    assert set(calls) == {(target, USER)}
+    _assert_the_message_was_sent(target, seen)
 
 
 @pytest.mark.asyncio
@@ -152,7 +172,7 @@ async def test_mvp_021_the_style_request_of_a_short_message_carries_the_token(wi
 @pytest.mark.asyncio
 async def test_mvp_021_calls_without_a_user_use_a_plain_service_token(wire):
     seen, calls = wire
-    client = therapy_agent.TherapyServiceClient(therapy_agent.TherapyAgentSettings(service_url="http://therapy-service:8006"))
+    client = therapy_agent.TherapyServiceClient()
     with pytest.raises(httpx.HTTPStatusError):
         await client.get_techniques()
     assert calls == [("therapy-service", None)]
@@ -162,8 +182,7 @@ async def test_mvp_021_calls_without_a_user_use_a_plain_service_token(wire):
 @pytest.mark.asyncio
 async def test_mvp_021_symptom_extraction_acts_for_the_user_it_is_given(wire):
     seen, calls = wire
-    client = diagnosis_agent.DiagnosisServiceClient(
-        diagnosis_agent.DiagnosisAgentSettings(service_url="http://diagnosis-service:8004"))
+    client = diagnosis_agent.DiagnosisServiceClient()
     with pytest.raises(httpx.HTTPStatusError):
         await client.extract_symptoms("hello", [], user_id=USER)
     assert calls == [("diagnosis-service", USER)]
@@ -179,6 +198,7 @@ async def test_mvp_021_one_caller_never_reuses_a_token_for_another_user(real_tok
         requests.clear()
         await run(_state(user=user, message=message))
         assert requests, "no request was made"
+        _assert_the_message_was_sent(target, requests)
         claims = [_claims(r) for r in requests]
         assert {c["metadata"]["obo_sub"] for c in claims} == {user}
         assert {c["sub"] for c in claims} == {"service:orchestrator-service"}
@@ -187,8 +207,7 @@ async def test_mvp_021_one_caller_never_reuses_a_token_for_another_user(real_tok
 
 @pytest.mark.asyncio
 async def test_mvp_021_symptom_extraction_never_reuses_a_token(real_tokens, requests):
-    client = diagnosis_agent.DiagnosisServiceClient(
-        diagnosis_agent.DiagnosisAgentSettings(service_url="http://diagnosis-service:8004"))
+    client = diagnosis_agent.DiagnosisServiceClient()
     for user in (USER, OTHER_USER, None):
         with pytest.raises(httpx.HTTPStatusError):
             await client.extract_symptoms("hello", [], user_id=user)
@@ -213,14 +232,21 @@ async def test_mvp_021_without_a_service_identity_nothing_is_sent(no_identity, r
 @pytest.mark.parametrize("caller,target", CALLERS)
 @pytest.mark.parametrize("raw", ["chat-2026-10-18", "../../../../internal?x="])
 async def test_mvp_021_every_provider_gets_the_same_session_uuid(real_tokens, requests, caller, target, raw):
-    # The providers accept UUIDs only, and the therapy path holds the id: a client's text must not choose the path.
+    # The providers accept UUIDs only: a client's text must not reach them. Therapy and diagnosis have session ids of their own
+    # (WS-11.9, 11.10), so they get neither the client's id nor its UUID.
     await caller()(_state(session=raw))
     assert requests, "no request was made"
+    _assert_the_message_was_sent(target, requests)
     for request in requests:
-        assert json.loads(request.content)["session_id"] == str(session_uuid(raw))
         assert request.url.path.startswith("/api/v1/")
-        if target == "therapy-service":
-            assert request.url.path == f"/api/v1/therapy/sessions/{session_uuid(raw)}/message"
+        if target in SESSION_PATHS:
+            assert json.loads(request.content).get("session_id") == (
+                None if request.url.path == SESSION_PATHS[target][0] else PROVIDER_SESSION)
+            assert raw not in request.content.decode() and str(session_uuid(raw)) not in request.content.decode()
+        elif request.url.path == "/api/v1/personality/style":  # the provider's style request names no session
+            assert set(json.loads(request.content)) == {"user_id"}
+        else:
+            assert json.loads(request.content)["session_id"] == str(session_uuid(raw))
 
 
 @pytest.mark.asyncio
@@ -249,12 +275,12 @@ async def test_mvp_162_a_memory_service_that_hangs_costs_at_most_the_limit(wire,
 
 
 @pytest.mark.asyncio
-async def test_mvp_162_the_limit_covers_the_retries(wire):
+async def test_mvp_162_a_refused_retrieval_is_not_repeated(wire):
     seen, _ = wire
     started = time.perf_counter()
     assert _fell_back(await asyncio.wait_for(_memory(timeout_seconds=1.5)(_state()), 20))
     assert time.perf_counter() - started < 3.0
-    assert len(seen) == 2, "the first retry comes after a second; the next one would come too late"
+    assert len(seen) == 1, "the memory service does not read an idempotency key (IF-11)"
 
 
 def test_mvp_162_the_limit_is_a_small_part_of_the_turn():
@@ -264,13 +290,14 @@ def test_mvp_162_the_limit_is_a_small_part_of_the_turn():
 
 
 @pytest.mark.asyncio
-async def test_mvp_162_without_fallback_the_limit_is_an_error(wire, monkeypatch):
+async def test_mvp_162_the_limit_is_an_error_of_the_retrieval(wire, monkeypatch):
     async def hang(_req):
         await asyncio.sleep(30)
         return httpx.Response(200, json={})
     _served(monkeypatch, hang)
+    node = memory_node.MemoryRetrievalNode(memory_node.MemoryNodeSettings(timeout_seconds=1.0))
     with pytest.raises(TimeoutError, match="Memory service"):
-        await asyncio.wait_for(_memory(timeout_seconds=1.0, fallback_on_error=False)(_state()), 10)
+        await asyncio.wait_for(node._retrieve_context(USER, SESSION, LONG), 10)
 
 
 # The memory node runs before the LLM is asked about a crisis: whatever is wrong with it, the graph must go on.
@@ -280,8 +307,8 @@ def fresh_memory_node(monkeypatch):
     monkeypatch.setattr(memory_node, "_shared_memory_node", None)
 
 
-def _no_client():
-    raise RuntimeError("no memory client: hunter2")
+def _no_settings():
+    raise RuntimeError("no memory node: hunter2")
 
 
 _BROKEN_MEMORY = [
@@ -289,8 +316,8 @@ _BROKEN_MEMORY = [
     pytest.param({"TIMEOUT_SECONDS": "soon"}, id="limit_is_no_number"),
     pytest.param({"TOKEN_BUDGET": "0"}, id="budget_below_the_range"),
     pytest.param({"ENABLE_RETRIEVAL": "perhaps"}, id="switch_is_no_boolean"),
-    pytest.param({"FALLBACK_ON_ERROR": "false"}, id="refused_and_no_fallback"),
-    pytest.param({}, id="no_client"),
+    pytest.param({"FALLBACK_ON_ERROR": "false"}, id="refused_with_the_old_switch_off"),
+    pytest.param({}, id="no_node"),
 ]
 
 
@@ -298,7 +325,7 @@ def _break_memory(monkeypatch, env):
     for name, value in env.items():
         monkeypatch.setenv(f"ORCHESTRATOR_MEMORY_NODE_{name}", value)
     if not env:
-        monkeypatch.setattr(memory_node, "MemoryServiceClient", _no_client)
+        monkeypatch.setattr(memory_node, "MemoryNodeSettings", _no_settings)
 
 
 @pytest.mark.asyncio
@@ -351,7 +378,8 @@ async def test_mvp_162_a_broken_memory_node_gives_the_empty_context(fresh_memory
     with capture_logs() as logs:
         update = await memory_node.memory_retrieval_node(_state())
     assert _fell_back(update) and update["assembled_context"] == "" and update["memory_context"]["fallback_mode"] is True
-    [failure] = [entry for entry in logs if entry["event"] == "memory_node_failed"]
+    event = "memory_retrieval_error" if "FALLBACK_ON_ERROR" in env else "memory_node_failed"
+    [failure] = [entry for entry in logs if entry["event"] == event]
     assert failure["log_level"] == "error"
     if env and "FALLBACK_ON_ERROR" not in env:
         [name] = env

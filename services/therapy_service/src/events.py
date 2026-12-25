@@ -4,6 +4,7 @@ Event definitions for therapy service domain events and event handling.
 """
 from __future__ import annotations
 import asyncio
+from collections import deque
 from collections.abc import Awaitable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -348,6 +349,9 @@ def log_lost_crisis_event(error_type: str, *, user_id: UUID, session_id: UUID | 
 
 EventHandler = Callable[[DomainEvent], Coroutine[Any, Any, None]]
 
+# The history of the bus is for debugging: it must not grow with every session.
+MAX_PUBLISHED_EVENTS = 1000
+
 
 class EventBus:
     """In-memory event bus for domain events."""
@@ -355,7 +359,7 @@ class EventBus:
     def __init__(self) -> None:
         self._handlers: dict[EventType, list[EventHandler]] = {}
         self._global_handlers: list[EventHandler] = []
-        self._published_events: list[DomainEvent] = []
+        self._published_events: deque[DomainEvent] = deque(maxlen=MAX_PUBLISHED_EVENTS)
 
     def subscribe(self, event_type: EventType, handler: EventHandler) -> None:
         """Subscribe handler to specific event type."""
@@ -382,7 +386,8 @@ class EventBus:
             try:
                 await handler(event)
             except Exception as e:
-                logger.error("event_handler_error", event_type=event.event_type.value, error=str(e))
+                logger.error("event_handler_error", event_type=event.event_type.value,
+                             error_type=type(e).__name__)
 
     async def publish_batch(self, events: list[DomainEvent]) -> None:
         """Publish multiple events."""
@@ -390,8 +395,15 @@ class EventBus:
             await self.publish(event)
 
     def get_published_events(self) -> list[DomainEvent]:
-        """Get all published events (for testing/debugging)."""
-        return self._published_events.copy()
+        """Get the newest published events (for testing/debugging)."""
+        return list(self._published_events)
+
+    def purge_user(self, user_id: UUID) -> int:
+        """Forget the events of an erased user. Returns their number."""
+        kept = [event for event in self._published_events if event.user_id != user_id]
+        purged = len(self._published_events) - len(kept)
+        self._published_events = deque(kept, maxlen=MAX_PUBLISHED_EVENTS)
+        return purged
 
     def clear_published_events(self) -> None:
         """Clear published events history."""

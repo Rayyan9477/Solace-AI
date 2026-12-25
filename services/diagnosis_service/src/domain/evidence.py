@@ -161,7 +161,7 @@ class EvidenceEvaluator:
         result.total_evidence_score = self._calculate_evidence_score(result, criteria)
         result.evidence_quality = self._assess_evidence_quality(result)
         result.confidence_adjustment = self._calculate_confidence_adjustment(result)
-        logger.debug("evidence_evaluated", hypothesis=hypothesis.name,
+        logger.debug("evidence_evaluated", hypothesis_id=str(hypothesis.hypothesis_id),
                     supporting=len(supporting), contradicting=len(contradicting),
                     score=result.total_evidence_score)
         return result

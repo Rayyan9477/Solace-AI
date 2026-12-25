@@ -291,8 +291,10 @@ async def test_mvp_073_through_the_graph_the_second_turn_has_the_first(monkeypat
     builder = OrchestratorGraphBuilder(GraphBuilderSettings(enable_checkpointing=True))
     builder.compile()
 
+    user = str(uuid4())  # one user: the same thread id of another one is another thread
+
     async def turn(text):
-        return await builder.run_turn(user_id=str(uuid4()), thread_id="t-073", session_id="s1", message=text,
+        return await builder.run_turn(user_id=user, thread_id="t-073", session_id="s1", message=text,
                                       turn_id=uuid4(), channel="rest")
 
     first_text, second_text = "we went to the lake with the whole family", "the water was colder than we all expected"

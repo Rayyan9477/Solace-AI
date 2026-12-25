@@ -135,11 +135,13 @@ class TestCrisisHandlerNode:
         assert ("988" in reply) is (locale is None)
 
     def test_crisis_adds_message(self) -> None:
-        """Test crisis handler adds response message."""
+        """Test the crisis handler's reply gets its response message, from the postcheck."""
         state = create_initial_state("user-1", "session-1", "suicide")
         state["safety_flags"] = {"risk_level": "HIGH"}
-        updates = crisis_handler_node(state)
+        reply = crisis_handler_node(state)
+        updates = safety_postcheck_node({**state, **reply})
         assert len(updates["messages"]) == 1
+        assert updates["messages"][0]["content"] == reply["final_response"]
         assert updates["messages"][0]["role"] == "assistant"
 
 

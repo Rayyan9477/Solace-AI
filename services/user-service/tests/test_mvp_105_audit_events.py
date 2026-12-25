@@ -575,7 +575,7 @@ async def test_mvp_105_a_deletion_the_user_did_not_ask_for_is_not_put_down_to_th
 
 async def test_mvp_105_a_local_erasure_and_every_store_name_reach_the_row_whole(audits) -> None:
     """Outside strict there may be no fan-out, so no request id. A text over 128 characters would be redacted."""
-    async def _none(user_id) -> int:
+    async def _none(user_id, *, conn=None) -> int:
         return 0
 
     svc = _svc(event_plane=None, erase_events=_none, oauth_account_repository=SimpleNamespace(delete_for_user=_none))

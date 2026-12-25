@@ -12,7 +12,8 @@ from __future__ import annotations
 import asyncio
 import math
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 from typing import Any, Literal, Protocol
@@ -24,12 +25,16 @@ from pydantic import BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
 
+from solace_security import audit_runtime
+from solace_security.audit import AuditEventType, AuditOutcome
+from solace_security.phi_codec import get_phi_codec
 from solace_security.production_guards import is_strict_environment
 
 from .domain.entities import User, normalize_locale
 from .domain.service import UserService
 from .domain.value_objects import UserRole
 from .infrastructure.jwt_service import JWTService, TokenBlacklist, TokenExpiredError, TokenPair, identity_backend
+from .infrastructure.repository import UserRepository
 
 logger = structlog.get_logger(__name__)
 
@@ -101,6 +106,193 @@ class SessionConfig(BaseSettings):
                 "secure value in staging and production. The default key is not allowed."
             )
         return self
+
+
+# --- Audit Trail ---
+
+
+async def audit_auth_event(
+    event_type: AuditEventType,
+    *,
+    outcome: AuditOutcome,
+    action: str,
+    user_id: UUID | None,
+    reason_code: str | None = None,
+    session_id: UUID | None = None,
+    amr: Sequence[str] | None = None,
+    mfa: bool | None = None,
+    email_for_hash: str | None = None,
+    extra: Mapping[str, str | int | bool] | None = None,
+) -> None:
+    """Write one authentication event to the audit trail (MVP-347). Never raises.
+
+    Call it once the answer is decided and what the row says is done, and before the answer goes out.
+
+    Args:
+        event_type: What happened
+        outcome: ``FAILURE`` for a wrong credential, ``DENIED`` for a refusal that has another reason, ``ERROR`` when a
+            store failed and the thing may have happened half way
+        action: Method and route template, such as ``POST /api/v1/auth/login``
+        user_id: The account, or None when it is not known
+        reason_code: Why, as a code
+        session_id: The session, when there is one
+        amr: The sign-in methods of the session
+        mfa: Whether a second factor was used
+        email_for_hash: The address typed for an account that does not exist. Only its keyed hash is stored.
+        extra: More details; the audit trail keeps only its own allowed keys
+    """
+    resource_id = None if session_id is None else str(session_id)
+    if resource_id is None and email_for_hash is not None:
+        resource_id = _hashed_address(email_for_hash)
+    details: dict[str, str | int | bool] = dict(extra or {})
+    if reason_code is not None:
+        details["reason_code"] = reason_code
+    if session_id is not None:
+        details["sid"] = str(session_id)
+    if amr is not None:
+        details["amr"] = ",".join(amr)
+    if mfa is not None:
+        details["mfa"] = mfa
+    try:
+        await audit_runtime.audit(
+            event_type,
+            actor_id="anonymous" if user_id is None else str(user_id),
+            actor_type="user",
+            action=action,
+            outcome=outcome,
+            resource_type="account" if session_id is None else "session",
+            resource_id=resource_id,
+            subject_user_id=None if user_id is None else str(user_id),
+            details=details,
+        )
+    except Exception as e:
+        logger.error("auth_audit_failed", event_type=event_type.value, error_type=type(e).__name__)
+
+
+def _hashed_address(email: str) -> str | None:
+    """The address as a keyed hash that links the attempts on it, or None if the codec fails.
+
+    The purpose is its own, so that the hash does not match ``users.email_hash``.
+    """
+    try:
+        return "emailhash:" + get_phi_codec().search_hash(email.strip().lower(), purpose="auth_login_email")
+    except Exception as e:
+        logger.error("audit_email_hash_failed", error_type=type(e).__name__)
+        return None
+
+
+# The reasons of a refused login that mean a wrong credential. Every other one is a refusal.
+_WRONG_CREDENTIAL = frozenset({"bad_password", "unknown_account", "reauth_failed"})
+# The credential was right, and a store failed before the user had a session.
+_SESSION_UNAVAILABLE = "session_unavailable"
+
+
+async def audit_login_refused(
+    reason_code: str,
+    *,
+    action: str,
+    user_id: UUID | None,
+    session_id: UUID | None = None,
+    email_for_hash: str | None = None,
+) -> None:
+    """Write the one row of a login, or of another proof of who is asking, that was refused. Never raises."""
+    outcome = AuditOutcome.FAILURE if reason_code in _WRONG_CREDENTIAL else AuditOutcome.DENIED
+    if reason_code == _SESSION_UNAVAILABLE:
+        outcome = AuditOutcome.ERROR
+    await audit_auth_event(
+        AuditEventType.AUTH_LOGIN_FAILED, outcome=outcome, action=action, user_id=user_id, reason_code=reason_code,
+        session_id=session_id, email_for_hash=email_for_hash,
+    )
+
+
+# Only the wrong password that locks an account asks the counter, so its answer must not wait for one that hangs.
+LOCKOUT_CLAIM_TIMEOUT_SECONDS = 0.1
+
+
+async def audit_wrong_password(
+    user_repository: UserRepository, guard: StepUpGuard | None, user_id: UUID, *, action: str,
+) -> None:
+    """Write the one row of a wrong password that was counted: ``AUTH_LOCKOUT`` if it locked the account. Never raises.
+
+    The caller has seen the account unlocked before it checked the password. ``guard`` picks one of the parallel wrong
+    passwords that all see the same lock; without its answer each is recorded as the lockout, because one too many is
+    better than none.
+
+    A lockout has no row besides that of its wrong password. All rows wait for each other, so a second one would slow
+    this answer or the next, and an unknown address has none: a slow answer would tell that the account exists.
+    """
+    if await _is_new_lock(user_repository, guard, user_id):
+        await audit_auth_event(
+            AuditEventType.AUTH_LOCKOUT, outcome=AuditOutcome.FAILURE, action=action, user_id=user_id,
+            reason_code="bad_password")
+    else:
+        await audit_login_refused("bad_password", action=action, user_id=user_id)
+
+
+async def _is_new_lock(user_repository: UserRepository, guard: StepUpGuard | None, user_id: UUID) -> bool:
+    """Whether the account is locked and no other wrong password has recorded this lock."""
+    try:
+        user = await user_repository.get_by_id(user_id)
+    except Exception as e:
+        logger.error("lockout_recheck_failed", user_id=str(user_id), error_type=type(e).__name__)
+        return False
+    if user is None or user.locked_until is None or not user.is_locked():
+        return False
+    if guard is None:
+        return True
+    try:
+        async with asyncio.timeout(LOCKOUT_CLAIM_TIMEOUT_SECONDS):
+            return await guard.is_first_report(user_id, user.locked_until)
+    except Exception as e:
+        logger.warning("lockout_claim_failed", user_id=str(user_id), error_type=type(e).__name__)
+        return True
+
+
+@dataclass
+class SignInProgress:
+    """How far a sign-in came: the session, once there is one."""
+
+    session_id: UUID | None = None
+
+
+@asynccontextmanager
+async def audited_sign_in(user_id: UUID, *, action: str) -> AsyncIterator[SignInProgress]:
+    """Around everything between the right credential and the tokens: an outage in there leaves a row (MVP-347).
+
+    Its answer differs from that of a wrong password, so whoever guesses learns that this one was right. A refusal (an
+    error with a status below 500) writes its own row, with its own reason.
+    """
+    progress = SignInProgress()
+    try:
+        yield progress
+    except Exception as e:
+        if getattr(e, "status_code", 500) >= 500:
+            await audit_login_refused(
+                _SESSION_UNAVAILABLE, action=action, user_id=user_id, session_id=progress.session_id)
+        raise
+
+
+async def open_session(
+    session_manager: SessionManager | RedisSessionManager, user: User, *, action: str, ip_address: str | None,
+    user_agent: str | None,
+) -> UserSession:
+    """Start the session of a sign-in, and write a row for each older one that the session limit ended for it.
+
+    Raises:
+        IdentityBackendUnavailable: If the session store fails; older sessions may have ended all the same
+    """
+    displaced: list[UUID] = []
+    outcome = AuditOutcome.ERROR
+    try:
+        with identity_backend("session_create"):
+            session = await session_manager.create_session(
+                user=user, ip_address=ip_address, user_agent=user_agent, displaced=displaced)
+        outcome = AuditOutcome.SUCCESS
+        return session
+    finally:
+        for session_id in displaced:
+            await audit_auth_event(AuditEventType.AUTH_TOKEN_REVOKED, outcome=outcome, action=action,
+                                   user_id=user.user_id, reason_code="session_limit", session_id=session_id)
 
 
 # --- Session Models ---
@@ -271,6 +463,7 @@ class SessionManager(_AccessTokenRevocation):
         ip_address: str | None = None,
         user_agent: str | None = None,
         device_info: dict[str, str] | None = None,
+        displaced: list[UUID] | None = None,
     ) -> UserSession:
         """
         Create a new session for user.
@@ -283,6 +476,7 @@ class SessionManager(_AccessTokenRevocation):
             ip_address: Client IP address
             user_agent: Client user agent
             device_info: Additional device information
+            displaced: Receives the ids of the live sessions that were removed for the limit
 
         Returns:
             Created session
@@ -299,6 +493,8 @@ class SessionManager(_AccessTokenRevocation):
                 # Revoke oldest session
                 oldest_session_id = user_session_ids[0]
                 await self._revoke_session_internal(oldest_session_id)
+                if displaced is not None:
+                    displaced.append(oldest_session_id)
                 user_session_ids = self._user_sessions.get(user.user_id, [])
 
             # Create new session
@@ -569,7 +765,9 @@ class RedisSessionManager(_AccessTokenRevocation):
         ip_address: str | None = None,
         user_agent: str | None = None,
         device_info: dict[str, str] | None = None,
+        displaced: list[UUID] | None = None,
     ) -> UserSession:
+        """See ``SessionManager``. If this fails, ``displaced`` holds the sessions that may have ended."""
         session = UserSession(
             user_id=user.user_id,
             ip_address=ip_address,
@@ -582,7 +780,8 @@ class RedisSessionManager(_AccessTokenRevocation):
             pipe.zadd(user_key, {str(session.session_id): session.created_at.timestamp()})
             pipe.expire(user_key, self._index_ttl)
             await pipe.execute()
-        await self._enforce_session_limit(user.user_id, now=session.created_at.timestamp())
+        await self._enforce_session_limit(
+            user.user_id, now=session.created_at.timestamp(), displaced=[] if displaced is None else displaced)
         self._stats["sessions_created"] += 1
         logger.info("session_created", session_id=str(session.session_id), user_id=str(user.user_id))
         return session
@@ -592,8 +791,8 @@ class RedisSessionManager(_AccessTokenRevocation):
         members = await self._redis.zrange(key, 0, -1, withscores=True)
         return [(UUID(sid.decode() if isinstance(sid, bytes) else sid), score) for sid, score in members]
 
-    async def _enforce_session_limit(self, user_id: UUID, *, now: float) -> None:
-        """End every live session but the newest ``max_sessions_per_user``."""
+    async def _enforce_session_limit(self, user_id: UUID, *, now: float, displaced: list[UUID]) -> None:
+        """End every live session but the newest ``max_sessions_per_user``, and put their ids into ``displaced``."""
         listed = [sid for sid, _ in await self._listed_sessions(self._user_key(user_id))]
         records = await self._redis.mget([self._session_key(sid) for sid in listed])
         live = [sid for sid, record in zip(listed, records, strict=True) if record]
@@ -601,18 +800,24 @@ class RedisSessionManager(_AccessTokenRevocation):
         over = [sid for sid in listed if sid not in kept]
         if not over:
             return
+        displaced += [sid for sid in live if sid not in kept]  # first: a reply that is lost leaves them ended
         async with self._redis.pipeline(transaction=True) as pipe:
             self._queue_end(pipe, user_id, over, now=now)
-            await pipe.execute()
+            results = await pipe.execute()
+        # Without those that timed out, or that a parallel login ended.
+        displaced[:] = [sid for sid, deleted in zip(over, results[:len(over)], strict=True) if deleted]
+        for sid in displaced:
+            logger.info("session_revoked", session_id=str(sid), user_id=str(user_id), reason="session_limit")
 
     def _queue_end(self, pipe: Any, user_id: UUID, session_ids: list[UUID], *, now: float) -> None:
-        """Queue the end of sessions; the first result is the number of records that were still there.
+        """Queue the end of sessions; the first results say, for each of them, whether its record was still there.
 
         The ids are moved, not dropped, so that ending every session still finds them. One that timed out earlier is
         listed from ``now`` too: a little longer than its last access token needs, never shorter.
         """
         ended_key = self._ended_key(user_id)
-        pipe.delete(*(self._session_key(sid) for sid in session_ids))
+        for sid in session_ids:
+            pipe.delete(self._session_key(sid))
         pipe.zrem(self._user_key(user_id), *(str(sid) for sid in session_ids))
         pipe.zadd(ended_key, {str(sid): now for sid in session_ids})
         pipe.zremrangebyscore(ended_key, "-inf", now - self._token_life)
@@ -985,7 +1190,8 @@ class StepUpGuard:
     """Ends a session in which the user's password was guessed wrong too often (MVP-229).
 
     It counts per session, not per account: whoever holds a stolen access token loses that session, and cannot lock the
-    owner out. Both methods raise ``IdentityBackendUnavailable`` when a store fails.
+    owner out. Every method raises ``IdentityBackendUnavailable`` when a store fails: with the operation
+    ``session_revocation`` if the session may have ended half way.
     """
 
     def __init__(
@@ -1013,6 +1219,14 @@ class StepUpGuard:
         """Forget the failures of a session, after the right password."""
         with identity_backend("step_up_counter"):
             await self._counter.clear(self._key(session_id))
+
+    async def is_first_report(self, user_id: UUID, locked_until: datetime) -> bool:
+        """True for the first call about this lock of the account, in all instances; for the audit trail."""
+        seconds_left = (locked_until - datetime.now(locked_until.tzinfo)).total_seconds()
+        with identity_backend("step_up_counter"):
+            count = await self._counter.incr(
+                f"lockout_seen:{user_id}:{locked_until.timestamp()}", max(1, math.ceil(seconds_left)) + 60)
+        return count == 1
 
 
 # --- Authentication Service ---

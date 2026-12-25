@@ -52,9 +52,19 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
+from solace_security.audit import AuditEventType, AuditOutcome
+
 from .api import TokenResponse
 from .api_deps import identity_backend_or_503, in_strict_environment, request_ip
-from .auth import issue_token_pair
+from .auth import (
+    SignInProgress,
+    audit_auth_event,
+    audit_login_refused,
+    audit_wrong_password,
+    audited_sign_in,
+    issue_token_pair,
+    open_session,
+)
 from .domain.entities import normalize_email
 from .domain.value_objects import AccountStatus
 from .infrastructure.jwt_service import identity_backend
@@ -71,7 +81,7 @@ from .infrastructure.oauth_google import (
     exchange_code_for_tokens,
     verify_id_token_async,
 )
-from .infrastructure.repository import EntityNotFoundError
+from .infrastructure.repository import EntityNotFoundError, ExternalIdentity
 
 logger = structlog.get_logger(__name__)
 
@@ -88,6 +98,12 @@ OAUTH_LINK_CODE_TTL_SECONDS = 300
 # The cookie that binds a pending authorization to the browser that started it (MVP-223).
 OAUTH_STATE_COOKIE = "solace_oauth_state"
 _COOKIE_PATH = "/api/v1/auth/oauth/google"
+
+# The ``action`` of the audit rows (MVP-347).
+_START = "GET /api/v1/auth/oauth/google/start"
+_CALLBACK = "GET /api/v1/auth/oauth/google/callback"
+_EXCHANGE = "POST /api/v1/auth/oauth/google/exchange"
+_LINK = "POST /api/v1/auth/oauth/google/link"
 
 # The query parameters in which the callback answers. A caller's own of these names are dropped.
 _ANSWER_PARAMETERS = frozenset({"code", "error", "link_code"})
@@ -428,6 +444,7 @@ async def google_oauth_start(request: Request, redirect_uri: str = "") -> Redire
     svc = request.app.state.service
     if not redirect_allowed(redirect_uri, getattr(svc, "oauth_allowed_origins", None) or frozenset()):
         logger.warning("google_oauth_redirect_refused")
+        await audit_login_refused("oauth_redirect_refused", action=_START, user_id=None)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={"code": "REDIRECT_URI_NOT_ALLOWED", "message": "This redirect_uri is not allowed"},
@@ -484,6 +501,7 @@ async def google_oauth_callback(
     ):
         # The cookie stays: it can belong to a sign-in that this browser really started.
         logger.warning("google_oauth_state_mismatch", known_state=pending is not None, has_cookie=bool(binding))
+        await audit_login_refused("oauth_state_mismatch", action=_CALLBACK, user_id=None)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={"code": "OAUTH_STATE_MISMATCH", "message": "This sign-in was not started here or has expired. Start again."},
@@ -494,15 +512,19 @@ async def google_oauth_callback(
         logger.info("google_oauth_not_granted")
         answer = {"error": "oauth_failed"}
     else:
+        user_id = None
         try:
-            answer = await _finish_callback(svc, settings, verifier, code_store, code=code, pending=pending)
+            answer, user_id = await _finish_callback(svc, settings, verifier, code_store, code=code, pending=pending)
         except HTTPException as exc:
             blocked = exc.status_code == status.HTTP_403_FORBIDDEN
+            user_id = getattr(exc, "user_id", None)
             logger.warning("google_oauth_callback_refused", status=exc.status_code)
             answer = {"error": "account_unavailable" if blocked else "oauth_failed"}
         except Exception as exc:  # the browser is in the middle of a sign-in: a JSON 500 would strand it
             logger.error("google_oauth_callback_failed", error_type=type(exc).__name__)
             answer = {"error": "oauth_failed"}
+        if "error" in answer:  # no /exchange will follow, so the row of this sign-in is written here
+            await audit_login_refused(answer["error"], action=_CALLBACK, user_id=user_id)
 
     response = _redirect(_answer_url(pending.redirect_uri, **answer))
     response.delete_cookie(
@@ -514,8 +536,11 @@ async def google_oauth_callback(
 async def _finish_callback(
     svc: Any, settings: GoogleOAuthSettings, verifier: Callable[..., Any], code_store: Any, *, code: str,
     pending: PendingAuthorization,
-) -> dict[str, str]:
-    """Google's ``code`` turned into one of ours: the answer for the app's URL. No session exists yet."""
+) -> tuple[dict[str, str], UUID | None]:
+    """Google's ``code`` turned into one of ours: the answer for the app's URL, and the account when it is known.
+
+    No session exists yet.
+    """
     # 1. Exchange the authorization code for tokens (injectable HTTP client).
     client_factory = getattr(svc, "oauth_http_client_factory", None) or default_httpx_client_factory
     http_client = client_factory()
@@ -526,7 +551,7 @@ async def _finish_callback(
         id_token = tokens.get("id_token")
     except Exception as exc:
         logger.warning("google_oauth_token_exchange_failed", error_type=type(exc).__name__)
-        return {"error": "oauth_failed"}
+        return {"error": "oauth_failed"}, None
     finally:
         aclose = getattr(http_client, "aclose", None)
         if aclose is not None:
@@ -536,7 +561,7 @@ async def _finish_callback(
                 pass
     if not id_token:
         logger.warning("google_oauth_id_token_missing")
-        return {"error": "oauth_failed"}
+        return {"error": "oauth_failed"}, None
 
     # 2. VERIFY the id_token via the existing verifier (injectable for tests). The nonce binds it to this sign-in.
     try:
@@ -544,16 +569,16 @@ async def _finish_callback(
         identity: GoogleIdentity = await verified if inspect.isawaitable(verified) else verified
     except EmailNotVerified:
         logger.warning("google_oauth_email_not_verified")
-        return {"error": "email_not_verified"}
+        return {"error": "email_not_verified"}, None
     except Exception as exc:
         logger.warning("google_oauth_id_token_invalid", error_type=type(exc).__name__)
-        return {"error": "oauth_failed"}
+        return {"error": "oauth_failed"}, None
 
     # 3. Find the account of the Google subject, or create one.
     resolution = await resolve_google_user(svc, identity)
     if resolution.kind == "unverified":
         logger.warning("google_oauth_email_not_verified")
-        return {"error": "email_not_verified"}
+        return {"error": "email_not_verified"}, None
     if resolution.kind == "link_required":
         # Nothing is said about the state of an account that this person has not proven to be theirs.
         link_code = secrets.token_urlsafe(32)
@@ -563,15 +588,15 @@ async def _finish_callback(
             ttl_seconds=OAUTH_LINK_CODE_TTL_SECONDS,
         )
         logger.info("google_oauth_link_required", user_id=str(resolution.user_id))
-        return {"error": "account_link_required", "link_code": link_code}
+        return {"error": "account_link_required", "link_code": link_code}, resolution.user_id
     user = resolution.user
     if user is None:  # linked, but the account has ended: never a second account for the same subject
         logger.warning("google_oauth_login_blocked", user_id=str(resolution.user_id), reason="Account not found")
-        return {"error": "account_unavailable"}
+        return {"error": "account_unavailable"}, resolution.user_id
 
     # 4. An account that may not sign in gets no code. /exchange asks again.
     if not _sign_in_allowed(user, user.user_id):
-        return {"error": "account_unavailable"}
+        return {"error": "account_unavailable"}, user.user_id
 
     # 5. Hand the browser a one-time code. The flow keeps it apart from other codes in the same store.
     one_time_code = secrets.token_urlsafe(32)
@@ -580,7 +605,7 @@ async def _finish_callback(
         ttl_seconds=OAUTH_CODE_TTL_SECONDS,
     )
     logger.info("google_oauth_callback_succeeded", user_id=str(user.user_id))
-    return {"code": one_time_code}
+    return {"code": one_time_code}, user.user_id
 
 
 @oauth_router.post(
@@ -598,21 +623,24 @@ async def google_oauth_exchange(request_data: OAuthExchangeRequest, request: Req
     svc = request.app.state.service
     code_store = _store(svc, "oauth_code_store")
 
-    payload = await _take_code(code_store, request_data.code, flow=_LOGIN_FLOW, operation="google_exchange")
+    payload = await _take_code(code_store, request_data.code, flow=_LOGIN_FLOW, operation="google_exchange", action=_EXCHANGE)
     user_id = UUID(payload["user_id"])
 
-    # Enforce the SAME account-status gate as password login: a SUSPENDED /
-    # INACTIVE / locked account MUST NOT obtain tokens via the Google flow (authz
-    # bypass caught in Wave-5 adversarial verify). A Google-verified email already
-    # satisfies email-verification, so a residual "Email verification required" does
-    # not block here; suspension and lockout DO.
-    with identity_backend_or_503("google_exchange", user_id=user_id), identity_backend("account_read"):
-        user = await svc.user_repository.get_by_id(user_id)
-    if not _sign_in_allowed(user, user_id):
-        raise _account_unavailable()
-    return await _sign_in(
-        svc, request, user, amr=tuple(payload["amr"]), operation="google_exchange", refused=_account_unavailable,
-    )
+    async with audited_sign_in(user_id, action=_EXCHANGE) as progress:
+        # Enforce the SAME account-status gate as password login: a SUSPENDED /
+        # INACTIVE / locked account MUST NOT obtain tokens via the Google flow (authz
+        # bypass caught in Wave-5 adversarial verify). A Google-verified email already
+        # satisfies email-verification, so a residual "Email verification required" does
+        # not block here; suspension and lockout DO.
+        with identity_backend_or_503("google_exchange", user_id=user_id), identity_backend("account_read"):
+            user = await svc.user_repository.get_by_id(user_id)
+        if not _sign_in_allowed(user, user_id):
+            await audit_login_refused("account_unavailable", action=_EXCHANGE, user_id=user_id)
+            raise _account_unavailable()
+        return await _sign_in(
+            svc, request, user, amr=tuple(payload["amr"]), operation="google_exchange", refused=_account_unavailable,
+            action=_EXCHANGE, progress=progress,
+        )
 
 
 @oauth_router.post(
@@ -636,55 +664,75 @@ async def google_oauth_link(request_data: OAuthLinkRequest, request: Request) ->
     code_store = _store(svc, "oauth_code_store")
     accounts = _store(svc, "oauth_account_repository")
 
-    payload = await _take_code(code_store, request_data.link_code, flow=_LINK_FLOW, operation="google_link")
+    payload = await _take_code(code_store, request_data.link_code, flow=_LINK_FLOW, operation="google_link", action=_LINK)
     user_id = UUID(payload["user_id"])
     with identity_backend_or_503("google_link", user_id=user_id), identity_backend("account_read"):
         user = await svc.user_repository.get_by_id(user_id)
     if not _sign_in_allowed(user, user_id):
         await _constant_time_dummy_verify(svc.password_service, request_data.password)
+        await audit_login_refused("account_unavailable", action=_LINK, user_id=user_id)
         raise _invalid_credentials()
 
     result = await svc.password_service.verify_password_async(request_data.password, user.password_hash)
     if not result.is_valid:
         await svc.user_service.record_login_attempt(user_id, success=False)
-        raise _invalid_credentials()
-    # The password may have changed while the verify waited for its thread.
-    password_hash = await _hash_of_password_now(
-        svc.user_repository, svc.password_service, user_id, request_data.password, user.password_hash,
-    )
-    if password_hash is None or not await svc.user_service.record_login_attempt(user_id, success=True):
+        await audit_wrong_password(
+            svc.user_repository, getattr(svc, "step_up_guard", None), user_id, action=_LINK)
         raise _invalid_credentials()
 
-    refused = None
-    with identity_backend_or_503("google_link", user_id=user_id), identity_backend("account_link"):
+    async with audited_sign_in(user_id, action=_LINK) as progress:
+        # The password may have changed while the verify waited for its thread.
+        password_hash = await _hash_of_password_now(
+            svc.user_repository, svc.password_service, user_id, request_data.password, user.password_hash,
+        )
+        if password_hash is None:
+            await audit_login_refused("bad_password", action=_LINK, user_id=user_id)
+            raise _invalid_credentials()
+        if not await svc.user_service.record_login_attempt(user_id, success=True):
+            await audit_login_refused("account_unavailable", action=_LINK, user_id=user_id)
+            raise _invalid_credentials()
+
+        refused, reason, linked = None, "", False
         try:
-            await accounts.link(user_id, _GOOGLE, payload["subject"], password_hash=password_hash)
-            if _is_unverified(user):
-                # If this fails, the next Google sign-in repairs it: the subject is linked now.
-                await svc.user_repository.mark_email_verified(user_id)
-        except OAuthSubjectAlreadyLinked:
-            refused = HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail={"code": "OAUTH_SUBJECT_LINKED", "message": "This Google account is linked to another account"},
+            with identity_backend_or_503("google_link", user_id=user_id), identity_backend("account_link"):
+                try:
+                    await accounts.link(user_id, _GOOGLE, payload["subject"], password_hash=password_hash)
+                    linked = True
+                    if _is_unverified(user):
+                        # If this fails, the next Google sign-in repairs it: the subject is linked now.
+                        await svc.user_repository.mark_email_verified(user_id)
+                except OAuthSubjectAlreadyLinked:
+                    reason = "oauth_subject_linked"
+                    refused = HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={"code": "OAUTH_SUBJECT_LINKED",
+                                "message": "This Google account is linked to another account"},
+                    )
+                except EntityNotFoundError:  # deleted, or its password changed, since the check above
+                    refused, reason = _invalid_credentials(), "account_unavailable"
+            if refused is not None:
+                logger.warning("google_oauth_link_refused", user_id=str(user_id), status=refused.status_code)
+                await audit_login_refused(reason, action=_LINK, user_id=user_id)
+                raise refused
+            logger.info("google_oauth_account_linked", user_id=str(user_id))
+            return await _sign_in(
+                svc, request, user, amr=(_GOOGLE,), operation="google_link", refused=_invalid_credentials,
+                action=_LINK, progress=progress, password_hash=password_hash, reason_code="account_linked",
             )
-        except EntityNotFoundError:  # deleted, or its password changed, since the check above
-            refused = _invalid_credentials()
-    if refused is not None:
-        logger.warning("google_oauth_link_refused", user_id=str(user_id), status=refused.status_code)
-        raise refused
-    logger.info("google_oauth_account_linked", user_id=str(user_id))
-    return await _sign_in(
-        svc, request, user, amr=(_GOOGLE,), operation="google_link", refused=_invalid_credentials,
-        password_hash=password_hash,
-    )
+        except Exception:
+            if linked:  # for good, although no session began
+                await audit_auth_event(AuditEventType.AUTH_OAUTH_LOGIN, outcome=AuditOutcome.PARTIAL, action=_LINK,
+                                       user_id=user_id, reason_code="account_linked")
+            raise
 
 
-async def _take_code(code_store: Any, code: str, *, flow: str, operation: str) -> dict[str, Any]:
+async def _take_code(code_store: Any, code: str, *, flow: str, operation: str, action: str) -> dict[str, Any]:
     """The payload of a one-time code of this ``flow``; 400 for every other code, which is then used up too."""
     with identity_backend_or_503(operation), identity_backend("oauth_code_take"):
         payload = await code_store.take(code)
     if payload is None or payload.get("flow") != flow:
         logger.warning("google_oauth_code_refused", known_code=payload is not None)
+        await audit_login_refused("oauth_code_refused", action=action, user_id=None)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={"code": "INVALID_CODE", "message": "This code is invalid, used or expired. Sign in again."},
@@ -694,32 +742,39 @@ async def _take_code(code_store: Any, code: str, *, flow: str, operation: str) -
 
 async def _sign_in(
     svc: Any, request: Request, user: Any, *, amr: tuple[str, ...], operation: str,
-    refused: Callable[[], HTTPException], password_hash: str | None = None,
+    refused: Callable[[], HTTPException], action: str, progress: SignInProgress, password_hash: str | None = None,
+    reason_code: str | None = None,
 ) -> TokenResponse:
     """Start a Google session and issue the normal Solace tokens (mirror the password-login path).
 
     ``password_hash`` is given when a password was proven: a change of it since then refuses the sign-in as well.
     """
     user_id = user.user_id
-    with identity_backend_or_503(operation, user_id=user_id), identity_backend("session_create"):
-        session = await svc.session_manager.create_session(
-            user=user,
+    with identity_backend_or_503(operation, user_id=user_id):
+        session = await open_session(
+            svc.session_manager, user,
+            action=action,
             ip_address=request_ip(request),
             user_agent=request.headers.get("user-agent"),
         )
+    progress.session_id = session.session_id
 
     # As in password login: a deletion or a suspension that was stored before this session existed is seen here, and a
     # deletion that is stored after this read ends this session too.
+    changed = False
     try:
         with identity_backend_or_503(operation, user_id=user_id), identity_backend("account_recheck"):
             current = await svc.user_repository.get_by_id(user_id)
-        if not _sign_in_allowed(current, user_id) or password_hash not in (None, current.password_hash):
+        changed = not _sign_in_allowed(current, user_id) or password_hash not in (None, current.password_hash)
+        if changed:
             raise refused()
     except HTTPException:
         try:
             await svc.session_manager.revoke_session(session.session_id)  # no token names it yet
         except Exception as exc:
             logger.error("login_session_revoke_failed", user_id=str(user_id), error_type=type(exc).__name__)
+        if changed:
+            await audit_login_refused("account_unavailable", action=action, user_id=user_id)
         raise
 
     token_pair = await issue_token_pair(
@@ -734,6 +789,8 @@ async def _sign_in(
         pass
 
     logger.info("google_oauth_login_succeeded", user_id=str(user.user_id))
+    await audit_auth_event(AuditEventType.AUTH_OAUTH_LOGIN, outcome=AuditOutcome.SUCCESS, action=action, user_id=user_id,
+                           reason_code=reason_code, session_id=session.session_id, amr=amr, mfa=False)
     return TokenResponse(
         access_token=token_pair.access_token,
         refresh_token=token_pair.refresh_token,
@@ -759,12 +816,17 @@ def _account_unavailable() -> HTTPException:
     )
 
 
+class _AccountEnded(HTTPException):
+    """The account was deleted during the callback. It carries the id for the audit row."""
+
+    def __init__(self, user_id: UUID) -> None:
+        super().__init__(status_code=status.HTTP_403_FORBIDDEN, detail="Account is not permitted to sign in")
+        self.user_id = user_id
+
+
 def _account_deleted(user_id: UUID) -> HTTPException:
     logger.warning("google_oauth_login_blocked", user_id=str(user_id), reason="Account has been deleted")
-    return HTTPException(
-        status_code=status.HTTP_403_FORBIDDEN,
-        detail="Account is not permitted to sign in",
-    )
+    return _AccountEnded(user_id)
 
 
 def _sign_in_allowed(user: Any | None, user_id: UUID) -> bool:
@@ -807,7 +869,8 @@ async def resolve_google_user(svc: Any, identity: GoogleIdentity) -> GoogleResol
         user = await _create_google_user(svc, identity, address)
         if user is not None:
             return GoogleResolution("user", user, user.user_id)
-        # Perhaps the address was taken since the read above, even by another sign-in of the same person.
+        # Perhaps another sign-in of the same person was first, or the address was taken since the read above. Or the
+        # account was stored after all: a lost reply can follow the commit, and its link then leads to it.
         linked = await _linked_account(svc, identity, address)
         if linked is not None:
             return linked
@@ -845,7 +908,8 @@ async def _linked_account(svc: Any, identity: GoogleIdentity, address: str) -> G
 async def _create_google_user(svc: Any, identity: GoogleIdentity, address: str) -> Any | None:
     """A new verified and ACTIVE account, linked to the subject; None if it was refused, for example for a taken address.
 
-    It gets a random password that nobody knows: login is via Google.
+    Account and link are stored together: without the link nobody could use the account, and it would keep the address
+    from its owner. It gets a random password that nobody knows: login is via Google.
     """
     password_hash = await svc.password_service.hash_password_async(secrets.token_urlsafe(32))
     result = await svc.user_service.create_user(
@@ -853,40 +917,9 @@ async def _create_google_user(svc: Any, identity: GoogleIdentity, address: str) 
         password_hash=password_hash,
         display_name=identity.name or address.split("@", 1)[0],
         send_verification_email=False,  # Google has proved the address
+        external_identity=ExternalIdentity(_GOOGLE, identity.provider_user_id),
     )
-    user = result.user if result.success else await _unconfirmed_new_account(svc, address, password_hash)
-    if user is None:
-        return None
-
-    user_id = user.user_id
-    try:
-        await svc.oauth_account_repository.link(user_id, _GOOGLE, identity.provider_user_id)
-    except Exception as exc:
-        # Without the link nobody can use the account, and it would keep the address from its owner.
-        logger.error("google_oauth_new_account_not_linked", user_id=str(user_id), error_type=type(exc).__name__)
-        try:
-            await svc.user_repository.delete(user_id)
-        except Exception as cleanup:
-            logger.error("google_oauth_new_account_not_removed", user_id=str(user_id), error_type=type(cleanup).__name__)
-        raise _account_not_created() from None
-    return await _mark_email_verified(svc, user)
-
-
-async def _unconfirmed_new_account(svc: Any, address: str, password_hash: str) -> Any | None:
-    """The account that a refused ``create_user`` stored after all, or None: a lost reply can follow the commit.
-
-    Only this sign-in knows the salted hash of its random password, so an account that has it is its own and nobody
-    else's. Left behind, it would keep the address from its owner.
-    """
-    try:
-        user = await svc.user_repository.get_by_email(address)
-    except Exception as exc:
-        logger.error("google_oauth_new_account_state_unknown", error_type=type(exc).__name__)
-        raise _account_not_created() from None
-    if user is None or user.password_hash != password_hash:
-        return None
-    logger.warning("google_oauth_new_account_recovered", user_id=str(user.user_id))
-    return user
+    return await _mark_email_verified(svc, result.user) if result.success else None
 
 
 def _account_not_created() -> HTTPException:

@@ -49,7 +49,7 @@ x-e2e-app-environment: &e2e-app-env
   LLM_PHI_EGRESS_APPROVED: "false"
   LLM_ENABLE_CACHING: "false"
   # auth rate limits (D-26, test traffic only): behind Caddy every test client shares one address, so one bucket
-  RATE_LIMIT_OVERRIDES_JSON: '{"auth-login": 500, "auth-register": 500, "auth-refresh": 500, "auth-verify": 500}'
+  RATE_LIMIT_OVERRIDES_JSON: '{"auth-login": 500, "auth-register": 500, "auth-refresh": 500, "auth-verify": 500, "auth-oauth": 500}'
   # notification
   NOTIFICATION_FALLBACK_ONCALL_EMAIL: fallback-oncall@test.invalid
   NOTIFICATION_ACK_BASE_URL: http://api.e2e.invalid

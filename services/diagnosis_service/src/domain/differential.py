@@ -4,6 +4,7 @@ Generates clinical hypotheses with confidence scores and dimensional mapping.
 """
 from __future__ import annotations
 import json
+import re
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -32,6 +33,11 @@ DIFFERENTIAL_PROMPT = (
     'Respond with ONLY valid JSON: {"hypotheses": [{"name": "...", "dsm5_code": "...", '
     '"confidence": 0.0, "criteria_met": ["..."], "reasoning": "..."}]}'
 )
+
+
+def _plain(name: str) -> str:
+    """The name of a symptom without the differences in spelling that the LLM may bring in."""
+    return re.sub(r"[\s_-]+", "_", name.strip().lower())
 
 
 class DifferentialSettings(BaseSettings):
@@ -389,14 +395,15 @@ class DifferentialGenerator:
 
     async def generate(self, symptoms: list[SymptomDTO],
                        user_context: dict[str, Any]) -> DifferentialResult:
-        """Generate differential diagnosis from symptoms."""
+        """Generate differential diagnosis from symptoms. Without a symptom that meets a criterion of a disorder there
+        is no hypothesis of it, whatever its confidence, and without any symptom the LLM is not asked."""
         self._stats["generations"] += 1
         result = DifferentialResult()
         symptom_names = {s.name for s in symptoms}
         hypotheses: list[tuple[str, float, dict[str, Any]]] = []
         for disorder, criteria in self._dsm5_criteria.items():
             confidence, details = self._calculate_match_confidence(symptom_names, symptoms, criteria)
-            if confidence >= self._settings.min_confidence_threshold:
+            if details["criteria_met"] and confidence >= self._settings.min_confidence_threshold:
                 hypotheses.append((disorder, confidence, details))
         hypotheses.sort(key=lambda x: x[1], reverse=True)
         for disorder, confidence, details in hypotheses[:self._settings.max_hypotheses]:
@@ -419,7 +426,7 @@ class DifferentialGenerator:
             result.hypotheses.append(hypothesis)
 
         # Enhance with LLM differential when available
-        if self._llm_client is not None and self._llm_client.is_available:
+        if symptoms and self._llm_client is not None and self._llm_client.is_available:
             llm_hypotheses = await self._llm_generate_differential(symptoms, result)
             if llm_hypotheses:
                 existing_codes = {h.dsm5_code for h in result.hypotheses}
@@ -460,10 +467,17 @@ class DifferentialGenerator:
                 max_tokens=600,
             )
             parsed = json.loads(response.strip())
+            given = {_plain(s.name): s.name for s in symptoms}
             llm_hypotheses: list[HypothesisDTO] = []
             for item in parsed["hypotheses"]:
                 confidence = float(item.get("confidence", 0.5))
                 if confidence < self._settings.min_confidence_threshold:
+                    continue
+                criteria = item.get("criteria_met")
+                # Only a symptom that the model was given can support a hypothesis. It may name others.
+                names = [_plain(c) for c in criteria if isinstance(c, str)] if isinstance(criteria, list) else []
+                criteria_met = [given[name] for name in dict.fromkeys(names) if name in given]
+                if not criteria_met:
                     continue
                 llm_hypotheses.append(HypothesisDTO(
                     hypothesis_id=uuid4(),
@@ -475,7 +489,7 @@ class DifferentialGenerator:
                         Decimal(str(max(0, confidence - 0.15))),
                         Decimal(str(min(1, confidence + 0.15))),
                     ),
-                    criteria_met=item.get("criteria_met", []),
+                    criteria_met=criteria_met,
                     criteria_missing=[],
                     supporting_evidence=[item.get("reasoning", "")],
                     severity=SeverityLevel.MODERATE,
@@ -554,7 +568,10 @@ class DifferentialGenerator:
 
     def _identify_missing_info(self, symptoms: list[SymptomDTO],
                                 hypotheses: list[tuple[str, float, dict[str, Any]]]) -> list[str]:
-        """Identify missing information for diagnosis."""
+        """Identify missing information for diagnosis: what the symptoms of the session so far do not say. Without a
+        symptom there is nothing to ask the duration of."""
+        if not symptoms:
+            return []
         missing: list[str] = []
         has_duration = any(s.duration for s in symptoms)
         has_onset = any(s.onset for s in symptoms)

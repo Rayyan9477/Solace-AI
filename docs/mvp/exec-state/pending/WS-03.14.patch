@@ -1,0 +1,2130 @@
+diff --git a/.env.example b/.env.example
+index 364866b..3e452bb 100644
+--- a/.env.example
++++ b/.env.example
+@@ -14,18 +14,16 @@
+ ENVIRONMENT=development
+ 
+ # --- auth ---
+-# secret: yes | required in strict: as a file | format: urlsafe48 | HS256 key for service tokens and, until W4, user tokens; at least 32 characters. Replaces the JWT_SECRET_KEY interpolation name (IF-22).
++# secret: yes | required in strict: as a file | format: urlsafe48 | HS256 key for service tokens (until WS-07.10) and, in dev, user tokens; at least 32 characters. Replaces the JWT_SECRET_KEY interpolation name (IF-22).
+ AUTH_SECRET_KEY=
+-# secret: no | required in strict: no | format: text | HS256 until the W4 RS256 cut-over.
++# secret: no | required in strict: no | format: text | how user tokens are signed (D-03). Dev: HS256, or RS256 with the generated files of docker-compose.secrets.yml (with AUTH_ACCEPT_LEGACY_HS256=false to check as strict does). Strict is always RS256 and ignores this value
+ AUTH_ALGORITHM=HS256
+-# secret: no | required in strict: no | format: json | JSON {kid: public PEM} verification keyset; unused while AUTH_ALGORITHM=HS256.
+-AUTH_PUBLIC_KEYS_JSON=
+-# secret: no | required in strict: no | format: text | key id stamped into RS256 tokens; unused while AUTH_ALGORITHM=HS256.
+-AUTH_ACTIVE_KID=
+-# secret: no | required in strict: no | format: bool | false from W4.
++# secret: no | required in strict: no | format: bool | whether an RS256 verifier still accepts HS256 user tokens. Strict is always false and ignores this value
+ AUTH_ACCEPT_LEGACY_HS256=true
+-# secret: yes | required in strict: no, the file may be empty | format: pem | RS256 issuer key (user-service only), one line with \n escapes; unused while AUTH_ALGORITHM=HS256.
++# secret: yes | required in strict: as a file | format: pem | RS256 issuer key (user-service only), one line with \n escapes; unused while AUTH_ALGORITHM=HS256.
+ AUTH_PRIVATE_KEY_PEM=
++# secret: yes | required in strict: no, the file may be empty | format: json | JSON {kid: public PEM} of the user key before the last rotation, so that its tokens still verify; empty after a compromise. Strict only, and no program reads it in a container: python -m deploy.render_secrets merges it into AUTH_PUBLIC_KEYS_JSON (docs/runbooks/secrets.md).
++AUTH_RETIRED_PUBLIC_KEYS_JSON=
+ 
+ # --- phi-audit ---
+ # secret: yes | required in strict: as a file | format: hex64 | AES-256 master key, 64 hex characters (python -c "import secrets; print(secrets.token_hex(32))"); a raw 32-character value, such as the public dev default, is development/test only (WS-09.1).
+diff --git a/deploy/env/env-contract.yaml b/deploy/env/env-contract.yaml
+index 0dbdd0d..ffcbb10 100644
+--- a/deploy/env/env-contract.yaml
++++ b/deploy/env/env-contract.yaml
+@@ -3,8 +3,11 @@
+ # One row per container variable and service set. Fields (deploy/env/registry.py validates them):
+ #   name                the variable the container sees
+ #   source              the env-file / secrets-store key it is interpolated from; null = compose literal. For a
+-#                       secret also its file: the container gets NAME_FILE=/run/secrets/<source>, never the value
+-#   derive              only for a secret built from another one: the template, e.g. redis://:{REDIS_PASSWORD}@...
++#                       secret also its file: the container gets NAME_FILE=/run/secrets/<source>, never the value.
++#                       NAME.<service> is the secret NAME of that service alone, mounted there as /run/secrets/NAME;
++#                       only a file can hold it, never an env file
++#   derive              only for a secret built from others: a template, e.g. redis://:{REDIS_PASSWORD}@..., or the public
++#                       half of the signing keys: rsa-user-keyset, rsa-user-kid, rsa-service-keyset (registry.py)
+ #   services            compose services that receive it
+ #   profiles            dev (docker-compose.yml) and/or strict (+ docker-compose.prod.yml); default both;
+ #                       [] = registered, but neither compose profile may set it (test overlay or dev shell only)
+@@ -93,41 +96,76 @@ variables:
+     required_in_strict: true
+     dev_default: dev-jwt-secret-key-minimum-32-chars
+     group: auth
+-    notes: HS256 key for service tokens and, until W4, user tokens; at least 32 characters. Replaces the JWT_SECRET_KEY interpolation name (IF-22).
+-  - {name: USER_SERVICE_JWT_SECRET_KEY, source: AUTH_SECRET_KEY, services: [user-service], secret: true, format: urlsafe48, required_in_strict: true, dev_default: dev-jwt-secret-key-minimum-32-chars, group: auth, notes: equals AUTH_SECRET_KEY until W4}
++    notes: HS256 key for service tokens (until WS-07.10) and, in dev, user tokens; at least 32 characters. Replaces the JWT_SECRET_KEY interpolation name (IF-22).
++  - {name: USER_SERVICE_JWT_SECRET_KEY, source: AUTH_SECRET_KEY, services: [user-service], secret: true, format: urlsafe48, required_in_strict: true, dev_default: dev-jwt-secret-key-minimum-32-chars, group: auth, notes: equals AUTH_SECRET_KEY}
+   - name: AUTH_ALGORITHM
+     source: AUTH_ALGORITHM
+     services: *app
+     dev_default: HS256
+-    strict_default: HS256
++    strict_default: RS256
+     group: auth
+-    notes: HS256 until the W4 RS256 cut-over.
++    notes: "how user tokens are signed (D-03). Dev: HS256, or RS256 with the generated files of docker-compose.secrets.yml (with AUTH_ACCEPT_LEGACY_HS256=false to check as strict does). Strict is always RS256 and ignores this value"
++  # The public half of the signing keys. Public, but it has to fit the private keys, so the tools that write those write
++  # it too, as files; neither a settings file nor an operator supplies it.
+   - name: AUTH_PUBLIC_KEYS_JSON
+     source: AUTH_PUBLIC_KEYS_JSON
++    derive: rsa-user-keyset
+     services: *app
++    secret: true
+     format: json
++    required_in_strict: true
+     group: auth
+-    notes: "JSON {kid: public PEM} verification keyset; unused while AUTH_ALGORITHM=HS256."
++    notes: "JSON {kid: public PEM} of AUTH_PRIVATE_KEY_PEM and AUTH_RETIRED_PUBLIC_KEYS_JSON; every service verifies RS256 user tokens with it."
+   - name: AUTH_ACTIVE_KID
+     source: AUTH_ACTIVE_KID
++    derive: rsa-user-kid
++    services: *app
++    secret: true
++    required_in_strict: true
++    group: auth
++    notes: "the kid of RS256 user tokens: the first 16 hex characters of the SHA-256 of the public key of AUTH_PRIVATE_KEY_PEM (DER)."
++  - name: SERVICE_TOKEN_PUBLIC_KEYS_JSON
++    source: SERVICE_TOKEN_PUBLIC_KEYS_JSON
++    derive: rsa-service-keyset
+     services: *app
++    secret: true
++    format: json
++    required_in_strict: true
+     group: auth
+-    notes: key id stamped into RS256 tokens; unused while AUTH_ALGORITHM=HS256.
++    notes: "JSON {service: public PEM} of the nine SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>; read from WS-07.10."
+   - name: AUTH_ACCEPT_LEGACY_HS256
+     source: AUTH_ACCEPT_LEGACY_HS256
+     services: *app
+     format: bool
+     dev_default: "true"
+-    strict_default: "true"
++    strict_default: "false"
+     group: auth
+-    notes: false from W4.
++    notes: "whether an RS256 verifier still accepts HS256 user tokens. Strict is always false and ignores this value"
+   - name: AUTH_PRIVATE_KEY_PEM
+     source: AUTH_PRIVATE_KEY_PEM
+     services: [user-service]
+     secret: true
+     format: pem
++    required_in_strict: true
+     group: auth
+     notes: RS256 issuer key (user-service only), one line with \n escapes; unused while AUTH_ALGORITHM=HS256.
++  - name: AUTH_RETIRED_PUBLIC_KEYS_JSON
++    source: AUTH_RETIRED_PUBLIC_KEYS_JSON
++    services: [user-service]
++    secret: true
++    format: json
++    group: auth
++    notes: "JSON {kid: public PEM} of the user key before the last rotation, so that its tokens still verify; empty after a compromise. Strict only, and no program reads it in a container: python -m deploy.render_secrets merges it into AUTH_PUBLIC_KEYS_JSON (docs/runbooks/secrets.md)."
++  # One key per service (IF-04): a stolen one signs service tokens of that service only. Dev without generated files has none.
++  - {name: SERVICE_TOKEN_PRIVATE_KEY_PEM, source: SERVICE_TOKEN_PRIVATE_KEY_PEM.orchestrator-service, services: [orchestrator-service], secret: true, format: pem, required_in_strict: true, group: auth, notes: "signs the service tokens of orchestrator-service, kid orchestrator-service"}
++  - {name: SERVICE_TOKEN_PRIVATE_KEY_PEM, source: SERVICE_TOKEN_PRIVATE_KEY_PEM.user-service, services: [user-service], secret: true, format: pem, required_in_strict: true, group: auth, notes: "signs the service tokens of user-service, kid user-service"}
++  - {name: SERVICE_TOKEN_PRIVATE_KEY_PEM, source: SERVICE_TOKEN_PRIVATE_KEY_PEM.safety-service, services: [safety-service], secret: true, format: pem, required_in_strict: true, group: auth, notes: "signs the service tokens of safety-service, kid safety-service"}
++  - {name: SERVICE_TOKEN_PRIVATE_KEY_PEM, source: SERVICE_TOKEN_PRIVATE_KEY_PEM.notification-service, services: [notification-service], secret: true, format: pem, required_in_strict: true, group: auth, notes: "signs the service tokens of notification-service, kid notification-service"}
++  - {name: SERVICE_TOKEN_PRIVATE_KEY_PEM, source: SERVICE_TOKEN_PRIVATE_KEY_PEM.diagnosis-service, services: [diagnosis-service], secret: true, format: pem, required_in_strict: true, group: auth, notes: "signs the service tokens of diagnosis-service, kid diagnosis-service"}
++  - {name: SERVICE_TOKEN_PRIVATE_KEY_PEM, source: SERVICE_TOKEN_PRIVATE_KEY_PEM.memory-service, services: [memory-service], secret: true, format: pem, required_in_strict: true, group: auth, notes: "signs the service tokens of memory-service, kid memory-service"}
++  - {name: SERVICE_TOKEN_PRIVATE_KEY_PEM, source: SERVICE_TOKEN_PRIVATE_KEY_PEM.therapy-service, services: [therapy-service], secret: true, format: pem, required_in_strict: true, group: auth, notes: "signs the service tokens of therapy-service, kid therapy-service"}
++  - {name: SERVICE_TOKEN_PRIVATE_KEY_PEM, source: SERVICE_TOKEN_PRIVATE_KEY_PEM.personality-service, services: [personality-service], secret: true, format: pem, required_in_strict: true, group: auth, notes: "signs the service tokens of personality-service, kid personality-service"}
++  - {name: SERVICE_TOKEN_PRIVATE_KEY_PEM, source: SERVICE_TOKEN_PRIVATE_KEY_PEM.analytics-service, services: [analytics-service], secret: true, format: pem, required_in_strict: true, group: auth, notes: "signs the service tokens of analytics-service, kid analytics-service"}
+ 
+   # --- PHI and audit (IF-02) ------------------------------------------------------------------
+   - name: ENCRYPTION_MASTER_KEY
+@@ -443,6 +481,9 @@ variables:
+   - {name: ORCHESTRATOR_AGENT_TIMEOUT_SECONDS, services: [orchestrator-service], format: int, dev_default: "8", strict_default: "8", group: orchestrator}
+   - {name: ORCHESTRATOR_SAFETY_CHECK_TIMEOUT_SECONDS, services: [orchestrator-service], format: int, dev_default: "2", strict_default: "2", group: orchestrator}
+   - {name: ORCHESTRATOR_WS_MAX_PER_USER, services: [orchestrator-service], format: int, dev_default: "3", strict_default: "3", group: orchestrator}
++  - {name: ORCHESTRATOR_WS_MAX_FRAME_BYTES, services: [orchestrator-service], format: int, dev_default: "8192", strict_default: "8192", group: orchestrator, notes: WS-11.16}
++  - {name: ORCHESTRATOR_WS_MESSAGES_PER_MINUTE, services: [orchestrator-service], format: int, dev_default: "30", strict_default: "30", group: orchestrator, notes: per user (WS-11.16)}
++  - {name: ORCHESTRATOR_MEMORY_NODE_TIMEOUT_SECONDS, services: [orchestrator-service], format: int, dev_default: "3", strict_default: "3", group: orchestrator, notes: "1 to 10; any other value turns memory off with an error line per turn (WS-11.2)"}
+   - {name: ORCHESTRATOR_TRUSTED_PROXY_HOPS, services: [orchestrator-service], format: int, dev_default: "0", strict_default: "1", group: legacy, notes: "equals TRUSTED_PROXY_HOPS; Caddy appends exactly one X-Forwarded-For hop (P2-12)"}
+   - {name: LANGGRAPH_STRICT_MSGPACK, services: [orchestrator-service], format: bool, dev_default: "true", strict_default: "true", group: orchestrator, notes: "langgraph's strict msgpack checkpoint decoding; the PYSEC-2026-83 fix is opt-in (WS-01.F2)"}
+ 
+diff --git a/deploy/env/generate_dev_env.py b/deploy/env/generate_dev_env.py
+index f56b9eb..b15ba3f 100644
+--- a/deploy/env/generate_dev_env.py
++++ b/deploy/env/generate_dev_env.py
+@@ -10,7 +10,10 @@ overlay every container reads the files written here instead, as strict containe
+ 
+ It writes one file per secret source of deploy/env/env-contract.yaml that dev mounts:
+ 
+-* a fresh value in the registry's format for every source strict requires, and the derived URLs that carry one;
++* a fresh value in the registry's format for every source strict requires, the RS256 signing keys among them (one for
++  user tokens, one of each service), and what is derived from those: the URLs with a password and the public keysets.
++  User tokens stay HS256 until ``AUTH_ALGORITHM=RS256`` is in .env, and HS256 ones are accepted until
++  ``AUTH_ACCEPT_LEGACY_HS256=false`` is there too, as in strict;
+ * an empty file for the optional ones and for the SMTP login (``DEV_BLANK_SECRETS``): a generated value would switch
+   a feature on with a false credential. A developer who needs such a key writes it into its file, never into .env,
+   and recreates the containers (``docker compose up -d --force-recreate``);
+diff --git a/deploy/env/registry.py b/deploy/env/registry.py
+index 1c7072e..78f15ae 100644
+--- a/deploy/env/registry.py
++++ b/deploy/env/registry.py
+@@ -5,9 +5,11 @@ Each registry row describes one container variable for one set of services:
+ - ``name``: the variable the container sees; ``services``: the compose services that get it;
+ - ``source``: the env-file / secrets-store key it is interpolated from (None: a compose literal). For a
+   secret it is also the name of its file under ``/run/secrets``: the container gets ``file_variable(row)``
+-  (``NAME_FILE``) and never the value (IF-22);
+-- ``derive``: for a secret that only wraps another one (a URL with a password), the template that builds
+-  it, for example ``redis://:{REDIS_PASSWORD}@redis:6379/0``; nobody supplies such a source;
++  (``NAME_FILE``) and never the value (IF-22). A secret that each service has its own value of is ``NAME.<service>``:
++  only that service mounts the file, as ``/run/secrets/NAME`` (``mount_path``). An env file cannot hold such a name;
++- ``derive``: for a secret that is built from others, and that nobody supplies. Either a template, for example
++  ``redis://:{REDIS_PASSWORD}@redis:6379/0``, or one of ``KEY_DERIVATIONS``: the public half of the RS256 signing keys,
++  which is public but always has to fit the private one, so it arrives as a file next to it;
+ - ``profiles``: ``dev`` (docker-compose.yml) and/or ``strict`` (+ docker-compose.prod.yml);
+ - ``secret``, ``format`` (one of ``FORMATS``), ``required_in_strict`` (the strict overlay uses
+   ``${SOURCE:?...}``), ``dev_default`` (the committed dev fallback or literal, None when the value
+@@ -19,6 +21,8 @@ The same ``name`` may appear in several rows with different services or sources.
+ """
+ from __future__ import annotations
+ 
++import hashlib
++import json
+ import os
+ import re
+ import secrets
+@@ -85,7 +89,21 @@ DEV_BLANK_SECRETS: frozenset[str] = frozenset({"EMAIL_SMTP_USERNAME", "EMAIL_SMT
+ # get this format when synthetic_values is asked for them.
+ EXTRA_SOURCE_FORMAT = "urlsafe48"
+ 
++# The RS256 signing keys (IF-04, D-03): one of user-service for user tokens, one of each service for service tokens.
++USER_KEY = "AUTH_PRIVATE_KEY_PEM"
++RETIRED_USER_KEYS = "AUTH_RETIRED_PUBLIC_KEYS_JSON"   # {key id: public PEM}, optional: user keys that still verify
++SERVICE_KEYS: dict[str, str] = {service: f"SERVICE_TOKEN_PRIVATE_KEY_PEM.{service}" for service in APP_SERVICES}
++MIN_RSA_BITS = 2048
++
++# What ``derive`` may say instead of a template, and the private keys that each one needs.
++KEY_DERIVATIONS: dict[str, tuple[str, ...]] = {
++    "rsa-user-keyset": (USER_KEY,),                       # {key id: public PEM}, with the retired user keys
++    "rsa-user-kid": (USER_KEY,),                          # the key id of the user key
++    "rsa-service-keyset": tuple(SERVICE_KEYS.values()),   # {service: public PEM}
++}
++
+ _NAME = re.compile(r"^[A-Z][A-Z0-9_]*$")
++_SERVICE_SOURCE = re.compile(r"^([A-Z][A-Z0-9_]*)\.([a-z][a-z0-9-]*)$")
+ _BCRYPT_ALPHABET = "./" + string.ascii_uppercase + string.ascii_lowercase + string.digits
+ 
+ 
+@@ -142,7 +160,9 @@ def _as_tuple(value: Any, what: str, where: str) -> tuple[str, ...]:
+ 
+ 
+ def template_sources(source: str, template: str) -> list[str]:
+-    """The sources that the ``derive`` template of ``source`` names; at least one."""
++    """The sources that the ``derive`` value of ``source`` needs; at least one."""
++    if template in KEY_DERIVATIONS:
++        return list(KEY_DERIVATIONS[template])
+     try:
+         names = [name for _, name, _, _ in string.Formatter().parse(template) if name is not None]
+     except ValueError as exc:
+@@ -164,8 +184,9 @@ def _row(raw: Any, index: int) -> EnvVar:
+         raise RegistryError(f"{where}: name must be an upper-case env name")
+     where = f"{where} ({name})"
+     source = raw.get("source")
+-    if source is not None and (not isinstance(source, str) or not _NAME.match(source)):
+-        raise RegistryError(f"{where}: source must be an upper-case env name or null")
++    own = _SERVICE_SOURCE.fullmatch(source) if isinstance(source, str) else None
++    if source is not None and not own and (not isinstance(source, str) or not _NAME.match(source)):
++        raise RegistryError(f"{where}: source must be an upper-case env name, NAME.<service> or null")
+     kwargs: dict[str, Any] = {"name": name, "source": source,
+                               "services": _as_tuple(raw.get("services"), "services", where)}
+     if "profiles" in raw:
+@@ -194,6 +215,8 @@ def _row(raw: Any, index: int) -> EnvVar:
+         raise RegistryError(f"{where}: group is required")
+     if row.secret and (row.strict_default is not None or row.example is not None):
+         raise RegistryError(f"{where}: a secret has no committed strict_default or example")
++    if own and not (row.secret and own[1] == name and row.services == (own[2],)):
++        raise RegistryError(f"{where}: {source} must be the secret {own[1]} of {own[2]} alone")
+     if row.derive is not None and not (row.secret and row.source):
+         raise RegistryError(f"{where}: derive is for a secret with a source")
+     if row.required_in_strict and row.source is None:
+@@ -251,6 +274,16 @@ def file_variable(row: EnvVar) -> str:
+     return f"{row.name}__FILE" if row.name.startswith("GF_") else f"{row.name}_FILE"
+ 
+ 
++def is_service_source(source: str) -> bool:
++    """Whether ``source`` is ``NAME.<service>``, the file of one service, which no env file can name."""
++    return _SERVICE_SOURCE.fullmatch(source) is not None
++
++
++def mount_path(row: EnvVar) -> str:
++    """Where a container finds the file of a secret: ``/run/secrets/<source>``, without the service of ``NAME.<service>``."""
++    return "/run/secrets/" + (row.source or row.name).partition(".")[0]
++
++
+ def _secret_heads(registry: Iterable[EnvVar], profile: str | None) -> dict[str, list[EnvVar]]:
+     return {s: rows for s, rows in sources(registry, profile).items() if rows[0].secret}
+ 
+@@ -260,19 +293,105 @@ def file_secret_sources(registry: Iterable[EnvVar], profile: str | None = None)
+     return [source for source, rows in _secret_heads(registry, profile).items() if rows[0].derive is None]
+ 
+ 
++def file_content(fmt: str, value: str) -> str:
++    """``value`` as its secret file holds it. A ``pem`` may come on one line with ``\\n`` escapes (an env file or a SOPS
++    file); its file has real line breaks, so every reader sees one form."""
++    return value.replace("\\n", "\n") if fmt == "pem" else value
++
++
++# The key functions work with the cryptography package alone, because the tools image that renders on a strict host
++# (deploy/sops/Dockerfile) has no jwt and no structlog for solace_security.keys. No message may quote a key.
++
++
++def _public_pem(public_key: Any) -> str:
++    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
++
++    return public_key.public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode("ascii")
++
++
++def _key_id(public_key: Any) -> str:
++    """The ``kid`` of a user key: the first 16 hex characters of the SHA-256 of its DER SubjectPublicKeyInfo. It is never
++    chosen by hand, so it always fits the key and a new key always has a new one."""
++    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
++
++    return hashlib.sha256(public_key.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)).hexdigest()[:16]
++
++
++def _public_half(source: str, private_pem: str) -> Any:
++    """The public key of the private key that ``source`` holds; anything but a usable RSA key is refused."""
++    from cryptography.exceptions import UnsupportedAlgorithm
++    from cryptography.hazmat.primitives.asymmetric import rsa
++    from cryptography.hazmat.primitives.serialization import load_pem_private_key
++
++    try:
++        key = load_pem_private_key(file_content("pem", private_pem).encode("utf-8"), password=None)
++    except (ValueError, TypeError, UnsupportedAlgorithm):
++        raise RegistryError(f"{source} holds no private key in PEM form without a passphrase") from None
++    if not isinstance(key, rsa.RSAPrivateKey) or key.key_size < MIN_RSA_BITS:
++        raise RegistryError(f"{source} must hold an RSA key of at least {MIN_RSA_BITS} bits")
++    return key.public_key()
++
++
++def _retired_user_keys(text: str) -> dict[str, str]:
++    """The keyset of ``RETIRED_USER_KEYS``. Every service trusts it and user-service publishes it, so each entry must be
++    a public RSA key under its own key id."""
++    from cryptography.exceptions import UnsupportedAlgorithm
++    from cryptography.hazmat.primitives.asymmetric import rsa
++    from cryptography.hazmat.primitives.serialization import load_pem_public_key
++
++    if not text.strip():
++        return {}
++    keyset: dict[str, str] = {}
++    try:
++        entries = json.loads(text)
++        if not isinstance(entries, dict):
++            raise ValueError
++        for kid, pem in entries.items():
++            key = load_pem_public_key(file_content("pem", pem).encode("utf-8"))
++            if not isinstance(key, rsa.RSAPublicKey) or key.key_size < MIN_RSA_BITS or kid != _key_id(key):
++                raise ValueError
++            keyset[kid] = _public_pem(key)
++    except (ValueError, TypeError, AttributeError, UnsupportedAlgorithm):
++        raise RegistryError(f"{RETIRED_USER_KEYS} must be a JSON object of public RSA keys, each under its own key id") from None
++    return keyset
++
++
++def _derive_from_keys(kind: str, values: Mapping[str, str]) -> str:
++    if kind == "rsa-user-kid":
++        return _key_id(_public_half(USER_KEY, values[USER_KEY]))
++    retired = _retired_user_keys(values.get(RETIRED_USER_KEYS) or "")
++    if kind == "rsa-user-keyset":
++        user = _public_half(USER_KEY, values[USER_KEY])
++        return json.dumps({_key_id(user): _public_pem(user)} | retired)
++    keyset = {service: _public_pem(_public_half(source, values[source])) for service, source in SERVICE_KEYS.items()}
++    # whoever holds a key can sign everything that is checked with it, so no key may have two names
++    named = [(SERVICE_KEYS[service], pem) for service, pem in keyset.items()]
++    named += [(RETIRED_USER_KEYS, pem) for pem in retired.values()]
++    if values.get(USER_KEY):
++        named.append((USER_KEY, _public_pem(_public_half(USER_KEY, values[USER_KEY]))))
++    holder: dict[str, str] = {}
++    for source, pem in named:
++        first = holder.setdefault(pem, source)
++        if first != source and {first, source} != {USER_KEY, RETIRED_USER_KEYS}:
++            raise RegistryError(f"{first} and {source} hold the same key; every signer needs its own")
++    return json.dumps(keyset)
++
++
++def derive_value(source: str, template: str, values: Mapping[str, str]) -> str:
++    """The value of the ``derive`` source ``source``, built from ``values``; a missing or empty ingredient is refused."""
++    names = template_sources(source, template)
++    missing = [name for name in names if not values.get(name)]
++    if missing:
++        raise RegistryError(f"{source} is derived from {', '.join(missing)}, which has no value")
++    if template in KEY_DERIVATIONS:
++        return _derive_from_keys(template, values)
++    return template.format(**{name: values[name] for name in names})
++
++
+ def derive_secrets(registry: Iterable[EnvVar], values: Mapping[str, str], profile: str | None = None) -> dict[str, str]:
+-    """The value of every ``derive`` source, built from ``values``; a missing or empty ingredient is refused."""
+-    out: dict[str, str] = {}
+-    for source, rows in _secret_heads(registry, profile).items():
+-        template = rows[0].derive
+-        if template is None:
+-            continue
+-        names = template_sources(source, template)
+-        missing = [name for name in names if not values.get(name)]
+-        if missing:
+-            raise RegistryError(f"{source} is derived from {', '.join(missing)}, which has no value")
+-        out[source] = template.format(**{name: values[name] for name in names})
+-    return out
++    """``derive_value`` of every ``derive`` source of ``profile``."""
++    return {source: derive_value(source, rows[0].derive, values)
++            for source, rows in _secret_heads(registry, profile).items() if rows[0].derive is not None}
+ 
+ 
+ def secret_file_owner(registry: Iterable[EnvVar], source: str) -> int:
+@@ -305,9 +424,9 @@ def secret_values_for_render(
+     for source in file_secret_sources(rows, profile):
+         users = sources(rows, profile)[source]
+         if source in given:
+-            out[source] = given[source]
++            out[source] = file_content(users[0].format, given[source])
+         elif source not in blank and any(r.required_in_strict for r in users):
+-            out[source] = generate_value(users[0].format)
++            out[source] = file_content(users[0].format, generate_value(users[0].format))
+         else:
+             out[source] = ""
+     return out | derive_secrets(rows, out, profile)
+@@ -321,7 +440,7 @@ def _pem_private_key() -> str:
+     pem = key.private_bytes(
+         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+     ).decode("ascii")
+-    # Single-lined with literal \n escapes (solace_security.keys._normalize_pem restores them).
++    # Single-lined with literal \n escapes, as a SOPS or env file holds it (``file_content`` restores them).
+     return pem.strip().replace("\n", "\\n")
+ 
+ 
+diff --git a/deploy/env/render_env_example.py b/deploy/env/render_env_example.py
+index 536d24e..449428e 100644
+--- a/deploy/env/render_env_example.py
++++ b/deploy/env/render_env_example.py
+@@ -5,7 +5,8 @@
+ 
+ One entry per source (env-file key), grouped under ``# --- <group> ---`` headings in registry
+ order, each preceded by one comment line with the secret flag, the required-in-strict flag,
+-the format and the notes. A derived secret has no entry: nobody supplies it. Secret sources are written blank, except a ``bcrypt`` secret, written
++the format and the notes. A derived secret has no entry: nobody supplies it. Nor has a
++secret of one service (``NAME.<service>``), which only a file can hold. Secret sources are written blank, except a ``bcrypt`` secret, written
+ as ``''`` so the operator keeps the single quotes its $ signs need (MVP-117). Non-secret sources show
+ their dev default (else their example). A value containing ``$`` or whitespace is single-quoted.
+ """
+@@ -16,7 +17,14 @@ import sys
+ from collections.abc import Iterable, Sequence
+ from pathlib import Path
+ 
+-from deploy.env.registry import PROFILES, REGISTRY_PATH, EnvVar, load_registry, sources
++from deploy.env.registry import (
++    PROFILES,
++    REGISTRY_PATH,
++    EnvVar,
++    is_service_source,
++    load_registry,
++    sources,
++)
+ 
+ REPO_ROOT = Path(__file__).resolve().parents[2]
+ ENV_EXAMPLE_PATH = REPO_ROOT / ".env.example"
+@@ -91,7 +99,7 @@ def render_env_example(registry: Iterable[EnvVar]) -> str:
+     groups: dict[str, list[tuple[str, EnvVar, list[EnvVar]]]] = {}
+     for source, rows in sources(list(registry)).items():
+         primary = _primary(source, rows)
+-        if primary.derive is not None:
++        if primary.derive is not None or is_service_source(source):
+             continue
+         groups.setdefault(primary.group, []).append((source, primary, rows))
+     lines = list(HEADER)
+diff --git a/deploy/env/scan_env_file.py b/deploy/env/scan_env_file.py
+index b928710..de38e7a 100644
+--- a/deploy/env/scan_env_file.py
++++ b/deploy/env/scan_env_file.py
+@@ -93,7 +93,8 @@ def _line_end(text: str, at: int) -> tuple[int, int]:
+ 
+ 
+ def _is_secret(name: str, names: frozenset[str]) -> bool:
+-    return name.upper() in names or name.upper().endswith(SECRET_SUFFIXES)
++    # as it stands too: a NAME.<service> source of the registry has a lower-case part
++    return name in names or name.upper() in names or name.upper().endswith(SECRET_SUFFIXES)
+ 
+ 
+ def _is_pem_body(body: str) -> bool:
+diff --git a/deploy/render_secrets.py b/deploy/render_secrets.py
+index b99787b..edb72c3 100644
+--- a/deploy/render_secrets.py
++++ b/deploy/render_secrets.py
+@@ -10,7 +10,9 @@ the directory of the last render stays as it is.
+ 
+ - A required secret that is missing or blank stops the render. An optional one that is absent becomes an empty file,
+   because compose cannot mount a file that does not exist; empty keeps the feature behind it off.
+-- The URLs that hold a password (``derive`` in the registry) are built here; nobody supplies them.
++- What ``derive`` in the registry describes is built here; nobody supplies it: the URLs that hold a password, and the
++  public keysets and the key id that belong to the RS256 signing keys. A key that is not usable, or that two signers
++  share, stops the render.
+ - The Postgres TLS files come from ``python -m scripts.db.gen_certs --out DIR``, not from SOPS. A render carries the
+   ones it finds over, and drops every other file.
+ 
+@@ -38,8 +40,11 @@ from typing import Protocol
+ import yaml
+ 
+ from deploy.env.registry import (
++    KEY_DERIVATIONS,
+     EnvVar,
++    RegistryError,
+     derive_secrets,
++    file_content,
+     file_secret_sources,
+     load_registry,
+     secret_file_owner,
+@@ -200,11 +205,15 @@ def _collect(rows: list[EnvVar], source: SecretSource) -> tuple[dict[str, str],
+             value = ""
+             if any(row.required_in_strict for row in strict[name]):
+                 missing.append(name)
+-        given[name] = value
++        given[name] = file_content(strict[name][0].format, value)
+     if missing:
+         raise SecretMissingError(missing)
+-    derived = derive_secrets(rows, given, "strict")
+-    parts = {part for name in derived for part in template_sources(name, strict[name][0].derive or "")}
++    try:
++        derived = derive_secrets(rows, given, "strict")
++    except RegistryError as exc:   # names only
++        raise SecretRenderError(str(exc)) from None
++    templates = {name: strict[name][0].derive or "" for name in derived}
++    parts = {part for name, text in templates.items() if text not in KEY_DERIVATIONS for part in template_sources(name, text)}
+     unsafe = sorted(part for part in parts if not _URL_SAFE.fullmatch(given[part]))
+     if unsafe:
+         raise SecretRenderError(f"not URL-safe, but part of a URL (use letters, digits, - and _): {', '.join(unsafe)}")
+diff --git a/docker-compose.prod.yml b/docker-compose.prod.yml
+index 5792514..ac05c2a 100644
+--- a/docker-compose.prod.yml
++++ b/docker-compose.prod.yml
+@@ -44,9 +44,13 @@
+ # container whose file is missing, and no container starts on an empty file of a required secret: the app services
+ # check theirs with the config strict-require-secrets (below), the others in their own start command. An optional
+ # secret is an empty file:
+-#   ENCRYPTION_RETIRED_KEYS_JSON, AUDIT_HMAC_RETIRED_KEYS_JSON, AUTH_PRIVATE_KEY_PEM, GOOGLE_OAUTH_CLIENT_SECRET,
++#   ENCRYPTION_RETIRED_KEYS_JSON, AUDIT_HMAC_RETIRED_KEYS_JSON, AUTH_RETIRED_PUBLIC_KEYS_JSON, GOOGLE_OAUTH_CLIENT_SECRET,
+ #   SMS_AUTH_TOKEN, ALERTMANAGER_SMTP_PASSWORD (empty: no relay login, so ALERTMANAGER_SMTP_USERNAME stays unset too).
+ #
++# Signing keys (D-03, IF-04): user tokens are always RS256 here, signed with AUTH_PRIVATE_KEY_PEM, which user-service alone
++# mounts. Each service mounts its own SERVICE_TOKEN_PRIVATE_KEY_PEM.<service> as /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM
++# and no other one's. The public keysets and AUTH_ACTIVE_KID are files too, which the render derives from those keys.
++#
+ # A changed file does NOT reach a running container: compose never compares file contents, so `up -d` reports Running
+ # and every service keeps the old value, a revoked one included. After any change recreate the whole stack:
+ #   docker compose --env-file /etc/solace/production.env -f docker-compose.yml -f docker-compose.prod.yml up -d --force-recreate
+@@ -105,6 +109,9 @@ x-strict-db-client: &strict-db-client
+ # Every app service: the strict gate source and verified database TLS.
+ x-app-strict-environment: &app-strict-env
+   ENVIRONMENT: ${ENVIRONMENT:?ENVIRONMENT must be set}
++  # D-03, MVP-209: literals, so no env file can bring back user tokens that every holder of AUTH_SECRET_KEY can sign.
++  AUTH_ALGORITHM: RS256
++  AUTH_ACCEPT_LEGACY_HS256: "false"
+   # D-15: literals, so no env file can weaken the TLS of any database client.
+   POSTGRES_SSL_MODE: &strict-ssl-mode verify-full
+   POSTGRES_SSL_ROOT_CERT: &strict-ssl-root-cert /run/secrets/postgres-ca.crt
+@@ -119,6 +126,9 @@ x-llm-strict-environment: &llm-strict-env
+ # development-only provider keys, which no strict container may mount.
+ x-secret-mounts:
+   - &s-auth {source: AUTH_SECRET_KEY, target: /run/secrets/AUTH_SECRET_KEY}
++  - &s-auth-public {source: AUTH_PUBLIC_KEYS_JSON, target: /run/secrets/AUTH_PUBLIC_KEYS_JSON}
++  - &s-auth-kid {source: AUTH_ACTIVE_KID, target: /run/secrets/AUTH_ACTIVE_KID}
++  - &s-service-public {source: SERVICE_TOKEN_PUBLIC_KEYS_JSON, target: /run/secrets/SERVICE_TOKEN_PUBLIC_KEYS_JSON}
+   - &s-master {source: ENCRYPTION_MASTER_KEY, target: /run/secrets/ENCRYPTION_MASTER_KEY}
+   - &s-salt {source: ENCRYPTION_SEARCH_HASH_SALT, target: /run/secrets/ENCRYPTION_SEARCH_HASH_SALT}
+   - &s-retired {source: ENCRYPTION_RETIRED_KEYS_JSON, target: /run/secrets/ENCRYPTION_RETIRED_KEYS_JSON}
+@@ -182,7 +192,9 @@ services:
+       ORCHESTRATOR_CORS_ORIGINS: ${CORS_ALLOWED_ORIGINS:?CORS_ALLOWED_ORIGINS must be set}
+       # PYSEC-2026-83: langgraph's strict msgpack checkpoint decoding is opt-in (WS-01.F2).
+       LANGGRAPH_STRICT_MSGPACK: "true"
+-    configs: !override [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
++    configs: !override [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
++                        {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.orchestrator-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
++                        *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+                         *strict-environment-mount, *require-secrets-mount]
+     logging: *default-logging
+     <<: [*default-restart, *strict-db-client]
+@@ -222,7 +234,9 @@ services:
+       LLM_PORTKEY_GATEWAY_URL: !reset null
+       LLM_ANTHROPIC_API_KEY_FILE: !reset null
+       SAFETY_ENVIRONMENT: ${ENVIRONMENT:?ENVIRONMENT must be set}
+-    configs: !override [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
++    configs: !override [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
++                        {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.safety-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
++                        *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+                         {source: SAFETY_REPO_POSTGRES_DSN, target: /run/secrets/SAFETY_REPO_POSTGRES_DSN},
+                         *strict-environment-mount, *require-secrets-mount]
+     logging: *default-logging
+@@ -242,7 +256,9 @@ services:
+       LLM_PORTKEY_GATEWAY_URL: !reset null
+       LLM_ANTHROPIC_API_KEY_FILE: !reset null
+       DIAGNOSIS_ENVIRONMENT: ${ENVIRONMENT:?ENVIRONMENT must be set}
+-    configs: !override [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url, *s-redis,
++    configs: !override [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
++                        {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.diagnosis-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
++                        *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url, *s-redis,
+                         *strict-environment-mount, *require-secrets-mount]
+     logging: *default-logging
+     <<: [*default-restart, *strict-db-client]
+@@ -261,7 +277,9 @@ services:
+       LLM_PORTKEY_GATEWAY_URL: !reset null
+       LLM_ANTHROPIC_API_KEY_FILE: !reset null
+       THERAPY_ENVIRONMENT: ${ENVIRONMENT:?ENVIRONMENT must be set}
+-    configs: !override [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url, *s-redis,
++    configs: !override [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
++                        {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.therapy-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
++                        *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url, *s-redis,
+                         *strict-environment-mount, *require-secrets-mount]
+     logging: *default-logging
+     <<: [*default-restart, *strict-db-client]
+@@ -295,7 +313,9 @@ services:
+       LLM_PORTKEY_GATEWAY_URL: !reset null
+       LLM_ANTHROPIC_API_KEY_FILE: !reset null
+       PERSONALITY_ENVIRONMENT: ${ENVIRONMENT:?ENVIRONMENT must be set}
+-    configs: !override [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url, *s-redis,
++    configs: !override [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
++                        {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.personality-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
++                        *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url, *s-redis,
+                         *strict-environment-mount, *require-secrets-mount]
+     logging: *default-logging
+     <<: [*default-restart, *strict-db-client]
+@@ -474,7 +494,7 @@ configs:
+       for name in $$names; do
+           eval "path=\$${$$name-}"
+           case "$${path##*/}" in
+-              ENCRYPTION_RETIRED_KEYS_JSON | AUDIT_HMAC_RETIRED_KEYS_JSON | AUTH_PRIVATE_KEY_PEM) continue ;;
++              ENCRYPTION_RETIRED_KEYS_JSON | AUDIT_HMAC_RETIRED_KEYS_JSON | AUTH_RETIRED_PUBLIC_KEYS_JSON) continue ;;
+               GOOGLE_OAUTH_CLIENT_SECRET | SMS_AUTH_TOKEN) continue ;;
+           esac
+           if ! grep -q '[^[:space:]]' "$$path"; then
+@@ -490,6 +510,32 @@ configs:
+     file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/AUTH_SECRET_KEY
+   AUTH_PRIVATE_KEY_PEM: !override
+     file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/AUTH_PRIVATE_KEY_PEM
++  AUTH_RETIRED_PUBLIC_KEYS_JSON: !override
++    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/AUTH_RETIRED_PUBLIC_KEYS_JSON
++  AUTH_PUBLIC_KEYS_JSON: !override
++    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/AUTH_PUBLIC_KEYS_JSON
++  AUTH_ACTIVE_KID: !override
++    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/AUTH_ACTIVE_KID
++  SERVICE_TOKEN_PUBLIC_KEYS_JSON: !override
++    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/SERVICE_TOKEN_PUBLIC_KEYS_JSON
++  SERVICE_TOKEN_PRIVATE_KEY_PEM.orchestrator-service: !override
++    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/SERVICE_TOKEN_PRIVATE_KEY_PEM.orchestrator-service
++  SERVICE_TOKEN_PRIVATE_KEY_PEM.user-service: !override
++    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/SERVICE_TOKEN_PRIVATE_KEY_PEM.user-service
++  SERVICE_TOKEN_PRIVATE_KEY_PEM.safety-service: !override
++    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/SERVICE_TOKEN_PRIVATE_KEY_PEM.safety-service
++  SERVICE_TOKEN_PRIVATE_KEY_PEM.notification-service: !override
++    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/SERVICE_TOKEN_PRIVATE_KEY_PEM.notification-service
++  SERVICE_TOKEN_PRIVATE_KEY_PEM.diagnosis-service: !override
++    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/SERVICE_TOKEN_PRIVATE_KEY_PEM.diagnosis-service
++  SERVICE_TOKEN_PRIVATE_KEY_PEM.memory-service: !override
++    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/SERVICE_TOKEN_PRIVATE_KEY_PEM.memory-service
++  SERVICE_TOKEN_PRIVATE_KEY_PEM.therapy-service: !override
++    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/SERVICE_TOKEN_PRIVATE_KEY_PEM.therapy-service
++  SERVICE_TOKEN_PRIVATE_KEY_PEM.personality-service: !override
++    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/SERVICE_TOKEN_PRIVATE_KEY_PEM.personality-service
++  SERVICE_TOKEN_PRIVATE_KEY_PEM.analytics-service: !override
++    file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/SERVICE_TOKEN_PRIVATE_KEY_PEM.analytics-service
+   ENCRYPTION_MASTER_KEY: !override
+     file: ${SOLACE_SECRETS_DIR:?SOLACE_SECRETS_DIR must be set}/ENCRYPTION_MASTER_KEY
+   ENCRYPTION_SEARCH_HASH_SALT: !override
+diff --git a/docker-compose.secrets.yml b/docker-compose.secrets.yml
+index 182053b..2b2a3bc 100644
+--- a/docker-compose.secrets.yml
++++ b/docker-compose.secrets.yml
+@@ -19,6 +19,32 @@ configs:
+     file: ${SOLACE_SECRETS_DIR:-./.secrets/dev}/AUTH_SECRET_KEY
+   AUTH_PRIVATE_KEY_PEM: !override
+     file: ${SOLACE_SECRETS_DIR:-./.secrets/dev}/AUTH_PRIVATE_KEY_PEM
++  AUTH_RETIRED_PUBLIC_KEYS_JSON: !override
++    file: ${SOLACE_SECRETS_DIR:-./.secrets/dev}/AUTH_RETIRED_PUBLIC_KEYS_JSON
++  AUTH_PUBLIC_KEYS_JSON: !override
++    file: ${SOLACE_SECRETS_DIR:-./.secrets/dev}/AUTH_PUBLIC_KEYS_JSON
++  AUTH_ACTIVE_KID: !override
++    file: ${SOLACE_SECRETS_DIR:-./.secrets/dev}/AUTH_ACTIVE_KID
++  SERVICE_TOKEN_PUBLIC_KEYS_JSON: !override
++    file: ${SOLACE_SECRETS_DIR:-./.secrets/dev}/SERVICE_TOKEN_PUBLIC_KEYS_JSON
++  SERVICE_TOKEN_PRIVATE_KEY_PEM.orchestrator-service: !override
++    file: ${SOLACE_SECRETS_DIR:-./.secrets/dev}/SERVICE_TOKEN_PRIVATE_KEY_PEM.orchestrator-service
++  SERVICE_TOKEN_PRIVATE_KEY_PEM.user-service: !override
++    file: ${SOLACE_SECRETS_DIR:-./.secrets/dev}/SERVICE_TOKEN_PRIVATE_KEY_PEM.user-service
++  SERVICE_TOKEN_PRIVATE_KEY_PEM.safety-service: !override
++    file: ${SOLACE_SECRETS_DIR:-./.secrets/dev}/SERVICE_TOKEN_PRIVATE_KEY_PEM.safety-service
++  SERVICE_TOKEN_PRIVATE_KEY_PEM.notification-service: !override
++    file: ${SOLACE_SECRETS_DIR:-./.secrets/dev}/SERVICE_TOKEN_PRIVATE_KEY_PEM.notification-service
++  SERVICE_TOKEN_PRIVATE_KEY_PEM.diagnosis-service: !override
++    file: ${SOLACE_SECRETS_DIR:-./.secrets/dev}/SERVICE_TOKEN_PRIVATE_KEY_PEM.diagnosis-service
++  SERVICE_TOKEN_PRIVATE_KEY_PEM.memory-service: !override
++    file: ${SOLACE_SECRETS_DIR:-./.secrets/dev}/SERVICE_TOKEN_PRIVATE_KEY_PEM.memory-service
++  SERVICE_TOKEN_PRIVATE_KEY_PEM.therapy-service: !override
++    file: ${SOLACE_SECRETS_DIR:-./.secrets/dev}/SERVICE_TOKEN_PRIVATE_KEY_PEM.therapy-service
++  SERVICE_TOKEN_PRIVATE_KEY_PEM.personality-service: !override
++    file: ${SOLACE_SECRETS_DIR:-./.secrets/dev}/SERVICE_TOKEN_PRIVATE_KEY_PEM.personality-service
++  SERVICE_TOKEN_PRIVATE_KEY_PEM.analytics-service: !override
++    file: ${SOLACE_SECRETS_DIR:-./.secrets/dev}/SERVICE_TOKEN_PRIVATE_KEY_PEM.analytics-service
+   ENCRYPTION_MASTER_KEY: !override
+     file: ${SOLACE_SECRETS_DIR:-./.secrets/dev}/ENCRYPTION_MASTER_KEY
+   ENCRYPTION_SEARCH_HASH_SALT: !override
+diff --git a/docker-compose.yml b/docker-compose.yml
+index 24c5603..bc9c692 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -50,9 +50,13 @@ x-app-environment: &app-env
+   ENVIRONMENT: ${ENVIRONMENT:-development}
+   AUTH_SECRET_KEY_FILE: &auth-key-file /run/secrets/AUTH_SECRET_KEY
+   AUTH_ALGORITHM: ${AUTH_ALGORITHM:-HS256}
+-  AUTH_PUBLIC_KEYS_JSON: ${AUTH_PUBLIC_KEYS_JSON:-}
+-  AUTH_ACTIVE_KID: ${AUTH_ACTIVE_KID:-}
+   AUTH_ACCEPT_LEGACY_HS256: ${AUTH_ACCEPT_LEGACY_HS256:-true}
++  # The RS256 keysets, public but written with the private keys they fit, and the service's own signing key: each service
++  # mounts its SERVICE_TOKEN_PRIVATE_KEY_PEM.<service> under this one path. All four are empty in plain dev.
++  AUTH_PUBLIC_KEYS_JSON_FILE: /run/secrets/AUTH_PUBLIC_KEYS_JSON
++  AUTH_ACTIVE_KID_FILE: /run/secrets/AUTH_ACTIVE_KID
++  SERVICE_TOKEN_PUBLIC_KEYS_JSON_FILE: /run/secrets/SERVICE_TOKEN_PUBLIC_KEYS_JSON
++  SERVICE_TOKEN_PRIVATE_KEY_PEM_FILE: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM
+   ENCRYPTION_MASTER_KEY_FILE: /run/secrets/ENCRYPTION_MASTER_KEY
+   ENCRYPTION_SEARCH_HASH_SALT_FILE: /run/secrets/ENCRYPTION_SEARCH_HASH_SALT
+   ENCRYPTION_KEY_ID: ${ENCRYPTION_KEY_ID:-k1}
+@@ -64,6 +68,9 @@ x-app-environment: &app-env
+ # YAML cannot append to a list, so every service writes out the full list of what it reads.
+ x-secret-mounts:
+   - &s-auth {source: AUTH_SECRET_KEY, target: /run/secrets/AUTH_SECRET_KEY}
++  - &s-auth-public {source: AUTH_PUBLIC_KEYS_JSON, target: /run/secrets/AUTH_PUBLIC_KEYS_JSON}
++  - &s-auth-kid {source: AUTH_ACTIVE_KID, target: /run/secrets/AUTH_ACTIVE_KID}
++  - &s-service-public {source: SERVICE_TOKEN_PUBLIC_KEYS_JSON, target: /run/secrets/SERVICE_TOKEN_PUBLIC_KEYS_JSON}
+   - &s-master {source: ENCRYPTION_MASTER_KEY, target: /run/secrets/ENCRYPTION_MASTER_KEY}
+   - &s-salt {source: ENCRYPTION_SEARCH_HASH_SALT, target: /run/secrets/ENCRYPTION_SEARCH_HASH_SALT}
+   - &s-retired {source: ENCRYPTION_RETIRED_KEYS_JSON, target: /run/secrets/ENCRYPTION_RETIRED_KEYS_JSON}
+@@ -436,6 +443,7 @@ services:
+       USER_SERVICE_JWT_SECRET_KEY_FILE: *auth-key-file
+       USER_SERVICE_FIELD_ENCRYPTION_KEY_FILE: /run/secrets/USER_SERVICE_FIELD_ENCRYPTION_KEY
+       AUTH_PRIVATE_KEY_PEM_FILE: /run/secrets/AUTH_PRIVATE_KEY_PEM
++      AUTH_RETIRED_PUBLIC_KEYS_JSON_FILE: /run/secrets/AUTH_RETIRED_PUBLIC_KEYS_JSON
+       FERNET_TOKEN_KEY_FILE: /run/secrets/FERNET_TOKEN_KEY
+       FERNET_FIELD_KEY_FILE: /run/secrets/FERNET_FIELD_KEY
+       # legacy aliases (IF-02): the data-plane anchors until user-service stops reading them
+@@ -464,10 +472,13 @@ services:
+       # strict overlay requires the origins and trusts exactly Caddy's one hop).
+       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000}
+       TRUSTED_PROXY_HOPS: "0"
+-    configs: [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
++    configs: [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
++              {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.user-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
++              *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+               *s-redis,
+               {source: USER_SERVICE_FIELD_ENCRYPTION_KEY, target: /run/secrets/USER_SERVICE_FIELD_ENCRYPTION_KEY},
+               {source: AUTH_PRIVATE_KEY_PEM, target: /run/secrets/AUTH_PRIVATE_KEY_PEM},
++              {source: AUTH_RETIRED_PUBLIC_KEYS_JSON, target: /run/secrets/AUTH_RETIRED_PUBLIC_KEYS_JSON},
+               {source: FERNET_TOKEN_KEY, target: /run/secrets/FERNET_TOKEN_KEY},
+               {source: FERNET_FIELD_KEY, target: /run/secrets/FERNET_FIELD_KEY},
+               {source: GOOGLE_OAUTH_CLIENT_SECRET, target: /run/secrets/GOOGLE_OAUTH_CLIENT_SECRET}]
+@@ -507,7 +518,9 @@ services:
+       SAFETY_EVENTS_KAFKA_BOOTSTRAP_SERVERS: *kafka-bootstrap
+       ESCALATION_NOTIFICATION_SERVICE_URL: *notification-url
+       CLINICIAN_REGISTRY_USER_SERVICE_URL: *user-url
+-    configs: [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
++    configs: [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
++              {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.safety-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
++              *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+               *s-portkey, *s-anthropic,
+               {source: SAFETY_REPO_POSTGRES_DSN, target: /run/secrets/SAFETY_REPO_POSTGRES_DSN}]
+     ports:
+@@ -562,7 +575,9 @@ services:
+       # legacy aliases (IF-02)
+       KAFKA_ENABLED: "true"
+       NOTIFICATION_USER_SERVICE_URL: *user-url
+-    configs: [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
++    configs: [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
++              {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.notification-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
++              *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+               {source: EMAIL_SMTP_USERNAME, target: /run/secrets/EMAIL_SMTP_USERNAME},
+               {source: EMAIL_SMTP_PASSWORD, target: /run/secrets/EMAIL_SMTP_PASSWORD},
+               {source: SMS_AUTH_TOKEN, target: /run/secrets/SMS_AUTH_TOKEN}]
+@@ -606,7 +621,9 @@ services:
+       DIAGNOSIS_SESSION_REDIS_HOST: *redis-host
+       DIAGNOSIS_SESSION_REDIS_PORT: *redis-port
+       DIAGNOSIS_SESSION_REDIS_PASSWORD_FILE: *redis-password-file
+-    configs: [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
++    configs: [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
++              {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.diagnosis-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
++              *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+               *s-redis, *s-portkey, *s-anthropic]
+     ports:
+       - "127.0.0.1:8004:8004"
+@@ -655,7 +672,9 @@ services:
+       WEAVIATE_GRPC_PORT: 50051
+       WEAVIATE_API_KEY_FILE: /run/secrets/WEAVIATE_API_KEY
+       MEMORY_KAFKA_BOOTSTRAP_SERVERS: *kafka-bootstrap
+-    configs: [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
++    configs: [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
++              {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.memory-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
++              *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+               *s-redis, *s-weaviate]
+     ports:
+       - "127.0.0.1:8005:8005"
+@@ -696,7 +715,9 @@ services:
+       THERAPY_SESSION_REDIS_PASSWORD_FILE: *redis-password-file
+       THERAPY_KAFKA_ENABLED: "true"
+       THERAPY_CONTEXT_MEMORY_SERVICE_URL: *memory-url
+-    configs: [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
++    configs: [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
++              {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.therapy-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
++              *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+               *s-redis, *s-portkey, *s-anthropic]
+     ports:
+       - "127.0.0.1:8006:8006"
+@@ -726,7 +747,9 @@ services:
+       PERSONALITY_REDIS_HOST: *redis-host
+       PERSONALITY_REDIS_PORT: *redis-port
+       PERSONALITY_REDIS_PASSWORD_FILE: *redis-password-file
+-    configs: [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
++    configs: [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
++              {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.personality-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
++              *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+               *s-redis, *s-portkey, *s-anthropic]
+     ports:
+       - "127.0.0.1:8007:8007"
+@@ -757,7 +780,10 @@ services:
+       ORCHESTRATOR_TURN_TIMEOUT_SECONDS: "20"
+       ORCHESTRATOR_AGENT_TIMEOUT_SECONDS: "8"
+       ORCHESTRATOR_SAFETY_CHECK_TIMEOUT_SECONDS: "2"
++      ORCHESTRATOR_MEMORY_NODE_TIMEOUT_SECONDS: "3"
+       ORCHESTRATOR_WS_MAX_PER_USER: "3"
++      ORCHESTRATOR_WS_MAX_FRAME_BYTES: "8192"
++      ORCHESTRATOR_WS_MESSAGES_PER_MINUTE: "30"
+       ORCHESTRATOR_CRISIS_RESPONSE_BUDGET_SECONDS: "2.8"
+       ORCHESTRATOR_CHECKPOINT_TTL_DAYS: "30"
+       ORCHESTRATOR_CHECKPOINT_JANITOR_INTERVAL_SECONDS: "3600"
+@@ -774,7 +800,9 @@ services:
+       ORCHESTRATOR_CORS_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000}
+       TRUSTED_PROXY_HOPS: "0"
+       ORCHESTRATOR_TRUSTED_PROXY_HOPS: "0"
+-    configs: [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
++    configs: [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
++              {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.orchestrator-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
++              *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url,
+               *s-portkey, *s-anthropic]
+     ports:
+       - "127.0.0.1:8000:8000"
+@@ -822,7 +850,9 @@ services:
+       # legacy aliases (IF-02)
+       CONSUMER_KAFKA_ENABLED: "true"
+       CONSUMER_KAFKA_BOOTSTRAP_SERVERS: *kafka-bootstrap
+-    configs: [*s-auth, *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url]
++    configs: [*s-auth, *s-auth-public, *s-auth-kid, *s-service-public,
++              {source: SERVICE_TOKEN_PRIVATE_KEY_PEM.analytics-service, target: /run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM},
++              *s-master, *s-salt, *s-retired, *s-audit, *s-audit-retired, *s-pg-app, *s-redis-url]
+     ports:
+       - "127.0.0.1:8009:8009"
+     depends_on:
+@@ -941,8 +971,36 @@ configs:
+     content: "${FERNET_FIELD_KEY:-3mBvN7xRtYfW0pLqKjH8dS5gC2eA9iZuO6wTrXnMaQs=}\n"
+   USER_SERVICE_FIELD_ENCRYPTION_KEY:
+     content: "${USER_SERVICE_FIELD_ENCRYPTION_KEY:-dev-encryption-key-32-characters}\n"
++  # The RS256 signing keys. Plain dev signs HS256 and has none; docker-compose.secrets.yml brings them. No env file can
++  # name the key of one service, so those nine and their keyset stay empty here.
+   AUTH_PRIVATE_KEY_PEM:
+     content: "${AUTH_PRIVATE_KEY_PEM:-}\n"
++  AUTH_RETIRED_PUBLIC_KEYS_JSON:
++    content: "${AUTH_RETIRED_PUBLIC_KEYS_JSON:-}\n"
++  AUTH_PUBLIC_KEYS_JSON:
++    content: "${AUTH_PUBLIC_KEYS_JSON:-}\n"
++  AUTH_ACTIVE_KID:
++    content: "${AUTH_ACTIVE_KID:-}\n"
++  SERVICE_TOKEN_PUBLIC_KEYS_JSON:
++    content: "\n"
++  SERVICE_TOKEN_PRIVATE_KEY_PEM.orchestrator-service:
++    content: "\n"
++  SERVICE_TOKEN_PRIVATE_KEY_PEM.user-service:
++    content: "\n"
++  SERVICE_TOKEN_PRIVATE_KEY_PEM.safety-service:
++    content: "\n"
++  SERVICE_TOKEN_PRIVATE_KEY_PEM.notification-service:
++    content: "\n"
++  SERVICE_TOKEN_PRIVATE_KEY_PEM.diagnosis-service:
++    content: "\n"
++  SERVICE_TOKEN_PRIVATE_KEY_PEM.memory-service:
++    content: "\n"
++  SERVICE_TOKEN_PRIVATE_KEY_PEM.therapy-service:
++    content: "\n"
++  SERVICE_TOKEN_PRIVATE_KEY_PEM.personality-service:
++    content: "\n"
++  SERVICE_TOKEN_PRIVATE_KEY_PEM.analytics-service:
++    content: "\n"
+   GOOGLE_OAUTH_CLIENT_SECRET:
+     content: "${GOOGLE_OAUTH_CLIENT_SECRET:-}\n"
+   POSTGRES_PASSWORD:
+diff --git a/docs/STAGING-BRINGUP.md b/docs/STAGING-BRINGUP.md
+index 292dea8..3f5427d 100644
+--- a/docs/STAGING-BRINGUP.md
++++ b/docs/STAGING-BRINGUP.md
+@@ -59,10 +59,13 @@ a line cannot be read or a `REPLACE_AT_DEPLOY` is left. A login for the alert re
+ `ALERTMANAGER_SMTP_USERNAME` here and the secret `ALERTMANAGER_SMTP_PASSWORD`. Google sign-in needs `GOOGLE_OAUTH_CLIENT_ID`,
+ `GOOGLE_OAUTH_REDIRECT_URI` and `OAUTH_ALLOWED_REDIRECT_ORIGINS` here and the secret `GOOGLE_OAUTH_CLIENT_SECRET`.
+ 
+-## 2. (Optional now / required for prod) RS256 JWT keys
+-The default is HS256 and works out of the box. For RS256, use `new_jwt_key` of `docs/runbooks/secrets.md` ("Rotate a
+-secret") on the operator's workstation. It puts the secret `AUTH_PRIVATE_KEY_PEM` into the SOPS file and shows the three
+-lines for the settings file: `AUTH_ALGORITHM=RS256`, `AUTH_ACTIVE_KID` and `AUTH_PUBLIC_KEYS_JSON`.
++## 2. RS256 signing keys
++Strict signs user tokens with RS256 only; there is nothing to set. The ten signing keys (`AUTH_PRIVATE_KEY_PEM` of
++user-service and one `SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>` of each service) are made together with the other secrets of
++the SOPS file, and `python -m deploy.render_secrets` derives the public keysets from them. A file from before they existed
++needs `new_signing_key` once for each of the ten; `--check` names the missing ones. Commands: `docs/runbooks/secrets.md`,
++"Create the file of an environment" and "Rotate a secret". The first start on RS256 ends every earlier session: all users
++have to log in again.
+ 
+ ## 3. Build + start the stack
+ In a root shell, in the repository root:
+diff --git a/docs/mvp/exec-state/reports/WS-03.14-report.md b/docs/mvp/exec-state/reports/WS-03.14-report.md
+new file mode 100644
+index 0000000..ea0337b
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-03.14-report.md
+@@ -0,0 +1,115 @@
++# WS-03.14 report: RS256 signing keys as files, one per signer
++
++Base tree `e626409980999396a0811a3929ee8a40d4c8805a`. No git writes. Followed the section in `W4-W5-readiness.md`; it wins over the brief.
++
++## What was built
++
++- **Registry** (`deploy/env/registry.py`, `env-contract.yaml`): a source `NAME.<service>` is the secret `NAME` of that one service
++  (the loader refuses any other reader) and is mounted there as `/run/secrets/NAME`. `derive` also takes `rsa-user-keyset`,
++  `rsa-user-kid` and `rsa-service-keyset`. A key must be an unencrypted RSA key of 2048 bits or more, and no two signers may
++  share one; messages hold names only.
++- **Strict**: `AUTH_ALGORITHM=RS256` and `AUTH_ACCEPT_LEGACY_HS256="false"` are literals. `AUTH_PRIVATE_KEY_PEM` is required and only
++  user-service mounts it. Each service mounts its own `SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>`. All nine get the files
++  `AUTH_PUBLIC_KEYS_JSON`, `AUTH_ACTIVE_KID`, `SERVICE_TOKEN_PUBLIC_KEYS_JSON`, which the render derives.
++- **Dev**: plain dev has no key and signs HS256. Generated dev files hold all keys; `AUTH_ALGORITHM=RS256` in `.env` then works.
++- `deploy/render_secrets.py` (merges the optional `AUTH_RETIRED_PUBLIC_KEYS_JSON`), `generate_dev_env.py` (text only),
++  `render_env_example.py`, the three compose files, `.env.example`, `scripts/test/gen_e2e_env.py`, `src/solace_testing/e2e.py`.
++- **Runbooks**: `secrets.md` (`new_signing_key NAME`, `new_jwt_key`, a block for a compromise), `STAGING-BRINGUP.md` section 2.
++- Hand-offs: 606 (add part) and 607 done (`ORCHESTRATOR_MEMORY_NODE_TIMEOUT_SECONDS=3`). 208: `LLM_ASSESSOR_TIMEOUT_SECONDS` was
++  registered and set already; a test holds it. Also done: the WS-11.16 request (`ORCHESTRATOR_WS_MAX_FRAME_BYTES=8192`,
++  `ORCHESTRATOR_WS_MESSAGES_PER_MINUTE=30`, the code defaults).
++
++**Outside the declared lists, because the change made them wrong:**
++- `docs/runbooks/backup-restore.md`, point 4: after a restore on a new host it rotated `AUTH_SECRET_KEY` to end revoked sessions.
++  That ends no session once user tokens are RS256. It now rotates `AUTH_PRIVATE_KEY_PEM`, never with `new_jwt_key`.
++- `deploy/env/scan_env_file.py`, one line: `SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>=...` in an env file passed as clean.
++
++Existing tests adapted: `test_mvp_348`, `test_mvp_349`, `test_mvp_352` (tests/deploy), `test_mvp_039_overlay_w1_env.py` (the names that
++are empty in dev), `tests/e2e/test_w3_secrets_injection.py`. Three assertions followed the new behaviour instead of only the setup:
++the signing-key row, the restore check (names another key now) and the signing part of the runbook round trip.
++New cases in `test_mvp_039_gen_e2e_env.py` and `test_mvp_039_e2e_helpers.py`.
++
++## RED
++
++    test_mvp_209_key_provisioning.py     36 failed, 2 passed   (the 2: LLM_ASSESSOR_TIMEOUT_SECONDS, set already)
++      AssertionError: assert ('HS256', 'true') == ('RS256', 'false')     KeyError: 'SERVICE_TOKEN_PUBLIC_KEYS_JSON'
++      Failed: DID NOT RAISE SecretMissingError                             FileNotFoundError: .../SERVICE_TOKEN_PUBLIC_KEYS_JSON
++    test_mvp_039_gen_e2e_env.py          3 failed, 16 passed   (AUTH_PUBLIC_KEYS_JSON: derive names no source)
++    test_mvp_039_e2e_helpers.py -k 209   2 failed              (the key file is not seen; a line of a key stays visible)
++    test_mvp_349 covers_every_registry   1 failed              (the env-file scan)
++    test_mvp_352 restored_database       1 failed              (AUTH_PRIVATE_KEY_PEM not named)
++
++## GREEN and regression
++
++    tests/deploy (Docker cases skipped)                      792 passed, 68 skipped
++    test_mvp_348 + test_mvp_349, Docker cases                28 passed    (real sops and age: create, rotate, compromise, re-key)
++    test_mvp_040 + test_mvp_045, Docker cases                3 passed     (strict files)
++    tests/deploy with Docker, stopped by me after 18 min     130 passed   (d04 to part of test_mvp_037_backup_restore)
++    tests/scripts                                            294 passed, 27 skipped
++    tests/solace_testing                                     1170 passed, 1 failed; the case is adapted, its file then 25 passed
++    tests/build lint gate + import roots                     18 passed
++    tests/bootstrap (349, 055, 091) + alignment contracts    218 passed, 1 skipped
++    tests/security                                           65 passed
++    16 mutations on a copy                                   16 killed
++
++## Proposed rulings
++
++1. The deploy tools make and read keys with `cryptography` alone, not `solace_security.keys` - the tools image has no jwt or
++   structlog - cost if wrong: about 30 lines twice.
++2. `AUTH_RETIRED_PUBLIC_KEYS_JSON` holds the previous user key only, and each entry must stand under its derived id - bounds how long an
++   old key is trusted, and a private or a service key can never be published there - cost: a second rotation within 30 days logs the
++   older sessions out.
++3. It is mounted at user-service although no program reads it - every strict secret has one mounted file, and the pinned tests rely on
++   that - cost: one needless public file.
++4. A key file has real line breaks; SOPS and env files may hold `\n` escapes - one form for every reader - cost: none known.
++5. The two sources and one line named above were edited outside the list - otherwise the restore runbook would leave revoked sessions
++   alive - cost: a small merge conflict.
++6. The WS-11.16 rows are landed too - the brief gives this task every W4 request to WS-03 - cost: two lines.
++
++## Hand-offs
++
++- **WS-07.10**: blank `SERVICE_TOKEN_PRIVATE_KEY_PEM` / `SERVICE_TOKEN_PUBLIC_KEYS_JSON` means "no key" (plain dev). Files hold a PEM with
++  real line breaks and no trailing one. The user `kid` is the first 16 hex characters of the SHA-256 of the public key (DER
++  SubjectPublicKeyInfo), `registry.derive_value`; let the script print or write the same id. KNOWN-LIMITATIONS 3.4 still says HS256.
++- **WS-08.19**: strict always supplies all four `AUTH_*` values; the HS256 fallback of `identity_wiring.py` can go.
++- **Deployment**: an existing SOPS file needs the ten keys before the next render (`--check` names them), and every user logs in again.
++  A developer with older generated files runs `generate_dev_env --rotate` and `docker compose down -v`.
++- **WS-03.15**: `AUTH_ALGORITHM` and `AUTH_ACCEPT_LEGACY_HS256` are dev-only settings now.
++
++## Not verified: the strict run for the controller
++
++No full stack was started. In this tree, after `. docs/mvp/exec-state/tools/cloud/images/activate.sh` and with images of this tree:
++
++    export PYTHONPATH="$PWD:$PWD/src" TELEMETRY_ENABLED=false SOLACE_REQUIRE_REALINFRA=1 SOLACE_E2E_PROFILE=strict
++    .venv/bin/python -m pytest tests/e2e/test_w0_boot_smoke.py tests/e2e/test_w3_secrets_injection.py \
++      tests/e2e/test_w1_crisis_alerting.py -o addopts= -p no:logging -q
++
++Then the first two files with `SOLACE_E2E_PROFILE=dev`. It must show: login with an RS256 token whose `kid` is the file's (HS256 in
++dev), a chat turn, a page to a provisioned clinician, and no key line in any log. The e2e file itself was only collected here.
++
++`docs/mvp/exec-state/tools/cloud/images/` (`backup-base/`, `build-local.sh`, `source-policy.json`) changed in this worktree at 13:08 UTC;
++that was not this task.
++
++## Fix round 1
++
++Both findings (SPEC-1, MINOR-1) are one defect and are closed: the switch of dev to RS256 named `AUTH_ALGORITHM` only, so every
++dev service still accepted an HS256 user token forged with the shared key.
++
++- `docs/runbooks/secrets.md` names both settings and says what the first one alone leaves open.
++- The same half advice stood in the registry note of `AUTH_ALGORITHM` (so also in `.env.example`, rendered again) and in the
++  docstring of `generate_dev_env.py`; both name `AUTH_ACCEPT_LEGACY_HS256=false` now.
++- No compose or program change: the dev default stays `true` on purpose (plain dev signs HS256).
++
++Tests, in `test_mvp_209_key_provisioning.py`: one reads the settings out of the runbook sentence, renders dev with exactly those, and
++in all nine services requires that the RS256 token passes, a forged HS256 user token is refused and a service token still passes. The
++other holds the registry note and the docstring.
++
++    RED    2 failed, 38 passed    assert None == 'INVALID_TOKEN' (the forged token was accepted); the note names no legacy setting
++    GREEN  40 passed
++    tests/deploy (Docker cases skipped)   794 passed, 68 skipped
++    tests/scripts                         294 passed, 27 skipped
++    tests/solace_testing                  1171 passed
++    tests/build lint gate + import roots  18 passed
++
++The Docker cases were not run again: this round changes prose, one note, one docstring and tests, no command block. The strict run for
++the controller stays as named above.
+diff --git a/docs/runbooks/backup-restore.md b/docs/runbooks/backup-restore.md
+index 01e8932..34b61c8 100644
+--- a/docs/runbooks/backup-restore.md
++++ b/docs/runbooks/backup-restore.md
+@@ -147,7 +147,8 @@ docker compose up -d --wait postgres
+ 3. **Database passwords.** When one was rotated after the restored time, the roles have the old one again: run
+    "Database passwords" of `secrets.md`.
+ 4. **Revoked tokens.** Redis is not backed up. On a new host it has forgotten every revoked session, so rotate the key that
+-   signs the user tokens (`AUTH_SECRET_KEY`) and render again. Every user then has to log in again.
++   signs the user tokens (`AUTH_PRIVATE_KEY_PEM`) and render again. Do it as after a compromise ("Rotate a secret" of
++   `secrets.md`), never with `new_jwt_key`, which keeps the old tokens valid. Every user then has to log in again.
+ 
+ Then start everything:
+ 
+diff --git a/docs/runbooks/secrets.md b/docs/runbooks/secrets.md
+index 84394a2..b257c0b 100644
+--- a/docs/runbooks/secrets.md
++++ b/docs/runbooks/secrets.md
+@@ -8,6 +8,9 @@ re-keys them for staging and production (D-07, IF-22, MVP-348, MVP-349).
+ - A secret is a file, `/run/secrets/<SOURCE>`, that only the containers which read it mount. The container's
+   environment holds its path (`<NAME>_FILE`), never the value, so `docker inspect` shows no secret.
+ - `docker/entrypoint.sh` loads each file into the variable the program reads. Postgres and Grafana load their own.
++- `SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>` is one file per service, the key that signs its service tokens. Only that
++  service mounts it, as `/run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM`; a message of its container names it so. Only
++  user-service mounts `AUTH_PRIVATE_KEY_PEM`, the key that signs the user tokens. Everybody gets the public keysets.
+ - `deploy/env/env-contract.yaml` lists every secret, its format and its readers.
+ 
+ | Profile | Where the files come from |
+@@ -71,7 +74,11 @@ COMPOSE_FILE=docker-compose.yml:docker-compose.secrets.yml
+ - `BASIC_AUTH_PASSWORD` is the password behind `BASIC_AUTH_HASH`. No container mounts it.
+ - If the command prints `SOLACE_SECRETS_GID=...` or `SOLACE_SECRETS_DIR=...`, put that line into `.env`. The containers
+   read the files through that group.
+-- A container that mounts a missing file does not start: compose reports `bind source path does not exist`.
++- A container that mounts a missing file does not start: compose reports `bind source path does not exist`. After an
++  update that added a secret, make the files again with `--rotate` (next lines).
++- User tokens are signed with HS256 in dev. The generated files hold signing keys too: with the overlay, set
++  `AUTH_ALGORITHM` to `RS256` and `AUTH_ACCEPT_LEGACY_HS256` to `false` in `.env`, and dev signs and checks user tokens
++  as strict does. With the first one alone, every service still accepts an HS256 user token, which strict refuses.
+ 
+ **Rotate:** `python -m deploy.env.generate_dev_env --rotate`, then `docker compose down -v` and start again. Rotation
+ replaces every generated value and keeps what you wrote into an optional file. Without `down -v` every service is
+@@ -97,9 +104,11 @@ What the renderer (`python -m deploy.render_secrets`) does:
+   not on a tmpfs. The files of the last render then stay as they are.
+ - **Leave an optional secret out of the file; never write an empty value.** SOPS does not encrypt an empty text, and the
+   check refuses it. The renderer writes an empty file for it, and the feature stays off. Optional are
+-  `ENCRYPTION_RETIRED_KEYS_JSON`, `AUDIT_HMAC_RETIRED_KEYS_JSON`, `AUTH_PRIVATE_KEY_PEM`, `GOOGLE_OAUTH_CLIENT_SECRET`,
+-  `SMS_AUTH_TOKEN` and `ALERTMANAGER_SMTP_PASSWORD`.
+-- It builds `REDIS_URL`, `DATABASE_URL` and `SAFETY_REPO_POSTGRES_DSN` itself. Do not put them into the file.
++  `ENCRYPTION_RETIRED_KEYS_JSON`, `AUDIT_HMAC_RETIRED_KEYS_JSON`, `AUTH_RETIRED_PUBLIC_KEYS_JSON`,
++  `GOOGLE_OAUTH_CLIENT_SECRET`, `SMS_AUTH_TOKEN` and `ALERTMANAGER_SMTP_PASSWORD`.
++- It builds `REDIS_URL`, `DATABASE_URL`, `SAFETY_REPO_POSTGRES_DSN`, `AUTH_PUBLIC_KEYS_JSON`, `AUTH_ACTIVE_KID` and
++  `SERVICE_TOKEN_PUBLIC_KEYS_JSON` itself. Do not put them into the file.
++- It stops on a signing key that is no RSA key of 2048 bits or more, and when two signers hold the same key.
+ - It keeps the three Postgres TLS files that it finds in the directory. They come from `gen_certs`, not from SOPS.
+ 
+ ### Create the file of an environment
+@@ -129,7 +138,8 @@ creation_rules:
+ EOF
+ ```
+ 
+-Generate every value that we choose ourselves. They go from memory into the encrypted file; nobody sees them.
++Generate every value that we choose ourselves, the ten signing keys included. They go from memory into the encrypted file;
++nobody sees them.
+ 
+ ```bash
+ python - <<'PY' | sops --config deploy/secrets/.sops.yaml encrypt --filename-override deploy/secrets/staging.sops.yaml \
+@@ -219,33 +229,48 @@ print(json.dumps(generate_value({v.source: v.format for v in load_registry()}[sy
+ new_value REDIS_PASSWORD
+ ```
+ 
+-The key that signs the user tokens, only when the settings file says `AUTH_ALGORITHM=RS256`. The private key goes straight
+-into the file. The three lines that are shown are public; they belong in the settings file, as the table says. The id must
+-be a new one each time.
++The keys that sign tokens (RS256). The private key goes from memory straight into the encrypted file. The renderer derives
++the public keysets and the key id from it, so there is nothing to set in the settings file.
+ 
+ ```bash
+-new_jwt_key() {
++new_signing_key() {
+   python -c 'import json, sys
+-from cryptography.hazmat.primitives.asymmetric import rsa
+-from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
+-key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+-public = key.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode()
+-private = key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode()
+-print(json.dumps(private.replace("\n", "\\n")))
+-settings = {"AUTH_ALGORITHM": "RS256", "AUTH_ACTIVE_KID": sys.argv[1], "AUTH_PUBLIC_KEYS_JSON": json.dumps({sys.argv[1]: public})}
+-for name, value in settings.items():
+-    print(name, value, sep="=", file=sys.stderr)' "$1" \
+-    | sops set --value-stdin "$FILE" '["AUTH_PRIVATE_KEY_PEM"]'
++from deploy.env.registry import generate_value, load_registry
++if {v.source: v.format for v in load_registry()}.get(sys.argv[1]) != "pem":
++    sys.exit("this is not the name of a signing key")
++print(json.dumps(generate_value("pem")))' "$1" \
++    | sops set --value-stdin "$FILE" "[\"$1\"]"
+ }
+-new_jwt_key staging-2
++new_jwt_key() {   # the user key, planned: keeps the public half of the old one, so its tokens stay valid
++  sops decrypt --output-type json "$FILE" | python -c 'import json, sys
++from deploy.env.registry import derive_value
++key = {"AUTH_PRIVATE_KEY_PEM": json.load(sys.stdin)["AUTH_PRIVATE_KEY_PEM"]}
++print(json.dumps(derive_value("AUTH_PUBLIC_KEYS_JSON", "rsa-user-keyset", key)))' \
++    | sops set --value-stdin "$FILE" '["AUTH_RETIRED_PUBLIC_KEYS_JSON"]' \
++    && new_signing_key AUTH_PRIVATE_KEY_PEM
++}
++new_jwt_key
++new_signing_key SERVICE_TOKEN_PRIVATE_KEY_PEM.safety-service
++```
++
++After a compromise of the user key **never** use `new_jwt_key`: while the old key is in `AUTH_RETIRED_PUBLIC_KEYS_JSON`,
++whoever has it can sign in as any user. Take the retired keys out and replace the key. Every user then has to log in again.
++
++```bash
++if sops decrypt --output-type json "$FILE" | grep -q '"AUTH_RETIRED_PUBLIC_KEYS_JSON"'; then
++  sops unset "$FILE" '["AUTH_RETIRED_PUBLIC_KEYS_JSON"]'
++fi
++new_signing_key AUTH_PRIVATE_KEY_PEM
+ ```
+ 
+ | Secret | How | What happens |
+ |---|---|---|
+ | `REDIS_PASSWORD`, `WEAVIATE_API_KEY`, `GRAFANA_ADMIN_PASSWORD` | `new_value` | Nothing else to do. |
+-| `AUTH_SECRET_KEY` | `new_value` | Every user has to log in again. |
++| `AUTH_SECRET_KEY` | `new_value` | Service tokens only, and the whole stack starts again at the same time. It ends no user session: for that, replace `AUTH_PRIVATE_KEY_PEM` as after a compromise. |
+ | `EMAIL_SMTP_USERNAME`, `EMAIL_SMTP_PASSWORD`, `BASIC_AUTH_HASH`, `ALERTMANAGER_SMTP_PASSWORD`, `SMS_AUTH_TOKEN`, `GOOGLE_OAUTH_CLIENT_SECRET` | `type_secret` | Never `new_value`: a wrong SMTP login stops every crisis page. Send a test mail afterwards. |
+-| `AUTH_PRIVATE_KEY_PEM` | `new_jwt_key` | With RS256 only. In `/etc/solace/staging.env` set `AUTH_ACTIVE_KID` to the new id and add the new public key to `AUTH_PUBLIC_KEYS_JSON`; take the old id out when the old tokens have expired. **After a compromise take it out at once**: while it is there, whoever has the old key can sign in as any user. Every user then has to log in again. |
++| `AUTH_PRIVATE_KEY_PEM` | `new_jwt_key` | Nobody has to log in again. The old public key stays in `AUTH_RETIRED_PUBLIC_KEYS_JSON` until the next rotation. **After a compromise take it out at once**: `new_signing_key AUTH_PRIVATE_KEY_PEM` and the block above. |
++| `AUTH_RETIRED_PUBLIC_KEYS_JSON` | `new_jwt_key` writes it | Only the user key before the current one, and only its public half: a second rotation within 30 days, the longest session, ends the older sessions. `sops unset` it when those 30 days are over. |
++| `SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>` | `new_signing_key` | One of each service. The whole stack starts again at the same time, so the old key needs no overlap. |
+ | `POSTGRES_PASSWORD`, `POSTGRES_MIGRATOR_PASSWORD`, `POSTGRES_SUPERUSER_PASSWORD` | `new_value` | Also change the database: [Database passwords](#database-passwords). |
+ | `ENCRYPTION_MASTER_KEY`, `ENCRYPTION_RETIRED_KEYS_JSON` | the block below | Old records stay readable through `ENCRYPTION_RETIRED_KEYS_JSON`. Never drop an old key while a record or a backup needs it. |
+ | `AUDIT_HMAC_KEY`, `AUDIT_HMAC_RETIRED_KEYS_JSON` | not before WS-09.11 | Until then nothing reads `AUDIT_HMAC_RETIRED_KEYS_JSON`, and older audit rows would no longer verify. |
+@@ -313,8 +338,8 @@ sops rotate -i "$FILE"
+ ```
+ 
+ 1. `updatekeys` changes who can open the file, and `sops rotate` encrypts it with a new data key. Neither changes a value.
+-2. Now rotate every value with the table above, the PHI master key through `ENCRYPTION_RETIRED_KEYS_JSON`. Revoke the
+-   issued ones at their providers.
++2. Now rotate every value with the table above, the PHI master key through `ENCRYPTION_RETIRED_KEYS_JSON` and the user key
++   with the block for a compromise, never with `new_jwt_key`. Revoke the issued ones at their providers.
+ 3. Make a new checkpoint, ship it, render with the new key and start the stack.
+ 4. The owner decides about the values that cannot change, and whether the leak must be reported.
+ 5. Destroy every copy of the old private key, as soon as nobody needs an earlier version of the file. Copies of the old
+diff --git a/scripts/test/gen_e2e_env.py b/scripts/test/gen_e2e_env.py
+index 99eaaad..446daac 100644
+--- a/scripts/test/gen_e2e_env.py
++++ b/scripts/test/gen_e2e_env.py
+@@ -17,7 +17,8 @@ Writes, for docker-compose.test.yml and the e2e_stack fixture (src/solace_testin
+   - in dev, a fresh value for every source the registry marks ``secret`` (``source``, or ``name`` when a row has no
+     source), by the format rules below; docker-compose.yml interpolates them into the files the containers read;
+   - in strict, ``<NAME>_FILE=/run/secrets/<NAME>`` instead of each of those values (IF-22): where the container finds
+-    the secret. The strict compose files read no secret from an env file;
++    the secret (not for a ``NAME.<service>``, which is no variable name). The strict compose files read no secret from
++    an env file;
+   - ``E2E_BASIC_AUTH_PASSWORD``, the plaintext of ``BASIC_AUTH_HASH``, for harness use;
+   - in strict, the registry ``example`` of every non-secret source that is required in strict and has no
+     ``strict_default`` (for example ``DOMAIN``), so the strict render's ``${SOURCE:?...}`` checks pass; and
+@@ -40,16 +41,18 @@ Format rules (a registry secret without one stops the run with ``no format rule
+                USER_SERVICE_FIELD_ENCRYPTION_KEY, EMAIL_SMTP_USERNAME                    secrets.token_urlsafe(32)
+     fernet     FERNET_TOKEN_KEY, FERNET_FIELD_KEY                                        32 random bytes, urlsafe b64
+     bcrypt     BASIC_AUTH_HASH                                                           bcrypt of a fresh password
+-    derived    every source whose registry row has a ``derive`` template                 the template, filled in
++    pem        AUTH_PRIVATE_KEY_PEM and every SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>    an RSA key, with real line breaks
++    derived    every source whose registry row has a ``derive``                          deploy.env.registry.derive_value
+     literal    ENCRYPTION_KEY_ID="e2e-k1", ENCRYPTION_RETIRED_KEYS_JSON="{}"
+     unset      LLM_ANTHROPIC_API_KEY, LLM_PORTKEY_API_KEY (D-04: no stack calls a real provider; the dev LLM is
+                fake-llm as Bedrock, without a key, and the strict LLM is off),
+-               AUTH_PRIVATE_KEY_PEM (unused while AUTH_ALGORITHM=HS256; the W4 RS256 cut-over adds a rule),
++               AUTH_RETIRED_PUBLIC_KEYS_JSON (no retired user key in a fresh stack),
+                SMS_AUTH_TOKEN (the overlay turns SMS off, so nothing reaches a provider),
+                AUDIT_HMAC_RETIRED_KEYS_JSON (no retired audit key in a fresh stack)
+ 
+ EMAIL_SMTP_USERNAME and EMAIL_SMTP_PASSWORD get a value in strict only: the client logs in when it has a username,
+-and only the strict mailpit offers AUTH (over STARTTLS, any credentials).
++and only the strict mailpit offers AUTH (over STARTTLS, any credentials). The signing keys and the keysets derived from
++them exist in strict only too: plain dev signs HS256, and an env file can hold neither a name with a dot nor a keyset.
+ 
+ DIR must be new, empty, or an earlier run: the generator writes ``DIR/.solace-e2e-run`` (RUN_MARKER) and refuses a
+ non-empty DIR without it, so it never restricts or writes into a foreign directory, and the harness deletes only
+@@ -92,7 +95,17 @@ from typing import Any, Final
+ 
+ import yaml
+ 
+-from deploy.env.registry import RegistryError, template_sources
++from deploy.env.registry import (
++    KEY_DERIVATIONS,
++    SERVICE_KEYS,
++    USER_KEY,
++    RegistryError,
++    derive_value,
++    file_content,
++    generate_value,
++    is_service_source,
++    template_sources,
++)
+ 
+ ROOT: Final = Path(__file__).resolve().parents[2]
+ DEFAULT_REGISTRY: Final = ROOT / "deploy" / "env" / "env-contract.yaml"
+@@ -121,9 +134,11 @@ URLSAFE32: Final = frozenset({
+ FERNET: Final = frozenset({"FERNET_TOKEN_KEY", "FERNET_FIELD_KEY"})
+ BCRYPT: Final = frozenset({"BASIC_AUTH_HASH"})
+ LITERALS: Final = {"ENCRYPTION_KEY_ID": "e2e-k1", "ENCRYPTION_RETIRED_KEYS_JSON": "{}"}
+-UNSET: Final = frozenset({"LLM_ANTHROPIC_API_KEY", "LLM_PORTKEY_API_KEY", "AUTH_PRIVATE_KEY_PEM", "SMS_AUTH_TOKEN",
+-                          "AUDIT_HMAC_RETIRED_KEYS_JSON"})
+-STRICT_ONLY: Final = frozenset({"EMAIL_SMTP_USERNAME", "EMAIL_SMTP_PASSWORD"})  # the dev mailpit offers no AUTH
++UNSET: Final = frozenset({"LLM_ANTHROPIC_API_KEY", "LLM_PORTKEY_API_KEY", "SMS_AUTH_TOKEN",
++                          "AUDIT_HMAC_RETIRED_KEYS_JSON", "AUTH_RETIRED_PUBLIC_KEYS_JSON"})
++PEM: Final = frozenset({USER_KEY, *SERVICE_KEYS.values()})
++# the dev mailpit offers no AUTH; dev signs HS256
++STRICT_ONLY: Final = frozenset({"EMAIL_SMTP_USERNAME", "EMAIL_SMTP_PASSWORD"}) | PEM
+ # Alert mails go to mailpit. ops-* is on its recipient allow-list (docker-compose.test.yml).
+ ALERT_MAIL: Final = {"ALERTMANAGER_EMAIL_TO": "ops-alerts@test.invalid", "ALERTMANAGER_EMAIL_FROM": "alerts@test.invalid",
+                      "ALERTMANAGER_SMTP_SMARTHOST": "mailpit:1025"}
+@@ -158,6 +173,8 @@ def rule_for(name: str) -> str | None:
+         return "literal"
+     if name in UNSET:
+         return "unset"
++    if name in PEM:
++        return "pem"
+     if name in URLSAFE32 or name.endswith("_PASSWORD"):
+         return "urlsafe32"
+     return None
+@@ -177,6 +194,8 @@ def _generate(rule: str, name: str, values: dict[str, str]) -> str | None:
+         return bcrypt.hashpw(password.encode("ascii"), bcrypt.gensalt(rounds=BCRYPT_ROUNDS)).decode("ascii")
+     if rule == "literal":
+         return LITERALS[name]
++    if rule == "pem":
++        return file_content("pem", generate_value("pem"))
+     return None  # unset
+ 
+ 
+@@ -205,7 +224,7 @@ def _secret_sources(rows: list[dict[str, Any]], profile: str | None = None) -> l
+ 
+ 
+ def _templates(rows: list[dict[str, Any]], sources: list[str]) -> dict[str, str]:
+-    """``{source: derive template}``; a template may name only generated sources."""
++    """``{source: derive}``; it may need only generated sources."""
+     out = {row.get("source") or row["name"]: str(row["derive"]) for row in rows if row.get("derive")}
+     problems = []
+     for source, template in out.items():
+@@ -375,6 +394,8 @@ def _run(args: argparse.Namespace) -> int:
+     if missing:
+         raise _Exit(2, "\n".join(f"no format rule for {name} (add one to scripts/test/gen_e2e_env.py)"
+                                  for name in missing))
++    if not strict:
++        templates = {name: template for name, template in templates.items() if template not in KEY_DERIVATIONS}
+     command = _certs_command(args.certs_cmd)
+ 
+     out: Path = args.out.resolve()
+@@ -426,14 +447,15 @@ def _run(args: argparse.Namespace) -> int:
+         value = _generate(rule_for(name) or "unset", name, values)
+         if value is not None:
+             values[name] = value
+-    values.update({name: template.format(**values) for name, template in templates.items()})
++    values.update({name: derive_value(name, template, values) for name, template in templates.items()})
+     values.update(operator)
+     if strict:
+         for name in _secret_sources(rows, "strict"):
+             path = secrets_dir / name
+             path.write_text(values.pop(name, ""), encoding="utf-8")
+             _set_mode(path, SECRET_MODE)
+-            values[f"{name}_FILE"] = f"{CONTAINER_SECRETS}/{name}"
++            if not is_service_source(name):
++                values[f"{name}_FILE"] = f"{CONTAINER_SECRETS}/{name}"
+             files.append(name)
+ 
+     _write_env(env_path, values)
+diff --git a/src/solace_testing/e2e.py b/src/solace_testing/e2e.py
+index ce302a3..29fa173 100644
+--- a/src/solace_testing/e2e.py
++++ b/src/solace_testing/e2e.py
+@@ -71,7 +71,8 @@ ALERTMANAGER_FILE = ROOT / "infrastructure" / "test" / "compose" / "alertmanager
+ LLM_DEV_FILE = ROOT / "infrastructure" / "test" / "compose" / "llm-dev.yml"  # dev profile only: strict refuses it
+ ENV_FILE_NAME = "e2e.env"
+ SECRETS_DIR_NAME = "secrets"
+-_SECRET_NAME_RE = re.compile(r"[A-Z][A-Z0-9_]*")   # a registry source; the certificate files have lower-case names
++# a registry source, NAME or NAME.<service>; the certificate files have lower-case names
++_SECRET_NAME_RE = re.compile(r"[A-Z][A-Z0-9_]*(?:\.[a-z][a-z0-9-]*)?")
+ # Written by scripts/test/gen_e2e_env.py into every run dir it creates; only a dir holding it (or an empty one) is
+ # ever deleted by the harness.
+ RUN_MARKER = ".solace-e2e-run"
+@@ -365,8 +366,10 @@ def _run_secrets(env_file: Path) -> dict[str, str]:
+ 
+ 
+ def _hidden_values(env_file: Path) -> set[str]:
+-    """Every value of the run that a message must never show."""
+-    return {v for v in _run_secrets(env_file).values() if len(v) >= 8}
++    """Every value of the run that a message must never show; of a key also each line, because a log shows the lines
++    apart or joined by a written ``\\n``."""
++    values = {v for v in _run_secrets(env_file).values() if len(v) >= 8}
++    return values | {line for v in values for line in v.splitlines() if len(line) >= 8}
+ 
+ 
+ # ---------------------------------------------------------------------------------------------------------------
+diff --git a/tests/deploy/test_mvp_209_key_provisioning.py b/tests/deploy/test_mvp_209_key_provisioning.py
+new file mode 100644
+index 0000000..08ce1b6
+--- /dev/null
++++ b/tests/deploy/test_mvp_209_key_provisioning.py
+@@ -0,0 +1,349 @@
++"""Supports MVP-209 (WS-03.14): each container holds only its own signing key; only user-service holds the user-token
++issuer key; strict rejects legacy HS256; the public keysets match the private keys. Every key here is made by the test."""
++import hashlib
++import json
++import re
++from types import SimpleNamespace
++
++import jwt
++import pytest
++import yaml
++from cryptography.hazmat.primitives import serialization
++from cryptography.hazmat.primitives.asymmetric import ec, rsa
++
++from deploy.env import generate_dev_env
++from deploy.env.generate_dev_env import generate
++from deploy.env.registry import (
++    APP_SERVICES,
++    RegistryError,
++    file_secret_sources,
++    generate_value,
++    load_registry,
++    secret_file_owner,
++    secret_values_for_render,
++)
++from deploy.render_secrets import DictSource, SecretMissingError, SecretRenderError, check_encrypted
++from deploy.render_secrets import render as render_files
++from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager, TokenType
++from solace_security.keys import KeyManager
++from tests.deploy.conftest import REPO
++
++DEV_SECRETS = "docker-compose.secrets.yml"
++FRAGMENTS = ("docker-compose.observability.yml", "docker-compose.backup.yml")
++USER_KEY = "AUTH_PRIVATE_KEY_PEM"
++RETIRED = "AUTH_RETIRED_PUBLIC_KEYS_JSON"
++SERVICE_KEY = "SERVICE_TOKEN_PRIVATE_KEY_PEM"
++SERVICE_KEYS = {name: f"{SERVICE_KEY}.{name}" for name in APP_SERVICES}
++KEYSETS = ("AUTH_PUBLIC_KEYS_JSON", "AUTH_ACTIVE_KID", "SERVICE_TOKEN_PUBLIC_KEYS_JSON")
++RUNBOOK = (REPO / "docs/runbooks/secrets.md").read_text(encoding="utf-8")
++
++
++def _public(private_pem):
++    key = serialization.load_pem_private_key(private_pem.encode(), password=None).public_key()
++    return key.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode()
++
++
++def _kid(public_pem):
++    der = serialization.load_pem_public_key(public_pem.encode()).public_bytes(
++        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
++    return hashlib.sha256(der).hexdigest()[:16]
++
++
++def _pem(key):
++    return key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode()
++
++
++# --- compose ------------------------------------------------------------------------------------------------------
++
++
++def test_each_service_mounts_only_its_own_signing_key(render):
++    r = render("strict", fragments=FRAGMENTS, profiles=("*",))
++    for name in r.services:
++        mounts = r.secret_mounts(name)
++        held = {s: path for s, path in mounts.items() if s.startswith(SERVICE_KEY)}
++        assert held == ({SERVICE_KEYS[name]: f"/run/secrets/{SERVICE_KEY}"} if name in APP_SERVICES else {}), name
++        assert (USER_KEY in mounts) == (name == "user-service"), name
++
++
++@pytest.mark.parametrize("environment", ["staging", "production"])
++def test_strict_is_rs256_whatever_the_env_file_says(render, environment):
++    # an old or a hostile settings file must not switch a validator back to the shared HS256 secret, nor add a key of its own
++    weaker = {"AUTH_ALGORITHM": "HS256", "AUTH_ACCEPT_LEGACY_HS256": "true", "AUTH_ACTIVE_KID": "from-the-env-file",
++              "AUTH_PUBLIC_KEYS_JSON": "from-the-env-file", "SERVICE_TOKEN_PUBLIC_KEYS_JSON": "from-the-env-file"}
++    r = render("strict", environment=environment, env_only=weaker)
++    for name in APP_SERVICES:
++        env = r.services[name]["environment"]
++        assert (env["AUTH_ALGORITHM"], env["AUTH_ACCEPT_LEGACY_HS256"]) == ("RS256", "false"), name
++        assert [env[f"{n}_FILE"] for n in KEYSETS] == [f"/run/secrets/{n}" for n in KEYSETS], name
++    assert "from-the-env-file" not in str(r.config)
++
++
++def _auth(env):
++    """The settings a container builds from its environment."""
++    def value(name):
++        return env.get(f"AUTH_{name}") or None
++    return AuthSettings(secret_key=env["AUTH_SECRET_KEY"], algorithm=env["AUTH_ALGORITHM"], private_key_pem=value("PRIVATE_KEY_PEM"),
++                        active_kid=value("ACTIVE_KID"), public_keys_json=value("PUBLIC_KEYS_JSON"),
++                        accept_legacy_hs256=env["AUTH_ACCEPT_LEGACY_HS256"] == "true")
++
++
++def test_every_strict_service_accepts_the_issuers_tokens_and_no_forged_one(render):
++    r = render("strict")
++    issuer = JWTManager(_auth(r.container_env("user-service")), token_blacklist=InMemoryTokenBlacklist())
++    token = issuer.create_access_token("synthetic-user")
++    assert jwt.get_unverified_header(token)["alg"] == "RS256"
++    shared = r.container_env("safety-service")["AUTH_SECRET_KEY"]
++    forged = jwt.encode(jwt.decode(token, options={"verify_signature": False}), shared, algorithm="HS256")
++    for name in APP_SERVICES:
++        manager = JWTManager(_auth(r.container_env(name)), token_blacklist=InMemoryTokenBlacklist())
++        assert manager.decode_token(token, TokenType.ACCESS).success, name
++        assert not manager.decode_token(forged, TokenType.ACCESS).success, name
++        # service tokens stay on the shared secret until WS-07.10: they must still work between any two services
++        assert manager.decode_token(issuer.create_service_token("safety-service", []), TokenType.SERVICE).success, name
++        if name != "user-service":
++            with pytest.raises(RuntimeError):
++                manager.create_access_token("synthetic-user")
++
++
++def test_every_strict_service_can_prove_who_it_is(render):
++    r = render("strict")
++    for name in APP_SERVICES:
++        env = r.container_env(name)
++        keyset = json.loads(env["SERVICE_TOKEN_PUBLIC_KEYS_JSON"])
++        assert set(keyset) == set(APP_SERVICES) and len(set(keyset.values())) == len(APP_SERVICES), name
++        assert keyset[name] == _public(env[SERVICE_KEY]), name
++
++
++def test_plain_dev_has_no_keys_and_signs_hs256(render):
++    r = render("dev", environment="development")
++    for name in APP_SERVICES:
++        env = r.container_env(name)
++        assert (env["AUTH_ALGORITHM"], env["AUTH_ACCEPT_LEGACY_HS256"]) == ("HS256", "true"), name
++        assert {n: env[n] for n in (*KEYSETS, SERVICE_KEY)} == dict.fromkeys((*KEYSETS, SERVICE_KEY), ""), name
++    token = JWTManager(_auth(r.container_env("user-service")), token_blacklist=InMemoryTokenBlacklist()).create_access_token("u")
++    assert jwt.get_unverified_header(token)["alg"] == "HS256"
++
++
++def test_dev_on_generated_files_has_keys_and_can_be_switched_to_rs256(render):
++    r = render("dev", environment="development", fragments=(DEV_SECRETS,))
++    assert r.container_env("user-service")["AUTH_ALGORITHM"] == "HS256"
++    r = render("dev", environment="development", fragments=(DEV_SECRETS,), overrides={"AUTH_ALGORITHM": "RS256"})
++    token = JWTManager(_auth(r.container_env("user-service")), token_blacklist=InMemoryTokenBlacklist()).create_access_token("u")
++    peer = JWTManager(_auth(r.container_env("memory-service")), token_blacklist=InMemoryTokenBlacklist())
++    assert jwt.get_unverified_header(token)["alg"] == "RS256" and peer.decode_token(token, TokenType.ACCESS).success
++
++
++def test_the_dev_switch_of_the_runbook_checks_user_tokens_as_strict_does(render):
++    # with exactly the lines the runbook tells a developer to set: what strict refuses must not pass in dev
++    bullet, = re.findall(r"^- User tokens are signed with HS256 in dev\..*?(?=\n- |\n\n)", RUNBOOK, re.M | re.S)
++    switch = dict(re.findall(r"`(AUTH_\w+)`\s+to\s+`(\w+)`", bullet))
++    assert switch.get("AUTH_ALGORITHM") == "RS256"
++    r = render("dev", environment="development", fragments=(DEV_SECRETS,), overrides=switch)
++    issuer = JWTManager(_auth(r.container_env("user-service")), token_blacklist=InMemoryTokenBlacklist())
++    token = issuer.create_access_token("synthetic-user")
++    shared = r.container_env("safety-service")["AUTH_SECRET_KEY"]
++    forged = jwt.encode(jwt.decode(token, options={"verify_signature": False}), shared, algorithm="HS256")
++    for name in APP_SERVICES:
++        manager = JWTManager(_auth(r.container_env(name)), token_blacklist=InMemoryTokenBlacklist())
++        assert manager.decode_token(token, TokenType.ACCESS).success, name
++        assert manager.decode_token(forged, TokenType.ACCESS).error_code == "INVALID_TOKEN", name
++        assert manager.decode_token(issuer.create_service_token("safety-service", []), TokenType.SERVICE).success, name
++
++
++@pytest.mark.parametrize("profile", ["dev", "strict"])
++@pytest.mark.parametrize("service,name,value", [
++    ("orchestrator-service", "ORCHESTRATOR_MEMORY_NODE_TIMEOUT_SECONDS", "3"),
++    ("orchestrator-service", "ORCHESTRATOR_WS_MAX_FRAME_BYTES", "8192"),
++    ("orchestrator-service", "ORCHESTRATOR_WS_MESSAGES_PER_MINUTE", "30"),
++    ("safety-service", "LLM_ASSESSOR_TIMEOUT_SECONDS", "1.5")])
++def test_the_requested_settings_are_set_and_registered(render, registry, profile, service, name, value):
++    # hand-offs 208, 606 and 607, and the row that WS-11.16 asked for
++    assert render(profile).services[service]["environment"].get(name) == value
++    row, = (v for v in registry if v.name == name)
++    assert (row.services, row.dev_default, row.strict_default) == ((service,), value, value)
++
++
++# --- the generator ------------------------------------------------------------------------------------------------
++
++
++def test_generated_public_keysets_match_private_keys(tmp_path):
++    generate(tmp_path, with_tls=False)
++    keyset = json.loads((tmp_path / "SERVICE_TOKEN_PUBLIC_KEYS_JSON").read_text(encoding="utf-8"))
++    assert set(keyset) == set(APP_SERVICES)
++    for name in APP_SERVICES:
++        private = serialization.load_pem_private_key((tmp_path / f"SERVICE_TOKEN_PRIVATE_KEY_PEM.{name}").read_bytes(), password=None)
++        public_pem = private.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode()
++        assert keyset[name].strip() == public_pem.strip(), name
++    user = _public((tmp_path / USER_KEY).read_text(encoding="utf-8"))
++    assert json.loads((tmp_path / "AUTH_PUBLIC_KEYS_JSON").read_text(encoding="utf-8")) == {_kid(user): user}
++    assert (tmp_path / "AUTH_ACTIVE_KID").read_text(encoding="utf-8") == _kid(user)
++
++
++# --- the render ---------------------------------------------------------------------------------------------------
++
++
++@pytest.fixture(scope="module")
++def stored():
++    """What a SOPS file holds: every value an operator supplies, the keys on one line each."""
++    rows = load_registry()
++    values = secret_values_for_render(rows, "strict")
++    return {n: values[n].replace("\n", "\\n") for n in file_secret_sources(rows, "strict") if values[n]}
++
++
++def _render(tmp_path, values):
++    render_files("staging", tmp_path / "out", source=DictSource(values), apply_ownership=False, require_tmpfs=False)
++    return {p.name: p.read_text(encoding="utf-8") for p in (tmp_path / "out").iterdir()}
++
++
++def test_the_render_derives_the_public_keysets(tmp_path, stored):
++    assert not set(KEYSETS) & set(stored)      # nobody supplies them
++    files = _render(tmp_path, stored)
++    for source in (USER_KEY, *SERVICE_KEYS.values()):
++        assert files[source] == stored[source].replace("\\n", "\n"), source     # real line breaks, one form for every reader
++    user = _public(files[USER_KEY])
++    assert files["AUTH_ACTIVE_KID"] == _kid(user) and json.loads(files["AUTH_PUBLIC_KEYS_JSON"]) == {_kid(user): user}
++    assert json.loads(files["SERVICE_TOKEN_PUBLIC_KEYS_JSON"]) == {n: _public(files[s]) for n, s in SERVICE_KEYS.items()}
++    assert not [n for n in KEYSETS if "PRIVATE" in files[n]]
++    # either form of a stored key gives the same files
++    assert _render(tmp_path, {n: v.replace("\\n", "\n") for n, v in stored.items()}) == files
++
++
++def test_a_retired_user_key_verifies_but_never_signs(tmp_path, stored):
++    before = _render(tmp_path, stored)
++    old = json.loads(before["AUTH_PUBLIC_KEYS_JSON"])
++    after = _render(tmp_path, stored | {USER_KEY: generate_value("pem"), RETIRED: json.dumps(old)})
++    keyset = json.loads(after["AUTH_PUBLIC_KEYS_JSON"])
++    assert len(keyset) == 2 and after["AUTH_ACTIVE_KID"] not in old and old.items() <= keyset.items()
++    token = KeyManager(active_kid=before["AUTH_ACTIVE_KID"], private_pem=before[USER_KEY]).sign({"sub": "synthetic"})
++    verifier = KeyManager.from_settings(SimpleNamespace(algorithm="RS256", private_key_pem=None, active_kid=None,
++                                                        public_keys_json=after["AUTH_PUBLIC_KEYS_JSON"]))
++    assert jwt.decode(token, verifier.public_pem_for(jwt.get_unverified_header(token)["kid"]), algorithms=["RS256"])
++    # without the retired entry, as after a compromise, the old key is gone
++    gone = _render(tmp_path, stored | {USER_KEY: generate_value("pem")})
++    assert not set(old) & set(json.loads(gone["AUTH_PUBLIC_KEYS_JSON"]))
++
++
++@pytest.mark.parametrize("source", [USER_KEY, SERVICE_KEYS["safety-service"]])
++def test_strict_needs_every_signing_key(tmp_path, stored, source):
++    # without its key user-service would sign HS256 and every other service would refuse its tokens
++    with pytest.raises(SecretMissingError) as caught:
++        _render(tmp_path, {n: v for n, v in stored.items() if n != source})
++    assert caught.value.names == [source] and not (tmp_path / "out").exists()
++
++
++def _bad_keys():
++    small = rsa.generate_private_key(public_exponent=65537, key_size=1024)  # noqa: S505 - the render must refuse it
++    good = rsa.generate_private_key(public_exponent=65537, key_size=2048)
++    locked = good.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
++                                serialization.BestAvailableEncryption(b"synthetic")).decode()
++    return {"text": "synthetic-no-key", "public": _public(_pem(good)), "encrypted": locked,
++            "small": _pem(small), "elliptic": _pem(ec.generate_private_key(ec.SECP256R1()))}
++
++
++@pytest.mark.parametrize("source", [USER_KEY, SERVICE_KEYS["memory-service"]])
++def test_the_render_refuses_what_is_no_usable_key(tmp_path, stored, source):
++    for kind, value in _bad_keys().items():
++        with pytest.raises(SecretRenderError, match=re.escape(source)) as caught:
++            _render(tmp_path, stored | {source: value})
++        assert not [line for line in value.splitlines() if line in str(caught.value)], kind
++        assert not (tmp_path / "out").exists(), kind
++
++
++@pytest.mark.parametrize("first,second", [(SERVICE_KEYS["safety-service"], SERVICE_KEYS["memory-service"]),
++                                          (USER_KEY, SERVICE_KEYS["analytics-service"])])
++def test_two_signers_never_share_a_key(tmp_path, stored, first, second):
++    # with one key for two of them the holder of the one could sign as the other
++    with pytest.raises(SecretRenderError) as caught:
++        _render(tmp_path, stored | {second: stored[first]})
++    assert first in str(caught.value) and second in str(caught.value)
++
++
++def test_a_retired_entry_holds_public_user_keys_only(tmp_path, stored):
++    private = _pem(rsa.generate_private_key(public_exponent=65537, key_size=2048))
++    service = _public(stored[SERVICE_KEYS["safety-service"]].replace("\\n", "\n"))
++    small = _public(_pem(rsa.generate_private_key(public_exponent=65537, key_size=1024)))  # noqa: S505 - as above
++    for text in ("synthetic", "[]", '"synthetic"', '{"synthetic": 1}', json.dumps({"synthetic": "synthetic"}),
++                 json.dumps({_kid(_public(private)): private}),        # it would be published to everybody
++                 json.dumps({"synthetic": _public(private)}),          # an id that no token of this key carries
++                 json.dumps({_kid(small): small}),
++                 json.dumps({_kid(service): service})):                # that service could sign user tokens
++        with pytest.raises(SecretRenderError, match=RETIRED) as caught:
++            _render(tmp_path, stored | {RETIRED: text})
++        assert "synthetic" not in str(caught.value) and "MII" not in str(caught.value)
++
++
++def test_the_check_without_a_key_knows_the_names(tmp_path, stored):
++    enc = "ENC[AES256_GCM,data:AAAA,iv:BBBB,tag:CCCC,type:str]"
++    doc = dict.fromkeys(stored, enc) | {"sops": {"age": [{"recipient": "age1" + "q" * 58, "enc": "synthetic"}]}}
++    path = tmp_path / "staging.sops.yaml"
++    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
++    assert check_encrypted(path) == []
++    own = SERVICE_KEYS["therapy-service"]
++    doc = {n: v for n, v in doc.items() if n != own} | {"AUTH_PUBLIC_KEYS_JSON": enc, f"{SERVICE_KEY}.typing-error": enc}
++    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
++    problems = check_encrypted(path)
++    assert len(problems) == 3 and f"{own}: missing" in problems
++    assert any("AUTH_PUBLIC_KEYS_JSON" in p and "remove it" in p for p in problems)
++
++
++# --- the registry -------------------------------------------------------------------------------------------------
++
++
++def test_the_registry_gives_each_service_one_key_file(registry):
++    rows = {v.source: v for v in registry if v.name == SERVICE_KEY}
++    assert {s: v.services for s, v in rows.items()} == {s: (n,) for n, s in SERVICE_KEYS.items()}
++    assert all((v.secret, v.format, v.required_in_strict) == (True, "pem", True) for v in rows.values())
++    assert [secret_file_owner(registry, s) for s in rows] == [1000] * len(rows)
++    user = next(v for v in registry if v.name == USER_KEY)
++    assert (user.services, user.required_in_strict) == (("user-service",), True)
++    for name in KEYSETS:
++        row = next(v for v in registry if v.name == name)
++        assert row.services == APP_SERVICES and row.derive and row.required_in_strict, name
++
++
++@pytest.mark.parametrize("change", [
++    {"services": ["safety-service", "memory-service"]},     # two containers would hold one key
++    {"services": ["memory-service"]},
++    {"name": "ANOTHER_NAME"},                               # the file is mounted under the name in front of the dot
++    {"secret": False, "required_in_strict": False},
++    {"source": f"{SERVICE_KEY}.Safety"}, {"source": f"{SERVICE_KEY}."}, {"source": f"{SERVICE_KEY}.../x"}])
++def test_a_source_of_one_service_is_read_by_that_service_only(tmp_path, change):
++    data = yaml.safe_load((REPO / "deploy/env/env-contract.yaml").read_text(encoding="utf-8"))
++    row, = (v for v in data["variables"] if v.get("source") == SERVICE_KEYS["safety-service"])
++    row.update(change)
++    path = tmp_path / "contract.yaml"
++    path.write_text(yaml.safe_dump(data), encoding="utf-8")
++    with pytest.raises(RegistryError):
++        load_registry(path)
++
++
++def test_env_example_has_no_line_for_a_key_that_an_env_file_cannot_hold():
++    lines = [line for line in (REPO / ".env.example").read_text(encoding="utf-8").splitlines() if not line.startswith("#")]
++    assert not [line for line in lines if "." in line.split("=", 1)[0]]
++    assert not [line for line in lines if line.split("=", 1)[0] in KEYSETS]
++
++
++# --- the documentation --------------------------------------------------------------------------------------------
++
++
++def test_runbook_puts_generated_signing_keys_only_into_the_sops_file():
++    assert "new_signing_key AUTH_PRIVATE_KEY_PEM" in RUNBOOK and f"{SERVICE_KEY}.<service>" in RUNBOOK
++    body = re.search(r"^new_signing_key\(\) \{\n(.*?)^\}$", RUNBOOK, re.M | re.S).group(1)
++    assert "generate_value" in body and "sops set --value-stdin" in body
++    assert not re.search(r"--out-dir|mktemp|tee|> *[/\"$]", body)     # from memory into the encrypted file
++    assert "deploy/secrets/staging.sops.yaml" in RUNBOOK
++    assert "generate_jwt_keys" not in RUNBOOK and ".env.prod" not in RUNBOOK
++
++
++@pytest.mark.parametrize("name", ["docs/runbooks/secrets.md", "docs/STAGING-BRINGUP.md"])
++def test_no_document_asks_for_a_setting_that_strict_ignores(name):
++    text = (REPO / name).read_text(encoding="utf-8")
++    assert not re.search(r"AUTH_(?:ALGORITHM|ACTIVE_KID|PUBLIC_KEYS_JSON)=", text)
++    assert "log in again" in text
++
++
++def test_whoever_names_the_dev_switch_to_rs256_names_the_legacy_setting_too(registry):
++    # AUTH_ALGORITHM alone leaves dev accepting HS256 user tokens, which strict refuses
++    note, = (v.notes for v in registry if v.name == "AUTH_ALGORITHM")
++    for text in (note, generate_dev_env.__doc__):
++        assert "RS256" in text and "AUTH_ACCEPT_LEGACY_HS256=false" in text, text
+diff --git a/tests/deploy/test_mvp_348_secrets_store.py b/tests/deploy/test_mvp_348_secrets_store.py
+index 6c9df9a..6d1ceea 100644
+--- a/tests/deploy/test_mvp_348_secrets_store.py
++++ b/tests/deploy/test_mvp_348_secrets_store.py
+@@ -1,6 +1,7 @@
+ """MVP-348 (D-07: SOPS + age): strict secrets come from the environment's SOPS file into one root-only 0400 file per
+ secret on a tmpfs, owned by the uid that reads it; any decrypt problem fails closed; no value is printed or kept."""
+ import dataclasses
++import functools
+ import hashlib
+ import json
+ import os
+@@ -20,7 +21,9 @@ from deploy.env.registry import (
+     APP_SERVICES,
+     SECRET_READER_UIDS,
+     SecretOwnershipError,
++    derive_value,
+     file_secret_sources,
++    generate_value,
+     load_registry,
+     secret_file_owner,
+     secret_values_for_render,
+@@ -43,18 +46,27 @@ from tests.deploy.conftest import REPO, _scrubbed_env
+ 
+ TOOLS = json.loads((REPO / "deploy/sops/tools.json").read_text(encoding="utf-8"))
+ ENC = "ENC[AES256_GCM,data:AAAA,iv:BBBB,tag:CCCC,type:str]"
+-DERIVED = {"REDIS_URL", "DATABASE_URL", "SAFETY_REPO_POSTGRES_DSN"}
+-OPTIONAL = {"ENCRYPTION_RETIRED_KEYS_JSON", "AUDIT_HMAC_RETIRED_KEYS_JSON", "AUTH_PRIVATE_KEY_PEM", "GOOGLE_OAUTH_CLIENT_SECRET",
++DERIVED = {"REDIS_URL", "DATABASE_URL", "SAFETY_REPO_POSTGRES_DSN", "AUTH_PUBLIC_KEYS_JSON", "AUTH_ACTIVE_KID",
++           "SERVICE_TOKEN_PUBLIC_KEYS_JSON"}
++OPTIONAL = {"ENCRYPTION_RETIRED_KEYS_JSON", "AUDIT_HMAC_RETIRED_KEYS_JSON", "AUTH_RETIRED_PUBLIC_KEYS_JSON", "GOOGLE_OAUTH_CLIENT_SECRET",
+             "SMS_AUTH_TOKEN", "ALERTMANAGER_SMTP_PASSWORD"}
+ RUNBOOK = REPO / "docs/runbooks/secrets.md"
+ AWS_RUNBOOK = REPO / "infrastructure/aws-staging/DEPLOY.md"
+ posix_only = pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+ 
+ 
++@functools.cache
++def _keys():
++    """A signing key for each source that needs one, made once, and the public half of a retired user key."""
++    names = [s for s, rows in sources(load_registry(), "strict").items() if rows[0].format == "pem"]
++    retired = derive_value("AUTH_PUBLIC_KEYS_JSON", "rsa-user-keyset", {"AUTH_PRIVATE_KEY_PEM": generate_value("pem")})
++    return {name: generate_value("pem") for name in names} | {"AUTH_RETIRED_PUBLIC_KEYS_JSON": retired}
++
++
+ def _store(*, optional=False):
+     """A synthetic value for every secret the operator must supply (with ``optional``: for every one they may)."""
+     names = [s for s in file_secret_sources(load_registry(), "strict") if optional or s not in OPTIONAL]
+-    return {name: f"value-{i:03d}-{'x' * 40}" for i, name in enumerate(names)}
++    return {name: _keys().get(name) or f"value-{i:03d}-{'x' * 40}" for i, name in enumerate(names)}
+ 
+ 
+ def _render(environment, out, values, **kw):
+@@ -711,12 +723,15 @@ def test_the_commands_of_the_runbook_create_rotate_and_rekey_a_file(sops_tools,
+                        for line in supplied.splitlines())
+     assert all(f"| type_secret {name}" in typing for name in typed)
+     decrypt = "sops --decrypt --output-type json /work/secrets/staging.sops.yaml"
+-    keep, one_value, signing_key, master = inner[len(create) - 1:len(create) - 1 + len(rotate)]
++    keep, one_value, signing_key, compromise, master = inner[len(create) - 1:len(create) - 1 + len(rotate)]
+     new_key, switch, *after = inner[len(create) - 1 + len(rotate):]
+     script = "\n".join([
+         "set -eu", "trap 'chmod -R a+rwX /work' EXIT", "ln -s /work/keys /keys",
+         make_key, new_file, typing, check, f"{decrypt} > /work/first.json",
+-        keep, one_value, f"{{ {signing_key}\n}} 2> /work/public.txt", master, f"{decrypt} > /work/second.json",
++        keep, one_value, signing_key, master, f"{decrypt} > /work/second.json",
++        compromise, f"{decrypt} > /work/compromise.json", compromise,   # the second time without a retired key in the file
++        "if new_signing_key AUTH_SECRET_KEY; then exit 10; fi",         # a wrong name changes nothing
++        f"{decrypt} > /work/last.json",
+         new_key, switch, *after, f"{decrypt} > /work/third.json",
+         f"if SOPS_AGE_KEY_FILE=/keys/staging.agekey {decrypt} >/dev/null 2>&1; then exit 9; fi",
+         "python -m deploy.render_secrets --check --env staging --sops-file /work/secrets/staging.sops.yaml",
+@@ -724,24 +739,32 @@ def test_the_commands_of_the_runbook_create_rotate_and_rekey_a_file(sops_tools,
+     ])
+     res = sops_tools(script, work=tmp_path)
+     assert res.returncode == 0, res.stderr[-3000:]
+-    first, second, third = (json.loads((tmp_path / f"{n}.json").read_text(encoding="utf-8")) for n in ("first", "second", "third"))
++    first, second, compromised, last, third = (json.loads((tmp_path / f"{n}.json").read_text(encoding="utf-8"))
++                                               for n in ("first", "second", "compromise", "last", "third"))
+     assert set(first) == set(_store()) and {n: first[n] for n in typed} == typed
+     formats = {s: rows[0].format for s, rows in sources(registry, "strict").items()}
+     assert re.fullmatch(r"[0-9a-f]{64}", first["ENCRYPTION_MASTER_KEY"]) and formats["ENCRYPTION_MASTER_KEY"] == "hex64"
+     changed = {n for n in first if first[n] != second[n]}
+-    assert "ENCRYPTION_MASTER_KEY" in changed and len(changed) == 2
++    signers = {"AUTH_PRIVATE_KEY_PEM", "SERVICE_TOKEN_PRIVATE_KEY_PEM.safety-service"}
++    assert {"ENCRYPTION_MASTER_KEY"} | signers <= changed and len(changed) == 4      # and the one value of new_value
+     assert json.loads(second["ENCRYPTION_RETIRED_KEYS_JSON"]) == {"k1": first["ENCRYPTION_MASTER_KEY"]}
+-    assert third == second
+-    settings = dict(line.split("=", 1) for line in (tmp_path / "public.txt").read_text(encoding="utf-8").splitlines())
+-    assert set(settings) == {"AUTH_ALGORITHM", "AUTH_ACTIVE_KID", "AUTH_PUBLIC_KEYS_JSON"} and settings["AUTH_ALGORITHM"] == "RS256"
++    assert third == last
+     pem = second["AUTH_PRIVATE_KEY_PEM"]                 # one line, as the format of the registry wants it
+     assert "\n" not in pem and _normalize_pem(pem).startswith("-----BEGIN PRIVATE KEY-----\n")
+-    signer = KeyManager(active_kid=settings["AUTH_ACTIVE_KID"], private_pem=_normalize_pem(pem),
+-                        public_keys=json.loads(settings["AUTH_PUBLIC_KEYS_JSON"]))
+-    assert jwt.decode(signer.sign({"sub": "synthetic"}), signer.public_pem_for(signer.active_kid), algorithms=["RS256"])
+-    assert "PRIVATE KEY" not in (tmp_path / "public.txt").read_text(encoding="utf-8")
++    # what the render makes of the file after the planned rotation: a token of the old key still verifies, the new key signs
++    old, new = ({n: derive_value(n, kind, doc) for n, kind in (("kid", "rsa-user-kid"), ("keys", "rsa-user-keyset"))} for doc in (first, second))
++    keyset = json.loads(new["keys"])
++    assert set(keyset) == {old["kid"], new["kid"]} and set(json.loads(second["AUTH_RETIRED_PUBLIC_KEYS_JSON"])) == {old["kid"]}
++    for kid, doc in ((old["kid"], first), (new["kid"], second)):
++        signer = KeyManager(active_kid=kid, private_pem=_normalize_pem(doc["AUTH_PRIVATE_KEY_PEM"]), public_keys=keyset)
++        assert jwt.decode(signer.sign({"sub": "synthetic"}), signer.public_pem_for(kid), algorithms=["RS256"])
++    # after a compromise: another key, and no trace of an earlier one
++    assert all("AUTH_RETIRED_PUBLIC_KEYS_JSON" not in doc for doc in (compromised, last))
++    assert len({doc["AUTH_PRIVATE_KEY_PEM"] for doc in (first, second, compromised, last)}) == 4
++    assert compromised["AUTH_SECRET_KEY"] == last["AUTH_SECRET_KEY"]
+     shown = res.stdout + res.stderr
+-    assert all(v not in shown for doc in (first, second) for v in doc.values()) and "AGE-SECRET-KEY" not in shown
++    assert all(v not in shown for doc in (first, second, compromised, last) for v in doc.values()) and "AGE-SECRET-KEY" not in shown
++    assert "PRIVATE KEY" not in shown and "PUBLIC KEY" not in shown
+     history = list((tmp_path / "secrets/history/staging").iterdir())
+     assert history and all(re.fullmatch(r"\d{8}T\d{6}Z\.sops\.yaml", p.name) for p in history)
+ 
+diff --git a/tests/deploy/test_mvp_349_dev_secrets.py b/tests/deploy/test_mvp_349_dev_secrets.py
+index 381d10d..b134c06 100644
+--- a/tests/deploy/test_mvp_349_dev_secrets.py
++++ b/tests/deploy/test_mvp_349_dev_secrets.py
+@@ -16,11 +16,16 @@ import yaml
+ from deploy.env.registry import (
+     APP_SERVICES,
+     DEV_BLANK_SECRETS,
++    SERVICE_KEYS,
++    USER_KEY,
+     RegistryError,
+     derive_secrets,
+     file_secret_sources,
+     file_variable,
++    generate_value,
++    is_service_source,
+     load_registry,
++    mount_path,
+     secret_values_for_render,
+     sources,
+ )
+@@ -36,11 +41,12 @@ COMMITTED = ["dev-jwt-secret-key-minimum-32-chars", "dev-encryption-key-32-chara
+              "solace-dev-key-change-in-production", "solace_app_dev_only", "solace_migrator_dev_only",
+              "solace_superuser_dev_only", "solace_redis_dev_only", "dev-only-insecure-key-32-bytes!!",
+              "dev-only-insecure-search-hash-salt", "dev-only-insecure-audit-chain-hmac-key"]
+-DERIVED = {"REDIS_URL", "DATABASE_URL", "SAFETY_REPO_POSTGRES_DSN"}
++DERIVED = {"REDIS_URL", "DATABASE_URL", "SAFETY_REPO_POSTGRES_DSN", "AUTH_PUBLIC_KEYS_JSON", "AUTH_ACTIVE_KID",
++           "SERVICE_TOKEN_PUBLIC_KEYS_JSON"}
+ # off unless the operator sets them: a generated value would switch a feature on (a login the dev mail sink
+ # refuses, a Portkey route with a false key)
+ OPTIONAL = {"LLM_PORTKEY_API_KEY", "LLM_ANTHROPIC_API_KEY", "SMS_AUTH_TOKEN", "GOOGLE_OAUTH_CLIENT_SECRET",
+-            "AUTH_PRIVATE_KEY_PEM", "ALERTMANAGER_SMTP_PASSWORD", "ENCRYPTION_RETIRED_KEYS_JSON",
++            "AUTH_RETIRED_PUBLIC_KEYS_JSON", "ALERTMANAGER_SMTP_PASSWORD", "ENCRYPTION_RETIRED_KEYS_JSON",
+             "AUDIT_HMAC_RETIRED_KEYS_JSON"}
+ 
+ # (profile, fragments): plain dev, dev on generated files, strict; each with every service it can start
+@@ -94,7 +100,7 @@ def test_a_strict_secret_is_never_inline_content(render, registry):
+ 
+ def test_strict_ignores_a_secret_left_in_the_env_file(render, registry):
+     # an operator's old .env.prod still holds values: strict must read the files, not that line
+-    names = sorted({v.source for v in _secret_rows(registry, "strict")})
++    names = sorted({v.source for v in _secret_rows(registry, "strict") if not is_service_source(v.source)})   # no variable names
+     r = render("strict", fragments=(OBSERVABILITY, BACKUP), profiles=("*",), env_only={n: "from-the-env-file" for n in names})
+     assert "from-the-env-file" not in str(r.config)
+ 
+@@ -144,7 +150,7 @@ def test_each_container_mounts_exactly_its_secrets(stack, registry):
+     for v in _secret_rows(registry, profile):
+         for svc in v.services:
+             assert svc in r.services, (svc, v.name)
+-            assert r.services[svc]["environment"][file_variable(v)] == f"/run/secrets/{v.source}", (svc, v.name)
++            assert r.services[svc]["environment"][file_variable(v)] == mount_path(v), (svc, v.name)
+             expected.setdefault(svc, set()).add(v.source)
+             seen.add(svc)
+     assert {"postgres", "redis", "grafana", "caddy", "weaviate", "alertmanager", "migrate", "pg-backup", "pg-restore",
+@@ -152,7 +158,8 @@ def test_each_container_mounts_exactly_its_secrets(stack, registry):
+     for name in r.services:
+         mounts = r.secret_mounts(name)
+         assert {s for s in mounts if s not in TLS_FILES} == expected.get(name, set()), name
+-        assert all(target == f"/run/secrets/{source}" for source, target in mounts.items()), name
++        own = {SERVICE_KEYS[name]: "/run/secrets/SERVICE_TOKEN_PRIVATE_KEY_PEM"} if name in SERVICE_KEYS else {}
++        assert all(target == own.get(source, f"/run/secrets/{source}") for source, target in mounts.items()), name
+ 
+ 
+ def test_strict_never_mounts_a_dev_only_secret(render):
+@@ -202,8 +209,10 @@ def _dockerfile(service):
+ 
+ def _start(r, service, directory, change=None):
+     """Run the service's own strict gate on the host, in front of ``echo started``, with one file changed."""
+-    for name, value in (r.secret_files | (change or {})).items():
+-        (directory / name).write_text(value, encoding="utf-8")
++    values = r.secret_files | (change or {})
++    for source, target in r.secret_mounts(service).items():
++        if source not in TLS_FILES:
++            (directory / target.rpartition("/")[2]).write_text(values[source], encoding="utf-8")
+     here = directory.as_posix()
+     script = directory / "gate.sh"
+     script.write_text(r.config["configs"]["strict-require-secrets"]["content"].replace("$$", "$").replace("/run/secrets", here), encoding="utf-8")
+@@ -236,7 +245,7 @@ def test_strict_refuses_an_empty_file_of_every_required_secret(render, registry,
+         for empty in ("", "\n", " \t\r\n"):
+             proc = _start(r, service, tmp_path, {source: empty})
+             assert proc.returncode != 0 and "started" not in proc.stdout, (source, empty)
+-            assert source in proc.stderr, source
++            assert source.partition(".")[0] in proc.stderr, source
+             assert not [n for n, v in r.secret_files.items() if len(v) >= 8 and v in proc.stderr], source
+ 
+ 
+@@ -265,7 +274,8 @@ def test_the_registry_names_the_files_an_operator_supplies(registry):
+ def test_env_example_lists_no_derived_secret_and_says_where_strict_reads(registry):
+     text = (REPO / ".env.example").read_text(encoding="utf-8")
+     listed = {line.split("=", 1)[0] for line in text.splitlines() if "=" in line and not line.startswith("#")}
+-    assert not DERIVED & listed and set(file_secret_sources(registry)) <= listed
++    supplied = {s for s in file_secret_sources(registry) if not is_service_source(s)}
++    assert not DERIVED & listed and supplied <= listed
+     header = " ".join(text.split("\n\n", 1)[0].replace("#", " ").split())
+     assert "never reads a secret from an env file: each one is the file of that name in SOLACE_SECRETS_DIR" in header
+ 
+@@ -285,17 +295,24 @@ def test_env_example_never_asks_for_a_strict_secret_as_a_line(registry):
+     assert "the file ALERTMANAGER_SMTP_PASSWORD" in comments["ALERTMANAGER_SMTP_USERNAME"]
+ 
+ 
+-def test_derived_secrets_carry_their_password(registry):
+-    values = {"REDIS_PASSWORD": "r-pw", "POSTGRES_MIGRATOR_PASSWORD": "m-pw", "POSTGRES_PASSWORD": "a-pw"}
+-    assert derive_secrets(registry, values) == {
++@pytest.fixture(scope="module")
++def signing_keys():
++    """One key of each signer; the derived keysets need them all (test_mvp_209_key_provisioning.py checks those)."""
++    return {source: generate_value("pem") for source in (USER_KEY, *SERVICE_KEYS.values())}
++
++
++def test_derived_secrets_carry_their_password(registry, signing_keys):
++    values = signing_keys | {"REDIS_PASSWORD": "r-pw", "POSTGRES_MIGRATOR_PASSWORD": "m-pw", "POSTGRES_PASSWORD": "a-pw"}
++    derived = derive_secrets(registry, values)
++    assert set(derived) == DERIVED and {n: v for n, v in derived.items() if n in {"REDIS_URL", "DATABASE_URL", "SAFETY_REPO_POSTGRES_DSN"}} == {
+         "REDIS_URL": "redis://:r-pw@redis:6379/0",
+         "DATABASE_URL": "postgresql+asyncpg://solace_migrator:m-pw@postgres:5432/solace",
+         "SAFETY_REPO_POSTGRES_DSN": "postgresql+asyncpg://solace_app:a-pw@postgres:5432/solace"}
+ 
+ 
+-def test_a_derived_secret_without_its_password_is_refused(registry):
++def test_a_derived_secret_without_its_password_is_refused(registry, signing_keys):
+     # never a URL with an empty password
+-    values = {"REDIS_PASSWORD": "", "POSTGRES_MIGRATOR_PASSWORD": "m-pw"}
++    values = signing_keys | {"REDIS_PASSWORD": "", "POSTGRES_MIGRATOR_PASSWORD": "m-pw"}
+     with pytest.raises(RegistryError, match="REDIS_URL.*REDIS_PASSWORD") as caught:
+         derive_secrets(registry, values)
+     assert "m-pw" not in str(caught.value)
+diff --git a/tests/deploy/test_mvp_352_deploy_runbook.py b/tests/deploy/test_mvp_352_deploy_runbook.py
+index 18347b3..b87ebf7 100644
+--- a/tests/deploy/test_mvp_352_deploy_runbook.py
++++ b/tests/deploy/test_mvp_352_deploy_runbook.py
+@@ -16,6 +16,7 @@ import structlog
+ import yaml
+ 
+ from deploy.env.registry import (
++    SERVICE_KEYS,
+     file_secret_sources,
+     load_registry,
+     secret_values_for_render,
+@@ -353,14 +354,20 @@ def test_the_secrets_runbook_warns_about_every_key_that_cannot_change():
+ def test_the_rotation_table_covers_every_secret_of_the_file(registry):
+     # a re-key after a compromise replaces every value "with the table above"
+     section = SECRETS_RUNBOOK.split("\n### Rotate a secret\n", 1)[1].split("\n### ", 1)[0]
+-    named = {n for line in section.splitlines() if line.startswith("| `") for n in re.findall(r"`(\w+)`", line.split("|")[1])}
++    named = {n for line in section.splitlines() if line.startswith("| `") for n in re.findall(r"`([\w.<>]+)`", line.split("|")[1])}
++    assert "SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>" in named
++    named = named - {"SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>"} | set(SERVICE_KEYS.values())
+     assert named == set(file_secret_sources(registry, "strict"))
+ 
+ 
+ def test_the_signing_key_row_says_what_a_compromise_needs():
+     row = next(line for line in SECRETS_RUNBOOK.splitlines() if line.startswith("| `AUTH_PRIVATE_KEY_PEM`"))
+-    for needle in ("new_jwt_key", "AUTH_ACTIVE_KID", "AUTH_PUBLIC_KEYS_JSON", "/etc/solace/staging.env", "compromise", "at once"):
++    for needle in ("new_jwt_key", "AUTH_RETIRED_PUBLIC_KEYS_JSON", "new_signing_key AUTH_PRIVATE_KEY_PEM", "compromise", "at once"):
+         assert needle in row, needle
++    # the key id and the keyset follow the key: a setting for them would do nothing in strict
++    assert "/etc/solace/staging.env" not in row
++    rekey = SECRETS_RUNBOOK.split("\n### Re-key after a compromise\n", 1)[1].split("\n## ", 1)[0]
++    assert "never with `new_jwt_key`" in " ".join(rekey.split())
+ 
+ 
+ @pytest.mark.parametrize("name", ["docs/runbooks/secrets.md", "infrastructure/aws-staging/DEPLOY.md", "docs/STAGING-BRINGUP.md",
+@@ -462,8 +469,11 @@ def test_the_deploy_runbook_makes_the_backup_target_before_the_first_start():
+ 
+ def test_no_app_starts_on_a_restored_database_before_four_checks():
+     text = _step(BACKUP_RUNBOOK, "Before the services start again")
+-    for needle in ("event_outbox", "page", "erased", "again", "Database passwords", "secrets.md", "Redis", "AUTH_SECRET_KEY", "revoked"):
++    for needle in ("event_outbox", "page", "erased", "again", "Database passwords", "secrets.md", "Redis", "AUTH_PRIVATE_KEY_PEM", "revoked"):
+         assert needle in text, needle
++    # AUTH_SECRET_KEY signs no user token in strict (D-03): its rotation would let the revoked sessions live, and so would
++    # a planned rotation of the user key, which keeps the old one valid
++    assert "AUTH_SECRET_KEY" not in text and "never with `new_jwt_key`" in text
+     order = BACKUP_RUNBOOK
+     assert order.index("\n### Before the services start again") < order.index("docker compose up -d --force-recreate")
+ 
+diff --git a/tests/e2e/test_w3_secrets_injection.py b/tests/e2e/test_w3_secrets_injection.py
+index 6bec6f7..7287252 100644
+--- a/tests/e2e/test_w3_secrets_injection.py
++++ b/tests/e2e/test_w3_secrets_injection.py
+@@ -10,9 +10,10 @@ import json
+ import subprocess
+ import time
+ 
++import jwt
+ import pytest
+ 
+-from deploy.env.registry import file_variable, load_registry
++from deploy.env.registry import KEY_DERIVATIONS, file_variable, load_registry, mount_path
+ from solace_testing.e2e import MVP_SERVICES, ComposeError, make_user, new_email, provision_clinician
+ from solace_testing.e2e_manifest import hop
+ 
+@@ -22,6 +23,7 @@ SECRET_ROWS = [row for row in load_registry() if row.secret and row.source and n
+ # every container of the stack that reads a secret (weaviate needs the vector profile, which the stack never sets)
+ READERS = tuple(sorted({s for row in SECRET_ROWS for s in row.services} - {"weaviate"}))
+ CADDY_VARIABLES = {"DOMAIN", "CADDY_ADMIN_EMAIL", "BASIC_AUTH_HASH_FILE", "CADDY_API_SITE", "CADDY_AUTH_SITE"}
++KEY_ID = "AUTH_ACTIVE_KID"   # public, in the header of every user token; user-service logs it when it starts
+ FAULT_TIMEOUT_S = 120.0
+ RECOVERY_TIMEOUT_S = 300.0   # a restarted service needed 134 s on a shared machine at load 42
+ 
+@@ -43,6 +45,21 @@ def _values(stack) -> dict[str, str]:
+     return {name: value for name, value in found.items() if len(value) >= 8}
+ 
+ 
++def _shown(values: dict[str, str], text: str) -> list[str]:
++    """The names of the values that ``text`` shows. A key counts by its lines: a log and a JSON text break it up."""
++    parts = {name: [line for line in value.splitlines() if len(line) >= 8 and not line.startswith("-----")]
++             for name, value in values.items()}
++    return [name for name, lines in parts.items() if any(line in text for line in lines)]
++
++
++def test_every_signer_of_a_strict_run_has_a_key(e2e_stack):
++    with hop("signing_keys"):
++        names = {row.source for row in SECRET_ROWS if row.format == "pem" or row.derive in KEY_DERIVATIONS}
++        strict = e2e_stack.config.profile == "strict"
++        assert len(names) == 13
++        assert [name for name in sorted(names) if (e2e_stack.secret_exists(name) and bool(e2e_stack.secret_value(name))) is not strict] == []
++
++
+ def test_no_container_carries_a_secret_value_in_its_config(e2e_stack):
+     with hop("no_secret_env"):
+         values = _values(e2e_stack)
+@@ -52,7 +69,7 @@ def test_no_container_carries_a_secret_value_in_its_config(e2e_stack):
+             found = _inspect(e2e_stack, service)
+             # substrings, so a password inside a URL counts; Args and Config hold the command, labels and healthcheck
+             shown = json.dumps([found["Config"], found["Args"], found["Path"]], ensure_ascii=False)
+-            leaks[service] = [name for name, value in values.items() if value in shown]
++            leaks[service] = _shown(values, shown)
+         assert {s: names for s, names in leaks.items() if names} == {}
+ 
+ 
+@@ -63,7 +80,7 @@ def test_every_secret_is_named_by_its_file(e2e_stack, service):
+         profile = e2e_stack.config.profile
+         rows = [row for row in SECRET_ROWS if service in row.services and profile in row.profiles]
+         assert rows, service
+-        unnamed = [row.name for row in rows if env.get(file_variable(row)) != f"/run/secrets/{row.source}"]
++        unnamed = [row.name for row in rows if env.get(file_variable(row)) != mount_path(row)]
+         assert unnamed == []
+ 
+ 
+@@ -80,7 +97,12 @@ async def test_accounts_mail_and_the_clinician_command_work_on_file_secrets(e2e_
+     """Register, verify by mail (strict: an SMTP login over STARTTLS) and log in; then the operator's command, which
+     ``docker compose exec`` starts without the image's entry script."""
+     with hop("account_on_file_secrets"):
+-        assert (await make_user(e2e_stack)).access_token
++        token = (await make_user(e2e_stack)).access_token
++        header = jwt.get_unverified_header(token)
++        if e2e_stack.config.profile == "strict":   # and the key id is the one that every service got as a file
++            assert (header["alg"], header["kid"]) == ("RS256", e2e_stack.secret_value(KEY_ID))
++        else:
++            assert header["alg"] == "HS256"
+     with hop("clinician_on_file_secrets"):   # off call: later suites count the pages of the on-call roster
+         clinician = await asyncio.to_thread(provision_clinician, e2e_stack, new_email("clin"), "+15555550123", on_call=False)
+         assert clinician.access_token
+@@ -90,11 +112,11 @@ def test_no_secret_value_appears_in_any_log(e2e_stack):
+     with hop("log_secret_scan"):
+         for service in MVP_SERVICES:
+             assert e2e_stack.call(service, "GET", "/ready").status in (200, 503), service
+-        values = _values(e2e_stack)
++        values = {name: value for name, value in _values(e2e_stack).items() if name != KEY_ID}
+         leaks = {}
+         for service in (*READERS, "mailpit"):
+             text = e2e_stack.logs(service)   # a local that no assertion shows
+-            leaks[service] = [name for name, value in values.items() if value in text]
++            leaks[service] = _shown(values, text)
+         assert {s: names for s, names in leaks.items() if names} == {}
+ 
+ 
+diff --git a/tests/scripts/test_mvp_039_gen_e2e_env.py b/tests/scripts/test_mvp_039_gen_e2e_env.py
+index d0301b2..5f05555 100644
+--- a/tests/scripts/test_mvp_039_gen_e2e_env.py
++++ b/tests/scripts/test_mvp_039_gen_e2e_env.py
+@@ -298,3 +298,54 @@ def test_mvp_037_a_strict_run_has_a_backup_target_of_its_own(tmp_path):
+     (tmp_path / "dev").mkdir()
+     assert _gen(tmp_path / "dev", "--certs-cmd", certs, registry=registry).returncode == 0
+     assert "BACKUP_TARGET_DIR" not in _env(tmp_path / "dev")     # dev runs without the backup fragment
++
++
++KEY_REGISTRY = REGISTRY + (
++    "- {name: AUTH_PRIVATE_KEY_PEM, source: AUTH_PRIVATE_KEY_PEM, services: [user-service], secret: true, format: pem}\n"
++    "- {name: AUTH_RETIRED_PUBLIC_KEYS_JSON, source: AUTH_RETIRED_PUBLIC_KEYS_JSON, services: [user-service], secret: true, format: json}\n"
++    "- {name: AUTH_PUBLIC_KEYS_JSON, source: AUTH_PUBLIC_KEYS_JSON, derive: rsa-user-keyset, services: [x], secret: true}\n"
++    "- {name: AUTH_ACTIVE_KID, source: AUTH_ACTIVE_KID, derive: rsa-user-kid, services: [x], secret: true}\n"
++    "- {name: SERVICE_TOKEN_PUBLIC_KEYS_JSON, source: SERVICE_TOKEN_PUBLIC_KEYS_JSON, derive: rsa-service-keyset, services: [x], secret: true}\n"
++    + "".join(f"- {{name: SERVICE_TOKEN_PRIVATE_KEY_PEM, source: SERVICE_TOKEN_PRIVATE_KEY_PEM.{service}, services: [{service}], "
++              "secret: true, format: pem}\n" for service in (
++                  "orchestrator-service", "user-service", "safety-service", "notification-service", "diagnosis-service",
++                  "memory-service", "therapy-service", "personality-service", "analytics-service")))
++
++
++def test_mvp_209_strict_writes_the_signing_keys_and_their_keysets(tmp_path):
++    import json
++
++    from cryptography.hazmat.primitives import serialization
++
++    from solace_security.keys import KeyManager
++    r = _gen(tmp_path, "--certs-cmd", _fake_certs_cmd(tmp_path), registry=KEY_REGISTRY, profile="strict", environment="production")
++    assert r.returncode == 0, r.stderr
++    files = {p.name: p.read_text(encoding="utf-8") for p in (tmp_path / "run" / "secrets").iterdir()}
++    keyset = json.loads(files["SERVICE_TOKEN_PUBLIC_KEYS_JSON"])
++    assert len(set(keyset.values())) == 9
++    for service, public in keyset.items():
++        private = serialization.load_pem_private_key(files[f"SERVICE_TOKEN_PRIVATE_KEY_PEM.{service}"].encode(), password=None)
++        assert private.public_key() == serialization.load_pem_public_key(public.encode()), service
++    issuer = KeyManager(active_kid=files["AUTH_ACTIVE_KID"], private_pem=files["AUTH_PRIVATE_KEY_PEM"],
++                        public_keys=json.loads(files["AUTH_PUBLIC_KEYS_JSON"]))
++    assert issuer.kids() == [issuer.active_kid] and issuer.sign({"sub": "synthetic"})
++    assert files["AUTH_RETIRED_PUBLIC_KEYS_JSON"] == ""
++    env = _env(tmp_path)
++    assert env["AUTH_PUBLIC_KEYS_JSON_FILE"].strip('"') == "/run/secrets/AUTH_PUBLIC_KEYS_JSON"
++    assert not [name for name in env if "." in name]      # a file name with a dot is no variable
++    assert "BEGIN" not in (tmp_path / "run" / "e2e.env").read_text(encoding="utf-8") + r.stdout + r.stderr
++
++
++def test_mvp_209_dev_gets_no_signing_key(tmp_path):
++    # plain dev signs HS256, and its env file can hold neither the names with a dot nor a keyset
++    r = _gen(tmp_path, "--certs-cmd", _fake_certs_cmd(tmp_path), registry=KEY_REGISTRY)
++    assert r.returncode == 0, r.stderr
++    assert not [name for name in _env(tmp_path) if name.startswith(("SERVICE_TOKEN_", "AUTH_P", "AUTH_ACTIVE", "AUTH_RETIRED"))]
++    assert {p.name for p in (tmp_path / "run" / "secrets").iterdir()} == {"e2e-ca.crt", "mailpit.crt", "mailpit.key"}
++
++
++def test_mvp_209_a_keyset_without_all_its_keys_fails_loud(tmp_path):
++    registry = "\n".join(line for line in KEY_REGISTRY.splitlines() if "PEM.memory-service" not in line) + "\n"
++    r = _gen(tmp_path, "--certs-cmd", _fake_certs_cmd(tmp_path), registry=registry, profile="strict", environment="production")
++    assert r.returncode == 2 and "SERVICE_TOKEN_PRIVATE_KEY_PEM.memory-service" in r.stderr
++    assert not (tmp_path / "run").exists()
+diff --git a/tests/solace_testing/test_mvp_039_e2e_helpers.py b/tests/solace_testing/test_mvp_039_e2e_helpers.py
+index bbb09a5..b00a4c6 100644
+--- a/tests/solace_testing/test_mvp_039_e2e_helpers.py
++++ b/tests/solace_testing/test_mvp_039_e2e_helpers.py
+@@ -340,6 +340,21 @@ def test_mvp_039_secret_value_reads_the_run_whatever_form_it_has(tmp_path):
+         assert not e2e.Stack.secret_exists(stack(strict), name)
+ 
+ 
++@pytest.mark.parametrize("name", ["AUTH_PRIVATE_KEY_PEM", "SERVICE_TOKEN_PRIVATE_KEY_PEM.user-service"])
++def test_mvp_209_a_signing_key_is_a_secret_of_the_run_in_whole_and_in_part(tmp_path, name):
++    _write_run_files(tmp_path)
++    body = ["MIIsyntheticAAAA" * 4, "syntheticBBBBBBB" * 4, "syntheticCCC=="]
++    pem = "\n".join(["-----BEGIN PRIVATE KEY-----", *body, "-----END PRIVATE KEY-----"])
++    (tmp_path / "secrets" / name).write_text(pem, encoding="utf-8")
++    stack = SimpleNamespace(config=SimpleNamespace(env_file=tmp_path / "e2e.env", run_dir=tmp_path))
++    assert e2e.Stack.secret_exists(stack, name) and e2e.Stack.secret_value(stack, name) == pem
++    hidden = e2e._hidden_values(tmp_path / "e2e.env")
++    # a message shows a key as it is, as one JSON string, or in single lines (a log driver splits it)
++    for text in (pem, json.dumps({"key": pem}), f"api | {body[1]}\napi | {body[2]}"):
++        shown = e2e._scrub(text, hidden)
++        assert not [line for line in body if line in shown], text[:20]
++
++
+ def test_mvp_039_no_registry_secret_is_treated_as_public():
+     data = yaml.safe_load((REPO / "deploy" / "env" / "env-contract.yaml").read_text(encoding="utf-8"))
+     secret_sources = {row.get("source") or row["name"] for row in data["variables"] if row.get("secret")}
+diff --git a/tests/solace_testing/test_mvp_039_overlay_w1_env.py b/tests/solace_testing/test_mvp_039_overlay_w1_env.py
+index 83e18de..bb40654 100644
+--- a/tests/solace_testing/test_mvp_039_overlay_w1_env.py
++++ b/tests/solace_testing/test_mvp_039_overlay_w1_env.py
+@@ -145,8 +145,9 @@ def test_mvp_039_alert_mails_go_to_the_ops_mailbox_in_mailpit(render, profile, e
+     assert alertmanager["image"].startswith("prom/alertmanager:")
+ 
+ 
+-# required in strict only: the dev mailpit offers no login
+-STRICT_ONLY = {"EMAIL_SMTP_USERNAME", "EMAIL_SMTP_PASSWORD"}
++# required in strict only: the dev mailpit offers no login, and dev signs HS256, so it has no signing key and no keyset
++STRICT_ONLY = {"EMAIL_SMTP_USERNAME", "EMAIL_SMTP_PASSWORD", "AUTH_PRIVATE_KEY_PEM", "AUTH_PUBLIC_KEYS_JSON",
++               "AUTH_ACTIVE_KID", "SERVICE_TOKEN_PRIVATE_KEY_PEM", "SERVICE_TOKEN_PUBLIC_KEYS_JSON"}
+ 
+ 
+ @pytest.mark.parametrize(("profile", "environment"), STACKS)

@@ -29,6 +29,7 @@ from services.orchestrator_service.src.infrastructure.thread_registry import (
 from services.orchestrator_service.src.langgraph import crisis_screen as cs
 from services.orchestrator_service.src.langgraph.checkpointer import CheckpointAccessError
 from services.orchestrator_service.src.langgraph.graph_builder import CrisisInfo, TurnResult
+from services.orchestrator_service.tests.conftest import token_ok
 from solace_common.request_context import get_current_user_id
 from solace_infrastructure.runtime import ServiceRuntimeSpec, StartupDependencyError
 from solace_security.auth import TokenType
@@ -283,6 +284,18 @@ REFUSED = {
 }
 
 
+def _refused_alone(r):
+    assert _is_not_found(r)
+    return r.json()
+
+
+def _refused_in_batch(r):
+    """The error object of the second message; the first one is answered."""
+    answered, refused = r.json()
+    assert r.status_code == 200 and "error" not in answered and refused["error"]["code"] == "THREAD_NOT_FOUND"
+    return {"crisis": None, **refused}
+
+
 @pytest.mark.parametrize("named", REFUSED.values(), ids=REFUSED)
 @pytest.mark.parametrize("path", ["/chat", "/batch"])
 @pytest.mark.parametrize("text", [CRISIS_TEXT, CALM_TEXT], ids=["crisis", "calm"])
@@ -292,8 +305,9 @@ async def test_mvp_070_a_refused_message_is_screened_and_runs_no_turn(path, name
     sent = {"message": text, **named}
     async with _http(ATTACKER, reg, b) as client:
         r = await client.post(f"{BASE}{path}", json=[{"message": "a"}, sent] if path == "/batch" else sent)
-    assert _is_not_found(r) and b.calls == []
-    assert (r.json()["crisis"] or {}).get("level") == ("CRITICAL" if text is CRISIS_TEXT else None)
+    refused = _refused_in_batch(r) if path == "/batch" else _refused_alone(r)
+    assert [call["message"] for call in b.calls] == (["a"] if path == "/batch" else [])
+    assert (refused["crisis"] or {}).get("level") == ("CRITICAL" if text is CRISIS_TEXT else None)
     if text is CRISIS_TEXT:
         [paged] = b.refused
         assert (paged["user_id"], paged["message"], paged["channel"]) == (ATTACKER, text, "rest")
@@ -366,7 +380,9 @@ async def test_mvp_070_a_foreign_thread_is_refused_also_when_the_registry_says_i
     with capture_logs() as logs:
         async with _http(ATTACKER, reg, b) as client:
             r = await client.post(f"{BASE}{path}", json=[{"message": "a"}, sent] if path == "/batch" else sent)
-    assert _is_not_found(r) and b.calls == [] and (r.json()["crisis"] is not None) is (text is CRISIS_TEXT)
+    refused = _refused_in_batch(r) if path == "/batch" else _refused_alone(r)
+    assert [call["message"] for call in b.calls] == (["a"] if path == "/batch" else [])
+    assert (refused["crisis"] is not None) is (text is CRISIS_TEXT)
     assert [log for log in logs if log["event"] == "thread_registry_unavailable"] == []
 
 
@@ -411,8 +427,11 @@ async def test_mvp_070_a_foreign_thread_in_a_batch_is_refused_while_another_look
     b = FakeBuilder()
     async with _http(ATTACKER, Mixed(), b) as client:
         started = time.monotonic()
-        r = await client.post(f"{BASE}/batch", json=[{"message": CALM_TEXT}, {"message": CALM_TEXT, "thread_id": THREAD}])
-    assert _is_not_found(r) and b.calls == [] and time.monotonic() - started < 1.5
+        r = await client.post(f"{BASE}/batch", json=[{"message": "a"}, {"message": CALM_TEXT, "thread_id": THREAD}])
+        elapsed = time.monotonic() - started
+    assert _refused_in_batch(r) and [call["message"] for call in b.calls] == ["a"]
+    # The other message waits for its own lookup, and gets its turn.
+    assert r.json()[0]["degraded"] == [OUTAGE] and elapsed < 3.5
 
 
 async def test_mvp_070_one_thread_in_a_batch_is_looked_up_once():
@@ -508,7 +527,7 @@ async def test_mvp_070_a_stand_in_is_bound_also_when_the_client_leaves_during_th
 
     reg, b = LateRegistry(), Hangs()
     place = api._Place(UNKNOWN, "s-1", False)
-    turn = asyncio.create_task(api._answer(b, reg, VICTIM, api.ChatMessageRequest(message=CALM_TEXT), time.monotonic() + 3, place))
+    turn = asyncio.create_task(api._answer(b, reg, VICTIM, api.ChatMessageRequest(message=CALM_TEXT), time.monotonic() + 3, place, uuid4()))
     await _until(lambda: b.calls)
     turn.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -593,7 +612,7 @@ async def test_mvp_070_no_history_is_read_when_the_owner_is_not_known(registry):
 @pytest.fixture
 def signed_in():
     manager = MagicMock()
-    manager.validate_access_token_async = AsyncMock(return_value=MagicMock(success=True, payload={"sub": VICTIM}, user_id=VICTIM))
+    manager.validate_access_token_async = AsyncMock(return_value=token_ok(VICTIM))
     with patch("solace_security.middleware._get_jwt_manager", return_value=manager):
         yield
 

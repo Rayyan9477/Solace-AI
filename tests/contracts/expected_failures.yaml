@@ -5,44 +5,4 @@
 # - it adds the provider's verify_provider test: remove the entry.
 # When the provider's test comes first, the task that writes the consumer's files removes the entry.
 version: 1
-entries:
-  - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[orchestrator-therapy]"
-    expected_failing_hop: consumer_contract_files
-    cause: '^AssertionError: no contract file in orchestrator__therapy'
-    target_wave: 2
-    reason: "MVP-357: WS-11.9 writes the contract files (then move the entry to provider_verification); WS-15.11 verifies them and removes the entry"
-  - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[orchestrator-diagnosis]"
-    expected_failing_hop: consumer_contract_files
-    cause: '^AssertionError: no contract file in orchestrator__diagnosis'
-    target_wave: 2
-    reason: "MVP-357: WS-11.10 writes the contract files (then move the entry to provider_verification); WS-16.12 verifies them and removes the entry"
-  - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[orchestrator-memory]"
-    expected_failing_hop: consumer_contract_files
-    cause: '^AssertionError: no contract file in orchestrator__memory'
-    target_wave: 2
-    reason: "MVP-357: WS-11.12 writes the contract files (then move the entry to provider_verification); WS-17.17 verifies them and removes the entry"
-  - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[therapy-memory]"
-    expected_failing_hop: provider_verification
-    cause: '^AssertionError: no memory test verifies therapy__memory'
-    target_wave: 2
-    reason: "MVP-357: WS-17.18 verifies the pair in the memory suite and removes the entry"
-  - test_id: "tests/contracts/test_contract_coverage.py::test_rest_pair_has_contract_files_and_a_provider_verification[client-orchestrator]"
-    expected_failing_hop: provider_verification
-    cause: '^AssertionError: no orchestrator test verifies client__orchestrator'
-    target_wave: 2
-    reason: "MVP-357: WS-11.15 verifies the pair in the orchestrator suite and removes the entry"
-  - test_id: "tests/contracts/test_contract_coverage.py::test_event_contract_has_a_producer_verification[orchestrator-service__user-service:user.erasure.completed]"
-    expected_failing_hop: producer_verification
-    cause: '^AssertionError: no orchestrator test verifies orchestrator__user'
-    target_wave: 3
-    reason: "MVP-357: WS-11.18 erases on user.deleted, verifies its user.erasure.completed and its store names in the orchestrator suite and removes the entry"
-  - test_id: "tests/contracts/test_contract_coverage.py::test_event_contract_has_a_producer_verification[therapy-service__user-service:user.erasure.completed]"
-    expected_failing_hop: producer_verification
-    cause: '^AssertionError: no therapy test verifies therapy__user'
-    target_wave: 3
-    reason: "MVP-357: WS-15.13 erases on user.deleted, verifies its user.erasure.completed and its store names in the therapy suite and removes the entry"
-  - test_id: "tests/contracts/test_contract_coverage.py::test_event_contract_has_a_producer_verification[diagnosis-service__user-service:user.erasure.completed]"
-    expected_failing_hop: producer_verification
-    cause: '^AssertionError: no diagnosis test verifies diagnosis__user'
-    target_wave: 3
-    reason: "MVP-357: WS-16.13 erases on user.deleted, verifies its user.erasure.completed and its store names in the diagnosis suite and removes the entry"
+entries: []

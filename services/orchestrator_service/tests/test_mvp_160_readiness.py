@@ -318,8 +318,16 @@ class _Plane:
 
     def __init__(self, runtime, seconds=0.0):
         self.events, self.stopped, self.attempts, self.seconds = [], False, 0, seconds
+        self.consumers = {}
         runtime.event_plane = self
         runtime.register_shutdown("event_plane", self.stop)
+
+    def subscribe(self, topic, event_types, handler, *, group_id, max_attempts):
+        """The consumer runs from here on, so watching it registers a stop of this plane (MVP-071)."""
+        self.consumers[f"consumer:{group_id}"] = asyncio.create_task(asyncio.Event().wait())
+
+    def long_running_tasks(self):
+        return self.consumers
 
     async def publish(self, event, *, conn=None):
         self.attempts += 1
@@ -372,7 +380,7 @@ async def test_mvp_160_the_stop_waits_for_the_page_that_a_screen_starts_too(comp
 async def test_mvp_160_the_stop_gives_up_on_a_screen_that_does_not_end_and_says_so(composed, monkeypatch):
     never = asyncio.Event()
 
-    async def hanging(*args):
+    async def hanging(*args, **kwargs):
         await never.wait()
 
     monkeypatch.setattr(api, "_page_refused", hanging)

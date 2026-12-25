@@ -15,7 +15,7 @@ from starlette.requests import Request
 
 from infrastructure.api_gateway import rate_limiting
 from infrastructure.api_gateway.rate_limiting import create_solace_rate_limiter
-from solace_clinical import RESOURCES_VERSION, crisis_resources
+from solace_clinical import RESOURCES_VERSION, crisis_resources, resources_version
 from solace_security import rate_limit
 from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager
 from solace_security.rate_limit import (
@@ -138,13 +138,16 @@ def test_strict_service_environment_alone_trusts_one_hop(monkeypatch):
 
 
 class _Jwt:
-    """``good-<user>`` is a signature-valid access token of that user; anything else is not."""
+    """``good-<user>`` is a signature-valid access token of that user, ``good-<user>/<locale>`` one with the claim
+    ``loc``; anything else is not."""
 
     def validate_access_token(self, token):
         if token == "explode":
             raise RuntimeError("no keys")
         ok = token.startswith("good-")
-        return SimpleNamespace(success=ok, user_id=token.removeprefix("good-") if ok else None)
+        user, _, loc = token.removeprefix("good-").partition("/")
+        claims = SimpleNamespace(payload=SimpleNamespace(loc=loc)) if loc else SimpleNamespace()
+        return SimpleNamespace(success=ok, user_id=user if ok else None, **vars(claims))
 
 
 @pytest.fixture
@@ -401,6 +404,38 @@ def test_a_refused_chat_message_still_gets_the_crisis_resources(tokens, path):
     assert denied.json()["crisis_resources"] == crisis_resources()
     assert denied.json()["resources_version"] == RESOURCES_VERSION
     assert int(denied.headers["Retry-After"]) > 0
+
+
+@pytest.mark.parametrize("token, served", [
+    ("good-u1/en-US", "en-US"), ("good-u1/fr-FR", "fr-FR"), ("good-u1/und", "und"), ("good-u1/<script>", "und"),
+    ("good-u1", None), ("forged/fr-FR", None), ("explode", None), (None, None)])
+def test_d29_a_refused_chat_message_gets_the_resources_of_the_locale_in_the_token(monkeypatch, tokens, token, served):
+    """Only a token that the limiter has verified counts. Without one it is the default, as for a missing claim."""
+    monkeypatch.setenv("RATE_LIMIT_OVERRIDES_JSON", '{"chat-message": 1}')
+    spec = SimpleNamespace(service_name="orchestrator-service", environment="development")
+    app = FastAPI()
+    install_rate_limiting(app, spec, force=True)
+    headers = {"authorization": f"Bearer {token}"} if token else {}
+    with TestClient(app) as client:
+        client.post(CHAT, headers=headers, json={"message": "hello"})
+        denied = client.post(CHAT, headers=headers, json={"message": "hello"})
+    assert denied.status_code == 429
+    assert denied.json()["crisis_resources"] == crisis_resources(served)
+    assert denied.json()["resources_version"] == resources_version(served)
+
+
+def test_d29_one_users_locale_never_reaches_the_next_refused_request(monkeypatch, tokens):
+    monkeypatch.setenv("RATE_LIMIT_OVERRIDES_JSON", '{"chat-message": 1}')
+    spec = SimpleNamespace(service_name="orchestrator-service", environment="development")
+    app = FastAPI()
+    install_rate_limiting(app, spec, force=True)
+    with TestClient(app) as client:
+        def refused(headers):
+            client.post(CHAT, headers=headers, json={"message": "hello"})
+            return client.post(CHAT, headers=headers, json={"message": "hello"}).json()["crisis_resources"]
+
+        assert refused({"authorization": "Bearer good-u1/fr-FR"}) == crisis_resources("fr-FR")
+        assert refused({"authorization": "Bearer good-u2"}) == refused({}) == crisis_resources("en-US")
 
 
 def test_a_hand_mounted_limiter_gives_the_crisis_resources_too():

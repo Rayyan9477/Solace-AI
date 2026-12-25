@@ -53,11 +53,11 @@ export PYTHONPATH="$PWD:$PWD/src" ENVIRONMENT=test TELEMETRY_ENABLED=false
   - `briefs/`, `reports/` and `reviews/` (`batch*.json` hold review results).
   - `snapshots/snapshots.log`: checkpoint tree ids.
   - `plan/` holds the schedule DAG.
-- **State:** `docs/mvp/exec-state/HANDOVER.md` has the live state, the unfinished lanes and how to resume. The branch is `claude/sleepy-bell-1va8qc`, not merged; `main` is still at `1a720d3`. Built and reviewed W1 chat tasks, W2 and W3 tasks wait as patches in `docs/mvp/exec-state/pending/` until their barrier; the tracker shows them as `review`.
-  - WS-12.3 (lexicon v1): slices 1 to 5 and fix batches 1 to 3 are committed. Batch 4 (parts A to D) and a small closing batch remain; the unfinished state is in `exec-state/wip/WS-12.3-D.patch`.
-  - The full stack boots in dev and strict (WS-05.21). The crisis E2E stays XFAIL until the pager is wired (WS-13.8).
-  - Before WS-11.2 lands, WS-16.F2 must move the diagnosis service to the shared crisis screen (see the ledger).
-  - Next: follow `plan/W1-next-steps-plan.md`: finish WS-12.3, then the rest of phase A (nearly all of it needs Docker), then phase B. R-2 (no phase-B task before phase A closes) is relaxed in cloud runs: a phase-B task may run in its own git worktree once its real dependencies are done. Those are listed in `briefs/W1-readiness.md`, not in `pick_ready.py`; that file also corrects each brief against the code, so read a task's section before you dispatch it. Read rulings R-1 to R-13 in `plan/W1-preflight-scan.md` and R-14 onward in the next-steps plan first.
+- **State:** `docs/mvp/exec-state/HANDOVER.md` has the live state, the unfinished lanes and how to resume. The branch is `claude/sleepy-bell-1va8qc`, not merged; `main` is still at `1a720d3`.
+  - W0 to W3 are done and on the branch (2026-12-25; barrier log in `docs/mvp/TRACKER.md`): the strict live run of the joined tree passed with no expected failure.
+  - W4 and W5 tasks that are built wait as patches in `docs/mvp/exec-state/pending/` until the W4 barrier; the tracker shows them as `review`. Unfinished lanes are in `exec-state/wip/`.
+  - Next: follow `plan/W4-W5-order.md` with `briefs/W4-W5-readiness.md`, which corrects each brief against the code, so read a task's section before you dispatch it.
+  - WS-12.13 deletes unused files and waits for the owner's word. WS-12.F5 (word list v1.1) comes before the launch.
   - Owner gates: X-15 (clinician for lexicon v1) before W1 clinical sign-off; X-04, X-05, X-14.
   - Work is committed on branches and merged through PRs (D-17 superseded); never merge or push to `main` without the owner.
 - **Tools** (cross-platform, in `docs/mvp/exec-state/tools/`):

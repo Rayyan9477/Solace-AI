@@ -10,7 +10,8 @@ column and the hash of the row before. ``verify_chain`` recomputes it. Rows hold
 ``audit()`` never raises: a login or a crisis page must not depend on it. A lost row shows as the log line
 ``audit_write_failed`` and on ``solace_audit_write_failures_total``.
 
-A route that reads or changes PHI gets its row from ``audit_phi_access``. user-service runs ``audit_chain_verifier``.
+A route that reads or changes PHI gets its row from ``audit_phi_access``, or from ``audit_phi_service_access`` when
+it takes a service token only. user-service runs ``audit_chain_verifier``.
 
 On demand and from the nightly job:
 
@@ -43,10 +44,16 @@ import structlog
 from fastapi import Depends, Request, Response
 from fastapi.exceptions import RequestValidationError
 from prometheus_client import REGISTRY, CollectorRegistry, Gauge, write_to_textfile
+from pydantic import TypeAdapter, ValidationError
 from starlette.exceptions import HTTPException
 
 from .audit import AuditEventType, AuditOutcome, AuditSettings
-from .middleware import AuthenticatedUser, get_current_user
+from .middleware import (
+    AuthenticatedService,
+    AuthenticatedUser,
+    get_current_service,
+    get_current_user,
+)
 from .production_guards import is_strict_environment
 
 if TYPE_CHECKING:
@@ -740,8 +747,10 @@ async def audit_chain_verifier(*, interval_seconds: float = 86400.0, stop_event:
 _EVENT_BY_METHOD = {
     "GET": AuditEventType.PHI_READ, "HEAD": AuditEventType.PHI_READ, "DELETE": AuditEventType.PHI_DELETE,
 }
+_PHI_EVENTS = (AuditEventType.PHI_READ, AuditEventType.PHI_WRITE, AuditEventType.PHI_DELETE)
 _DENIED_STATUS = frozenset({401, 403, 404})
 _UNMATCHED_ROUTE = "__unmatched__"  # as in the metrics; the raw path holds ids
+_ROUTE_UUID = TypeAdapter(UUID)  # the parser that FastAPI uses for an id in a path
 
 
 def _status_of(error: BaseException) -> int:
@@ -756,16 +765,85 @@ def _outcome_of(status_code: int) -> AuditOutcome:
     return AuditOutcome.DENIED if status_code in _DENIED_STATUS else AuditOutcome.FAILURE
 
 
-def _subject_of(request: Request, subject: Callable[[Request], str | None]) -> str | None:
+def route_uuid(value: object) -> str | None:
+    """The canonical form of every spelling of an id that a route accepts (``urn:uuid:<id>`` too), else None."""
     try:
-        return subject(request)
+        return str(_ROUTE_UUID.validate_python(value))
+    except ValidationError:  # its text quotes the input, so it is not logged
+        return None
+
+
+def _subject_of(request: Request, subject: Callable[[Request], str | None]) -> str | None:
+    """What ``subject`` names. A spelling that only a route takes is rewritten, or the writer would lose the person.
+
+    Anything else goes on as it is: the writer stores no text that is no id, only that it was none.
+    """
+    try:
+        named = subject(request)
     except Exception as exc:
         logger.warning("audit_subject_unknown", error_type=type(exc).__name__)
         return None
+    if named is None or _uuid_or_none(named) is not None:
+        return named
+    return route_uuid(named) or named
+
+
+def _check_event_type(event_type: AuditEventType | None) -> None:
+    if event_type is not None and not (isinstance(event_type, AuditEventType) and event_type in _PHI_EVENTS):
+        raise ValueError("event_type must be PHI_READ, PHI_WRITE or PHI_DELETE")
+
+
+@dataclass(frozen=True)
+class _Access:
+    """Who did it and to whom. ``via_service`` is set for a service that acts for the user ``acting_for``."""
+
+    actor_id: str
+    actor_type: ActorType
+    subject_user_id: str | None
+    via_service: str | None
+    acting_for: str | None
+
+
+@contextlib.asynccontextmanager
+async def _audited(
+    request: Request, response: Response, resource_type: str, event_type: AuditEventType | None,
+    access: Callable[[], _Access],
+) -> AsyncIterator[None]:
+    """Run the request and write its row; ``access`` is called after the handler."""
+    route = request.scope.get("route")
+    status_code = 500
+    try:
+        yield
+        # FastAPI hands one Response, without a status, to all dependencies and the handler.
+        status_code = response.status_code or getattr(route, "status_code", None) or 200
+    except BaseException as exc:  # a cancelled request too: the data may have been read
+        status_code = _status_of(exc)
+        raise
+    finally:
+        template = getattr(route, "path", None) or _UNMATCHED_ROUTE
+        details: dict[str, str | int | bool] = {
+            "method": request.method, "route": template, "status_code": status_code,
+        }
+        who = access()
+        if who.via_service:
+            details["via_service"] = who.via_service
+            if _uuid_or_none(who.subject_user_id) != who.acting_for:  # else the subject column names the user
+                details["on_behalf_of"] = who.acting_for
+        await bounded(audit(
+            event_type or _EVENT_BY_METHOD.get(request.method, AuditEventType.PHI_WRITE),
+            actor_id=who.actor_id,
+            actor_type=who.actor_type,
+            action=f"{request.method} {template}",
+            outcome=_outcome_of(status_code),
+            resource_type=resource_type,
+            subject_user_id=who.subject_user_id,
+            details=details,
+        ))
 
 
 def audit_phi_access(
     resource_type: str, *, subject: Callable[[Request], str | None] | None = None,
+    event_type: AuditEventType | None = None,
 ) -> Callable[..., AsyncIterator[None]]:
     """A dependency that writes one audit row for each request to a PHI route.
 
@@ -778,7 +856,10 @@ def audit_phi_access(
 
     ``subject`` names the patient. It runs after the handler, so a route that reads the patient from its body can keep
     the id while it runs. Without it the subject is the caller: pass it on every route where a clinician can ask for
-    the data of another person.
+    the data of another person. It may return any spelling of a UUID that a route accepts; other text is never stored.
+
+    ``event_type`` is ``PHI_READ``, ``PHI_WRITE`` or ``PHI_DELETE`` (``ValueError`` for any other value). Without it
+    the method decides: GET and HEAD read, DELETE deletes, every other one writes. Set it on a read by POST.
 
     For an on-behalf-of token the actor is the calling service. The detail ``on_behalf_of`` then names the user it acted
     for, unless that user is the subject.
@@ -790,42 +871,53 @@ def audit_phi_access(
 
     A normal reply is sent before the row is written. An error reply is sent after it and waits a second at most.
     """
+    _check_event_type(event_type)
 
     async def _dependency(
         request: Request, response: Response, principal: AuthenticatedUser = Depends(get_current_user),
     ) -> AsyncIterator[None]:
-        route = request.scope.get("route")
-        status_code = 500
-        try:
-            yield
-            # FastAPI hands one Response, without a status, to all dependencies and the handler.
-            status_code = response.status_code or getattr(route, "status_code", None) or 200
-        except BaseException as exc:  # a cancelled request too: the data may have been read
-            status_code = _status_of(exc)
-            raise
-        finally:
-            template = getattr(route, "path", None) or _UNMATCHED_ROUTE
-            details: dict[str, str | int | bool] = {
-                "method": request.method, "route": template, "status_code": status_code,
-            }
+        def _access() -> _Access:
             via_service = None
             if principal.is_service_token:  # a user token can carry this name in its own claims
                 via_service = principal.via_service or principal.metadata.get("via_service")
-            subject_user_id = principal.user_id if subject is None else _subject_of(request, subject)
-            if via_service:
-                details["via_service"] = via_service
-                if _uuid_or_none(subject_user_id) != principal.user_id:  # else the subject column names the user
-                    details["on_behalf_of"] = principal.user_id
-            await bounded(audit(
-                _EVENT_BY_METHOD.get(request.method, AuditEventType.PHI_WRITE),
+            return _Access(
                 actor_id=via_service or principal.user_id,
                 actor_type="service" if via_service else "user",
-                action=f"{request.method} {template}",
-                outcome=_outcome_of(status_code),
-                resource_type=resource_type,
-                subject_user_id=subject_user_id,
-                details=details,
-            ))
+                subject_user_id=principal.user_id if subject is None else _subject_of(request, subject),
+                via_service=via_service,
+                acting_for=principal.user_id,
+            )
+
+        async with _audited(request, response, resource_type, event_type, _access):
+            yield
+
+    return _dependency
+
+
+def audit_phi_service_access(
+    resource_type: str, *, subject: Callable[[Request], str | None], event_type: AuditEventType | None = None,
+) -> Callable[..., AsyncIterator[None]]:
+    """``audit_phi_access`` for a route behind a service token (``get_current_service``), which has no user.
+
+    The actor is the calling service. ``subject`` is required: a service has no data of its own. For an on-behalf-of
+    token ``via_service`` is set, and ``on_behalf_of`` names that user when the subject column does not.
+    """
+    _check_event_type(event_type)
+
+    async def _dependency(
+        request: Request, response: Response, service: AuthenticatedService = Depends(get_current_service),
+    ) -> AsyncIterator[None]:
+        def _access() -> _Access:
+            return _Access(
+                actor_id=service.service_name,
+                actor_type="service",
+                subject_user_id=_subject_of(request, subject),
+                via_service=service.service_name if service.on_behalf_of else None,
+                acting_for=service.on_behalf_of,
+            )
+
+        async with _audited(request, response, resource_type, event_type, _access):
+            yield
 
     return _dependency
 

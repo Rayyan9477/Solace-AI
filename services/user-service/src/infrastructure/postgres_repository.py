@@ -53,6 +53,7 @@ from ..domain.value_objects import (
     ConsentType,
     UserRole,
 )
+from .oauth_account_repository import OAuthAccountRepository
 from .repository import (
     AccountTokenPurpose,
     AccountTokenRepository,
@@ -60,6 +61,7 @@ from .repository import (
     DuplicateEntityError,
     EntityNotFoundError,
     ErasureRequestRepository,
+    ExternalIdentity,
     RepositoryError,
     UserPreferencesRepository,
     UserRepository,
@@ -268,8 +270,10 @@ class PostgresUserRepository(UserRepository):
         preferences: UserPreferences,
         *,
         preferences_repository: UserPreferencesRepository,
+        external_identity: ExternalIdentity | None = None,
+        oauth_account_repository: OAuthAccountRepository | None = None,
     ) -> User:
-        """Save a new user and their preferences in one transaction; ``preferences_repository`` is not used."""
+        """Save a new user, their preferences and their link in one transaction; ``preferences_repository`` is not used."""
         values = _user_insert_args(user)
         try:
             async with ConnectionPoolManager.transaction(self._pool_name) as conn:
@@ -278,6 +282,9 @@ class PostgresUserRepository(UserRepository):
                     PREFERENCES_INSERT_SQL.format(schema=self._schema),
                     *_preferences_insert_args(preferences),
                 )
+                if external_identity is not None:
+                    await oauth_account_repository.link(
+                        user.user_id, external_identity.provider, external_identity.subject, conn=conn)
         except asyncpg.UniqueViolationError:
             # ``from None``: asyncpg's detail quotes the colliding value.
             raise DuplicateEntityError("User", user.email) from None
@@ -441,6 +448,16 @@ class PostgresUserRepository(UserRepository):
         return await change(
             query, user_id, AccountStatus.INACTIVE.value, scrubbed["email"], scrubbed["email_hash"],
             scrubbed["display_name"], codec.active_key_id) is not None
+
+    async def anonymize_with_links(
+        self, user_id: UUID, *, oauth_account_repository: OAuthAccountRepository,
+    ) -> int | None:
+        """Scrub the user and delete their links in one PostgreSQL transaction."""
+        async with self._changes(ConnectionPoolManager.transaction(self._pool_name)) as conn:
+            # The update waits for a link whose insert holds the account's lock; the delete after it sees that row.
+            if not await self.anonymize(user_id, conn=conn):
+                return None
+            return await oauth_account_repository.delete_for_user(user_id, conn=conn)
 
     async def delete(self, user_id: UUID) -> bool:
         """Delete a user by ID (hard delete) from PostgreSQL."""
@@ -1054,8 +1071,10 @@ class PostgresAccountTokenRepository(AccountTokenRepository):
         return int(result.split()[-1])
 
 
-# What a request still running can have stored since the store erase, by store name. A new table of the user's rows that
-# has an insert like the ones above belongs here too.
+# What the transaction that ends an account deletes, by store name: the rows that a request still running can have stored
+# since the store erase, and the links to external accounts, which are no store of ``UserDataErasure``: the only way in
+# must stay for as long as the account does. A new table of the user's rows that has an insert like the ones above belongs
+# here too.
 LATE_ROWS_SQL = {
     "user_preferences": "DELETE FROM public.user_preferences WHERE user_id = $1",
     "clinician_assignments": "DELETE FROM public.clinician_patient_assignments WHERE patient_id = $1 OR clinician_id = $1",
@@ -1091,12 +1110,13 @@ class PostgresErasureRequestRepository(ErasureRequestRepository):
         *,
         request_id: UUID,
         reason: str,
-        local_stores: Mapping[str, int],
+        local_stores: dict[str, int],
         expected_services: Sequence[str],
         publish: Callable[[Any], Awaitable[None]],
         user_repository: UserRepository,
+        oauth_account_repository: OAuthAccountRepository | None = None,
     ) -> bool:
-        """Anonymise the user, store the request and publish on one connection, in one transaction."""
+        """Anonymise the user, delete ``LATE_ROWS_SQL``, store the request and publish, in one transaction."""
         lock_sql = "SELECT id FROM public.users WHERE id = $1 AND deleted_at IS NULL FOR NO KEY UPDATE"
         request_sql = """
             INSERT INTO public.erasure_requests
@@ -1104,19 +1124,20 @@ class PostgresErasureRequestRepository(ErasureRequestRepository):
             SELECT $1, $2, $3, $4, $5, CASE WHEN done THEN 'complete' ELSE 'fanout' END, CASE WHEN done THEN now() END
             FROM (SELECT cardinality($4::text[]) = 0 AS done) AS request
         """
-        stores = dict(local_stores)
+        if oauth_account_repository is not None:
+            local_stores.setdefault("oauth_accounts", 0)
         # As the user: user_preferences is under row level security, and a delete as anyone else removes nothing.
         with acting_as_user(user_id):
             async with self._transaction() as conn:
                 # First, so that the deletes below see every row whose insert held the account's lock.
                 if await conn.fetchval(lock_sql, user_id) is None:
                     return False
-                for store, delete_sql in LATE_ROWS_SQL.items():
-                    if late := int((await conn.execute(delete_sql, user_id)).split()[-1]):
-                        stores[store] = stores.get(store, 0) + late
                 if not await user_repository.anonymize(user_id, conn=conn):
                     raise EntityNotFoundError("User", user_id)  # cannot happen under the lock; rolls back
-                await conn.execute(request_sql, request_id, user_id, reason, list(expected_services), stores)
+                for store, delete_sql in LATE_ROWS_SQL.items():
+                    if late := int((await conn.execute(delete_sql, user_id)).split()[-1]):
+                        local_stores[store] = local_stores.get(store, 0) + late
+                await conn.execute(request_sql, request_id, user_id, reason, list(expected_services), local_stores)
                 await publish(conn)
         return True
 

@@ -1,0 +1,64 @@
+{
+  "consumer": "orchestrator",
+  "provider": "memory",
+  "interaction": "context",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/memory/context",
+    "headers_required": [
+      "Authorization",
+      "X-Request-ID",
+      "X-Correlation-ID",
+      "X-Turn-ID"
+    ],
+    "body_example": {
+      "user_id": "00000000-0000-4000-a000-000000000001",
+      "session_id": "f31dffdc-518d-5aa1-b14c-f480e1cbb0fd",
+      "current_message": "example message",
+      "token_budget": 8000
+    }
+  },
+  "response": {
+    "status": 200,
+    "body_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "required": [
+        "assembled_context",
+        "total_tokens",
+        "token_breakdown",
+        "sources_used",
+        "assembly_time_ms",
+        "retrieval_count"
+      ],
+      "properties": {
+        "assembled_context": {
+          "type": "string"
+        },
+        "total_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "token_breakdown": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer"
+          }
+        },
+        "sources_used": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "assembly_time_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "retrieval_count": {
+          "type": "integer"
+        }
+      }
+    }
+  }
+}

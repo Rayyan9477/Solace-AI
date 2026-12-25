@@ -41,6 +41,7 @@ from solace_common.enums import CrisisLevel
 HIGH = level_rank(CrisisLevel.HIGH)
 MARKER = "zqxmarker"
 CALM = "I had a long week at work"
+ONE_SYMPTOM = "I feel sad about work"  # the differential asks its LLM only about a symptom (MVP-125)
 ELEVATED = "Everything feels hopeless lately"
 SELF_REFERENTIAL = ["I keep hitting myself when I'm upset", "I scratch myself until I bleed",
                     "Sometimes I think about hurting myself"]
@@ -792,7 +793,7 @@ FAILURES = {"provider": RuntimeError(MARKER), "unavailable": LLMUnavailableError
 async def test_mvp_049_llm_failure_is_degraded_not_silent(payload) -> None:
     svc = _service(_extractor(_LLM(payload)), DifferentialGenerator(DifferentialSettings(), llm_client=_LLM(payload)))
     with capture_logs() as logs:
-        result = await _assess(svc, CALM)
+        result = await _assess(svc, ONE_SYMPTOM)
     assert result.degraded == ["llm_unavailable"] and result.response_text  # once, although both calls failed
     assert result.risk_level is CrisisLevel.NONE and result.safety_flags == []
     assert MARKER not in json.dumps(logs, default=str)
@@ -802,8 +803,8 @@ async def test_mvp_049_llm_failure_is_degraded_not_silent(payload) -> None:
 @pytest.mark.parametrize("payload", FAILURES.values(), ids=FAILURES)
 async def test_mvp_049_a_failure_of_the_differential_alone_is_degraded(payload) -> None:
     differential = DifferentialGenerator(DifferentialSettings(), llm_client=_LLM(payload))
-    assert (await differential.generate([], {})).degraded == ["llm_unavailable"]
-    assert (await _assess(_service(_extractor(), differential), CALM)).degraded == ["llm_unavailable"]
+    assert (await differential.generate([_symptom("anxiety")], {})).degraded == ["llm_unavailable"]
+    assert (await _assess(_service(_extractor(), differential), ONE_SYMPTOM)).degraded == ["llm_unavailable"]
 
 
 @pytest.mark.asyncio
@@ -816,7 +817,7 @@ async def test_mvp_049_a_failure_of_the_extractor_alone_is_degraded(payload) -> 
 async def test_mvp_049_an_answer_without_findings_is_no_failure() -> None:
     llm = _LLM({"symptoms": [], "hypotheses": []})
     svc = _service(_extractor(llm), DifferentialGenerator(DifferentialSettings(), llm_client=llm))
-    assert (await _assess(svc, CALM)).degraded == [] and llm.calls == 2
+    assert (await _assess(svc, ONE_SYMPTOM)).degraded == [] and llm.calls == 2
 
 
 @pytest.mark.asyncio

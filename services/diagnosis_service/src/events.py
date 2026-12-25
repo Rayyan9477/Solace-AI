@@ -3,6 +3,7 @@ Solace-AI Diagnosis Service - Domain Events.
 Event definitions and dispatcher for diagnosis workflow.
 """
 from __future__ import annotations
+from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -22,6 +23,11 @@ SERVICE_NAME = "diagnosis-service"
 
 # Safety flags whose name differs from the solace_clinical category code of the same risk (used by ``domain.risk``).
 _FLAG_TO_CATEGORY = {"harm_to_others": "homicidal_ideation"}
+
+# ``diagnosis.completed`` knows three severities.
+_COMPLETED_SEVERITY = {"MINIMAL": "MILD", "MILD": "MILD", "MODERATE": "MODERATE", "MODERATELY_SEVERE": "MODERATE",
+                       "SEVERE": "SEVERE"}
+_REDACTED = "redacted"  # the value that the outbox filter puts there too
 
 EventHandler = Callable[["DiagnosisEvent"], Awaitable[None]]
 
@@ -119,6 +125,7 @@ class DiagnosisRecordedEvent(DiagnosisEvent):
     dsm5_code: str | None = None
     severity: SeverityLevel = SeverityLevel.MILD
     confidence: Decimal = Decimal("0.5")
+    requires_clinical_review: bool = False
 
 
 @dataclass
@@ -177,6 +184,10 @@ def to_kafka_event(event: DiagnosisEvent) -> Any:
 
     Maps diagnosis completion events to canonical schemas. Returns None for internal-only events, a safety flag
     included (the service publishes the crisis event itself), or if solace_events is not available.
+
+    ``diagnosis.completed`` leaves the service, so it holds neither the name nor the code of a diagnosis (D-24): the
+    outbox would replace and count them (``solace_events.payload_policy``). The record keeps both.
+    ``stepped_care_level`` 0 means "not instrument-assessed": this service scores no questionnaire.
     """
     try:
         from solace_events.schemas import (
@@ -201,17 +212,24 @@ def to_kafka_event(event: DiagnosisEvent) -> Any:
         primary = None
         if event.primary_diagnosis:
             severity_str = event.severity.value if hasattr(event.severity, "value") else str(event.severity)
-            severity_map = {"MILD": "MILD", "MODERATE": "MODERATE", "SEVERE": "SEVERE"}
+            if event.confidence < Decimal("0.50"):
+                confidence = Confidence.LOW
+            elif event.confidence < Decimal("0.70"):
+                confidence = Confidence.MODERATE
+            elif event.confidence < Decimal("0.85"):
+                confidence = Confidence.HIGH
+            else:
+                confidence = Confidence.VERY_HIGH
             primary = ClinicalHypothesis(
-                condition_code=event.dsm5_code or "unspecified",
-                condition_name=event.primary_diagnosis,
-                confidence=Confidence.MODERATE,
+                condition_code=_REDACTED,
+                condition_name=_REDACTED,
+                confidence=confidence,
                 evidence_summary="",
-                severity=severity_map.get(severity_str.upper(), "MODERATE"),
+                severity=_COMPLETED_SEVERITY.get(severity_str.upper(), "MODERATE"),
             )
         return KafkaDiagnosisCompleted(
             **base, assessment_id=event.record_id, primary_hypothesis=primary,
-            stepped_care_level=0,
+            stepped_care_level=0, requires_clinical_review=event.requires_clinical_review,
         )
 
     return None
@@ -223,9 +241,8 @@ class EventDispatcher:
     def __init__(self) -> None:
         self._handlers: dict[str, list[EventHandler]] = {}
         self._global_handlers: list[EventHandler] = []
-        self._event_log: list[DiagnosisEvent] = []
+        self._event_log: deque[DiagnosisEvent] = deque(maxlen=1000)
         self._log_events: bool = True
-        self._max_log_size: int = 1000
         self._stats = {"events_dispatched": 0, "handlers_called": 0}
 
     def subscribe(self, event_type: str, handler: EventHandler) -> None:
@@ -248,8 +265,6 @@ class EventDispatcher:
         self._stats["events_dispatched"] += 1
         if self._log_events:
             self._event_log.append(_without_user_text(event))
-            if len(self._event_log) > self._max_log_size:
-                self._event_log = self._event_log[-self._max_log_size:]
         logger.debug("event_dispatched", event_type=event.event_type, event_id=str(event.event_id))
         handlers = self._handlers.get(event.event_type, []) + self._global_handlers
         for handler in handlers:
@@ -257,7 +272,8 @@ class EventDispatcher:
                 await handler(event)
                 self._stats["handlers_called"] += 1
             except Exception as e:
-                logger.error("handler_error", event_type=event.event_type, error=str(e))
+                # Only the type is logged: the error's text may quote the event.
+                logger.error("handler_error", event_type=event.event_type, error_type=type(e).__name__)
 
     async def dispatch_many(self, events: list[DiagnosisEvent]) -> None:
         """Dispatch multiple events."""
@@ -271,6 +287,15 @@ class EventDispatcher:
         else:
             filtered = list(self._event_log)
         return filtered[-limit:]
+
+    def purge_user(self, user_id: UUID, before: datetime | None = None) -> int:
+        """Drop the logged events of an erased user (GDPR), all or those from ``before``: they name symptoms and
+        hypotheses. Returns how many."""
+        kept = [e for e in self._event_log if e.user_id != user_id or (before is not None and e.timestamp >= before)]
+        purged = len(self._event_log) - len(kept)
+        if purged:
+            self._event_log = deque(kept, maxlen=self._event_log.maxlen)
+        return purged
 
     def clear_log(self) -> None:
         """Clear the event log."""

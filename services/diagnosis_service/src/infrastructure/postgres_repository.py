@@ -1,8 +1,13 @@
 """
 Solace-AI Diagnosis Service - PostgreSQL Repository Implementation.
 
-PostgreSQL-backed repository for diagnosis session and record persistence.
-Uses asyncpg for async database operations with connection pooling.
+PostgreSQL-backed repository for diagnosis session and record persistence, on the service's one
+default pool (``solace_app``, FORCE row level security): outside ``acting_as_user`` reads return
+nothing and writes are refused.
+
+``DIAGNOSIS_PHI_FIELDS`` is encrypted at rest with the IF-13 codec, bound to ``table.column`` and the
+row's ``user_id``. A JSONB column in it holds one JSON string: the encrypted ``json.dumps`` of its
+value. A stored value that cannot be read raises ``PHIDecryptError``; it is never read as empty.
 
 Architecture Layer: Infrastructure
 Principles: Repository Pattern, Dependency Inversion
@@ -10,12 +15,17 @@ Principles: Repository Pattern, Dependency Inversion
 from __future__ import annotations
 
 import json
+import re
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import UUID
 
 import structlog
+
+from solace_infrastructure.database import ConnectionPoolManager
+from solace_security.phi_codec import PHICodec, PHIDecryptError
 
 from ..domain.entities import (
     DiagnosisRecordEntity,
@@ -23,6 +33,7 @@ from ..domain.entities import (
     HypothesisEntity,
     SymptomEntity,
 )
+from ..domain.models import SessionEndSuperseded, SessionErased
 from ..schemas import (
     ConfidenceLevel,
     DiagnosisPhase,
@@ -31,17 +42,23 @@ from ..schemas import (
 )
 from .repository import DiagnosisRepositoryPort
 
-try:
-    from solace_infrastructure.database import ConnectionPoolManager
-    from solace_infrastructure.feature_flags import FeatureFlags
-except ImportError:
-    ConnectionPoolManager = None
-    FeatureFlags = None
-
 if TYPE_CHECKING:
-    from solace_infrastructure.postgres import PostgresClient
+    from solace_events.schemas import BaseEvent
 
 logger = structlog.get_logger(__name__)
+_J = TypeVar("_J", list, dict)
+
+# Encrypted at rest. The phase, the severity, the confidence and the review fields stay readable.
+DIAGNOSIS_PHI_FIELDS: dict[str, tuple[str, ...]] = {
+    "diagnosis_sessions": ("messages", "safety_flags", "summary", "session_metadata", "recommendations"),
+    "diagnosis_records": (
+        "primary_diagnosis", "dsm5_code", "icd11_code", "symptom_summary", "supporting_evidence",
+        "differential_diagnoses", "clinician_notes", "recommendations", "assessment_scores",
+    ),
+}
+_SESSIONS, _RECORDS = DIAGNOSIS_PHI_FIELDS
+# Keeps an end of a session and the erasure of its user apart, until the transaction is over. Ends share it.
+_ERASURE_LOCK = "hashtext('diagnosis_erasure:' || $1::text)"
 
 
 def _decimal_encoder(obj: Any) -> Any:
@@ -58,60 +75,112 @@ def _decimal_encoder(obj: Any) -> Any:
 class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
     """PostgreSQL implementation of diagnosis repository."""
 
-    POOL_NAME = "diagnosis_db"
+    POOL_NAME = "default"
 
-    def __init__(self, client: PostgresClient, schema: str = "public") -> None:
-        import re as _re
-        assert _re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', schema), f"Invalid schema name: {schema}"
-        self._client = client
-        self._schema = schema
+    def __init__(self, codec: PHICodec, schema: str = "public") -> None:
+        if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", schema):
+            raise ValueError(f"Invalid schema name: {schema}")
+        self._codec = codec
         # Table names from config, not user input
-        self._sessions_table = f"{schema}.diagnosis_sessions"
-        self._records_table = f"{schema}.diagnosis_records"
+        self._sessions_table = f"{schema}.{_SESSIONS}"
+        self._records_table = f"{schema}.{_RECORDS}"
+        self._details_tables = (f"{schema}.diagnosis_hypotheses", f"{schema}.diagnosis_symptoms")
         self._stats = {"sessions_saved": 0, "records_saved": 0, "queries": 0, "deletes": 0}
 
     def _acquire(self):
-        """Get connection from ConnectionPoolManager or legacy client."""
-        if ConnectionPoolManager is not None and FeatureFlags is not None and FeatureFlags.is_enabled("use_connection_pool_manager"):
-            return ConnectionPoolManager.acquire(self.POOL_NAME)
-        if self._client is not None:
-            return self._client.acquire()
-        raise Exception("No database connection available.")
+        """Get a connection from the service's default pool; it carries the acting user for RLS."""
+        return ConnectionPoolManager.acquire(self.POOL_NAME)
+
+    def _transaction(self):
+        """The same connection with an open transaction: every write of the block is kept, or none."""
+        return ConnectionPoolManager.transaction(self.POOL_NAME)
+
+    def _encrypt(self, field: str, value: str | None, owner_id: UUID) -> str | None:
+        return self._codec.encrypt(value, field=field, owner_id=owner_id)
+
+    def _encrypt_json(self, field: str, value: list | dict, owner_id: UUID) -> str | None:
+        return self._encrypt(field, json.dumps(value, default=_decimal_encoder), owner_id)
+
+    def _decrypt(self, row: dict[str, Any], table: str, column: str) -> str | None:
+        return self._codec.decrypt(row[column], field=f"{table}.{column}", owner_id=row["user_id"])
+
+    def _decrypt_json(self, row: dict[str, Any], table: str, column: str, kind: type[_J]) -> _J:
+        """Decrypt a JSONB PHI column. Clear JSON goes through the codec too, which refuses it in strict."""
+        stored = row[column]
+        text = stored if isinstance(stored, str) else json.dumps(stored)
+        text = self._decrypt({**row, column: text}, table, column)
+        try:
+            value = json.loads(text)
+        except ValueError:  # it holds the whole plaintext, so it is not chained
+            value = None
+        if not isinstance(value, kind):
+            raise PHIDecryptError(f"malformed JSON for field {table}.{column}")
+        return value
+
+    async def save_completed_session(
+        self,
+        session: DiagnosisSessionEntity,
+        record: DiagnosisRecordEntity | None,
+        *,
+        event: BaseEvent | None = None,
+        publish: Callable[..., Awaitable[UUID]] | None = None,
+        is_erased: Callable[[UUID], Awaitable[bool]] | None = None,
+    ) -> None:
+        """Save an ended session, its record if it has one, and the outbox row of ``event``: all of them or none.
+
+        ``publish`` is the event plane's: it writes the outbox row on the connection of this transaction. Its error,
+        like any other, rolls everything back and is raised.
+
+        An erasure cannot see rows that are not committed. So it waits for this transaction and deletes them then, or
+        this one waits for the delete, and ``is_erased``, which is asked under the lock, knows of it: ``SessionErased``.
+        """
+        async with self._transaction() as conn:
+            await conn.execute(f"SELECT pg_advisory_xact_lock_shared({_ERASURE_LOCK})", str(session.user_id))
+            if is_erased is not None and await is_erased(session.user_id):
+                raise SessionErased(session.id)
+            await self._write_session(conn, session)
+            if record is not None:
+                await self._write_record(conn, record)
+            if event is not None and publish is not None:
+                await publish(event, conn=conn)
+        self._stats["sessions_saved"] += 1
+        self._stats["records_saved"] += record is not None
+        logger.debug("completed_session_saved_postgres", session_id=str(session.id), record=record is not None)
 
     async def save_session(self, session: DiagnosisSessionEntity) -> None:
         """Save a diagnosis session to PostgreSQL."""
+        async with self._transaction() as conn:
+            await self._write_session(conn, session)
+        self._stats["sessions_saved"] += 1
+        logger.debug("session_saved_postgres", session_id=str(session.id))
+
+    async def _write_session(self, conn: Any, session: DiagnosisSessionEntity) -> None:
+        """Insert or update the row of the session on ``conn``. ``ended_at`` is the moment that the content is from: an
+        older end does not replace a later one, whichever commits first (``SessionEndSuperseded``)."""
         session.touch()
 
         # JSON storage chosen for MVP simplicity. Relational tables
         # (diagnosis_symptoms, diagnosis_hypotheses) exist in migration for
         # future per-symptom/per-hypothesis querying. Migrate to relational
         # writes post-MVP for optimized clinical analytics queries.
-        # Serialize symptoms and hypotheses to JSON
-        symptoms_json = json.dumps(
-            [self._symptom_to_dict(s) for s in session.symptoms],
-            default=_decimal_encoder,
-        )
-        hypotheses_json = json.dumps(
-            [self._hypothesis_to_dict(h) for h in session.hypotheses],
-            default=_decimal_encoder,
-        )
-        messages_json = json.dumps(session.messages)
-        metadata_json = json.dumps(session.metadata, default=_decimal_encoder)
-        recommendations_json = json.dumps(session.recommendations)
+        details = {
+            "symptoms": [self._symptom_to_dict(s) for s in session.symptoms],
+            "hypotheses": [self._hypothesis_to_dict(h) for h in session.hypotheses],
+        }
+        if session.metadata:
+            details["metadata"] = session.metadata
 
         query = f"""
             INSERT INTO {self._sessions_table} (
-                id, user_id, session_number, phase, symptoms, hypotheses,
-                primary_hypothesis_id, messages, safety_flags, started_at,
-                ended_at, is_active, summary, recommendations, metadata,
-                created_at, updated_at, version
+                id, user_id, session_number, phase, primary_hypothesis_id,
+                messages, safety_flags, started_at, ended_at, is_active,
+                summary, recommendations, session_metadata,
+                created_at, updated_at, version, encryption_key_id
             ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17
             )
             ON CONFLICT (id) DO UPDATE SET
                 phase = EXCLUDED.phase,
-                symptoms = EXCLUDED.symptoms,
-                hypotheses = EXCLUDED.hypotheses,
                 primary_hypothesis_id = EXCLUDED.primary_hypothesis_id,
                 messages = EXCLUDED.messages,
                 safety_flags = EXCLUDED.safety_flags,
@@ -119,34 +188,35 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
                 is_active = EXCLUDED.is_active,
                 summary = EXCLUDED.summary,
                 recommendations = EXCLUDED.recommendations,
-                metadata = EXCLUDED.metadata,
+                session_metadata = EXCLUDED.session_metadata,
                 updated_at = EXCLUDED.updated_at,
-                version = EXCLUDED.version
+                version = EXCLUDED.version,
+                encryption_key_id = EXCLUDED.encryption_key_id
+            WHERE ({self._sessions_table}.ended_at > EXCLUDED.ended_at) IS NOT TRUE
         """
-        async with self._acquire() as conn:
-            await conn.execute(
-                query,
-                session.id,
-                session.user_id,
-                session.session_number,
-                session.phase.value,
-                symptoms_json,
-                hypotheses_json,
-                session.primary_hypothesis_id,
-                messages_json,
-                session.safety_flags,
-                session.started_at,
-                session.ended_at,
-                session.is_active,
-                session.summary,
-                recommendations_json,
-                metadata_json,
-                session.created_at,
-                session.updated_at,
-                session.version,
-            )
-            self._stats["sessions_saved"] += 1
-            logger.debug("session_saved_postgres", session_id=str(session.id))
+        owner = session.user_id
+        result = await conn.execute(
+            query,
+            session.id,
+            owner,
+            session.session_number,
+            session.phase.value,
+            session.primary_hypothesis_id,
+            self._encrypt_json(f"{_SESSIONS}.messages", session.messages, owner),
+            self._encrypt_json(f"{_SESSIONS}.safety_flags", session.safety_flags, owner),
+            session.started_at,
+            session.ended_at,
+            session.is_active,
+            self._encrypt(f"{_SESSIONS}.summary", session.summary, owner),
+            self._encrypt_json(f"{_SESSIONS}.recommendations", session.recommendations, owner),
+            self._encrypt_json(f"{_SESSIONS}.session_metadata", details, owner),
+            session.created_at,
+            session.updated_at,
+            session.version,
+            self._codec.active_key_id,
+        )
+        if result.split()[-1] == "0":
+            raise SessionEndSuperseded(session.id)
 
     async def get_session(self, session_id: UUID) -> DiagnosisSessionEntity | None:
         """Get a session by ID from PostgreSQL."""
@@ -157,6 +227,12 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
             if row is None:
                 return None
             return self._row_to_session(dict(row))
+
+    async def get_session_end(self, session_id: UUID) -> datetime | None:
+        """When the stored session ended. Reads no PHI."""
+        self._stats["queries"] += 1
+        async with self._acquire() as conn:
+            return await conn.fetchval(f"SELECT ended_at FROM {self._sessions_table} WHERE id = $1", session_id)
 
     async def get_active_session(self, user_id: UUID) -> DiagnosisSessionEntity | None:
         """Get active session for user from PostgreSQL."""
@@ -191,31 +267,23 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
     async def delete_session(self, session_id: UUID) -> bool:
         """Delete a session from PostgreSQL."""
         query = f"DELETE FROM {self._sessions_table} WHERE id = $1"
-        async with self._acquire() as conn:
+        async with self._transaction() as conn:
             result = await conn.execute(query, session_id)
-            deleted = result.split()[-1] != "0"
-            if deleted:
-                self._stats["deletes"] += 1
-                logger.debug("session_deleted_postgres", session_id=str(session_id))
-            return deleted
-
-    @staticmethod
-    def _current_encryption_key_id() -> str:
-        """Encryption key id for the NOT-NULL column. Uses the configured PHI
-        encryptor's current key, or a stable default when encryption is off."""
-        try:
-            from solace_infrastructure.database.base_models import get_phi_encryptor
-            enc = get_phi_encryptor()
-            if enc is not None:
-                return getattr(
-                    enc._encryptor._key_manager, "current_key_id", "primary"
-                ) or "primary"
-        except Exception:
-            pass
-        return "primary"
+        deleted = result.split()[-1] != "0"
+        if deleted:
+            self._stats["deletes"] += 1
+            logger.debug("session_deleted_postgres", session_id=str(session_id))
+        return deleted
 
     async def save_record(self, record: DiagnosisRecordEntity) -> None:
         """Save a diagnosis record to PostgreSQL."""
+        async with self._transaction() as conn:
+            await self._write_record(conn, record)
+        self._stats["records_saved"] += 1
+        logger.debug("record_saved_postgres", record_id=str(record.id))
+
+    async def _write_record(self, conn: Any, record: DiagnosisRecordEntity) -> None:
+        """Insert or update the row of the record on ``conn``."""
         record.touch()
 
         query = f"""
@@ -224,9 +292,10 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
                 confidence, severity, symptom_summary, supporting_evidence,
                 differential_diagnoses, recommendations, assessment_scores,
                 clinician_notes, reviewed, reviewed_by, reviewed_at,
+                requires_clinical_review, confidence_level,
                 created_at, updated_at, version, encryption_key_id
             ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23
             )
             ON CONFLICT (id) DO UPDATE SET
                 primary_diagnosis = EXCLUDED.primary_diagnosis,
@@ -243,41 +312,41 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
                 reviewed = EXCLUDED.reviewed,
                 reviewed_by = EXCLUDED.reviewed_by,
                 reviewed_at = EXCLUDED.reviewed_at,
+                requires_clinical_review = EXCLUDED.requires_clinical_review,
+                confidence_level = EXCLUDED.confidence_level,
                 updated_at = EXCLUDED.updated_at,
                 version = EXCLUDED.version,
                 encryption_key_id = EXCLUDED.encryption_key_id
         """
-        # REV-04: diagnosis_records.encryption_key_id is NOT NULL with no server
-        # default; the raw INSERT bypasses the ORM before_insert listener that
-        # would set it, so provide it explicitly or every insert fails.
-        key_id = getattr(record, "encryption_key_id", None) or self._current_encryption_key_id()
-        async with self._acquire() as conn:
-            await conn.execute(
-                query,
-                record.id,
-                record.user_id,
-                record.session_id,
-                record.primary_diagnosis,
-                record.dsm5_code,
-                record.icd11_code,
-                float(record.confidence),
-                record.severity.value,
-                record.symptom_summary,
-                record.supporting_evidence,
-                record.differential_diagnoses,
-                record.recommendations,
-                json.dumps(record.assessment_scores),
-                record.clinician_notes,
-                record.reviewed,
-                record.reviewed_by,
-                record.reviewed_at,
-                record.created_at,
-                record.updated_at,
-                record.version,
-                key_id,
-            )
-            self._stats["records_saved"] += 1
-            logger.debug("record_saved_postgres", record_id=str(record.id))
+        owner = record.user_id
+        await conn.execute(
+            query,
+            record.id,
+            owner,
+            record.session_id,
+            self._encrypt(f"{_RECORDS}.primary_diagnosis", record.primary_diagnosis, owner),
+            self._encrypt(f"{_RECORDS}.dsm5_code", record.dsm5_code, owner),
+            self._encrypt(f"{_RECORDS}.icd11_code", record.icd11_code, owner),
+            float(record.confidence),
+            record.severity.value,
+            self._encrypt_json(f"{_RECORDS}.symptom_summary", record.symptom_summary, owner),
+            self._encrypt_json(f"{_RECORDS}.supporting_evidence", record.supporting_evidence, owner),
+            self._encrypt_json(f"{_RECORDS}.differential_diagnoses", record.differential_diagnoses, owner),
+            self._encrypt_json(f"{_RECORDS}.recommendations", record.recommendations, owner),
+            self._encrypt_json(f"{_RECORDS}.assessment_scores", record.assessment_scores, owner),
+            self._encrypt(f"{_RECORDS}.clinician_notes", record.clinician_notes, owner),
+            record.reviewed,
+            record.reviewed_by,
+            record.reviewed_at,
+            # Never left to the default of the column, which says that no clinician has to look (WS-16.2).
+            record.requires_clinical_review,
+            record.confidence_level,
+            record.created_at,
+            record.updated_at,
+            record.version,
+            # REV-04: NOT NULL without a server default.
+            self._codec.active_key_id,
+        )
 
     async def get_record(self, record_id: UUID) -> DiagnosisRecordEntity | None:
         """Get a diagnosis record by ID from PostgreSQL."""
@@ -308,16 +377,12 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
         """Delete all data for a user (GDPR) from PostgreSQL."""
         deleted_count = 0
 
-        async with self._acquire() as conn:
-            # Delete sessions
-            sessions_query = f"DELETE FROM {self._sessions_table} WHERE user_id = $1"
-            result = await conn.execute(sessions_query, user_id)
-            deleted_count += int(result.split()[-1])
-
-            # Delete records
-            records_query = f"DELETE FROM {self._records_table} WHERE user_id = $1"
-            result = await conn.execute(records_query, user_id)
-            deleted_count += int(result.split()[-1])
+        async with self._transaction() as conn:
+            await conn.execute(f"SELECT pg_advisory_xact_lock({_ERASURE_LOCK})", str(user_id))  # after every open end
+            # The sessions come last: the other rows would go with them in a cascade that nobody counts.
+            for table in (self._records_table, *self._details_tables, self._sessions_table):
+                result = await conn.execute(f"DELETE FROM {table} WHERE user_id = $1", user_id)
+                deleted_count += int(result.split()[-1])
 
         self._stats["deletes"] += deleted_count
         logger.info("user_data_deleted_postgres", user_id=str(user_id), deleted_count=deleted_count)
@@ -329,7 +394,7 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
         """Get history of a specific symptom for user from PostgreSQL."""
         self._stats["queries"] += 1
         query = f"""
-            SELECT symptoms FROM {self._sessions_table}
+            SELECT user_id, session_metadata FROM {self._sessions_table}
             WHERE user_id = $1
             ORDER BY created_at DESC
         """
@@ -337,10 +402,8 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
         async with self._acquire() as conn:
             rows = await conn.fetch(query, user_id)
             for row in rows:
-                symptoms_data = row["symptoms"]
-                if isinstance(symptoms_data, str):
-                    symptoms_data = json.loads(symptoms_data)
-                for s_data in symptoms_data:
+                details = self._decrypt_json(dict(row), _SESSIONS, "session_metadata", dict)
+                for s_data in details.get("symptoms", []):
                     if s_data.get("name", "").lower() == symptom_name.lower():
                         symptoms.append(self._dict_to_symptom(s_data))
 
@@ -420,7 +483,7 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
         try:
             severity = SeverityLevel.from_string(data.get("severity", "mild"))
         except ValueError:
-            logger.warning("unknown_severity_level", severity=data.get("severity"), fallback="MILD")
+            logger.warning("unknown_severity_level", fallback="MILD")
             severity = SeverityLevel.MILD
         return SymptomEntity(
             id=UUID(data["id"]),
@@ -454,7 +517,7 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
         try:
             severity = SeverityLevel.from_string(data.get("severity", "mild"))
         except ValueError:
-            logger.warning("unknown_severity_level", severity=data.get("severity"), fallback="MILD")
+            logger.warning("unknown_severity_level", fallback="MILD")
             severity = SeverityLevel.MILD
 
         return HypothesisEntity(
@@ -482,43 +545,24 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
 
     def _row_to_session(self, row: dict[str, Any]) -> DiagnosisSessionEntity:
         """Convert a database row to a DiagnosisSessionEntity."""
-        # Parse JSON fields
-        symptoms_data = row.get("symptoms", [])
-        if isinstance(symptoms_data, str):
-            symptoms_data = json.loads(symptoms_data)
-
-        hypotheses_data = row.get("hypotheses", [])
-        if isinstance(hypotheses_data, str):
-            hypotheses_data = json.loads(hypotheses_data)
-
-        messages = row.get("messages", [])
-        if isinstance(messages, str):
-            messages = json.loads(messages)
-
-        metadata = row.get("metadata", {})
-        if isinstance(metadata, str):
-            metadata = json.loads(metadata)
-
-        recommendations = row.get("recommendations", [])
-        if isinstance(recommendations, str):
-            recommendations = json.loads(recommendations)
+        details = self._decrypt_json(row, _SESSIONS, "session_metadata", dict)
 
         return DiagnosisSessionEntity(
             id=row["id"],
             user_id=row["user_id"],
             session_number=row.get("session_number", 1),
             phase=DiagnosisPhase(row.get("phase", "rapport")),
-            symptoms=[self._dict_to_symptom(s) for s in symptoms_data],
-            hypotheses=[self._dict_to_hypothesis(h) for h in hypotheses_data],
+            symptoms=[self._dict_to_symptom(s) for s in details.get("symptoms", [])],
+            hypotheses=[self._dict_to_hypothesis(h) for h in details.get("hypotheses", [])],
             primary_hypothesis_id=row.get("primary_hypothesis_id"),
-            messages=messages,
-            safety_flags=row.get("safety_flags", []),
+            messages=self._decrypt_json(row, _SESSIONS, "messages", list),
+            safety_flags=self._decrypt_json(row, _SESSIONS, "safety_flags", list),
             started_at=row.get("started_at", datetime.now(timezone.utc)),
             ended_at=row.get("ended_at"),
             is_active=row.get("is_active", True),
-            summary=row.get("summary"),
-            recommendations=recommendations,
-            metadata=metadata,
+            summary=self._decrypt(row, _SESSIONS, "summary"),
+            recommendations=self._decrypt_json(row, _SESSIONS, "recommendations", list),
+            metadata=details.get("metadata", {}),
             created_at=row.get("created_at", datetime.now(timezone.utc)),
             updated_at=row.get("updated_at", datetime.now(timezone.utc)),
             version=row.get("version", 1),
@@ -526,28 +570,26 @@ class PostgresDiagnosisRepository(DiagnosisRepositoryPort):
 
     def _row_to_record(self, row: dict[str, Any]) -> DiagnosisRecordEntity:
         """Convert a database row to a DiagnosisRecordEntity."""
-        assessment_scores = row.get("assessment_scores", {})
-        if isinstance(assessment_scores, str):
-            assessment_scores = json.loads(assessment_scores)
-
         return DiagnosisRecordEntity(
             id=row["id"],
             user_id=row["user_id"],
             session_id=row["session_id"],
-            primary_diagnosis=row.get("primary_diagnosis", ""),
-            dsm5_code=row.get("dsm5_code"),
-            icd11_code=row.get("icd11_code"),
+            primary_diagnosis=self._decrypt(row, _RECORDS, "primary_diagnosis"),
+            dsm5_code=self._decrypt(row, _RECORDS, "dsm5_code"),
+            icd11_code=self._decrypt(row, _RECORDS, "icd11_code"),
             confidence=Decimal(str(row.get("confidence", "0.5"))),
             severity=SeverityLevel.from_string(row.get("severity", "mild")),
-            symptom_summary=row.get("symptom_summary", []),
-            supporting_evidence=row.get("supporting_evidence", []),
-            differential_diagnoses=row.get("differential_diagnoses", []),
-            recommendations=row.get("recommendations", []),
-            assessment_scores=assessment_scores,
-            clinician_notes=row.get("clinician_notes"),
+            symptom_summary=self._decrypt_json(row, _RECORDS, "symptom_summary", list),
+            supporting_evidence=self._decrypt_json(row, _RECORDS, "supporting_evidence", list),
+            differential_diagnoses=self._decrypt_json(row, _RECORDS, "differential_diagnoses", list),
+            recommendations=self._decrypt_json(row, _RECORDS, "recommendations", list),
+            assessment_scores=self._decrypt_json(row, _RECORDS, "assessment_scores", dict),
+            clinician_notes=self._decrypt(row, _RECORDS, "clinician_notes"),
             reviewed=row.get("reviewed", False),
             reviewed_by=row.get("reviewed_by"),
             reviewed_at=row.get("reviewed_at"),
+            requires_clinical_review=row["requires_clinical_review"],
+            confidence_level=row["confidence_level"],
             created_at=row.get("created_at", datetime.now(timezone.utc)),
             updated_at=row.get("updated_at", datetime.now(timezone.utc)),
             version=row.get("version", 1),

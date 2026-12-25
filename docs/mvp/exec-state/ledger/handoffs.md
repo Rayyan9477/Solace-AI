@@ -1418,3 +1418,35 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-08.F1) No command or route suspends an account. The runbook sends the operator to the engineering team when the mailbox is in other hands too.
 - [ ] (from WS-08.F1) Owner of src/solace_security/rate_limit.py: count /api/v1/auth/mfa/recovery-codes for each user, as the enroll routes are, and then change its limit line in docs/api/auth.md. The page now describes today's keying (for each client address).
 - [ ] (from the hold of WS-16.16) test_mvp_129_a_run_of_marks_before_many_words_in_one_clause_costs_no_more compares process time at two lengths and failed once under load (green twice alone): take the best of up to three rounds, as the hedge test of tests/clinical does, before W5 lands.
+- [ ] (from WS-03.9) Hand-off 73 is done: both hba files let the superuser replicate from the container's networks; strict allows it over TLS only.
+- [ ] (from WS-03.9) Hand-off 947 can be ticked: the backup containers read their secrets as root and are already in ROOT_READERS_WITH_DAC_OVERRIDE.
+- [ ] (from WS-03.9) Hand-off 782 can be ticked for WS-03.16: it does not apply, because the backup scripts read /run/secrets themselves, so exec and run both work.
+- [ ] (from WS-03.9) WS-01.10 and WS-01.13 (CI): build deploy/backup/Dockerfile for real and add solace/pg-backup to the scanned images.
+- [ ] (from WS-03.9) WS-03.11: the bucket and its KMS key, one real upload and one restore from S3, and a separate volume for BACKUP_TARGET_DIR.
+- [ ] (from WS-03.9) WS-03.10: exit code 3 is free, a wrong backup key exits 1 today; add key_ids to manifest.json and replace the check that tries the key.
+- [ ] (from WS-03.9) WS-04.12: docs/runbooks/alerting.md and its test in tests/bootstrap/test_mvp_036_alert_rules.py still name three compose files; add docker-compose.backup.yml.
+- [ ] (from WS-03.9) WS-05.17 and WS-05.18: `docker compose run --build` prints the build log on stdout before the command's own line; the service `backup` has no build, so pg-backup must be built first; stop pg-backup before age-metric.
+- [ ] (from WS-03.9) WS-05.17: gen_e2e_env already writes BACKUP_TARGET_DIR=<run dir>/backup-target in strict; the fragment still has to join the strict profile in src/solace_testing/e2e.py.
+- [ ] (from WS-03.9) Operator: the SOPS file of each environment now needs BACKUP_ENCRYPTION_KEY, or --check and the render refuse it.
+- [ ] (from WS-03.9) WS-05.17: `restore-latest` now exits 1 when WAL is missing or unreadable, and `status` exits 1 until the agent has made a new base backup after a restore or a restart.
+- [ ] (from WS-03.9) WS-03.10: exit code 3 is still free.
+- [ ] (from WS-03.9) All hand-offs of the first report stay open: the real Alpine build in CI, the S3 proof (WS-03.11), alerting.md (WS-04.12).
+- [ ] (from WS-15.17) Line 431 (from WS-15.12) is met: tick it.
+- [ ] (from WS-15.17) Line 527 (from WS-15.8): no action here, because the selector reads its own in-memory library; re-note it for the owner of therapy_techniques.
+- [ ] (from WS-15.17) WS-12.13: the therapy half of MVP-174 (R-12-8) is done.
+- [ ] (from WS-15.17) New, therapy owner: nothing sets 'acute_psychosis' or 'trauma_dissociation', so those contraindications never take effect from user state.
+- [ ] (from WS-15.17) New, therapy owner: TreatmentPlanner.get_phase_recommendations lists 'Exposure' for every CBT plan in active treatment. Only a test calls it today; filter it before wiring it.
+- [ ] (from WS-07.11) Closed: 567 (MFA in the clinician branch of can_access_subject), 570 (R-18-06, MFA on ANALYTICS_READ_ROLES), 1372 (require_mfa_for_roles built).
+- [ ] (from WS-07.11) WS-13.16 and WS-14.21: import require_mfa_for_roles from solace_security.middleware (it is not re-exported from the package, like can_access_subject). It does not require any role, so keep require_roles next to it.
+- [ ] (from WS-07.11) WS-07.9: compare __solace_roles__ with __solace_mfa_roles__ over each route's dependency tree; the analytics test test_mvp_344_the_mfa_guard_covers_the_roles_of_the_role_guard shows how. The in-handler checks (has_role_with_mfa, can_access_subject) carry no marker.
+- [ ] (from WS-07.11) Diagnosis needed no source change: since WS-16.14 its care routes use authorize_subject, and only the user can delete their own data. New tests cover the MFA rule on all eight care routes.
+- [ ] (from WS-07.11) Owner of src/solace_security/auth.py: make TokenPayload.mfa strict, with a before-validator that maps every value except True to False (keeps the 403), or with StrictBool (gives 401; then the 403 rows of the new test become 401). Then remove _mfa_claim_is_true and its call in middleware.py.
+- [x] (controller, from HANDOVER traps) New small task WS-17.F2, before real data: the memory service keeps the last 20 messages of a user in clear text in Redis for up to 4 hours (tier 2); seal them with the PHI codec, as WS-15.16 did for therapy. No task owns it. **Withdrawn 2026-12-25: wrong.** WS-17.F1 (landed) already encrypts the working memory, the session detail and the cached context in Redis; the HANDOVER line was outdated.
+- [ ] (from WS-03.14) 208: LLM_ASSESSOR_TIMEOUT_SECONDS was already registered and set; a test now holds it. Tick it.
+- [ ] (from WS-03.14) 606 and 607: ORCHESTRATOR_MEMORY_NODE_TIMEOUT_SECONDS=3 added. The removal half of 606 stays with WS-03.15.
+- [ ] (from WS-03.14) From WS-11.16: ORCHESTRATOR_WS_MAX_FRAME_BYTES=8192 and ORCHESTRATOR_WS_MESSAGES_PER_MINUTE=30 added. Tick it.
+- [ ] (from WS-03.14) WS-07.10: a blank SERVICE_TOKEN_PRIVATE_KEY_PEM or SERVICE_TOKEN_PUBLIC_KEYS_JSON means no key (plain dev). Key files hold a PEM with real line breaks. The user kid is the first 16 hex characters of the SHA-256 of the public key in DER form (registry.derive_value); scripts/generate_jwt_keys.py should use the same id. KNOWN-LIMITATIONS 3.4 still says HS256 is the default.
+- [ ] (from WS-03.14) WS-08.19: strict always supplies AUTH_ALGORITHM, AUTH_PRIVATE_KEY_PEM, AUTH_ACTIVE_KID and AUTH_PUBLIC_KEYS_JSON, so the HS256 fallback in identity_wiring.py can go.
+- [ ] (from WS-03.14) WS-03.15: AUTH_ALGORITHM and AUTH_ACCEPT_LEGACY_HS256 are dev-only settings now.
+- [ ] (from WS-03.14) Developers with older generated files: run python -m deploy.env.generate_dev_env --rotate, then docker compose down -v.
+- [ ] (controller) WS-13.F5, before W4 lands: audit rows for the staff reads of crisis alerts (list, and a repeated acknowledge that names the patient), plus the real findings of the sweep wf_4001fd7c-831.

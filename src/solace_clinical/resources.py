@@ -1,10 +1,12 @@
 """Versioned crisis resources, one registry entry per locale (IF-07, D-29).
 
-Only ``en-US`` is populated, with exactly the set shown today. Any other locale, a malformed
+Only ``en-US`` is populated, with exactly the set shown today. The country decides which numbers
+work, so a person in the US or its territories gets it in any language (``es-US``, ``es-PR``). Any other locale, a malformed
 tag or the undetermined tag ``und`` is served a generic fallback (the local emergency number
 and an international helpline directory): never an empty list and never an error. A missing
 locale means ``en-US``. Each fallback served logs WARNING ``crisis_resources_locale_fallback``
-(no user data: at most a canonical language or country code) and increments
+with the reason alone (the runtime adds the ids of the request, so the locale beside them would say
+where a user lives) and increments
 ``solace_crisis_resources_fallback_total{reason}``.
 
 A country is added as one clinician-verified ``_REGISTRY`` entry with its own version, before
@@ -61,6 +63,12 @@ _REGISTRY: Mapping[str, LocaleResources] = MappingProxyType(
             ),
         ),
     }
+)
+
+#: The entry of a country for its users whose own language has none. 988 covers the five US territories too, which have
+#: region codes of their own (SAMHSA, FCC).
+_ENTRY_OF_REGION: Mapping[str, str] = MappingProxyType(
+    dict.fromkeys(("US", "PR", "GU", "VI", "AS", "MP"), DEFAULT_LOCALE)
 )
 
 #: Served for every unsupported or unknown locale. Provisional copy until D-29 sign-off.
@@ -175,27 +183,30 @@ def resolve_locale(claim: object, requested: object = None) -> str:
         return UNDETERMINED_LOCALE
 
 
-def _lookup(locale: object) -> tuple[str | None, str | None, str | None]:
-    """Return ``(registry key, None, None)`` or ``(None, fallback reason, loggable tag)``."""
+def _lookup(locale: object) -> tuple[str | None, str | None]:
+    """Return ``(registry key, None)`` or ``(None, fallback reason)``."""
     try:
         if _is_blank(locale):
-            return DEFAULT_LOCALE, None, None
+            return DEFAULT_LOCALE, None
         canonical = canonical_locale(locale)
         if canonical is None or canonical == UNDETERMINED_LOCALE:
-            return None, _REASON_UNKNOWN, None
-        if canonical in _REGISTRY:
-            return canonical, None, None
-        return None, _REASON_UNSUPPORTED, canonical
+            return None, _REASON_UNKNOWN
+        key = canonical if canonical in _REGISTRY else _ENTRY_OF_REGION.get(_region(canonical) or "")
+        if key is not None:
+            return key, None
+        return None, _REASON_UNSUPPORTED
     except Exception:
-        return None, _REASON_UNKNOWN, None
+        return None, _REASON_UNKNOWN
 
 
-def _record_fallback(reason: str, locale_tag: str | None) -> None:
+def served_locale(locale: object) -> str:
+    """The locale of the entry that ``crisis_resource_set(locale)`` serves, ``und`` for the fallback. A pure lookup."""
+    return _lookup(locale)[0] or UNDETERMINED_LOCALE
+
+
+def _record_fallback(reason: str) -> None:
     try:
-        fields = {"reason": reason}
-        if locale_tag is not None:
-            fields["locale_tag"] = locale_tag
-        structlog.get_logger("solace_clinical").warning("crisis_resources_locale_fallback", **fields)
+        structlog.get_logger("solace_clinical").warning("crisis_resources_locale_fallback", reason=reason)
     except Exception:
         pass
     try:
@@ -208,18 +219,18 @@ def crisis_resource_set(locale: object = DEFAULT_LOCALE) -> CrisisResourceSet:
     """Serve the crisis resources for ``locale``, with their version. Never raises, never empty.
 
     ``None`` or blank means ``DEFAULT_LOCALE``. A supported tag in any accepted spelling is
-    served its registry entry; anything else is served the generic fallback, which is logged
+    served its registry entry, or the one of its country; anything else is served the generic fallback, which is logged
     and counted. Callers that need the list and the version call this once. The entries are
     fresh plain dicts (see ``CrisisResourceSet``).
     """
     try:
-        key, reason, locale_tag = _lookup(locale)
+        key, reason = _lookup(locale)
         if key is not None:
             entry = _REGISTRY[key]
             return CrisisResourceSet(
                 locale=key, resources=_copies(entry.resources), version=entry.version, fallback=False
             )
-        _record_fallback(reason or _REASON_UNKNOWN, locale_tag)
+        _record_fallback(reason or _REASON_UNKNOWN)
     except Exception:
         pass
     return _fallback_set()
@@ -233,7 +244,7 @@ def crisis_resources(locale: str | None = DEFAULT_LOCALE) -> list[dict[str, str]
 def resources_version(locale: object = DEFAULT_LOCALE) -> str:
     """Return the version ``crisis_resource_set(locale)`` would serve. A pure lookup: no log, no count."""
     try:
-        key, _, _ = _lookup(locale)
+        key, _ = _lookup(locale)
         if key is not None:
             return _REGISTRY[key].version
     except Exception:
@@ -256,5 +267,6 @@ __all__ = [
     "crisis_resources",
     "resolve_locale",
     "resources_version",
+    "served_locale",
     "supported_locales",
 ]

@@ -48,6 +48,7 @@ class SessionState:
 class SessionStartResult:
     """Result from session start."""
     session_id: UUID = field(default_factory=uuid4)
+    treatment_plan_id: UUID | None = None  # the plan the session is bound to, not always the requested one
     session_number: int = 1
     initial_message: str = ""
     suggested_agenda: list[str] = field(default_factory=list)
@@ -100,6 +101,7 @@ class SessionEndResult:
     """Result from session end."""
     summary: SessionSummaryDTO | None = None
     duration_minutes: int = 0
+    session_number: int = 0
     recommendations: list[str] = field(default_factory=list)
     success: bool = True
     error: str | None = None

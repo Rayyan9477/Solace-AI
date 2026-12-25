@@ -7,7 +7,8 @@ from uuid import UUID
 
 
 class CapturingPublisher:
-    """Stand-in for ``ServiceEventPlane.publish``: keeps the events, or raises ``fail`` on every publish."""
+    """Stand-in for ``ServiceEventPlane``: keeps the published events, or raises ``fail`` on every publish. It consumes
+    nothing."""
 
     def __init__(self, fail: BaseException | None = None) -> None:
         self.events: list[Any] = []
@@ -21,6 +22,12 @@ class CapturingPublisher:
         self.conns.append(conn)
         return event.metadata.event_id
 
+    def subscribe(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def long_running_tasks(self) -> dict[str, Any]:
+        return {}
+
 
 class CapturingDispatcher:
     """Stand-in for ``EventDispatcher``: keeps the dispatched events."""
@@ -30,6 +37,10 @@ class CapturingDispatcher:
 
     async def dispatch(self, event: Any) -> None:
         self.events.append(event)
+
+    def purge_user(self, user_id: UUID, before: Any = None) -> int:
+        """Forgets nothing: a test asks what was dispatched."""
+        return 0
 
 
 def fake_runtime(

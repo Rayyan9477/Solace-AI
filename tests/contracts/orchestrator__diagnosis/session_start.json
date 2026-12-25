@@ -1,0 +1,27 @@
+{
+  "consumer": "orchestrator",
+  "provider": "diagnosis",
+  "interaction": "session_start",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/diagnosis/session/start",
+    "headers_required": ["Authorization", "X-Request-ID", "X-Correlation-ID", "X-Turn-ID", "Idempotency-Key"],
+    "body_example": {"user_id": "00000000-0000-4000-a000-000000000001"}
+  },
+  "response": {
+    "status": 201,
+    "body_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "required": ["session_id", "user_id", "initial_phase"],
+      "properties": {
+        "session_id": {"$ref": "#/$defs/uuid"},
+        "user_id": {"$ref": "#/$defs/uuid"},
+        "initial_phase": {"enum": ["rapport", "history", "assessment", "diagnosis", "closure", "crisis"]}
+      },
+      "$defs": {
+        "uuid": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"}
+      }
+    }
+  }
+}

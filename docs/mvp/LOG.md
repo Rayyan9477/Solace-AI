@@ -11,6 +11,16 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-25 (15:15 UTC): W0 to W3 landed on the branch (276 of 334 done); W4 and W5 lanes running
+- At 15:00 UTC (tracker): 276 of 334 done (W0 65, W1 70, W2 77, W3 64). 12 held in review; 11 in progress; 35 not started. 168 files in `exec-state/pending/`.
+- The landed tree equals the tested tree `4b6fbe8` (worktree `w3fix`) outside `docs/mvp`. Seven tasks (WS-05.13, WS-07.12, WS-09.16, WS-14.19, WS-14.20, WS-18.14, WS-10.9) had landed inside other patches; only their status was missing and is now set.
+- Proof (controller): full regression 42,531 cases in 45 suite runs, green except one worktree-only case. Strict live run 128 passed, no expected failure. Phrase recall passed. Staging smoke 35 passed. Strict privacy suite 11 passed on the final tree. Independent review of the joins: 9 findings in three rounds, all closed test first.
+- The landing commit of 15:28 UTC was not pushed when this was written; the last pushed commit is `06a7f98`.
+- Held for W4 and W5 (all joined in `w4b`, the base for new lanes): WS-08.15 with WS-12.14, WS-08.16 with WS-08.17 and WS-05.18a, WS-08.18 with WS-08.20, WS-08.F1, WS-07.11, WS-03.9 with WS-03.16, WS-15.17, WS-16.16 with WS-16.17, WS-18.15, WS-18.18, WS-18.19. WS-03.14 is in its hold check.
+- Running: WS-12.F4 (fast load of the word list), WS-13.16 with WS-14.21, WS-07.10 with WS-08.19, WS-12.15, WS-16.15 with WS-16.18. Next free places: WS-03.13, WS-03.10, WS-04.12 to 04.14, WS-15.19 with WS-15.21, WS-17.15, WS-18.16, then WS-05.17 and WS-05.18.
+- Waiting for the owner: WS-12.13 (deletes about 20 unused files); X-05; AWS details and clinician names at the end of W5; X-06; X-07 (now due); merge to `main`.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-25 (12:35 UTC): WS-12.3 word list v1 closed; W1 candidate `w1cand` green; WS-15.13 with WS-15.16 held and joined; base `w4s4` built
 - At 12:28 UTC (tracker): 230 of 334 done (W0 65, W1 69 of 70 with WS-12.3 still shown in progress, W2 55 of 77, W3 41 of 64); 51 held in review; 9 in progress; 44 not started. 162 files in `exec-state/pending/`.
 - Pushed: `337e49c` (12:24 UTC; HEAD).

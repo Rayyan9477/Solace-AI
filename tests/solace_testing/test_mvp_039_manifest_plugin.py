@@ -8,7 +8,6 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -378,109 +377,16 @@ def test_cause_pin_through_the_plugin(tmp_path):
 E2E_DIR = Path(__file__).resolve().parents[1] / "e2e"
 
 
-def test_mvp_039_the_e2e_manifests_hold_nothing_of_wave_1():
-    # WS-05.F2: W1 is complete, so a wave-1 entry or shortcut would hide a broken crisis or mail path.
+def test_mvp_039_the_e2e_manifests_hold_nothing_of_wave_1_to_3():
+    # WS-05.F2, WS-05.F4, WS-15.13 and WS-16.13: W1 to W3 are complete, so an entry or shortcut of theirs would hide a broken
+    # crisis or mail path, a broken chat or a store that is not erased.
     from solace_testing.e2e_manifest import MANIFEST_NAME, load_manifest
     paths = sorted(E2E_DIR.rglob(MANIFEST_NAME))
     assert {path.parent.name for path in paths} >= {"e2e", "phrase_recall"}
     for path in paths:
         entries, shortcuts = load_manifest(path)
-        assert [e.test_id for e in entries if e.target_wave <= 1] == [], path
-        assert [s.name for s in shortcuts if s.remove_by_wave <= 1] == [], path
-
-
-AGENTS_DOWN = "test_agents_down_are_reported_on_a_normal_turn"
-
-
-class _TurnStack:
-    """Answers the normal turn of the agent outage with ``answer``: a status and a body, or an exception."""
-
-    not_live = frozenset()
-
-    def __init__(self, answer):
-        nothing = lambda *services: None                                        # noqa: E731
-        self.answer, self.fault = answer, SimpleNamespace(stop=nothing, start=nothing, unpause=nothing)
-
-    async def edge(self, method, path, **_):
-        if isinstance(self.answer, Exception):
-            raise self.answer
-        status, body = self.answer
-        return SimpleNamespace(status_code=status, json=lambda: body)
-
-
-async def _agent_outage_cause(monkeypatch, answer) -> str:
-    """What the manifest plugin compares with ``cause`` when the real test gets this answer."""
-    from solace_testing.e2e_manifest import HopFailure
-    from tests.e2e import test_w1_crisis_faults as suite
-
-    async def user(stack):
-        return SimpleNamespace(id="u", access_token="t")
-
-    monkeypatch.setattr(suite, "make_user", user)
-    monkeypatch.setattr(suite, "wait_ready", lambda *args, **kwargs: None)
-    with pytest.raises(HopFailure) as failed:
-        await getattr(suite, AGENTS_DOWN)(_TurnStack(answer))
-    assert failed.value.hop == "agents_reported"
-    return f"{type(failed.value.__cause__).__name__}: {failed.value.__cause__}"
-
-
-def _agent_outage_entry():
-    from solace_testing.e2e_manifest import DEFAULT_MANIFEST_DIR, MANIFEST_NAME, load_manifest
-    entries, _ = load_manifest(DEFAULT_MANIFEST_DIR / MANIFEST_NAME)
-    entry, = (e for e in entries if e.test_id == f"tests/e2e/test_w1_crisis_faults.py::{AGENTS_DOWN}")
-    return entry
-
-
-def _turn(*degraded, agents=("chat",)):
-    return 200, {"response": "r", "crisis": None, "degraded": list(degraded), "agents": list(agents)}
-
-
-async def test_the_agent_outage_entry_pins_the_missing_agent_code(monkeypatch):
-    # The <agent>_unavailable codes come with WS-11.13. Both profiles report llm_unavailable: strict has the LLM off, and
-    # the supervisor cannot read the plain sentence that fake-llm answers in dev.
-    entry = _agent_outage_entry()
-    assert (entry.expected_failing_hop, entry.target_wave, entry.profiles) == ("agents_reported", 2, ("dev", "strict"))
-    assert "WS-11.13" in entry.reason and "422" not in entry.reason
-    assert entry.cause and entry.cause_matches(await _agent_outage_cause(monkeypatch, _turn("llm_unavailable")))
-
-
-@pytest.mark.parametrize("answer", [
-    (422, {}), (500, {}), (503, {}), ConnectionError("All connection attempts failed"), TimeoutError(),
-    (200, {"response": "r"}),                                                    # not the IF-12 answer
-    _turn(),                                                                     # the LLM outage is not reported either
-    _turn("internal_error"), _turn("llm_unavailable", "internal_error"),         # the turn itself broke
-    _turn("safety_service_unavailable"), _turn("safety_service_timeout"),        # another service is down
-    _turn("memory_unavailable", agents=("chat", "therapy")),                     # reported, but a stopped agent contributed
-], ids=["422", "500", "503", "refused", "timeout", "other-body", "nothing-reported", "turn-broke",
-        "llm-and-turn-broke", "safety-down", "safety-hung", "stopped-agent-contributed"])
-async def test_the_agent_outage_entry_refuses_any_other_failure(monkeypatch, answer):
-    assert not _agent_outage_entry().cause_matches(await _agent_outage_cause(monkeypatch, answer))
-
-
-def test_the_agent_outage_entry_refuses_the_failures_of_earlier_waves():
-    entry = _agent_outage_entry()
-    for other in ("RuntimeError: scripts.provision_clinician exited 1:\n"
-                  "/opt/venv/bin/python: No module named scripts.provision_clinician",
-                  "RuntimeError: account-setup: expected (200, 204), got 500",
-                  "RuntimeError: scripts.provision_clinician exited 1:\nservice \"user-service\" is not running",
-                  "RuntimeError: scripts.provision_clinician exited 2:\nusage: provision_clinician [-h] --email EMAIL",
-                  "KeyError: 'access_token'",
-                  "KeyError: 'crisis'",
-                  "AssertionError: chat: HTTP 422\nassert 422 == 200",
-                  "AssertionError: chat: HTTP 500\nassert 500 == 200",
-                  "TimeoutError: safety-service: /ready is not 200 after 180s (last: HTTP 503)",
-                  "TimeoutError: orchestrator-service: /ready is not 503 after 60s (last: ConnectionError)",
-                  "TimeoutError: orchestrator-service: /ready is not 503 after 60s (last: HTTP 200)",
-                  "TimeoutError: orchestrator-service: /ready is not 503 after 60s (last: HTTP 500)",
-                  "TimeoutError: notification-service: /ready is not 503 after 60s (last: HTTP 200)",
-                  "TimeoutError: notification-service: /ready is not 503 after 60s (last: HTTP 500)",
-                  "TimeoutError: notification-service: /ready is not 200 after 180s (last: ConnectionError)",
-                  "TimeoutError: notification-service: /ready is not 200 after 180s (last: HTTP 500)",
-                  "TimeoutError: notification-service: /ready is not 200 after 166.2s (last: HTTP 503)",
-                  "TimeoutError: notification-service: /ready is not 503 after 48.831s (last: ComposeError)",
-                  "InvalidStatus: server rejected WebSocket connection: HTTP 403",
-                  "InvalidStatus: server rejected WebSocket connection: HTTP 502"):
-        assert not entry.cause_matches(other), other
+        assert [e.test_id for e in entries if e.target_wave <= 3] == [], path
+        assert [s.name for s in shortcuts if s.remove_by_wave <= 3] == [], path
 
 
 @pytest.mark.parametrize("value", ["'('", "''", "1", "' '"])

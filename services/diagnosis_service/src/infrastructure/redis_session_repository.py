@@ -10,45 +10,70 @@ therapy service's REV-16 store:
   * whole-object JSON serialization of the diagnosis ``SessionState`` (pydantic
     DTOs dumped in JSON mode), keyed by session id with a TTL;
   * optimistic concurrency: a ``version`` field + :meth:`try_save_session` (version
-    check under Redis ``WATCH`` -> ``MULTI/EXEC``);
+    check under Redis ``WATCH`` -> ``MULTI/EXEC``). Each write also has a random
+    ``write_id``: a key that was lost, or that Redis brings back with an older copy,
+    reaches a version again that another worker knows from a lost write;
   * :meth:`save_session_cas_merge` — on a conflict, reload the committed state,
-    UNION the ``safety_flags``, keep the newest crisis watch
-    (:func:`merge_safety_flags`) and retry, so a concurrent write can never
-    clobber a safety escalation.
+    keep what both copies hold (:func:`merge_concurrent_turns`: the turns, the
+    ``safety_flags`` and the newest crisis watch) and retry, so a concurrent write
+    can never clobber a safety escalation. A stored session that is gone is written
+    again, unless it has ended (``_ended_key``, or the row of the end) or its user was erased (``_erased_key``);
+  * encryption at rest (MVP-252): with the IF-13 codec the stored value is the envelope
+    ``{"user_id", "version", "write_id", "enc"}``. The session itself is in ``enc``, bound to its user. What stays
+    readable is what the CAS and the deletions need. A strict environment has no store without the codec;
+  * limits: the newest ``max_messages`` messages and ``max_reasoning_steps`` steps are kept, in whole turns
+    (:func:`limit_history`), so that the blob does not grow with every turn.
 
 Wired into ``DiagnosisService`` via ``_persist_session`` / ``_load_session``.
 Live multi-instance / real-Redis verification is a Stage-3 (B.3) task.
 """
 from __future__ import annotations
 
+import hashlib
 import json
-from datetime import datetime, timezone
-from typing import Any
-from uuid import UUID
+from collections.abc import Awaitable, Callable
+from dataclasses import fields
+from datetime import datetime, timedelta, timezone
+from typing import Any, NamedTuple
+from uuid import UUID, uuid4
 
 import structlog
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from ..domain.models import SessionState
-from ..schemas import DiagnosisPhase, DifferentialDTO, ReasoningStepResultDTO, SymptomDTO
+from solace_infrastructure.runtime import is_strict_environment
+from solace_security.phi_codec import PHICodec, PHIDecryptError
+
+from ..domain.erasure import ERASED_MARKER_TTL_SECONDS, ERASURE_TIME_TTL_SECONDS, Erasure
+from ..domain.models import SessionErased, SessionState
+from ..domain.service import DiagnosisService
+from ..domain.symptom_extractor import restate
+from ..schemas import DiagnosisPhase, DifferentialDTO, ReasoningStep, ReasoningStepResultDTO, SymptomDTO
 
 logger = structlog.get_logger(__name__)
+
+# What the ciphertext of a session is bound to, next to its user.
+BLOB_FIELD = "diagnosis_session_blob"
 
 
 class DiagnosisSessionRedisSettings(BaseSettings):
     """Store settings for the diagnosis live-session Redis store.
 
-    The connection comes from the runtime (``REDIS_URL``); only the TTL and key prefix live here.
+    The connection comes from the runtime (``REDIS_URL``); only the TTL, the key prefix and the limits of the
+    session's two lists live here. Each limit has room for one turn at least.
     """
 
     session_ttl: int = Field(default=86400)  # 24h
     key_prefix: str = Field(default="solace:diagnosis:")
+    max_messages: int = Field(default=50, ge=2)
+    max_reasoning_steps: int = Field(default=8, ge=4)
     model_config = SettingsConfigDict(env_prefix="DIAGNOSIS_SESSION_STORE_", extra="ignore")
 
 
-def _session_to_dict(session: SessionState) -> dict[str, Any]:
-    """Serialize a diagnosis ``SessionState`` to a JSON-safe dict."""
+def _session_to_dict(session: SessionState, settings: DiagnosisSessionRedisSettings) -> dict[str, Any]:
+    """Serialize a diagnosis ``SessionState`` to a JSON-safe dict, within the limits of ``settings``."""
+    messages = _newest_turns(session.messages, settings.max_messages, _begins_with_user)
+    steps = _newest_turns(session.reasoning_history, settings.max_reasoning_steps, _begins_with_analysis)
     return {
         "session_id": str(session.session_id),
         "user_id": str(session.user_id),
@@ -56,21 +81,26 @@ def _session_to_dict(session: SessionState) -> dict[str, Any]:
         "phase": session.phase.value,
         "symptoms": [s.model_dump(mode="json") for s in session.symptoms],
         "differential": session.differential.model_dump(mode="json") if session.differential else None,
-        "messages": session.messages,
+        "differential_symptoms": (None if session.differential_symptoms is None
+                                  else [s.model_dump(mode="json") for s in session.differential_symptoms]),
+        "messages": messages,
+        "messages_dropped": session.messages_total - len(messages),
         "started_at": session.started_at.isoformat(),
-        "reasoning_history": [r.model_dump(mode="json") for r in session.reasoning_history],
+        "reasoning_history": [r.model_dump(mode="json") for r in steps],
+        "steps_dropped": session.steps_total - len(steps),
         "safety_flags": session.safety_flags,
         "crisis_watch_turns_left": session.crisis_watch_turns_left,
         "crisis_watch_until": session.crisis_watch_until.isoformat() if session.crisis_watch_until else None,
         "phase_before_crisis": session.phase_before_crisis.value if session.phase_before_crisis else None,
         "version": session.version,
+        "write_id": session.write_id,
         "updated_at": session.updated_at.isoformat(),
     }
 
 
 def _dict_to_session(data: dict[str, Any]) -> SessionState:
     """Reconstruct a diagnosis ``SessionState`` from its serialized form."""
-    return SessionState(
+    session = SessionState(
         session_id=UUID(data["session_id"]),
         user_id=UUID(data["user_id"]),
         session_number=data.get("session_number", 1),
@@ -80,6 +110,10 @@ def _dict_to_session(data: dict[str, Any]) -> SessionState:
             DifferentialDTO.model_validate(data["differential"])
             if data.get("differential")
             else None
+        ),
+        differential_symptoms=(  # missing in a blob of an older version
+            None if data.get("differential_symptoms") is None
+            else [SymptomDTO.model_validate(s) for s in data["differential_symptoms"]]
         ),
         messages=data.get("messages", []),
         started_at=datetime.fromisoformat(data["started_at"]),
@@ -100,12 +134,31 @@ def _dict_to_session(data: dict[str, Any]) -> SessionState:
             else None
         ),
         version=data.get("version", 0),
+        write_id=data.get("write_id", ""),  # missing in a blob of an older version
         updated_at=(
             datetime.fromisoformat(data["updated_at"])
             if data.get("updated_at")
             else datetime.now(timezone.utc)
         ),
+        messages_dropped=data.get("messages_dropped", 0),
+        steps_dropped=data.get("steps_dropped", 0),
     )
+    session.messages_stored, session.steps_stored = session.messages_total, session.steps_total
+    return session
+
+
+def _digest(session: SessionState, settings: DiagnosisSessionRedisSettings) -> str:
+    """Of everything that a write stores, except for what tells one write from another."""
+    content = _session_to_dict(session, settings)
+    for name in ("version", "write_id", "updated_at"):
+        del content[name]
+    return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
+
+
+def has_unstored(session: SessionState, settings: DiagnosisSessionRedisSettings) -> bool:
+    """Whether the copy has anything that the store did not have at its last write or read: a turn whose write failed
+    or is still under way, but also a flag, a crisis watch or a reply that was corrected."""
+    return _digest(session, settings) != session.stored_digest
 
 
 def merge_safety_flags(target: SessionState, committed: SessionState) -> None:
@@ -146,8 +199,153 @@ def _merge_crisis_watch(target: SessionState, committed: SessionState) -> None:
     target.phase_before_crisis = committed.phase_before_crisis
 
 
+def merge_concurrent_turns(target: SessionState, committed: SessionState) -> None:
+    """Bring into ``target`` everything that another worker has stored in ``committed`` since the two copies parted:
+    its turns come first, those of ``target`` that are not stored yet follow."""
+    merge_safety_flags(target, committed)
+    messages, steps = _joined_messages(target, committed), _joined_steps(target, committed)
+    target.messages, target.messages_dropped = messages.entries, committed.messages_dropped
+    target.reasoning_history = committed.reasoning_history + steps.unstored
+    target.steps_dropped = committed.steps_dropped
+    target.messages_stored, target.steps_stored = committed.messages_total, committed.steps_total
+    target.stored_digest = committed.stored_digest
+    known = {s.name.lower() for s in committed.symptoms}
+    new_symptoms = [s for s in target.symptoms if s.name.lower() not in known]
+    if _has_hypothesis(committed.differential):
+        # A differential follows from the symptoms: ours is the better one only if this copy knows one more of them. A
+        # caller may hold the ids of the other one, so ours takes them over.
+        if new_symptoms and _has_hypothesis(target.differential):
+            target.differential = DiagnosisService._with_ids_of(committed.differential, target.differential)
+        else:
+            target.differential = committed.differential
+            target.differential_symptoms = committed.differential_symptoms
+    ours = {s.name.lower(): s for s in target.symptoms}
+    target.symptoms = [restate(s, ours.get(s.name.lower(), s)) for s in committed.symptoms] + new_symptoms
+
+
+def is_other_write(stored: SessionState, session: SessionState) -> bool:
+    """Whether ``stored`` comes from another write than ``session``, so that it may have something that ``session``
+    lacks. It need not be newer. Blobs of an older version have no write id: there only the version can tell."""
+    return stored.write_id != session.write_id or stored.version > session.version
+
+
+def adopt_stored_copy(session: SessionState, stored: SessionState) -> None:
+    """Bring the ``stored`` copy of another write into ``session``, with the flags and the watch of both. It happens in
+    place: a turn that holds the object must see it, and also that the session ends. Turns that only this worker has,
+    as it could not store them or Redis lost them, follow those that are stored."""
+    messages = _joined_messages(session, stored)
+    if messages.unstored or _joined_steps(session, stored).unstored:
+        # Without a turn that this worker lacks it is an older copy: our dialogue phase and differential are the later.
+        older = not messages.has_news
+        differential, source = session.differential, session.differential_symptoms
+        if not older and DiagnosisPhase.CRISIS not in (session.phase, stored.phase):
+            session.phase = stored.phase
+        merge_concurrent_turns(session, stored)
+        if older and _has_hypothesis(differential):
+            session.differential, session.differential_symptoms = differential, source
+        session.version, session.write_id = stored.version, stored.write_id
+        return
+    merge_safety_flags(stored, session)
+    stored.messages = messages.entries
+    for item in fields(stored):
+        if item.name != "removed":
+            setattr(session, item.name, getattr(stored, item.name))
+
+
+def _begins_with_user(message: dict[str, str]) -> bool:
+    return message.get("role") == "user"
+
+
+def _begins_with_analysis(step: ReasoningStepResultDTO) -> bool:
+    return step.step is ReasoningStep.ANALYZE
+
+
+class _History(NamedTuple):
+    """One of the two lists of a session, which holds its newest entries. Entries are counted from the start of the
+    session: the first one of the list has the number ``dropped``, and those before ``stored`` were in the store."""
+    entries: list[Any]
+    dropped: int
+    stored: int
+
+
+class _Joined(NamedTuple):
+    entries: list[Any]
+    unstored: list[Any]  # the entries that only our copy has: the last ones of ``entries``
+    has_news: bool  # whether the stored list has a turn that ours lacks
+
+
+def _joined_messages(session: SessionState, stored: SessionState) -> _Joined:
+    ours, theirs = (_History(s.messages, s.messages_dropped, s.messages_stored) for s in (session, stored))
+    return _joined_turns(ours, theirs, _begins_with_user, dict)
+
+
+def _joined_steps(session: SessionState, stored: SessionState) -> _Joined:
+    ours, theirs = (_History(s.reasoning_history, s.steps_dropped, s.steps_stored) for s in (session, stored))
+    return _joined_turns(ours, theirs, _begins_with_analysis, lambda step: step.model_dump(mode="json"))
+
+
+def _joined_turns(ours: _History, stored: _History, begins_turn: Callable[[Any], bool],
+                  comparable: Callable[[Any], Any]) -> _Joined:
+    """The stored list with the turns that only ``ours`` has after it.
+
+    A turn counts as stored wherever it stands: when a lost session is stored again, another worker can put its turn
+    between older ones. Each stored turn matches one of ours, so a turn that repeats an earlier one is kept. What both
+    have stays the object of ours: a turn may still correct its reply in it.
+
+    A turn that was stored and is older than the first one of the stored list is not missing there: the limit has cut
+    it off. In the same way a stored turn that is older than the first one of ours is no news."""
+    joined, unstored = _turns(stored.entries, begins_turn), []
+    unmatched = [[comparable(entry) for entry in turn] for turn in joined]
+    end = ours.dropped
+    for turn in _turns(ours.entries, begins_turn):
+        start, end = end, end + len(turn)
+        if start < stored.dropped and end <= ours.stored:
+            continue
+        key = [comparable(entry) for entry in turn]
+        if key in unmatched:
+            at = unmatched.index(key)
+            joined[at], unmatched[at] = turn, None
+        else:
+            unstored += turn
+    has_news, number = False, stored.dropped
+    for turn, key in zip(joined, unmatched, strict=True):
+        has_news = has_news or (key is not None and number >= ours.dropped)
+        number += len(turn)
+    return _Joined([entry for turn in joined for entry in turn] + unstored, unstored, has_news)
+
+
+def _newest_turns(entries: list[Any], limit: int, begins_turn: Callable[[Any], bool]) -> list[Any]:
+    """The newest turns that fit into ``limit`` entries; of a turn that is longer than that, its end."""
+    if len(entries) <= limit:
+        return entries
+    newest = entries[-limit:]
+    return newest[next((at for at, entry in enumerate(newest) if begins_turn(entry)), 0):]
+
+
+def limit_history(session: SessionState, settings: DiagnosisSessionRedisSettings) -> None:
+    """Drop the oldest turns of the session that are over the limits, and count them."""
+    total, steps = session.messages_total, session.steps_total
+    session.messages = _newest_turns(session.messages, settings.max_messages, _begins_with_user)
+    session.reasoning_history = _newest_turns(
+        session.reasoning_history, settings.max_reasoning_steps, _begins_with_analysis)
+    session.messages_dropped, session.steps_dropped = total - len(session.messages), steps - len(session.reasoning_history)
+
+
+def _turns(entries: list[Any], begins_turn: Callable[[Any], bool]) -> list[list[Any]]:
+    turns: list[list[Any]] = []
+    for entry in entries:
+        if not turns or begins_turn(entry):
+            turns.append([])
+        turns[-1].append(entry)
+    return turns
+
+
+def _has_hypothesis(differential: DifferentialDTO | None) -> bool:
+    return differential is not None and bool(differential.primary or differential.alternatives)
+
+
 class SessionPersistConflict(RuntimeError):
-    """A CAS write-through could not converge within its retry budget (REV-16)."""
+    """A CAS write-through could not converge within its retry budget (REV-16), or the session has ended meanwhile."""
 
     def __init__(self, session_id: UUID) -> None:
         self.session_id = session_id
@@ -162,14 +360,43 @@ class DiagnosisSessionStore:
         settings: DiagnosisSessionRedisSettings | None = None,
         *,
         client: Any,
+        codec: PHICodec | None = None,
     ) -> None:
-        """``client`` is the runtime's Redis client; the store never opens or closes a connection."""
+        """``client`` is the runtime's Redis client; the store never opens or closes a connection.
+
+        Without a ``codec`` a strict environment has no store (``RuntimeError``). Elsewhere it then holds clear text:
+        the service itself is never composed like that (``main.py``)."""
+        if codec is None:
+            if is_strict_environment():
+                raise RuntimeError("diagnosis session store requires the PHI codec in strict environments")
+            logger.warning("diagnosis_session_store_without_phi_codec", hint="sessions are stored in clear text")
         self._settings = settings or DiagnosisSessionRedisSettings()
         self._client: Any = client
+        self._codec = codec
         self._initialized = client is not None
+
+    @property
+    def settings(self) -> DiagnosisSessionRedisSettings:
+        return self._settings
 
     def _session_key(self, session_id: UUID) -> str:
         return f"{self._settings.key_prefix}session:{session_id}"
+
+    def _ended_key(self, session_id: UUID) -> str:
+        """Set when an end or an erasure deletes the stored session, for as long as a stored session lives. Another
+        worker can hold a copy of it for longer, and Redis can lose the mark: then the row of the ended session tells
+        (``has_ended`` of :meth:`save_session_cas_merge`). The key shows no id: the mark outlives the erasure."""
+        return f"{self._settings.key_prefix}ended:{hashlib.sha256(str(session_id).encode()).hexdigest()}"
+
+    @staticmethod
+    def _erased_key(user_id: UUID) -> str:
+        """The marker of an erased user. It is no data of the user: it has neither their id nor the prefix of the store."""
+        return f"solace:erasure-marker:diagnosis:{hashlib.sha256(str(user_id).encode()).hexdigest()}"
+
+    @staticmethod
+    def _erasure_time_key(user_id: UUID) -> str:
+        """When the user was erased. It outlives the marker, and it shows no more than the marker does."""
+        return f"solace:erasure-time:diagnosis:{hashlib.sha256(str(user_id).encode()).hexdigest()}"
 
     def _user_index_key(self, user_id: UUID) -> str:
         return f"{self._settings.key_prefix}user_sessions:{user_id}"
@@ -177,31 +404,66 @@ class DiagnosisSessionStore:
     def _user_count_key(self, user_id: UUID) -> str:
         return f"{self._settings.key_prefix}session_count:{user_id}"
 
+    def _seal(self, session: SessionState, version: int, write_id: str, updated_at: datetime) -> str:
+        """The stored value of one write."""
+        write = {"version": version, "write_id": write_id}
+        text = json.dumps({**_session_to_dict(session, self._settings), **write, "updated_at": updated_at.isoformat()})
+        if self._codec is None:
+            return text
+        return json.dumps({"user_id": str(session.user_id), **write,
+                           "enc": self._codec.encrypt(text, field=BLOB_FIELD, owner_id=session.user_id)})
+
+    def _open(self, blob: str, session_id: UUID) -> SessionState:
+        """The session of a stored value; ``PHIDecryptError`` if it cannot be read, also for want of a codec. A clear
+        blob goes through the codec too, which refuses it in staging and production."""
+        try:
+            stored = json.loads(blob)
+            sealed = stored.get("enc")
+            if self._codec is not None:
+                stored = json.loads(self._codec.decrypt(
+                    blob if sealed is None else sealed, field=BLOB_FIELD, owner_id=stored["user_id"]))
+            session = _dict_to_session(stored)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            session = None  # not chained: such an error can quote the session
+        if session is None or session.session_id != session_id:
+            raise PHIDecryptError("the stored diagnosis session cannot be understood")
+        session.stored_digest = _digest(session, self._settings)
+        return session
+
     async def try_save_session(self, session: SessionState) -> bool:
         """Optimistic-concurrency (CAS) write-through save. Persists ONLY if the
-        durable copy is still at the ``version`` the caller read (checked under a
-        Redis WATCH). Returns True on commit (advancing ``session.version``); False
-        on a concurrent-modification conflict."""
+        durable copy is still the write (``version`` and ``write_id``) that the caller
+        read or stored last (checked under a Redis WATCH). Returns True on commit (advancing ``session.version``); False
+        on a concurrent-modification conflict. Until the commit ``session`` keeps the
+        two that it had: another turn must not take the new ones for stored. Raises
+        :class:`SessionPersistConflict` if there is no durable copy because a worker
+        has ended it or this process has erased it, and :class:`SessionErased` if any
+        worker has erased the user: the marker is watched too, so the write is either
+        there for the erasure to delete, or refused."""
         if not self._initialized or self._client is None:
             raise RuntimeError("diagnosis session redis not initialized; cannot CAS-save")
         from redis.exceptions import WatchError
 
-        key = self._session_key(session.session_id)
+        key, ended_key = self._session_key(session.session_id), self._ended_key(session.session_id)
+        erased_key = self._erased_key(session.user_id)
         index_key = self._user_index_key(session.user_id)
         count_key = self._user_count_key(session.user_id)
         ttl = self._settings.session_ttl
-        base_version = session.version
 
         async with self._client.pipeline() as pipe:
             try:
-                await pipe.watch(key)
-                existing = await pipe.get(key)
-                committed_version = json.loads(existing).get("version", 0) if existing else 0
-                if committed_version != base_version:
+                await pipe.watch(key, ended_key, erased_key)
+                existing, erased = await pipe.mget(key, erased_key)
+                if erased is not None:
+                    raise SessionErased(session.session_id, await pipe.pttl(erased_key) / 1000)
+                if existing is None and (session.removed or await pipe.exists(ended_key)):
+                    raise SessionPersistConflict(session.session_id)
+                committed = {} if existing is None else json.loads(existing)
+                if (committed.get("version", 0), committed.get("write_id", "")) != (session.version, session.write_id):
                     return False
-                session.version = base_version + 1
-                session.updated_at = datetime.now(timezone.utc)
-                payload = json.dumps(_session_to_dict(session))
+                version, write_id, updated_at = session.version + 1, uuid4().hex, datetime.now(timezone.utc)
+                payload = self._seal(session, version, write_id, updated_at)
+                stored = session.messages_total, session.steps_total, _digest(session, self._settings)
                 pipe.multi()
                 pipe.set(key, payload, ex=ttl)
                 pipe.sadd(index_key, str(session.session_id))
@@ -210,25 +472,40 @@ class DiagnosisSessionStore:
                     pipe.incr(count_key)
                     pipe.expire(count_key, ttl)
                 await pipe.execute()
+                session.version, session.write_id = version, write_id
+                session.updated_at = max(session.updated_at, updated_at)
+                session.messages_stored, session.steps_stored, session.stored_digest = stored
                 logger.debug("diagnosis_session_cas_saved", session_id=str(session.session_id), version=session.version)
                 return True
             except WatchError:
-                session.version = base_version
                 logger.info("diagnosis_session_cas_conflict", session_id=str(session.session_id))
                 return False
 
-    async def save_session_cas_merge(self, session: SessionState, max_retries: int = 5) -> None:
+    async def save_session_cas_merge(self, session: SessionState, max_retries: int = 5, *,
+                                     has_ended: Callable[[SessionState], Awaitable[bool]] | None = None) -> None:
         """Durable write-through that never loses a safety flag (REV-16). On a CAS
-        conflict, reload committed state, UNION the ``safety_flags`` into ``session``
-        with the newest crisis watch, rebase onto the committed version, and retry. Raises
-        :class:`SessionPersistConflict` if it cannot converge."""
+        conflict, reload committed state, merge it into ``session``
+        (:func:`merge_concurrent_turns`), rebase onto the committed version, and retry. A
+        durable copy that is gone (expired, or lost by Redis) is created again, unless
+        ``has_ended`` says that the session has ended: the mark of the end can be gone too. Raises
+        :class:`SessionPersistConflict` if it has, or if this cannot converge, and
+        :class:`SessionErased` as :meth:`try_save_session` does."""
+        held = session.version, session.write_id
         for _ in range(max_retries):
-            if await self.try_save_session(session):
-                return
+            try:
+                if await self.try_save_session(session):
+                    return
+            except SessionPersistConflict:
+                break
             committed = await self.get_session(session.session_id)
             if committed is not None:
-                merge_safety_flags(session, committed)
-                session.version = committed.version
+                merge_concurrent_turns(session, committed)
+                held = session.version, session.write_id = committed.version, committed.write_id
+                continue
+            if has_ended is not None and await has_ended(session):
+                break
+            session.version, session.write_id = 0, ""
+        session.version, session.write_id = held  # it is still a copy of that write, and not a new session
         raise SessionPersistConflict(session.session_id)
 
     async def get_session(self, session_id: UUID) -> SessionState | None:
@@ -238,12 +515,37 @@ class DiagnosisSessionStore:
         data = await self._client.get(self._session_key(session_id))
         if not data:
             return None
-        return _dict_to_session(json.loads(data))
+        return self._open(data, session_id)
 
-    async def delete_session(self, session_id: UUID) -> None:
-        """Evict a session (and its user-index entry) from the store."""
+    async def has_ended(self, session_id: UUID) -> bool:
+        """Whether a worker has ended the session. A session that is only gone may have expired or been lost."""
         if not self._initialized or self._client is None:
-            return
+            return False
+        return bool(await self._client.exists(self._ended_key(session_id)))
+
+    async def get_erasure(self, user_id: UUID) -> Erasure | None:
+        """The last erasure of the user by any worker, also one that is under way. None if there was none lately."""
+        if not self._initialized or self._client is None:
+            return None
+        refused_for = max(await self._client.pttl(self._erased_key(user_id)), 0) / 1000
+        erased_at = await self._client.get(self._erasure_time_key(user_id))
+        if erased_at is None:  # the marker is set first
+            return Erasure(refused_for, datetime.now(timezone.utc)) if refused_for else None
+        # No session starts while the marker is there. Half of its time is far from every start on both sides, also when
+        # the clock of the worker that erased is not that of the worker with the session.
+        return Erasure(refused_for,
+                       datetime.fromisoformat(erased_at) + timedelta(seconds=ERASED_MARKER_TTL_SECONDS / 2))
+
+    async def delete_session(self, session_id: UUID, saved: SessionState | None = None) -> bool:
+        """Evict a session (and its user-index entry) from the store.
+
+        With ``saved``, the copy that an end has saved elsewhere, this deletes only that write: False if the store
+        holds another one, which then stays, as it may have a turn that ``saved`` lacks. Otherwise True, also if there
+        is no stored session, and from then on no worker can store the session again (``has_ended``)."""
+        if not self._initialized or self._client is None:
+            return True
+        if saved is not None:
+            return await self._delete_write(saved)
         existing = await self._client.get(self._session_key(session_id))
         await self._client.delete(self._session_key(session_id))
         if existing:
@@ -253,6 +555,29 @@ class DiagnosisSessionStore:
                     await self._client.srem(self._user_index_key(UUID(user_id)), str(session_id))
             except (ValueError, TypeError):
                 pass
+        return True
+
+    async def _delete_write(self, saved: SessionState) -> bool:
+        from redis.exceptions import WatchError
+
+        key = self._session_key(saved.session_id)
+        while True:
+            async with self._client.pipeline() as pipe:
+                try:
+                    await pipe.watch(key)
+                    existing = await pipe.get(key)
+                    if existing is not None:
+                        stored = json.loads(existing)
+                        if (stored.get("version", 0), stored.get("write_id", "")) != (saved.version, saved.write_id):
+                            return False
+                    pipe.multi()
+                    pipe.set(self._ended_key(saved.session_id), "1", ex=self._settings.session_ttl)
+                    pipe.delete(key)
+                    pipe.srem(self._user_index_key(saved.user_id), str(saved.session_id))
+                    await pipe.execute()
+                    return True
+                except WatchError:
+                    continue  # it was written or deleted meanwhile: the next look says which
 
     async def get_session_count(self, user_id: UUID) -> int:
         """Cumulative number of sessions created for a user (monotonic)."""
@@ -265,19 +590,26 @@ class DiagnosisSessionStore:
         """GDPR right-to-erasure (REV-17): purge ALL of a user's live-session PHI.
 
         The live-session blobs hold special-category PHI (symptoms, differential,
-        safety_flags), so a GDPR erasure MUST remove them. Reads the user's session
-        index, deletes every referenced session blob, then deletes the index set and
-        the per-user session counter. Fail-loud: an operational Redis error RAISES
+        safety_flags), so a GDPR erasure MUST remove them. Sets the marker of the user first
+        (``get_erasure``), so that no worker stores a session after this has looked, and the time of the erasure,
+        which stays for copies that outlive the marker. Then reads
+        the user's session index, marks every session in it as ended and deletes its blob, the
+        index set and the per-user session counter. Safe to repeat. Fail-loud: an operational Redis error RAISES
         (never a silent 0 that would let the orchestrator attest a complete erasure
         while PHI remains). Accepts the ``str`` the orchestrator passes.
         """
         if not self._initialized or self._client is None:
             raise RuntimeError("diagnosis session redis not initialized; cannot erase")
         uid = user_id if isinstance(user_id, UUID) else UUID(str(user_id))
+        await self._client.set(self._erased_key(uid), "1", ex=ERASED_MARKER_TTL_SECONDS)
+        await self._client.set(self._erasure_time_key(uid), datetime.now(timezone.utc).isoformat(),
+                               ex=ERASURE_TIME_TTL_SECONDS)
         index_key = self._user_index_key(uid)
         session_ids = await self._client.smembers(index_key)
         deleted = 0
         for sid in session_ids:
+            # Another worker can keep its copy of the session for longer than the marker of the user lasts.
+            await self._client.set(self._ended_key(UUID(sid)), "1", ex=self._settings.session_ttl)
             removed = await self._client.delete(self._session_key(UUID(sid)))
             deleted += int(removed or 0)
         # Remove the index set and the cumulative counter (both keyed to the user).
@@ -290,8 +622,10 @@ class DiagnosisSessionStore:
 def build_session_store(
     client: Any,
     settings: DiagnosisSessionRedisSettings | None = None,
+    *,
+    codec: PHICodec | None = None,
 ) -> DiagnosisSessionStore | None:
     """Build the session store on the runtime's Redis client; `None` when there is no client."""
     if client is None:
         return None
-    return DiagnosisSessionStore(settings, client=client)
+    return DiagnosisSessionStore(settings, client=client, codec=codec)

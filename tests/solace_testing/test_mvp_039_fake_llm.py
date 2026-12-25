@@ -83,3 +83,16 @@ def test_d04_bedrock_converse_route_answers_the_real_botocore_client(fake):
     assert err.value.response["Error"]["Code"] == "InternalServerException"
     first = httpx.get(f"{base}/__control/requests").json()[0]
     assert first["path"].startswith("/model/") and first["model"] == "fake-e2e-model:0"
+
+
+def test_mvp_039_the_system_texts_of_a_request_are_recorded_on_both_routes(fake):
+    # Memory context reaches the model as a system message: without it a recall through memory would be invisible.
+    _, base = fake
+    turn = {"role": "user", "content": [{"text": "hello"}]}
+    httpx.post(f"{base}/model/m/converse", json={"system": [{"text": "prompt"}, {"text": "context"}], "messages": [turn]})
+    httpx.post(f"{base}/model/m/converse", json={"messages": [turn]})
+    httpx.post(f"{base}/v1/chat/completions", json={"messages": [
+        {"role": "system", "content": "prompt"}, {"role": "user", "content": "hello"}]})
+    recorded = httpx.get(f"{base}/__control/requests").json()
+    assert [r["system"] for r in recorded] == [["prompt", "context"], [], ["prompt"]]
+    assert recorded[0]["messages"] == [turn]

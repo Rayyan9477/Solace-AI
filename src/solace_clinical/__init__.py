@@ -23,6 +23,7 @@ from .resources import (
     crisis_resources,
     resolve_locale,
     resources_version,
+    served_locale,
     supported_locales,
 )
 from .screen import ScreenResult, screen_text
@@ -49,6 +50,7 @@ __all__ = [
     "crisis_resource_set",
     "crisis_resources",
     "resources_version",
+    "served_locale",
     "supported_locales",
     "resolve_locale",
     "canonical_locale",

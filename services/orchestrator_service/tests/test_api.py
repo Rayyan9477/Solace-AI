@@ -158,7 +158,7 @@ class TestRouterEndpoints:
         """Test list agents endpoint structure."""
         from services.orchestrator_service.src.api import list_agents
         import asyncio
-        result = asyncio.get_event_loop().run_until_complete(list_agents())
+        result = asyncio.run(list_agents())
         assert "agents" in result
         assert len(result["agents"]) == 7
         assert result["total_agents"] == 7

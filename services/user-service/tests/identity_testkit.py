@@ -37,7 +37,6 @@ from src.domain.value_objects import AccountStatus, UserRole
 from src.infrastructure.jwt_service import InMemoryTokenBlacklist, JWTConfig, JWTService
 from src.infrastructure.oauth_account_repository import (
     InMemoryOAuthAccountRepository,
-    LinksErasedWithAccount,
     OAuthSubjectAlreadyLinked,  # noqa: F401 - for tests/realinfra, like the Postgres repositories below
     PostgresOAuthAccountRepository,  # noqa: F401
 )
@@ -73,6 +72,34 @@ class RotationClock:
         return self.now
 
 
+class AuditSpy:
+    """Stands in for ``audit_runtime.audit`` and keeps every call."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    async def __call__(self, event_type: Any, **kwargs: Any) -> None:
+        self.calls.append({"event_type": event_type, **kwargs})
+
+    def types(self) -> list[Any]:
+        return [call["event_type"] for call in self.calls]
+
+
+def install_audit_spy(monkeypatch: Any) -> AuditSpy:
+    from solace_security import audit_runtime
+
+    spy = AuditSpy()
+    monkeypatch.setattr(audit_runtime, "audit", spy)
+    return spy
+
+
+def fake_codec(monkeypatch: Any) -> None:
+    import src.auth as auth_module
+
+    monkeypatch.setattr(auth_module, "get_phi_codec",
+                        lambda: SimpleNamespace(search_hash=lambda value, *, purpose: "h" * 64))
+
+
 def redis_sessions(client: Any) -> RedisSessionManager:
     return RedisSessionManager(client, SessionConfig(secret_key=SECRET))
 
@@ -92,7 +119,7 @@ def build_identity_state(**overrides: Any) -> IdentityTestState:
         account_token_repository=account_tokens,
         user_service=UserService(user_repository=users, preferences_repository=prefs,
                                  consent_repository=consents, password_service=passwords,
-                                 account_token_repository=account_tokens, oauth_account_repository=LinksErasedWithAccount()),
+                                 account_token_repository=account_tokens, oauth_account_repository=oauth_accounts),
         session_manager=sessions,
         session_revoker=revoker,
         rotation_store=InMemoryRefreshRotationStore(),

@@ -3,16 +3,17 @@ Solace-AI Orchestrator Service - Infrastructure Module.
 Service clients, the event bridge and the thread registry. Conversation state is checkpointed by LangGraph.
 """
 from .clients import (
+    AgentCallTimeout,
+    AgentCallUnavailable,
+    AgentHttpClient,
+    AgentTransportSettings,
     BaseServiceClient,
     CircuitBreaker,
     CircuitState,
     ClientConfig,
-    DiagnosisServiceClient,
     MemoryServiceClient,
-    PersonalityServiceClient,
     ServiceClientFactory,
     ServiceResponse,
-    TreatmentServiceClient,
 )
 from .thread_registry import (
     InMemoryThreadRegistry,
@@ -26,16 +27,17 @@ from .thread_registry import (
 
 __all__ = [
     # Clients
+    "AgentCallTimeout",
+    "AgentCallUnavailable",
+    "AgentHttpClient",
+    "AgentTransportSettings",
     "BaseServiceClient",
     "CircuitBreaker",
     "CircuitState",
     "ClientConfig",
-    "DiagnosisServiceClient",
     "MemoryServiceClient",
-    "PersonalityServiceClient",
     "ServiceClientFactory",
     "ServiceResponse",
-    "TreatmentServiceClient",
     # Thread ownership
     "InMemoryThreadRegistry",
     "PostgresThreadRegistry",

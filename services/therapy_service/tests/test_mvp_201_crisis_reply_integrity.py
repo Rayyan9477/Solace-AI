@@ -46,6 +46,12 @@ class _DownStore:
     async def get_session(self, session_id):
         return None
 
+    async def is_removed(self, session_id):
+        return False
+
+    async def erased_until(self, user_id):
+        return None
+
     async def save_session_cas_merge(self, session, max_retries: int = 5):
         raise ConnectionError("redis down PHI-MARK")
 
@@ -353,7 +359,7 @@ async def test_ws_15_6_a_read_that_was_given_up_cannot_replace_the_session_later
     assert session is not durable and session.current_risk == RiskLevel.CRITICAL
 
 
-# ---- A write that breaks at EXEC (the store has raised the version by then) ----
+# ---- A write that breaks at EXEC ----
 
 class _BreakingClient:
     """A Redis client whose transactions raise or hang at EXEC while ``fault`` is set. Nothing is applied then."""
@@ -429,14 +435,14 @@ async def test_ws_15_6_a_write_that_broke_never_hides_another_workers_escalation
 
 
 async def test_ws_15_6_two_writes_that_broke_together_leave_the_stored_version() -> None:
-    """The second write starts from the version that the first one had raised."""
+    """Neither write raises the version of the cached session before Redis has confirmed it."""
     orch, manager, _, client, _, sid = await _two_workers()
     session = manager.get_session(sid)
     stored = session.version
     client.fault = "hangs"
     first = asyncio.create_task(orch._persist_session(session))
     await asyncio.wait_for(client.at_exec.wait(), timeout=5)
-    assert session.version == stored + 1
+    assert session.version == stored
     client.at_exec.clear()
     second = asyncio.create_task(orch._persist_session(session))
     await asyncio.wait_for(client.at_exec.wait(), timeout=5)

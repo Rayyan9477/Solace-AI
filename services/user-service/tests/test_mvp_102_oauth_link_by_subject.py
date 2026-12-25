@@ -231,7 +231,7 @@ async def test_mvp_102_a_new_account_gets_no_verification_email(monkeypatch):
         assert set(_params(await google_round_trip(c))) == {"code"}
 
 
-async def test_mvp_102_an_account_that_cannot_be_linked_is_removed_again(monkeypatch):
+async def test_mvp_102_an_account_that_cannot_be_linked_is_not_made(monkeypatch):
     """Nobody knows its password, so it would block the address for its owner."""
     app, state = build_identity_app()
     enable_google_oauth(state, identity=_identity())
@@ -240,22 +240,9 @@ async def test_mvp_102_an_account_that_cannot_be_linked_is_removed_again(monkeyp
             outage.setattr(state.oauth_account_repository, "link", _down)
             assert _params(await google_round_trip(c)) == {"error": ["oauth_failed"]}
         [line] = [e for e in logs if e["log_level"] == "error"]
-        assert (line["event"], line["error_type"]) == ("google_oauth_new_account_not_linked", "ConnectionError")
+        assert (line["event"], line["error_type"]) == ("user_creation_failed", "ConnectionError")
         assert "synthetic-secret" not in repr(logs) and await state.user_repository.count() == 0
         assert set(_params(await google_round_trip(c))) == {"code"}
-
-
-async def test_mvp_102_an_account_that_cannot_be_removed_either_is_named_in_the_log(monkeypatch):
-    app, state = build_identity_app()
-    enable_google_oauth(state, identity=_identity())
-    monkeypatch.setattr(state.oauth_account_repository, "link", _down)
-    monkeypatch.setattr(state.user_repository, "delete", _down)
-    async with client_for(app) as c:
-        with capture_logs() as logs:
-            assert _params(await google_round_trip(c)) == {"error": ["oauth_failed"]}
-    left = await state.user_repository.get_by_email("owner@example.com")
-    [line] = [e for e in logs if e["event"] == "google_oauth_new_account_not_removed"]
-    assert (line["log_level"], line["user_id"]) == ("error", str(left.user_id)) and "synthetic-secret" not in repr(logs)
 
 
 async def test_mvp_102_an_account_left_unverified_is_repaired_at_the_next_sign_in(monkeypatch):
@@ -296,18 +283,16 @@ async def test_mvp_102_a_sign_up_whose_commit_was_not_confirmed_is_finished(monk
     app, state = build_identity_app()
     enable_google_oauth(state, identity=_identity())
     async with client_for(app) as c:
-        with monkeypatch.context() as outage, capture_logs() as logs:
+        with monkeypatch.context() as outage:
             _lose_the_reply(state, outage)
             assert set(_params(await google_round_trip(c))) == {"code"}
         assert set(_params(await google_round_trip(c))) == {"code"}
     user = await state.user_repository.get_by_email("owner@example.com")
     assert (user.status, user.email_verified) == (AccountStatus.ACTIVE, True) and await state.user_repository.count() == 1
     assert await state.oauth_account_repository.get_user_id("google", "g-own") == user.user_id
-    [line] = [e for e in logs if e["event"] == "google_oauth_new_account_recovered"]
-    assert (line["log_level"], line["user_id"]) == ("warning", str(user.user_id)) and "synthetic-secret" not in repr(logs)
 
 
-async def test_mvp_102_an_unconfirmed_sign_up_that_cannot_be_linked_is_removed(monkeypatch):
+async def test_mvp_102_an_unconfirmed_sign_up_that_cannot_be_linked_leaves_no_account(monkeypatch):
     app, state = build_identity_app()
     enable_google_oauth(state, identity=_identity())
     async with client_for(app) as c:
@@ -319,22 +304,26 @@ async def test_mvp_102_an_unconfirmed_sign_up_that_cannot_be_linked_is_removed(m
         assert set(_params(await google_round_trip(c))) == {"code"}
 
 
-async def test_mvp_102_an_unconfirmed_sign_up_that_cannot_be_checked_is_logged(monkeypatch):
+async def test_mvp_102_an_unconfirmed_sign_up_that_cannot_be_checked_is_finished_by_the_next_one(monkeypatch):
+    """Its link was stored with it, so nothing is left half-made."""
     app, state = build_identity_app()
     enable_google_oauth(state, identity=_identity())
-    read, reads = state.user_repository.get_by_email, []
+    read, reads = state.oauth_account_repository.get_user_id, []
 
-    async def down_after_the_first(email: str) -> Any:
-        reads.append(email)
-        return await read(email) if len(reads) == 1 else await _down()
+    async def down_after_the_first(provider: str, subject: str) -> Any:
+        reads.append(subject)
+        return await read(provider, subject) if len(reads) == 1 else await _down()
 
-    _lose_the_reply(state, monkeypatch)
-    monkeypatch.setattr(state.user_repository, "get_by_email", down_after_the_first)
     async with client_for(app) as c:
-        with capture_logs() as logs:
+        with monkeypatch.context() as outage, capture_logs() as logs:
+            _lose_the_reply(state, outage)
+            outage.setattr(state.oauth_account_repository, "get_user_id", down_after_the_first)
             assert _params(await google_round_trip(c)) == {"error": ["oauth_failed"]}
-    [line] = [e for e in logs if e["event"] == "google_oauth_new_account_state_unknown"]
-    assert (line["log_level"], line["error_type"]) == ("error", "ConnectionError") and "synthetic-secret" not in repr(logs)
+        [line] = [e for e in logs if e["event"] == "google_oauth_callback_failed"]
+        assert (line["log_level"], line["error_type"]) == ("error", "ConnectionError")
+        assert "synthetic-secret" not in repr(logs)
+        assert set(_params(await google_round_trip(c))) == {"code"}
+    assert await state.user_repository.count() == 1
 
 
 @pytest.mark.parametrize("linked", [True, False])
@@ -691,31 +680,20 @@ async def test_mvp_102_a_failed_deletion_that_cannot_be_checked_either_keeps_the
 
 
 async def test_mvp_102_a_local_deletion_whose_commit_was_not_confirmed_leaves_no_link(monkeypatch):
-    """The read after it shows that the account has ended, so its link goes and the person can start again."""
+    """The account ended together with its link, so the person can start again."""
     app, state = build_identity_app()
     enable_google_oauth(state, identity=_identity())
-    anonymize = state.user_repository.anonymize
+    last_step = state.user_repository.anonymize_with_links
 
     async def lost(*args: Any, **kwargs: Any) -> Any:
-        await anonymize(*args, **kwargs)
+        await last_step(*args, **kwargs)
         raise ConnectionError("synthetic-secret")
 
-    monkeypatch.setattr(state.user_repository, "anonymize", lost)
+    monkeypatch.setattr(state.user_repository, "anonymize_with_links", lost)
     async with client_for(app) as c:
         assert _error(await _delete_account(c)) == (503, "ERASURE_INCOMPLETE")
         assert await state.oauth_account_repository.get_user_id("google", "g-own") is None
         assert set(_params(await google_round_trip(c))) == {"code"}
-
-
-async def test_mvp_102_a_link_that_outlives_a_local_deletion_is_logged_and_does_not_change_the_answer(monkeypatch):
-    app, state = build_identity_app()
-    enable_google_oauth(state, identity=_identity())
-    monkeypatch.setattr(state.oauth_account_repository, "delete_for_user", _down)
-    async with client_for(app) as c:
-        with capture_logs() as logs:
-            assert (await _delete_account(c)).status_code == 202
-    [line] = [e for e in logs if e["event"] == "erased_account_links_not_removed"]
-    assert (line["log_level"], line["error_type"]) == ("error", "ConnectionError") and "synthetic-secret" not in repr(logs)
 
 
 async def test_mvp_102_the_service_keeps_the_links_while_an_erasure_is_not_finished():
@@ -725,7 +703,7 @@ async def test_mvp_102_the_service_keeps_the_links_while_an_erasure_is_not_finis
     await state.oauth_account_repository.link(owner, "google", "g-own")
     with pytest.raises(ErasureIncomplete) as failed:
         await state.user_service._get_user_data_erasure().erase(str(owner))
-    assert "oauth_accounts" in failed.value.report.deleted
+    assert "oauth_accounts" not in failed.value.report.deleted
     assert await state.oauth_account_repository.get_user_id("google", "g-own") == owner
 
 

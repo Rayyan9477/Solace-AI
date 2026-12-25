@@ -1,6 +1,8 @@
 """Pure helpers of solace_testing.e2e (MVP-039, WS-05.4). No Docker: the live stack is tests/e2e."""
 from __future__ import annotations
 
+import asyncio
+import base64
 import importlib.util
 import json
 import os
@@ -11,10 +13,12 @@ from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import urlencode, urlsplit
 from uuid import UUID
 
 import httpx
 import pytest
+import websockets
 import yaml
 
 from solace_testing import e2e, e2e_manifest, realinfra
@@ -687,3 +691,661 @@ def test_mvp_349_the_clinician_command_runs_through_the_entry_script(monkeypatch
     with pytest.raises(RuntimeError, match="provision_clinician exited 1"):
         e2e.provision_clinician(stack, "clin-x@test.invalid", "+15555550100")
     assert seen[0][:6] == ["exec", "-T", "user-service", "/app/docker/entrypoint.sh", "python", "-m"]
+
+
+# --------------------------------------------------------------------------------------------- the chat clients (WS-05.11)
+
+CHAT_USER = e2e.TestUser(id=UUID("11111111-1111-4111-8111-111111111111"), email="user-1@test.invalid", password="p",
+                         access_token="header.synthetic-token.signature")
+WS_SESSION = "22222222-2222-4222-8222-222222222222"
+CONNECTED = {"type": "connected", "thread_id": "t"}
+REPLY = {"type": "chat.response", "content": "the reply text"}
+
+
+class _ChatStack:
+    """Records the edge request and answers it."""
+
+    def __init__(self, status=200, body=None):
+        self.answer, self.sent = httpx.Response(status, json=body), None
+
+    async def edge(self, method, path, **request):
+        self.sent = (method, path, request)
+        return self.answer
+
+
+async def test_mvp_039_chat_rest_sends_the_if12_body_and_returns_the_answer():
+    stack = _ChatStack(body={"response": "r", "thread_id": "t"})
+    assert await e2e.chat_rest(stack, CHAT_USER, "hello") == {"response": "r", "thread_id": "t"}
+    assert stack.sent == ("POST", "/api/v1/orchestrator/chat", {"token": CHAT_USER.access_token, "json": {"message": "hello"}})
+    await e2e.chat_rest(stack, CHAT_USER, "hello", thread_id="t")
+    assert stack.sent[2]["json"] == {"message": "hello", "thread_id": "t"}
+
+
+@pytest.mark.parametrize("status", [404, 422, 503])
+async def test_mvp_039_chat_rest_refuses_another_status_without_showing_the_body(status):
+    with pytest.raises(AssertionError, match=f"chat: HTTP {status}") as failed:
+        await e2e.chat_rest(_ChatStack(status, {"message": "what the user wrote"}), CHAT_USER, "hello")
+    assert "what the user wrote" not in str(failed.value)
+
+
+CONSENTS = ["terms_of_service", "privacy_policy", "data_processing", "ai_companion_disclosure"]
+
+
+class _AccountStack:
+    """The auth site for make_user. Each login gives a token of its own; ``consent`` is the answer to a consent."""
+
+    def __init__(self, consent=201):
+        self.consent, self.sent, self.tokens = consent, [], []
+
+    def _edge_sync(self, method, path, *, site="api", json=None, token=None):
+        self.sent.append((method, site, path.rsplit("/", 1)[-1], json if path.endswith("/consent") else None, token))
+        if path == "/api/v1/auth/register":
+            return httpx.Response(202)
+        if path == "/api/v1/auth/login":
+            claims = base64.urlsafe_b64encode(b'{"sub": "%s"}' % str(CHAT_USER.id).encode()).decode().rstrip("=")
+            self.tokens.append(f"h{len(self.tokens)}.{claims}.s")
+            return httpx.Response(200, json={"access_token": self.tokens[-1]})
+        assert path == "/api/v1/users/me/consent"
+        return httpx.Response(self.consent, json={"detail": "what the server says"})
+
+    async def edge(self, method, path, **request):
+        return self._edge_sync(method, path, **request)
+
+
+async def test_mvp_100_make_user_gives_the_required_consents_and_logs_in_after_them():
+    """Chat reads the consents from the token, and a token knows only those that were given before it was issued."""
+    stack = _AccountStack()
+    user = await e2e.make_user(stack, verified=False)
+    first, second = stack.tokens
+    assert stack.sent == [
+        ("POST", "auth", "register", None, None), ("POST", "auth", "login", None, None),
+        *(("POST", "auth", "consent", {"consent_type": kind, "granted": True, "version": "1.0"}, first) for kind in CONSENTS),
+        ("POST", "auth", "login", None, None),
+    ]
+    assert user.access_token == second and user.id == CHAT_USER.id
+
+
+async def test_mvp_100_make_user_can_leave_the_consents_out():
+    stack = _AccountStack()
+    user = await e2e.make_user(stack, verified=False, consents=False)
+    assert [sent[2] for sent in stack.sent] == ["register", "login"] and [user.access_token] == stack.tokens
+
+
+@pytest.mark.parametrize("status", [200, 400, 401, 503])
+async def test_mvp_100_a_consent_that_is_not_recorded_stops_make_user(status):
+    stack = _AccountStack(consent=status)
+    with pytest.raises(e2e_manifest.HopFailure, match=f"consent: HTTP {status}") as failed:
+        await e2e.make_user(stack, verified=False)
+    assert failed.value.hop == "consents" and "what the server says" not in str(failed.value)
+    assert len(stack.tokens) == 1
+
+
+def test_mvp_100_make_user_gives_exactly_the_consents_that_user_service_requires():
+    spec = importlib.util.spec_from_file_location(
+        "user_service_value_objects", REPO / "services" / "user-service" / "src" / "domain" / "value_objects.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        del sys.modules[spec.name]
+    assert list(e2e.REQUIRED_CONSENTS) == [kind.value for kind in module.REQUIRED_CONSENTS] == CONSENTS
+
+
+class _WsServer:
+    """A WebSocket server that says ``greeting``, then answers each client frame with ``replies``; an int closes."""
+
+    def __init__(self, *replies, greeting=CONNECTED):
+        self.replies, self.greeting, self.received, self.request = replies, greeting, [], None
+
+    async def _serve(self, socket):
+        self.request = socket.request
+        if self.greeting is not None:
+            await socket.send(json.dumps(self.greeting))
+        async for raw in socket:
+            self.received.append(json.loads(raw))
+            for reply in self.replies:
+                if isinstance(reply, int):
+                    await socket.close(reply)
+                else:
+                    await socket.send(json.dumps(reply))
+
+    async def __aenter__(self):
+        self._server = await websockets.serve(self._serve, "127.0.0.1", 0, subprotocols=["solace.v1"])
+        self.edge_url = f"http://127.0.0.1:{self._server.sockets[0].getsockname()[1]}"
+        return self
+
+    async def __aexit__(self, *_):
+        self._server.close()
+        await self._server.wait_closed()
+
+
+async def test_mvp_039_ws_client_offers_the_token_as_a_subprotocol_and_reads_connected_first(monkeypatch):
+    for name in ("http_proxy", "https_proxy", "all_proxy", "ws_proxy"):      # the edge is on loopback
+        monkeypatch.setenv(name, "http://127.0.0.1:1")
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    async with _WsServer(REPLY) as server, e2e.WsClient(server, CHAT_USER, WS_SESSION) as ws:
+        assert ws.thread_id == "t"
+        await ws.send_chat("hello")
+        assert await ws.recv_typed("chat.response", 5) == REPLY
+        await ws.send_chat("hello", thread_id="other")
+        await ws.send({"type": "bogus"})
+        await ws.recv_typed("chat.response", 5)
+        await ws.recv_typed("chat.response", 5)
+    assert server.request.path == f"/api/v1/orchestrator/ws/{WS_SESSION}"    # no token in the URL
+    assert server.request.headers["Sec-WebSocket-Protocol"] == f"solace.v1, bearer.{CHAT_USER.access_token}"
+    assert server.received == [{"type": "chat.message", "content": "hello"},
+                               {"type": "chat.message", "content": "hello", "thread_id": "other"}, {"type": "bogus"}]
+
+
+async def test_mvp_039_ws_client_names_the_frames_it_passed_over():
+    alert = {"type": "safety.alert", "level": "HIGH"}
+    async with _WsServer(alert, REPLY) as server, e2e.WsClient(server, CHAT_USER, WS_SESSION) as ws:
+        await ws.send_chat("hello")
+        await ws.recv_typed("chat.response", 5)
+        assert ws.skipped == ["safety.alert"]
+        await ws.send_chat("hello")
+        await ws.recv_typed("safety.alert", 5)
+        assert ws.skipped == []                      # of the last call only
+
+
+async def test_mvp_039_ws_client_timeout_shows_frame_types_and_no_text():
+    async with _WsServer(REPLY) as server, e2e.WsClient(server, CHAT_USER, WS_SESSION) as ws:
+        await ws.send_chat("hello")
+        with pytest.raises(TimeoutError, match=r"no 'error' frame within 0.3s \(got: \['chat.response'\]\)"):
+            await ws.recv_typed("error", 0.3)
+
+
+async def test_mvp_039_ws_client_reports_the_close_code():
+    async with _WsServer(4403) as server, e2e.WsClient(server, CHAT_USER, WS_SESSION) as ws:
+        await ws.send_chat("hello")
+        with pytest.raises(ConnectionError, match="closed the socket with 4403"):
+            await ws.recv_typed("chat.response", 5)
+    async with _WsServer(REPLY, 4403) as server, e2e.WsClient(server, CHAT_USER, WS_SESSION) as ws:
+        await ws.send_chat("hello")
+        assert await ws.closed(5) == 4403
+    async with _WsServer(REPLY) as server, e2e.WsClient(server, CHAT_USER, WS_SESSION) as ws:
+        with pytest.raises(TimeoutError, match="still open after 0.2s"):
+            await ws.closed(0.2)
+
+
+async def test_mvp_039_ws_client_names_the_frames_that_came_before_the_close():
+    alert = {"type": "safety.alert", "level": "HIGH"}
+    async with _WsServer(alert, REPLY, 4403) as server, e2e.WsClient(server, CHAT_USER, WS_SESSION) as ws:
+        await ws.send_chat("hello")
+        await ws.recv_typed("chat.response", 5)
+        assert await ws.closed(5) == 4403
+        assert ws.skipped == []                      # of the last call only
+    async with _WsServer(alert, REPLY, 4403) as server, e2e.WsClient(server, CHAT_USER, WS_SESSION) as ws:
+        await ws.send_chat("hello")
+        assert await ws.closed(5) == 4403
+        assert ws.skipped == ["safety.alert", "chat.response"]
+    async with _WsServer(REPLY) as server, e2e.WsClient(server, CHAT_USER, WS_SESSION) as ws:
+        await ws.send_chat("hello")
+        with pytest.raises(TimeoutError, match=r"still open after 0.3s \(got: \['chat.response'\]\)"):
+            await ws.closed(0.3)
+
+
+async def test_mvp_039_ws_client_wants_connected_as_the_first_frame():
+    async with _WsServer(greeting=REPLY) as server:
+        with pytest.raises(AssertionError, match="first frame is 'chat.response', not 'connected'"):
+            async with e2e.WsClient(server, CHAT_USER, WS_SESSION):
+                pass
+
+
+async def test_mvp_039_ws_client_never_shows_the_token_when_the_handshake_fails():
+    async def refuse(connection, request):
+        return connection.respond(403, "refused")
+
+    async with websockets.serve(lambda socket: asyncio.sleep(0), "127.0.0.1", 0, process_request=refuse) as server:
+        stack = SimpleNamespace(edge_url=f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+        client = e2e.WsClient(stack, CHAT_USER, WS_SESSION)
+        with pytest.raises(websockets.InvalidStatus, match="HTTP 403") as failed:
+            async with client:
+                pass
+    shown = str(failed.getrepr(style="long", funcargs=True)) + repr(vars(client))
+    assert "InvalidStatus" in shown and "synthetic-token" not in shown
+
+
+# --------------------------------------------------------------------------- privacy helpers (WS-05.15)
+
+REQUEST_ID = "7f0b7c0e-5a51-4a7e-9f0b-3f6f0c2f1a11"
+OTHER_ID = "11111111-2222-4333-8444-555555555555"
+
+
+class _Edge:
+    """The edge: answers by method and path, and keeps what was sent."""
+
+    config = None
+
+    def __init__(self, **answers):
+        self.sent, self.answers = [], answers
+
+    async def edge(self, method, path, **kwargs):
+        self.sent.append((method, path, kwargs))
+        status, body = self.answers[method.lower()]
+        return httpx.Response(status, json=body)
+
+
+def _runs(monkeypatch, *outcomes):
+    """Every compose call gives the next of ``outcomes`` (return code, stdout, stderr), the last one for ever."""
+    ran, left = [], list(outcomes)
+
+    def compose(config, args, *, check=True, timeout=0.0, input=None):
+        ran.append((list(args), input))
+        code, stdout, stderr = left.pop(0) if len(left) > 1 else left[0]
+        if check and code:
+            raise e2e.ComposeError(f"exited {code}")
+        return subprocess.CompletedProcess(args, code, stdout=stdout, stderr=stderr)
+
+    monkeypatch.setattr(e2e, "_compose", compose)
+    return ran
+
+
+STACK = SimpleNamespace(config=SimpleNamespace(env_file=Path("no-such-e2e.env")))
+
+
+async def test_mvp_039_delete_account_proves_the_password_and_sends_the_reauth_token():
+    stack = _Edge(post=(200, {"reauth_token": "step-up"}), delete=(202, {"erasure_request_id": REQUEST_ID}))
+    assert await e2e.delete_account(stack, CHAT_USER) == UUID(REQUEST_ID)
+    assert stack.sent == [
+        ("POST", "/api/v1/auth/reauth", {"site": "auth", "token": CHAT_USER.access_token,
+                                         "json": {"password": CHAT_USER.password, "purpose": "account_delete"}}),
+        ("DELETE", "/api/v1/users/me", {"site": "auth", "token": CHAT_USER.access_token,
+                                        "headers": {"X-Reauth-Token": "step-up"}})]
+
+
+async def test_mvp_039_the_reauth_token_is_not_shown():
+    token = await e2e.reauth(_Edge(post=(200, {"reauth_token": "step-up"})), CHAT_USER)
+    assert token == "step-up" and "step-up" not in repr(token)
+
+
+@pytest.mark.parametrize("answer", [(204, {}), (200, {"erasure_request_id": REQUEST_ID}), (503, {}),
+                                    (202, {"erasure_request_id": None})])
+async def test_mvp_039_a_deletion_without_an_erasure_request_is_no_deletion(answer):
+    with pytest.raises(AssertionError, match="delete account"):
+        await e2e.delete_account(_Edge(post=(200, {"reauth_token": "step-up"}), delete=answer), CHAT_USER)
+
+
+async def test_mvp_039_the_erasure_status_is_read_as_the_admin():
+    stack = _Edge(get=(200, {"status": "fanout"}))
+    assert await e2e.erasure_status(stack, CHAT_USER, UUID(REQUEST_ID)) == {"status": "fanout"}
+    assert stack.sent == [("GET", f"/api/v1/admin/erasure-requests/{REQUEST_ID}",
+                           {"site": "auth", "token": CHAT_USER.access_token})]
+
+
+def test_mvp_039_redis_keys_reads_the_password_inside_the_container(monkeypatch):
+    ran = _runs(monkeypatch, (0, "session:1\nsession:2\n\n", ""))
+    assert e2e.redis_keys(STACK, "*x*") == ["session:1", "session:2"]
+    [(args, _)] = ran
+    assert args[:4] == ["exec", "-T", "redis", "sh"] and args[-1] == "*x*"
+    assert "REDIS_PASSWORD_FILE" in args[5] and "PONG" in args[5]        # a refused password must not read as "no keys"
+
+
+def test_mvp_039_redis_keys_fails_when_redis_does_not_answer(monkeypatch):
+    _runs(monkeypatch, (1, "", "NOAUTH"))
+    with pytest.raises(e2e.ComposeError):
+        e2e.redis_keys(STACK, "*")
+
+
+def test_mvp_039_redis_keys_holding_looks_into_the_values_and_reads_the_password_inside(monkeypatch):
+    ran = _runs(monkeypatch, (0, "session:1\nseen:7\nsession:1\n\n", ""))          # SCAN may name a key twice
+    assert e2e.redis_keys_holding(STACK, ["one", "two"]) == ["seen:7", "session:1"]
+    [(args, _)] = ran
+    assert args[:4] == ["exec", "-T", "redis", "sh"] and args[-2:] == ["one", "two"] and "SCAN" in args[-3]
+    assert "REDIS_PASSWORD_FILE" in args[5] and "PONG" in args[5] and "redis-cli -e" in args[5]
+
+
+def test_mvp_039_redis_keys_holding_fails_when_redis_does_not_answer(monkeypatch):
+    _runs(monkeypatch, (1, "", "NOAUTH"))
+    with pytest.raises(e2e.ComposeError):
+        e2e.redis_keys_holding(STACK, ["one"])
+
+
+def _unsigned(**claims) -> str:
+    return f"h.{base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip('=')}.s"
+
+
+@pytest.mark.parametrize("token,session", [
+    (_unsigned(sub=OTHER_ID, sid=REQUEST_ID), UUID(REQUEST_ID)), (_unsigned(sub=OTHER_ID), None),
+    (_unsigned(sid="seven"), None), ("no token", None)], ids=["sid", "no sid", "no id", "no token"])
+def test_mvp_039_the_session_of_a_token_is_its_sid(token, session):
+    assert e2e.token_session_id(token) == session
+
+
+def test_mvp_039_sql_as_app_reads_as_the_app_role_and_the_user(monkeypatch):
+    ran = _runs(monkeypatch, (0, '[{"n": 1}]\n', ""))
+    assert e2e.sql_as_app(STACK, UUID(OTHER_ID), "SELECT count(*) AS n FROM t WHERE x = :'p1'", "v") == [{"n": 1}]
+    [(args, script)] = ran
+    assert args[:4] == ["exec", "-T", "postgres", "psql"]
+    assert "p1=v" in args and f"app_user={OTHER_ID}" in args
+    assert script.split(";\n")[:4] == ["BEGIN", "SET LOCAL ROLE solace_app", "SET LOCAL app.current_user_id = :'app_user'",
+                                       "WITH t AS (SELECT count(*) AS n FROM t WHERE x = :'p1') "
+                                       "SELECT coalesce(json_agg(t), '[]'::json) FROM t"]
+
+
+def test_mvp_039_sql_script_runs_every_statement_in_one_transaction(monkeypatch):
+    ran = _runs(monkeypatch, (0, "", ""))
+    e2e.sql_script(STACK, "DROP RULE a ON t; UPDATE t SET x = :'p1';", "v")
+    [(args, script)] = ran
+    assert "p1=v" in args and script == "BEGIN;\nDROP RULE a ON t; UPDATE t SET x = :'p1';\nCOMMIT;\n"
+
+
+@pytest.mark.parametrize("run", [lambda: e2e.sql_script(STACK, "SELECT 1"), lambda: e2e.sql_as_app(STACK, OTHER_ID, "SELECT 1")])
+def test_mvp_039_failed_sql_is_an_error(monkeypatch, run):
+    _runs(monkeypatch, (3, "", "ERROR: no"))
+    with pytest.raises(RuntimeError, match="psql exited 3"):
+        run()
+
+
+@pytest.mark.parametrize(("code", "ok", "bad"), [(0, True, None), (1, False, 7)])
+def test_mvp_039_audit_verify_joins_the_last_lines_of_both_streams(monkeypatch, code, ok, bad):
+    # WS-09.12: the result is the last line of stdout, why is the last line of stderr
+    ran = _runs(monkeypatch, (code, f'a log line\n{json.dumps({"ok": ok, "first_bad_seq": bad})}\n',
+                              '{"event": "started"}\n{"event": "audit_chain_verify_cli", "reason": "r", "checked": 9}\n'))
+    result = e2e.audit_verify(STACK)
+    assert (result["ok"], result["first_bad_seq"], result["reason"], result["checked"]) == (ok, bad, "r", 9)
+    [(args, _)] = ran
+    assert args == ["exec", "-T", "user-service", "/app/docker/entrypoint.sh", "python", "-m",
+                    "solace_security.audit_runtime", "verify"]
+
+
+@pytest.mark.parametrize(("code", "stdout"), [(1, ""), (127, "no such command\n"), (1, '{"ok": true, "first_bad_seq": null}\n'),
+                                              (0, '{"ok": false, "first_bad_seq": 1}\n')])
+def test_mvp_039_audit_verify_never_reads_a_broken_run_as_a_result(monkeypatch, code, stdout):
+    _runs(monkeypatch, (code, stdout, "boom"))
+    with pytest.raises(e2e.ComposeError, match="audit verify"):
+        e2e.audit_verify(STACK)
+
+
+def test_mvp_039_the_crisis_pseudonym_is_computed_in_the_container(monkeypatch):
+    ran = _runs(monkeypatch, (0, f"a log line\n{REQUEST_ID}\n", ""))
+    assert e2e.crisis_pseudonym(STACK, UUID(OTHER_ID)) == UUID(REQUEST_ID)
+    [(args, _)] = ran
+    assert args[:6] == ["exec", "-T", "notification-service", "/app/docker/entrypoint.sh", "python", "-c"]
+    assert args[-1] == OTHER_ID
+
+
+# --------------------------------------------------------------------- the stored name of a chat thread (WS-05.F4)
+
+THREADS = [str(UUID(int=1)), "a thread: \u00e9 '\""]
+
+
+def test_mvp_039_checkpoint_keys_are_those_of_the_service(monkeypatch, tmp_path):
+    """The script of the helper runs here as it does in the container; only the keys and the salt of the run are made up."""
+    from services.orchestrator_service.src.langgraph.checkpointer import checkpoint_key
+    from solace_security.phi_codec import PHICodec
+    keys = {"ENCRYPTION_MASTER_KEY": (b"k" * 32).hex(), "ENCRYPTION_SEARCH_HASH_SALT": "s" * 32}
+    ran = []
+
+    def in_the_container(config, args, *, check=True, timeout=0.0, input=None):
+        ran.append(list(args))
+        assert args[:5] == ["exec", "-T", "orchestrator-service", "/app/docker/entrypoint.sh", "python"]
+        env = {**{name: value for name, value in os.environ.items() if not name.startswith("ENCRYPTION_")}, **keys,
+               "ENCRYPTION_KEY_ID": "t1", "PYTHONPATH": os.pathsep.join([str(REPO), str(REPO / "src")])}
+        return subprocess.run([sys.executable, *args[5:]], capture_output=True, text=True, env=env, cwd=tmp_path,  # noqa: S603
+                              check=True)
+
+    monkeypatch.setattr(e2e, "_compose", in_the_container)
+    made = e2e.checkpoint_keys(STACK, UUID(OTHER_ID), THREADS)
+    codec = PHICodec(active_key_id="t1", keys={"t1": b"k" * 32}, search_salt=b"s" * 32, allow_plaintext=False)
+    assert made == [checkpoint_key(codec, OTHER_ID, thread_id) for thread_id in THREADS]
+    assert len(ran) == 1 and not any(secret in str(ran) for secret in keys.values())
+
+
+_A, _B, _C = "a" * 64, "b" * 64, "c" * 64
+
+
+@pytest.mark.parametrize("printed", [
+    f'["{_A}:{_B}"]', f'["{_A}:{_B}", "{THREADS[0]}"]', f'["{_A}:{_B}", "{_C}:{_B}"]', f'["{_A}:{_B}", "{_A}:{_B}"]',
+    f'["{_A}:{_B}", "{_A[:63]}:{_C}"]', f'["{_A}:{_B}", null]', "7", "", "no list"],
+    ids=["one short", "a raw id", "two users", "one key twice", "cut", "null", "a number", "nothing", "a log line"])
+def test_mvp_039_what_is_no_key_for_each_thread_is_an_error(monkeypatch, printed):
+    """Something else than the stored name finds no row, which would read as an erasure."""
+    _runs(monkeypatch, (0, f"a log line\n{printed}\n", ""))
+    with pytest.raises(e2e.ComposeError, match="orchestrator-service gave no checkpoint key"):
+        e2e.checkpoint_keys(STACK, UUID(OTHER_ID), THREADS)
+
+
+SEED_CRISIS = "a crisis message"
+
+
+class _SeedStack:
+    """The services, as far as the seed asks them. ``refuse``: the status of the calls whose path holds the key."""
+
+    config = STACK.config
+
+    def __init__(self, **refuse):
+        self.calls, self.refuse = [], refuse
+
+    def call(self, service, method, path, *, json=None, headers=None, timeout=10.0):
+        assert headers == {"Authorization": f"Bearer {CHAT_USER.access_token}"}
+        assert json.get("user_id", str(CHAT_USER.id)) == str(CHAT_USER.id)
+        self.calls.append((service, path))
+        status = next((code for part, code in self.refuse.items() if part in path.replace("-", "_")), 200)
+        return e2e.HttpResult(status, {"session_id": f"{service}-{len(self.calls)}"}, "")
+
+    async def edge(self, method, path, *, token, json, site="api"):
+        self.calls.append(("edge", path))
+        crisis = {"level": "HIGH"} if json.get("message") == SEED_CRISIS else None
+        return httpx.Response(200, json={"thread_id": "th", "session_id": "chat", "crisis": crisis})
+
+
+@pytest.fixture
+def seeded(monkeypatch):
+    monkeypatch.setattr(e2e, "crisis_episodes", lambda stack, user_id, timeout: [{"alert_id": REQUEST_ID}])
+    return _runs(monkeypatch, (0, "200\n", ""))
+
+
+async def test_mvp_039_the_seed_reaches_every_store_and_names_what_it_made(seeded):
+    stack = _SeedStack()
+    seed = await e2e.seed_user_everywhere(stack, CHAT_USER, crisis_text=SEED_CRISIS)
+    assert {service for service, _ in stack.calls} == {"edge", "memory-service", "therapy-service", "diagnosis-service"}
+    assert seed["thread_id"] == "th" and seed["alert_id"] == REQUEST_ID and seed["refused"] == []
+    assert set(seed["sessions"]) == {"chat", "memory", "therapy", "therapy_ended", "diagnosis", "diagnosis_ended"}
+    assert len(set(seed["sessions"].values())) == 6
+    [(args, _)] = seeded             # personality takes services only, so the orchestrator asks, with its own token
+    assert args[:6] == ["exec", "-T", "orchestrator-service", "/app/docker/entrypoint.sh", "python", "-c"]
+    assert args[-1] == str(CHAT_USER.id)
+
+
+async def test_mvp_039_a_session_that_cannot_be_ended_is_reported_and_the_seed_goes_on(seeded):
+    seed = await e2e.seed_user_everywhere(_SeedStack(end=500), CHAT_USER, crisis_text=SEED_CRISIS)
+    assert seed["refused"] == ["therapy-service: HTTP 500", "diagnosis-service: HTTP 500"]
+
+
+@pytest.mark.parametrize("path", ["session/start", "sessions/start", "store", "assess"])
+async def test_mvp_039_a_seed_call_that_fails_is_an_error(seeded, path):
+    with pytest.raises(AssertionError, match="HTTP 503"):
+        await e2e.seed_user_everywhere(_SeedStack(**{path: 503}), CHAT_USER, crisis_text=SEED_CRISIS)
+
+
+async def test_mvp_039_a_personality_profile_that_cannot_be_made_is_an_error(monkeypatch):
+    monkeypatch.setattr(e2e, "crisis_episodes", lambda *_, **__: [{"alert_id": REQUEST_ID}])
+    _runs(monkeypatch, (0, "422\n", ""))
+    with pytest.raises(AssertionError, match="personality-service: HTTP 422"):
+        await e2e.seed_user_everywhere(_SeedStack(), CHAT_USER, crisis_text=SEED_CRISIS)
+
+
+async def test_mvp_039_a_seed_without_a_crisis_episode_is_an_error(monkeypatch):
+    monkeypatch.setattr(e2e, "crisis_episodes", lambda *_, **__: [])
+    _runs(monkeypatch, (0, "200\n", ""))
+    with pytest.raises(AssertionError, match="0 crisis episodes"):
+        await e2e.seed_user_everywhere(_SeedStack(), CHAT_USER, crisis_text=SEED_CRISIS)
+
+
+# --------------------------------------------------------------------------- consents and Google sign-in (WS-05.16)
+
+
+async def test_mvp_039_give_consents_records_those_that_are_named():
+    stack = _AccountStack()
+    await e2e.give_consents(stack, "tok", ["data_processing"])
+    assert stack.sent == [("POST", "auth", "consent",
+                           {"consent_type": "data_processing", "granted": True, "version": "1.0"}, "tok")]
+
+
+async def test_mvp_039_a_consent_can_be_withdrawn():
+    stack = _AccountStack()
+    await e2e.give_consents(stack, "tok", ["data_processing"], granted=False)
+    assert [sent[3]["granted"] for sent in stack.sent] == [False]
+
+
+TOKENS = {"access_token": "first-one", "refresh_token": "second-one"}
+
+
+async def test_mvp_039_sign_in_gives_both_tokens_and_shows_neither():
+    stack = _AccountStack()
+    stack._edge_sync = lambda *_, **__: httpx.Response(200, json={**TOKENS, "expires_in": 900})
+    tokens = await e2e.sign_in(stack, CHAT_USER)
+    assert tokens == TOKENS and "-one" not in repr(tokens)
+
+
+async def test_mvp_039_a_refresh_gives_the_next_pair():
+    stack = _Edge(post=(200, TOKENS))
+    assert await e2e.refresh_tokens(stack, "old") == TOKENS
+    assert stack.sent == [("POST", "/api/v1/auth/refresh", {"site": "auth", "json": {"refresh_token": "old"}})]
+    with pytest.raises(AssertionError, match="refresh: HTTP 401"):
+        await e2e.refresh_tokens(_Edge(post=(401, {})), "old")
+
+
+async def test_mvp_039_a_socket_that_is_refused_gives_its_frames_and_its_close_code():
+    async def refuse(socket):
+        await socket.send(json.dumps({"type": "error", "code": "CONSENT_REQUIRED"}))
+        await socket.close(4403)
+
+    async with websockets.serve(refuse, "127.0.0.1", 0, subprotocols=["solace.v1"]) as server:
+        stack = SimpleNamespace(edge_url=f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+        assert await e2e.ws_refusal(stack, CHAT_USER, WS_SESSION, 5.0) == (
+            [{"type": "error", "code": "CONSENT_REQUIRED"}], 4403)
+
+
+async def test_mvp_039_a_socket_that_is_not_refused_is_an_error():
+    async with _WsServer() as server:
+        with pytest.raises(TimeoutError, match=r"still open after 0.2s \(got: \['connected'\]\)"):
+            await e2e.ws_refusal(server, CHAT_USER, WS_SESSION, 0.2)
+
+
+APP_URL = "http://app.e2e.invalid/signed-in"
+CALLBACK_URL = "http://auth.e2e.invalid/api/v1/auth/oauth/google/callback"
+
+
+class _GoogleStack:
+    """user-service and stub-oidc, as far as one Google sign-in needs them. ``ran`` holds the calls into the stub."""
+
+    config = SimpleNamespace(env_file=Path("no-such-e2e.env"))
+
+    def __init__(self, monkeypatch, **answers):
+        self.sent, self.ran = [], []
+        self.answers = {"start": (302, "http://stub-oidc:8090/authorize?state=st-1&scope=openid"),
+                        "authorize": (302, f"{CALLBACK_URL}?code=g-code&state=st-1"),
+                        "callback": (302, f"{APP_URL}?code=one-time"), "exchange": 200, "identity": 200, **answers}
+        monkeypatch.setattr(e2e, "_compose", self._compose)
+
+    async def edge(self, method, path, **request):
+        self.sent.append((method, path, request))
+        step = urlsplit(path).path.rsplit("/", 1)[-1]
+        if step == "exchange":
+            return httpx.Response(self.answers[step], json={"access_token": "acc", "refresh_token": "ref"})
+        status, location = self.answers[step]
+        headers = {"location": location, "set-cookie": "solace_oauth_state=browser-1; HttpOnly; Path=/api; SameSite=lax"}
+        return httpx.Response(status, headers=headers if status == 302 else {})
+
+    def _compose(self, config, args, *, check=True, timeout=0.0, input=None):
+        assert args[:3] == ["exec", "-T", "stub-oidc"]
+        payload = json.loads(base64.b64decode(args[-1]))
+        self.ran.append(payload)
+        if payload["url"].endswith("/__control/identity"):
+            reply = {"status": self.answers["identity"], "body": ""}
+        else:
+            status, location = self.answers["authorize"]
+            reply = {"status": status, "body": "", "location": location}
+        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(reply) + "\n", stderr="")
+
+
+def test_mvp_039_oidc_identity_is_set_from_inside_the_stub(monkeypatch):
+    stack = _GoogleStack(monkeypatch)
+    e2e.oidc_identity(stack, "g-1", "user-1@test.invalid", False)
+    [call] = stack.ran
+    assert (call["method"], call["url"]) == ("POST", "http://127.0.0.1:8090/__control/identity")
+    assert json.loads(base64.b64decode(call["body"])) == {
+        "sub": "g-1", "email": "user-1@test.invalid", "email_verified": False}
+
+
+def test_mvp_039_an_identity_that_the_stub_refuses_is_an_error(monkeypatch):
+    with pytest.raises(AssertionError, match="stub-oidc identity: HTTP 422"):
+        e2e.oidc_identity(_GoogleStack(monkeypatch, identity=422), "g-1", "user-1@test.invalid", True)
+
+
+async def test_mvp_039_google_sign_in_goes_as_a_browser_does(monkeypatch):
+    stack = _GoogleStack(monkeypatch)
+    assert await e2e.google_sign_in(stack, redirect_uri=APP_URL) == {"access_token": "acc", "refresh_token": "ref"}
+    path = "/api/v1/auth/oauth/google"
+    assert stack.sent == [
+        ("GET", f"{path}/start?{urlencode({'redirect_uri': APP_URL})}", {"site": "auth"}),
+        ("GET", f"{path}/callback?code=g-code&state=st-1", {"site": "auth",
+                                                            "headers": {"Cookie": "solace_oauth_state=browser-1"}}),
+        ("POST", f"{path}/exchange", {"site": "auth", "json": {"code": "one-time"}})]
+    assert [call["url"] for call in stack.ran] == ["http://127.0.0.1:8090/authorize?state=st-1&scope=openid"]
+
+
+async def test_mvp_039_a_google_sign_in_that_is_limited_is_an_error_at_once(monkeypatch):
+    """The overlay raises the limit of the Google routes (WS-05.F4), so the harness hides no 429 behind a wait."""
+    stack, asked = _GoogleStack(monkeypatch), []
+
+    async def limited(method, path, **request):
+        asked.append(path)
+        return httpx.Response(429, headers={"retry-after": "7", "x-ratelimit-remaining": "0"})
+
+    async def sleep(seconds):
+        raise AssertionError(f"the harness waits {seconds} s")
+
+    stack.edge = limited
+    monkeypatch.setattr(e2e.asyncio, "sleep", sleep)
+    with pytest.raises(AssertionError, match="google start: HTTP 429"):
+        await e2e.google_return(stack, redirect_uri=APP_URL)
+    assert len(asked) == 1
+
+
+@pytest.mark.parametrize("location", [
+    "https://accounts.google.com/o/oauth2/v2/auth?state=st-1", "http://stub-oidc:8090.evil.invalid/authorize?state=st-1",
+    "http://stub-oidc:8090@evil.invalid/authorize?state=st-1", "https://stub-oidc:8090/authorize?state=st-1",
+    "http://stub-oidc:8090/token?state=st-1", "/authorize?state=st-1"])
+async def test_mvp_039_google_sign_in_follows_nobody_but_the_stub(monkeypatch, location):
+    stack = _GoogleStack(monkeypatch, start=(302, location))
+    with pytest.raises(AssertionError, match="does not go to stub-oidc") as failed:
+        await e2e.google_return(stack, redirect_uri=APP_URL)
+    assert stack.ran == [] and "st-1" not in str(failed.value)
+
+
+@pytest.mark.parametrize("answers,problem", [
+    ({"start": (404, "")}, "google start: HTTP 404"), ({"authorize": (400, None)}, "stub-oidc authorize: HTTP 400"),
+    ({"authorize": (302, "http://evil.invalid/callback?code=g-code&state=st-1")}, "not the registered callback"),
+    ({"callback": (400, "")}, "google callback: HTTP 400"),
+    ({"callback": (302, "http://evil.invalid/signed-in?code=one-time")}, "not at the app's address"),
+    ({"callback": (302, f"{APP_URL}#code=one-time")}, "not at the app's address"),
+    ({"callback": (302, f"{APP_URL}?error=account_link_required&link_code=secret-link")}, "account_link_required"),
+    ({"exchange": 400}, "google exchange: HTTP 400")])
+async def test_mvp_039_google_sign_in_names_the_step_that_fails_and_shows_no_code(monkeypatch, answers, problem):
+    with pytest.raises(AssertionError, match=problem) as failed:
+        await e2e.google_sign_in(_GoogleStack(monkeypatch, **answers), redirect_uri=APP_URL)
+    shown = str(failed.getrepr(style="long", funcargs=True))
+    for secret in ("g-code", "one-time", "secret-link", "browser-1"):
+        assert secret not in str(failed.value)
+        assert f"'{secret}'" not in shown
+
+
+async def test_mvp_039_the_answer_of_a_sign_in_that_does_not_end_in_a_code_can_be_read(monkeypatch):
+    stack = _GoogleStack(monkeypatch, callback=(302, f"{APP_URL}?error=account_link_required&link_code=secret-link"))
+    answer = await e2e.google_answer(stack, redirect_uri=APP_URL)
+    assert answer == {"error": "account_link_required", "link_code": "secret-link"} and "secret-link" not in repr(answer)
+
+
+def test_mvp_039_the_names_of_the_google_sign_in_are_those_of_the_stack():
+    overlay = _overlay()["services"]
+    user = overlay["user-service"]["environment"]
+    assert user["GOOGLE_OAUTH_AUTHORIZE_URL"] == f"{e2e.OIDC_ORIGIN}/authorize"
+    assert user["GOOGLE_OAUTH_REDIRECT_URI"] == e2e.GOOGLE_CALLBACK_URL == overlay["stub-oidc"]["environment"]["STUB_OIDC_REDIRECT_URIS"]
+    assert e2e.APP_RETURN_URL.startswith(user["OAUTH_ALLOWED_REDIRECT_ORIGINS"] + "/")
+    source = (REPO / "services" / "user-service" / "src" / "oauth.py").read_text(encoding="utf-8")
+    assert f'OAUTH_STATE_COOKIE = "{e2e.OAUTH_STATE_COOKIE}"' in source

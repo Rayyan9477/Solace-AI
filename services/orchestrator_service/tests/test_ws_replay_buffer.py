@@ -99,3 +99,15 @@ def test_replay_returns_copies_not_live_refs() -> None:
     result.messages[0]["response"] = "mutated"
     again = store.get_replay("k", last_seq=0)
     assert again.messages[0]["response"] == "a"
+
+
+def test_mvp_071_drop_user_forgets_every_session_of_one_user() -> None:
+    store = InMemoryReplayBufferStore(max_per_session=50)
+    user, other = "8a3f0d4e-0000-4000-8000-00000000000a", "8a3f0d4e-0000-4000-8000-00000000000b"
+    for key in (f"{user}:s1", f"{user.upper()}:s:2", f"{other}:s1", f"{other}:{user}:s1"):
+        store.append(key, {"type": "response"})
+    assert store.drop_user(user) == 2
+    assert store.latest_seq(f"{user}:s1") == store.latest_seq(f"{user.upper()}:s:2") == 0
+    assert store.get_replay(f"{user}:s1", last_seq=0).messages == []
+    assert store.latest_seq(f"{other}:s1") == store.latest_seq(f"{other}:{user}:s1") == 1
+    assert store.drop_user(user) == 0

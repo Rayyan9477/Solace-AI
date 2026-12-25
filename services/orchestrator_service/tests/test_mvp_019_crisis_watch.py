@@ -11,6 +11,7 @@ from structlog.testing import capture_logs
 
 from services.orchestrator_service.src.langgraph import crisis_screen as cs
 from services.orchestrator_service.src.langgraph import graph_builder as gb
+from services.orchestrator_service.src.langgraph.checkpointer import checkpoint_config
 from services.orchestrator_service.src.langgraph.graph_builder import (
     GraphBuilderSettings,
     OrchestratorGraphBuilder,
@@ -165,6 +166,7 @@ class Chat:
             GraphBuilderSettings(enable_checkpointing=checkpointing), event_plane=self.plane, safety_client=self.safety,
             turn_settings=TurnSettings(**self.limits), checkpointer=self.checkpointer, clock=self.clock)
         self.graph = self.b.compile()
+        self.key = self.b._key(USER, THREAD)
 
     def restarted(self):
         return Chat(checkpointer=self.checkpointer, clock=self.clock, **self.limits)
@@ -174,7 +176,7 @@ class Chat:
                                      channel="rest", locale=locale)
 
     async def stored(self, thread=THREAD):
-        return (await self.graph.aget_state({"configurable": {"thread_id": thread}})).values
+        return (await self.graph.aget_state(checkpoint_config(self.b._key(USER, thread)))).values
 
     async def settle(self):
         """Until the work that outlives a turn is done."""
@@ -384,7 +386,7 @@ async def test_mvp_019_a_waiting_turn_sees_the_level_that_the_turn_before_it_rai
 async def test_mvp_019_a_crisis_that_never_got_the_thread_starts_the_watch(monkeypatch):
     _stub_nodes(monkeypatch)
     chat = Chat(crisis_response_budget_seconds=0.3)
-    async with chat.b._thread_lock(THREAD):
+    async with chat.b._thread_lock(chat.key):
         r = await chat.turn(CRISIS_TEXT)
     assert "turn_timeout" in r.degraded and r.crisis_watch_until is not None
     await chat.settle()
@@ -418,7 +420,7 @@ async def test_mvp_019_a_message_sent_before_the_crisis_does_not_use_up_a_turn(m
     # The crisis turn gives up its wait for the thread, so only the older turn writes the watch.
     _stub_nodes(monkeypatch)
     chat = Chat(crisis_response_budget_seconds=0.3)
-    async with chat.b._thread_lock(THREAD):
+    async with chat.b._thread_lock(chat.key):
         before = asyncio.create_task(chat.turn())
         await asyncio.sleep(0.05)
         chat.clock.now += timedelta(seconds=1)
@@ -497,7 +499,7 @@ async def test_mvp_019_a_malformed_watch_counts_as_a_new_one_that_ends(monkeypat
     _stub_nodes(monkeypatch)
     chat = Chat()
     await chat.turn()
-    await chat.graph.aupdate_state({"configurable": {"thread_id": THREAD}}, {"crisis_watch": junk},
+    await chat.graph.aupdate_state(checkpoint_config(chat.key), {"crisis_watch": junk},
                                    as_node="safety_postcheck")
     r = await chat.turn()
     assert r.response_text.endswith(FOOTER) and r.crisis is None and r.degraded == [] and chat.plane.events == []
@@ -512,7 +514,7 @@ async def test_mvp_019_a_turn_that_never_got_the_thread_counts_as_watched(monkey
     # It could not learn whether a watch runs.
     _stub_nodes(monkeypatch)
     chat = Chat(turn_timeout_seconds=0.3)
-    async with chat.b._thread_lock(THREAD):
+    async with chat.b._thread_lock(chat.key):
         r = await chat.turn()
     assert r.response_text == f"{SAFE_FALLBACK_TEXT}\n\n{FOOTER}" and r.degraded == ["turn_timeout"]
     assert r.crisis is None and r.crisis_watch_until is not None
@@ -545,7 +547,7 @@ async def test_mvp_019_a_watch_that_starts_while_an_older_turn_reads_the_old_one
             await chat.turn()
         chat.clock.now += timedelta(minutes=31 if old == "expired" else 20)
     if old == "malformed":
-        await chat.graph.aupdate_state({"configurable": {"thread_id": THREAD}}, {"crisis_watch": "junk"},
+        await chat.graph.aupdate_state(checkpoint_config(chat.key), {"crisis_watch": "junk"},
                                        as_node="safety_postcheck")
     seconds["graph"] = 0.8 if ending == "never gets the thread" else 0
     real_read, real_run, reading = chat.graph.aget_state, chat.graph.ainvoke, asyncio.Event()
@@ -780,7 +782,7 @@ async def test_mvp_019_a_store_that_stays_down_is_tried_once_for_each_watch_and_
     writes, second = await _crisis_while_the_first_watch_is_written(chat, monkeypatch, down)
     await second
     await chat.settle()
-    assert len(writes) == 2 and chat.b._watch_saves == {} and list(chat.b._unsaved_watches) == [THREAD]
+    assert len(writes) == 2 and chat.b._watch_saves == {} and list(chat.b._unsaved_watches) == [chat.key]
     with monkeypatch.context() as m:
         _break_graph(m, chat, "raises")
         assert "checkpoint_unavailable" in (await chat.turn(CRISIS_TEXT)).degraded
@@ -813,7 +815,7 @@ async def test_mvp_019_a_save_that_stored_the_watch_does_not_wait_for_the_thread
     _break_graph(monkeypatch, chat, "raises")
     await chat.turn(CRISIS_TEXT)
     async def next_turn():
-        async with chat.b._thread_lock(THREAD):
+        async with chat.b._thread_lock(chat.key):
             await asyncio.sleep(30)
     [save], waiting = chat.b._watch_saves.values(), asyncio.create_task(next_turn())
     try:
@@ -872,15 +874,15 @@ async def test_mvp_019_the_shutdown_waits_for_a_watch_that_is_not_stored_yet(mon
     b = await OrchestratorGraphBuilder.from_runtime(runtime)
     b._safety_client.check = FakeSafety().check
     async def older_turn():
-        async with b._thread_lock(THREAD):
+        async with b._thread_lock(b._key(USER, THREAD)):
             await asyncio.sleep(0.6)
     older = asyncio.create_task(older_turn())
     await asyncio.sleep(0)
     r = await b.run_turn(user_id=USER, thread_id=THREAD, session_id="s1", message=CRISIS_TEXT, turn_id=uuid4(),
                          channel="ws")
-    assert r.crisis_watch_until is not None and not older.done() and THREAD in b._unsaved_watches
+    assert r.crisis_watch_until is not None and not older.done() and b._key(USER, THREAD) in b._unsaved_watches
     await stop_service_runtime(runtime)
-    config = {"configurable": {"thread_id": THREAD}}
+    config = checkpoint_config(b._key(USER, THREAD))
     assert (await b.get_compiled_graph().aget_state(config)).values["crisis_watch"]["turns_remaining"] == 3
 
 
@@ -889,7 +891,7 @@ async def test_mvp_019_the_shutdown_gives_up_a_watch_that_cannot_be_stored_and_s
     _stub_nodes(monkeypatch)
     monkeypatch.setattr(gb, "_LAST_WATCH_SAVE_SECONDS", 0.2, raising=False)
     chat = Chat(crisis_response_budget_seconds=0.2)
-    async with chat.b._thread_lock(THREAD):
+    async with chat.b._thread_lock(chat.key):
         await chat.turn(CRISIS_TEXT)
         with capture_logs() as logs:
             await asyncio.wait_for(chat.b._finish_watches(), 1)
@@ -955,7 +957,7 @@ def _checked(reply="Tell me more.", phase=ProcessingPhase.RESPONSE_GENERATION, *
 
 @pytest.mark.parametrize("flags", [{"watch_active": True}, {"risk_level": "ELEVATED"},
                                    {"watch_active": True, "safety_resources_shown": True},
-                                   {"risk_level": "HIGH", "crisis_detected": True}])
+                                   {"risk_level": "HIGH", "crisis_detected": True, "safety_resources_shown": True}])
 def test_mvp_019_the_postcheck_adds_the_footer_to_every_reply_but_the_crisis_handlers(flags):
     assert _checked(**flags) == f"Tell me more.\n\n{FOOTER}"
     assert _checked(phase=ProcessingPhase.CRISIS_HANDLING, **flags) == "Tell me more."

@@ -57,10 +57,16 @@ def test_mvp_020_a_bare_service_url_never_wins_over_the_compose_name(compose_env
     assert settings().service_url == PEERS[variable]
 
 
-@pytest.mark.parametrize("settings,name,variable,default", AGENTS)
-def test_mvp_020_other_agent_settings_keep_their_prefix(monkeypatch, settings, name, variable, default):
-    monkeypatch.setenv(f"ORCHESTRATOR_{name}_AGENT_TIMEOUT_SECONDS", "7")
-    assert settings().timeout_seconds == 7.0
+# The assessment agent has no other setting.
+@pytest.mark.parametrize("settings,variable,field", [
+    pytest.param(TherapyAgentSettings, "ORCHESTRATOR_THERAPY_AGENT_ENABLE_HOMEWORK", "enable_homework", id="therapy"),
+    pytest.param(DiagnosisAgentSettings, "ORCHESTRATOR_DIAGNOSIS_AGENT_ENABLE_DIFFERENTIAL", "enable_differential", id="diagnosis"),
+    pytest.param(PersonalityAgentSettings, "ORCHESTRATOR_PERSONALITY_AGENT_ENABLE_STYLE_ADAPTATION", "enable_style_adaptation",
+                 id="personality"),
+])
+def test_mvp_020_other_agent_settings_keep_their_prefix(monkeypatch, settings, variable, field):
+    monkeypatch.setenv(variable, "false")
+    assert getattr(settings(), field) is False
 
 
 @pytest.mark.parametrize("env", ["production", "staging"])

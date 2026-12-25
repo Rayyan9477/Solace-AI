@@ -24,7 +24,7 @@ from services.therapy_service.src.main import (
     TherapyServiceAppSettings, build_therapy_components, create_application,
 )
 from services.therapy_service.src.schemas import MessageRequest, TherapyResponse
-from services.therapy_service.tests.runtime_fakes import AnsweringLLM, CapturingPublisher, fake_runtime
+from services.therapy_service.tests.runtime_fakes import AnsweringLLM, CapturingPublisher, fake_runtime, synthetic_codec
 from solace_clinical import CATEGORIES, screen_text
 from solace_common.enums import CrisisLevel
 from solace_events import service_plane
@@ -355,7 +355,8 @@ async def test_mvp_094_event_reaches_the_broker_through_the_real_plane(monkeypat
                                                    ("development", "production")])
 async def test_mvp_094_strict_startup_without_an_event_plane_is_refused(monkeypatch, service_env, bare_env) -> None:
     monkeypatch.setenv("ENVIRONMENT", bare_env)
-    runtime = fake_runtime(redis=fakeredis.aioredis.FakeRedis(decode_responses=True), environment=service_env)
+    runtime = fake_runtime(redis=fakeredis.aioredis.FakeRedis(decode_responses=True), environment=service_env,
+                           phi_codec=synthetic_codec())
     with pytest.raises(StartupDependencyError, match="events"):
         await build_therapy_components(runtime, TherapyServiceAppSettings(environment=service_env))
 
@@ -416,9 +417,9 @@ def test_mvp_094_turn_id_order(state, header, expected) -> None:
 async def test_mvp_094_route_reports_a_lost_page() -> None:
     orch, uid, _ = await _started(CapturingPublisher(fail=EventPublishError("outbox down")))
     response = await _post(orch, uid, uuid4())  # no such session: a failed turn reports it too
-    assert response.status_code == 200
-    assert response.json()["degraded"] == ["crisis_event_publish_failed"]
-    assert response.json()["risk_level"] == "HIGH"
+    assert response.status_code == 404  # WS-15.11: a failure has its status, and says the same in ``detail``
+    assert response.json()["detail"]["degraded"] == ["crisis_event_publish_failed"]
+    assert response.json()["detail"]["risk_level"] == "HIGH"
 
 
 # ---- The caller's history cannot speak as the system (hand-off from WS-09.6) ----

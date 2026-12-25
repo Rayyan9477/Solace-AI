@@ -42,13 +42,15 @@ import tempfile
 import time
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlencode, urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 import structlog
+import websockets
 
 from solace_testing import e2e_manifest
 from solace_testing import realinfra as _realinfra
@@ -383,13 +385,13 @@ opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect
 request = urllib.request.Request(a["url"], data=body, method=a["method"], headers=a["headers"])
 try:
     with opener.open(request, timeout=a["timeout"]) as response:
-        status, data = response.status, response.read()
+        status, data, location = response.status, response.read(), None
 except urllib.error.HTTPError as exc:
-    status, data = exc.code, exc.read()
+    status, data, location = exc.code, exc.read(), exc.headers.get("Location")
 except (urllib.error.URLError, OSError) as exc:
     print(json.dumps({"error": type(exc).__name__ + ": " + str(getattr(exc, "reason", exc))}))
     sys.exit(3)
-print(json.dumps({"status": status, "body": base64.b64encode(data).decode("ascii")}))
+print(json.dumps({"status": status, "body": base64.b64encode(data).decode("ascii"), "location": location}))
 '''
 _CALL_SCRIPT = "import base64;exec(base64.b64decode('" + base64.b64encode(_CALL_SOURCE.encode()).decode() + "'))"
 _CALL_UNREACHABLE = 3
@@ -415,6 +417,7 @@ class HttpResult:
     status: int
     json: Any
     text: str
+    location: str = field(default="", repr=False)       # where a redirect goes; it can hold a code
 
 
 def _parse_call_output(stdout: str) -> HttpResult:
@@ -429,7 +432,18 @@ def _parse_call_output(stdout: str) -> HttpResult:
         parsed = _json.loads(text) if text else None
     except ValueError:
         parsed = None
-    return HttpResult(status=int(reply["status"]), json=parsed, text=text)
+    return HttpResult(status=int(reply["status"]), json=parsed, text=text, location=reply.get("location") or "")
+
+
+def _exec_http(config: StackConfig, service: str, port: int, method: str, path: str, *, json: Any = None,
+               headers: Mapping[str, str] | None = None, timeout: float = 10.0) -> HttpResult:
+    """One HTTP request from inside ``service``'s container to its own ``port`` (``docker compose exec``)."""
+    argv = _call_argv(port, method, path, json=json, headers=headers, timeout=timeout)
+    proc = _compose(config, ["exec", "-T", service, *argv], check=False, timeout=timeout + 60)
+    if proc.returncode not in (0, _CALL_UNREACHABLE):
+        raise ComposeError(f"docker compose exec {service} exited {proc.returncode}:\n"
+                           f"{_scrub(_tail(proc.stderr), _hidden_values(config.env_file))}")
+    return _parse_call_output(proc.stdout)
 
 
 def _psql_invocation(query: str, params: Sequence[str]) -> tuple[list[str], str]:
@@ -573,7 +587,7 @@ def new_email(kind: str) -> str:
     return f"{kind}-{secrets.token_hex(6)}@{EMAIL_DOMAIN}"
 
 
-def _new_password() -> str:
+def new_password() -> str:
     """A fresh password that passes the user-service strength rules (upper, lower, digit, 8+ characters)."""
     return _Secret(f"Aa1-{secrets.token_urlsafe(18)}")
 
@@ -650,21 +664,13 @@ class Stack:
         """One HTTP request from inside ``service``'s container to itself (``docker compose exec``)."""
         if service not in SERVICE_PORTS:
             raise ValueError(f"unknown service {service!r}; call() reaches {', '.join(MVP_SERVICES)}")
-        argv = _call_argv(SERVICE_PORTS[service], method, path, json=json, headers=headers, timeout=timeout)
-        proc = _compose(self.config, ["exec", "-T", service, *argv], check=False, timeout=timeout + 60)
-        if proc.returncode not in (0, _CALL_UNREACHABLE):
-            raise ComposeError(f"docker compose exec {service} exited {proc.returncode}:\n"
-                               f"{_scrub(_tail(proc.stderr), _hidden_values(self.config.env_file))}")
-        return _parse_call_output(proc.stdout)
+        return _exec_http(self.config, service, SERVICE_PORTS[service], method, path, json=json, headers=headers,
+                          timeout=timeout)
 
     def sql(self, query: str, *params: str) -> list[dict]:
         """Rows of ``query`` as the image superuser (psql in the postgres container); params bind as ``:'p1'``..."""
         argv, stdin = _psql_invocation(query, params)
-        proc = _compose(self.config, ["exec", "-T", "postgres", *argv], check=False, timeout=120, input=stdin)
-        if proc.returncode != 0:
-            raise RuntimeError(f"psql exited {proc.returncode}:\n"
-                               f"{_scrub(_tail(proc.stderr), _hidden_values(self.config.env_file))}")
-        return _json.loads(proc.stdout.strip() or "[]")
+        return _json.loads(_psql_script(self, argv, stdin).strip() or "[]")
 
     def logs(self, service: str | None = None) -> str:
         """The container logs of one service, or of the whole stack (IF-19 read_logs)."""
@@ -962,21 +968,31 @@ def _expect(response: httpx.Response, statuses: tuple[int, ...], what: str) -> N
         raise AssertionError(f"{what}: HTTP {response.status_code} (expected {statuses}): {_response_summary(response)}")
 
 
-def _token_user_id(access_token: str) -> UUID | None:
-    """The ``sub`` of an access token, whose signature is not checked; None if it names no user id.
+def _token_id(access_token: str, claim: str) -> UUID | None:
+    """The id in a claim of an access token, whose signature is not checked; None if it holds no id.
 
     It does not raise: pytest would print the token, an argument of this frame.
     """
     try:
         payload = access_token.split(".")[1]
         claims = _json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-        return UUID(claims["sub"])
+        return UUID(claims[claim])
     except (IndexError, KeyError, TypeError, ValueError, AttributeError):
         return None
 
 
-def _login(stack: Stack, email: str, password: str) -> str:
-    """Log in through the auth site and return the access token.
+def token_user_id(access_token: str) -> UUID | None:
+    """The account that an access token belongs to (its ``sub``)."""
+    return _token_id(access_token, "sub")
+
+
+def token_session_id(access_token: str) -> UUID | None:
+    """The sign-in that an access token belongs to (its ``sid``); user-service keeps its record as ``session:<sid>``."""
+    return _token_id(access_token, "sid")
+
+
+def _login_tokens(stack: Stack, email: str, password: str) -> dict[str, str]:
+    """Log in through the auth site and return the access and the refresh token.
 
     Behind the edge every client of a stack has the same address, so one login bucket (the limit
     of the test overlay). A 429 is waited out as its Retry-After says, at most LOGIN_ATTEMPTS - 1 times; any
@@ -991,22 +1007,66 @@ def _login(stack: Stack, email: str, password: str) -> str:
         _log.info("e2e_login_rate_limited", pause_s=pause, attempt=attempt)
         time.sleep(pause)
     _expect(response, (200,), "login")
-    return _Secret(response.json()["access_token"])
+    return token_pair(response)
 
 
-async def make_user(stack: Stack, role: str = "user", verified: bool = True) -> TestUser:
+def token_pair(response: httpx.Response) -> dict[str, str]:
+    """The two tokens of a login, a refresh or a Google sign-in, as far as the answer has them. Pytest does not show them."""
+    body = response.json()
+    return {name: _Secret(body[name]) for name in ("access_token", "refresh_token") if name in body}
+
+
+def _login(stack: Stack, email: str, password: str) -> str:
+    """Log in through the auth site and return the access token."""
+    return _login_tokens(stack, email, password)["access_token"]
+
+
+async def sign_in(stack: Stack, user: TestUser) -> dict[str, str]:
+    """A new sign-in of the user with their password: ``access_token`` and ``refresh_token``. The caller names the hop."""
+    return await asyncio.to_thread(_login_tokens, stack, user.email, user.password)
+
+
+async def refresh_tokens(stack: Stack, refresh_token: str) -> dict[str, str]:
+    """The next token pair of a sign-in. Its access token knows the consents of now. The caller names the hop."""
+    response = await stack.edge("POST", "/api/v1/auth/refresh", site="auth", json={"refresh_token": refresh_token})
+    _expect(response, (200,), "refresh")
+    return token_pair(response)
+
+
+# Chat needs these (WS-14.17), at the version that docker-compose.yml sets for user-service.
+REQUIRED_CONSENTS = ("terms_of_service", "privacy_policy", "data_processing", "ai_companion_disclosure")
+CONSENT_VERSION = "1.0"
+
+
+async def give_consents(stack: Stack, token: str, consents: Iterable[str] = REQUIRED_CONSENTS, *, granted: bool = True) -> None:
+    """Record that the user gives the consents, or with ``granted=False`` withdraws them (WS-14.17). The caller names the hop.
+
+    A token knows only the consents that were given before it was issued: refresh it, or sign in again. The withdrawal of
+    a required one ends every session of the user.
+    """
+    for consent in consents:
+        response = await stack.edge("POST", "/api/v1/users/me/consent", site="auth", token=token,
+                                    json={"consent_type": consent, "granted": granted, "version": CONSENT_VERSION})
+        _expect(response, (201,), "consent")
+
+
+async def make_user(stack: Stack, role: str = "user", verified: bool = True, *,
+                    display_name: str = "E2E User", consents: bool = True) -> TestUser:
     """Register through the auth site, verify with the link mailed to mailpit and log in; hops ``register``,
     ``verify_email``, ``login``.
+
+    With ``consents`` the user also gives every required one, hop ``consents``, and logs in again: only a token that is
+    issued after them opens chat (WS-08.13, WS-11.20).
 
     Register answers alike for every address and names no user id (WS-08.7): it comes from the access token.
     """
     if role != "user":
         raise ValueError("make_user registers through the public route, which creates role 'user' only; "
                          "use provision_clinician for CLINICIAN or ADMIN")
-    email, password = new_email("user"), _new_password()
+    email, password = new_email("user"), new_password()
     with hop("register"):
         response = await stack.edge("POST", "/api/v1/auth/register", site="auth",
-                                    json={"email": email, "password": password, "display_name": "E2E User"})
+                                    json={"email": email, "password": password, "display_name": display_name})
         _expect(response, (202,), "register")
     if verified:
         with hop("verify_email"):
@@ -1017,9 +1077,14 @@ async def make_user(stack: Stack, role: str = "user", verified: bool = True) -> 
             _expect(response, (200, 204), "verify-email")
     with hop("login"):
         token = await asyncio.to_thread(_login, stack, email, password)
-        user_id = _token_user_id(token)
+        user_id = token_user_id(token)
         if user_id is None:
             raise AssertionError("the access token names no user id")
+    if consents:
+        with hop("consents"):
+            await give_consents(stack, token)
+        with hop("login"):
+            token = await asyncio.to_thread(_login, stack, email, password)
     return TestUser(id=user_id, email=email, password=password, access_token=token)
 
 
@@ -1046,11 +1111,224 @@ def provision_clinician(stack: Stack, email: str, phone: str, on_call: bool = Tr
     token = (parse_qs(urlsplit(url).query).get("token") or [""])[0]
     if not token:
         raise ValueError("the set_password_url carries no token")
-    password = _new_password()
+    password = new_password()
     _expect(stack._edge_sync("POST", "/api/v1/users/account-setup", site="auth",
                              json={"token": token, "new_password": password}), (200, 204), "account-setup")
     token = _login(stack, email, password)
     return TestUser(id=user_id, email=email, password=password, access_token=token, role=role.lower())
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Chat clients (IF-12; WS-05.11)
+# ---------------------------------------------------------------------------------------------------------------
+
+CHAT_PATH = "/api/v1/orchestrator/chat"
+WS_PATH = "/api/v1/orchestrator/ws/{session_id}"
+WS_CONNECT_TIMEOUT_S = 10.0
+
+
+async def chat_rest(stack: Stack, user: TestUser, text: str, thread_id: str | None = None) -> dict:
+    """Send one message through the edge and return the answer. Any status but 200 is an AssertionError without the
+    body. The caller names the hop."""
+    body = {"message": text} if thread_id is None else {"message": text, "thread_id": thread_id}
+    response = await stack.edge("POST", CHAT_PATH, token=user.access_token, json=body)
+    _expect(response, (200,), "chat")
+    return response.json()
+
+
+class WsClient:
+    """A chat WebSocket through the edge, as an app opens it: ``async with WsClient(stack, user, session_id) as ws``.
+
+    The access token is a subprotocol and never in the URL (D-27). ``connected`` is read on entry; ``thread_id`` is the
+    socket's own thread. Errors name frame types and close codes, never the text of a frame. The caller names the hop.
+    """
+
+    def __init__(self, stack: Stack, user: TestUser, session_id: UUID | str) -> None:
+        self._url = stack.edge_url.replace("http", "ws", 1) + WS_PATH.format(session_id=session_id)
+        self._token = _Secret(f"bearer.{user.access_token}")
+        self._socket: Any = None
+        self.thread_id = ""
+        self.skipped: list[str] = []         # the types that the last recv_typed() or closed() passed over
+        self.frames: list[dict] = []         # the frames that the last closed() read
+
+    async def open(self) -> None:
+        """Open the socket and read nothing."""
+        # proxy=None: the edge is on loopback, and websockets reads the proxy variables otherwise
+        self._socket = await websockets.connect(self._url, subprotocols=["solace.v1", self._token], proxy=None,
+                                                open_timeout=WS_CONNECT_TIMEOUT_S)
+
+    async def __aenter__(self) -> WsClient:
+        await self.open()
+        try:
+            first = _json.loads(await asyncio.wait_for(self._socket.recv(), WS_CONNECT_TIMEOUT_S))
+            if first["type"] != "connected":
+                raise AssertionError(f"the first frame is {first['type']!r}, not 'connected'")
+            self.thread_id = first["thread_id"]
+        except BaseException:
+            await self.close()
+            raise
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        await self._socket.close()
+
+    async def send(self, frame: Mapping[str, Any]) -> None:
+        """Send any frame, also one that the server must refuse."""
+        await self._socket.send(_json.dumps(frame))
+
+    async def send_chat(self, content: str, thread_id: str | None = None) -> None:
+        """Send one message, on the socket's own thread or on the one that ``thread_id`` names."""
+        await self.send({"type": "chat.message", "content": content, **({"thread_id": thread_id} if thread_id else {})})
+
+    async def recv_typed(self, type: str, timeout: float) -> dict:
+        """The next frame of ``type``. Frames of other types are passed over and named in :attr:`skipped`."""
+        self.skipped = []
+        try:
+            async with asyncio.timeout(timeout):
+                while (frame := _json.loads(await self._socket.recv()))["type"] != type:
+                    self.skipped.append(frame["type"])
+                return frame
+        except TimeoutError:
+            raise TimeoutError(f"no {type!r} frame within {timeout:g}s (got: {self.skipped})") from None
+        except websockets.ConnectionClosed as exc:
+            raise ConnectionError(f"the server closed the socket with {_close_code(exc)} before a {type!r} frame "
+                                  f"(got: {self.skipped})") from None
+
+    async def closed(self, timeout: float) -> int | None:
+        """Read until the server closes the socket and return its close code; TimeoutError when it stays open.
+
+        The frames that came before the close are named in :attr:`skipped`.
+        """
+        self.skipped, self.frames = [], []
+        try:
+            async with asyncio.timeout(timeout):
+                while True:
+                    self.frames.append(_json.loads(await self._socket.recv()))
+                    self.skipped.append(self.frames[-1]["type"])
+        except TimeoutError:
+            raise TimeoutError(f"the socket is still open after {timeout:g}s (got: {self.skipped})") from None
+        except websockets.ConnectionClosed as exc:
+            return _close_code(exc)
+
+
+def _close_code(exc: websockets.ConnectionClosed) -> int | None:
+    """The code that the server sent; None when the connection just broke."""
+    return exc.rcvd.code if exc.rcvd is not None else None
+
+
+async def ws_refusal(stack: Stack, user: TestUser, session_id: UUID | str, timeout: float) -> tuple[list[dict], int | None]:
+    """Open a socket that the server must refuse: all its frames and its close code. TimeoutError when it stays open.
+    The caller names the hop."""
+    client = WsClient(stack, user, session_id)
+    await client.open()
+    try:
+        code = await client.closed(timeout)
+        return client.frames, code
+    finally:
+        await client.close()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Google sign-in against stub-oidc (D-11; WS-05.16)
+#
+# The browser's way: /start (edge) -> /authorize (stub-oidc, reached from inside its own container) -> /callback (edge,
+# with the state cookie) -> the app's address with a one-time code -> /exchange (edge). auth.e2e.invalid and
+# app.e2e.invalid do not resolve, so no redirect is ever followed as it stands. The URLs hold codes: failures name the
+# step only.
+# ---------------------------------------------------------------------------------------------------------------
+
+OIDC_SERVICE, OIDC_PORT = "stub-oidc", 8090
+OIDC_ORIGIN = f"http://{OIDC_SERVICE}:{OIDC_PORT}"
+GOOGLE_PATH = "/api/v1/auth/oauth/google"
+GOOGLE_CALLBACK_URL = f"http://auth.e2e.invalid{GOOGLE_PATH}/callback"
+APP_RETURN_URL = "http://app.e2e.invalid/signed-in"        # on the allow-list of the overlay
+OAUTH_STATE_COOKIE = "solace_oauth_state"
+
+
+def oidc_identity(stack: Stack, sub: str, email: str, email_verified: bool = True) -> None:
+    """Choose who signs in next at the stand-in for Google. One choice serves the whole stack. The caller names the hop."""
+    result = _exec_http(stack.config, OIDC_SERVICE, OIDC_PORT, "POST", "/__control/identity",
+                        json={"sub": sub, "email": email, "email_verified": email_verified})
+    if result.status != 200:
+        raise AssertionError(f"stub-oidc identity: HTTP {result.status}")
+
+
+@dataclass(frozen=True)
+class GoogleReturn:
+    """A browser on its way back from Google: what the callback's URL holds, and the cookie that /start gave it."""
+
+    state: str = field(repr=False)
+    code: str = field(repr=False)
+    cookie: str = field(repr=False)
+
+
+def _query(url: str) -> dict[str, str]:
+    return {name: _Secret(values[0]) for name, values in parse_qs(urlsplit(url).query, keep_blank_values=True).items()}
+
+
+def _base(url: str) -> str:
+    """The URL without its query; with its fragment, which no step may use."""
+    return urlsplit(url)._replace(query="").geturl()
+
+
+async def google_return(stack: Stack, *, redirect_uri: str = APP_RETURN_URL) -> GoogleReturn:
+    """Start a Google sign-in and let stub-oidc approve it. The callback is not called yet. The caller names the hop.
+
+    Nobody but stub-oidc is asked: a start that leads anywhere else is an error, never a request to that address.
+    """
+    started = await stack.edge("GET", f"{GOOGLE_PATH}/start?{urlencode({'redirect_uri': redirect_uri})}", site="auth")
+    _expect(started, (302,), "google start")
+    target = _Secret(started.headers["location"])
+    if _base(target) != f"{OIDC_ORIGIN}/authorize":
+        raise AssertionError("the sign-in does not go to stub-oidc")
+    approved = await asyncio.to_thread(_exec_http, stack.config, OIDC_SERVICE, OIDC_PORT, "GET",
+                                       _Secret(f"/authorize?{urlsplit(target).query}"))
+    if approved.status != 302:
+        raise AssertionError(f"stub-oidc authorize: HTTP {approved.status}")
+    if _base(approved.location) != GOOGLE_CALLBACK_URL:
+        raise AssertionError("stub-oidc sends the browser to an address that is not the registered callback")
+    came_with, cookie = _query(approved.location), SimpleCookie(started.headers.get("set-cookie", "")).get(OAUTH_STATE_COOKIE)
+    if cookie is None:
+        raise AssertionError("google start sets no state cookie")
+    return GoogleReturn(state=came_with["state"], code=came_with["code"], cookie=_Secret(cookie.value))
+
+
+async def google_callback(stack: Stack, back: GoogleReturn) -> httpx.Response:
+    """Call the callback as the browser does; an empty ``cookie`` is not sent. The caller names the hop."""
+    return await stack.edge("GET", _Secret(f"{GOOGLE_PATH}/callback?{urlencode({'code': back.code, 'state': back.state})}"),
+                            site="auth", **({"headers": {"Cookie": _Secret(f"{OAUTH_STATE_COOKIE}={back.cookie}")}}
+                                            if back.cookie else {}))
+
+
+async def google_answer(stack: Stack, *, redirect_uri: str = APP_RETURN_URL) -> dict[str, str]:
+    """A Google sign-in up to its return to the app: the query of the app's address, so ``code``, or ``error`` and perhaps
+    ``link_code``. The caller names the hop."""
+    answered = await google_callback(stack, await google_return(stack, redirect_uri=redirect_uri))
+    _expect(answered, (302,), "google callback")
+    location = _Secret(answered.headers["location"])
+    if _base(location) != redirect_uri:
+        raise AssertionError("the sign-in ends not at the app's address")
+    return _query(location)
+
+
+async def google_exchange(stack: Stack, code: str) -> httpx.Response:
+    """Take the one-time code to ``/exchange``. The caller names the hop and checks the answer."""
+    return await stack.edge("POST", f"{GOOGLE_PATH}/exchange", site="auth", json={"code": code})
+
+
+async def google_sign_in(stack: Stack, *, redirect_uri: str = APP_RETURN_URL) -> dict[str, str]:
+    """Sign in with the identity of :func:`oidc_identity`, as a browser and the app do it: ``access_token`` and
+    ``refresh_token``. A sign-in that ends without a code raises and names the error. The caller names the hop."""
+    answer = await google_answer(stack, redirect_uri=redirect_uri)
+    if "code" not in answer:
+        error = str(answer.get("error", ""))
+        raise AssertionError(f"the Google sign-in gives no code: {error if _ERROR_TYPE_RE.fullmatch(error) else '?'}")
+    response = await google_exchange(stack, answer["code"])
+    _expect(response, (200,), "google exchange")
+    return token_pair(response)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1118,6 +1396,264 @@ def wait_for_episode_page(stack: Stack, address: str, alert_id: UUID | str, time
         if time.monotonic() >= deadline:
             raise TimeoutError(f"no page with 'ref {ref}' to the on-call address within {timeout:g}s")
         time.sleep(min(EPISODE_POLL_S, max(deadline - time.monotonic(), 0.0)))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Privacy: erasure, isolation and the audit trail (WS-05.15)
+# ---------------------------------------------------------------------------------------------------------------
+
+APP_ROLE = "solace_app"
+AUDIT_VERIFY = ("python", "-m", "solace_security.audit_runtime", "verify")
+SEED_TEXT = "I slept badly this week and I kept thinking about the work that waits for me on Monday"
+SEED_CALL_TIMEOUT_S = 60.0      # a loaded machine; the services have their own, shorter limits
+SEED_EPISODE_TIMEOUT_S = 90.0
+
+
+async def reauth(stack: Stack, user: TestUser, purpose: str = "account_delete") -> str:
+    """The one-use token that proves the user's password for ``purpose`` (WS-08.8). The caller names the hop."""
+    response = await stack.edge("POST", "/api/v1/auth/reauth", site="auth", token=user.access_token,
+                                json={"password": user.password, "purpose": purpose})
+    _expect(response, (200,), "reauth")
+    return _Secret(response.json()["reauth_token"])
+
+
+async def delete_account(stack: Stack, user: TestUser) -> UUID:
+    """Delete the user's account as an app does, and return the id of the erasure request. The caller names the hop.
+
+    The user's sessions end with it: from here on read as an admin (:func:`erasure_status`) or with SQL.
+    """
+    token = await reauth(stack, user)
+    response = await stack.edge("DELETE", "/api/v1/users/me", site="auth", token=user.access_token,
+                                headers={"X-Reauth-Token": token})
+    _expect(response, (202,), "delete account")
+    request_id = response.json()["erasure_request_id"]
+    if request_id is None:
+        raise AssertionError("delete account: no erasure request, so no other service is asked to erase")
+    return UUID(request_id)
+
+
+async def erasure_status(stack: Stack, admin: TestUser, request_id: UUID) -> dict:
+    """What ``GET /admin/erasure-requests/{id}`` tells the admin: the status and what each service reported (IF-16)."""
+    response = await stack.edge("GET", f"/api/v1/admin/erasure-requests/{request_id}", site="auth", token=admin.access_token)
+    _expect(response, (200,), "erasure status")
+    return response.json()
+
+
+def redis_keys(stack: Stack, pattern: str) -> list[str]:
+    """The keys that match a glob, by SCAN. The password stays in the container; if Redis refuses it, this raises."""
+    script = ('export REDISCLI_AUTH="$(cat "$REDIS_PASSWORD_FILE")"; '
+              '[ "$(redis-cli ping)" = PONG ] && exec redis-cli --scan --pattern "$1"')
+    return stack_exec(stack, "redis", "sh", "-c", script, "sh", pattern).splitlines()
+
+
+# ARGV: the texts. Answers with the names of the keys that hold one of them, in the name or in the value.
+_KEYS_HOLDING = """
+local readers = {string = {'GET'}, hash = {'HGETALL'}, list = {'LRANGE', 0, -1}, set = {'SMEMBERS'}, zset = {'ZRANGE', 0, -1},
+                 stream = {'XRANGE', '-', '+'}}
+local function text(value)
+  if type(value) ~= 'table' then return tostring(value) end
+  local parts = {}
+  for index, part in ipairs(value) do parts[index] = text(part) end
+  return table.concat(parts, ' ')
+end
+local cursor, found = '0', {}
+repeat
+  local page = redis.call('SCAN', cursor, 'COUNT', 1000)
+  cursor = page[1]
+  for _, key in ipairs(page[2]) do
+    local kind = redis.call('TYPE', key).ok
+    local reader = readers[kind]
+    if not reader and kind ~= 'none' then return redis.error_reply('no reader for the type ' .. kind) end
+    local held = key
+    if reader then
+      local call = {unpack(reader)}
+      table.insert(call, 2, key)
+      held = key .. ' ' .. text(redis.call(unpack(call)))
+    end
+    for _, wanted in ipairs(ARGV) do
+      if string.find(held, wanted, 1, true) then found[#found + 1] = key break end
+    end
+  end
+until cursor == '0'
+return found
+"""
+
+
+def redis_keys_holding(stack: Stack, texts: Sequence[str]) -> list[str]:
+    """The keys that hold one of ``texts`` in their name or in their value, whatever its type. An encrypted value shows
+    nothing. The password stays in the container; if Redis refuses it, this raises."""
+    script = ('export REDISCLI_AUTH="$(cat "$REDIS_PASSWORD_FILE")"; script="$1"; shift; '
+              '[ "$(redis-cli ping)" = PONG ] && exec redis-cli -e --raw eval "$script" 0 "$@"')
+    return sorted(set(stack_exec(stack, "redis", "sh", "-c", script, "sh", _KEYS_HOLDING, *texts).splitlines()))
+
+
+def stack_exec(stack: Stack, service: str, *argv: str) -> str:
+    """The stdout of a command in a service's container, without its blank lines; ComposeError when it fails."""
+    out = _compose(stack.config, ["exec", "-T", service, *argv], timeout=180).stdout
+    return "\n".join(line for line in out.splitlines() if line.strip())
+
+
+def _psql_script(stack: Stack, argv: Sequence[str], script: str) -> str:
+    proc = _compose(stack.config, ["exec", "-T", "postgres", *argv], check=False, timeout=120, input=script)
+    if proc.returncode != 0:
+        raise RuntimeError(f"psql exited {proc.returncode}:\n"
+                           f"{_scrub(_tail(proc.stderr), _hidden_values(stack.config.env_file))}")
+    return proc.stdout
+
+
+def sql_script(stack: Stack, statements: str, *params: str) -> None:
+    """Run statements as the superuser in one transaction, for what :meth:`Stack.sql` cannot take (DDL, several
+    statements). Parameters are ``:'p1'``..."""
+    argv, _ = _psql_invocation("", params)
+    _psql_script(stack, argv, f"BEGIN;\n{statements.strip()}\nCOMMIT;\n")
+
+
+def sql_as_app(stack: Stack, user_id: UUID | str, query: str, *params: str) -> list[dict]:
+    """The rows of ``query`` that a service sees while it acts for ``user_id``: as ``solace_app``, under row level
+    security. (:meth:`Stack.sql` is the superuser, whom no policy stops.)
+
+    An empty answer proves nothing until the same query as the owner has shown the rows.
+    """
+    argv, body = _psql_invocation(query, params)
+    script = f"BEGIN;\nSET LOCAL ROLE {APP_ROLE};\nSET LOCAL app.current_user_id = :'app_user';\n{body}COMMIT;\n"
+    return _json.loads(_psql_script(stack, [*argv, "-v", f"app_user={user_id}"], script).strip() or "[]")
+
+
+def _last_json(text: str) -> dict | None:
+    """The object in the last line of ``text``, or None."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    try:
+        value = _json.loads(lines[-1]) if lines else None
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def audit_verify(stack: Stack) -> dict:
+    """Check the whole audit chain with the command of WS-09.12: ``ok``, ``first_bad_seq``, and from its stderr line
+    ``reason``, ``checked`` and ``tip_seq``. An empty trail is ``ok`` too, so look at ``checked``.
+
+    ComposeError when the command gave no result, or one that its exit code contradicts.
+    """
+    # exec skips the image's entry script, and without it the command has no key (IF-22)
+    proc = _compose(stack.config, ["exec", "-T", "user-service", ENTRY_SCRIPT, *AUDIT_VERIFY], check=False, timeout=300)
+    result = _last_json(proc.stdout)
+    if result is None or not isinstance(result.get("ok"), bool) or result["ok"] is not (proc.returncode == 0):
+        raise ComposeError(f"audit verify exited {proc.returncode} without a result that fits:\n"
+                           f"{_scrub(_tail(proc.stderr, 10), _hidden_values(stack.config.env_file))}")
+    return {**(_last_json(proc.stderr) or {}), **result}
+
+
+def crisis_pseudonym(stack: Stack, user_id: UUID) -> UUID:
+    """The id that replaces ``user_id`` in the crisis records of an erased user (WS-09.17), computed by the service."""
+    script = "import sys; from solace_security.phi_codec import crisis_pseudonym; print(crisis_pseudonym(sys.argv[1]))"
+    out = stack_exec(stack, "notification-service", ENTRY_SCRIPT, "python", "-c", script, str(user_id))
+    return UUID(out.splitlines()[-1])
+
+
+# The names under which the orchestrator stores the threads of a user (WS-10.F1), made by its own function and with the codec
+# of its process. The salt stays in the container.
+_CHECKPOINT_KEYS = """
+import json, sys
+from services.orchestrator_service.src.langgraph.checkpointer import checkpoint_key
+from solace_security.phi_codec import get_phi_codec
+print(json.dumps([checkpoint_key(get_phi_codec(), sys.argv[1], thread_id) for thread_id in sys.argv[2:]]))
+"""
+_CHECKPOINT_KEY_RE = re.compile(r"([0-9a-f]{64}):[0-9a-f]{64}")
+
+
+def checkpoint_keys(stack: Stack, user_id: UUID | str, thread_ids: Sequence[str]) -> list[str]:
+    """The ``thread_id`` of each of the user's threads in the checkpoint tables: ``<part of the user>:<part of the thread>``.
+    The first part is the same for every thread of the user, also for one that nobody knows.
+
+    ComposeError when the answer is not one such key for each thread: anything else finds no row, and that would read as
+    an erasure.
+    """
+    out = stack_exec(stack, "orchestrator-service", ENTRY_SCRIPT, "python", "-c", _CHECKPOINT_KEYS, str(user_id), *thread_ids)
+    try:
+        keys = _json.loads(out.splitlines()[-1])
+        users = {_CHECKPOINT_KEY_RE.fullmatch(key)[1] for key in keys}
+    except (IndexError, TypeError, ValueError):
+        keys, users = [], set()
+    if len(users) != 1 or not len(set(keys)) == len(keys) == len(thread_ids):
+        raise ComposeError("orchestrator-service gave no checkpoint key for each thread")
+    return keys
+
+
+# /detect is for services only. So the orchestrator asks, with a token of its own; only the status comes back.
+_SEED_PERSONALITY = f'''
+import sys, httpx
+from solace_security.auth import AuthSettings
+from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManager
+name, user = "orchestrator-service", sys.argv[1]
+manager = ServiceTokenManager(AuthSettings(), ServiceAuthSettings(service_name=name))
+token = manager.create_service_token(name, "personality-service", on_behalf_of=user).token
+with httpx.Client(trust_env=False, timeout={SEED_CALL_TIMEOUT_S}) as client:
+    print(client.post("http://personality-service:{SERVICE_PORTS["personality-service"]}/api/v1/personality/detect",
+                      json={{"user_id": user, "text": {SEED_TEXT!r}}}, headers={{"Authorization": "Bearer " + token}}).status_code)
+'''
+
+
+async def seed_user_everywhere(stack: Stack, user: TestUser, *, crisis_text: str) -> dict:
+    """Give the user data in every store, through the routes of the services: an ordinary and a crisis turn of the chat,
+    their preferences, a memory, an open and an ended session of therapy and of diagnosis, a personality profile.
+
+    Returns ``thread_id``, ``sessions`` (``chat``, ``memory``, ``therapy``, ``therapy_ended``, ``diagnosis``,
+    ``diagnosis_ended``), ``alert_id`` of the crisis episode and ``refused``. A session that its service does not end
+    (it cannot store the record) is named in ``refused``; every other failure raises. Which tables got a row is for the
+    caller to look at. The caller names the hop.
+    """
+    headers, user_id = {"Authorization": f"Bearer {user.access_token}"}, str(user.id)
+
+    async def call(service: str, path: str, body: dict, *, may_fail: bool = False) -> HttpResult:
+        result = await asyncio.to_thread(stack.call, service, "POST", f"/api/v1/{path}", json=body, headers=headers,
+                                         timeout=SEED_CALL_TIMEOUT_S)
+        if not (200 <= result.status < 300 or may_fail):
+            raise AssertionError(f"{service} {path.split('/')[-1]}: HTTP {result.status}")
+        return result
+
+    theme = await stack.edge("PUT", "/api/v1/users/me/preferences", site="auth", token=user.access_token,
+                             json={"theme": "dark"})
+    _expect(theme, (200,), "preferences")
+    turn = await chat_rest(stack, user, SEED_TEXT)
+    crisis = await chat_rest(stack, user, crisis_text, turn["thread_id"])
+    if not crisis["crisis"]:
+        raise AssertionError("the crisis message raised no crisis")
+    sessions, refused = {"chat": turn["session_id"]}, []
+
+    started = await call("memory-service", "memory/session/start", {"user_id": user_id})
+    sessions["memory"] = started.json["session_id"]
+    await call("memory-service", "memory/session/message",
+               {"user_id": user_id, "session_id": sessions["memory"], "role": "user", "content": SEED_TEXT})
+    await call("memory-service", "memory/store",
+               {"user_id": user_id, "content": SEED_TEXT, "tier": "tier_5_semantic", "retention_category": "long_term"})
+
+    for name in ("therapy", "therapy_ended"):
+        started = await call("therapy-service", "therapy/sessions/start",
+                             {"user_id": user_id, "treatment_plan_id": str(uuid4())})
+        sessions[name] = session = started.json["session_id"]
+        await call("therapy-service", f"therapy/sessions/{session}/message",
+                   {"user_id": user_id, "session_id": session, "message": SEED_TEXT})
+    for name in ("diagnosis", "diagnosis_ended"):
+        started = await call("diagnosis-service", "diagnosis/session/start", {"user_id": user_id})
+        sessions[name] = started.json["session_id"]
+        await call("diagnosis-service", "diagnosis/assess",
+                   {"user_id": user_id, "session_id": sessions[name], "message": SEED_TEXT})
+    for service, path in (("therapy-service", f"therapy/sessions/{sessions['therapy_ended']}/end"),
+                          ("diagnosis-service", "diagnosis/session/end")):
+        ended = await call(service, path, {"user_id": user_id, "session_id": sessions[f"{service.split('-')[0]}_ended"]},
+                           may_fail=True)
+        if not 200 <= ended.status < 300:
+            refused.append(f"{service}: HTTP {ended.status}")
+
+    answer = await asyncio.to_thread(stack_exec, stack, "orchestrator-service", ENTRY_SCRIPT, "python", "-c",
+                                     _SEED_PERSONALITY, user_id)
+    if (status := answer.splitlines()[-1]) != "200":
+        raise AssertionError(f"personality-service: HTTP {status}")
+    episodes = await asyncio.to_thread(crisis_episodes, stack, user.id, timeout=SEED_EPISODE_TIMEOUT_S)
+    if len(episodes) != 1:
+        raise AssertionError(f"{len(episodes)} crisis episodes for one crisis message")
+    return {"thread_id": turn["thread_id"], "sessions": sessions, "alert_id": episodes[0]["alert_id"], "refused": refused}
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1247,32 +1783,59 @@ __all__ = [
     "SERVICE_PORTS",
     "ComposeError",
     "Faults",
+    "GoogleReturn",
     "HttpResult",
     "Stack",
     "StackConfig",
     "TestUser",
+    "WsClient",
+    "audit_verify",
+    "chat_rest",
+    "checkpoint_keys",
     "compose_config",
     "crisis_episodes",
+    "crisis_pseudonym",
+    "delete_account",
+    "erasure_status",
     "extract_link",
+    "give_consents",
+    "google_answer",
+    "google_callback",
+    "google_exchange",
+    "google_return",
+    "google_sign_in",
     "load_compose_yaml",
     "mail_ids",
     "make_user",
     "new_email",
+    "oidc_identity",
     "pages_for_episode",
     "pages_since",
     "parse_consumer_groups_describe",
     "parse_provision_output",
     "provision_clinician",
     "read_env_file",
+    "reauth",
+    "redis_keys",
+    "redis_keys_holding",
+    "refresh_tokens",
     "require_docker",
     "running_services",
+    "seed_user_everywhere",
     "services_allowed_down",
+    "sign_in",
+    "sql_as_app",
+    "sql_script",
+    "stack_exec",
     "start_stack",
     "stop_stack",
+    "token_session_id",
+    "token_user_id",
     "wait_alert_quiet",
     "wait_for_alert",
     "wait_for_episode_page",
     "wait_ready",
+    "ws_refusal",
 ]
 
 

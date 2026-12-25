@@ -230,7 +230,7 @@ class TestSymptomDTO:
             "symptom_id": "sym-1",
             "name": "Depressed mood",
             "description": "Persistent sadness",
-            "symptom_type": "EMOTIONAL",
+            "symptom_type": "emotional",
             "severity": "MODERATE",
             "confidence": 0.8,
             "onset": "2 weeks ago",
@@ -253,7 +253,7 @@ class TestSymptomDTO:
             confidence=0.7,
         )
         data = symptom.to_dict()
-        assert data["symptom_type"] == "COGNITIVE"
+        assert data["symptom_type"] == "cognitive"
         assert data["severity"] == "MILD"
 
 
@@ -356,8 +356,8 @@ class TestTechniqueDTO:
         data = {
             "technique_id": "tech-1",
             "name": "Cognitive Restructuring",
-            "modality": "CBT",
-            "category": "COGNITIVE_RESTRUCTURING",
+            "modality": "cbt",
+            "category": "cognitive_restructuring",
             "description": "Challenge negative thoughts",
             "duration_minutes": 20,
             "requires_homework": True,
@@ -377,8 +377,8 @@ class TestTechniqueDTO:
             description="5-4-3-2-1 technique",
         )
         data = technique.to_dict()
-        assert data["modality"] == "DBT"
-        assert data["category"] == "DISTRESS_TOLERANCE"
+        assert data["modality"] == "dbt"
+        assert data["category"] == "distress_tolerance"
 
 
 class TestHomeworkDTO:
@@ -460,7 +460,7 @@ class TestTraitScoreDTO:
     def test_from_dict(self):
         """Test creation from dictionary."""
         data = {
-            "trait": "OPENNESS",
+            "trait": "openness",
             "value": 0.75,
             "confidence_lower": 0.65,
             "confidence_upper": 0.85,
@@ -520,7 +520,7 @@ class TestStyleParametersDTO:
             "directness": 0.4,
             "energy": 0.7,
             "validation_level": 0.75,
-            "style_type": "EXPRESSIVE",
+            "style_type": "expressive",
         }
         style = StyleParametersDTO.from_dict(data)
         assert style.warmth == 0.8
@@ -541,57 +541,10 @@ class TestPersonalityAgent:
         agent = PersonalityAgent()
         assert agent._detection_count == 0
 
-    def test_scores_to_style(self):
-        """Test conversion of OCEAN scores to style parameters."""
-        agent = PersonalityAgent()
-        scores = OceanScoresDTO(
-            openness=0.8,
-            conscientiousness=0.7,
-            extraversion=0.6,
-            agreeableness=0.75,
-            neuroticism=0.3,
-            overall_confidence=0.8,
-            assessed_at=datetime.now(timezone.utc),
-        )
-        style = agent._scores_to_style(scores)
-        assert style.warmth > 0.5
-        assert style.structure == 0.7
-        assert style.complexity == 0.8
-
-    def test_determine_style_type_expressive(self):
-        """Test style type determination for expressive."""
-        agent = PersonalityAgent()
-        scores = OceanScoresDTO(
-            openness=0.8,
-            conscientiousness=0.5,
-            extraversion=0.8,
-            agreeableness=0.5,
-            neuroticism=0.3,
-            overall_confidence=0.8,
-            assessed_at=datetime.now(timezone.utc),
-        )
-        style_type = agent._determine_style_type(scores)
-        assert style_type == CommunicationStyleType.EXPRESSIVE
-
-    def test_determine_style_type_amiable(self):
-        """Test style type determination for amiable."""
-        agent = PersonalityAgent()
-        scores = OceanScoresDTO(
-            openness=0.5,
-            conscientiousness=0.5,
-            extraversion=0.4,
-            agreeableness=0.85,
-            neuroticism=0.3,
-            overall_confidence=0.8,
-            assessed_at=datetime.now(timezone.utc),
-        )
-        style_type = agent._determine_style_type(scores)
-        assert style_type == CommunicationStyleType.AMIABLE
-
     def test_build_fallback_response_with_existing(self):
         """Test fallback with existing style."""
         agent = PersonalityAgent()
-        existing = {"warmth": 0.9, "style_type": "AMIABLE"}
+        existing = {"warmth": 0.9, "style_type": "amiable"}
         result = agent._build_fallback_response(existing)
         assert result["personality_style"]["warmth"] == 0.9
 
@@ -751,30 +704,30 @@ class TestNodeFunctions:
     @pytest.mark.asyncio
     async def test_diagnosis_agent_node_fallback(self):
         """Test diagnosis_agent_node with fallback."""
-        settings = DiagnosisAgentSettings(fallback_on_service_error=True)
-        agent = DiagnosisAgent(settings)
+        agent = DiagnosisAgent(DiagnosisAgentSettings())
         state = create_initial_state("user-1", "session-1", "I've been feeling tired")
         result = await agent.process(state)
         assert "agent_results" in result
+        assert result["degraded"] == ["diagnosis_unavailable"]
 
     @pytest.mark.asyncio
     async def test_therapy_agent_node_fallback(self):
         """Test therapy_agent_node with fallback."""
-        settings = TherapyAgentSettings(fallback_on_service_error=True)
-        agent = TherapyAgent(settings)
+        agent = TherapyAgent(TherapyAgentSettings())
         state = create_initial_state("user-1", "session-1", "I feel anxious")
         state["intent"] = "emotional_support"
         result = await agent.process(state)
         assert "agent_results" in result
+        assert result["degraded"] == ["therapy_unavailable"]
 
     @pytest.mark.asyncio
     async def test_personality_agent_node_fallback(self):
         """Test personality_agent_node with fallback."""
-        settings = PersonalityAgentSettings(fallback_on_service_error=True)
-        agent = PersonalityAgent(settings)
+        agent = PersonalityAgent(PersonalityAgentSettings())
         state = create_initial_state("user-1", "session-1", "Hello there")
         result = await agent.process(state)
         assert "personality_style" in result
+        assert result["degraded"] == ["personality_unavailable"]
 
 
 # ============================================================================

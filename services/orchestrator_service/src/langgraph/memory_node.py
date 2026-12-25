@@ -1,16 +1,16 @@
 """
-Solace-AI Orchestrator Service - Memory Retrieval Node.
-Retrieves and assembles context from the Memory Service for LLM consumption.
+Solace-AI Orchestrator Service - Memory.
+Retrieves and assembles context from the Memory Service for LLM consumption, and writes each turn to it (MVP-065).
 """
 from __future__ import annotations
-import asyncio
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
 import structlog
-from pydantic import Field, ValidationError
+from prometheus_client import Counter
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from solace_security.service_auth import service_auth_headers
+from solace_infrastructure.runtime.metrics import _metric
 
 from .state_schema import (
     OrchestratorState,
@@ -19,11 +19,27 @@ from .state_schema import (
     ProcessingPhase,
 )
 from ..events import session_uuid
-from ..infrastructure.clients import MemoryServiceClient
+from ..infrastructure.clients import (
+    AgentHttpClient,
+    agent_client,
+    fallback_reason,
+    idempotency_key,
+    invalid_settings,
+    record_fallback,
+)
 
 logger = structlog.get_logger(__name__)
 
 _MEMORY_SERVICE = "memory-service"
+# The longest content that the memory service accepts; a longer one would be a 422 and the whole message lost.
+MAX_STORED_CHARS = 10_000
+
+MEMORY_WRITE_FAILURES = _metric(
+    Counter,
+    "solace_orchestrator_memory_write_failures_total",
+    "Chat messages of a turn that could not be written to the memory service.",
+    (),
+)
 
 
 class MemoryNodeSettings(BaseSettings):
@@ -31,8 +47,7 @@ class MemoryNodeSettings(BaseSettings):
     token_budget: int = Field(default=8000, ge=1000, le=32000)
     include_safety_context: bool = Field(default=True)
     include_therapeutic_context: bool = Field(default=True)
-    fallback_on_error: bool = Field(default=True)
-    # The whole retrieval, retries included. It runs before the supervisor asks the LLM about a crisis,
+    # The whole retrieval, which is one call. It runs before the supervisor asks the LLM about a crisis,
     # so it gets a small part of the turn's time (20 s).
     timeout_seconds: float = Field(default=3.0, ge=1.0, le=10.0)
     enable_retrieval: bool = Field(default=True)
@@ -51,7 +66,6 @@ class MemoryRetrievalNode:
 
     def __init__(self, settings: MemoryNodeSettings | None = None) -> None:
         self._settings = settings or MemoryNodeSettings()
-        self._client = MemoryServiceClient()
         self._retrieval_count = 0
 
     async def process(self, state: OrchestratorState) -> dict[str, Any]:
@@ -87,56 +101,51 @@ class MemoryRetrievalNode:
                 user_id=user_id,
                 session_id=session_id,
                 current_message=current_message,
+                idempotency_key=idempotency_key(state, "memory", "context"),
             )
             return self._build_state_update(result, success=True)
         except Exception as e:
-            logger.error("memory_retrieval_error", error=str(e), exc_info=True)
-            if self._settings.fallback_on_error:
-                return self._build_empty_context(error=str(e))
-            raise
+            logger.error("memory_retrieval_error", error_type=type(e).__name__)
+            return self._build_empty_context(error=e)
 
     async def _retrieve_context(
         self,
         user_id: str,
         session_id: str,
         current_message: str,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         """Retrieve context from Memory Service."""
         start_time = datetime.now(timezone.utc)
 
         try:
             user_uuid = UUID(user_id)
-        except ValueError as e:
-            logger.warning("invalid_uuid_format", error=str(e))
-            raise ValueError(f"Invalid UUID format: {e}")
+        except ValueError:
+            raise ValueError("the user id is not a UUID") from None
 
         # Call Memory Service context assembly endpoint
         limit = self._settings.timeout_seconds
         try:
-            async with asyncio.timeout(limit):
-                response = await self._client.assemble_context(
-                    user_id=user_uuid,
-                    session_id=session_uuid(str(session_id)),
-                    current_message=current_message,
-                    token_budget=self._settings.token_budget,
-                    headers=await service_auth_headers(_MEMORY_SERVICE, on_behalf_of=str(user_uuid)),
-                )
+            response = await agent_client(_MEMORY_SERVICE).post_json(
+                "/api/v1/memory/context",
+                {
+                    "user_id": str(user_uuid),
+                    "session_id": str(session_uuid(str(session_id))),
+                    "current_message": current_message,
+                    "token_budget": self._settings.token_budget,
+                },
+                user_id=str(user_uuid),
+                idempotency_key=idempotency_key,
+                timeout_seconds=limit,
+            )
         except TimeoutError:
             raise TimeoutError(f"Memory service gave no answer within {limit} s") from None
 
         elapsed_ms = (datetime.now(timezone.utc) - start_time).total_seconds() * 1000
 
-        if not response.success:
-            error_msg = response.error or "Unknown error"
-            logger.error(
-                "memory_service_error",
-                error=error_msg,
-                status_code=response.status_code,
-            )
-            raise RuntimeError(f"Memory service request failed: {error_msg}")
+        response.raise_for_status()
+        data = response.json()
 
-        data = response.data or {}
-        
         logger.info(
             "memory_retrieval_complete",
             total_tokens=data.get("total_tokens", 0),
@@ -198,8 +207,9 @@ class MemoryRetrievalNode:
         }
 
     @staticmethod
-    def _build_empty_context(error: str | None = None) -> dict[str, Any]:
-        """Build empty context when retrieval fails or is disabled."""
+    def _build_empty_context(error: Exception | None = None) -> dict[str, Any]:
+        """Build empty context when retrieval fails or is disabled. ``error`` is counted, and degrades the turn."""
+        error_type = type(error).__name__ if error else None
         agent_result = AgentResult(
             agent_type=AgentType.MEMORY,
             success=False,
@@ -207,13 +217,14 @@ class MemoryRetrievalNode:
             metadata={
                 "phase": "memory_retrieval",
                 "fallback_mode": True,
-                "error": error,
+                "error": error_type,
             },
         )
 
-        logger.warning("memory_retrieval_fallback", error=error)
+        logger.warning("memory_retrieval_fallback", error=error_type)
 
         return {
+            **({"degraded": [record_fallback("memory", fallback_reason(error))]} if error else {}),
             "conversation_context": "",
             "assembled_context": "",
             "memory_sources": [],
@@ -240,11 +251,7 @@ _shared_memory_node: MemoryRetrievalNode | None = None
 
 
 def _get_memory_node() -> MemoryRetrievalNode:
-    """Get or create a shared MemoryRetrievalNode singleton.
-
-    Reuses the same httpx connection pool across invocations instead of
-    creating (and leaking) a new HTTP client per LangGraph call.
-    """
+    """Get or create a shared MemoryRetrievalNode singleton."""
     global _shared_memory_node
     if _shared_memory_node is None:
         _shared_memory_node = MemoryRetrievalNode()
@@ -255,8 +262,7 @@ async def memory_retrieval_node(state: OrchestratorState) -> dict[str, Any]:
     """
     LangGraph node function for memory retrieval processing.
 
-    It never fails the graph, not even with an invalid setting or with ``fallback_on_error`` off: the LLM is asked
-    about a crisis only after it.
+    It never fails the graph, not even with an invalid setting: the LLM is asked about a crisis only after it.
 
     Args:
         state: Current orchestrator state
@@ -267,6 +273,61 @@ async def memory_retrieval_node(state: OrchestratorState) -> dict[str, Any]:
     try:
         return await _get_memory_node().process(state)
     except Exception as e:
-        invalid = [str(error["loc"][0]) for error in e.errors() if error["loc"]] if isinstance(e, ValidationError) else []
-        logger.error("memory_node_failed", error_type=type(e).__name__, invalid_settings=invalid)
-        return MemoryRetrievalNode._build_empty_context(error=type(e).__name__)
+        logger.error("memory_node_failed", error_type=type(e).__name__, invalid_settings=invalid_settings(e))
+        return MemoryRetrievalNode._build_empty_context(error=e)
+
+
+class MemoryTurnWriter:
+    """Writes what the user said, and what they were shown, to the memory service (IF-11)."""
+
+    def __init__(self, client: AgentHttpClient) -> None:
+        self._client = client
+
+    async def record_turn(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        thread_id: str,
+        turn_id: UUID,
+        user_text: str,
+        assistant_text: str,
+    ) -> None:
+        """
+        Write the user's message, then the reply, each on its own. It never raises.
+
+        A message that is not stored is counted and logged, by its role and the kind of failure only. Both are written
+        on behalf of the user: nobody else may speak as them. An empty text is left out.
+        """
+        # run_turn has unbound the turn id by now; bound again, the calls carry it as X-Turn-ID.
+        with structlog.contextvars.bound_contextvars(turn_id=str(turn_id)):
+            for role, content in (("user", user_text), ("assistant", assistant_text)):
+                if content:
+                    await self._write(user_id, session_id, thread_id, turn_id, role, content)
+
+    async def _write(
+        self, user_id: str, session_id: str, thread_id: str, turn_id: UUID, role: str, content: str
+    ) -> None:
+        try:
+            response = await self._client.post_json(
+                "/api/v1/memory/session/message",
+                {
+                    "user_id": user_id,
+                    "session_id": str(session_uuid(session_id)),
+                    "role": role,
+                    "content": content[:MAX_STORED_CHARS],
+                    "metadata": {"turn_id": str(turn_id), "thread_id": thread_id},
+                },
+                user_id=user_id,
+                idempotency_key=f"{turn_id}:memory:{role}",
+            )
+        except Exception as e:  # the type only: an exception can quote the message
+            _write_failed(role, type(e).__name__)
+            return
+        if not response.is_success:
+            _write_failed(role, f"HTTP {response.status_code}")
+
+
+def _write_failed(role: str, error_type: str) -> None:
+    MEMORY_WRITE_FAILURES.inc()
+    logger.error("memory_write_failed", role=role, error_type=error_type)

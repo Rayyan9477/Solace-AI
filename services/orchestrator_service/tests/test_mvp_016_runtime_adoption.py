@@ -113,6 +113,7 @@ def test_mvp_016_lifespan_composes_from_the_runtime_and_registers_every_stop(mon
     from services.orchestrator_service.src.agents import chat_agent
     from services.orchestrator_service.src.infrastructure.thread_registry import PostgresThreadRegistry
     from services.orchestrator_service.src.langgraph import supervisor
+    from services.orchestrator_service.src.websocket import WsLimiter
     # The lifespan sets these module globals; restore them for the rest of the suite.
     monkeypatch.setattr(chat_agent, "_llm_client", chat_agent._llm_client)
     monkeypatch.setattr(supervisor, "_supervisor_llm_client", supervisor._supervisor_llm_client)
@@ -139,6 +140,7 @@ def test_mvp_016_lifespan_composes_from_the_runtime_and_registers_every_stop(mon
             seen["llm"] = app.state.llm_client
             assert app.state.graph_builder is not None and app.state.active_connections == {}
             assert isinstance(app.state.thread_registry, PostgresThreadRegistry)  # MVP-070: the runtime has a pool
+            assert isinstance(app.state.ws_limiter, WsLimiter)  # MVP-158
 
     asyncio.run(run())
     assert seen["graph"] is not None and seen["llm"].initialized
@@ -209,7 +211,7 @@ def _chat_client(monkeypatch, fake_redis=None):
     if fake_redis is not None:
         monkeypatch.setattr(redis_asyncio, "from_url", lambda url, **kwargs: fake_redis)
     app = main.create_application()
-    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(user_id="user-1")
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(user_id="user-1", cns=None, locale=None)
     app.dependency_overrides[get_graph_builder] = lambda: _Graph()
     return app, TestClient(app, raise_server_exceptions=False)
 

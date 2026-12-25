@@ -7,6 +7,7 @@ on another user's active clinical session (IDOR). The session records its owner
 """
 from __future__ import annotations
 
+import copy
 from uuid import uuid4
 
 import pytest
@@ -15,6 +16,7 @@ from services.diagnosis_service.src.domain.differential import (
     DifferentialGenerator,
     DifferentialSettings,
 )
+from services.diagnosis_service.src.domain.models import DiagnosisSessionForbidden
 from services.diagnosis_service.src.domain.service import (
     DiagnosisService,
     DiagnosisServiceSettings,
@@ -46,9 +48,10 @@ async def test_end_session_rejects_non_owner() -> None:
     )
 
     attacker = uuid4()
-    await service.end_session(
-        user_id=attacker, session_id=started.session_id, generate_summary=True
-    )
+    with pytest.raises(DiagnosisSessionForbidden):
+        await service.end_session(
+            user_id=attacker, session_id=started.session_id, generate_summary=True
+        )
     # The attacker must NOT be able to end the owner's session.
     assert started.session_id in service._active_sessions, (
         "attacker ended another user's session (IDOR)"
@@ -74,24 +77,24 @@ async def test_assess_rejects_non_owner() -> None:
         initial_context={},
         previous_session_id=None,
     )
-    messages_before = len(service._active_sessions[started.session_id].messages)
+    session = service._active_sessions[started.session_id]
+    before = copy.deepcopy(session)
 
     attacker = uuid4()
-    result = await service.assess(
-        user_id=attacker,
-        session_id=started.session_id,
-        message="inject into another user's session",
-        conversation_history=[],
-        existing_symptoms=[],
-        current_phase=DiagnosisPhase.RAPPORT,
-        current_differential=None,
-        user_context={},
-    )
+    with pytest.raises(DiagnosisSessionForbidden):
+        await service.assess(
+            user_id=attacker,
+            session_id=started.session_id,
+            message="inject into another user's session",
+            conversation_history=[],
+            existing_symptoms=[],
+            current_phase=DiagnosisPhase.RAPPORT,
+            current_differential=None,
+            user_context={},
+        )
     # The attacker's message must NOT be written into the owner's session.
-    assert (
-        len(service._active_sessions[started.session_id].messages) == messages_before
-    ), "attacker mutated another user's clinical session (IDOR)"
-    assert "unauthorized_session" in result.safety_flags
+    assert service._active_sessions[started.session_id] is session
+    assert session == before, "attacker mutated another user's clinical session (IDOR)"
 
 
 @pytest.mark.asyncio
@@ -118,5 +121,7 @@ async def test_challenge_hypothesis_rejects_non_owner() -> None:
     session.symptoms = []
     service._active_sessions[session_id] = session
 
-    result = await service.challenge_hypothesis(session_id, hyp_id, user_id=attacker)
-    assert result.challenges == []  # denied before reaching the Devil's Advocate
+    service._advocate = MagicMock()
+    with pytest.raises(DiagnosisSessionForbidden):
+        await service.challenge_hypothesis(session_id, hyp_id, user_id=attacker)
+    service._advocate.challenge_hypothesis.assert_not_called()  # denied before reaching the Devil's Advocate

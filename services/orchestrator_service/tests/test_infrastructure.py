@@ -39,13 +39,6 @@ class TestConfigModule:
         assert safety.crisis_confidence_threshold == 0.8
         assert safety.enable_content_filtering is True
 
-    def test_websocket_settings_defaults(self):
-        from services.orchestrator_service.src.config import WebSocketSettings
-        ws = WebSocketSettings()
-        assert ws.heartbeat_interval_seconds == 30
-        assert ws.max_connections_per_user == 5
-        assert ws.enable_compression is True
-
     def test_persistence_settings_defaults(self):
         from services.orchestrator_service.src.config import PersistenceSettings
         persistence = PersistenceSettings()
@@ -204,70 +197,6 @@ class TestEventsModule:
         assert bus1 is bus2
 
 
-class TestWebSocketModule:
-    """Tests for websocket.py module."""
-
-    def test_connection_state_values(self):
-        from services.orchestrator_service.src.websocket import ConnectionState
-        assert ConnectionState.CONNECTING.value == "connecting"
-        assert ConnectionState.CONNECTED.value == "connected"
-        assert ConnectionState.DISCONNECTED.value == "disconnected"
-
-    def test_message_type_values(self):
-        from services.orchestrator_service.src.websocket import MessageType
-        assert MessageType.CHAT.value == "chat"
-        assert MessageType.PING.value == "ping"
-        assert MessageType.STREAM_CHUNK.value == "stream_chunk"
-
-    def test_websocket_message_chat_factory(self):
-        from services.orchestrator_service.src.websocket import WebSocketMessage, MessageType
-        msg = WebSocketMessage.chat("Hello world")
-        assert msg.message_type == MessageType.CHAT
-        assert msg.payload["content"] == "Hello world"
-
-    def test_websocket_message_system_factory(self):
-        from services.orchestrator_service.src.websocket import WebSocketMessage, MessageType
-        msg = WebSocketMessage.system("Connection established")
-        assert msg.message_type == MessageType.SYSTEM
-        assert msg.payload["message"] == "Connection established"
-
-    def test_websocket_message_error_factory(self):
-        from services.orchestrator_service.src.websocket import WebSocketMessage, MessageType
-        msg = WebSocketMessage.error("Invalid request", "VALIDATION")
-        assert msg.message_type == MessageType.ERROR
-        assert msg.payload["error"] == "Invalid request"
-        assert msg.payload["code"] == "VALIDATION"
-
-    def test_websocket_message_to_dict(self):
-        from services.orchestrator_service.src.websocket import WebSocketMessage
-        msg = WebSocketMessage.chat("Test message")
-        msg_dict = msg.to_dict()
-        assert msg_dict["type"] == "chat"
-        assert msg_dict["payload"]["content"] == "Test message"
-        assert "message_id" in msg_dict
-        assert "timestamp" in msg_dict
-
-    def test_websocket_message_from_dict(self):
-        from services.orchestrator_service.src.websocket import WebSocketMessage, MessageType
-        data = {"type": "chat", "payload": {"content": "Hello"}, "timestamp": datetime.now(timezone.utc).isoformat()}
-        msg = WebSocketMessage.from_dict(data)
-        assert msg.message_type == MessageType.CHAT
-        assert msg.payload["content"] == "Hello"
-
-    def test_connection_manager_statistics(self):
-        from services.orchestrator_service.src.websocket import ConnectionManager
-        manager = ConnectionManager()
-        stats = manager.get_statistics()
-        assert stats["total_connections"] == 0
-        assert stats["unique_users"] == 0
-
-    def test_get_connection_manager_singleton(self):
-        from services.orchestrator_service.src.websocket import get_connection_manager
-        mgr1 = get_connection_manager()
-        mgr2 = get_connection_manager()
-        assert mgr1 is mgr2
-
-
 class TestServiceClients:
     """Tests for infrastructure/clients.py module."""
 
@@ -333,23 +262,23 @@ class TestServiceClients:
         assert breaker.state == CircuitState.CLOSED
 
     def test_service_client_factory_creates_clients(self):
-        from services.orchestrator_service.src.infrastructure.clients import ServiceClientFactory, PersonalityServiceClient, DiagnosisServiceClient
+        from services.orchestrator_service.src.infrastructure.clients import AgentHttpClient, ServiceClientFactory
         factory = ServiceClientFactory()
-        personality = factory.personality()
-        diagnosis = factory.diagnosis()
-        assert isinstance(personality, PersonalityServiceClient)
-        assert isinstance(diagnosis, DiagnosisServiceClient)
+        personality = factory.agent_client("personality-service")
+        diagnosis = factory.agent_client("diagnosis-service")
+        assert isinstance(personality, AgentHttpClient)
+        assert isinstance(diagnosis, AgentHttpClient)
 
     def test_service_client_factory_caches_clients(self):
         from services.orchestrator_service.src.infrastructure.clients import ServiceClientFactory
         factory = ServiceClientFactory()
-        client1 = factory.personality()
-        client2 = factory.personality()
+        client1 = factory.agent_client("personality-service")
+        client2 = factory.agent_client("personality-service")
         assert client1 is client2
 
     def test_service_client_health(self):
-        from services.orchestrator_service.src.infrastructure.clients import PersonalityServiceClient
-        client = PersonalityServiceClient()
+        from services.orchestrator_service.src.infrastructure.clients import ServiceClientFactory
+        client = ServiceClientFactory().agent_client("personality-service")
         health = client.get_health()
         assert "circuit_state" in health
         assert "base_url" in health

@@ -290,7 +290,9 @@ class DiagnosisRecord(ClinicalBase):
     """
 
     __tablename__ = "diagnosis_records"
-    __phi_fields__: ClassVar[list[str]] = ["primary_diagnosis", "clinician_notes"]
+    __phi_fields__: ClassVar[list[str]] = [
+        "primary_diagnosis", "dsm5_code", "icd11_code", "clinician_notes",
+    ]
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, nullable=False,
@@ -303,8 +305,8 @@ class DiagnosisRecord(ClinicalBase):
     )
     # REV-13: Text, not String(300) — encrypted PHI ciphertext overflows a bounded column.
     primary_diagnosis: Mapped[str] = mapped_column(Text, nullable=False)
-    dsm5_code: Mapped[str | None] = mapped_column(String(20), nullable=True, index=True)
-    icd11_code: Mapped[str | None] = mapped_column(String(20), nullable=True, index=True)
+    dsm5_code: Mapped[str | None] = mapped_column(Text, nullable=True, index=True)
+    icd11_code: Mapped[str | None] = mapped_column(Text, nullable=True, index=True)
     confidence: Mapped[float] = mapped_column(Float, nullable=False)
     severity: Mapped[str] = mapped_column(String(30), nullable=False)
 
@@ -321,6 +323,9 @@ class DiagnosisRecord(ClinicalBase):
     reviewed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True,
     )
+    # No default: a writer has to say whether a clinician must review the record, and writes True if it does not know.
+    requires_clinical_review: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    confidence_level: Mapped[str | None] = mapped_column(String(20), nullable=True)
 
     # Relationships
     session: Mapped[DiagnosisSession] = relationship(

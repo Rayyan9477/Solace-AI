@@ -5,9 +5,10 @@ Implements rate limiting policies with Redis-backed storage and sliding window a
 from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any
+import math
 import time
 import hashlib
 import structlog
@@ -97,7 +98,7 @@ class RateLimitResult:
     policy_name: str | None = None
 
     def to_headers(self) -> dict[str, str]:
-        headers = {"X-RateLimit-Limit": str(self.limit), "X-RateLimit-Remaining": str(max(0, self.remaining)), "X-RateLimit-Reset": str(int(self.reset_at.timestamp()))}
+        headers = {"X-RateLimit-Limit": str(self.limit), "X-RateLimit-Remaining": str(max(0, self.remaining)), "X-RateLimit-Reset": str(math.ceil(self.reset_at.timestamp()))}
         if self.retry_after is not None:
             headers["Retry-After"] = str(self.retry_after)
         return headers
@@ -235,8 +236,9 @@ class RedisRateLimitStore:
         ttl = await self._redis.ttl(key)
         allowed = count <= policy.limit
         remaining = max(0, policy.limit - count)
-        reset_at = datetime.now(timezone.utc)
-        retry_after = None if allowed else max(1, ttl)
+        wait = max(1, ttl)  # the window can end between the two calls
+        reset_at = datetime.now(timezone.utc) + timedelta(seconds=wait)
+        retry_after = None if allowed else wait
         return RateLimitResult(
             allowed=allowed, remaining=remaining, limit=policy.limit,
             reset_at=reset_at, retry_after=retry_after, policy_name=policy.name,

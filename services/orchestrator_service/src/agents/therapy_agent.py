@@ -7,56 +7,91 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 import httpx
 import structlog
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from solace_security.service_auth import service_auth_headers
 
-from ..events import session_uuid
+from solace_clinical import DEFAULT_LOCALE
+
+from ..infrastructure.clients import (
+    agent_client,
+    agent_node_budget,
+    fallback_reason,
+    idempotency_key,
+    invalid_settings,
+    record_fallback,
+)
 from ..langgraph.state_schema import (
     OrchestratorState,
     AgentType,
     AgentResult,
 )
+from .provider_sessions import (
+    ProviderRisk,
+    answer_body,
+    conversation_history,
+    reason_codes,
+    store_provider_session,
+    thread_binding,
+)
 
 logger = structlog.get_logger(__name__)
 
 _THERAPY_SERVICE = "therapy-service"
+# SESSION_NOT_FOUND, and TREATMENT_PLAN_NOT_FOUND after a restart of the provider: only a new session helps.
+_SESSION_LOST_STATUSES = (404, 409)
+
+
+class TherapySessionLost(Exception):  # noqa: N818 - says what happened, like ThreadNotOwned
+    """The provider did not know a session that it had just started."""
 
 
 class SessionPhase(str, Enum):
-    """Phases in a therapy session."""
-    PRE_SESSION = "PRE_SESSION"
-    OPENING = "OPENING"
-    WORKING = "WORKING"
-    CLOSING = "CLOSING"
-    POST_SESSION = "POST_SESSION"
-    CRISIS = "CRISIS"
+    """Phases in a therapy session, as the provider writes them."""
+    PRE_SESSION = "pre_session"
+    OPENING = "opening"
+    WORKING = "working"
+    CLOSING = "closing"
+    POST_SESSION = "post_session"
+    CRISIS = "crisis"
 
 
 class TherapyModality(str, Enum):
-    """Therapeutic modalities available."""
-    CBT = "CBT"
-    DBT = "DBT"
-    ACT = "ACT"
-    MI = "MI"
-    MINDFULNESS = "MINDFULNESS"
-    SFBT = "SFBT"
-    PSYCHOEDUCATION = "PSYCHOEDUCATION"
+    """Therapeutic modalities available, as the provider writes them."""
+    CBT = "cbt"
+    DBT = "dbt"
+    ACT = "act"
+    MI = "mi"
+    MINDFULNESS = "mindfulness"
+    SFBT = "sfbt"
+    PSYCHOEDUCATION = "psychoeducation"
 
 
 class TechniqueCategory(str, Enum):
-    """Categories of therapeutic techniques."""
-    COGNITIVE_RESTRUCTURING = "COGNITIVE_RESTRUCTURING"
-    BEHAVIORAL_ACTIVATION = "BEHAVIORAL_ACTIVATION"
-    EXPOSURE = "EXPOSURE"
-    MINDFULNESS_SKILL = "MINDFULNESS_SKILL"
-    DISTRESS_TOLERANCE = "DISTRESS_TOLERANCE"
-    EMOTION_REGULATION = "EMOTION_REGULATION"
-    INTERPERSONAL = "INTERPERSONAL"
-    RELAXATION = "RELAXATION"
+    """Categories of therapeutic techniques, as the provider writes them."""
+    COGNITIVE_RESTRUCTURING = "cognitive_restructuring"
+    BEHAVIORAL_ACTIVATION = "behavioral_activation"
+    EXPOSURE = "exposure"
+    MINDFULNESS_SKILL = "mindfulness_skill"
+    DISTRESS_TOLERANCE = "distress_tolerance"
+    EMOTION_REGULATION = "emotion_regulation"
+    INTERPERSONAL = "interpersonal"
+    VALUES_WORK = "values_work"
+    RELAXATION = "relaxation"
+    PROBLEM_SOLVING = "problem_solving"
+    THOUGHT_RECORDS = "thought_records"
+    DEFUSION = "defusion"
+    ACCEPTANCE = "acceptance"
+
+
+def _known[E: Enum](kind: type[E], value: Any) -> E | None:
+    """The member of ``kind``, or None: a value that is new to us must not cost the user the reply."""
+    try:
+        return kind(value)
+    except ValueError:
+        return None
 
 
 class TherapyAgentSettings(BaseSettings):
@@ -66,9 +101,6 @@ class TherapyAgentSettings(BaseSettings):
         default="http://localhost:8006",
         validation_alias=AliasChoices("SERVICE_THERAPY_SERVICE_URL", "service_url"),
     )
-    timeout_seconds: float = Field(default=15.0, ge=1.0, le=60.0)
-    max_retries: int = Field(default=2, ge=0, le=5)
-    fallback_on_service_error: bool = Field(default=True)
     default_modality: str = Field(default="CBT")
     enable_homework: bool = Field(default=True)
     model_config = SettingsConfigDict(
@@ -83,8 +115,8 @@ class TechniqueDTO:
     """Therapeutic technique data."""
     technique_id: str
     name: str
-    modality: TherapyModality
-    category: TechniqueCategory
+    modality: TherapyModality | None
+    category: TechniqueCategory | None
     description: str
     duration_minutes: int = 15
     requires_homework: bool = False
@@ -92,10 +124,10 @@ class TechniqueDTO:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> TechniqueDTO:
-        return cls(technique_id=data.get("technique_id", str(uuid4())), name=data.get("name", ""), modality=TherapyModality(data.get("modality", "CBT")), category=TechniqueCategory(data.get("category", "COGNITIVE_RESTRUCTURING")), description=data.get("description", ""), duration_minutes=data.get("duration_minutes", 15), requires_homework=data.get("requires_homework", False), contraindications=data.get("contraindications", []))
+        return cls(technique_id=data.get("technique_id", str(uuid4())), name=data.get("name", ""), modality=_known(TherapyModality, data.get("modality")), category=_known(TechniqueCategory, data.get("category")), description=data.get("description", ""), duration_minutes=data.get("duration_minutes", 15), requires_homework=data.get("requires_homework", False), contraindications=data.get("contraindications", []))
 
     def to_dict(self) -> dict[str, Any]:
-        return {"technique_id": self.technique_id, "name": self.name, "modality": self.modality.value, "category": self.category.value, "description": self.description, "duration_minutes": self.duration_minutes, "requires_homework": self.requires_homework, "contraindications": self.contraindications}
+        return {"technique_id": self.technique_id, "name": self.name, "modality": self.modality.value if self.modality else None, "category": self.category.value if self.category else None, "description": self.description, "duration_minutes": self.duration_minutes, "requires_homework": self.requires_homework, "contraindications": self.contraindications}
 
 
 @dataclass
@@ -129,75 +161,179 @@ class TherapyResponse:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> TherapyResponse:
-        technique_data = data.get("technique_applied")
-        return cls(response_text=data.get("response_text", ""), current_phase=SessionPhase(data.get("current_phase", "WORKING")), technique_applied=TechniqueDTO.from_dict(technique_data) if technique_data else None, homework_assigned=[HomeworkDTO.from_dict(h) for h in data.get("homework_assigned", [])], safety_alerts=data.get("safety_alerts", []), next_steps=data.get("next_steps", []), processing_time_ms=float(data.get("processing_time_ms", 0.0)))
+        """
+        Read an answer of the provider.
+
+        Raises:
+            AttributeError, TypeError, ValueError: It has no text, or a part that cannot be read.
+        """
+        text, technique_data = data.get("response_text"), data.get("technique_applied")
+        if not isinstance(text, str):
+            raise TypeError("the reply of the therapy service has no text")
+        return cls(response_text=text, current_phase=_known(SessionPhase, data.get("current_phase")) or SessionPhase.WORKING, technique_applied=TechniqueDTO.from_dict(technique_data) if technique_data else None, homework_assigned=[HomeworkDTO.from_dict(h) for h in data.get("homework_assigned", [])], safety_alerts=data.get("safety_alerts", []), next_steps=data.get("next_steps", []), processing_time_ms=float(data.get("processing_time_ms", 0.0)))
 
 
 class TherapyServiceClient:
-    """HTTP client for Therapy Service communication.
+    """The calls to the Therapy Service. The transport, with its token and its limits, is ``agent_client``."""
 
-    TODO: Replace per-request `async with httpx.AsyncClient(...)` with a shared
-    persistent httpx.AsyncClient for connection pooling. Same applies to
-    DiagnosisServiceClient, PersonalityServiceClient, and SafetyServiceClient.
-    """
-
-    def __init__(self, settings: TherapyAgentSettings) -> None:
-        self._settings = settings
-        self._base_url = settings.service_url.rstrip("/")
+    async def start_session(
+        self, user_id: str, treatment_plan_id: str, *, idempotency_key: str | None = None
+    ) -> httpx.Response:
+        """Start a session. The context stays empty: the orchestrator asserts no diagnosis (D-30)."""
+        return await agent_client(_THERAPY_SERVICE).post_json(
+            "/api/v1/therapy/sessions/start",
+            {"user_id": user_id, "treatment_plan_id": treatment_plan_id, "context": {}},
+            user_id=user_id,
+            idempotency_key=idempotency_key,
+        )
 
     async def process_message(
         self,
         session_id: str,
         user_id: str,
         message: str,
-        conversation_history: list[dict[str, Any]],
-    ) -> TherapyResponse:
-        """Process a message in the therapy session."""
+        conversation_history: list[dict[str, str]],
+        *,
+        locale: str = DEFAULT_LOCALE,
+        idempotency_key: str | None = None,
+    ) -> httpx.Response:
+        """Send a message to a session. Any answer is returned: a failure can carry the risk of the message."""
         # REV-31: the therapy service mounts its router under /api/v1/therapy
         # (main.py include_router prefix). The bare /sessions/... path 404'd, and
         # the orchestrator silently degraded to a canned therapy reply.
-        url = f"{self._base_url}/api/v1/therapy/sessions/{session_id}/message"
-        payload = {
-            "session_id": session_id,
-            "user_id": user_id,
-            "message": message,
-            "conversation_history": conversation_history,
-        }
-        headers = await service_auth_headers(_THERAPY_SERVICE, on_behalf_of=user_id)
-        async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
-            for attempt in range(self._settings.max_retries + 1):
-                try:
-                    response = await client.post(url, json=payload, headers=headers)
-                    response.raise_for_status()
-                    return TherapyResponse.from_dict(response.json())
-                except httpx.HTTPStatusError as e:
-                    logger.warning(
-                        "therapy_service_http_error",
-                        status_code=e.response.status_code,
-                        attempt=attempt + 1,
-                    )
-                    if attempt == self._settings.max_retries:
-                        raise
-                except httpx.RequestError as e:
-                    logger.warning(
-                        "therapy_service_request_error",
-                        error=str(e),
-                        attempt=attempt + 1,
-                    )
-                    if attempt == self._settings.max_retries:
-                        raise
-        raise RuntimeError("Therapy service request failed after retries")
+        return await agent_client(_THERAPY_SERVICE).post_json(
+            f"/api/v1/therapy/sessions/{session_id}/message",
+            {
+                "session_id": session_id,
+                "user_id": user_id,
+                "message": message,
+                "conversation_history": conversation_history,
+                "locale": locale,
+            },
+            user_id=user_id,
+            idempotency_key=idempotency_key,
+        )
 
     async def get_techniques(self, modality: str | None = None) -> list[TechniqueDTO]:
         """Get available therapeutic techniques. No user is involved, so the token names none."""
-        url = f"{self._base_url}/api/v1/therapy/techniques"
-        params = {"modality": modality} if modality else {}
-        headers = await service_auth_headers(_THERAPY_SERVICE)
-        async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
-            response = await client.get(url, params=params, headers=headers)
-            response.raise_for_status()
-            data = response.json()
-            return [TechniqueDTO.from_dict(t) for t in data.get("techniques", [])]
+        response = await agent_client(_THERAPY_SERVICE).get_json(
+            "/api/v1/therapy/techniques", params={"modality": modality} if modality else {}
+        )
+        response.raise_for_status()
+        return [TechniqueDTO.from_dict(t) for t in response.json()]
+
+
+def _uuid(value: Any) -> UUID | None:
+    try:
+        return UUID(str(value))
+    except ValueError:
+        return None
+
+
+def _session_is_lost(response: httpx.Response, body: Any) -> bool:
+    """Until WS-15.11 the provider answers 200 without a text for a session, or a plan, that it does not know."""
+    if response.status_code in _SESSION_LOST_STATUSES:
+        return True
+    if not response.is_success or not isinstance(body, dict):
+        return False
+    text = body.get("response_text")
+    return text is None or (isinstance(text, str) and not text.strip())
+
+
+class _TherapyTurn:
+    """One turn with the provider: the session of the thread, and the risk that the answers name."""
+
+    def __init__(self, client: TherapyServiceClient, state: OrchestratorState) -> None:
+        self._client = client
+        self._state = state
+        self._user_id = str(UUID(state.get("user_id", "")))
+        treatment = state.get("active_treatment")
+        self._treatment: dict[str, Any] = treatment if isinstance(treatment, dict) else {}
+        self.risk = ProviderRisk("therapy", ("safety_alerts", "risk_categories"))
+        self._degraded: list[str] = []
+        # What the turn changes in the state, whether or not it ends with a reply.
+        self.update: dict[str, Any] = {}
+
+    async def converse(self) -> TherapyResponse:
+        """
+        The provider's reply to the current message, in the session of the thread.
+
+        A lost session is replaced once, and the message sent again.
+
+        Raises:
+            TherapySessionLost: The new session was lost as well.
+            Exception: No session could be started, or the message got no reply that can be read.
+        """
+        session_id = await self._session_of_the_thread() or await self._start("start")
+        response, body = await self._send(session_id)
+        if _session_is_lost(response, body):
+            logger.warning("therapy_session_lost", status_code=response.status_code)
+            await self._forget()  # first, so that a start that fails does not leave the dead id
+            response, body = await self._send(await self._start("restart"))
+            if _session_is_lost(response, body):
+                await self._forget()
+                raise TherapySessionLost
+        response.raise_for_status()
+        result = TherapyResponse.from_dict(body)
+        if result.current_phase is SessionPhase.POST_SESSION:
+            await self._forget()
+        return result
+
+    async def _session_of_the_thread(self) -> UUID | None:
+        """The session that the registry names, else the one of the last checkpoint."""
+        binding = await thread_binding(self._state)
+        known = _uuid(self._treatment.get("therapy_session_id"))
+        session_id = (binding.therapy_session_id if binding else None) or known
+        if session_id is None:
+            return None
+        plan_id = _uuid(self._treatment.get("treatment_plan_id")) if session_id == known else None
+        self._activate(session_id, plan_id)
+        return session_id
+
+    async def _start(self, operation: str) -> UUID:
+        response = await self._client.start_session(
+            self._user_id, self._default_plan_id(), idempotency_key=idempotency_key(self._state, "therapy", operation)
+        )
+        response.raise_for_status()
+        started = response.json()
+        session_id = UUID(started["session_id"])
+        self._activate(session_id, _uuid(started.get("treatment_plan_id")))
+        await store_provider_session(self._state, "therapy", session_id)
+        return session_id
+
+    async def _send(self, session_id: UUID) -> tuple[httpx.Response, Any]:
+        response = await self._client.process_message(
+            session_id=str(session_id),
+            user_id=self._user_id,
+            message=self._state.get("current_message", ""),
+            conversation_history=conversation_history(self._state),
+            locale=self._state.get("locale") or DEFAULT_LOCALE,  # resolved when the turn began (D-29)
+            idempotency_key=idempotency_key(self._state, "therapy", "message"),
+        )
+        body = answer_body(response)
+        # Before anything that can fail: the risk must not depend on the rest of the answer.
+        self.risk.note(body)
+        self._degraded += reason_codes(body)
+        return response, body
+
+    @property
+    def degraded(self) -> list[str]:
+        """What the answers say that they did without, such as llm_unavailable; also those of a failure."""
+        return list(dict.fromkeys(self._degraded))
+
+    async def _forget(self) -> None:
+        self.update["active_treatment"] = None
+        await store_provider_session(self._state, "therapy", None)
+
+    def _activate(self, session_id: UUID, plan_id: UUID | None) -> None:
+        self.update["active_treatment"] = {
+            "therapy_session_id": str(session_id),
+            "treatment_plan_id": str(plan_id or self._default_plan_id()),
+        }
+
+    def _default_plan_id(self) -> str:
+        """The user's plan: always the same id, so that it survives this process."""
+        return str(uuid5(NAMESPACE_URL, f"solace:therapy-plan:{self._user_id}"))
 
 
 class TherapyAgent:
@@ -208,7 +344,7 @@ class TherapyAgent:
 
     def __init__(self, settings: TherapyAgentSettings | None = None) -> None:
         self._settings = settings or TherapyAgentSettings()
-        self._client = TherapyServiceClient(self._settings)
+        self._client = TherapyServiceClient()
         self._session_count = 0
 
     async def process(self, state: OrchestratorState) -> dict[str, Any]:
@@ -224,14 +360,10 @@ class TherapyAgent:
         """
         self._session_count += 1
         user_id = state.get("user_id", "")
-        session_id = str(session_uuid(str(state.get("session_id", ""))))
         message = state.get("current_message", "")
-        messages = state.get("messages", [])
         intent = state.get("intent", "general_chat")
-        active_treatment = state.get("active_treatment")
         memory_context = state.get("memory_context", {})
-        assembled_context = state.get("assembled_context", "")
-        
+
         logger.info(
             "therapy_agent_processing",
             user_id=user_id,
@@ -240,51 +372,30 @@ class TherapyAgent:
             has_memory_context=bool(memory_context),
             context_tokens=memory_context.get("total_tokens", 0) if memory_context else 0,
         )
+        turn: _TherapyTurn | None = None
         try:
-            result = await self._process_therapy_request(
-                user_id=user_id,
-                session_id=session_id,
-                message=message,
-                messages=messages,
-                intent=intent,
-                active_treatment=active_treatment,
-                assembled_context=assembled_context,
-            )
-            return self._build_state_update(result)
+            async with agent_node_budget():
+                turn = _TherapyTurn(self._client, state)
+                result = await turn.converse()
+            return {**self._build_state_update(result, turn.risk.categories), **self._found_by(turn)}
         except Exception as e:
-            logger.error("therapy_agent_error", error=str(e))
-            if self._settings.fallback_on_service_error:
-                return self._build_fallback_response(message, intent)
-            raise
+            logger.error("therapy_agent_error", error_type=type(e).__name__)
+            found = self._found_by(turn) if turn else {}
+            fallback = self._build_fallback_response(message, intent, e)
+            return {**fallback, **found, "degraded": [*found.get("degraded", []), *fallback["degraded"]]}
 
-    async def _process_therapy_request(
-        self,
-        user_id: str,
-        session_id: str,
-        message: str,
-        messages: list[dict[str, Any]],
-        intent: str,
-        active_treatment: dict[str, Any] | None,
-        assembled_context: str = "",
-    ) -> TherapyResponse:
-        """Process therapy request via Therapy Service."""
-        # Note: assembled_context from memory can be logged or used for future enhancements
-        # Currently passing to service via conversation_history
-        if assembled_context:
-            logger.debug(
-                "therapy_request_with_memory_context",
-                context_length=len(assembled_context),
-            )
-        
-        return await self._client.process_message(
-            session_id=session_id,
-            user_id=user_id,
-            message=message,
-            conversation_history=messages[-10:] if messages else [],
-        )
+    @staticmethod
+    def _found_by(turn: _TherapyTurn) -> dict[str, Any]:
+        """The state updates of a turn that do not depend on its reply."""
+        update = {**turn.update, "degraded": turn.degraded} if turn.degraded else turn.update
+        flags = turn.risk.safety_flags()
+        if flags is None:
+            return update
+        logger.warning("therapy_agent_risk_reported", risk_level=flags["risk_level"], categories=flags["categories"])
+        return {**update, "safety_flags": flags}
 
-    def _build_state_update(self, result: TherapyResponse) -> dict[str, Any]:
-        """Build state update from therapy response."""
+    def _build_state_update(self, result: TherapyResponse, alert_codes: list[str]) -> dict[str, Any]:
+        """Build state update from therapy response. ``alert_codes`` stand for its alerts, which can be free text."""
         technique_data = result.technique_applied.to_dict() if result.technique_applied else None
         homework_data = [h.to_dict() for h in result.homework_assigned]
         agent_result = AgentResult(
@@ -297,7 +408,7 @@ class TherapyAgent:
                 "session_phase": result.current_phase.value,
                 "technique_applied": technique_data,
                 "homework_count": len(result.homework_assigned),
-                "safety_alerts": result.safety_alerts,
+                "safety_alerts": alert_codes,
                 "next_steps": result.next_steps,
             },
         )
@@ -316,8 +427,8 @@ class TherapyAgent:
             }
         return state_update
 
-    def _build_fallback_response(self, message: str, intent: str) -> dict[str, Any]:
-        """Build fallback response when Therapy Service is unavailable."""
+    def _build_fallback_response(self, message: str, intent: str, error: Exception | None = None) -> dict[str, Any]:
+        """Build fallback response when Therapy Service is unavailable. ``error`` is counted, and degrades the turn."""
         response = self._generate_fallback_content(message, intent)
         agent_result = AgentResult(
             agent_type=AgentType.THERAPY,
@@ -328,6 +439,7 @@ class TherapyAgent:
         )
         logger.warning("therapy_agent_fallback_used", intent=intent)
         return {
+            **({"degraded": [record_fallback("therapy", fallback_reason(error))]} if error else {}),
             "agent_results": [agent_result.to_dict()],
         }
 
@@ -416,6 +528,8 @@ async def therapy_agent_node(state: OrchestratorState) -> dict[str, Any]:
     """
     LangGraph node function for therapy agent processing.
 
+    It never fails the graph, not even with an invalid setting: the replies of the other agents would be lost with it.
+
     Args:
         state: Current orchestrator state
 
@@ -423,6 +537,12 @@ async def therapy_agent_node(state: OrchestratorState) -> dict[str, Any]:
         State updates dictionary
     """
     global _cached_therapy_agent
-    if _cached_therapy_agent is None:
-        _cached_therapy_agent = TherapyAgent()
-    return await _cached_therapy_agent.process(state)
+    try:
+        if _cached_therapy_agent is None:
+            _cached_therapy_agent = TherapyAgent()
+        return await _cached_therapy_agent.process(state)
+    except Exception as e:
+        logger.error("therapy_agent_node_failed", error_type=type(e).__name__, invalid_settings=invalid_settings(e))
+        # With the declared defaults, whatever the environment says.
+        agent = TherapyAgent(TherapyAgentSettings.model_construct())
+        return agent._build_fallback_response(state.get("current_message", ""), state.get("intent", "general_chat"), e)

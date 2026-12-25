@@ -19,6 +19,7 @@ from services.therapy_service.src.domain.service import (
 )
 from services.therapy_service.src.domain.session_manager import SessionManager
 from services.therapy_service.src.domain.technique_selector import TechniqueSelector
+from services.therapy_service.src.infrastructure.context_assembler import MemoryContext
 from services.therapy_service.src.schemas import (
     RiskLevel,
     SessionPhase,
@@ -97,6 +98,12 @@ class _Store:
     async def get_session(self, session_id):
         if "read" in self.hang:
             await asyncio.Event().wait()
+        return None
+
+    async def is_removed(self, session_id):
+        return False
+
+    async def erased_until(self, user_id):
         return None
 
     async def save_session_cas_merge(self, session, max_retries: int = 5):
@@ -212,9 +219,10 @@ async def test_mvp_098_an_escalation_during_the_turn_reaches_the_fallback(when) 
         async def assemble(self, **kwargs):
             if when == "memory":
                 escalate()
+            return MemoryContext()
 
-        async def enrich_conversation_history(self, **kwargs):
-            return kwargs["conversation_history"]
+        def pinned_context(self, context):
+            return []
 
     class _LLM(_LLMRecording):
         async def generate(self, **kwargs):

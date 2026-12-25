@@ -118,26 +118,20 @@ def test_mvp_029_the_expected_services_are_the_seven_that_hold_phi() -> None:
 
 
 @pytest.mark.asyncio
-async def test_mvp_029_event_rows_and_oauth_accounts_are_stores_when_given() -> None:
-    seen: list[tuple[str, UUID]] = []
-
-    class _OAuthAccounts:
-        async def delete_for_user(self, user_id: UUID) -> int:
-            seen.append(("oauth", user_id))
-            return 1
+async def test_mvp_029_event_rows_are_a_store_when_given() -> None:
+    """The links to external accounts are none: they end with the account (WS-14.F4)."""
+    seen: list[UUID] = []
 
     async def _erase_events(user_id: UUID) -> int:
-        seen.append(("events", user_id))
+        seen.append(user_id)
         return 2
 
     uid = uuid4()
     erasure = build_user_data_erasure(InMemoryUserRepository(), InMemoryUserPreferencesRepository(),
-                                      erase_events=_erase_events, oauth_account_repository=_OAuthAccounts())
-    assert set(erasure.store_names) == {
-        "user_preferences", "clinician_assignments", "event_tables", "oauth_accounts"}
+                                      erase_events=_erase_events)
+    assert set(erasure.store_names) == {"user_preferences", "clinician_assignments", "event_tables"}
     report = await erasure.erase(str(uid))
-    assert (report.deleted["event_tables"], report.deleted["oauth_accounts"]) == (2, 1)
-    assert sorted(seen, key=lambda call: call[0]) == [("events", uid), ("oauth", uid)]
+    assert report.deleted["event_tables"] == 2 and seen == [uid]
 
 
 @pytest.mark.asyncio
@@ -145,7 +139,7 @@ async def test_mvp_029_the_service_erases_events_and_oauth_accounts_before_it_pu
     steps: list[str] = []
 
     class _OAuthAccounts:
-        async def delete_for_user(self, user_id: UUID) -> int:
+        async def delete_for_user(self, user_id: UUID, *, conn=None) -> int:
             steps.append("oauth")
             return 1
 

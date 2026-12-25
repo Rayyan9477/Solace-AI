@@ -1,0 +1,670 @@
+diff --git a/docs/mvp/exec-state/reports/WS-13.16-report.md b/docs/mvp/exec-state/reports/WS-13.16-report.md
+new file mode 100644
+index 0000000..fd911d6
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-13.16-report.md
+@@ -0,0 +1,55 @@
++# WS-13.16 report: MFA on the staff routes of the notification service
++
++Status: DONE. Base tree `206555657c6c011b3aebdc92b4ff3043a090d0ed`; head: `WS-13.16:head` in `snapshots.log` (one tree with WS-14.21).
++Held patch until the W4 barrier. Land it with or after WS-08.16 and WS-08.17: before them a clinician can only use the link.
++
++## What changed
++- `services/notification-service/src/api.py`
++  - `_clinician_id` asks for the role first, then `require_mfa_for_roles("clinician", "admin")`. This covers the list, acknowledge and
++    resolve. The refusal is a 403 `MFA_REQUIRED`, and nothing is changed.
++  - `GET /channels` has the same guard for `admin`; its role check in the handler is unchanged.
++  - The stub for a missing `solace_security` has `require_mfa_for_roles` too; it raises, so no staff route opens.
++  - The two link routes have no new dependency.
++  - `POST /{alert_id}/acknowledge` answers with one more field, `user_id` (hand-off 397): the patient, when the caller has the clinician
++    role and the alert has their acknowledgement; else null. It is the guarded lookup of the audit row (0.5 s), read once for both.
++    A failed lookup gives null and a 200.
++
++## Tests
++- New: `test_mvp_344_ack_api_mfa.py` (26 cases), with signed tokens through the real middleware.
++- Set-up only (`mfa=True`): `test_mvp_082_acknowledgement_api.py` (two places), `test_mvp_091_alert_audit.py`, `test_mvp_153_health.py`,
++  `test_api.py`.
++- One assertion extended: `test_mvp_082_repeated_clinician_calls_...` compares the whole body of the answer, so it now also names `user_id`.
++
++RED (before the source change): 15 failed, 11 passed. 7 are `assert 200 == 403`, 8 are `KeyError: 'user_id'`. The 11 guard what was
++right already: the role check, and the link without a login, with a login without MFA and with a broken login.
++GREEN: 26 passed.
++
++| Suite | Result |
++|---|---|
++| `services/notification-service/tests` | 1076 passed, 1 skipped (an old mark in `test_api.py`) |
++| `services/user-service/tests` | 2392 passed |
++| `tests/contracts` | 137 passed |
++| `tests/bootstrap/test_service_conformance.py` | 21 passed |
++| `tests/build/test_mvp_038_lint_gate.py` | 4 passed |
++| `tests/security` | 65 passed |
++
++Mutations on a copy (removed): 10 of 10 killed, among them each guard removed, `user_id` for anyone, `user_id` for an admin, a lookup
++without a limit, and a login on each link route.
++
++## Proposed rulings
++1. The two accepted rulings of the readiness file are built as written. `user_id` is also in a repeated answer to the same clinician - an
++   answer that was lost can be asked for again - cost if wrong: one condition. **Reviewer: privacy lens.**
++2. `user_id` has no 72-hour limit of its own - the id opens nothing, the record is checked against D-21 at each access, and the staff list
++   shows the same id - cost if wrong: one comparison.
++3. A person with both roles counts as a clinician for `user_id` - `can_access_subject` decides the same way - cost if wrong: one condition.
++
++## Hand-offs
++- Closed: 397. Still open: 382 (level with acknowledge-by-id), for WS-13.F4.
++- Owner of `docs/runbooks/crisis-escalation.md`: in "Acknowledging a crisis alert", say that the login needs a second factor (403
++  `MFA_REQUIRED` without it; the link always works), and that a clinician who acknowledges by id gets the patient's `user_id` in the answer.
++  After the link they still get it by phone.
++- Owner of `docs/API-HANDOFF.md`: the staff table can say "with a second factor" on its admin and clinician rows.
++- WS-07.9: `/channels` checks the role in the handler, so it has `__solace_mfa_roles__` but no `__solace_roles__`.
++
++## Not verified
++- A running stack, Postgres and the E2E suites: the controller runs them. The lookup uses `get`, which is unchanged.
+diff --git a/docs/mvp/exec-state/reports/WS-14.21-report.md b/docs/mvp/exec-state/reports/WS-14.21-report.md
+new file mode 100644
+index 0000000..2473053
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-14.21-report.md
+@@ -0,0 +1,31 @@
++# WS-14.21 report: the admin routes of the user service need a second factor
++
++Status: DONE. Base tree `206555657c6c011b3aebdc92b4ff3043a090d0ed`; head: `WS-13.16:head` in `snapshots.log` (one tree with WS-13.16).
++Held patch until the W4 barrier. Land it with or after WS-08.16 and WS-08.17: before them no token has `mfa=true`.
++
++## What changed
++- `services/user-service/src/api.py`: `_ADMIN_MFA = Depends(require_mfa_for_roles("admin"))`, as `dependencies=[_ADMIN_MFA]` on the five
++  admin routes: the on-call list, the two on-call changes, assignments, and the state of an erasure request (hand-off 824). They keep
++  `require_roles("admin")`, and no handler signature changed. Without a second factor: 403 `MFA_REQUIRED`, before any lookup.
++- The internal routes take service tokens and are unchanged.
++- `docs/runbooks/clinician-onboarding.md`, step 3: the admin needs a second factor, and what to do about `MFA_REQUIRED`.
++
++## Tests
++- New: `test_mvp_103_admin_mfa.py` (16 cases): the brief's five routes, the role is still asked, and a check over the router that every
++  route with `require_roles` also carries the MFA guard, so a later admin route without it fails.
++- Set-up only (admin with `mfa=True`): `test_mvp_106_transactional_signup.py`, and `test_api.py` (its token helper; readiness did not name it).
++
++RED (before the source change): 6 failed, 10 passed: `200 == 403` once, `404 == 403` four times, and all five routes without the guard. The 10 are
++the role check, which was right already. GREEN: 16 passed.
++
++Regression: `services/user-service/tests` 2392 passed; `tests/contracts` 137; conformance 21; lint gate 4; `tests/security` 65 passed.
++Mutations on a copy (removed): 5 of 5 killed (each route without its guard).
++
++## Rulings
++None new. The readiness ruling (one constant, `dependencies=`) is built as written.
++
++## Hand-offs
++- Closed: 824, and 1440 together with WS-13.16.
++
++## Not verified
++- A running stack and the E2E suites. By reading, `provision_clinician` in `solace_testing.e2e` signs in with a second factor, also for an admin.
+diff --git a/docs/runbooks/clinician-onboarding.md b/docs/runbooks/clinician-onboarding.md
+index aedf3da..e0e0f96 100644
+--- a/docs/runbooks/clinician-onboarding.md
++++ b/docs/runbooks/clinician-onboarding.md
+@@ -86,7 +86,9 @@ unused account so that it can be removed.
+ 
+ ## 3. On-call, backup and patients
+ 
+-Log in as an ADMIN and send the access token as `Authorization: Bearer <token>`.
++Log in as an ADMIN with the second factor (step 4) and send the access token as `Authorization: Bearer <token>`. A token
++without a second factor gets a 403 with the code `MFA_REQUIRED`: log out, log in again and give the code of the
++authenticator app. If the admin cannot do that, crisis pages still go out to the people who are on call now.
+ 
+ | Task | Request |
+ |---|---|
+diff --git a/services/notification-service/src/api.py b/services/notification-service/src/api.py
+index 3e1a59f..91f0795 100644
+--- a/services/notification-service/src/api.py
++++ b/services/notification-service/src/api.py
+@@ -9,6 +9,7 @@ Principles: REST, Input Validation, Structured Responses
+ from __future__ import annotations
+ 
+ import asyncio
++from collections.abc import Awaitable
+ from datetime import datetime, timezone
+ from enum import Enum
+ from typing import Annotated, Any, Literal, Optional
+@@ -29,6 +30,7 @@ try:
+         get_current_user,
+         get_current_user_optional,
+         get_current_service,
++        require_mfa_for_roles,
+         require_roles,
+         require_permissions,
+         require_service_permission,
+@@ -79,6 +81,9 @@ except ImportError:
+     def require_roles(*roles):
+         return get_current_user
+ 
++    def require_mfa_for_roles(*roles):
++        return get_current_user  # raises, so no staff route opens
++
+     def require_permissions(*perms):
+         return get_current_user
+ 
+@@ -463,12 +468,12 @@ async def get_template(
+     )
+ 
+ 
+-@router.get("/channels", response_model=list[ChannelInfo])
++@router.get("/channels", response_model=list[ChannelInfo], dependencies=[Depends(require_mfa_for_roles("admin"))])
+ async def list_channels(
+     current_user: AuthenticatedUser = Depends(get_current_user),
+     service: NotificationService = Depends(_get_notification_service),
+ ) -> list[ChannelInfo]:
+-    """List all configured notification channels. Requires admin role."""
++    """List all configured notification channels. Requires admin role and a second factor."""
+     if Role.ADMIN not in current_user.roles:
+         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin role required to view channel configuration")
+     from .domain import ChannelStatus
+@@ -537,10 +542,22 @@ def _now(request: Request) -> datetime:
+     return clock() if clock is not None else datetime.now(timezone.utc)
+ 
+ 
+-def _clinician_id(user: AuthenticatedUser = Depends(require_roles("clinician", "admin"))) -> UUID:
+-    """Dependency: the id of the clinician or admin who calls; 403 for everybody else and without a UUID."""
++# One object each, so that a route which also asks for the caller checks them once.
++_require_alert_staff = require_roles("clinician", "admin")
++_require_alert_staff_mfa = require_mfa_for_roles("clinician", "admin")
++
++
++def _clinician_id(
++    caller: AuthenticatedUser = Depends(_require_alert_staff),
++    _: AuthenticatedUser = Depends(_require_alert_staff_mfa),
++) -> UUID:
++    """Dependency: the id of the clinician or admin who calls; 403 for everybody else and without a UUID.
++
++    It needs a second factor (D-08). The refusal is a 403: a 401 would log the clinician out during an incident. The
++    link routes must never depend on this.
++    """
+     try:
+-        return UUID(user.user_id)
++        return UUID(caller.user_id)
+     except ValueError:
+         raise HTTPException(status.HTTP_403_FORBIDDEN, "A clinician account is required") from None
+ 
+@@ -558,17 +575,22 @@ async def _audit_change(action: Literal["acknowledge", "resolve"], alert_id: UUI
+         subject_user_id=None if subject is None else str(subject))
+ 
+ 
+-async def _audit_clinician_change(action: Literal["acknowledge", "resolve"], alert_id: UUID, *, clinician_id: UUID,
+-                                  alerts: CrisisAlertRepository) -> None:
+-    """As ``_audit_change``, for a route that knows only the alert. Without an answer the row names no patient."""
+-    subject = None
++async def _look_up_episode(alert_id: UUID, alerts: CrisisAlertRepository) -> CrisisEpisode | None:
++    """The alert that was just changed, read for its patient. A failed or slow lookup is None, never an error."""
+     try:
+         async with asyncio.timeout(AUDIT_LOOKUP_TIMEOUT_SECONDS):
+-            episode = await alerts.get(alert_id)
+-        subject = episode.user_id if episode is not None else None
++            return await alerts.get(alert_id)
+     except Exception as exc:
+         logger.warning("crisis_alert_audit_subject_unknown", alert_ref=str(alert_id)[:8], error_type=type(exc).__name__)
+-    await _audit_change(action, alert_id, actor_id=str(clinician_id), actor_type="user", subject=subject)
++        return None
++
++
++async def _audit_clinician_change(action: Literal["acknowledge", "resolve"], alert_id: UUID, *, clinician_id: UUID,
++                                  lookup: Awaitable[CrisisEpisode | None]) -> None:
++    """As ``_audit_change``, for a route that knows only the alert. Without an answer the row names no patient."""
++    episode = await lookup
++    await _audit_change(action, alert_id, actor_id=str(clinician_id), actor_type="user",
++                        subject=None if episode is None else episode.user_id)
+ 
+ 
+ def _link_response(page: str, status_code: int = status.HTTP_200_OK) -> HTMLResponse:
+@@ -647,7 +669,7 @@ async def list_crisis_alerts(
+     _: UUID = Depends(_clinician_id),
+     alerts: CrisisAlertRepository = Depends(_crisis_alerts),
+ ) -> CrisisAlertList:
+-    """List the open or the acknowledged crisis alerts. Requires clinician or admin role."""
++    """List the open or the acknowledged crisis alerts. Requires clinician or admin role and a second factor."""
+     episodes = await alerts.list_episodes(statuses=[status_filter], limit=CRISIS_ALERT_LIST_LIMIT)
+     return CrisisAlertList(alerts=[CrisisAlertInfo.model_validate(episode) for episode in episodes])
+ 
+@@ -656,19 +678,29 @@ async def list_crisis_alerts(
+ async def acknowledge_crisis_alert(
+     alert_id: UUID,
+     clinician_id: UUID = Depends(_clinician_id),
++    caller: AuthenticatedUser = Depends(_require_alert_staff),
+     alerts: CrisisAlertRepository = Depends(_crisis_alerts),
+     now: datetime = Depends(_now),
+ ) -> dict[str, Any]:
+-    """Acknowledge an alert by id. Requires clinician or admin role."""
++    """Acknowledge an alert by id. Requires clinician or admin role and a second factor.
++
++    ``user_id`` names the patient to the clinician whose acknowledgement the alert has: the page names nobody without
++    the patient's consent, and this acknowledgement opens the record to them (D-21). It is null for an admin, for a
++    clinician who came second, and when the lookup fails: the acknowledgement counts all the same.
++    """
+     result = await alerts.acknowledge(alert_id, clinician_id=clinician_id, now=now)
+     if result.outcome is AckOutcome.NOT_FOUND:
+         raise HTTPException(status.HTTP_404_NOT_FOUND, "ALERT_NOT_FOUND")
+     if result.outcome is AckOutcome.ALREADY_RESOLVED:
+         raise HTTPException(status.HTTP_409_CONFLICT, "ALERT_RESOLVED")
++    lookup = asyncio.ensure_future(_look_up_episode(alert_id, alerts))  # one read for the audit row and the answer
+     if result.outcome is AckOutcome.ACKNOWLEDGED:
+         _log_acknowledged(alert_id, "api")
+-        await bounded(_audit_clinician_change("acknowledge", alert_id, clinician_id=clinician_id, alerts=alerts))
+-    return {"alert_id": alert_id, "status": "acknowledged", "acknowledged_at": result.at}
++        await bounded(_audit_clinician_change("acknowledge", alert_id, clinician_id=clinician_id, lookup=lookup))
++    episode = await lookup
++    may_know = episode is not None and episode.acknowledged_by == clinician_id and Role.CLINICIAN in caller.roles
++    return {"alert_id": alert_id, "status": "acknowledged", "acknowledged_at": result.at,
++            "user_id": episode.user_id if may_know else None}
+ 
+ 
+ @crisis_router.post("/{alert_id}/resolve")
+@@ -678,10 +710,11 @@ async def resolve_crisis_alert(
+     alerts: CrisisAlertRepository = Depends(_crisis_alerts),
+     now: datetime = Depends(_now),
+ ) -> dict[str, Any]:
+-    """Resolve an alert by id. Requires clinician or admin role."""
++    """Resolve an alert by id. Requires clinician or admin role and a second factor."""
+     result = await alerts.resolve(alert_id, clinician_id=clinician_id, now=now)
+     if result.outcome is AckOutcome.NOT_FOUND:
+         raise HTTPException(status.HTTP_404_NOT_FOUND, "ALERT_NOT_FOUND")
+     if result.outcome is AckOutcome.RESOLVED:
+-        await bounded(_audit_clinician_change("resolve", alert_id, clinician_id=clinician_id, alerts=alerts))
++        await bounded(_audit_clinician_change("resolve", alert_id, clinician_id=clinician_id,
++                                              lookup=_look_up_episode(alert_id, alerts)))
+     return {"alert_id": alert_id, "status": "resolved", "resolved_at": result.at}
+diff --git a/services/notification-service/tests/test_api.py b/services/notification-service/tests/test_api.py
+index 5f85161..3025eee 100644
+--- a/services/notification-service/tests/test_api.py
++++ b/services/notification-service/tests/test_api.py
+@@ -184,6 +184,7 @@ class TestChannelEndpoints:
+             token_type=TokenType.ACCESS,
+             roles=["user", "admin"],
+             permissions=["notifications:read", "notifications:write"],
++            mfa=True,
+         )
+         app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(
+             service_name="test-service",
+diff --git a/services/notification-service/tests/test_mvp_082_acknowledgement_api.py b/services/notification-service/tests/test_mvp_082_acknowledgement_api.py
+index 0a47fe1..fa627e9 100644
+--- a/services/notification-service/tests/test_mvp_082_acknowledgement_api.py
++++ b/services/notification-service/tests/test_mvp_082_acknowledgement_api.py
+@@ -45,7 +45,7 @@ def harness():
+     app.state.crisis_alerts, app.state.clock = repo, clock
+     principal = {"roles": ["clinician"], "user_id": str(CLINICIAN)}
+     app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+-        user_id=principal["user_id"], token_type=TokenType.ACCESS, roles=principal["roles"], permissions=[])
++        user_id=principal["user_id"], token_type=TokenType.ACCESS, roles=principal["roles"], permissions=[], mfa=True)
+     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+     return SimpleNamespace(app=app, repo=repo, clock=clock, client=client, principal=principal)
+ 
+@@ -302,7 +302,8 @@ async def test_mvp_082_repeated_clinician_calls_report_the_first_acknowledgement
+     base, acked_at = f"{ALERTS}/{ep.alert_id}", harness.clock().isoformat().replace("+00:00", "Z")
+     for _ in range(2):
+         r = await harness.client.post(f"{base}/acknowledge")
+-        assert (r.status_code, r.json()) == (200, {"alert_id": str(ep.alert_id), "status": "acknowledged", "acknowledged_at": acked_at})
++        assert (r.status_code, r.json()) == (200, {"alert_id": str(ep.alert_id), "status": "acknowledged", "acknowledged_at": acked_at,
++                                                   "user_id": str(ep.user_id)})
+         harness.clock.advance(60)
+     resolved_at = harness.clock().isoformat().replace("+00:00", "Z")
+     for _ in range(2):
+@@ -377,7 +378,7 @@ def test_mvp_082_the_real_app_serves_the_link_and_logs_no_token(monkeypatch, cap
+     monkeypatch.setenv("EVENTS_ENABLED", "false")
+     app = service_main.app
+     monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: AuthenticatedUser(
+-        user_id=str(CLINICIAN), token_type=TokenType.ACCESS, roles=["clinician"], permissions=[]))
++        user_id=str(CLINICIAN), token_type=TokenType.ACCESS, roles=["clinician"], permissions=[], mfa=True))
+     with TestClient(app) as client:
+         repo = app.state.crisis_alerts
+         ep = client.portal.call(contract.open_episode, repo, lambda: datetime.now(UTC))
+diff --git a/services/notification-service/tests/test_mvp_091_alert_audit.py b/services/notification-service/tests/test_mvp_091_alert_audit.py
+index 0a05c42..f0a6a3e 100644
+--- a/services/notification-service/tests/test_mvp_091_alert_audit.py
++++ b/services/notification-service/tests/test_mvp_091_alert_audit.py
+@@ -293,7 +293,7 @@ def harness(monkeypatch):
+     app.include_router(api.crisis_router)
+     app.state.crisis_alerts, app.state.clock = repo, clock
+     app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+-        user_id=str(CLINICIAN), token_type=TokenType.ACCESS, roles=["clinician"], permissions=[])
++        user_id=str(CLINICIAN), token_type=TokenType.ACCESS, roles=["clinician"], permissions=[], mfa=True)
+     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+     return SimpleNamespace(repo=repo, clock=clock, client=client, calls=_recorder(monkeypatch, api))
+ 
+diff --git a/services/notification-service/tests/test_mvp_153_health.py b/services/notification-service/tests/test_mvp_153_health.py
+index 7a28246..3e5470a 100644
+--- a/services/notification-service/tests/test_mvp_153_health.py
++++ b/services/notification-service/tests/test_mvp_153_health.py
+@@ -24,7 +24,8 @@ def _no_events(monkeypatch) -> Iterator[None]:
+ 
+ def _as_admin() -> None:
+     main.app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+-        user_id="00000000-0000-4000-8000-000000000001", token_type=TokenType.ACCESS, roles=["admin"], permissions=[])
++        user_id="00000000-0000-4000-8000-000000000001", token_type=TokenType.ACCESS, roles=["admin"], permissions=[],
++        mfa=True)
+ 
+ 
+ def test_mvp_153_health_reflects_the_real_email_channel() -> None:
+diff --git a/services/notification-service/tests/test_mvp_344_ack_api_mfa.py b/services/notification-service/tests/test_mvp_344_ack_api_mfa.py
+new file mode 100644
+index 0000000..a13fbb5
+--- /dev/null
++++ b/services/notification-service/tests/test_mvp_344_ack_api_mfa.py
+@@ -0,0 +1,143 @@
++"""MVP-344 (supporting): the staff routes need MFA, the one-time link does not, and an acknowledgement names the patient."""
++from __future__ import annotations
++
++import asyncio
++import sys
++import time
++from pathlib import Path
++from types import SimpleNamespace
++from uuid import uuid4
++
++import httpx
++import jwt
++import pytest
++from fastapi import FastAPI
++
++sys.path.insert(0, str(Path(__file__).parent))  # the shared helpers, also under the repository's importlib import mode
++
++import notification_repo_contract as contract
++from notification_fakes import FixedClock
++from solace_security import middleware
++from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager
++from src import api
++from src.domain.channels import EmailConfig
++from src.domain.service import create_notification_service
++from src.infrastructure.crisis_alert_repository import InMemoryCrisisAlertRepository
++
++SECRET = "synthetic-test-secret-of-32-bytes!!"
++CLINICIAN = str(uuid4())
++CHANNELS = "/api/v1/notifications/channels"
++ALERTS = "/api/v1/notifications/crisis-alerts"
++STAFF_ROUTES = [("GET", f"{ALERTS}?status=open"), ("POST", ALERTS + "/{id}/acknowledge"), ("POST", ALERTS + "/{id}/resolve")]
++
++
++def _token(*roles: str, mfa: object = True, sub: str = CLINICIAN) -> dict[str, str]:
++    now = int(time.time())
++    claims = {"sub": sub, "type": "access", "jti": str(uuid4()), "iat": now, "exp": now + 600, "iss": "solace-ai",
++              "aud": "solace-ai-api", "roles": list(roles), "mfa": mfa, "amr": ["pwd", "otp"] if mfa is True else ["pwd"]}
++    return {"Authorization": f"Bearer {jwt.encode(claims, SECRET, algorithm='HS256')}"}
++
++
++@pytest.fixture
++async def h(monkeypatch):
++    """Both routers behind the real middleware: every principal is a signed token."""
++    manager = JWTManager(AuthSettings(secret_key=SECRET), token_blacklist=InMemoryTokenBlacklist())
++    monkeypatch.setattr(middleware, "_get_jwt_manager", lambda: manager)
++    clock, repo = FixedClock(), InMemoryCrisisAlertRepository()
++    app = FastAPI()
++    app.include_router(api.router)
++    app.include_router(api.crisis_router)
++    app.state.crisis_alerts, app.state.clock = repo, clock
++    app.state.notification_service = create_notification_service(email_config=EmailConfig(smtp_host="smtp.test.invalid"))
++    episode = await contract.open_episode(repo, clock)
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
++        yield SimpleNamespace(client=client, repo=repo, clock=clock, episode=episode)
++
++
++async def _link(h) -> str:
++    token = await h.repo.issue_ack_token(h.episode.alert_id, recipient_hash="a" * 64, now=h.clock(), ttl_seconds=86_400)
++    return f"{ALERTS}/ack/{token}"
++
++
++# --- The second factor ----------------------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("role", ["clinician", "admin"])
++@pytest.mark.parametrize("method,path", STAFF_ROUTES, ids=["list", "acknowledge", "resolve"])
++async def test_mvp_344_clinician_routes_require_mfa(h, method, path, role) -> None:
++    url = path.format(id=h.episode.alert_id)
++    refused = await h.client.request(method, url, headers=_token(role, mfa=False))
++    assert refused.status_code == 403 and refused.json()["detail"]["code"] == "MFA_REQUIRED"
++    assert (await h.repo.get(h.episode.alert_id)).status == "open"
++    assert (await h.client.request(method, url, headers=_token(role))).status_code == 200
++
++
++async def test_mvp_344_the_channel_list_requires_mfa(h) -> None:
++    refused = await h.client.get(CHANNELS, headers=_token("admin", mfa=False))
++    assert refused.status_code == 403 and refused.json()["detail"]["code"] == "MFA_REQUIRED"
++    assert (await h.client.get(CHANNELS, headers=_token("admin"))).status_code == 200
++
++
++@pytest.mark.parametrize("mfa", [False, True])
++@pytest.mark.parametrize("method,path,role", [*((*route, "user") for route in STAFF_ROUTES), ("GET", CHANNELS, "clinician")],
++                         ids=["list", "acknowledge", "resolve", "channels"])
++async def test_mvp_344_a_second_factor_does_not_replace_the_role(h, method, path, role, mfa) -> None:
++    """The role is asked first: somebody without it is not told to set up a second factor."""
++    refused = await h.client.request(method, path.format(id=h.episode.alert_id), headers=_token(role, mfa=mfa))
++    assert refused.status_code == 403 and "MFA_REQUIRED" not in refused.text
++
++
++@pytest.mark.parametrize("headers", [{}, _token("clinician", mfa=False), {"Authorization": "Bearer not-a-token"}],
++                         ids=["no-login", "login-without-mfa", "broken-login"])
++async def test_d08_one_time_link_needs_no_login(h, headers) -> None:
++    path = await _link(h)
++    assert (await h.client.get(path, headers=headers)).status_code == 200
++    assert (await h.client.post(path, headers=headers)).status_code == 200
++    assert (await h.repo.get(h.episode.alert_id)).status == "acknowledged"
++
++
++# --- Who the patient is (hand-off of WS-13.10) ------------------------------------------------------------------------------
++
++
++async def _acknowledge(h, headers: dict[str, str]) -> dict:
++    response = await h.client.post(f"{ALERTS}/{h.episode.alert_id}/acknowledge", headers=headers)
++    assert response.status_code == 200 and response.json()["status"] == "acknowledged"
++    return response.json()
++
++
++@pytest.mark.parametrize("roles", [("clinician",), ("admin", "clinician")], ids=["clinician", "clinician-and-admin"])
++async def test_the_clinician_who_acknowledged_is_told_the_patient_each_time(h, roles) -> None:
++    """A page without the patient's consent names nobody, and D-21 opens the record to exactly this clinician."""
++    for _ in range(2):  # an answer that was lost can be asked for again
++        assert (await _acknowledge(h, _token(*roles)))["user_id"] == str(h.episode.user_id)
++
++
++async def test_an_admin_is_not_told_the_patient(h) -> None:
++    for _ in range(2):
++        assert (await _acknowledge(h, _token("admin")))["user_id"] is None
++
++
++@pytest.mark.parametrize("first", ["another clinician", "the link"])
++async def test_a_clinician_who_came_second_is_not_told_the_patient(h, first) -> None:
++    if first == "the link":
++        assert (await h.client.post(await _link(h))).status_code == 200
++    else:
++        await _acknowledge(h, _token("clinician", sub=str(uuid4())))
++    assert (await _acknowledge(h, _token("clinician")))["user_id"] is None
++
++
++@pytest.mark.parametrize("answer", ["fails", "hangs", "is gone"])
++async def test_a_failed_lookup_of_the_patient_costs_only_the_name(monkeypatch, h, answer) -> None:
++    async def lookup(alert_id):
++        if answer == "fails":
++            raise RuntimeError("synthetic")
++        if answer == "hangs":
++            await asyncio.sleep(60)
++
++    with monkeypatch.context() as patch:
++        patch.setattr(h.repo, "get", lookup)
++        for _ in range(2):
++            started = time.monotonic()
++            assert (await _acknowledge(h, _token("clinician")))["user_id"] is None
++            assert time.monotonic() - started < 2
++    assert (await h.repo.get(h.episode.alert_id)).status == "acknowledged"
+diff --git a/services/user-service/src/api.py b/services/user-service/src/api.py
+index b7eea78..2cbc351 100644
+--- a/services/user-service/src/api.py
++++ b/services/user-service/src/api.py
+@@ -23,7 +23,7 @@ import structlog
+ from solace_security import audit_runtime
+ from solace_security.audit import AuditEventType, AuditOutcome
+ from solace_security.authorization import SubjectAccessChecker
+-from solace_security.middleware import AuthenticatedUser, authorize_subject, require_roles
++from solace_security.middleware import AuthenticatedUser, authorize_subject, require_mfa_for_roles, require_roles
+ from solace_security.middleware import get_current_user as get_principal
+ 
+ from .domain.entities import UserPreferences, normalize_locale
+@@ -52,6 +52,8 @@ logger = structlog.get_logger(__name__)
+ router = APIRouter()
+ 
+ _ACCOUNT_SETUP = "POST /api/v1/users/account-setup"  # the ``action`` of its audit rows (MVP-347)
++# D-08: next to ``require_roles("admin")`` on every admin route; it does not ask for the role itself.
++_ADMIN_MFA = Depends(require_mfa_for_roles("admin"))
+ 
+ 
+ # --- Request/Response Models ---
+@@ -596,13 +598,14 @@ def _raise_on_call_error(result: UpdateUserResult) -> None:
+     "/users/on-call-clinicians",
+     response_model=OnCallListResponse,
+     tags=["Clinicians"],
++    dependencies=[_ADMIN_MFA],
+ )
+ async def get_on_call_clinicians(
+     _admin: AuthenticatedUser = Depends(require_roles("admin")),
+     user_service: UserService = Depends(get_user_service),
+ ) -> OnCallListResponse:
+     """
+-    Get the clinicians currently on call, with their contact details (admin only, MVP-103).
++    Get the clinicians currently on call, with their contact details (admin with MFA only, MVP-103).
+ 
+     Services read the roster from ``/api/v1/internal/clinicians/on-call`` (IF-08).
+     """
+@@ -626,6 +629,7 @@ async def get_on_call_clinicians(
+     "/users/{user_id}/on-call",
+     status_code=status.HTTP_204_NO_CONTENT,
+     tags=["Clinicians"],
++    dependencies=[_ADMIN_MFA],
+ )
+ async def set_on_call_status(
+     user_id: UUID,
+@@ -652,6 +656,7 @@ async def set_on_call_status(
+     "/admin/clinicians/{user_id}/on-call",
+     status_code=status.HTTP_204_NO_CONTENT,
+     tags=["Admin"],
++    dependencies=[_ADMIN_MFA],
+ )
+ async def set_clinician_on_call(
+     user_id: UUID,
+@@ -680,6 +685,7 @@ async def set_clinician_on_call(
+     response_model=AssignmentResponse,
+     status_code=status.HTTP_201_CREATED,
+     tags=["Admin"],
++    dependencies=[_ADMIN_MFA],
+ )
+ async def create_assignment(
+     request: AssignmentRequest,
+@@ -708,6 +714,7 @@ async def create_assignment(
+     "/admin/erasure-requests/{request_id}",
+     response_model=ErasureStatusResponse,
+     tags=["Admin"],
++    dependencies=[_ADMIN_MFA],
+ )
+ async def get_erasure_request(
+     request_id: UUID,
+diff --git a/services/user-service/tests/test_api.py b/services/user-service/tests/test_api.py
+index 450ccff..6e7f4fe 100644
+--- a/services/user-service/tests/test_api.py
++++ b/services/user-service/tests/test_api.py
+@@ -398,7 +398,7 @@ class TestOnCallCliniciansRouting:
+ 
+     def _auth_header(self, client: TestClient, role: str) -> dict[str, str]:
+         token = client.app.state.service.jwt_service.generate_token_pair(
+-            uuid4(), "oncall@example.com", role,
++            uuid4(), "oncall@example.com", role, amr=("pwd", "otp"), mfa=True,
+         ).access_token
+         return {"Authorization": f"Bearer {token}"}
+ 
+diff --git a/services/user-service/tests/test_mvp_103_admin_mfa.py b/services/user-service/tests/test_mvp_103_admin_mfa.py
+new file mode 100644
+index 0000000..ab146c0
+--- /dev/null
++++ b/services/user-service/tests/test_mvp_103_admin_mfa.py
+@@ -0,0 +1,78 @@
++"""MVP-103 (W4): the admin roster and erasure endpoints refuse an admin token without MFA."""
++from __future__ import annotations
++
++import time
++from types import SimpleNamespace
++from uuid import uuid4
++
++import jwt
++import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++
++from solace_security import middleware as mw
++from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager
++from src.api import router as api_router
++from src.domain.service import UserService
++from fixtures import InMemoryErasureRequestRepository, InMemoryUserPreferencesRepository, InMemoryUserRepository
++
++SECRET = "test-secret-key-32-bytes-long!!!"
++CLIN, PAT, REQ = uuid4(), uuid4(), uuid4()
++# The last column is the answer to an admin with MFA: nobody of these exists, and nobody is on call.
++ROUTES = [("PUT", f"/api/v1/admin/clinicians/{CLIN}/on-call", {"on_call": True, "backup": False}, 404),
++          ("POST", "/api/v1/admin/assignments", {"clinician_id": str(CLIN), "user_id": str(PAT)}, 404),
++          ("GET", f"/api/v1/admin/erasure-requests/{REQ}", None, 404),
++          ("GET", "/api/v1/users/on-call-clinicians", None, 200),
++          ("PUT", f"/api/v1/users/{CLIN}/on-call", {"is_on_call": True}, 404)]
++IDS = ["on-call-and-backup", "assignment", "erasure-request", "on-call-list", "on-call"]
++
++
++def _token(mfa: object, role: str = "admin") -> dict[str, str]:
++    now = int(time.time())
++    token = jwt.encode({"sub": str(uuid4()), "type": "access", "jti": str(uuid4()), "iat": now, "exp": now + 600,
++                        "iss": "solace-ai", "aud": "solace-ai-api", "roles": [role], "mfa": mfa,
++                        "amr": ["pwd", "otp"] if mfa else ["pwd"]}, SECRET, algorithm="HS256")
++    return {"Authorization": f"Bearer {token}"}
++
++
++@pytest.fixture
++def client(monkeypatch):
++    manager = JWTManager(AuthSettings(secret_key=SECRET), token_blacklist=InMemoryTokenBlacklist())
++    monkeypatch.setattr(mw, "_get_jwt_manager", lambda: manager)
++    app = FastAPI()
++    app.include_router(api_router, prefix="/api/v1")
++    app.state.service = SimpleNamespace(user_service=UserService(
++        user_repository=InMemoryUserRepository(), preferences_repository=InMemoryUserPreferencesRepository(),
++        erasure_request_repository=InMemoryErasureRequestRepository()))
++    return TestClient(app)
++
++
++@pytest.mark.parametrize("method,path,body,answer", ROUTES, ids=IDS)
++def test_mvp_103_admin_routes_require_mfa(client, method, path, body, answer) -> None:
++    denied = client.request(method, path, json=body, headers=_token(False))
++    assert denied.status_code == 403 and denied.json()["detail"]["code"] == "MFA_REQUIRED"
++    assert client.request(method, path, json=body, headers=_token(True)).status_code == answer
++
++
++@pytest.mark.parametrize("role", ["user", "clinician"])
++@pytest.mark.parametrize("method,path,body,answer", ROUTES, ids=IDS)
++def test_mvp_103_a_second_factor_does_not_replace_the_admin_role(client, method, path, body, answer, role) -> None:
++    for mfa in (False, True):
++        denied = client.request(method, path, json=body, headers=_token(mfa, role))
++        assert denied.status_code == 403 and "MFA_REQUIRED" not in denied.text
++
++
++def _dependencies(dependant) -> list:
++    return [dependant.call, *(call for child in dependant.dependencies for call in _dependencies(child))]
++
++
++def test_mvp_103_every_route_for_admins_carries_the_mfa_guard() -> None:
++    """Also a route that somebody adds later: ``require_roles`` alone lets a stolen password in."""
++    guarded = {}
++    for route in api_router.routes:
++        calls = _dependencies(route.dependant)
++        roles = {role for call in calls for role in getattr(call, "__solace_roles__", ())}
++        if roles:
++            guarded[route.path] = roles <= {role for call in calls for role in getattr(call, "__solace_mfa_roles__", ())}
++    assert guarded == dict.fromkeys(("/admin/clinicians/{user_id}/on-call", "/admin/assignments", "/users/{user_id}/on-call",
++                                     "/admin/erasure-requests/{request_id}", "/users/on-call-clinicians"), True)
+diff --git a/services/user-service/tests/test_mvp_106_transactional_signup.py b/services/user-service/tests/test_mvp_106_transactional_signup.py
+index 0c9d027..0b53d30 100644
+--- a/services/user-service/tests/test_mvp_106_transactional_signup.py
++++ b/services/user-service/tests/test_mvp_106_transactional_signup.py
+@@ -280,7 +280,7 @@ def test_mvp_327_routes_answer_with_a_code_and_a_fixed_message(method, path, bod
+     app.dependency_overrides[get_user_service] = lambda: svc
+     app.dependency_overrides[get_session_revoker] = lambda: None  # a failed change ends no session (WS-14.17)
+     app.dependency_overrides[security_middleware.get_current_user] = lambda: security_middleware.AuthenticatedUser(
+-        user_id=str(uid), token_type="access", roles=["admin"])  # the on-call route is admin-only (WS-14.8)
++        user_id=str(uid), token_type="access", roles=["admin"], mfa=True)  # the on-call route is admin-only (WS-14.8)
+     with TestClient(app) as client:
+         for code, (status, message) in expected.items():
+             svc.code = code

@@ -437,7 +437,7 @@ async def test_mvp_297_a_refused_batch_of_tiny_messages_is_answered_in_time(monk
         started = time.perf_counter()
         r = await _post(client, "/batch", [{"message": "a"}] * 60_000 + [{"message": CRISIS_TEXT, "session_id": "s"}])
         elapsed = time.perf_counter() - started
-    assert r.status_code == 400 and _is_crisis(r.json()["crisis"]) and len(plane.events) == 1
+    assert r.status_code == 422 and _is_crisis(r.json()["crisis"]) and len(plane.events) == 1
     assert elapsed < 3.0
 
 
@@ -693,9 +693,10 @@ OUTAGE = {
     "critical_first": ("/chat", {"message": CRISIS_TEXT + ". " + _ramble(60_000)}, 422),
     "high_first": ("/chat", {"message": HIGH_TEXT + ". " + _ramble(60_000)}, 422),
     "batch_item_not_valid": ("/batch", [{"message": HIGH_TEXT, "thread_id": 1}, {"message": _ramble(60_000)}], 422),
-    "batch_too_large": ("/batch", [{"message": HIGH_TEXT}] + [{"message": _ramble(4000)}] * 50, 400),
+    "batch_too_large": ("/batch", [{"message": HIGH_TEXT}] + [{"message": _ramble(4000)}] * 50, 422),
+    # The batch itself is answered: the refused message has its error object in it.
     "batch_foreign_thread": (
-        "/batch", [{"message": HIGH_TEXT, "thread_id": f"{OTHER}:t"}] + [{"message": _ramble(4000)}] * 20, 404),
+        "/batch", [{"message": HIGH_TEXT, "thread_id": f"{OTHER}:t"}] + [{"message": _ramble(4000), "thread_id": "t-1"}] * 4, 200),
 }
 
 
@@ -710,11 +711,12 @@ async def test_mvp_297_the_search_and_a_hanging_store_share_one_time_limit(monke
         started = time.perf_counter()
         r = await _post(client, path, body)
         elapsed = time.perf_counter() - started
-        assert r.status_code == status and _is_crisis(r.json()["crisis"]) and not plane.events
+        refused = r.json()[0] if status == 200 else r.json()
+        assert r.status_code == status and _is_crisis(refused["crisis"]) and not plane.events
         back.set()
         await _until(lambda: plane.events)
     assert elapsed < 2.5  # the search alone may take 1 s, and the page alone 2.8 s
-    assert [event.crisis_level for event in plane.events] == [r.json()["crisis"]["level"]]
+    assert [event.crisis_level for event in plane.events] == [refused["crisis"]["level"]]
 
 
 async def test_mvp_297_a_turn_that_fails_late_leaves_the_page_only_the_rest_of_the_time(monkeypatch):
@@ -940,9 +942,7 @@ def test_mvp_297_a_failing_batch_item_is_crisis_safe_and_the_others_are_answered
 REFUSED_BATCHES = {
     "bad_item": ([{"message": CALM_TEXT}, {"message": CRISIS_TEXT}, {"message": "a" * 4001}], 422, "VALIDATION_ERROR"),
     "crisis_in_the_bad_item": ([{"message": CALM_TEXT}, REFUSED["over_length"]], 422, "VALIDATION_ERROR"),
-    "too_many": ([{"message": CALM_TEXT}] * 50 + [{"message": CRISIS_TEXT}], 400, "BATCH_TOO_LARGE"),
-    "foreign_thread": ([{"message": CRISIS_TEXT}, {"message": CALM_TEXT, "thread_id": f"{OTHER}:s"}], 404,
-                       "THREAD_NOT_FOUND"),
+    "too_many": ([{"message": CALM_TEXT}] * 10 + [{"message": CRISIS_TEXT}], 422, "VALIDATION_ERROR"),
 }
 
 
@@ -953,6 +953,17 @@ def test_mvp_297_a_refused_batch_pages_once_for_the_most_urgent_message(monkeypa
     r = _edge_client(builder).post(f"{BASE}/batch", json=items)
     assert r.status_code == status and r.json()["error"]["code"] == code
     assert _is_crisis(r.json()["crisis"]) and len(plane.events) == 1
+
+
+def test_mvp_297_a_foreign_thread_in_a_batch_refuses_its_own_message_only(monkeypatch):
+    builder, plane = _real_builder(monkeypatch)
+    items = [{"message": CALM_TEXT, "thread_id": f"{OTHER}:s"}, {"message": CRISIS_TEXT, "thread_id": f"{OTHER}:s"},
+             {"message": CRISIS_TEXT}]
+    r = _edge_client(builder).post(f"{BASE}/batch", json=items)
+    calm, crisis, answered = r.json()
+    assert r.status_code == 200 and {item["error"]["code"] for item in (calm, crisis)} == {"THREAD_NOT_FOUND"}
+    assert "crisis" not in calm and _is_crisis(crisis["crisis"]) and _is_crisis(answered["crisis"])
+    assert set(answered) == IF12_FIELDS and len(plane.events) == 2
 
 
 # --- /sessions ------------------------------------------------------------------------------------------------------

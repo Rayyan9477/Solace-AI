@@ -19,6 +19,12 @@ from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from solace_clinical import screen_text
+from solace_events.service_plane import erase_user_events
+from solace_infrastructure.gdpr.consumer import (
+    erasure_group_id,
+    register_user_erasure_consumer,
+    watch_late_consumer,
+)
 from solace_infrastructure.runtime import (
     ServiceRuntime,
     ServiceRuntimeSpec,
@@ -104,7 +110,8 @@ async def build_therapy_components(
     """Compose the therapy service from the runtime's clients and register its checks and stops.
 
     The session store is built on ``runtime.redis`` and never owns a connection: the runtime
-    closes Redis. In a strict environment a missing Redis client, event plane or erasure wiring is fatal.
+    closes Redis. In a strict environment a missing Redis client, PHI codec, event plane, memory service URL or
+    erasure wiring is fatal.
     """
     from .domain.homework import HomeworkManager, HomeworkManagerSettings
     from .domain.progress import ProgressTracker, ProgressTrackerSettings
@@ -112,23 +119,39 @@ async def build_therapy_components(
     from .domain.session_manager import SessionManager, SessionManagerSettings
     from .domain.technique_selector import TechniqueSelector, TechniqueSelectorSettings
     from .domain.treatment_planner import TreatmentPlanner, TreatmentPlannerSettings
+    from .infrastructure.context_assembler import ContextAssembler, ContextAssemblerSettings
     from .infrastructure.gdpr import build_user_data_erasure
     from .infrastructure.redis_session_repository import build_session_store
     from .infrastructure.repository import create_unit_of_work
     from services.shared.infrastructure import LLMClientSettings, UnifiedLLMClient
 
     strict = is_strict_environment(settings.environment)
-    session_store = build_session_store(runtime.redis)
-    if session_store is None and strict:
+    if runtime.redis is None and strict:
         raise StartupDependencyError(
             "redis", "therapy session store requires REDIS_URL in strict environments"
         )
+    if runtime.phi_codec is None and (strict or is_strict_environment()):
+        raise StartupDependencyError(
+            "phi_codec", "therapy stores no PHI without its codec in strict environments"
+        )
+    session_store = build_session_store(runtime.redis, codec=runtime.phi_codec)
 
     # The runtime refuses this already; a crisis page must not depend on one lock.
     if runtime.event_plane is None and (strict or is_strict_environment()):
         raise StartupDependencyError(
             "events", "therapy crisis events require the event plane in strict environments"
         )
+
+    context_assembler = None
+    context_settings = ContextAssemblerSettings()
+    if context_settings.memory_service_url.strip():
+        context_assembler = ContextAssembler(context_settings)
+    elif strict or is_strict_environment():
+        raise StartupDependencyError(
+            "memory", "therapy memory context requires SERVICE_MEMORY_SERVICE_URL in strict environments"
+        )
+    else:
+        logger.warning("memory_context_disabled", reason="SERVICE_MEMORY_SERVICE_URL is not set")
 
     # Load the crisis lexicon now: the first message must not wait for it, and a broken lexicon stops
     # the boot (LexiconError). In a thread, because it takes seconds and the event plane is running.
@@ -141,17 +164,11 @@ async def build_therapy_components(
     runtime.register_readiness_check("llm", llm_client.readiness, critical=False)
     event_bus = EventBus()
 
-    context_assembler = None
-    try:
-        from .infrastructure.context_assembler import ContextAssembler, ContextAssemblerSettings
-        context_settings = ContextAssemblerSettings()
-        context_assembler = ContextAssembler(context_settings)
-        logger.info("context_assembler_initialized", memory_service_url=context_settings.memory_service_url)
-    except Exception as e:
-        logger.warning("context_assembler_init_failed", error=str(e))
-
     # MVP-191: strict raises instead of falling back to in-memory repositories.
-    unit_of_work = create_unit_of_work(environment=settings.environment, codec=runtime.phi_codec)
+    unit_of_work = create_unit_of_work(
+        environment=settings.environment, codec=runtime.phi_codec,
+        erased_until=session_store.erased_until if session_store is not None else None,
+    )
     memory_not_ready = (
         unit_of_work.backend == "memory" and settings.environment.strip().lower() != "test"
     )
@@ -197,8 +214,20 @@ async def build_therapy_components(
         # (the orchestrator then keeps sessions in memory and /ready reports not ready).
         session_store=session_store,
         crisis_publisher=runtime.event_plane.publish if runtime.event_plane is not None else None,
+        erase_events=erase_user_events if runtime.event_plane is not None else None,
     )
     await orchestrator.initialize()
+
+    if runtime.event_plane is not None and user_data_erasure is not None:
+        register_user_erasure_consumer(
+            runtime.event_plane, service_name=SPEC.service_name, erasure=user_data_erasure,
+            purge_caches=orchestrator.purge_user_caches)
+        # This registers a stop of the whole event plane, and closers run in reverse order: whatever can still page a
+        # clinician at shutdown must be registered after it.
+        watch_late_consumer(runtime, erasure_group_id(SPEC.service_name))
+    else:  # strict does not start without them
+        logger.warning("user_erasure_unavailable",
+                       hint="no event plane or no store that can erase; development and test only")
     runtime.register_shutdown("therapy_orchestrator", orchestrator.shutdown)
 
     async def _orchestrator_ready() -> tuple[bool, str]:

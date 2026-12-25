@@ -29,6 +29,7 @@ REGISTERED = {config.name for config in TOPIC_CONFIGS.values()}
 NOT_TOPICS = {
     ("solace.", "services/memory_service/src/config.py"),
     ("solace.v1", "services/orchestrator_service/src/websocket.py"),  # the WebSocket subprotocol
+    ("solace.v1", "src/solace_testing/e2e.py"),  # the same, offered by the client of the end-to-end tests
 }
 RUNBOOKS = sorted((REPO / "docs" / "runbooks").glob("*.md"))
 

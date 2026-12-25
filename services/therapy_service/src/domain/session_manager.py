@@ -3,7 +3,7 @@ Solace-AI Therapy Service - Session State Management.
 Manages therapy session lifecycle, phase transitions, and state tracking.
 """
 from __future__ import annotations
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID
 from pydantic import Field
@@ -15,6 +15,32 @@ from ..schemas import SessionPhase, RiskLevel, TechniqueDTO, HomeworkDTO
 from .models import SessionState, PhaseTransitionResult
 
 logger = structlog.get_logger(__name__)
+
+# So long after an erasure is the user refused, also with a new session: longer than an access token lives and a turn
+# runs. It ends, because the direct delete route erases this service only and leaves the account alive.
+ERASURE_LOCK_SECONDS = 7200
+
+
+def erasure_lock_end() -> datetime:
+    """The end of the lock of an erasure that starts now. Whatever the user began before that time is erased."""
+    return datetime.now(timezone.utc) + timedelta(seconds=ERASURE_LOCK_SECONDS)
+
+
+class SessionRemoved(RuntimeError):
+    """The session was ended, deleted or erased, so it is not written again. Not a conflict, and not a failure."""
+
+    def __init__(self, session_id: UUID) -> None:
+        self.session_id = session_id
+        super().__init__(f"session has been removed: {session_id}")
+
+
+class SessionErased(SessionRemoved):
+    """A worker has erased the user, so neither this session nor this plan is written. What the user began before
+    ``until`` is refused, and leaves the memory of every worker."""
+
+    def __init__(self, entity_id: UUID, until: datetime | None = None) -> None:
+        super().__init__(entity_id)
+        self.until = until or erasure_lock_end()
 
 
 class SessionRepository(ABC):
@@ -399,6 +425,19 @@ class SessionManager:
             logger.info("session_deleted", session_id=str(session_id), user_id=str(session.user_id))
             return True
         return False
+
+    def purge_user(self, user_id: UUID, before: datetime | None = None) -> int:
+        """Forget the user's sessions, or only those that started ``before``, and count on from what stays. Returns the
+        number of sessions removed."""
+        sessions = self.get_user_sessions(user_id)
+        purged = [s.session_id for s in sessions if before is None or s.started_at < before]
+        for session_id in purged:
+            del self._active_sessions[session_id]
+        if len(purged) < len(sessions):
+            self._user_session_counts[user_id] = len(sessions) - len(purged)
+        else:
+            self._user_session_counts.pop(user_id, None)
+        return len(purged)
 
     def get_session_metrics(self, session_id: UUID) -> dict[str, Any]:
         """

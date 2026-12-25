@@ -1,0 +1,2236 @@
+diff --git a/.dockerignore b/.dockerignore
+index beb8eaf..1881129 100644
+--- a/.dockerignore
++++ b/.dockerignore
+@@ -3,8 +3,8 @@
+ # .dockerignore governs EVERY image build.
+ #
+ # SECURITY (Phase C P2-15): never bake secrets into an image layer. The working-tree .env
+-# holds live third-party API keys and must NOT enter any build context. .env.prod (prod
+-# secrets) is injected at runtime via `env_file:`, never at build time, so it is excluded too.
++# holds live third-party API keys and must NOT enter any build context. The deploy secrets
++# are files under /run/secrets at runtime, never at build time, so .env.* is excluded too.
+ .env
+ .env.*
+ !.env.example
+diff --git a/docs/KNOWN-LIMITATIONS.md b/docs/KNOWN-LIMITATIONS.md
+index 3cfda3e..6f5f54a 100644
+--- a/docs/KNOWN-LIMITATIONS.md
++++ b/docs/KNOWN-LIMITATIONS.md
+@@ -134,13 +134,14 @@ Service-to-service auth uses bearer tokens (`solace_security.service_auth`)
+ over plain HTTP within the docker network. Caddy-terminated TLS
+ covers the public boundary. mTLS via Istio is planned post-MVP.
+ 
+-### 3.4 HS256 JWT (not RS256)
++### 3.4 HS256 JWT in development only
+ 
+-JWT signing uses HMAC-SHA256 with a shared secret. RS256 with
+-asymmetric keys + JWKS rotation is planned post-MVP.
+-> ⚠️ **UPDATED 2026-08-23:** RS256 issuer signing + JWKS is now **implemented and wired**, config-gated behind
+-> the HS256 default (dual-accept). HS256 is still the shipping default; flipping validators to RS256-strict is a
+-> staging rollout step. See `docs/PHASE-C-SECURITY-FINDINGS.md` P1-1.
++Staging and production sign user tokens with RS256 (the private key is in user-service alone) and service tokens with RS256
++and one key per service, and refuse HS256 for both. A service does not start there with other settings or with a missing or
++wrong key (MVP-209). Plain development, which has no keys, still signs both with the shared `AUTH_SECRET_KEY`; with the
++generated files of `docker-compose.secrets.yml` it can check tokens as strict does (`docs/runbooks/secrets.md`).
++
++A service key has no overlap at a rotation: the whole stack starts again with the new keys.
+ 
+ ### 3.5 Row-level security on 3 of ~15 tables
+ 
+diff --git a/docs/api/auth.md b/docs/api/auth.md
+index 40a674c..21fd44e 100644
+--- a/docs/api/auth.md
++++ b/docs/api/auth.md
+@@ -584,4 +584,6 @@ With Google sign-in on, staging and production do not start without the second a
+ 
+ ### `GET /.well-known/jwks.json`
+ 
+-Answer: `200` with the public keys that sign the tokens. `{"keys": []}` means that this environment signs with a shared secret.
++Answer: `200` with the public keys that check the tokens, each under its `kid`: the key that signs now and, during a rotation, the
++one before it. Staging and production always sign with RS256. `{"keys": []}` means a development environment that signs with a shared
++secret.
+diff --git a/scripts/generate_jwt_keys.py b/scripts/generate_jwt_keys.py
+index cf785a0..335d42c 100644
+--- a/scripts/generate_jwt_keys.py
++++ b/scripts/generate_jwt_keys.py
+@@ -1,46 +1,114 @@
+ #!/usr/bin/env python
+-"""Generate an RS256 keypair for JWT signing and emit the env vars (C.3).
++"""Generate the RS256 keys that sign user tokens and service tokens (C.3, MVP-209), as files for local use.
+ 
+ Usage:
+-    python scripts/generate_jwt_keys.py [--kid KID]
++    python scripts/generate_jwt_keys.py --out-dir DIR [--services all|NAME,...] [--rotate]
+ 
+-Prints the three env vars to put in .env.prod:
+-  - AUTH_PRIVATE_KEY_PEM   (ISSUER ONLY — user-service; keep secret)
+-  - AUTH_ACTIVE_KID        (issuer)
+-  - AUTH_PUBLIC_KEYS_JSON  (ALL services — verification keyset)
++Writes one file per value into DIR, named as the variable that it is for (IF-22). A private key is never printed:
++the output is the list of file names.
++  - AUTH_PRIVATE_KEY_PEM                     user-service only, keep secret
++  - AUTH_ACTIVE_KID                          user-service; the id of that key, derived from it
++  - AUTH_PUBLIC_KEYS_JSON                    all services
++  - SERVICE_TOKEN_PRIVATE_KEY_PEM.<service>  that service only, as SERVICE_TOKEN_PRIVATE_KEY_PEM; keep secret
++  - SERVICE_TOKEN_PUBLIC_KEYS_JSON           all services
+ 
+-Also set AUTH_ALGORITHM=RS256 on every service. To ROTATE, run again with a new --kid,
+-then MERGE the new public key into AUTH_PUBLIC_KEYS_JSON everywhere (keep the old kid until
+-old tokens expire) and point the issuer's AUTH_PRIVATE_KEY_PEM/AUTH_ACTIVE_KID at the new key.
++DIR belongs to its owner alone, and so does every file. Existing files are replaced only with --rotate: the previous
++user key then still verifies, the one before it does not, and a service key that is not named stays. After a
++compromise use a new directory instead. Every service has to start again with the new files.
++
++Staging and production do not use this script: docs/runbooks/secrets.md makes their keys inside the SOPS file.
+ """
+ from __future__ import annotations
+ 
+ import argparse
++import hashlib
+ import json
++import os
+ import sys
+ from pathlib import Path
+ 
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+ 
+-from solace_security.keys import generate_rsa_keypair  # noqa: E402
++from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_public_key
++
++from solace_security.keys import generate_rsa_keypair
++from solace_security.service_auth import ServiceIdentity
++
++SERVICES = tuple(service.value for service in ServiceIdentity)
++USER_FILES = ("AUTH_PRIVATE_KEY_PEM", "AUTH_ACTIVE_KID", "AUTH_PUBLIC_KEYS_JSON")
++SERVICE_PRIVATE = "SERVICE_TOKEN_PRIVATE_KEY_PEM"
++SERVICE_PUBLIC = "SERVICE_TOKEN_PUBLIC_KEYS_JSON"
++
++
++def _services(value: str) -> tuple[str, ...]:
++    names = SERVICES if value == "all" else tuple(name.strip() for name in value.split(","))
++    unknown = [name for name in names if name not in SERVICES]
++    if unknown:
++        raise argparse.ArgumentTypeError(f"unknown service {', '.join(map(repr, unknown))}; known: {', '.join(SERVICES)}")
++    return names
++
++
++def _key_id(public_pem: str) -> str:
++    """The id that deploy/env/registry.py gives the same key."""
++    der = load_pem_public_key(public_pem.encode()).public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
++    return hashlib.sha256(der).hexdigest()[:16]
++
++
++def _keyset(path: Path) -> dict[str, str]:
++    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
++
++
++def _write(path: Path, content: str) -> None:
++    """Replace ``path`` in one step by a file that only its owner can read, from its first byte on."""
++    part = path.with_name(path.name + ".part")
++    part.unlink(missing_ok=True)
++    with os.fdopen(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8", newline="\n") as file:
++        file.write(content)
++    os.replace(part, path)
++
++
++def generate(out_dir: Path, services: tuple[str, ...]) -> dict[str, str]:
++    """The files to write: ``{name: content}``."""
++    private_pem, public_pem, _ = generate_rsa_keypair("user")
++    kid = _key_id(public_pem)
++    keyset = {kid: public_pem}
++    previous = out_dir / "AUTH_ACTIVE_KID"
++    if previous.exists():
++        old_kid = previous.read_text(encoding="utf-8").strip()
++        keyset |= {k: pem for k, pem in _keyset(out_dir / "AUTH_PUBLIC_KEYS_JSON").items() if k == old_kid}
++    files = dict(zip(USER_FILES, (private_pem.strip(), kid, json.dumps(keyset)), strict=True))
++    if services:
++        service_keyset = _keyset(out_dir / SERVICE_PUBLIC)
++        for name in services:
++            private_pem, service_keyset[name], _ = generate_rsa_keypair(name)
++            files[f"{SERVICE_PRIVATE}.{name}"] = private_pem.strip()
++        files[SERVICE_PUBLIC] = json.dumps(service_keyset)
++    return files
+ 
+ 
+ def main() -> None:
+-    parser = argparse.ArgumentParser(description="Generate an RS256 JWT signing keypair.")
+-    parser.add_argument("--kid", default="solace-2026-07", help="Key id for the new key")
++    parser = argparse.ArgumentParser(description="Generate the RS256 keys of user tokens and service tokens as files.")
++    parser.add_argument("--out-dir", type=Path, required=True, help="directory for the files; made if it does not exist")
++    parser.add_argument("--services", type=_services, default=(), metavar="all|NAME,...",
++                        help="also write a key for these services")
++    parser.add_argument("--rotate", action="store_true", help="replace existing files")
+     args = parser.parse_args()
+ 
+-    private_pem, public_pem, kid = generate_rsa_keypair(args.kid)
+-    public_keys_json = json.dumps({kid: public_pem})
+-
+-    print("# ---- issuer only (user-service) — KEEP SECRET ----")
+-    print(f"AUTH_ACTIVE_KID={kid}")
+-    # Single-line PEM for env files (escape newlines).
+-    print("AUTH_PRIVATE_KEY_PEM=" + private_pem.replace("\n", "\\n"))
+-    print()
+-    print("# ---- ALL services (verification keyset) ----")
+-    print("AUTH_ALGORITHM=RS256")
+-    print("AUTH_PUBLIC_KEYS_JSON=" + public_keys_json.replace("\n", "\\n"))
++    out_dir: Path = args.out_dir
++    names = [*USER_FILES]
++    if args.services:
++        names += [SERVICE_PUBLIC, *(f"{SERVICE_PRIVATE}.{name}" for name in args.services)]
++    existing = [name for name in names if (out_dir / name).exists()]
++    if existing and not args.rotate:
++        parser.error(f"{', '.join(existing)}: already in the directory; pass --rotate to replace")
++    out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
++    if os.name == "posix" and out_dir.stat().st_mode & 0o077:
++        parser.error("other users can open the directory; make it private first (chmod 700)")
++
++    files = generate(out_dir, args.services)
++    for name, content in files.items():
++        _write(out_dir / name, content)
++    print("\n".join(files))
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/services/notification-service/tests/test_ws13_f1_crisis_guard_wiring.py b/services/notification-service/tests/test_ws13_f1_crisis_guard_wiring.py
+index 99c09e6..650a834 100644
+--- a/services/notification-service/tests/test_ws13_f1_crisis_guard_wiring.py
++++ b/services/notification-service/tests/test_ws13_f1_crisis_guard_wiring.py
+@@ -10,6 +10,8 @@ from __future__ import annotations
+ 
+ import asyncio
+ import dataclasses
++import functools
++import json
+ from contextlib import asynccontextmanager
+ from types import SimpleNamespace
+ 
+@@ -19,6 +21,7 @@ from fastapi import FastAPI
+ import src.main as main
+ from solace_infrastructure.runtime import StartupDependencyError
+ from solace_infrastructure.runtime import bootstrap
++from solace_security.keys import generate_rsa_keypair
+ from solace_security.phi_codec import PHIConfigError, reset_phi_codec
+ from src.domain.channels import ChannelRegistry
+ from src.infrastructure.crisis_alert_repository import InMemoryCrisisAlertRepository, PostgresCrisisAlertRepository
+@@ -34,6 +37,17 @@ SETTINGS_ENV = {
+ }
+ 
+ 
++@functools.cache
++def _token_env() -> dict[str, str]:
++    """The RS256 keys that the real bracket asks for in strict (MVP-209)."""
++    user_public = generate_rsa_keypair("u1")[1]
++    private, public, name = generate_rsa_keypair("notification-service")
++    return {
++        "AUTH_ALGORITHM": "RS256", "AUTH_ACCEPT_LEGACY_HS256": "false", "AUTH_PUBLIC_KEYS_JSON": json.dumps({"u1": user_public}),
++        "SERVICE_TOKEN_PRIVATE_KEY_PEM": private, "SERVICE_TOKEN_PUBLIC_KEYS_JSON": json.dumps({name: public}),
++    }
++
++
+ @pytest.fixture(autouse=True)
+ def _forget_the_salt():
+     """The salt and its strictness belong to the process: a strict start here must not reach the next test."""
+@@ -84,7 +98,7 @@ def _environment(monkeypatch, service_env: str, bare_env: str) -> None:
+     monkeypatch.setenv("ENVIRONMENT", bare_env)
+     monkeypatch.setattr(main.SETTINGS.service, "env", service_env)
+     monkeypatch.setattr(main, "SPEC", dataclasses.replace(main.SPEC, environment=service_env))
+-    for name, value in SETTINGS_ENV.items():
++    for name, value in (SETTINGS_ENV | _token_env()).items():
+         monkeypatch.setenv(name, value)
+     monkeypatch.setenv(SALT, "unit-test-search-salt-0123456789abcdef")
+ 
+diff --git a/services/user-service/src/api_auth.py b/services/user-service/src/api_auth.py
+index 06777e2..f8749bb 100644
+--- a/services/user-service/src/api_auth.py
++++ b/services/user-service/src/api_auth.py
+@@ -1329,18 +1329,16 @@ jwks_router = APIRouter()
+ 
+ 
+ @jwks_router.get("/.well-known/jwks.json", tags=["Auth"], include_in_schema=False)
+-async def jwks() -> dict[str, Any]:
++async def jwks(request: Request) -> dict[str, Any]:
+     """Publish the RS256 public verification keyset (JWKS) for token validation (C.3).
+ 
+     user-service is the token issuer, so it publishes its public keys here for external
+-    consumers (frontend, OAuth). Internal services load the same keyset from
+-    AUTH_PUBLIC_KEYS_JSON. Empty ({"keys": []}) while running in HS256 mode.
++    consumers (frontend, OAuth): those of the running token service, so the key that signs is
++    always among them. Internal services load the same keyset from AUTH_PUBLIC_KEYS_JSON.
++    Empty ({"keys": []}) while running in HS256 mode.
+     """
+-    from solace_security.auth import AuthSettings
+-    from solace_security.keys import KeyManager
+-
+     try:
+-        return KeyManager.from_settings(AuthSettings()).jwks()
++        return request.app.state.service.jwt_service.jwks()
+     except Exception as e:  # never let key config take down the endpoint
+         logger.warning("jwks_unavailable", error_type=type(e).__name__)
+         return {"keys": []}
+diff --git a/services/user-service/src/identity_wiring.py b/services/user-service/src/identity_wiring.py
+index b64b66f..c96966b 100644
+--- a/services/user-service/src/identity_wiring.py
++++ b/services/user-service/src/identity_wiring.py
+@@ -22,9 +22,17 @@ from fastapi import FastAPI
+ import structlog
+ 
+ from solace_infrastructure.runtime import StartupDependencyError, is_strict_environment
++from solace_security.auth import AuthSettings, require_strict_token_settings
++from solace_security.keys import KeyManager, token_key_config_reason
+ from solace_security.middleware import build_token_blacklist
+ 
+-from .infrastructure.jwt_service import InMemoryTokenBlacklist, JWTConfig, JWTService, TokenBlacklist
++from .infrastructure.jwt_service import (
++    IdentityConfigError,
++    InMemoryTokenBlacklist,
++    JWTConfig,
++    JWTService,
++    TokenBlacklist,
++)
+ from .infrastructure.mfa_repository import InMemoryMFARepository, PostgresMFARepository
+ from .infrastructure.oauth_account_repository import InMemoryOAuthAccountRepository, PostgresOAuthAccountRepository
+ from .infrastructure.password_service import PasswordService, PasswordConfig
+@@ -115,6 +123,62 @@ def build_session_security(
+     )
+ 
+ 
++def build_jwt_service(
++    *,
++    secret_key: str,
++    access_token_expire_minutes: int,
++    refresh_token_expire_days: int,
++    blacklist: TokenBlacklist,
++    strict: bool,
++) -> JWTService:
++    """Build the issuer of user tokens from the shared ``AUTH_*`` settings (D-03, MVP-209).
++
++    With ``AUTH_ALGORITHM=RS256`` it signs with ``AUTH_PRIVATE_KEY_PEM``, which only this service holds, so no other
++    container can forge a user token with the shared secret. ``AUTH_PUBLIC_KEYS_JSON`` may hold earlier keys too: their
++    tokens still verify. Outside strict it signs HS256 without those settings, and with a warning when they are wrong.
++
++    Raises:
++        IdentityConfigError: in strict, unless RS256 and all of its keys are there and fit together. It names the
++            variable to fix, never a value.
++    """
++    key_manager: KeyManager | None = None
++    accept_legacy_hs256 = False
++    try:
++        auth_settings = AuthSettings()
++        if strict:  # also when only the service's own environment variable says so
++            require_strict_token_settings(auth_settings)
++        if auth_settings.algorithm == "RS256":
++            keys = KeyManager.from_settings(auth_settings)
++            keys.require_signing_key()
++            key_manager, accept_legacy_hs256 = keys, auth_settings.accept_legacy_hs256
++    except Exception as exc:
++        reason = token_key_config_reason(exc) or "the AUTH_* token settings cannot be read; check AUTH_SECRET_KEY"
++        if strict:
++            raise IdentityConfigError(reason) from None
++        logger.warning(
++            "jwt_issuer_rs256_unavailable",
++            error_type=type(exc).__name__,
++            reason=reason,
++            hint="Falling back to HS256 issuer signing (set AUTH_ALGORITHM=RS256 + keys to enable).",
++        )
++    if key_manager is not None:
++        logger.info(
++            "jwt_issuer_rs256_enabled",
++            active_kid=key_manager.active_kid,
++            accept_legacy_hs256=accept_legacy_hs256,
++        )
++    config = JWTConfig(
++        secret_key=secret_key,
++        algorithm="HS256" if key_manager is None else "RS256",
++        access_token_expire_minutes=access_token_expire_minutes,
++        refresh_token_expire_days=refresh_token_expire_days,
++        active_kid=key_manager.active_kid if key_manager else None,
++        public_keys=key_manager.public_keys() if key_manager else None,
++        accept_legacy_hs256=accept_legacy_hs256,
++    )
++    return JWTService(config, blacklist=blacklist, key_manager=key_manager)
++
++
+ async def start_identity(runtime: Any, app: FastAPI) -> None:
+     """Compose the identity stores and services onto ``app.state.service``.
+ 
+@@ -123,7 +187,8 @@ async def start_identity(runtime: Any, app: FastAPI) -> None:
+     start; dev and test log one ``identity_redis_unavailable`` warning and use in-memory stores.
+ 
+     Raises:
+-        StartupDependencyError: in a strict environment when ``runtime.redis`` or ``runtime.pg_pool`` is None; when
++        StartupDependencyError: in a strict environment when ``runtime.redis`` or ``runtime.pg_pool`` is None, or the
++            RS256 keys of user tokens are missing or wrong; when
+             Google sign-in is on and its redirect settings are wrong, or missing in a strict environment.
+     """
+     state = app.state.service
+@@ -146,55 +211,16 @@ async def start_identity(runtime: Any, app: FastAPI) -> None:
+ 
+     # --- JWT and password services ---
+ 
+-    # JWT Service.
+-    # P1-1 (RS256 issuer migration): user-service is the token ISSUER. When RS256 signing
+-    # material is provisioned via the shared AUTH_* env (AUTH_ALGORITHM=RS256 +
+-    # AUTH_PRIVATE_KEY_PEM + AUTH_ACTIVE_KID + AUTH_PUBLIC_KEYS_JSON), the issuer signs user
+-    # tokens with an RS256 key ONLY it holds — so a compromised peer container can no longer
+-    # forge user/admin tokens with the shared symmetric secret. Verification stays
+-    # dual-accept (legacy HS256 accepted while AUTH_ACCEPT_LEGACY_HS256 is on) so a rollout
+-    # can flip the issuer before flipping validators to strict. Absent RS256 material (the
+-    # dev/test default), signing stays HS256 exactly as before.
+-    key_manager: Any = None
+-    jwt_algorithm = settings.jwt_algorithm
+-    accept_legacy_hs256 = True
+-    rs256_public_keys: dict[str, str] | None = None
+-    rs256_active_kid: str | None = None
+     try:
+-        from solace_security.auth import AuthSettings as _SharedAuthSettings
+-        from solace_security.keys import KeyManager as _KeyManager
+-
+-        _shared_auth = _SharedAuthSettings()
+-        if getattr(_shared_auth, "algorithm", "HS256") == "RS256":
+-            _km = _KeyManager.from_settings(_shared_auth)
+-            if _km.can_sign:
+-                key_manager = _km
+-                jwt_algorithm = "RS256"
+-                accept_legacy_hs256 = bool(getattr(_shared_auth, "accept_legacy_hs256", True))
+-                rs256_public_keys = _km.public_keys()
+-                rs256_active_kid = _km.active_kid
+-                logger.info(
+-                    "jwt_issuer_rs256_enabled",
+-                    active_kid=rs256_active_kid,
+-                    accept_legacy_hs256=accept_legacy_hs256,
+-                )
+-    except Exception as rs_err:
+-        logger.warning(
+-            "jwt_issuer_rs256_unavailable",
+-            error_type=type(rs_err).__name__,
+-            hint="Falling back to HS256 issuer signing (set AUTH_ALGORITHM=RS256 + keys to enable).",
++        jwt_service = build_jwt_service(
++            secret_key=settings.jwt_secret_key,
++            access_token_expire_minutes=settings.access_token_expire_minutes,
++            refresh_token_expire_days=settings.refresh_token_expire_days,
++            blacklist=security.blacklist,
++            strict=_is_strict(runtime.spec.environment),
+         )
+-
+-    jwt_config = JWTConfig(
+-        secret_key=settings.jwt_secret_key,
+-        algorithm=jwt_algorithm,
+-        access_token_expire_minutes=settings.access_token_expire_minutes,
+-        refresh_token_expire_days=settings.refresh_token_expire_days,
+-        active_kid=rs256_active_kid,
+-        public_keys=rs256_public_keys,
+-        accept_legacy_hs256=accept_legacy_hs256,
+-    )
+-    jwt_service = JWTService(jwt_config, blacklist=security.blacklist, key_manager=key_manager)
++    except IdentityConfigError as exc:
++        raise StartupDependencyError("token_signing_keys", str(exc)) from None
+ 
+     # Password Service
+     password_config = PasswordConfig(
+diff --git a/services/user-service/src/infrastructure/jwt_service.py b/services/user-service/src/infrastructure/jwt_service.py
+index c704020..78d4570 100644
+--- a/services/user-service/src/infrastructure/jwt_service.py
++++ b/services/user-service/src/infrastructure/jwt_service.py
+@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
+ 
+ # Re-exported: the store is shared with every other service (IF-04), so its keys must be the same.
+ from solace_security.auth import InMemoryTokenBlacklist, RedisTokenBlacklist, TokenBlacklist  # noqa: F401
++from solace_security.keys import KeyManager, TokenKeyConfigError
+ 
+ logger = structlog.get_logger(__name__)
+ 
+@@ -56,10 +57,9 @@ class JWTConfig(BaseModel):
+     (``private_key_pem`` + ``active_kid`` + ``public_keys``), user access/refresh
+     tokens are signed with the issuer-only RS256 private key (a ``kid`` header is
+     stamped) instead of the symmetric HS256 secret that every backend container
+-    holds. Verification stays DUAL-ACCEPT: legacy HS256 tokens are still accepted
+-    while ``accept_legacy_hs256`` is True (the default), so a rollout can flip the
+-    issuer to RS256 before flipping validators to strict. HS256 remains the default
+-    algorithm when no RS256 material is configured (dev/test, backward compatible).
++    holds, and legacy HS256 tokens are refused unless ``accept_legacy_hs256`` is set.
++    HS256 remains the default algorithm when no RS256 material is configured (dev/test only:
++    ``identity_wiring.build_jwt_service`` refuses it in strict environments).
+     """
+     secret_key: str = Field(..., description="Secret key for signing tokens")
+     algorithm: str = Field(default="HS256", description="JWT signing algorithm (HS256 or RS256)")
+@@ -72,9 +72,8 @@ class JWTConfig(BaseModel):
+     private_key_pem: str | None = Field(default=None, description="RS256 private key PEM (issuer only)")
+     active_kid: str | None = Field(default=None, description="Key id stamped in newly-issued RS256 tokens")
+     public_keys: dict[str, str] | None = Field(default=None, description="{kid: public_pem} verification keyset")
+-    # Backward-compat DUAL-ACCEPT: keep accepting legacy HS256 user tokens during the
+-    # RS256 rollout. Strict rejection (False) is an opt-in OPS/CONFIG flip, not a code default.
+-    accept_legacy_hs256: bool = Field(default=True, description="Accept legacy HS256 user tokens during the RS256 transition")
++    # Off (D-03, MVP-209): every backend container holds the HS256 secret. No effect while algorithm is HS256.
++    accept_legacy_hs256: bool = Field(default=False, description="Accept legacy HS256 user tokens during the RS256 transition")
+ 
+ 
+ @dataclass
+@@ -122,6 +121,10 @@ class TokenPair:
+     refresh_jti: str | None = None
+ 
+ 
++class IdentityConfigError(ValueError):
++    """The signing keys of the token issuer are missing or wrong. The text names variables, never a value."""
++
++
+ class JWTError(Exception):
+     """Base exception for JWT errors."""
+     pass
+@@ -229,32 +232,38 @@ class JWTService:
+                 ``active_kid``, ``sign(claims)`` and ``public_pem_for(kid)``). When
+                 omitted and ``config.algorithm == "RS256"``, one is built from the
+                 config's RS256 material.
++
++        Raises:
++            IdentityConfigError: RS256 without a key that can sign.
+         """
+         self.config = config
+         self._blacklist = blacklist
+         self.logger = structlog.get_logger(__name__)
+         self._keys = key_manager
+         if self._keys is None and config.algorithm == "RS256":
+-            # Build the issuer/verifier keyset from config material. Fail-soft so a
+-            # misconfigured RS256 setup surfaces at sign/verify time, not import time.
++            keys = KeyManager(
++                active_kid=config.active_kid,
++                private_pem=config.private_key_pem,
++                public_keys=config.public_keys or {},
++            )
+             try:
+-                from solace_security.keys import KeyManager
++                keys.require_signing_key()
++            except TokenKeyConfigError as exc:
++                raise IdentityConfigError(str(exc)) from None
++            self._keys = keys
++        if config.algorithm == "RS256" and not self._keys.can_sign:
++            raise IdentityConfigError("AUTH_PRIVATE_KEY_PEM and AUTH_ACTIVE_KID are needed to sign user tokens")
+ 
+-                self._keys = KeyManager(
+-                    active_kid=config.active_kid,
+-                    private_pem=config.private_key_pem,
+-                    public_keys=config.public_keys or {},
+-                )
+-            except Exception as e:  # pragma: no cover - defensive
+-                self.logger.warning("rs256_key_manager_init_failed", error_type=type(e).__name__)
+-                self._keys = None
++    def jwks(self) -> dict[str, Any]:
++        """The public keys that verify this service's tokens (RFC 7517); none while it signs with HS256."""
++        return self._keys.jwks() if self._keys is not None else {"keys": []}
+ 
+     def _decode_claims(self, token: str) -> dict[str, Any]:
+         """Algorithm-aware signature verification returning the raw claims.
+ 
+         RS256 tokens are verified against the public keyset by ``kid``; HS256 tokens
+         are verified with the shared secret. In RS256 mode, HS256 tokens are rejected
+-        unless ``accept_legacy_hs256`` is set (DUAL-ACCEPT during rollout). The
++        unless ``accept_legacy_hs256`` is set. The
+         single-algorithm allowlist per branch blocks RS256/HS256 confusion attacks.
+         """
+         header = jwt.get_unverified_header(token)
+diff --git a/services/user-service/tests/runtime_fakes.py b/services/user-service/tests/runtime_fakes.py
+index c06d74a..332da58 100644
+--- a/services/user-service/tests/runtime_fakes.py
++++ b/services/user-service/tests/runtime_fakes.py
+@@ -1,10 +1,36 @@
+ """Test double for the IF-01 ServiceRuntime (helper module, not collected)."""
+ from __future__ import annotations
+ 
++import functools
++import json
+ from types import SimpleNamespace
+ from typing import Any
+ 
+ 
++@functools.cache
++def _token_keys() -> dict[str, str]:
++    from solace_security.keys import generate_rsa_keypair
++
++    private, public, kid = generate_rsa_keypair("test-k1")
++    own_private, own_public, own = generate_rsa_keypair("user-service")
++    return {
++        "AUTH_SECRET_KEY": "synthetic-signing-key-for-tests-0123456789",
++        "AUTH_ALGORITHM": "RS256",
++        "AUTH_ACCEPT_LEGACY_HS256": "false",
++        "AUTH_PRIVATE_KEY_PEM": private,
++        "AUTH_ACTIVE_KID": kid,
++        "AUTH_PUBLIC_KEYS_JSON": json.dumps({kid: public}),
++        "SERVICE_TOKEN_PRIVATE_KEY_PEM": own_private,
++        "SERVICE_TOKEN_PUBLIC_KEYS_JSON": json.dumps({own: own_public}),
++    }
++
++
++def strict_token_env(monkeypatch: Any) -> None:
++    """The RS256 keys that a strict start of user-service needs (MVP-209)."""
++    for name, value in _token_keys().items():
++        monkeypatch.setenv(name, value)
++
++
+ def fake_runtime(
+     *,
+     redis: Any = None,
+diff --git a/services/user-service/tests/test_mvp_035_verification_email.py b/services/user-service/tests/test_mvp_035_verification_email.py
+index 56be480..2ef919a 100644
+--- a/services/user-service/tests/test_mvp_035_verification_email.py
++++ b/services/user-service/tests/test_mvp_035_verification_email.py
+@@ -18,7 +18,7 @@ from fastapi import FastAPI
+ import fixtures
+ import src.domain.service as service_module
+ import src.main as main
+-from runtime_fakes import fake_runtime
++from runtime_fakes import fake_runtime, strict_token_env
+ from solace_infrastructure.runtime import StartupDependencyError
+ from solace_infrastructure.runtime.bootstrap import start_service_tokens
+ from solace_security import service_auth
+@@ -318,7 +318,7 @@ def strict_boot(monkeypatch):
+     monkeypatch.setattr(service_auth, "_service_token_manager", None)
+     monkeypatch.setattr(main, "SPEC", dataclasses.replace(main.SPEC, environment="production"))
+     monkeypatch.setenv("USER_SERVICE_FRONTEND_URL", "https://app.example.test")
+-    monkeypatch.setenv("AUTH_SECRET_KEY", "synthetic-signing-key-for-tests-0123456789")
++    strict_token_env(monkeypatch)
+     return lambda: _boot(
+         fake_runtime(redis=fakeredis.aioredis.FakeRedis(decode_responses=True), pg_pool=object(),
+                      environment="production"))
+diff --git a/services/user-service/tests/test_mvp_099_password_reset.py b/services/user-service/tests/test_mvp_099_password_reset.py
+index 3a41099..9885c2a 100644
+--- a/services/user-service/tests/test_mvp_099_password_reset.py
++++ b/services/user-service/tests/test_mvp_099_password_reset.py
+@@ -28,7 +28,7 @@ from identity_testkit import (
+     seed_totp,
+     seed_user,
+ )
+-from runtime_fakes import fake_runtime
++from runtime_fakes import fake_runtime, strict_token_env
+ from structlog.testing import capture_logs
+ 
+ import src.domain.service as domain_service
+@@ -675,7 +675,8 @@ async def test_mvp_099_the_tokens_are_in_postgres_wherever_there_is_a_pool():
+     assert isinstance(app.state.service.password_reset_store, PostgresPasswordResetTokenStore)
+ 
+ 
+-async def test_mvp_099_strict_without_a_pool_does_not_start():
++async def test_mvp_099_strict_without_a_pool_does_not_start(monkeypatch):
++    strict_token_env(monkeypatch)
+     app = _wired_app()
+     with pytest.raises(StartupDependencyError, match="reset"):
+         await identity_wiring.start_identity(fake_runtime(redis=object(), environment="staging"), app)
+diff --git a/services/user-service/tests/test_mvp_102_oauth_link_by_subject.py b/services/user-service/tests/test_mvp_102_oauth_link_by_subject.py
+index 6473611..5a240dd 100644
+--- a/services/user-service/tests/test_mvp_102_oauth_link_by_subject.py
++++ b/services/user-service/tests/test_mvp_102_oauth_link_by_subject.py
+@@ -22,7 +22,7 @@ from identity_testkit import (
+     google_sign_in,
+     seed_user,
+ )
+-from runtime_fakes import fake_runtime
++from runtime_fakes import fake_runtime, strict_token_env
+ from structlog.testing import capture_logs
+ 
+ from solace_infrastructure.gdpr.erasure import ErasureIncomplete
+@@ -722,6 +722,8 @@ async def test_mvp_102_a_deleted_account_leaves_no_link_so_its_owner_can_start_a
+ async def _wire(monkeypatch, **runtime: Any) -> ServiceState:
+     for name in ("GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_SECRET"):  # off: old links must still be erased
+         monkeypatch.delenv(name, raising=False)
++    if runtime.get("environment") == "production":
++        strict_token_env(monkeypatch)
+     app = FastAPI()
+     app.state.service = ServiceState()
+     assert app.state.service.oauth_account_repository is None
+diff --git a/services/user-service/tests/test_mvp_104_oauth_code_handoff.py b/services/user-service/tests/test_mvp_104_oauth_code_handoff.py
+index 6aaad46..ba879ab 100644
+--- a/services/user-service/tests/test_mvp_104_oauth_code_handoff.py
++++ b/services/user-service/tests/test_mvp_104_oauth_code_handoff.py
+@@ -22,7 +22,7 @@ from identity_testkit import (
+     enable_google_oauth,
+     seed_user,
+ )
+-from runtime_fakes import fake_runtime
++from runtime_fakes import fake_runtime, strict_token_env
+ from structlog.testing import capture_logs
+ 
+ from solace_infrastructure.runtime import StartupDependencyError
+@@ -706,6 +706,8 @@ async def test_mvp_104_an_in_memory_store_forgets_expired_codes():
+ 
+ async def _wire(monkeypatch, *, environment: str = "test", redis: Any = None, **env: str | None) -> ServiceState:
+     _set_env(monkeypatch, **env)
++    if environment in ("staging", "production"):
++        strict_token_env(monkeypatch)
+     app = FastAPI()
+     app.state.service = ServiceState()
+     assert app.state.service.oauth_code_store is None and app.state.service.oauth_allowed_origins is None
+diff --git a/services/user-service/tests/test_mvp_107_runtime_adoption.py b/services/user-service/tests/test_mvp_107_runtime_adoption.py
+index f116599..cf13902 100644
+--- a/services/user-service/tests/test_mvp_107_runtime_adoption.py
++++ b/services/user-service/tests/test_mvp_107_runtime_adoption.py
+@@ -16,7 +16,7 @@ from solace_security import service_auth
+ import src.main as main
+ from src.config import ServiceConfig, UserServiceSettings
+ from src.events import UserDeletedEvent, to_kafka_event
+-from runtime_fakes import fake_runtime
++from runtime_fakes import fake_runtime, strict_token_env
+ 
+ MAIN_SRC = pathlib.Path(main.__file__).read_text(encoding="utf-8")
+ 
+@@ -105,7 +105,7 @@ async def test_mvp_107_strict_event_bridge_failure_stops_startup(monkeypatch: py
+     # What a strict composition needs before it reaches the bridge (WS-14.6).
+     monkeypatch.setattr(service_auth, "_service_token_manager", None)
+     monkeypatch.setenv("USER_SERVICE_FRONTEND_URL", "https://app.example.test")
+-    monkeypatch.setenv("AUTH_SECRET_KEY", "synthetic-signing-key-for-tests-0123456789")
++    strict_token_env(monkeypatch)
+     monkeypatch.setattr(main, "SPEC", dataclasses.replace(main.SPEC, environment="production"))
+     _lifespan_on_fake_runtime(monkeypatch, fake_runtime(redis=client, pg_pool=object(), environment="production"),
+                               ConnectionError("broker down"))
+@@ -129,7 +129,7 @@ def _strict_composition(monkeypatch: pytest.MonkeyPatch) -> None:
+     """What a strict composition needs before it reaches the bridge (WS-14.6)."""
+     monkeypatch.setattr(service_auth, "_service_token_manager", None)
+     monkeypatch.setenv("USER_SERVICE_FRONTEND_URL", "https://app.example.test")
+-    monkeypatch.setenv("AUTH_SECRET_KEY", "synthetic-signing-key-for-tests-0123456789")
++    strict_token_env(monkeypatch)
+     monkeypatch.setattr(main, "SPEC", dataclasses.replace(main.SPEC, environment="production"))
+ 
+ 
+diff --git a/services/user-service/tests/test_mvp_209_user_token_rs256_strict.py b/services/user-service/tests/test_mvp_209_user_token_rs256_strict.py
+new file mode 100644
+index 0000000..0d9c865
+--- /dev/null
++++ b/services/user-service/tests/test_mvp_209_user_token_rs256_strict.py
+@@ -0,0 +1,220 @@
++"""Supports MVP-209: user-service signs RS256 only in strict envs, fails startup on partial keys, and rotates by kid."""
++from __future__ import annotations
++
++import functools
++import json
++from uuid import uuid4
++
++import fakeredis.aioredis
++import httpx
++import jwt
++import pytest
++from fastapi import FastAPI
++from runtime_fakes import fake_runtime
++from structlog.testing import capture_logs
++
++from solace_infrastructure.runtime import StartupDependencyError
++from solace_security.auth import InMemoryTokenBlacklist
++from solace_security.keys import KeyManager, generate_rsa_keypair
++from src import identity_wiring, main
++from src.api_auth import auth_router
++from src.config import UserServiceSettings
++from src.identity_wiring import IdentityConfigError, build_jwt_service
++from src.infrastructure.jwt_service import JWTConfig, JWTService, TokenInvalidError
++
++SECRET = "test_secret_key_for_pytest_only_not_for_production_use_minimum_32_chars"
++VARIABLES = ("AUTH_ALGORITHM", "AUTH_ACCEPT_LEGACY_HS256", "AUTH_PRIVATE_KEY_PEM", "AUTH_ACTIVE_KID", "AUTH_PUBLIC_KEYS_JSON")
++
++
++@pytest.fixture(autouse=True)
++def nothing_from_outside(monkeypatch, tmp_path):
++    for name in VARIABLES:
++        monkeypatch.delenv(name, raising=False)
++    monkeypatch.chdir(tmp_path)  # AuthSettings reads a .env from the working directory
++
++
++def _build(strict=True):
++    return build_jwt_service(secret_key=SECRET, access_token_expire_minutes=15, refresh_token_expire_days=30,
++                             blacklist=InMemoryTokenBlacklist(), strict=strict)
++
++
++@functools.cache
++def _pair(kid: str) -> tuple[str, str]:
++    return generate_rsa_keypair(kid)[:2]
++
++
++def _rs256_env(monkeypatch, active="k-new", keyset=("k-old", "k-new")):
++    keys = {kid: _pair(kid) for kid in keyset}
++    monkeypatch.setenv("AUTH_SECRET_KEY", SECRET)
++    monkeypatch.setenv("AUTH_ALGORITHM", "RS256")
++    monkeypatch.setenv("AUTH_ACCEPT_LEGACY_HS256", "false")
++    monkeypatch.setenv("AUTH_ACTIVE_KID", active)
++    monkeypatch.setenv("AUTH_PRIVATE_KEY_PEM", keys[active][0])
++    monkeypatch.setenv("AUTH_PUBLIC_KEYS_JSON", json.dumps({kid: pub for kid, (_p, pub) in keys.items()}))
++    return keys
++
++
++# ENVIRONMENT may stay "test" while the service's own variable makes it strict: `strict` alone decides.
++@pytest.mark.parametrize("env", ["staging", "production", "test"])
++def test_mvp_209_strict_issuer_refuses_hs256(monkeypatch, env):
++    monkeypatch.setenv("ENVIRONMENT", env)
++    monkeypatch.setenv("AUTH_SECRET_KEY", SECRET)
++    with pytest.raises(IdentityConfigError, match="RS256"):
++        _build()
++
++
++@pytest.mark.parametrize("env", ["production", "test"])
++@pytest.mark.parametrize("blank", [False, True])
++@pytest.mark.parametrize("missing", ["AUTH_PUBLIC_KEYS_JSON", "AUTH_PRIVATE_KEY_PEM", "AUTH_ACTIVE_KID"])
++def test_mvp_209_partial_key_material_fails_startup(monkeypatch, missing, blank, env):
++    monkeypatch.setenv("ENVIRONMENT", env)
++    _rs256_env(monkeypatch)
++    if blank:
++        monkeypatch.setenv(missing, "\n")
++    else:
++        monkeypatch.delenv(missing)
++    with pytest.raises(IdentityConfigError, match=missing):
++        _build()
++
++
++@pytest.mark.parametrize("variable, value", [
++    ("AUTH_ACCEPT_LEGACY_HS256", "true"),
++    ("AUTH_ACTIVE_KID", "sentinel-kid"),
++    ("AUTH_PRIVATE_KEY_PEM", "sentinel-key"),
++    ("AUTH_PRIVATE_KEY_PEM", "k-old"),
++    ("AUTH_PUBLIC_KEYS_JSON", "{sentinel-keyset"),
++], ids=["legacy", "unknown-kid", "no-pem", "another-key", "no-json"])
++def test_mvp_209_wrong_key_material_fails_startup_and_shows_no_value(monkeypatch, variable, value):
++    monkeypatch.setenv("ENVIRONMENT", "production")
++    keys = _rs256_env(monkeypatch)
++    monkeypatch.setenv(variable, keys["k-old"][0] if value == "k-old" else value)
++    with capture_logs() as logs, pytest.raises(IdentityConfigError, match=variable) as refused:
++        _build()
++    shown = str(refused.value) + repr(logs)
++    assert "sentinel" not in shown and "BEGIN" not in shown and refused.value.__cause__ is None
++    assert refused.value.__suppress_context__ is True
++
++
++def test_mvp_209_an_unusable_secret_key_fails_startup_too(monkeypatch):
++    _rs256_env(monkeypatch)
++    monkeypatch.setenv("AUTH_SECRET_KEY", "sentinel-short")
++    with pytest.raises(IdentityConfigError, match="AUTH_") as refused:
++        _build()
++    assert "sentinel" not in str(refused.value)
++
++
++async def test_mvp_209_strict_tokens_are_rs256_and_hs256_is_rejected(monkeypatch):
++    monkeypatch.setenv("ENVIRONMENT", "production")
++    _rs256_env(monkeypatch)
++    svc = _build()
++    pair = svc.generate_token_pair(uuid4(), "u@example.com", "user")
++    header = jwt.get_unverified_header(pair.access_token)
++    assert (header["alg"], header["kid"]) == ("RS256", "k-new")
++    forged = jwt.encode({"sub": str(uuid4()), "user_id": str(uuid4()), "email": "x@example.com", "role": "admin",
++                         "type": "access", "jti": "j", "iss": "solace-ai", "aud": "solace-ai-api",
++                         "exp": 9999999999}, SECRET, algorithm="HS256")
++    with pytest.raises(TokenInvalidError):
++        await svc.verify_token(forged)
++
++
++async def test_mvp_209_token_signed_with_a_retired_kid_still_verifies(monkeypatch):
++    monkeypatch.setenv("ENVIRONMENT", "production")
++    keys = _rs256_env(monkeypatch)
++    svc = _build()
++    uid = uuid4()
++    old = jwt.encode({"sub": str(uid), "user_id": str(uid), "email": "u@example.com", "role": "user", "type": "access",
++                      "jti": "j-old", "iss": "solace-ai", "aud": "solace-ai-api", "exp": 9999999999},
++                     keys["k-old"][0], algorithm="RS256", headers={"kid": "k-old"})
++    assert (await svc.verify_token(old)).user_id == uid
++
++
++def test_mvp_209_legacy_hs256_acceptance_is_off_by_default():
++    assert JWTConfig(secret_key=SECRET).accept_legacy_hs256 is False
++
++
++@pytest.mark.parametrize("material", [
++    {}, {"private_key_pem": True}, {"private_key_pem": True, "active_kid": "k-new"},
++], ids=["nothing", "no-kid", "no-keyset"])
++def test_mvp_209_an_rs256_service_without_its_keys_cannot_be_built(material):
++    if "private_key_pem" in material:
++        material = material | {"private_key_pem": _pair("k-new")[0]}
++    with pytest.raises(IdentityConfigError):
++        JWTService(JWTConfig(secret_key=SECRET, algorithm="RS256", **material))
++    with pytest.raises(IdentityConfigError):
++        JWTService(JWTConfig(secret_key=SECRET, algorithm="RS256"), key_manager=KeyManager())
++
++
++# ---- outside strict ----
++
++
++def test_mvp_209_dev_without_keys_signs_hs256_without_a_warning(monkeypatch):
++    monkeypatch.setenv("AUTH_SECRET_KEY", SECRET)
++    with capture_logs() as logs:
++        svc = _build(strict=False)
++    assert svc.config.algorithm == "HS256" and svc.jwks() == {"keys": []}
++    assert not [log for log in logs if log["log_level"] == "warning"]
++
++
++@pytest.mark.parametrize("variable", ["AUTH_PRIVATE_KEY_PEM", "AUTH_ACTIVE_KID"])
++def test_mvp_209_dev_with_partial_keys_warns_and_falls_back(monkeypatch, variable):
++    _rs256_env(monkeypatch)
++    monkeypatch.setenv(variable, "")
++    with capture_logs() as logs:
++        svc = _build(strict=False)
++    token = svc.generate_token_pair(uuid4(), "u@example.com", "user").access_token
++    assert jwt.get_unverified_header(token)["alg"] == "HS256"
++    [warning] = [log for log in logs if log["event"] == "jwt_issuer_rs256_unavailable"]
++    assert warning["log_level"] == "warning" and variable in warning["reason"] and "BEGIN" not in repr(logs)
++
++
++@pytest.mark.parametrize("legacy", ["true", "false"])
++def test_mvp_209_dev_with_keys_signs_rs256_and_follows_the_legacy_setting(monkeypatch, legacy):
++    _rs256_env(monkeypatch)
++    monkeypatch.setenv("AUTH_ACCEPT_LEGACY_HS256", legacy)
++    config = _build(strict=False).config
++    assert (config.algorithm, config.accept_legacy_hs256) == ("RS256", legacy == "true")
++
++
++# ---- the running service ----
++
++
++async def _start(environment="production") -> FastAPI:
++    app = FastAPI()
++    app.state.service = main.ServiceState()
++    app.state.service.settings = UserServiceSettings()
++    await identity_wiring.start_identity(
++        fake_runtime(redis=fakeredis.aioredis.FakeRedis(), pg_pool=object(), environment=environment), app)
++    return app
++
++
++async def test_mvp_209_a_strict_start_names_the_missing_variable(monkeypatch):
++    _rs256_env(monkeypatch)
++    monkeypatch.delenv("AUTH_ACTIVE_KID")
++    with pytest.raises(StartupDependencyError, match="AUTH_ACTIVE_KID") as refused:
++        await _start()
++    assert refused.value.component == "token_signing_keys" and refused.value.__suppress_context__ is True
++
++
++async def _jwks(app: FastAPI) -> list[str]:
++    app.include_router(auth_router)
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://auth.example") as client:
++        return [key["kid"] for key in (await client.get("/.well-known/jwks.json")).json()["keys"]]
++
++
++async def test_mvp_209_jwks_publishes_every_key_of_the_running_service(monkeypatch):
++    _rs256_env(monkeypatch)
++    app = await _start()
++    monkeypatch.setenv("AUTH_PUBLIC_KEYS_JSON", "")  # read once, at the start
++    assert await _jwks(app) == ["k-old", "k-new"]
++
++
++async def test_mvp_209_jwks_in_dev_holds_the_key_that_signs(monkeypatch):
++    """RS256 without a keyset makes a key at the start; the route made another one on every call."""
++    monkeypatch.setenv("AUTH_SECRET_KEY", SECRET)
++    monkeypatch.setenv("AUTH_ALGORITHM", "RS256")
++    app = await _start("development")
++    token = app.state.service.jwt_service.generate_token_pair(uuid4(), "u@example.com", "user").access_token
++    app.include_router(auth_router)
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://auth.example") as client:
++        [key] = (await client.get("/.well-known/jwks.json")).json()["keys"]
++    assert jwt.decode(token, jwt.PyJWK(key), algorithms=["RS256"], audience="solace-ai-api")["email"] == "u@example.com"
+diff --git a/services/user-service/tests/test_mvp_213_login_verification_gate.py b/services/user-service/tests/test_mvp_213_login_verification_gate.py
+index 8d12844..182a972 100644
+--- a/services/user-service/tests/test_mvp_213_login_verification_gate.py
++++ b/services/user-service/tests/test_mvp_213_login_verification_gate.py
+@@ -406,7 +406,7 @@ async def test_mvp_213_identity_logs_carry_the_error_type_only(monkeypatch):
+             monkeypatch.undo()
+             monkeypatch.setattr(state.jwt_service, "revoke_token", broken)
+             assert (await c.post("/api/v1/auth/logout", headers=bearer(second["access_token"]))).status_code == 204
+-            monkeypatch.setattr("solace_security.auth.AuthSettings", broken_settings)
++            monkeypatch.setattr(state.jwt_service, "jwks", broken_settings)
+             assert (await c.get("/.well-known/jwks.json")).json() == {"keys": []}
+     events = {entry["event"]: entry for entry in logs}
+     for name in ("refresh_family_revoke_failed", "logout_token_blacklist_failed", "jwks_unavailable"):
+diff --git a/services/user-service/tests/test_mvp_222_google_jwks_cache.py b/services/user-service/tests/test_mvp_222_google_jwks_cache.py
+index ad31616..1be9e5f 100644
+--- a/services/user-service/tests/test_mvp_222_google_jwks_cache.py
++++ b/services/user-service/tests/test_mvp_222_google_jwks_cache.py
+@@ -17,7 +17,7 @@ import structlog
+ from cryptography.hazmat.primitives.asymmetric import rsa
+ from fastapi import FastAPI
+ from identity_testkit import build_identity_app, client_for, ticks_during
+-from runtime_fakes import fake_runtime
++from runtime_fakes import fake_runtime, strict_token_env
+ 
+ from src import identity_wiring
+ from src import oauth as oauth_routes
+@@ -583,6 +583,8 @@ async def test_mvp_222_strict_warns_once_about_an_endpoint_that_is_not_https(mon
+     import fakeredis
+ 
+     _set_env(monkeypatch, **{**ENDPOINT_ENV, "GOOGLE_OAUTH_TOKEN_URL": url})
++    if environment != "test":
++        strict_token_env(monkeypatch)
+     with structlog.testing.capture_logs() as logs:
+         state = await _start(environment=environment, redis=fakeredis.aioredis.FakeRedis(decode_responses=True))
+     warnings = [e for e in logs if e["event"] == "google_oauth_endpoint_not_https"]
+diff --git a/src/solace_infrastructure/runtime/bootstrap.py b/src/solace_infrastructure/runtime/bootstrap.py
+index 9876c9a..588ff32 100644
+--- a/src/solace_infrastructure/runtime/bootstrap.py
++++ b/src/solace_infrastructure/runtime/bootstrap.py
+@@ -84,7 +84,8 @@ from solace_infrastructure.runtime.metrics import (
+ )
+ from solace_infrastructure.runtime.spec import ServiceRuntimeSpec, StartupDependencyError
+ from solace_security.audit_runtime import AuditConfigError, configure_service_audit
+-from solace_security.auth import AuthSettings
++from solace_security.auth import SERVICE_KEYS_REQUIRED, AuthSettings, require_strict_token_settings
++from solace_security.keys import TokenKeyConfigError, token_key_config_reason
+ from solace_security.middleware import build_token_blacklist, configure_token_blacklist
+ from solace_security.phi_codec import PHICodec, PHIConfigError, get_phi_codec
+ from solace_security.production_guards import ProductionGuards
+@@ -615,19 +616,29 @@ def start_service_tokens(
+     new token when the last one is about to expire. Outside strict a failure logs one warning,
+     makes that check fail, and returns None.
+ 
++    A strict service, also one that is strict only through its own environment variable, needs RS256
++    user tokens and a service key of its own (D-03, MVP-209).
++
+     Raises:
+-        StartupDependencyError: in strict, when no token can be minted.
++        StartupDependencyError: in strict, when no token can be minted or the shared secret could still
++            sign one. It names the variable to fix.
+     """
+     try:
+         # Settings built here, not by the manager on first use: it logs a settings error with its
+         # text, which quotes the rejected key.
++        settings = AuthSettings()
++        if spec_is_strict(spec):
++            require_strict_token_settings(settings)
+         manager = initialize_service_auth(
+-            auth_settings=AuthSettings(),
++            auth_settings=settings,
+             service_settings=ServiceAuthSettings(service_name=spec.service_name),
+         )
++        if spec_is_strict(spec) and not manager.signs_with_service_key:
++            raise TokenKeyConfigError(SERVICE_KEYS_REQUIRED)
+         manager.get_or_create_token(spec.service_name)
+     except Exception as exc:
+         error = type(exc).__name__
++        reason = token_key_config_reason(exc)  # names variables, never a value
+     else:
+ 
+         async def _mint() -> tuple[bool, str]:
+@@ -637,14 +648,14 @@ def start_service_tokens(
+         runtime.register_readiness_check(SERVICE_TOKENS_COMPONENT, _mint, critical=True)
+         return manager
+     if spec_is_strict(spec):
+-        _log.error("service_auth_unavailable", error_type=error)
++        _log.error("service_auth_unavailable", error_type=error, reason=reason)
+         raise StartupDependencyError(
+-            SERVICE_TOKENS_COMPONENT, "no service token could be minted; check AUTH_SECRET_KEY"
++            SERVICE_TOKENS_COMPONENT, reason or "no service token could be minted; check AUTH_SECRET_KEY"
+         ) from None
+     _log.warning(
+         "service_auth_unavailable",
+         error_type=error,
+-        hint="Set AUTH_SECRET_KEY; calls to other services fail without it",
++        hint=f"{reason or 'Set AUTH_SECRET_KEY'}; calls to other services fail without it",
+     )
+ 
+     async def _failed() -> tuple[bool, str]:
+diff --git a/src/solace_security/auth.py b/src/solace_security/auth.py
+index 4620fbc..9951c79 100644
+--- a/src/solace_security/auth.py
++++ b/src/solace_security/auth.py
+@@ -18,6 +18,9 @@ from pydantic import AliasChoices, BaseModel, Field, SecretStr, ValidationError
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ import structlog
+ 
++from .keys import KeyManager, ServiceKeyring, TokenKeyConfigError
++from .production_guards import is_strict_environment
++
+ logger = structlog.get_logger(__name__)
+ 
+ # The longest the revocation lookups of one request may take together, whichever client serves
+@@ -70,13 +73,10 @@ class AuthSettings(BaseSettings):
+     private_key_pem: SecretStr | None = Field(default=None, description="RS256 private key PEM (issuer only)")
+     active_kid: str | None = Field(default=None, description="Key id stamped in newly-issued RS256 tokens")
+     public_keys_json: str | None = Field(default=None, description="JSON {kid: public_pem} verification keyset")
+-    # P1-1 rollout posture: dual-accept is the DEFAULT so flipping a validator into RS256
+-    # mode does not instantly reject still-live legacy HS256 user tokens. RS256-STRICT
+-    # rejection (False) is an explicit OPS/CONFIG opt-in (AUTH_ACCEPT_LEGACY_HS256=false),
+-    # performed only after issuance has fully migrated to RS256. The flag is inert while a
+-    # validator is in plain HS256 mode (algorithm != RS256), so this default changes no
+-    # current behavior — it only makes future RS256-mode validators dual-accept by default.
+-    accept_legacy_hs256: bool = Field(default=True, description="Accept legacy HS256 user tokens during the RS256 transition")
++    # Off (D-03, MVP-209): every backend container holds the HS256 secret, so an RS256 validator that
++    # still takes HS256 user tokens lets any of them sign as any user. Strict environments refuse True.
++    # Without effect while a validator is in plain HS256 mode (algorithm != RS256).
++    accept_legacy_hs256: bool = Field(default=False, description="Accept legacy HS256 user tokens during the RS256 transition")
+     access_token_expire_minutes: int = Field(default=30)
+     refresh_token_expire_days: int = Field(default=7)
+     api_key_expire_days: int = Field(default=365)
+@@ -87,7 +87,7 @@ class AuthSettings(BaseSettings):
+     max_failed_attempts: int = Field(default=5)
+     lockout_duration_minutes: int = Field(default=15)
+     model_config = SettingsConfigDict(
+-        env_prefix="AUTH_", env_file=".env", extra="ignore"
++        env_prefix="AUTH_", env_file=".env", extra="ignore", hide_input_in_errors=True
+     )
+ 
+     @classmethod
+@@ -113,13 +113,32 @@ class AuthSettings(BaseSettings):
+         return cls(secret_key=SecretStr("dev-only-insecure-key-32-bytes!!"), algorithm=algorithm)
+ 
+     def model_post_init(self, __context: Any) -> None:
+-        """Validate secret key after initialization."""
++        """Validate the secret key, and in strict environments the RS256 rules, after initialization."""
+         key_value = self.secret_key.get_secret_value()
+         if len(key_value) < 32:
+             raise ValueError(
+                 f"AUTH_SECRET_KEY must be at least 32 bytes, got {len(key_value)}. "
+                 'Generate a secure key with: python -c "import secrets; print(secrets.token_urlsafe(32))"'
+             )
++        if is_strict_environment():
++            require_strict_token_settings(self)
++
++
++def require_strict_token_settings(settings: AuthSettings) -> None:
++    """Refuse settings under which a holder of the shared secret could sign user tokens (D-03, MVP-209).
++
++    ``AuthSettings`` calls it when the bare ``ENVIRONMENT`` is strict. A service that is strict through its
++    own environment variable calls it itself.
++
++    Raises:
++        TokenKeyConfigError: names the variable to set, never a value.
++    """
++    if settings.algorithm != "RS256":
++        raise TokenKeyConfigError("AUTH_ALGORITHM must be RS256 in staging and production")
++    if settings.accept_legacy_hs256:
++        raise TokenKeyConfigError("AUTH_ACCEPT_LEGACY_HS256 must be false in staging and production")
++    if not (settings.public_keys_json or "").strip():
++        raise TokenKeyConfigError("AUTH_PUBLIC_KEYS_JSON must hold the user-token keys in staging and production")
+ 
+ 
+ class TokenPayload(BaseModel):
+@@ -455,6 +474,10 @@ class RedisLoginAttemptTracker(LoginAttemptTracker):
+ # a year.
+ _ACCEPTED_WITHOUT_REVOCATION_CHECK = frozenset({TokenType.ACCESS, TokenType.SERVICE})
+ 
++SERVICE_KEYS_REQUIRED = (
++    "SERVICE_TOKEN_PRIVATE_KEY_PEM and SERVICE_TOKEN_PUBLIC_KEYS_JSON must be set in staging and production"
++)
++
+ 
+ def _consume_outcome(lookup: asyncio.Future[Any]) -> None:
+     # An abandoned lookup must not log "exception was never retrieved" with the exception's text.
+@@ -469,12 +492,21 @@ class JWTManager:
+         self,
+         settings: AuthSettings | None = None,
+         token_blacklist: TokenBlacklist | None = None,
++        service_name: str | None = None,
+     ) -> None:
++        """``service_name`` is the identity of this process: with service keys, the only one it can sign for.
++
++        Raises:
++            TokenKeyConfigError: a signing key is wrong or half configured.
++        """
+         self._settings = settings or AuthSettings()
+         self._secret = self._settings.secret_key.get_secret_value()
+         # RS256 signing/verification keyset (C.3). Empty in HS256 mode.
+-        from .keys import KeyManager
+         self._keys = KeyManager.from_settings(self._settings)
++        # The keys of the service tokens (MVP-209). Empty in plain development.
++        self._service_keys = ServiceKeyring.from_env(service_name)
++        self._service_keys.refuse_shared_keys(self._keys.public_keys())
++        self._hs256_service_tokens = not (self._service_keys.configured or is_strict_environment())
+         if token_blacklist is None:
+             raise ValueError("token_blacklist is required for JWTManager. Pass a TokenBlacklist implementation.")
+         self._blacklist = token_blacklist
+@@ -559,7 +591,12 @@ class JWTManager:
+         extra_metadata: dict[str, str] | None = None,
+     ) -> str:
+         """Mint a service token. ``extra_metadata`` (for example ``obo_sub``) is merged into
+-        ``metadata`` after ``service_name``, which it may not override (IF-04)."""
++        ``metadata`` after ``service_name``, which it may not override (IF-04).
++
++        Raises:
++            ValueError: with service keys, ``service_name`` is not this process's own; in a strict
++                environment, there are no service keys.
++        """
+         metadata: dict[str, Any] = {"service_name": service_name}
+         if extra_metadata:
+             if "service_name" in extra_metadata:
+@@ -600,15 +637,27 @@ class JWTManager:
+             return False
+         return await self._blacklist.is_blacklisted(jti)
+ 
++    @property
++    def has_service_keys(self) -> bool:
++        """Whether service tokens are RS256 here, each signed with the key of its service."""
++        return self._service_keys.configured
++
++    @property
++    def signs_with_service_key(self) -> bool:
++        """Whether this process signs its service tokens with a key of its own."""
++        return self._service_keys.can_sign
++
+     def _decode_claims(
+         self, token: str, expected_type: TokenType | None = None
+     ) -> AuthenticationResult:
+         """Decode and validate a JWT token without asking the revocation store.
+ 
+-        Algorithm-aware (C.3): RS256 tokens verify against the public keyset by ``kid``;
+-        HS256 is accepted only for SERVICE tokens or while the legacy transition flag is on.
+-        The two paths use disjoint key material + a single-algorithm allowlist, which blocks
+-        the RS256/HS256 confusion attack.
++        Algorithm-aware (C.3): RS256 tokens verify against the service keyset and then the user
++        keyset, by ``kid``. The token type must fit the keyset, and a service token must name the
++        service whose key signed it (MVP-209). HS256 is accepted for SERVICE tokens only without
++        service keys and outside strict, and for user tokens in plain HS256 mode or while the
++        legacy transition flag is on. The paths use disjoint key material + a single-algorithm
++        allowlist, which blocks the RS256/HS256 confusion attack.
+         """
+         try:
+             header = jwt.get_unverified_header(token)
+@@ -619,17 +668,32 @@ class JWTManager:
+                 leeway=self._settings.clock_skew_seconds,
+             )
+             if alg == "RS256":
+-                public_pem = self._keys.public_pem_for(header.get("kid"))
++                kid = header.get("kid")
++                service_pem = self._service_keys.public_pem_for(kid)
++                public_pem = service_pem or self._keys.public_pem_for(kid)
+                 if not public_pem:
+-                    logger.debug("jwt_unknown_kid", kid=header.get("kid"))
++                    logger.debug("jwt_unknown_kid", kid=kid)
+                     return AuthenticationResult.fail("INVALID_TOKEN", "Unknown signing key id")
+                 decoded = jwt.decode(token, public_pem, algorithms=["RS256"], **common)
++                is_service_token = decoded.get("type") == TokenType.SERVICE.value
++                if service_pem:
++                    fits = is_service_token and decoded.get("sub") == f"service:{kid}"
++                else:
++                    fits = not is_service_token
++                if not fits:
++                    logger.warning("rs256_token_rejected", kid=kid, reason="claims_do_not_fit_the_key")
++                    return AuthenticationResult.fail("INVALID_TOKEN", "Invalid token")
+             elif alg == "HS256":
+                 decoded = jwt.decode(token, self._secret, algorithms=["HS256"], **common)
+-                # Once RS256 is the active algorithm, HS256 is allowed only for service
+-                # tokens or user tokens during the transition window — so a compromised
+-                # service can no longer forge HS256 user tokens. In plain HS256 mode
+-                # (algorithm != RS256) HS256 user tokens are the norm and are accepted.
++                if decoded.get("type") == TokenType.SERVICE.value and not self._hs256_service_tokens:
++                    logger.warning("hs256_service_token_rejected")
++                    return AuthenticationResult.fail(
++                        "INVALID_TOKEN", "HS256 service tokens are no longer accepted"
++                    )
++                # Once RS256 is the active algorithm, HS256 user tokens are allowed only during
++                # the transition window — so a compromised service can no longer forge HS256
++                # user tokens. In plain HS256 mode (algorithm != RS256) HS256 user tokens are
++                # the norm and are accepted.
+                 if (
+                     self._settings.algorithm == "RS256"
+                     and decoded.get("type") != TokenType.SERVICE.value
+@@ -813,8 +877,12 @@ class JWTManager:
+ 
+     def _encode(self, payload: TokenPayload) -> str:
+         claims = payload.model_dump()
+-        # SERVICE tokens stay HS256 (shared service secret) pending mTLS (C.3-later/C.4).
++        # SERVICE tokens: RS256 with this service's own key (MVP-209); HS256 only in plain development.
+         if payload.type == TokenType.SERVICE:
++            if self._service_keys.configured:
++                return self._service_keys.sign(claims)
++            if not self._hs256_service_tokens:
++                raise TokenKeyConfigError(SERVICE_KEYS_REQUIRED)
+             return jwt.encode(claims, self._secret, algorithm="HS256")
+         # User tokens: RS256 when configured (issuer holds the private key), else HS256.
+         if self._settings.algorithm == "RS256":
+diff --git a/src/solace_security/keys.py b/src/solace_security/keys.py
+index 54a121e..fe30398 100644
+--- a/src/solace_security/keys.py
++++ b/src/solace_security/keys.py
+@@ -3,21 +3,50 @@
+ Splits key management out of auth.py: the KeyManager holds the issuer's RS256 signing key
+ and the verification keyset (kid -> public PEM), supports kid-based rotation, and converts
+ PEM public keys into a JWKS document for the /.well-known/jwks.json endpoint.
++
++The ServiceKeyring holds the keys of the service tokens (MVP-209, IF-04): one key per service,
++its ``kid`` is the service name. The two keysets never share a ``kid`` or a key.
+ """
+ from __future__ import annotations
+ 
+ import json
+-import os
+ from typing import Any
+ 
+ import jwt
+ import structlog
++from cryptography.exceptions import UnsupportedAlgorithm
+ from cryptography.hazmat.primitives import serialization
+ from cryptography.hazmat.primitives.asymmetric import rsa
+ from jwt.algorithms import RSAAlgorithm
++from pydantic import Field, SecretStr, ValidationError
++from pydantic_settings import BaseSettings, SettingsConfigDict
++
++from .production_guards import is_strict_environment
+ 
+ logger = structlog.get_logger(__name__)
+ 
++MIN_RSA_BITS = 2048
++
++_USER_PRIVATE = "AUTH_PRIVATE_KEY_PEM"
++_USER_PUBLIC = "AUTH_PUBLIC_KEYS_JSON"
++_SERVICE_PRIVATE = "SERVICE_TOKEN_PRIVATE_KEY_PEM"
++_SERVICE_PUBLIC = "SERVICE_TOKEN_PUBLIC_KEYS_JSON"
++
++
++class TokenKeyConfigError(ValueError):
++    """Token settings or signing keys that are missing or wrong. The text names variables, never a value."""
++
++
++def token_key_config_reason(exc: BaseException) -> str | None:
++    """The text of the ``TokenKeyConfigError`` that ``exc`` is or that a settings class wrapped in it, else None."""
++    if isinstance(exc, ValidationError):
++        for error in exc.errors(include_url=False, include_input=False):
++            cause = error.get("ctx", {}).get("error")
++            if isinstance(cause, TokenKeyConfigError):
++                return str(cause)
++        return None
++    return str(exc) if isinstance(exc, TokenKeyConfigError) else None
++
+ 
+ def _normalize_pem(pem: str) -> str:
+     """Restore real newlines in a PEM that was single-lined for an env file (``\\n`` escapes).
+@@ -28,6 +57,49 @@ def _normalize_pem(pem: str) -> str:
+     return pem.replace("\\n", "\n") if "\\n" in pem else pem
+ 
+ 
++def _service_names() -> frozenset[str]:
++    from .service_auth import ServiceIdentity  # that module imports auth, which imports this one
++
++    return frozenset(service.value for service in ServiceIdentity)
++
++
++def _load_public_keyset(variable: str, raw: Any) -> dict[str, str]:
++    """The ``{kid: public PEM}`` map in ``raw``: at least one entry, each an RSA public key of its own.
++
++    Raises:
++        TokenKeyConfigError: anything else. It names ``variable``, never a value.
++    """
++    try:
++        parsed = json.loads(raw) if isinstance(raw, str) else dict(raw)
++        keyset = {kid: _normalize_pem(pem) for kid, pem in parsed.items() if kid.strip()}
++        keys = [serialization.load_pem_public_key(pem.encode()) for pem in keyset.values()]
++    except (ValueError, TypeError, AttributeError, UnsupportedAlgorithm):
++        raise TokenKeyConfigError(f"{variable} must be a JSON object of public keys in PEM form") from None
++    if not keyset or len(keyset) != len(parsed):
++        raise TokenKeyConfigError(f"{variable} must hold at least one key, each under its key id")
++    if not all(isinstance(key, rsa.RSAPublicKey) and key.key_size >= MIN_RSA_BITS for key in keys):
++        raise TokenKeyConfigError(f"{variable} may hold only RSA keys of at least {MIN_RSA_BITS} bits")
++    if len({key.public_numbers().n for key in keys}) != len(keys):
++        raise TokenKeyConfigError(f"{variable} holds one key under two key ids")
++    return keyset
++
++
++def _load_private_key(variable: str, pem: str) -> rsa.RSAPrivateKey:
++    """The RSA private key in ``pem``, else a TokenKeyConfigError that names ``variable``."""
++    try:
++        key = serialization.load_pem_private_key(_normalize_pem(pem).encode(), password=None)
++    except (ValueError, TypeError, UnsupportedAlgorithm):
++        raise TokenKeyConfigError(f"{variable} holds no private key in PEM form without a passphrase") from None
++    if not isinstance(key, rsa.RSAPrivateKey) or key.key_size < MIN_RSA_BITS:
++        raise TokenKeyConfigError(f"{variable} must hold an RSA key of at least {MIN_RSA_BITS} bits")
++    return key
++
++
++def _modulus(public_pem: str) -> int:
++    """What makes an RSA key the same key. ``public_pem`` comes from ``_load_public_keyset``."""
++    return serialization.load_pem_public_key(public_pem.encode()).public_numbers().n
++
++
+ def generate_rsa_keypair(kid: str, key_size: int = 2048) -> tuple[str, str, str]:
+     """Generate a fresh RSA keypair. Returns (private_pem, public_pem, kid)."""
+     key = rsa.generate_private_key(public_exponent=65537, key_size=key_size)
+@@ -84,6 +156,7 @@ class KeyManager:
+     ) -> None:
+         self._active_kid = active_kid
+         self._private_pem = private_pem
++        self._private_key: rsa.RSAPrivateKey | None = None
+         self._public_keys: dict[str, str] = dict(public_keys or {})
+ 
+     @property
+@@ -109,10 +182,32 @@ class KeyManager:
+         """RS256-sign claims, stamping the active kid in the header."""
+         if not self.can_sign:
+             raise RuntimeError("KeyManager has no private key / active kid to sign with")
++        if self._private_key is None:  # kept: every load runs OpenSSL's slow check of the key
++            self._private_key = _load_private_key(_USER_PRIVATE, self._private_pem)
+         return jwt.encode(
+-            claims, self._private_pem, algorithm="RS256", headers={"kid": self._active_kid}
++            claims, self._private_key, algorithm="RS256", headers={"kid": self._active_kid}
+         )
+ 
++    def require_signing_key(self) -> None:
++        """Check that this issuer can sign, and that every verifier of its keyset accepts what it signs.
++
++        Raises:
++            TokenKeyConfigError: names the variable that is missing or wrong, never a value.
++        """
++        if not (self._private_pem or "").strip():
++            raise TokenKeyConfigError(f"{_USER_PRIVATE} is not set: this issuer cannot sign user tokens")
++        if not (self._active_kid or "").strip():
++            raise TokenKeyConfigError("AUTH_ACTIVE_KID is not set: this issuer cannot sign user tokens")
++        active_public = self._public_keys.get(self._active_kid)
++        if active_public is None:
++            raise TokenKeyConfigError(f"{_USER_PUBLIC} holds no key under the id in AUTH_ACTIVE_KID")
++        private_key = _load_private_key(_USER_PRIVATE, self._private_pem)
++        if private_key.public_key().public_numbers().n != _modulus(active_public):
++            raise TokenKeyConfigError(
++                f"{_USER_PRIVATE} does not belong to the key that {_USER_PUBLIC} holds under AUTH_ACTIVE_KID"
++            )
++        self._private_key = private_key
++
+     def jwks(self) -> dict[str, Any]:
+         return build_jwks(self._public_keys)
+ 
+@@ -120,9 +215,13 @@ class KeyManager:
+     def from_settings(cls, settings: Any) -> "KeyManager":
+         """Build a KeyManager from AuthSettings. Empty (HS256 mode) unless AUTH_ALGORITHM=RS256.
+ 
+-        In non-production, if RS256 is requested with NO keyset provisioned, an ephemeral
++        Outside strict environments, if RS256 is requested with NO keyset provisioned, an ephemeral
+         keypair is generated so dev/tests work without provisioning. A verifier-only service
+         (public keyset present, no private key) is a valid production config.
++
++        Raises:
++            RuntimeError: in a strict environment without a keyset.
++            TokenKeyConfigError: a malformed keyset, or a key id that is the name of a service.
+         """
+         if getattr(settings, "algorithm", "HS256") != "RS256":
+             return cls()
+@@ -138,19 +237,114 @@ class KeyManager:
+ 
+         public_keys: dict[str, str] = {}
+         raw_public = getattr(settings, "public_keys_json", None)
+-        if raw_public:
+-            parsed = json.loads(raw_public) if isinstance(raw_public, str) else dict(raw_public)
+-            public_keys = {kid: _normalize_pem(pem) for kid, pem in parsed.items()}
++        if raw_public and not (isinstance(raw_public, str) and not raw_public.strip()):
++            public_keys = _load_public_keyset(_USER_PUBLIC, raw_public)
++            if _service_names() & public_keys.keys():
++                raise TokenKeyConfigError(f"{_USER_PUBLIC}: a key id of a user key may not be the name of a service")
+ 
+         if not public_keys:
+-            env = os.environ.get("ENVIRONMENT", "development").lower()
+-            if env == "production":
++            if is_strict_environment():
+                 raise RuntimeError(
+                     "AUTH_ALGORITHM=RS256 requires AUTH_PUBLIC_KEYS_JSON (and, for the issuer, "
+-                    "AUTH_PRIVATE_KEY_PEM + AUTH_ACTIVE_KID) in production."
++                    "AUTH_PRIVATE_KEY_PEM + AUTH_ACTIVE_KID) in staging and production."
+                 )
+             priv, pub, kid = generate_rsa_keypair("dev-ephemeral")
+             logger.warning("rs256_dev_ephemeral_keys_generated", kid=kid)
+             private_pem, active_kid, public_keys = priv, kid, {kid: pub}
+ 
+         return cls(active_kid=active_kid, private_pem=private_pem, public_keys=public_keys)
++
++
++class ServiceKeySettings(BaseSettings):
++    """The keys of the service tokens, from ``SERVICE_TOKEN_*`` (IF-22)."""
++
++    private_key_pem: SecretStr | None = Field(default=None, description="RS256 private key PEM of this service")
++    public_keys_json: str | None = Field(default=None, description="JSON {service name: public_pem}, all services")
++    model_config = SettingsConfigDict(
++        env_prefix="SERVICE_TOKEN_", env_file=".env", extra="ignore", hide_input_in_errors=True
++    )
++
++
++class ServiceKeyring:
++    """The RS256 keys of the service tokens: this service's own private key, and the public key of every service.
++
++    A ``kid`` is the name of the service whose key it is, so a service can sign only its own identity. Empty
++    (``configured`` False) when neither variable is set: plain development, where service tokens stay HS256.
++    """
++
++    def __init__(
++        self,
++        *,
++        service_name: str | None = None,
++        private_key: rsa.RSAPrivateKey | None = None,
++        public_keys: dict[str, str] | None = None,
++    ) -> None:
++        self._service_name = service_name
++        # The loaded key and not its PEM: every load runs OpenSSL's slow check of the key.
++        self._private_key = private_key
++        self._public_keys: dict[str, str] = dict(public_keys or {})
++
++    @classmethod
++    def from_env(cls, service_name: str | None) -> ServiceKeyring:
++        """Load the keyring of ``service_name``. Without a name it only verifies.
++
++        A blank variable is one that is not set. A keyring in part is refused in every environment: it must
++        never read as "no keys", which would bring the shared secret back.
++
++        Raises:
++            TokenKeyConfigError: only one of the two variables is set, a value is malformed, a key id is not a
++                known service, or the private key is not the one published for ``service_name``.
++        """
++        settings = ServiceKeySettings()
++        private_pem = (settings.private_key_pem.get_secret_value() if settings.private_key_pem else "").strip()
++        raw_public = (settings.public_keys_json or "").strip()
++        if not private_pem and not raw_public:
++            return cls(service_name=service_name)
++        if not private_pem or not raw_public:
++            missing, present = (
++                (_SERVICE_PUBLIC, _SERVICE_PRIVATE) if private_pem else (_SERVICE_PRIVATE, _SERVICE_PUBLIC)
++            )
++            raise TokenKeyConfigError(f"{missing} is not set, but {present} is: service tokens need both")
++
++        public_keys = _load_public_keyset(_SERVICE_PUBLIC, raw_public)
++        if not public_keys.keys() <= _service_names():
++            raise TokenKeyConfigError(f"{_SERVICE_PUBLIC} names a service that does not exist")
++        private_key = _load_private_key(_SERVICE_PRIVATE, private_pem)
++        if service_name is not None and service_name not in public_keys:
++            raise TokenKeyConfigError(f"{_SERVICE_PUBLIC} holds no key of {service_name}")
++        own = public_keys.values() if service_name is None else (public_keys[service_name],)
++        if private_key.public_key().public_numbers().n not in {_modulus(pem) for pem in own}:
++            raise TokenKeyConfigError(
++                f"{_SERVICE_PRIVATE} does not belong to the key that {_SERVICE_PUBLIC} holds of "
++                f"{service_name or 'any service'}"
++            )
++        return cls(service_name=service_name, private_key=private_key, public_keys=public_keys)
++
++    @property
++    def configured(self) -> bool:
++        """Whether service tokens are RS256 here. An HS256 one is then refused."""
++        return bool(self._public_keys)
++
++    @property
++    def can_sign(self) -> bool:
++        return self._private_key is not None and self._service_name is not None
++
++    def public_pem_for(self, kid: str | None) -> str | None:
++        return self._public_keys.get(kid) if kid else None
++
++    def refuse_shared_keys(self, user_keys: dict[str, str]) -> None:
++        """Raise TokenKeyConfigError when a user key is a service key too: its holder could sign both."""
++        if {_modulus(pem) for pem in user_keys.values()} & {_modulus(pem) for pem in self._public_keys.values()}:
++            raise TokenKeyConfigError(f"{_USER_PUBLIC} and {_SERVICE_PUBLIC} hold the same key")
++
++    def sign(self, claims: dict[str, Any]) -> str:
++        """RS256-sign the claims of a service token of this service, stamping its name as the ``kid``.
++
++        Raises:
++            ValueError: this process has no service name or key, or the claims name another service.
++        """
++        if self._private_key is None or self._service_name is None:
++            raise ValueError("this process has no service name or key of its own, so it can sign no service token")
++        if claims.get("type") != "service" or claims.get("sub") != f"service:{self._service_name}":
++            raise ValueError(f"{self._service_name} may sign only its own service tokens")
++        return jwt.encode(claims, self._private_key, algorithm="RS256", headers={"kid": self._service_name})
+diff --git a/src/solace_security/service_auth.py b/src/solace_security/service_auth.py
+index 94114d8..fbf21d4 100644
+--- a/src/solace_security/service_auth.py
++++ b/src/solace_security/service_auth.py
+@@ -21,6 +21,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
+ from solace_common.request_context import get_correlation_headers
+ 
+ from .auth import AuthSettings, InMemoryTokenBlacklist, JWTManager, TokenType
++from .keys import TokenKeyConfigError, token_key_config_reason
+ 
+ if TYPE_CHECKING:
+     from starlette.requests import Request
+@@ -221,7 +222,8 @@ class ServiceTokenManager:
+     """
+     Manages service tokens for inter-service authentication.
+ 
+-    Handles token creation, validation, caching, and automatic refresh.
++    Handles token creation, validation, caching, and automatic refresh. With service keys
++    (``SERVICE_TOKEN_*``, MVP-209) it signs only as its own ``service_name``.
+     """
+ 
+     def __init__(
+@@ -231,7 +233,7 @@ class ServiceTokenManager:
+     ) -> None:
+         self._auth_settings = auth_settings
+         self._service_settings = service_settings
+-        self._jwt_manager = JWTManager(auth_settings, token_blacklist=InMemoryTokenBlacklist()) if auth_settings else None
++        self._jwt_manager = self._build_jwt_manager() if auth_settings else None
+         self._token_cache: dict[str, ServiceCredentials] = {}
+ 
+     @property
+@@ -239,12 +241,31 @@ class ServiceTokenManager:
+         """This process's own service identity (``ServiceAuthSettings.service_name``)."""
+         return self._service_settings.service_name if self._service_settings else None
+ 
++    @property
++    def signs_with_service_key(self) -> bool:
++        """Whether this process signs its tokens with a key of its own (RS256), not with the shared secret."""
++        return self._get_jwt_manager().signs_with_service_key
++
++    def _build_jwt_manager(self) -> JWTManager:
++        return JWTManager(
++            self._auth_settings, token_blacklist=InMemoryTokenBlacklist(), service_name=self.service_name
++        )
++
++    def _require_own_identity(self, service_name: str) -> None:
++        """Raise ValueError when service keys are configured and ``service_name`` is not this process's own."""
++        if self._get_jwt_manager().has_service_keys and service_name != self.service_name:
++            logger.error("service_token_refused", service_name=self.service_name, reason="not_its_own_identity")
++            raise ValueError(f"{self.service_name or 'A process without a service name'} may sign only its own service tokens")
++
+     def _get_jwt_manager(self) -> JWTManager:
+         """Get or create JWT manager."""
+         if self._jwt_manager is None:
+             try:
+-                self._jwt_manager = JWTManager(self._auth_settings, token_blacklist=InMemoryTokenBlacklist())
++                self._jwt_manager = self._build_jwt_manager()
+             except Exception as e:
++                reason = token_key_config_reason(e)
++                if reason is not None:
++                    raise TokenKeyConfigError(reason) from None
+                 logger.error("jwt_manager_creation_failed", error=str(e))
+                 raise ValueError(
+                     "JWT manager not configured. Set AUTH_SECRET_KEY environment variable."
+@@ -276,12 +297,14 @@ class ServiceTokenManager:
+             ServiceCredentials with the token and metadata
+ 
+         Raises:
+-            ValueError: unknown service, ``on_behalf_of`` not a UUID, or an obo token
+-                requested by a service that may not act for a user.
++            ValueError: unknown service, ``on_behalf_of`` not a UUID, an obo token
++                requested by a service that may not act for a user, or, with service keys,
++                a service that is not this process's own.
+         """
+         # Validate the obo subject before anything else: nothing is minted for a bad value.
+         obo_sub = _canonical_obo_subject(on_behalf_of) if on_behalf_of is not None else None
+ 
++        self._require_own_identity(service_name)
+         jwt_manager = self._get_jwt_manager()
+ 
+         # Get base permissions for the service
+@@ -385,7 +408,8 @@ class ServiceTokenManager:
+         service_name: str,
+         target_service: str | None = None,
+     ) -> ServiceCredentials:
+-        """Get cached token or create a new one."""
++        """Get cached token or create a new one. Raises as ``create_service_token`` does."""
++        self._require_own_identity(service_name)
+         cached = self.get_cached_token(service_name, target_service)
+         if cached:
+             return cached
+diff --git a/tests/bootstrap/conftest.py b/tests/bootstrap/conftest.py
+index aa0d627..e7f7274 100644
+--- a/tests/bootstrap/conftest.py
++++ b/tests/bootstrap/conftest.py
+@@ -16,18 +16,23 @@ Fixtures:
+   manager, the schema-head check and the Redis client with fakes that append to ``calls``, sets
+   ``REDIS_URL``, a random ``AUTH_SECRET_KEY`` (the runtime mints a service token) and valid
+   ``ENCRYPTION_*`` and ``AUDIT_HMAC_*`` values (it loads the PHI codec, WS-04.8, and configures the
+-  audit trail, WS-04.10), forgets both process-wide objects before and after, and returns the fake
++  audit trail, WS-04.10) and the RS256 token settings of strict (MVP-209; the fake guard gives the
++  starting service its own key, as its container mounts it), forgets both process-wide objects before and after, and returns the fake
+   pool. The runtime modules are imported inside the fixture body, so collection never breaks before
+   they exist.
++- ``token_keys`` (MVP-209): the public keysets of user and service tokens, and the private key of
++  each service in ``private``; made once per session.
+ """
+ from __future__ import annotations
+ 
+ import asyncio
++import json
+ import os
+ import secrets
+ import shutil
+ from collections.abc import Callable
+ from pathlib import Path
++from types import SimpleNamespace
+ from typing import Any
+ 
+ import pytest
+@@ -127,13 +132,25 @@ def strict_secrets(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+     return values
+ 
+ 
++@pytest.fixture(scope="session")
++def token_keys() -> SimpleNamespace:
++    from solace_security.keys import generate_rsa_keypair
++    from solace_security.service_auth import ServiceIdentity
++    pairs = {s.value: generate_rsa_keypair(s.value) for s in ServiceIdentity}
++    return SimpleNamespace(
++        user_public=json.dumps({"u1": generate_rsa_keypair("u1")[1]}),
++        service_public=json.dumps({name: pair[1] for name, pair in pairs.items()}),
++        private={name: pair[0] for name, pair in pairs.items()},
++    )
++
++
+ @pytest.fixture
+ def calls():
+     return []
+ 
+ 
+ @pytest.fixture
+-def fakes(monkeypatch, calls):
++def fakes(monkeypatch, calls, token_keys):
+     from solace_infrastructure.runtime import bootstrap as bs, datastores as ds
+     from solace_security.audit_runtime import reset_audit_runtime
+     from solace_security.phi_codec import reset_phi_codec
+@@ -175,8 +192,14 @@ def fakes(monkeypatch, calls):
+     monkeypatch.setenv("AUDIT_HMAC_RETIRED_KEYS_JSON", "")
+     # The runtime replaces the process's token manager; put the old one back afterwards.
+     monkeypatch.setattr("solace_security.service_auth._service_token_manager", None)
+-    monkeypatch.setattr(bs.ProductionGuards, "assert_startup",
+-                        classmethod(lambda cls, env, **kw: calls.append(("guards", tuple(sorted(kw["required_vars"]))))))
++    monkeypatch.setenv("AUTH_ALGORITHM", "RS256")
++    monkeypatch.setenv("AUTH_ACCEPT_LEGACY_HS256", "false")
++    monkeypatch.setenv("AUTH_PUBLIC_KEYS_JSON", token_keys.user_public)
++    monkeypatch.setenv("SERVICE_TOKEN_PUBLIC_KEYS_JSON", token_keys.service_public)
++    def guard(cls, env, *, service_name, required_vars):
++        calls.append(("guards", tuple(sorted(required_vars))))
++        monkeypatch.setenv("SERVICE_TOKEN_PRIVATE_KEY_PEM", token_keys.private[service_name])
++    monkeypatch.setattr(bs.ProductionGuards, "assert_startup", classmethod(guard))
+     monkeypatch.setattr(bs, "configure_service_logging", lambda spec: calls.append("logging"))
+     reset_phi_codec()
+     reset_audit_runtime()
+diff --git a/tests/bootstrap/test_mvp_209_strict_token_keys.py b/tests/bootstrap/test_mvp_209_strict_token_keys.py
+new file mode 100644
+index 0000000..32d3f5d
+--- /dev/null
++++ b/tests/bootstrap/test_mvp_209_strict_token_keys.py
+@@ -0,0 +1,98 @@
++"""MVP-209: a strict service starts only with RS256 user tokens and a signing key of its own, whichever environment
++variable makes it strict; the refusal names the variable to fix and never a value."""
++import jwt
++import pytest
++from fastapi import FastAPI
++from structlog.testing import capture_logs
++
++from solace_infrastructure.runtime import (
++    ServiceRuntimeSpec,
++    StartupDependencyError,
++    start_service_runtime,
++    stop_service_runtime,
++)
++
++# `fakes` and `token_keys` come from tests/bootstrap/conftest.py
++
++NAME = "safety-service"
++OWN, ALL = "SERVICE_TOKEN_PRIVATE_KEY_PEM", "SERVICE_TOKEN_PUBLIC_KEYS_JSON"
++
++
++@pytest.fixture(params=[("staging", "development"), ("development", "production"), ("production", "production")],
++                ids="own-{0[0]}-bare-{0[1]}".format)
++def strict_spec(request, fakes, monkeypatch):
++    own, bare = request.param
++    monkeypatch.setenv("ENVIRONMENT", bare)
++    return ServiceRuntimeSpec(service_name=NAME, environment=own, uses_postgres=False, uses_redis=True, event_plane="none")
++
++
++@pytest.fixture
++def mounted_key(monkeypatch):
++    """Replace what the start finds as the service's own key, after the fake guard has mounted the right one."""
++    from solace_infrastructure.runtime import bootstrap as bs
++
++    def mount(value):
++        monkeypatch.setattr(bs, "configure_service_logging", lambda spec: monkeypatch.setenv(OWN, value))
++    return mount
++
++
++async def _refusal(spec, *values):
++    with capture_logs() as logs, pytest.raises(StartupDependencyError) as exc:
++        await start_service_runtime(FastAPI(), spec)
++    assert exc.value.component == "service_tokens" and exc.value.__suppress_context__ is True
++    shown = str(exc.value) + repr(logs)
++    assert not [value for value in ("BEGIN", *values) if value in shown]
++    return str(exc.value)
++
++
++async def test_a_strict_service_signs_with_its_own_key(strict_spec):
++    rt = await start_service_runtime(FastAPI(), strict_spec)
++    header = jwt.get_unverified_header(rt.service_tokens.create_service_token(NAME).token)
++    assert (header["alg"], header["kid"]) == ("RS256", NAME)
++    await stop_service_runtime(rt)
++
++
++@pytest.mark.parametrize("variable, value", [
++    ("AUTH_ALGORITHM", "HS256"), ("AUTH_ACCEPT_LEGACY_HS256", "true"), ("AUTH_PUBLIC_KEYS_JSON", "\n"),
++    ("AUTH_PUBLIC_KEYS_JSON", "{sentinel-value"), (ALL, "{sentinel-value"), (ALL, ""),
++])
++async def test_a_strict_service_refuses_unsafe_token_settings(strict_spec, monkeypatch, variable, value):
++    monkeypatch.setenv(variable, value)
++    assert variable in await _refusal(strict_spec, "sentinel-value")
++
++
++async def test_a_strict_service_refuses_to_start_without_a_key_of_its_own(strict_spec, monkeypatch, mounted_key):
++    monkeypatch.setenv(ALL, "")
++    mounted_key("\n")
++    assert OWN in await _refusal(strict_spec)
++
++
++async def test_a_strict_service_refuses_the_key_of_another_one(strict_spec, mounted_key, token_keys):
++    mounted_key(token_keys.private["memory-service"])
++    assert OWN in await _refusal(strict_spec)
++
++
++def _dev():
++    return ServiceRuntimeSpec(service_name=NAME, environment="development", uses_postgres=False, uses_redis=True,
++                              event_plane="none")
++
++
++async def test_plain_dev_starts_without_any_key(fakes, monkeypatch, mounted_key):
++    for name in ("AUTH_ALGORITHM", "AUTH_PUBLIC_KEYS_JSON", ALL):
++        monkeypatch.delenv(name)
++    monkeypatch.setenv("AUTH_ACCEPT_LEGACY_HS256", "true")
++    mounted_key("\n")
++    rt = await start_service_runtime(FastAPI(), _dev())
++    assert (await rt.evaluate_readiness()).checks["service_tokens"].ok is True
++    assert jwt.get_unverified_header(rt.service_tokens.create_service_token(NAME).token)["alg"] == "HS256"
++    await stop_service_runtime(rt)
++
++
++async def test_dev_with_half_a_keyring_is_not_ready_and_says_why(fakes, monkeypatch):
++    monkeypatch.setenv(ALL, "")
++    with capture_logs() as logs:
++        rt = await start_service_runtime(FastAPI(), _dev())
++    assert (await rt.evaluate_readiness()).checks["service_tokens"].ok is False
++    [line] = [log for log in logs if log["event"] == "service_auth_unavailable"]
++    assert ALL in line["hint"] and "BEGIN" not in repr(logs)
++    await stop_service_runtime(rt)
+diff --git a/tests/solace_security/test_mvp_186_shared_revocation.py b/tests/solace_security/test_mvp_186_shared_revocation.py
+index 66f761e..d2ac2a3 100644
+--- a/tests/solace_security/test_mvp_186_shared_revocation.py
++++ b/tests/solace_security/test_mvp_186_shared_revocation.py
+@@ -2,6 +2,7 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import json
+ import time
+ from datetime import datetime, timedelta, timezone
+ from unittest.mock import MagicMock, patch
+@@ -22,6 +23,7 @@ from solace_security.auth import (
+     TokenBlacklist,
+     TokenType,
+ )
++from solace_security.keys import generate_rsa_keypair
+ 
+ SECRET = "test-secret-key-32-bytes-long!!!"
+ SID = "0b6f8a52-1111-4000-8000-000000000001"
+@@ -55,6 +57,9 @@ def _isolated_manager(monkeypatch):
+ @pytest.mark.parametrize("env", ["staging", "production"])
+ def test_strict_environment_without_redis_url_fails_loud(monkeypatch, env):
+     monkeypatch.setenv("ENVIRONMENT", env)
++    monkeypatch.setenv("AUTH_ALGORITHM", "RS256")  # what strict asks of the settings before it (MVP-209)
++    monkeypatch.setenv("AUTH_ACCEPT_LEGACY_HS256", "false")
++    monkeypatch.setenv("AUTH_PUBLIC_KEYS_JSON", json.dumps({"u1": generate_rsa_keypair("u1")[1]}))
+     monkeypatch.delenv("REDIS_URL", raising=False)
+     with pytest.raises(RuntimeError, match="REDIS_URL"):
+         mw._get_jwt_manager()
+diff --git a/tests/solace_security/test_mvp_209_rs256_and_service_keys.py b/tests/solace_security/test_mvp_209_rs256_and_service_keys.py
+new file mode 100644
+index 0000000..422d7f3
+--- /dev/null
++++ b/tests/solace_security/test_mvp_209_rs256_and_service_keys.py
+@@ -0,0 +1,424 @@
++"""MVP-209: user tokens RS256-only in strict envs; service tokens signed with per-service keys (kid = service name)."""
++from __future__ import annotations
++
++import hashlib
++import json
++import os
++import stat
++import subprocess
++import sys
++import time
++from pathlib import Path
++from types import SimpleNamespace
++from uuid import uuid4
++
++import jwt
++import pytest
++from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_public_key
++
++from solace_security.auth import (
++    AuthSettings,
++    InMemoryTokenBlacklist,
++    JWTManager,
++    TokenType,
++    require_strict_token_settings,
++)
++from solace_security.keys import (
++    KeyManager,
++    ServiceKeyring,
++    ServiceKeySettings,
++    TokenKeyConfigError,
++    generate_rsa_keypair,
++    token_key_config_reason,
++)
++from solace_security.service_auth import ServiceAuthSettings, ServiceIdentity, ServiceTokenManager
++
++SECRET = "test-secret-key-32-bytes-long!!!"
++REPO = Path(__file__).resolve().parents[2]
++ORCHESTRATOR, SAFETY = "orchestrator-service", "safety-service"
++PRIVATE, PUBLIC = "SERVICE_TOKEN_PRIVATE_KEY_PEM", "SERVICE_TOKEN_PUBLIC_KEYS_JSON"
++
++
++def _now() -> int:
++    return int(time.time())
++
++
++@pytest.fixture(scope="module")
++def keys():
++    """(private, public) per name; ``user`` and ``other`` belong to no service."""
++    return {name: generate_rsa_keypair(name)[:2] for name in (ORCHESTRATOR, SAFETY, "user", "other")}
++
++
++@pytest.fixture(autouse=True)
++def no_keys_from_outside(monkeypatch, tmp_path):
++    for name in (PRIVATE, PUBLIC, "AUTH_ALGORITHM", "AUTH_ACCEPT_LEGACY_HS256", "AUTH_PUBLIC_KEYS_JSON",
++                 "AUTH_PRIVATE_KEY_PEM", "AUTH_ACTIVE_KID"):
++        monkeypatch.delenv(name, raising=False)
++    monkeypatch.chdir(tmp_path)  # the settings read a .env from the working directory
++
++
++@pytest.fixture
++def act_as(monkeypatch, keys):
++    def use(name: str) -> None:
++        monkeypatch.setenv(PUBLIC, json.dumps({n: keys[n][1] for n in (ORCHESTRATOR, SAFETY)}))
++        monkeypatch.setenv(PRIVATE, keys[name][0])
++    return use
++
++
++def _verifier(settings: AuthSettings | None = None) -> JWTManager:
++    return JWTManager(settings or AuthSettings(secret_key=SECRET), token_blacklist=InMemoryTokenBlacklist())
++
++
++def _manager(name: str) -> ServiceTokenManager:
++    return ServiceTokenManager(AuthSettings(secret_key=SECRET), ServiceAuthSettings(service_name=name))
++
++
++def _rs256(keys, **changes) -> AuthSettings:
++    values = {"secret_key": SECRET, "algorithm": "RS256", "private_key_pem": keys["user"][0], "active_kid": "u1",
++              "public_keys_json": json.dumps({"u1": keys["user"][1]})}
++    return AuthSettings(**(values | changes))
++
++
++def _claims(**changes) -> dict:
++    return {"sub": f"service:{ORCHESTRATOR}", "type": "service", "jti": "j", "iat": _now(), "exp": _now() + 300,
++            "iss": "solace-ai", "aud": "solace-ai-api", "metadata": {"service_name": ORCHESTRATOR}} | changes
++
++
++# ---- user tokens ----
++
++
++def test_accept_legacy_hs256_defaults_to_false():
++    assert AuthSettings(secret_key=SECRET).accept_legacy_hs256 is False
++
++
++@pytest.mark.parametrize("env", ["staging", "production"])
++def test_strict_environment_refuses_hs256_and_the_legacy_flag(monkeypatch, keys, env):
++    monkeypatch.setenv("ENVIRONMENT", env)
++    with pytest.raises(ValueError, match="RS256"):
++        AuthSettings(secret_key=SECRET, algorithm="HS256")
++    with pytest.raises(ValueError, match="AUTH_ACCEPT_LEGACY_HS256"):
++        _rs256(keys, accept_legacy_hs256=True)
++    with pytest.raises(ValueError, match="AUTH_PUBLIC_KEYS_JSON"):
++        _rs256(keys, public_keys_json="\n")
++    assert _rs256(keys).algorithm == "RS256"
++
++
++def test_a_service_that_is_strict_on_its_own_can_check_settings_made_outside_strict(keys):
++    with pytest.raises(TokenKeyConfigError, match="AUTH_ALGORITHM"):
++        require_strict_token_settings(AuthSettings(secret_key=SECRET))
++    require_strict_token_settings(_rs256(keys))
++
++
++@pytest.mark.parametrize("env", ["staging", "production"])
++def test_keyset_is_required_in_staging_not_only_production(monkeypatch, env):
++    monkeypatch.setenv("ENVIRONMENT", env)
++    settings = SimpleNamespace(algorithm="RS256", private_key_pem=None, active_kid=None, public_keys_json=None)
++    with pytest.raises(RuntimeError, match="AUTH_PUBLIC_KEYS_JSON"):
++        KeyManager.from_settings(settings)
++
++
++def test_a_settings_error_never_quotes_a_key(monkeypatch, keys):
++    monkeypatch.setenv("ENVIRONMENT", "production")
++    monkeypatch.setenv("AUTH_SECRET_KEY", SECRET)
++    monkeypatch.setenv("AUTH_PUBLIC_KEYS_JSON", json.dumps({"u1": keys["user"][1]}))
++    monkeypatch.setenv("AUTH_CLOCK_SKEW_SECONDS", "sk-not-a-number")
++    with pytest.raises(ValueError) as caught:
++        AuthSettings()
++    assert "clock_skew_seconds" in str(caught.value) and "sk-not-a-number" not in str(caught.value)
++    monkeypatch.setenv("AUTH_CLOCK_SKEW_SECONDS", "30")
++    with pytest.raises(ValueError) as caught:
++        AuthSettings()
++    assert "AUTH_ALGORITHM" in token_key_config_reason(caught.value) and SECRET not in str(caught.value)
++    assert token_key_config_reason(ValueError(SECRET)) is None
++
++
++@pytest.mark.parametrize("keyset", [
++    "{not json", "[]", '{"u1": 5}', '{"u1": "gibberish"}', '{"": "gibberish"}',
++], ids=["not-json", "a-list", "a-number", "no-pem", "blank-id"])
++def test_a_malformed_user_keyset_is_refused_by_name(keys, keyset):
++    with pytest.raises(TokenKeyConfigError, match="AUTH_PUBLIC_KEYS_JSON") as caught:
++        KeyManager.from_settings(_rs256(keys, public_keys_json=keyset))
++    assert "gibberish" not in str(caught.value) and caught.value.__cause__ is None
++
++
++def test_a_private_key_in_the_user_keyset_is_refused(keys):
++    with pytest.raises(TokenKeyConfigError, match="AUTH_PUBLIC_KEYS_JSON"):
++        KeyManager.from_settings(_rs256(keys, public_keys_json=json.dumps({"u1": keys["user"][0]})))
++
++
++def test_a_user_key_id_may_not_be_a_service_name(keys):
++    with pytest.raises(TokenKeyConfigError, match="AUTH_PUBLIC_KEYS_JSON"):
++        _verifier(_rs256(keys, active_kid=SAFETY, public_keys_json=json.dumps({SAFETY: keys["user"][1]})))
++
++
++def test_a_user_key_may_not_be_a_service_key_too(act_as, keys):
++    act_as(SAFETY)
++    with pytest.raises(TokenKeyConfigError, match="AUTH_PUBLIC_KEYS_JSON"):
++        _verifier(_rs256(keys, public_keys_json=json.dumps({"u1": keys["user"][1], "u0": keys[SAFETY][1]})))
++
++
++# ---- service tokens ----
++
++
++def test_hs256_service_token_rejected_once_service_keys_are_configured(act_as):
++    act_as(SAFETY)
++    legacy = jwt.encode(_claims(), SECRET, algorithm="HS256")
++    assert _verifier().decode_token_sync(legacy, TokenType.SERVICE).success is False
++
++
++async def test_the_async_path_of_every_request_refuses_it_too(act_as):
++    legacy = jwt.encode(_claims(), SECRET, algorithm="HS256")
++    assert (await _verifier().decode_token_async(legacy)).success is True
++    act_as(SAFETY)
++    assert (await _verifier().decode_token_async(legacy)).success is False
++
++
++@pytest.mark.parametrize("env", ["staging", "production"])
++def test_strict_never_makes_or_takes_an_hs256_service_token(monkeypatch, keys, env):
++    monkeypatch.setenv("ENVIRONMENT", env)
++    manager = _verifier(_rs256(keys))
++    with pytest.raises(TokenKeyConfigError, match=PRIVATE):
++        manager.create_service_token(SAFETY)
++    assert manager.decode_token(jwt.encode(_claims(), SECRET, algorithm="HS256")).success is False
++
++
++def test_service_tokens_are_rs256_with_kid_equal_to_service_name(act_as):
++    act_as(ORCHESTRATOR)
++    token = _manager(ORCHESTRATOR).create_service_token(ORCHESTRATOR).token
++    header = jwt.get_unverified_header(token)
++    assert (header["alg"], header["kid"]) == ("RS256", ORCHESTRATOR)
++    assert _verifier().decode_token_sync(token, TokenType.SERVICE).success is True
++    act_as(SAFETY)
++    checked = _manager(SAFETY).validate_service_token(token)
++    assert checked.authenticated and checked.service_name == ORCHESTRATOR
++
++
++def test_an_on_behalf_of_token_is_signed_with_the_service_key(act_as):
++    act_as(ORCHESTRATOR)
++    user = str(uuid4())
++    token = _manager(ORCHESTRATOR).create_service_token(ORCHESTRATOR, on_behalf_of=user).token
++    assert jwt.get_unverified_header(token)["kid"] == ORCHESTRATOR
++    assert _verifier().decode_token(token).payload.metadata["obo_sub"] == user
++
++
++def test_a_service_cannot_sign_another_services_identity(act_as):
++    act_as(SAFETY)
++    manager = _manager(SAFETY)
++    with pytest.raises(ValueError, match=SAFETY):
++        manager.create_service_token(ORCHESTRATOR)
++    with pytest.raises(ValueError, match=SAFETY):
++        manager.get_or_create_token(ORCHESTRATOR)
++    with pytest.raises(ValueError):  # nor below the manager
++        manager._jwt_manager.create_service_token(ORCHESTRATOR)
++    assert manager.get_or_create_token(SAFETY).service_name == SAFETY
++
++
++def test_a_manager_without_a_service_name_verifies_and_signs_nothing(act_as):
++    act_as(SAFETY)
++    token = _manager(SAFETY).create_service_token(SAFETY).token
++    assert _verifier().decode_token(token).success is True
++    with pytest.raises(ValueError):
++        _verifier().create_service_token(SAFETY)
++    with pytest.raises(ValueError):
++        ServiceTokenManager(AuthSettings(secret_key=SECRET)).create_service_token(SAFETY)
++
++
++def test_kid_sub_mismatch_is_rejected(act_as, keys):
++    act_as(SAFETY)
++    forged = jwt.encode(_claims(), keys[SAFETY][0], algorithm="RS256", headers={"kid": SAFETY})
++    assert _verifier().decode_token_sync(forged, TokenType.SERVICE).success is False
++
++
++@pytest.mark.parametrize("kind", ["access", "refresh", "api_key", None])
++def test_a_service_key_signs_no_user_token(act_as, keys, kind):
++    act_as(SAFETY)
++    verifier = _verifier(_rs256(keys))
++    own = {"sub": f"service:{SAFETY}", "metadata": {"service_name": SAFETY}}
++    good = jwt.encode(_claims(**own), keys[SAFETY][0], algorithm="RS256", headers={"kid": SAFETY})
++    assert verifier.decode_token(good).success is True
++    forged = jwt.encode(_claims(**own, type=kind), keys[SAFETY][0], algorithm="RS256", headers={"kid": SAFETY})
++    assert verifier.decode_token(forged).success is False
++
++
++def test_the_user_key_signs_no_service_token(act_as, keys):
++    act_as(SAFETY)
++    verifier = _verifier(_rs256(keys))
++    assert verifier.decode_token(verifier.create_access_token("u1")).success is True
++    forged = jwt.encode(_claims(), keys["user"][0], algorithm="RS256", headers={"kid": "u1"})
++    assert verifier.decode_token(forged).success is False
++
++
++def test_the_user_key_signs_no_service_token_without_service_keys_either(keys):
++    forged = jwt.encode(_claims(), keys["user"][0], algorithm="RS256", headers={"kid": "u1"})
++    assert _verifier(_rs256(keys)).decode_token(forged).success is False
++
++
++def test_plain_dev_without_keys_stays_hs256(monkeypatch):
++    """Plain dev mounts files that hold only a line break: no key."""
++    monkeypatch.setenv(PRIVATE, "\n")
++    monkeypatch.setenv(PUBLIC, "")
++    token = _manager(ORCHESTRATOR).create_service_token(ORCHESTRATOR).token
++    assert jwt.get_unverified_header(token)["alg"] == "HS256"
++    assert _verifier().decode_token(token, TokenType.SERVICE).success is True
++    keyring = ServiceKeyring.from_env(ORCHESTRATOR)
++    assert (keyring.can_sign, keyring.public_pem_for(ORCHESTRATOR)) == (False, None)
++
++
++def test_generated_dev_files_mix_hs256_users_with_rs256_services(act_as):
++    act_as(ORCHESTRATOR)
++    verifier = _verifier()
++    user = verifier.create_access_token("u1")
++    service = _manager(ORCHESTRATOR).create_service_token(ORCHESTRATOR).token
++    assert [jwt.get_unverified_header(t)["alg"] for t in (user, service)] == ["HS256", "RS256"]
++    assert verifier.decode_token(user).success and verifier.decode_token(service).success
++
++
++# ---- partial or wrong service keys, in every environment ----
++
++
++def _keyset(keys, **changes) -> str:
++    return json.dumps({n: keys[n][1] for n in (ORCHESTRATOR, SAFETY)} | changes)
++
++
++@pytest.mark.parametrize("private, public, named", [
++    (lambda k: k[SAFETY][0], lambda k: "\n", PUBLIC),
++    (lambda k: "", _keyset, PRIVATE),
++    (lambda k: k[SAFETY][0], lambda k: json.dumps({ORCHESTRATOR: k[ORCHESTRATOR][1]}), PUBLIC),
++    (lambda k: k[ORCHESTRATOR][0], _keyset, PRIVATE),
++    (lambda k: k["other"][0], _keyset, PRIVATE),
++    (lambda k: "gibberish", _keyset, PRIVATE),
++    (lambda k: k[SAFETY][1], _keyset, PRIVATE),
++    (lambda k: k[SAFETY][0], lambda k: "{not json", PUBLIC),
++    (lambda k: k[SAFETY][0], lambda k: "{}", PUBLIC),
++    (lambda k: k[SAFETY][0], lambda k: _keyset(k, **{"user-1": k["other"][1]}), PUBLIC),
++    (lambda k: k[SAFETY][0], lambda k: _keyset(k, **{ORCHESTRATOR: k[SAFETY][1]}), PUBLIC),
++    (lambda k: k[SAFETY][0], lambda k: _keyset(k, **{SAFETY: k[SAFETY][0]}), PUBLIC),
++], ids=["private-only", "public-only", "own-key-not-published", "another-services-key", "a-key-of-nobody", "no-pem",
++        "a-public-key-as-private", "not-json", "empty-keyset", "an-unknown-service", "one-key-for-two", "a-private-key-published"])
++def test_partial_or_wrong_service_keys_are_refused_not_ignored(monkeypatch, keys, private, public, named):
++    monkeypatch.setenv(PRIVATE, private(keys))
++    monkeypatch.setenv(PUBLIC, public(keys))
++    with pytest.raises(TokenKeyConfigError, match=named) as caught:
++        _manager(SAFETY)
++    assert "BEGIN" not in str(caught.value) and "gibberish" not in str(caught.value) and caught.value.__cause__ is None
++
++
++def test_a_verifier_without_a_name_refuses_a_key_of_nobody(monkeypatch, keys):
++    monkeypatch.setenv(PRIVATE, keys["other"][0])
++    monkeypatch.setenv(PUBLIC, _keyset(keys))
++    with pytest.raises(TokenKeyConfigError, match=PRIVATE):
++        _verifier()
++
++
++def test_a_short_key_is_refused(monkeypatch, keys):
++    private, public, _ = generate_rsa_keypair(SAFETY, key_size=1024)
++    monkeypatch.setenv(PRIVATE, private)
++    monkeypatch.setenv(PUBLIC, _keyset(keys, **{SAFETY: public}))
++    with pytest.raises(TokenKeyConfigError, match="2048"):
++        _manager(SAFETY)
++
++
++def test_keys_on_one_line_are_read(monkeypatch, keys):
++    monkeypatch.setenv(PRIVATE, keys[SAFETY][0].replace("\n", "\\n"))
++    monkeypatch.setenv(PUBLIC, json.dumps({SAFETY: keys[SAFETY][1].replace("\n", "\\n")}))
++    token = _manager(SAFETY).create_service_token(SAFETY).token
++    assert _verifier().decode_token(token).success is True
++
++
++def test_the_lazy_process_manager_names_the_wrong_variable(monkeypatch, keys):
++    monkeypatch.setenv("AUTH_SECRET_KEY", SECRET)
++    monkeypatch.setenv(PRIVATE, keys[SAFETY][0])
++    with pytest.raises(TokenKeyConfigError, match=PUBLIC):
++        ServiceTokenManager(None, ServiceAuthSettings(service_name=SAFETY)).create_service_token(SAFETY)
++
++
++def test_the_keyring_and_its_settings_show_no_key(act_as, keys):
++    act_as(SAFETY)
++    line = keys[SAFETY][0].splitlines()[1]
++    assert line not in repr(ServiceKeySettings()) and line not in repr(vars(ServiceKeyring.from_env(SAFETY)))
++
++
++# ---- scripts/generate_jwt_keys.py ----
++
++
++def _generate(out: Path, *args: str) -> subprocess.CompletedProcess:
++    return subprocess.run([sys.executable, str(REPO / "scripts" / "generate_jwt_keys.py"), "--out-dir", str(out), *args],
++                          capture_output=True, text=True, timeout=180)
++
++
++@pytest.fixture(scope="module")
++def generated(tmp_path_factory):
++    out = tmp_path_factory.mktemp("generated") / "keys"
++    return out, _generate(out, "--services", "all")
++
++
++def _read(out: Path, name: str) -> str:
++    return (out / name).read_text(encoding="utf-8")
++
++
++def test_generate_jwt_keys_writes_files_and_prints_no_key_material(generated):
++    path, out = generated
++    assert out.returncode == 0, out.stderr
++    assert "BEGIN" not in out.stdout + out.stderr
++    keyset = json.loads(_read(path, PUBLIC))
++    assert set(keyset) == {service.value for service in ServiceIdentity}
++    assert _read(path, f"{PRIVATE}.{ORCHESTRATOR}").startswith("-----BEGIN PRIVATE KEY-----")
++    names = {"AUTH_PRIVATE_KEY_PEM", "AUTH_ACTIVE_KID", "AUTH_PUBLIC_KEYS_JSON", PUBLIC} | {f"{PRIVATE}.{s}" for s in keyset}
++    assert {p.name for p in path.iterdir()} == names and names <= set(out.stdout.split())
++    lines = {line for name in names if "PRIVATE" in name for line in _read(path, name).splitlines()}
++    assert not lines & set(out.stdout.splitlines())
++
++
++@pytest.mark.skipif(os.name != "posix", reason="owner-only file modes are a POSIX matter")
++def test_generated_files_are_for_their_owner_only(generated, tmp_path):
++    path, _ = generated
++    assert stat.S_IMODE(path.stat().st_mode) == 0o700
++    assert {stat.S_IMODE(p.stat().st_mode) for p in path.iterdir()} == {0o600}
++    shared = tmp_path / "shared"
++    shared.mkdir()
++    shared.chmod(0o755)
++    refused = _generate(shared)
++    assert refused.returncode != 0 and not list(shared.iterdir())
++
++
++def test_generated_files_work_and_the_user_key_id_is_the_one_of_the_deployment(monkeypatch, generated):
++    path, _ = generated
++    der = load_pem_public_key(json.loads(_read(path, "AUTH_PUBLIC_KEYS_JSON"))[_read(path, "AUTH_ACTIVE_KID")].encode()) \
++        .public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
++    assert _read(path, "AUTH_ACTIVE_KID") == hashlib.sha256(der).hexdigest()[:16]
++    monkeypatch.setenv("ENVIRONMENT", "production")
++    for name in ("AUTH_PRIVATE_KEY_PEM", "AUTH_ACTIVE_KID", "AUTH_PUBLIC_KEYS_JSON", PUBLIC):
++        monkeypatch.setenv(name, _read(path, name))
++    monkeypatch.setenv(PRIVATE, _read(path, f"{PRIVATE}.{ORCHESTRATOR}"))
++    monkeypatch.setenv("AUTH_ALGORITHM", "RS256")
++    monkeypatch.setenv("AUTH_SECRET_KEY", SECRET)
++    settings = AuthSettings()
++    verifier = _verifier(settings)
++    assert verifier.decode_token(verifier.create_access_token("u1")).success is True
++    manager = ServiceTokenManager(settings, ServiceAuthSettings(service_name=ORCHESTRATOR))
++    assert manager.validate_service_token(manager.create_service_token(ORCHESTRATOR).token).authenticated is True
++
++
++def test_generate_jwt_keys_overwrites_only_with_rotate(tmp_path):
++    out = tmp_path / "keys"
++    assert _generate(out, "--services", f"{ORCHESTRATOR},{SAFETY}").returncode == 0
++    before = {p.name: p.read_text() for p in out.iterdir()}
++    refused = _generate(out, "--services", SAFETY)
++    assert refused.returncode != 0 and "--rotate" in refused.stderr
++    assert {p.name: p.read_text() for p in out.iterdir()} == before
++    assert _generate(out, "--services", SAFETY, "--rotate").returncode == 0
++    after = {p.name: p.read_text() for p in out.iterdir()}
++    changed = {name for name in after if after[name] != before[name]}
++    assert changed == {"AUTH_PRIVATE_KEY_PEM", "AUTH_ACTIVE_KID", "AUTH_PUBLIC_KEYS_JSON", PUBLIC, f"{PRIVATE}.{SAFETY}"}
++    old, new = json.loads(before[PUBLIC]), json.loads(after[PUBLIC])
++    assert new[ORCHESTRATOR] == old[ORCHESTRATOR] and new[SAFETY] != old[SAFETY]
++    # The previous user key still verifies, so nobody is signed out; the one before it goes.
++    users = json.loads(after["AUTH_PUBLIC_KEYS_JSON"])
++    assert set(users) == {before["AUTH_ACTIVE_KID"], after["AUTH_ACTIVE_KID"]}
++    assert _generate(out, "--rotate").returncode == 0
++    assert set(json.loads(_read(out, "AUTH_PUBLIC_KEYS_JSON"))) == {after["AUTH_ACTIVE_KID"], _read(out, "AUTH_ACTIVE_KID")}
++
++
++def test_generate_jwt_keys_refuses_an_unknown_service(tmp_path):
++    refused = _generate(tmp_path / "keys", "--services", "safety")
++    assert refused.returncode != 0 and "safety-service" in refused.stderr and not (tmp_path / "keys").exists()

@@ -22,7 +22,11 @@ from structlog.testing import capture_logs
 from services.diagnosis_service.src.domain import risk as risk_module
 from services.diagnosis_service.src.domain import service as service_module
 from services.diagnosis_service.src.domain.differential import DifferentialGenerator, DifferentialSettings
-from services.diagnosis_service.src.domain.models import SessionState
+from services.diagnosis_service.src.domain.models import (
+    DiagnosisSessionForbidden,
+    DiagnosisSessionNotFound,
+    SessionState,
+)
 from services.diagnosis_service.src.domain.risk import DiagnosisRiskScreen, screen_diagnosis_message
 from services.diagnosis_service.src.domain.service import DiagnosisService, DiagnosisServiceSettings
 from services.diagnosis_service.src.domain.symptom_extractor import SymptomExtractor, SymptomExtractorSettings
@@ -382,9 +386,9 @@ class _Store(DiagnosisSessionStore):
         await self._fault(fault)
         return await super().get_session(session_id)
 
-    async def save_session_cas_merge(self, session, max_retries: int = 5):
+    async def save_session_cas_merge(self, session, max_retries: int = 5, **parts):
         await self._fault(self.write)
-        await super().save_session_cas_merge(session, max_retries)
+        await super().save_session_cas_merge(session, max_retries, **parts)
 
 
 FAULTS = [pytest.param(redis.exceptions.ConnectionError(MARKER), id="down"), pytest.param("hangs", id="stalled")]
@@ -417,9 +421,11 @@ async def test_mvp_047_a_store_that_cannot_be_read_does_not_hide_a_crisis(monkey
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fault", FAULTS)
 async def test_mvp_047_a_store_that_cannot_be_read_still_fails_an_ordinary_turn(monkeypatch, fault) -> None:
+    """Of a session that is not in memory; the copy in memory is used if there is one (WS-16.7)."""
     _short_store_wait(monkeypatch)
     store = _Store()
     svc, uid, start = await _started(store=store)
+    svc._active_sessions.clear()
     store.read = fault
     with pytest.raises((redis.exceptions.ConnectionError, asyncio.TimeoutError)):
         await asyncio.wait_for(_assess(svc, uid, start.session_id, CALM), 5)
@@ -447,10 +453,10 @@ async def test_mvp_047_a_failed_write_loses_no_flag_of_either_worker() -> None:
     """The real store advances the session's version before it knows that Redis took the write."""
 
     class _LostWrite(_Store):
-        async def save_session_cas_merge(self, session, max_retries: int = 5):
+        async def save_session_cas_merge(self, session, max_retries: int = 5, **parts):
             if self.write:
                 session.version += 1
-            await super().save_session_cas_merge(session, max_retries)
+            await super().save_session_cas_merge(session, max_retries, **parts)
 
     store = _LostWrite()
     svc, uid, start = await _started(store=store, timeout_ms=6000)
@@ -497,9 +503,9 @@ async def test_mvp_047_a_session_that_was_never_read_is_not_written_over_the_sto
     result = await asyncio.wait_for(_assess(svc, uid, sid, CRITICAL), 5)
     assert result.degraded == ["session_store_unavailable", "session_persist_failed"] and store.read is None
     assert await store.get_session(sid) == before
-    await _assess(svc, uid, sid, CALM)  # the next turn takes the stored turns and brings the flags
+    await _assess(svc, uid, sid, CALM)  # the next turn takes the stored turns and brings its own, with the flags
     stored = await store.get_session(sid)
-    assert len(stored.messages) == 4 and set(result.safety_flags) <= set(stored.safety_flags)
+    assert len(stored.messages) == 6 and set(result.safety_flags) <= set(stored.safety_flags)
 
 
 @pytest.mark.asyncio
@@ -540,8 +546,8 @@ async def test_mvp_047_a_session_that_ended_during_a_read_does_not_come_back(era
         async def delete_user_data(self, user_id):
             return 0
 
-        async def save_record(self, record):
-            return record
+        async def save_completed_session(self, session, record, *, event=None, publish=None, is_erased=None):
+            return None
 
     svc, uid, start = await _started(store=_SlowReply())
     svc._repository = _Repository()
@@ -579,19 +585,19 @@ class _SlowDelete(_Store):
         if self.delete_error is not None:
             raise self.delete_error
 
-    async def delete_session(self, session_id) -> None:
+    async def delete_session(self, session_id, saved=None) -> bool:
         await self._wait()
-        await super().delete_session(session_id)
+        return await super().delete_session(session_id, saved)
 
     def repository(self) -> SimpleNamespace:
         async def delete_user_data(user_id):
             await self._wait()
             return 0
 
-        async def save_record(record):
-            return record
+        async def save_completed_session(session, record, *, event=None, publish=None, is_erased=None):
+            return None
 
-        return SimpleNamespace(delete_user_data=delete_user_data, save_record=save_record)
+        return SimpleNamespace(delete_user_data=delete_user_data, save_completed_session=save_completed_session)
 
 
 async def _removal(erased: bool):
@@ -626,15 +632,19 @@ async def test_mvp_047_a_session_does_not_come_back_while_its_stored_copy_is_del
         removal = remove()
         await asyncio.wait_for(store.deleting.wait(), 5)
         turn = asyncio.create_task(_assess(svc, uid, sid, CRITICAL))
-        await asyncio.wait_for(store.answered.wait(), 5)
+        if erased:  # it is refused without a read (WS-16.13)
+            await asyncio.wait({turn}, timeout=5)
+        else:
+            await asyncio.wait_for(store.answered.wait(), 5)
     if ends == "after":
         store.go.set()
         await asyncio.wait_for(removal, 5)
     store.release.set()
-    result = await asyncio.wait_for(turn, 5)
+    with pytest.raises(DiagnosisSessionNotFound):  # WS-16.7: the session is as good as gone, but the crisis pages
+        await asyncio.wait_for(turn, 5)
     store.go.set()
     await asyncio.wait_for(removal, 5)
-    assert CRISIS_REPLY in result.response_text and _flags(svc)
+    assert _flags(svc)
     assert svc._active_sessions == {} and await store.get_session(sid) is None
 
 
@@ -642,20 +652,19 @@ async def test_mvp_047_a_session_does_not_come_back_while_its_stored_copy_is_del
 @ERASED
 async def test_mvp_047_a_deletion_that_lands_before_the_write_of_a_crisis_turn_does_not_take_its_reply(erased) -> None:
     svc, store, uid, sid, remove = await _removal(erased)
-    save, removal = store.save_session_cas_merge, remove()
+    save = store.save_session_cas_merge
 
-    async def _save_after_the_deletion(session, max_retries: int = 5):
+    async def _save_after_the_deletion(session, max_retries: int = 5, **parts):
+        store.save_session_cas_merge = save  # only the write of the turn waits: an end writes too
         store.go.set()
-        await removal
-        await save(session, max_retries)
+        await remove()
+        await save(session, max_retries, **parts)
 
     store.save_session_cas_merge = _save_after_the_deletion
-    await asyncio.wait_for(store.deleting.wait(), 5)
-    for _ in range(2):  # the caller may repeat the message: it must not find a dead session in memory
-        result = await asyncio.wait_for(_assess(svc, uid, sid, CRITICAL), 5)
-        assert CRISIS_REPLY in result.response_text and result.risk_level is CrisisLevel.CRITICAL
-    store.go.set()
-    await asyncio.wait_for(removal, 5)
+    result = await asyncio.wait_for(_assess(svc, uid, sid, CRITICAL), 5)
+    assert CRISIS_REPLY in result.response_text and result.risk_level is CrisisLevel.CRITICAL
+    with pytest.raises(DiagnosisSessionNotFound):  # the caller may repeat the message: no dead session is in memory
+        await asyncio.wait_for(_assess(svc, uid, sid, CRITICAL), 5)
     assert svc._active_sessions == {} and await store.get_session(sid) is None
 
 
@@ -666,7 +675,10 @@ async def test_mvp_047_a_deletion_that_failed_can_be_repeated(erased) -> None:
     svc, store, uid, sid, remove = await _removal(erased)
     store.delete_error = redis.exceptions.ConnectionError("synthetic")
     store.go.set()
-    with pytest.raises((redis.exceptions.ConnectionError, ErasureIncomplete)):
+    if erased:
+        with pytest.raises(ErasureIncomplete):
+            await asyncio.wait_for(remove(), 5)
+    else:  # WS-16.8: the record is saved, so the end is no error (``ended_session_not_deleted`` is in the log)
         await asyncio.wait_for(remove(), 5)
     assert svc._active_sessions == {}
     if not erased:  # a failed Postgres delete does not keep the erasure from deleting the stored session
@@ -682,12 +694,13 @@ async def test_mvp_047_an_erasure_also_forgets_what_the_user_did_meanwhile() -> 
     svc, store, uid, _, remove = await _removal(erased=True)
     removal = remove()
     await asyncio.wait_for(store.deleting.wait(), 5)
-    start = await svc.start_session(uid, "assessment", {}, None)
-    end = asyncio.create_task(svc.end_session(uid, start.session_id, False))
-    await asyncio.sleep(0.05)
+    # A start is refused by now (WS-16.13), so this is what a call that was under way would leave.
+    late = SessionState(user_id=uid)
+    svc._active_sessions[late.session_id], svc._user_session_counts[uid] = late, 1
+    svc._store_session_history(uid, late)
     assert list(svc._user_history) == [uid] and svc._user_session_counts == {uid: 1}
     store.go.set()
-    await asyncio.wait_for(asyncio.gather(removal, end), 5)
+    await asyncio.wait_for(removal, 5)
     assert (svc._active_sessions, svc._user_history, svc._user_session_counts) == ({}, {}, {})
 
 
@@ -698,7 +711,8 @@ async def test_mvp_047_two_calls_that_end_a_session_at_once_leave_nothing_behind
     first, second = remove(), remove()
     await asyncio.wait_for(asyncio.gather(store.deleting.wait(), store.answered.wait()), 5)
     store.release.set()
-    assert (await asyncio.wait_for(second, 5)).messages_exchanged == 0
+    with pytest.raises(DiagnosisSessionNotFound):
+        await asyncio.wait_for(second, 5)
     store.go.set()
     await asyncio.wait_for(first, 5)
     assert svc._active_sessions == {} and not svc._deleting and await store.get_session(sid) is None
@@ -731,11 +745,12 @@ async def test_mvp_046_a_foreign_crisis_whose_read_stalled_leaves_the_owners_ses
     while store.read:
         await asyncio.sleep(0.01)
     await asyncio.wait_for(_assess(svc, owner, start.session_id, CALM), 5)
-    result = await asyncio.wait_for(foreign, 5)
+    with pytest.raises(DiagnosisSessionForbidden):
+        await asyncio.wait_for(foreign, 5)
     for session in (svc._active_sessions[start.session_id], await store.get_session(start.session_id)):
         assert [m["content"] for m in session.messages if m["role"] == "user"] == [CALM]
         assert session.safety_flags == [] and session.phase is not DiagnosisPhase.CRISIS
-    assert result.safety_flags[0] == "unauthorized_session" and CRISIS_REPLY in result.response_text
+    assert [e.user_id for e in _flags(svc)] == [caller]
 
 
 @pytest.mark.asyncio
@@ -754,10 +769,12 @@ async def test_mvp_046_a_foreign_session_that_appears_during_the_chain_is_not_to
     codes = ["self_harm"] if level is CrisisLevel.HIGH else []
     svc = _service(extractor=_Appearing(*codes, level=level), timeout_ms=6000 if ends else 300,
                    differential=None if ends else _Differential())
-    result = await asyncio.wait_for(_assess(svc, caller, session.session_id, CALM), 5)
+    # The turn begins in a session of the caller: one that is unknown is refused before the chain (WS-16.7).
+    svc._active_sessions[session.session_id] = SessionState(session_id=session.session_id, user_id=caller)
+    with pytest.raises(DiagnosisSessionForbidden):
+        await asyncio.wait_for(_assess(svc, caller, session.session_id, CALM), 5)
     assert session == before
-    assert result.safety_flags == ["unauthorized_session", *codes] and result.differential == DifferentialDTO()
-    assert result.risk_level is level and [e.user_id for e in _flags(svc)] == [caller] * len(codes)
+    assert [(e.user_id, e.level) for e in _flags(svc)] == [(caller, level.value)] * len(codes)
 
 
 @pytest.mark.asyncio
@@ -767,12 +784,10 @@ async def test_mvp_046_a_crisis_sent_to_another_users_session_pages_and_leaves_t
     session.differential = _known_differential()
     before = dataclasses.replace(session, messages=list(session.messages), safety_flags=list(session.safety_flags))
     caller = uuid4()
-    result = await _assess(svc, caller, start.session_id, CRITICAL)
+    with pytest.raises(DiagnosisSessionForbidden):
+        await _assess(svc, caller, start.session_id, CRITICAL)
     categories = sorted(screen_diagnosis_message(CRITICAL).categories)
-    assert [(list(e.categories), e.user_id) for e in _flags(svc)] == [(categories, caller)]
-    assert result.safety_flags == ["unauthorized_session", *categories]
-    assert result.risk_level is CrisisLevel.CRITICAL and CRISIS_REPLY in result.response_text
-    assert result.differential == DifferentialDTO()  # nothing of the owner's session
+    assert [(list(e.categories), e.user_id, e.level) for e in _flags(svc)] == [(categories, caller, "CRITICAL")]
     assert session == before
 
 
@@ -780,10 +795,10 @@ async def test_mvp_046_a_crisis_sent_to_another_users_session_pages_and_leaves_t
 async def test_mvp_046_an_ordinary_message_to_another_users_session_is_refused_as_before() -> None:
     extractor = _Extractor(level=CrisisLevel.NONE)
     svc, _, start = await _started(extractor=extractor)
-    result = await _assess(svc, uuid4(), start.session_id, CALM)
+    with pytest.raises(DiagnosisSessionForbidden):
+        await _assess(svc, uuid4(), start.session_id, CALM)
     assert extractor.calls == 0  # refused before the chain
-    assert (result.safety_flags, result.response_text, _flags(svc)) == (["unauthorized_session"], "", [])
-    assert result.phase is DiagnosisPhase.RAPPORT
+    assert _flags(svc) == []
 
 
 # --- 6. the time budget -------------------------------------------------------------------------------------

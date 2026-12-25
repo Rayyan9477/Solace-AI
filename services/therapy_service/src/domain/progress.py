@@ -222,7 +222,7 @@ class ProgressTracker:
         self._scores[user_id].append(score)
         self._stats["scores_recorded"] += 1
         self._update_progress_metric(user_id, score)
-        logger.debug("score_recorded", user_id=str(user_id), instrument=instrument.value, score=clamped_score, severity=severity)
+        logger.debug("score_recorded", instrument=instrument.value, score=clamped_score, severity=severity)
         return score
 
     def _update_progress_metric(self, user_id: UUID, score: MeasureScore) -> None:
@@ -313,7 +313,7 @@ class ProgressTracker:
                 alerts.append(alert)
                 if self._settings.enable_automated_alerts:
                     self._stats["alerts_generated"] += 1
-                    logger.warning("deterioration_detected", user_id=str(user_id), measure=measure_type.value, change=metric.percent_change)
+                    logger.warning("deterioration_detected", measure=measure_type.value, change=metric.percent_change)
         return alerts
 
     def check_measurement_due(self, user_id: UUID, instrument: InstrumentType) -> bool:
@@ -360,7 +360,7 @@ class ProgressTracker:
             overall_change=overall, recommendations=recommendations, risk_flags=risk_flags,
         )
         self._stats["reports_generated"] += 1
-        logger.info("outcome_report_generated", user_id=str(user_id), overall_change=overall.value)
+        logger.info("outcome_report_generated", overall_change=overall.value)
         return report
 
     def _generate_recommendations(
@@ -462,6 +462,11 @@ class ProgressTracker:
         else:
             trend = "insufficient_data"
         return {"trend": trend, "scores": scores, "avg_change": avg_diff if len(scores) >= 2 else 0}
+
+    def purge_user(self, user_id: UUID) -> int:
+        """Forget the scores and the metrics of an erased user. Returns the number of scores."""
+        self._metrics.pop(user_id, None)
+        return len(self._scores.pop(user_id, []))
 
     def get_statistics(self) -> dict[str, Any]:
         """Get tracker statistics."""

@@ -2,6 +2,11 @@
 Solace-AI Orchestrator Service - Agents Module.
 Specialized agents for multi-agent orchestration via LangGraph.
 """
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from ..infrastructure.clients import set_agent_runtime
 from .safety_agent import (
     SafetyAgent,
     SafetyAgentSettings,
@@ -65,7 +70,21 @@ from .chat_agent import (
     chat_agent_node,
 )
 
+if TYPE_CHECKING:
+    from ..infrastructure.clients import ServiceClientFactory
+    from ..infrastructure.thread_registry import ThreadRegistry
+
+
+def configure_agent_runtime(*, clients: ServiceClientFactory, threads: ThreadRegistry | None = None) -> None:
+    """
+    Give the agents what the service owns: the clients of their providers, which the caller closes, and the registry
+    that keeps a thread's provider sessions. Call it before the graph is built.
+    """
+    set_agent_runtime(clients, threads)
+
+
 __all__ = [
+    "configure_agent_runtime",
     # Safety Agent
     "SafetyAgent",
     "SafetyAgentSettings",

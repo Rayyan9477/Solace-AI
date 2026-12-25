@@ -8,13 +8,19 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 from uuid import UUID, uuid4
-import httpx
 import structlog
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from solace_security.service_auth import service_auth_headers
 
 from ..events import session_uuid
+from ..infrastructure.clients import (
+    agent_client,
+    agent_node_budget,
+    fallback_reason,
+    idempotency_key,
+    invalid_settings,
+    record_fallback,
+)
 from ..langgraph.state_schema import (
     OrchestratorState,
     AgentType,
@@ -24,33 +30,34 @@ from ..langgraph.state_schema import (
 logger = structlog.get_logger(__name__)
 
 _PERSONALITY_SERVICE = "personality-service"
+_REUSE_CONFIDENCE = 0.7
 
 
 class PersonalityTrait(str, Enum):
     """Big Five personality traits (OCEAN model)."""
-    OPENNESS = "OPENNESS"
-    CONSCIENTIOUSNESS = "CONSCIENTIOUSNESS"
-    EXTRAVERSION = "EXTRAVERSION"
-    AGREEABLENESS = "AGREEABLENESS"
-    NEUROTICISM = "NEUROTICISM"
+    OPENNESS = "openness"
+    CONSCIENTIOUSNESS = "conscientiousness"
+    EXTRAVERSION = "extraversion"
+    AGREEABLENESS = "agreeableness"
+    NEUROTICISM = "neuroticism"
 
 
 class CommunicationStyleType(str, Enum):
     """Communication style types based on personality."""
-    ANALYTICAL = "ANALYTICAL"
-    EXPRESSIVE = "EXPRESSIVE"
-    DRIVER = "DRIVER"
-    AMIABLE = "AMIABLE"
-    BALANCED = "BALANCED"
+    ANALYTICAL = "analytical"
+    EXPRESSIVE = "expressive"
+    DRIVER = "driver"
+    AMIABLE = "amiable"
+    BALANCED = "balanced"
 
 
 class AssessmentSource(str, Enum):
     """Sources for personality assessment."""
-    TEXT_ANALYSIS = "TEXT_ANALYSIS"
-    LLM_ZERO_SHOT = "LLM_ZERO_SHOT"
-    LIWC_FEATURES = "LIWC_FEATURES"
-    ENSEMBLE = "ENSEMBLE"
-    CACHED_PROFILE = "CACHED_PROFILE"
+    TEXT_ANALYSIS = "text_analysis"
+    LLM_ZERO_SHOT = "llm_zero_shot"
+    LIWC_FEATURES = "liwc_features"
+    ENSEMBLE = "ensemble"
+    CACHED_PROFILE = "cached_profile"
 
 
 class PersonalityAgentSettings(BaseSettings):
@@ -60,13 +67,9 @@ class PersonalityAgentSettings(BaseSettings):
         default="http://localhost:8007",
         validation_alias=AliasChoices("SERVICE_PERSONALITY_SERVICE_URL", "service_url"),
     )
-    timeout_seconds: float = Field(default=10.0, ge=1.0, le=60.0)
-    max_retries: int = Field(default=2, ge=0, le=5)
-    fallback_on_service_error: bool = Field(default=True)
     enable_style_adaptation: bool = Field(default=True)
     enable_empathy_components: bool = Field(default=True)
     min_text_length_for_detection: int = Field(default=50)
-    cache_profile_ttl_seconds: int = Field(default=3600)
     model_config = SettingsConfigDict(
         env_prefix="ORCHESTRATOR_PERSONALITY_AGENT_",
         env_file=".env",
@@ -85,7 +88,7 @@ class TraitScoreDTO:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> TraitScoreDTO:
-        return cls(trait=PersonalityTrait(data.get("trait", "OPENNESS")), value=float(data.get("value", 0.5)), confidence_lower=float(data.get("confidence_lower", 0.3)), confidence_upper=float(data.get("confidence_upper", 0.7)), evidence_markers=data.get("evidence_markers", []))
+        return cls(trait=PersonalityTrait(data.get("trait", "openness")), value=float(data.get("value", 0.5)), confidence_lower=float(data.get("confidence_lower", 0.3)), confidence_upper=float(data.get("confidence_upper", 0.7)), evidence_markers=data.get("evidence_markers", []))
 
     def to_dict(self) -> dict[str, Any]:
         return {"trait": self.trait.value, "value": self.value, "confidence_lower": self.confidence_lower, "confidence_upper": self.confidence_upper, "evidence_markers": self.evidence_markers}
@@ -123,6 +126,20 @@ class OceanScoresDTO:
         return traits
 
 
+def _style_type(value: Any) -> CommunicationStyleType:
+    """The style type that ``value`` names; balanced for one that this version does not know."""
+    try:
+        return CommunicationStyleType(value)
+    except ValueError:
+        return CommunicationStyleType.BALANCED
+
+
+def _is_confident(style: dict[str, Any]) -> bool:
+    """Whether the provider's own confidence in a kept style is high enough to use it without asking again."""
+    confidence = (style.get("custom_params") or {}).get("confidence")
+    return isinstance(confidence, int | float) and confidence > _REUSE_CONFIDENCE
+
+
 @dataclass
 class StyleParametersDTO:
     """Communication style parameters for response adaptation."""
@@ -137,7 +154,7 @@ class StyleParametersDTO:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> StyleParametersDTO:
-        return cls(warmth=float(data.get("warmth", 0.6)), structure=float(data.get("structure", 0.5)), complexity=float(data.get("complexity", 0.5)), directness=float(data.get("directness", 0.5)), energy=float(data.get("energy", 0.5)), validation_level=float(data.get("validation_level", 0.6)), style_type=CommunicationStyleType(data.get("style_type", "BALANCED")), custom_params=data.get("custom_params", {}))
+        return cls(warmth=float(data.get("warmth", 0.6)), structure=float(data.get("structure", 0.5)), complexity=float(data.get("complexity", 0.5)), directness=float(data.get("directness", 0.5)), energy=float(data.get("energy", 0.5)), validation_level=float(data.get("validation_level", 0.6)), style_type=_style_type(data.get("style_type")), custom_params=data.get("custom_params", {}))
 
     def to_dict(self) -> dict[str, Any]:
         return {"warmth": self.warmth, "structure": self.structure, "complexity": self.complexity, "directness": self.directness, "energy": self.energy, "validation_level": self.validation_level, "style_type": self.style_type.value, "custom_params": self.custom_params}
@@ -152,14 +169,14 @@ class PersonalityDetectionResult:
     """Result from personality detection."""
     user_id: str
     ocean_scores: OceanScoresDTO
-    assessment_source: AssessmentSource
+    assessment_source: str  # An ``AssessmentSource`` value; one added by the provider later is kept as it is.
     confidence: float
     evidence: list[str]
     processing_time_ms: float
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PersonalityDetectionResult:
-        return cls(user_id=data.get("user_id", ""), ocean_scores=OceanScoresDTO.from_dict(data.get("ocean_scores", {})), assessment_source=AssessmentSource(data.get("assessment_source", "TEXT_ANALYSIS")), confidence=float(data.get("confidence", 0.5)), evidence=data.get("evidence", []), processing_time_ms=float(data.get("processing_time_ms", 0.0)))
+        return cls(user_id=data.get("user_id", ""), ocean_scores=OceanScoresDTO.from_dict(data.get("ocean_scores", {})), assessment_source=str(data.get("assessment_source", AssessmentSource.TEXT_ANALYSIS.value)), confidence=float(data.get("confidence", 0.5)), evidence=data.get("evidence", []), processing_time_ms=float(data.get("processing_time_ms", 0.0)))
 
 
 @dataclass
@@ -175,64 +192,41 @@ class StyleResponse:
 
 
 class PersonalityServiceClient:
-    """HTTP client for Personality Service communication.
-
-    One client serves every user, so it holds no token: each call mints its own.
     """
-
-    def __init__(self, settings: PersonalityAgentSettings) -> None:
-        self._settings = settings
-        self._base_url = settings.service_url.rstrip("/")
+    The calls to the Personality Service. The transport, with its limits and a token for each call, is ``agent_client``.
+    """
 
     async def detect_personality(
         self,
         user_id: str,
         text: str,
         session_id: str | None = None,
+        *,
+        idempotency_key: str | None = None,
     ) -> PersonalityDetectionResult:
         """Detect personality traits from text."""
-        url = f"{self._base_url}/api/v1/personality/detect"
-        payload = {
-            "user_id": user_id,
-            "text": text,
-            "session_id": session_id,
-            "include_evidence": True,
-            "sources": ["TEXT_ANALYSIS", "LLM_ZERO_SHOT"],
-        }
-        headers = await service_auth_headers(_PERSONALITY_SERVICE, on_behalf_of=user_id)
-        async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
-            for attempt in range(self._settings.max_retries + 1):
-                try:
-                    response = await client.post(url, json=payload, headers=headers)
-                    response.raise_for_status()
-                    return PersonalityDetectionResult.from_dict(response.json())
-                except httpx.HTTPStatusError as e:
-                    logger.warning(
-                        "personality_service_http_error",
-                        status_code=e.response.status_code,
-                        attempt=attempt + 1,
-                    )
-                    if attempt == self._settings.max_retries:
-                        raise
-                except httpx.RequestError as e:
-                    logger.warning(
-                        "personality_service_request_error",
-                        error=str(e),
-                        attempt=attempt + 1,
-                    )
-                    if attempt == self._settings.max_retries:
-                        raise
-        raise RuntimeError("Personality service request failed after retries")
+        response = await agent_client(_PERSONALITY_SERVICE).post_json(
+            "/api/v1/personality/detect",
+            {
+                "user_id": user_id,
+                "text": text,
+                "session_id": session_id,
+                "include_evidence": False,  # Evidence can quote the user, and nothing here reads it.
+                "sources": [AssessmentSource.ENSEMBLE.value],
+            },
+            user_id=user_id,
+            idempotency_key=idempotency_key,
+        )
+        response.raise_for_status()
+        return PersonalityDetectionResult.from_dict(response.json())
 
-    async def get_style(self, user_id: str) -> StyleResponse:
+    async def get_style(self, user_id: str, *, idempotency_key: str | None = None) -> StyleResponse:
         """Get communication style for user."""
-        url = f"{self._base_url}/api/v1/personality/style"
-        payload = {"user_id": user_id}
-        headers = await service_auth_headers(_PERSONALITY_SERVICE, on_behalf_of=user_id)
-        async with httpx.AsyncClient(timeout=self._settings.timeout_seconds) as client:
-            response = await client.post(url, json=payload, headers=headers)
-            response.raise_for_status()
-            return StyleResponse.from_dict(response.json())
+        response = await agent_client(_PERSONALITY_SERVICE).post_json(
+            "/api/v1/personality/style", {"user_id": user_id}, user_id=user_id, idempotency_key=idempotency_key
+        )
+        response.raise_for_status()
+        return StyleResponse.from_dict(response.json())
 
 
 class PersonalityAgent:
@@ -243,7 +237,7 @@ class PersonalityAgent:
 
     def __init__(self, settings: PersonalityAgentSettings | None = None) -> None:
         self._settings = settings or PersonalityAgentSettings()
-        self._client = PersonalityServiceClient(self._settings)
+        self._client = PersonalityServiceClient()
         self._detection_count = 0
 
     async def process(self, state: OrchestratorState) -> dict[str, Any]:
@@ -269,18 +263,23 @@ class PersonalityAgent:
             has_existing_style=bool(existing_style),
         )
         try:
-            style_params = await self._get_personality_style(
-                user_id=user_id,
-                session_id=session_id,
-                message=message,
-                existing_style=existing_style,
-            )
-            return self._build_state_update(style_params)
+            async with agent_node_budget():
+                style_params, failed = await self._get_personality_style(
+                    user_id=user_id,
+                    session_id=session_id,
+                    message=message,
+                    existing_style=existing_style,
+                    turn=state,
+                )
+            return {**self._build_state_update(style_params), **self._degraded_by(failed)}
         except Exception as e:
-            logger.error("personality_agent_error", error=str(e))
-            if self._settings.fallback_on_service_error:
-                return self._build_fallback_response(existing_style)
-            raise
+            logger.error("personality_agent_error", error_type=type(e).__name__)
+            return self._build_fallback_response(existing_style, e)
+
+    @staticmethod
+    def _degraded_by(error: Exception | None) -> dict[str, Any]:
+        """The code of a turn in which the provider failed, counted once; nothing without an ``error``."""
+        return {"degraded": [record_fallback("personality", fallback_reason(error))]} if error else {}
 
     async def _get_personality_style(
         self,
@@ -288,55 +287,31 @@ class PersonalityAgent:
         session_id: str,
         message: str,
         existing_style: dict[str, Any],
-    ) -> StyleParametersDTO:
-        """Get personality style via service or detection."""
-        if existing_style and existing_style.get("confidence", 0) > 0.7:
-            return StyleParametersDTO.from_dict(existing_style)
+        turn: OrchestratorState,
+    ) -> tuple[StyleParametersDTO, Exception | None]:
+        """
+        The provider's style, after it was given a long enough message to detect from. A confident kept style is used
+        as it is. A detection that fails does not stop the style request, and its error is returned with the style; a
+        style request that fails raises.
+        """
+        if existing_style and _is_confident(existing_style):
+            return StyleParametersDTO.from_dict(existing_style), None
+        failed: Exception | None = None
         if len(message) >= self._settings.min_text_length_for_detection:
-            detection = await self._client.detect_personality(
-                user_id=user_id,
-                text=message,
-                session_id=session_id,
-            )
-            return self._scores_to_style(detection.ocean_scores)
-        try:
-            style_response = await self._client.get_style(user_id)
-            return style_response.style_parameters
-        except Exception as e:
-            logger.warning("personality_style_fetch_failed", user_id=str(user_id), error=str(e))
-            return StyleParametersDTO.default()
-
-    def _scores_to_style(self, scores: OceanScoresDTO) -> StyleParametersDTO:
-        """Convert OCEAN scores to style parameters."""
-        warmth = (scores.agreeableness + (1 - scores.neuroticism)) / 2
-        structure = scores.conscientiousness
-        complexity = scores.openness
-        directness = scores.extraversion * 0.7 + (1 - scores.agreeableness) * 0.3
-        energy = scores.extraversion
-        validation_level = scores.agreeableness * 0.6 + (1 - scores.neuroticism) * 0.4
-        style_type = self._determine_style_type(scores)
-        return StyleParametersDTO(
-            warmth=round(warmth, 2),
-            structure=round(structure, 2),
-            complexity=round(complexity, 2),
-            directness=round(directness, 2),
-            energy=round(energy, 2),
-            validation_level=round(validation_level, 2),
-            style_type=style_type,
-            custom_params={"ocean_based": True, "confidence": scores.overall_confidence},
+            try:
+                await self._client.detect_personality(
+                    user_id=user_id,
+                    text=message,
+                    session_id=session_id,
+                    idempotency_key=idempotency_key(turn, "personality", "detect"),
+                )
+            except Exception as e:
+                logger.warning("personality_detection_failed", user_id=str(user_id), error_type=type(e).__name__)
+                failed = e
+        style_response = await self._client.get_style(
+            user_id, idempotency_key=idempotency_key(turn, "personality", "style")
         )
-
-    def _determine_style_type(self, scores: OceanScoresDTO) -> CommunicationStyleType:
-        """Determine communication style type from OCEAN scores."""
-        if scores.extraversion > 0.6 and scores.openness > 0.6:
-            return CommunicationStyleType.EXPRESSIVE
-        if scores.conscientiousness > 0.6 and scores.openness > 0.5:
-            return CommunicationStyleType.ANALYTICAL
-        if scores.extraversion > 0.6 and scores.conscientiousness > 0.6:
-            return CommunicationStyleType.DRIVER
-        if scores.agreeableness > 0.6:
-            return CommunicationStyleType.AMIABLE
-        return CommunicationStyleType.BALANCED
+        return style_response.style_parameters, failed
 
     def _build_state_update(self, style: StyleParametersDTO) -> dict[str, Any]:
         """Build state update from style parameters."""
@@ -351,18 +326,14 @@ class PersonalityAgent:
                 "validation_level": style.validation_level,
             },
         )
-        logger.info(
-            "personality_agent_complete",
-            style_type=style.style_type.value,
-            warmth=style.warmth,
-        )
+        logger.info("personality_agent_complete")
         return {
             "personality_style": style_dict,
             "agent_results": [agent_result.to_dict()],
         }
 
-    def _build_fallback_response(self, existing_style: dict[str, Any]) -> dict[str, Any]:
-        """Build fallback response using existing or default style."""
+    def _build_fallback_response(self, existing_style: dict[str, Any], error: Exception | None = None) -> dict[str, Any]:
+        """Build fallback response using existing or default style. ``error`` is counted, and degrades the turn."""
         if existing_style:
             style = StyleParametersDTO.from_dict(existing_style)
         else:
@@ -375,6 +346,7 @@ class PersonalityAgent:
         )
         logger.warning("personality_agent_fallback_used")
         return {
+            **self._degraded_by(error),
             "personality_style": style.to_dict(),
             "agent_results": [agent_result.to_dict()],
         }
@@ -395,6 +367,8 @@ async def personality_agent_node(state: OrchestratorState) -> dict[str, Any]:
     """
     LangGraph node function for personality agent processing.
 
+    It never fails the graph, not even with an invalid setting: the replies of the other agents would be lost with it.
+
     Args:
         state: Current orchestrator state
 
@@ -402,6 +376,12 @@ async def personality_agent_node(state: OrchestratorState) -> dict[str, Any]:
         State updates dictionary
     """
     global _cached_personality_agent
-    if _cached_personality_agent is None:
-        _cached_personality_agent = PersonalityAgent()
-    return await _cached_personality_agent.process(state)
+    try:
+        if _cached_personality_agent is None:
+            _cached_personality_agent = PersonalityAgent()
+        return await _cached_personality_agent.process(state)
+    except Exception as e:
+        logger.error("personality_agent_node_failed", error_type=type(e).__name__, invalid_settings=invalid_settings(e))
+        # With the declared defaults, whatever the environment says.
+        agent = PersonalityAgent(PersonalityAgentSettings.model_construct())
+        return agent._build_fallback_response(state.get("personality_style", {}), e)

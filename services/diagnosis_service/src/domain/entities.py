@@ -304,6 +304,8 @@ class DiagnosisRecordEntity(EntityBase):
     reviewed: bool = False
     reviewed_by: str | None = None
     reviewed_at: datetime | None = None
+    requires_clinical_review: bool = False
+    confidence_level: str | None = None
 
     def mark_reviewed(self, reviewer: str) -> None:
         """Mark diagnosis as reviewed."""

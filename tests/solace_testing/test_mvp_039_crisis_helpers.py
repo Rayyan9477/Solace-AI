@@ -301,6 +301,8 @@ class LoginStack:
             return httpx.Response(self.register[0], json=self.register[1])
         if path.startswith("/api/v1/auth/verify-email") or path == "/api/v1/users/account-setup":
             return httpx.Response(self.link)
+        if path == "/api/v1/users/me/consent":
+            return httpx.Response(201)
         self.logins += 1
         status, headers = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
         body = {"access_token": self.token} if status == 200 and self.token is not None else {}
@@ -312,7 +314,7 @@ class LoginStack:
 
 async def _log_in(stack: LoginStack, how: str, monkeypatch: pytest.MonkeyPatch) -> e2e.TestUser:
     if how == "user":
-        return await e2e.make_user(stack, verified=False)
+        return await e2e.make_user(stack, verified=False, consents=False)
     cli = SimpleNamespace(returncode=0, stderr="", stdout=f"user_id={USER_ID}\nset_password_url=http://app.e2e.invalid/x?token=t\n")
     monkeypatch.setattr(e2e, "_compose", lambda *_, **__: cli)
     return e2e.provision_clinician(stack, CLIN, "+15555550100", on_call=False)
@@ -344,7 +346,7 @@ async def test_mvp_039_a_login_that_stays_refused_fails(how, status, headers, lo
 async def test_mvp_039_make_user_verifies_the_address_with_the_mailed_link(monkeypatch) -> None:
     monkeypatch.delenv("SOLACE_BARRIER_WAVE", raising=False)
     stack = LoginStack((200, {}))
-    user = await e2e.make_user(stack)
+    user = await e2e.make_user(stack, consents=False)
     assert (user.id, user.access_token) == (UUID(USER_ID), ACCESS_TOKEN) and stack.registered == [user.email]
     assert stack.posted == ["/api/v1/auth/register", f"/api/v1/auth/verify-email?user_id={USER_ID}&token=tk-1",
                             "/api/v1/auth/login"]
@@ -389,7 +391,7 @@ async def test_mvp_039_an_access_token_without_a_user_id_fails_without_showing_i
     assert failure.value.hop == "login"
     assert token not in str(failure.value) and "secret" not in str(failure.value)
     assert token not in _shown(failure)
-    assert e2e._token_user_id(token) is None                         # an error raised there would show its argument
+    assert e2e.token_user_id(token) is None                         # an error raised there would show its argument
 
 
 def _shown(failure: pytest.ExceptionInfo) -> str:

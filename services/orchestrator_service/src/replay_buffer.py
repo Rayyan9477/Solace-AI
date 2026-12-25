@@ -1,4 +1,8 @@
-"""REV-23: bounded per-session replay buffer for the outbound WS message tail.
+"""REV-23: bounded per-session replay buffer for the outbound WS message tail. Development and test only (MVP-294).
+
+An in-memory buffer does not survive the restarts that cause most drops, so staging and production refuse it
+(``assert_replay_allowed`` in ``main``). There a client that reconnects compares ``last_turn_id`` of the
+``connected`` frame with the last turn it has, and reads what it missed from the history endpoint.
 
 WS thread-continuity already resumes conversation context by (user_id, session_id)
 on reconnect. What was missing is server-side replay of the in-flight OUTBOUND
@@ -12,10 +16,7 @@ exactly once, in order, BEFORE live streaming resumes. The buffer is bounded (ca
 N per session, oldest evicted); if the requested cursor is older than the retained
 window a gap is signalled (resync) rather than silently dropping messages.
 
-The store is intentionally behind a small interface so a durable (Redis/DB) backing
-can be substituted later — durable replay is infra-gated; the in-memory store keeps
-this feature usable now without a database. New behaviour is inert unless a store is
-wired onto ``app.state.replay_buffer`` (OFF by default).
+New behaviour is inert unless a store is wired onto ``app.state.replay_buffer`` (OFF by default).
 """
 from __future__ import annotations
 
@@ -100,3 +101,10 @@ class InMemoryReplayBufferStore:
         """Drop a session's buffer and reset its counter (e.g. on session end)."""
         self._buffers.pop(key, None)
         self._seq.pop(key, None)
+
+    def drop_user(self, user_id: str) -> int:
+        """Drop every session of the user, whose keys are ``<user_id>:<session>``. Returns how many there were."""
+        keys = [key for key in self._seq if key.partition(":")[0].lower() == user_id.lower()]
+        for key in keys:
+            self.clear(key)
+        return len(keys)

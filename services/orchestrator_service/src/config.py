@@ -61,17 +61,6 @@ class SafetySettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="ORCH_SAFETY_", env_file=".env", extra="ignore")
 
 
-class WebSocketSettings(BaseSettings):
-    """WebSocket connection configuration."""
-
-    heartbeat_interval_seconds: int = Field(default=30, ge=5, le=120)
-    connection_timeout_seconds: int = Field(default=300, ge=30)
-    max_connections_per_user: int = Field(default=5, ge=1, le=20)
-    max_message_size_bytes: int = Field(default=65536, ge=1024)
-    enable_compression: bool = Field(default=True)
-    model_config = SettingsConfigDict(env_prefix="WS_", env_file=".env", extra="ignore")
-
-
 class PersistenceSettings(BaseSettings):
     """State persistence configuration."""
 
@@ -139,7 +128,6 @@ class ConfigLoader:
         self._endpoints: ServiceEndpoints | None = None
         self._llm: LLMSettings | None = None
         self._safety: SafetySettings | None = None
-        self._websocket: WebSocketSettings | None = None
         self._persistence: PersistenceSettings | None = None
         self._service_auth: ServiceAuthConfig | None = None
 
@@ -168,12 +156,6 @@ class ConfigLoader:
             self._safety = SafetySettings()
         return self._safety
 
-    def websocket(self) -> WebSocketSettings:
-        """Load WebSocket configuration."""
-        if self._websocket is None:
-            self._websocket = WebSocketSettings()
-        return self._websocket
-
     def persistence(self) -> PersistenceSettings:
         """Load persistence configuration."""
         if self._persistence is None:
@@ -197,7 +179,6 @@ class ConfigLoader:
             "endpoints": self.endpoints().model_dump(),
             "llm": self.llm().model_dump(),
             "safety": self.safety().model_dump(),
-            "websocket": self.websocket().model_dump(),
             "persistence": self.persistence().model_dump(),
         }
 

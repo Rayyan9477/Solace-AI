@@ -624,6 +624,6 @@ class _HarnessStack:
 async def test_mvp_217_the_harness_finds_the_user_id_without_a_user_id_in_the_answer(outbox, monkeypatch):
     app, state = build_identity_app()
     monkeypatch.setattr(e2e, "EMAIL_DOMAIN", "example.com")
-    user = await e2e.make_user(_HarnessStack(TestClient(app)), verified=False)
+    user = await e2e.make_user(_HarnessStack(TestClient(app)), verified=False, consents=False)
     stored = await state.user_repository.get_by_email(user.email)
     assert user.id == stored.user_id

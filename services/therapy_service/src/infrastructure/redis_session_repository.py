@@ -14,15 +14,25 @@ session state to this store on every mutation and reads-through on a cache miss
      check under Redis ``WATCH`` → ``MULTI/EXEC``), and ``save_session_cas_merge``
      which, on a conflict, reloads the committed state, MERGES the load-bearing
      safety fields (:func:`merge_safety_fields` — union ``safety_flags``, monotonic
-     ``current_risk``) and retries — so a concurrent write can never clobber a
-     ``safety_flags``/``current_risk`` escalation (the clinically load-bearing race);
+     ``current_risk``) and retries (a key that is gone is re-created, MVP-192) — so a
+     concurrent write can never clobber a ``safety_flags``/``current_risk`` escalation
+     (the clinically load-bearing race);
+     a removal (:meth:`RedisSessionRepository.remove_session`) leaves a marker that every write
+     watches: a write is seen by the removal or refused with ``SessionRemoved``, on any worker.
+     An erasure (:meth:`RedisSessionRepository.delete_user_data`) does the same with a marker for
+     the user (``SessionErased``, MVP-198), which also covers what it finds no trace of in Redis;
   2. ``SessionManager`` intentionally stays synchronous (its in-process dict is the
      per-request working copy → aliasing preserved); durability is driven from the
      already-async orchestrator, which no-ops when no store is injected;
   3. NOTE (deferred to B.3 / Stage 3): ``session_number`` is still assigned from the
      in-process ``SessionManager`` counter rather than the durable ``get_session_count``
      — two workers starting a user's first session concurrently could collide; and
-     live multi-instance concurrency + real-Redis behavior are verified on staging.
+     live multi-instance concurrency + real-Redis behavior are verified on staging;
+  4. encryption at rest (MVP-320): with the IF-13 codec the stored value is the envelope
+     ``{"user_id", "version", "enc"}``. The session itself is in ``enc``, bound to its user. A
+     strict environment has no store without the codec. A stored session that cannot be decrypted
+     raises ``PHIDecryptError`` and is never overwritten: nobody knows the risk that it holds;
+  5. only the newest ``max_messages`` messages are kept, so the blob does not grow with every turn.
 Tracked under REV-16 / C.1. Unit-verified with fakeredis (``test_redis_session_repository.py``,
 ``test_session_durability_wiring.py``); real-Redis multi-worker verification is B.3.
 
@@ -32,16 +42,23 @@ Principles: Repository Pattern, Dependency Inversion
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
+from dataclasses import replace
 from datetime import datetime, timezone
+from hashlib import sha256
 from typing import Any
 from uuid import UUID
 
 import structlog
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from solace_clinical import CATEGORIES
+from solace_infrastructure.runtime import is_strict_environment
+from solace_security.phi_codec import PHICodec, PHIDecryptError
 
 from ..domain.models import SessionState
-from ..domain.session_manager import SessionRepository
+from ..domain.service import known_risk
+from ..domain.session_manager import SessionErased, SessionRemoved, SessionRepository, erasure_lock_end
 from ..schemas import (
     HomeworkDTO,
     RiskLevel,
@@ -51,11 +68,31 @@ from ..schemas import (
 
 logger = structlog.get_logger(__name__)
 
+# What the ciphertext of a session is bound to, next to its user.
+BLOB_FIELD = "therapy_session_blob"
+# How long the marker of a removed session stays: longer than an access token and any running turn.
+REMOVED_MARKER_TTL_SECONDS = 7200
+# How long the marker of an erased user stays. It refuses the user only for ERASURE_LOCK_SECONDS; after that it still tells
+# which sessions are older than the erasure, because a worker can hold a copy that it has not used since.
+ERASURE_MARKER_TTL_SECONDS = 30 * 86400
+# The value of a marker without clinical data: the session was erased, so nothing may raise its record.
+_ERASED = ""
+# So often does a transaction start again after another worker changed one of its keys.
+_MAX_WATCH_RETRIES = 5
+
+
+def marker_key(kind: str, entity_id: UUID) -> str:
+    """The key of a marker (``removal`` of a session, ``erasure`` of a user): outside the prefix of the store, and
+    without the id in it."""
+    return f"solace:{kind}-marker:therapy:{sha256(str(entity_id).encode()).hexdigest()}"
+
 
 class RedisSessionRepositorySettings(BaseSettings):
     """Session store tuning. The connection comes from the runtime's ``REDIS_URL`` client."""
     session_ttl: int = Field(default=86400)
     key_prefix: str = Field(default="solace:therapy:")
+    # The rules of the phases count up to 11 messages (``SessionManager.validate_transition``).
+    max_messages: int = Field(default=50, ge=11)
     model_config = SettingsConfigDict(
         env_prefix="THERAPY_SESSION_STORE_", env_file=".env", extra="ignore"
     )
@@ -69,8 +106,8 @@ class SessionPersistConflict(RuntimeError):
         super().__init__(f"session persist did not converge (CAS contention): {session_id}")
 
 
-def _session_to_dict(session: SessionState) -> dict[str, Any]:
-    """Serialize a ``SessionState`` to a JSON-safe dict.
+def _session_to_dict(session: SessionState, max_messages: int) -> dict[str, Any]:
+    """Serialize a ``SessionState``, with its newest ``max_messages`` messages, to a JSON-safe dict.
 
     Nested pydantic DTOs are dumped in JSON mode (UUID/datetime -> str);
     UUID/datetime/Enum scalars on the dataclass are converted explicitly so
@@ -90,7 +127,7 @@ def _session_to_dict(session: SessionState) -> dict[str, Any]:
         "insights_gained": session.insights_gained,
         "techniques_used": [t.model_dump(mode="json") for t in session.techniques_used],
         "homework_assigned": [h.model_dump(mode="json") for h in session.homework_assigned],
-        "messages": session.messages,
+        "messages": session.messages[-max_messages:],
         "phase_history": session.phase_history,
         "current_risk": session.current_risk.value,
         "safety_flags": session.safety_flags,
@@ -119,7 +156,7 @@ def _dict_to_session(data: dict[str, Any]) -> SessionState:
         homework_assigned=[HomeworkDTO(**h) for h in data.get("homework_assigned", [])],
         messages=data.get("messages", []),
         phase_history=data.get("phase_history", []),
-        current_risk=RiskLevel(data["current_risk"]),
+        current_risk=known_risk(data.get("current_risk")),
         safety_flags=data.get("safety_flags", []),
         engagement_score=data.get("engagement_score", 0.0),
         session_rating=data.get("session_rating"),
@@ -144,8 +181,9 @@ _RISK_ORDER: dict[str, int] = {
 
 def max_risk(a: RiskLevel, b: RiskLevel) -> RiskLevel:
     """Return the higher of two risk levels — in-session escalation is monotonic,
-    so a concurrent write must never silently DOWNGRADE the current risk."""
-    return a if _RISK_ORDER.get(a.value, 0) >= _RISK_ORDER.get(b.value, 0) else b
+    so a concurrent write must never silently DOWNGRADE the current risk. A value
+    that is not a known level counts as HIGH."""
+    return max(known_risk(a), known_risk(b), key=lambda level: _RISK_ORDER[level.value])
 
 
 def merge_safety_fields(target: SessionState, committed: SessionState) -> None:
@@ -163,6 +201,26 @@ def merge_safety_fields(target: SessionState, committed: SessionState) -> None:
     target.current_risk = max_risk(target.current_risk, committed.current_risk)
 
 
+def _owner(session_id: UUID, user_id: Any) -> str:
+    """Tells whose session a marker is for to those who know both ids, and nothing to anybody else."""
+    return sha256(f"{session_id}:{user_id}".encode()).hexdigest()
+
+
+def _lock_end(marker: str | None) -> datetime | None:
+    """What the marker of an erased user says."""
+    return datetime.fromisoformat(marker) if marker else None
+
+
+def _marker_value(risk: Any, flags: Iterable[str], known: str | None = None, owner: str | None = None) -> str:
+    """The value of the marker ``known``, raised to ``risk`` and ``flags``; only category codes, never the user's words."""
+    marked = json.loads(known) if known else {"risk": RiskLevel.NONE.value, "flags": [], "owner": owner}
+    return json.dumps({
+        **marked,
+        "risk": max_risk(marked["risk"], risk).value,
+        "flags": marked["flags"] + [f for f in dict.fromkeys(flags) if f in CATEGORIES and f not in marked["flags"]],
+    })
+
+
 class RedisSessionRepository(SessionRepository):
     """Redis-backed durable store for live therapy session state."""
 
@@ -171,13 +229,21 @@ class RedisSessionRepository(SessionRepository):
         settings: RedisSessionRepositorySettings | None = None,
         *,
         client: Any,
+        codec: PHICodec | None = None,
     ) -> None:
         """``client`` is the runtime's ``redis.asyncio.Redis`` (decode_responses=True).
 
-        The store never builds or closes a connection: the runtime owns the client.
+        The store never builds or closes a connection: the runtime owns the client. Without a
+        ``codec`` a strict environment has no store (``RuntimeError``). Elsewhere it then holds
+        clear text, so that dev boots with the compose defaults.
         """
+        if codec is None:
+            if is_strict_environment():
+                raise RuntimeError("therapy session store requires the PHI codec in strict environments")
+            logger.warning("therapy_session_store_without_phi_codec", hint="sessions are stored in clear text")
         self._settings = settings or RedisSessionRepositorySettings()
         self._client: Any = client
+        self._codec = codec
         self._initialized = client is not None
 
     # -- Key helpers --
@@ -191,28 +257,99 @@ class RedisSessionRepository(SessionRepository):
     def _user_count_key(self, user_id: UUID) -> str:
         return f"{self._settings.key_prefix}session_count:{user_id}"
 
+    # -- The stored value --
+
+    def _seal(self, session: SessionState) -> str:
+        """The stored value of a session."""
+        text = json.dumps(_session_to_dict(session, self._settings.max_messages))
+        if self._codec is None:
+            return text
+        return json.dumps({
+            "user_id": str(session.user_id), "version": session.version,
+            "enc": self._codec.encrypt(text, field=BLOB_FIELD, owner_id=session.user_id)})
+
+    def _open(self, blob: str, session_id: UUID) -> dict[str, Any]:
+        """The serialized session of a stored value; ``PHIDecryptError`` if it cannot be read, also for want of a
+        codec. A clear value goes through the codec too, which refuses it in staging and production."""
+        if self._codec is None:
+            data = json.loads(blob)
+            if "enc" in data:
+                raise PHIDecryptError("the stored therapy session is encrypted, and there is no codec")
+            return data
+        try:
+            stored = json.loads(blob)
+            data = json.loads(self._codec.decrypt(
+                stored.get("enc", blob), field=BLOB_FIELD, owner_id=stored["user_id"]))
+            known = data["session_id"] == str(session_id)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            known = False  # not chained: such an error can quote the session
+        if not known:
+            raise PHIDecryptError("the stored therapy session cannot be understood")
+        return data
+
+    @staticmethod
+    def _owner_of(blob: str) -> str | None:
+        """Whose session a stored value is, also when it cannot be decrypted."""
+        try:
+            return json.loads(blob).get("user_id") or None
+        except (AttributeError, ValueError):
+            return None
+
+    async def _watch(
+        self, pipe: Any, session_id: UUID, write: SessionState | None = None
+    ) -> tuple[str | None, str | None]:
+        """Watch the key and the removal marker of a session, and read both.
+
+        A ``write`` of the session also watches the marker of its user: it raises :class:`SessionErased` when a worker
+        has erased the user, or :class:`SessionRemoved` when one has removed the session."""
+        keys = [self._session_key(session_id), marker_key("removal", session_id)]
+        if write is not None:
+            keys.append(marker_key("erasure", write.user_id))
+        await pipe.watch(*keys)
+        stored, marker, *erased = await pipe.mget(*keys)
+        if write is not None:
+            until = _lock_end(*erased)
+            if until is not None and write.started_at < until:
+                raise SessionErased(session_id, until)
+            if marker is not None:
+                raise SessionRemoved(session_id)
+        return stored, marker
+
     # -- SessionRepository port --
 
     async def save_session(self, session: SessionState) -> None:
-        """Write-through persist a session (create or update)."""
+        """Write-through persist a session (create or update), whatever version is stored.
+
+        Raises :class:`SessionRemoved` when the session has been removed, or its user erased."""
         if not self._initialized:
             logger.warning("therapy_session_redis_not_initialized", op="save")
             return
+        from redis.exceptions import WatchError
+
         ttl = self._settings.session_ttl
-        payload = json.dumps(_session_to_dict(session))
+        payload = self._seal(session)
         index_key = self._user_index_key(session.user_id)
         count_key = self._user_count_key(session.user_id)
-
-        # SADD reports 1 only when the session is newly tracked; use that to
-        # increment the cumulative per-user counter exactly once per session
-        # (mirrors SessionManager._user_session_counts, which never rolls back).
-        added = await self._client.sadd(index_key, str(session.session_id))
-        if added:
-            await self._client.incr(count_key)
-        await self._client.set(self._session_key(session.session_id), payload, ex=ttl)
-        await self._client.expire(index_key, ttl)
-        await self._client.expire(count_key, ttl)
-        logger.debug("therapy_session_saved_redis", session_id=str(session.session_id))
+        for _ in range(_MAX_WATCH_RETRIES):
+            async with self._client.pipeline() as pipe:
+                try:
+                    await self._watch(pipe, session.session_id, session)
+                    # The cumulative per-user counter goes up exactly once per session
+                    # (mirrors SessionManager._user_session_counts, which never rolls back).
+                    tracked = await pipe.sismember(index_key, str(session.session_id))
+                    pipe.multi()
+                    pipe.set(self._session_key(session.session_id), payload, ex=ttl)
+                    pipe.sadd(index_key, str(session.session_id))
+                    pipe.expire(index_key, ttl)
+                    if not tracked:
+                        pipe.incr(count_key)
+                    pipe.expire(count_key, ttl)
+                    await pipe.execute()
+                    logger.debug("therapy_session_saved_redis", session_id=str(session.session_id))
+                    return
+                except WatchError:
+                    continue
+        raise SessionPersistConflict(session.session_id)
 
     async def try_save_session(self, session: SessionState) -> bool:
         """Optimistic-concurrency (CAS) write-through save (REV-16).
@@ -225,6 +362,16 @@ class RedisSessionRepository(SessionRepository):
         load-bearing safety fields (:func:`merge_safety_fields`), and retry. A new
         session (key absent, base version 0) commits under the same WATCH and
         increments the per-user counter exactly once.
+
+        ``session`` gets the new version only once the write is confirmed. A write at
+        the committed version still takes over the stored safety fields: a re-created
+        key starts its versions again, so an equal version is no proof of equal state.
+        A session that any worker has removed is not written: :class:`SessionRemoved`. The
+        marker of the removal is watched like the key, so a write that commits first is
+        seen by the removal, and one that comes later is refused. The same holds for the marker
+        of an erased user (:class:`SessionErased`). A stored copy that cannot be decrypted is
+        not overwritten: ``PHIDecryptError``. After the write ``session`` has the messages
+        that are stored, and no older ones.
         """
         if not self._initialized or self._client is None:
             raise RuntimeError("therapy session redis not initialized; cannot CAS-save")
@@ -238,15 +385,16 @@ class RedisSessionRepository(SessionRepository):
 
         async with self._client.pipeline() as pipe:
             try:
-                await pipe.watch(key)
-                existing = await pipe.get(key)
-                committed_version = json.loads(existing).get("version", 0) if existing else 0
-                if committed_version != base_version:
+                existing, _ = await self._watch(pipe, session.session_id, session)
+                committed = self._open(existing, session.session_id) if existing else {}
+                if committed.get("version", 0) != base_version:
                     # Someone advanced the session since we read it — conflict.
                     return False
-                session.version = base_version + 1
-                session.updated_at = datetime.now(timezone.utc)
-                payload = json.dumps(_session_to_dict(session))
+                if committed:
+                    merge_safety_fields(session, SessionState(
+                        current_risk=committed.get("current_risk"), safety_flags=committed.get("safety_flags", [])))
+                saved = replace(session, version=base_version + 1, updated_at=datetime.now(timezone.utc))
+                payload, sent = self._seal(saved), len(session.messages)
                 pipe.multi()
                 pipe.set(key, payload, ex=ttl)
                 pipe.sadd(index_key, str(session.session_id))
@@ -254,14 +402,15 @@ class RedisSessionRepository(SessionRepository):
                 if existing is None:
                     pipe.incr(count_key)
                     pipe.expire(count_key, ttl)
-                await pipe.execute()  # WatchError if `key` changed between watch and exec
+                await pipe.execute()  # WatchError if `key` or a marker changed since the watch
+                session.version, session.updated_at = saved.version, saved.updated_at
+                del session.messages[:max(sent - self._settings.max_messages, 0)]
                 logger.debug(
                     "therapy_session_cas_saved",
                     session_id=str(session.session_id), version=session.version,
                 )
                 return True
             except WatchError:
-                session.version = base_version  # roll back the local bump; caller retries
                 logger.info("therapy_session_cas_conflict", session_id=str(session.session_id))
                 return False
 
@@ -275,14 +424,19 @@ class RedisSessionRepository(SessionRepository):
         (:func:`merge_safety_fields` — union ``safety_flags``, keep the higher
         ``current_risk``), rebases onto the committed version, and retries. Only the
         safety fields are merged; other fields remain last-writer-wins (the
-        pre-existing single-object behavior). Raises :class:`SessionPersistConflict`
-        if the write cannot converge within ``max_retries`` (severe contention).
+        pre-existing single-object behavior). When the key is gone (expired, or lost by
+        Redis) the session is written as a new one, from version 0 (MVP-192); when it is gone
+        because a worker removed it, :class:`SessionRemoved` is raised. Raises
+        :class:`SessionPersistConflict` if the write cannot converge within
+        ``max_retries`` (severe contention).
         """
         for _ in range(max_retries):
             if await self.try_save_session(session):
                 return
             committed = await self.get_session(session.session_id)
-            if committed is not None:
+            if committed is None:
+                session.version = 0
+            else:
                 merge_safety_fields(session, committed)
                 session.version = committed.version
         raise SessionPersistConflict(session.session_id)
@@ -294,7 +448,15 @@ class RedisSessionRepository(SessionRepository):
         data = await self._client.get(self._session_key(session_id))
         if not data:
             return None
-        return _dict_to_session(json.loads(data))
+        return _dict_to_session(self._open(data, session_id))
+
+    async def get_owner(self, session_id: UUID) -> UUID | None:
+        """Whose session is stored, also when it cannot be decrypted; None when there is none, or it names no user."""
+        stored = await self._client.get(self._session_key(session_id))
+        try:
+            return UUID(self._owner_of(stored)) if stored else None
+        except (AttributeError, TypeError, ValueError):
+            return None
 
     async def get_active_sessions(self, user_id: UUID | None = None) -> list[SessionState]:
         """Return stored sessions, optionally scoped to a single user."""
@@ -316,20 +478,114 @@ class RedisSessionRepository(SessionRepository):
         for key in keys:
             data = await self._client.get(key)
             if data:
-                sessions.append(_dict_to_session(json.loads(data)))
+                sessions.append(_dict_to_session(self._open(data, UUID(key.rpartition(":")[2]))))
         return sessions
 
-    async def delete_session(self, session_id: UUID) -> None:
-        """Remove a session's durable copy (does not roll back the counter)."""
+    async def remove_session(
+        self, session_id: UUID, expected_version: int | None = None, *, written_at: datetime | None = None
+    ) -> SessionState | None:
+        """Remove a session in one atomic step: set its marker, delete its key, take it out of the user's index.
+
+        ``None`` when the session is removed, also when it was removed before or its key had expired. When the
+        stored copy is not the write that the caller has read (``expected_version``, and ``written_at``, its
+        ``updated_at``: a re-created key starts its versions again), that copy is returned and nothing changes.
+        Without ``expected_version`` any copy is removed, also one that cannot be read, which counts as HIGH; with it
+        such a copy raises ``PHIDecryptError``. The marker holds the risk
+        and the category flags of the removed copy, and tells whose it was (:meth:`is_owner`). Does not roll back the
+        counter."""
+        if not self._initialized or self._client is None:
+            raise RuntimeError("therapy session redis not initialized; cannot remove a session")
+        from redis.exceptions import WatchError
+
+        key = marker_key("removal", session_id)
+        for _ in range(_MAX_WATCH_RETRIES):
+            async with self._client.pipeline() as pipe:
+                try:
+                    stored, marker = await self._watch(pipe, session_id)
+                    try:
+                        data = self._open(stored, session_id) if stored else {}
+                    except PHIDecryptError:
+                        if expected_version is not None:
+                            raise
+                        data = {"user_id": self._owner_of(stored)}
+                    if stored and expected_version is not None and (
+                            data.get("version", 0) != expected_version
+                            or (written_at is not None and data.get("updated_at") != written_at.isoformat())):
+                        return _dict_to_session(data)
+                    if stored is None and marker is not None:
+                        return None
+                    risk = data.get("current_risk") if stored else RiskLevel.NONE
+                    owner = _owner(session_id, data["user_id"]) if data.get("user_id") else None
+                    pipe.multi()
+                    if marker != _ERASED:
+                        pipe.set(key, _marker_value(risk, data.get("safety_flags", []), marker, owner),
+                                 ex=REMOVED_MARKER_TTL_SECONDS)
+                    pipe.delete(self._session_key(session_id))
+                    if data.get("user_id"):
+                        pipe.srem(self._user_index_key(data["user_id"]), str(session_id))
+                    await pipe.execute()
+                    logger.debug("therapy_session_removed_redis", session_id=str(session_id))
+                    return None
+                except WatchError:
+                    logger.info("therapy_session_cas_conflict", session_id=str(session_id))
+        raise SessionPersistConflict(session_id)
+
+    async def is_removed(self, session_id: UUID) -> bool:
+        """True while the marker of a removal is there, whichever worker removed the session."""
+        return self._initialized and bool(await self._client.exists(marker_key("removal", session_id)))
+
+    async def is_owner(self, session_id: UUID, user_id: UUID) -> bool | None:
+        """Whether a removed session was the user's; ``None`` when its marker does not say so (erased, or its key had
+        expired before the removal)."""
+        marker = await self._client.get(marker_key("removal", session_id))
+        owner = json.loads(marker)["owner"] if marker else None
+        return None if owner is None else owner == _owner(session_id, user_id)
+
+    async def raise_removed(
+        self, session_id: UUID, risk: RiskLevel, flags: Iterable[str]
+    ) -> tuple[RiskLevel, list[str]] | None:
+        """Raise the risk and flags in the marker of a removed session; returns what it holds then.
+
+        Every worker that writes the record of the session looks here again after its write, so the record ends
+        with the highest risk that any of them knew. ``None`` when the session was erased: its record must not be
+        written. Without a marker (expired) the caller's own values are all that there is."""
+        from redis.exceptions import WatchError
+
+        key = marker_key("removal", session_id)
+        for _ in range(_MAX_WATCH_RETRIES):
+            async with self._client.pipeline() as pipe:
+                try:
+                    await pipe.watch(key)
+                    marker = await pipe.get(key)
+                    if marker == _ERASED:
+                        return None
+                    value = _marker_value(risk, flags, marker)
+                    if marker is not None and value != marker:
+                        pipe.multi()
+                        pipe.set(key, value, xx=True, keepttl=True)  # xx: never a marker without its TTL
+                        await pipe.execute()
+                    data = json.loads(value)
+                    return RiskLevel(data["risk"]), data["flags"]
+                except WatchError:
+                    continue
+        raise SessionPersistConflict(session_id)
+
+    async def delete_session(self, session_id: UUID) -> int:
+        """Erase a session, whatever its state: its marker holds no clinical data. Returns the number of keys deleted.
+
+        A session that ends, or that its user deletes, goes with :meth:`remove_session`."""
         if not self._initialized:
-            return
+            return 0
         data = await self._client.get(self._session_key(session_id))
-        await self._client.delete(self._session_key(session_id))
-        if data:
-            user_id = json.loads(data).get("user_id")
+        user_id = self._owner_of(data) if data else None
+        async with self._client.pipeline() as pipe:
+            pipe.set(marker_key("removal", session_id), _ERASED, ex=REMOVED_MARKER_TTL_SECONDS)
+            pipe.delete(self._session_key(session_id))
             if user_id:
-                await self._client.srem(self._user_index_key(UUID(user_id)), str(session_id))
+                pipe.srem(self._user_index_key(user_id), str(session_id))
+            _, deleted, *_ = await pipe.execute()
         logger.debug("therapy_session_deleted_redis", session_id=str(session_id))
+        return int(deleted)
 
     async def get_session_count(self, user_id: UUID) -> int:
         """Cumulative number of sessions created for a user (monotonic)."""
@@ -338,26 +594,39 @@ class RedisSessionRepository(SessionRepository):
         count = await self._client.get(self._user_count_key(user_id))
         return int(count) if count else 0
 
+    async def erased_until(self, user_id: UUID) -> datetime | None:
+        """What the user began before this time is erased, by any worker. None if they were not erased lately.
+
+        The time lies ahead for ``ERASURE_LOCK_SECONDS``: until then nothing of the user is taken, also nothing new."""
+        if not self._initialized or self._client is None:
+            raise RuntimeError("therapy session redis not initialized; cannot look for an erasure")
+        return _lock_end(await self._client.get(marker_key("erasure", user_id)))
+
     async def delete_user_data(self, user_id: UUID) -> int:
         """GDPR right-to-erasure (REV-17): purge ALL durable state for a user.
 
-        Reads the user's session-id index set and deletes every session key it
-        references, then deletes the index set itself and the per-user session
-        counter — so nothing keyed to this user survives in Redis. Returns the
+        First sets the marker of the user (:meth:`erased_until`): from then on every write of
+        any worker is refused, so nothing comes after what this deletes. Then deletes, in one step,
+        every session of the user's index, the index itself and the per-user session
+        counter — so nothing keyed to this user survives in Redis. Each session leaves
+        its removal marker, without clinical data. Safe to repeat. Returns the
         number of session records removed (bookkeeping keys are not counted).
         """
         if not self._initialized or self._client is None:
             # An erasure that silently reports 0 would claim PHI was erased when it was not.
             raise RuntimeError("therapy session redis not initialized; cannot erase user data")
+        await self._client.set(
+            marker_key("erasure", user_id), erasure_lock_end().isoformat(), ex=ERASURE_MARKER_TTL_SECONDS)
         index_key = self._user_index_key(user_id)
-        session_ids = await self._client.smembers(index_key)
-        deleted = 0
-        for sid in session_ids:
-            removed = await self._client.delete(self._session_key(UUID(sid)))
-            deleted += int(removed or 0)
-        # Remove the index set and the cumulative counter (both keyed to the user).
-        await self._client.delete(index_key)
-        await self._client.delete(self._user_count_key(user_id))
+        session_ids = [UUID(sid) for sid in await self._client.smembers(index_key)]
+        async with self._client.pipeline() as pipe:
+            pipe.delete(index_key, self._user_count_key(user_id))
+            for session_id in session_ids:
+                pipe.set(marker_key("removal", session_id), _ERASED, ex=REMOVED_MARKER_TTL_SECONDS)
+            for session_id in session_ids:
+                pipe.delete(self._session_key(session_id))
+            results = await pipe.execute()
+        deleted = sum(results[1 + len(session_ids):])
         logger.info(
             "therapy_session_user_data_deleted_redis",
             user_id=str(user_id), deleted=deleted,
@@ -368,8 +637,10 @@ class RedisSessionRepository(SessionRepository):
 def build_session_store(
     client: Any,
     settings: RedisSessionRepositorySettings | None = None,
+    *,
+    codec: PHICodec | None = None,
 ) -> RedisSessionRepository | None:
     """Build the session store on the runtime's Redis client; `None` when there is no client."""
     if client is None:
         return None
-    return RedisSessionRepository(settings, client=client)
+    return RedisSessionRepository(settings, client=client, codec=codec)

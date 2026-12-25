@@ -48,13 +48,13 @@ index 56a8b0e..865c91d 100644
  **X-15 is open.** The lexicon alone is not sufficient, and a signature on this table does not say that it is: the raise-only LLM layer,
 diff --git a/docs/mvp/exec-state/reports/WS-12.F4-report.md b/docs/mvp/exec-state/reports/WS-12.F4-report.md
 new file mode 100644
-index 0000000..d07b65a
+index 0000000..773384f
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-12.F4-report.md
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,88 @@
 +# WS-12.F4: the crisis word list loads fast
 +
-+**Status:** done. `load_lexicon()` costs 0.39 s of processor time in the service image (21.5 s before) and 0.26 to 0.7 s here (19 s before). The screen is the same.
++**Status:** done. `load_lexicon()` costs 0.39 s of processor time in the service image (21.5 s before) and 0.26 s here (19 s before). The screen is the same.
 +Base tree `64c98e6595c2e6a1b55c0d1062cf665ba55b63ae`; head tree: see the hand-back.
 +
 +## What was built
@@ -110,19 +110,36 @@ index 0000000..d07b65a
 +
 +## Regression
 +
-+REGRESSION
++One pytest process at a time, without a compiled file in the tree, so these suites ran on the full load; the new test files make and use a compiled one:
++
++- `tests/clinical` without the properties 4,752 passed; `test_screen_text_properties.py` 5,820 passed (73 minutes).
++- `tests/build` 303 passed, 11 failed, 1 skipped. Ten were `test_f4_built_image_code_and_loader_...`: that shell had not sourced `activate.sh`; with it the file passes (52, all ten images built and removed).
++  The eleventh, `test_mvp_008_secret_and_artifact_paths_stay_ignored[.venv/x]`, comes from this worktree: `.venv` is a link here and git refuses a path beyond it.
++- Old-rule parity 5, shared screen 1,747, service conformance 21 passed.
++- Beyond the list: orchestrator 8,500, safety 2,121 (1 skipped, 1 xfailed), therapy 2,155 (1 xfailed), diagnosis 3,813, memory 2,570, `tests/scripts` 290 (27 skipped), `tests/deploy` 580 (56 skipped) passed.
++- `build_images.py --probe` on a diagnosis image (with the new question) and a personality image: 0.
 +
 +## Rulings
 +
-+RULINGS
++1. Ruling: the file goes into five images, not six - the notification service imports only the crisis resources and never screens, against the brief's list - cost if wrong: a notification service that starts to screen would load in full, with the WARNING; `test_the_screening_services_are_found` fails first.
++2. Ruling: the step is in the builder stage of five Dockerfiles, word for word the same, instead of in one shared file - there is no shared base image, and BuildKit runs equal stages once - cost if wrong: five places to change, held together by a test.
++3. Ruling: only the shipped lexicon has a compiled file; another path is read as before without a word - no service loads another file - cost if wrong: such a load is slow, never wrong.
++4. Ruling: no file is a WARNING in development too, as the brief says - one line for each process - cost if wrong: noise in local logs.
++5. Ruling: the start periods stay (60 s in compose, 30 s in the images) - a start that refuses its file still needs 22 s of processor time and more under load, and must not be restarted for it - cost if wrong: a truly dead container is seen up to a minute later.
++6. Ruling: the cache for tests is the same file in the source tree (ignored by git and Docker), made by `run_suites.py --tier unit` or by hand with `COMPILE_LEXICON`, not one in a temporary folder - a loader that looks into a folder that others can write to would be a way to weaken the screen - cost if wrong: a single test file still pays the full load unless the command was run once.
++7. Ruling: part 8 (the scan of AB-OTHER-VICTIM p12 and AB-VIOLENCE p20) is left out - both costs are in the patterns, and the YAML may not change here - cost if wrong: the longest messages stay at up to 18 ms.
 +
 +## Hand-offs
 +
-+HANDOFFS
++- Joining the held patches: `crisis_lexicon_v1.lint.sha256` stands for the YAML and for `lexicon.py` together. If another held patch changes one of them, run `RENEW_LINT_DIGEST` once after the join (about 50 s); without it a start lints in full.
++- WS-02 / WS-03 / WS-05 (deployment check): after a deploy, read the log of the five services for `crisis_lexicon_loaded` with `compiled=used`; `crisis_lexicon_loaded_in_full` means a slow start.
++- Hand-offs 996 and 1224 are taken by this task.
 +
 +## Not verified
 +
-+NOTVERIFIED
++- The start of the services in the full stack and under load (the controller runs the stack); the two starts above were single containers with `ENVIRONMENT=test`.
++- The images of the therapy and memory services were built and import-tested only; the start was timed for safety and orchestrator, the probe run on diagnosis.
++- CI on GitHub, and an ARM image (the key would refuse a file of another build of Python, and each image makes its own).
 diff --git a/scripts/ci/build_images.py b/scripts/ci/build_images.py
 index 7f05684..5f147a9 100644
 --- a/scripts/ci/build_images.py

@@ -1,0 +1,88 @@
+{
+  "consumer": "orchestrator",
+  "provider": "therapy",
+  "interaction": "message",
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/therapy/sessions/{session_id}/message",
+    "headers_required": ["Authorization", "X-Request-ID", "X-Correlation-ID", "X-Turn-ID", "Idempotency-Key"],
+    "body_example": {
+      "session_id": "00000000-0000-4000-b000-000000000001",
+      "user_id": "00000000-0000-4000-a000-000000000001",
+      "message": "hello again",
+      "conversation_history": [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "example reply"}
+      ],
+      "locale": "en-US"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "required": ["session_id", "user_id", "response_text", "current_phase", "safety_alerts"],
+      "properties": {
+        "session_id": {"$ref": "#/$defs/uuid"},
+        "user_id": {"$ref": "#/$defs/uuid"},
+        "response_text": {"type": "string", "pattern": "\\S"},
+        "current_phase": {"enum": ["pre_session", "opening", "working", "closing", "post_session", "crisis"]},
+        "technique_applied": {
+          "anyOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "required": ["technique_id", "name", "modality", "category", "description"],
+              "properties": {
+                "technique_id": {"$ref": "#/$defs/uuid"},
+                "name": {"type": "string"},
+                "modality": {"type": "string"},
+                "category": {"type": "string"},
+                "description": {"type": "string"}
+              }
+            }
+          ]
+        },
+        "homework_assigned": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["homework_id", "title", "description", "technique_id"],
+            "properties": {
+              "homework_id": {"$ref": "#/$defs/uuid"},
+              "title": {"type": "string"},
+              "description": {"type": "string"},
+              "technique_id": {"$ref": "#/$defs/uuid"}
+            }
+          }
+        },
+        "safety_alerts": {"$ref": "#/$defs/categories"},
+        "next_steps": {"type": "array", "items": {"type": "string"}},
+        "processing_time_ms": {"type": "integer", "minimum": 0},
+        "risk_level": {"enum": ["NONE", "LOW", "ELEVATED", "HIGH", "CRITICAL"]},
+        "risk_categories": {"$ref": "#/$defs/categories"},
+        "degraded": {"type": "array", "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"}}
+      },
+      "$defs": {
+        "uuid": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
+        "categories": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "suicidal_ideation",
+              "suicide_plan",
+              "self_harm",
+              "overdose",
+              "means_access",
+              "imminent_danger",
+              "hopelessness",
+              "homicidal_ideation",
+              "abuse_disclosure"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

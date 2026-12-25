@@ -12,6 +12,7 @@ import httpx
 from httpx import ASGITransport
 from services.diagnosis_service.src.main import app
 from services.diagnosis_service.src.schemas import DiagnosisPhase
+from services.diagnosis_service.tests.fixtures import InMemoryDiagnosisRepository
 from solace_security.middleware import (
     AuthenticatedService,
     AuthenticatedUser,
@@ -28,7 +29,7 @@ def _mock_user() -> AuthenticatedUser:
     return AuthenticatedUser(
         user_id=TEST_USER_ID,
         token_type=TokenType.ACCESS,
-        roles=["user", "clinician"],
+        roles=["user"],
         permissions=["diagnosis:read", "diagnosis:write"],
     )
 
@@ -60,7 +61,7 @@ async def async_client() -> AsyncIterator[httpx.AsyncClient]:
     # Override auth dependencies
     app.dependency_overrides[get_current_user] = _mock_user
     app.dependency_overrides[get_current_service] = lambda: AuthenticatedService(
-        service_name="test-service", permissions=["diagnosis:read"],
+        service_name="test-service", permissions=["service:read:diagnosis"],
     )
 
     transport = ASGITransport(app=app)
@@ -114,7 +115,7 @@ class TestSessionEndpoints:
     @pytest.mark.asyncio
     async def test_start_session_new_user(self, async_client: httpx.AsyncClient) -> None:
         """Test starting session for new user."""
-        user_id = str(uuid4())
+        user_id = TEST_USER_ID
         response = await async_client.post("/api/v1/diagnosis/session/start", json={
             "user_id": user_id,
             "session_type": "assessment",
@@ -130,7 +131,7 @@ class TestSessionEndpoints:
     @pytest.mark.asyncio
     async def test_start_session_returning_user(self, async_client: httpx.AsyncClient) -> None:
         """Test starting session for returning user."""
-        user_id = str(uuid4())
+        user_id = TEST_USER_ID
         response1 = await async_client.post("/api/v1/diagnosis/session/start", json={
             "user_id": user_id,
             "session_type": "assessment",
@@ -154,7 +155,7 @@ class TestSessionEndpoints:
     @pytest.mark.asyncio
     async def test_end_session_with_summary(self, async_client: httpx.AsyncClient) -> None:
         """Test ending session with summary generation."""
-        user_id = str(uuid4())
+        user_id = TEST_USER_ID
         start_response = await async_client.post("/api/v1/diagnosis/session/start", json={
             "user_id": user_id,
             "session_type": "assessment",
@@ -173,7 +174,7 @@ class TestSessionEndpoints:
     @pytest.mark.asyncio
     async def test_get_session_state(self, async_client: httpx.AsyncClient) -> None:
         """Test getting session state."""
-        user_id = str(uuid4())
+        user_id = TEST_USER_ID
         start_response = await async_client.post("/api/v1/diagnosis/session/start", json={
             "user_id": user_id,
             "session_type": "assessment",
@@ -198,7 +199,7 @@ class TestAssessmentEndpoints:
     @pytest.mark.asyncio
     async def test_full_assessment(self, async_client: httpx.AsyncClient) -> None:
         """Test full 4-step assessment."""
-        user_id = str(uuid4())
+        user_id = TEST_USER_ID
         start_response = await async_client.post("/api/v1/diagnosis/session/start", json={
             "user_id": user_id,
             "session_type": "assessment",
@@ -224,7 +225,7 @@ class TestAssessmentEndpoints:
     @pytest.mark.asyncio
     async def test_assessment_with_multiple_symptoms(self, async_client: httpx.AsyncClient) -> None:
         """Test assessment with multiple symptom message."""
-        user_id = str(uuid4())
+        user_id = TEST_USER_ID
         start_response = await async_client.post("/api/v1/diagnosis/session/start", json={
             "user_id": user_id,
             "session_type": "assessment",
@@ -244,7 +245,7 @@ class TestAssessmentEndpoints:
     @pytest.mark.asyncio
     async def test_assessment_phase_progression(self, async_client: httpx.AsyncClient) -> None:
         """Test that assessment progresses through phases."""
-        user_id = str(uuid4())
+        user_id = TEST_USER_ID
         start_response = await async_client.post("/api/v1/diagnosis/session/start", json={
             "user_id": user_id,
             "session_type": "assessment",
@@ -273,7 +274,7 @@ class TestSymptomExtractionEndpoints:
     async def test_extract_symptoms_depression(self, async_client: httpx.AsyncClient) -> None:
         """Test symptom extraction for depression indicators."""
         response = await async_client.post("/api/v1/diagnosis/extract-symptoms", json={
-            "user_id": str(uuid4()),
+            "user_id": TEST_USER_ID,
             "session_id": str(uuid4()),
             "message": "I feel hopeless and sad all the time, can't enjoy anything",
             "conversation_history": [],
@@ -287,7 +288,7 @@ class TestSymptomExtractionEndpoints:
     async def test_extract_symptoms_anxiety(self, async_client: httpx.AsyncClient) -> None:
         """Test symptom extraction for anxiety indicators."""
         response = await async_client.post("/api/v1/diagnosis/extract-symptoms", json={
-            "user_id": str(uuid4()),
+            "user_id": TEST_USER_ID,
             "session_id": str(uuid4()),
             "message": "I'm constantly worried and nervous, my heart races a lot",
             "conversation_history": [],
@@ -309,7 +310,7 @@ class TestSymptomExtractionEndpoints:
             "confidence": "0.8",
         }]
         response = await async_client.post("/api/v1/diagnosis/extract-symptoms", json={
-            "user_id": str(uuid4()),
+            "user_id": TEST_USER_ID,
             "session_id": str(uuid4()),
             "message": "I also have trouble sleeping",
             "existing_symptoms": existing,
@@ -323,7 +324,7 @@ class TestSymptomExtractionEndpoints:
     async def test_extract_symptoms_risk_detection(self, async_client: httpx.AsyncClient) -> None:
         """Test risk indicator detection."""
         response = await async_client.post("/api/v1/diagnosis/extract-symptoms", json={
-            "user_id": str(uuid4()),
+            "user_id": TEST_USER_ID,
             "session_id": str(uuid4()),
             "message": "Sometimes I think about hurting myself",
         })
@@ -350,7 +351,7 @@ class TestDifferentialEndpoints:
              "severity": "MILD", "confidence": "0.6"},
         ]
         response = await async_client.post("/api/v1/diagnosis/differential", json={
-            "user_id": str(uuid4()),
+            "user_id": TEST_USER_ID,
             "session_id": str(uuid4()),
             "symptoms": symptoms,
             "user_history": {},
@@ -371,7 +372,7 @@ class TestDifferentialEndpoints:
              "severity": "MODERATE", "confidence": "0.8"},
         ]
         response = await async_client.post("/api/v1/diagnosis/differential", json={
-            "user_id": str(uuid4()),
+            "user_id": TEST_USER_ID,
             "session_id": str(uuid4()),
             "symptoms": symptoms,
         })
@@ -389,7 +390,7 @@ class TestDifferentialEndpoints:
              "severity": "MILD", "confidence": "0.6"},
         ]
         response = await async_client.post("/api/v1/diagnosis/differential", json={
-            "user_id": str(uuid4()),
+            "user_id": TEST_USER_ID,
             "session_id": str(uuid4()),
             "symptoms": symptoms,
         })
@@ -414,7 +415,7 @@ class TestServiceStatusEndpoints:
     @pytest.mark.asyncio
     async def test_get_history(self, async_client: httpx.AsyncClient) -> None:
         """Test diagnosis history endpoint."""
-        user_id = str(uuid4())
+        user_id = TEST_USER_ID
         start = await async_client.post("/api/v1/diagnosis/session/start", json={
             "user_id": user_id,
             "session_type": "assessment",
@@ -436,6 +437,7 @@ class TestServiceStatusEndpoints:
     @pytest.mark.asyncio
     async def test_delete_user_data(self, async_client: httpx.AsyncClient) -> None:
         """Test GDPR user data deletion."""
+        app.state.diagnosis_service._repository = InMemoryDiagnosisRepository()  # WS-16.13: else the erasure is an error
         user_id = TEST_USER_ID
         await async_client.post("/api/v1/diagnosis/session/start", json={
             "user_id": user_id,
@@ -474,7 +476,7 @@ class TestErrorHandling:
     async def test_invalid_phase_value(self, async_client: httpx.AsyncClient) -> None:
         """Test handling of invalid diagnosis phase."""
         response = await async_client.post("/api/v1/diagnosis/assess", json={
-            "user_id": str(uuid4()),
+            "user_id": TEST_USER_ID,
             "session_id": str(uuid4()),
             "message": "test",
             "current_phase": "invalid_phase",
@@ -488,7 +490,7 @@ class TestChallengeEndpoint:
     @pytest.mark.asyncio
     async def test_challenge_hypothesis(self, async_client: httpx.AsyncClient) -> None:
         """Test hypothesis challenge endpoint."""
-        user_id = str(uuid4())
+        user_id = TEST_USER_ID
         start = await async_client.post("/api/v1/diagnosis/session/start", json={
             "user_id": user_id,
             "session_type": "assessment",

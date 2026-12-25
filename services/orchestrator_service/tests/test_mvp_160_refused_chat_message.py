@@ -25,7 +25,7 @@ from services.orchestrator_service.src.langgraph.graph_builder import (
     TurnResult,
     TurnSettings,
 )
-from solace_clinical import RESOURCES_VERSION, crisis_resources
+from solace_clinical import FALLBACK_RESOURCES_VERSION, RESOURCES_VERSION, crisis_resources
 from solace_security import middleware as auth
 from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager
 from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManager
@@ -118,8 +118,11 @@ def edge(monkeypatch, jwt_manager):
     return build
 
 
-def _bearer(jwt_manager, user=USER):
-    return {"Authorization": f"Bearer {jwt_manager.create_access_token(user, ['user'], [])}"}
+def _bearer(jwt_manager, user=USER, loc=None):
+    token = jwt_manager.create_access_token(user, ["user"], [])
+    if loc is not None:
+        token = jwt_manager._encode(jwt_manager.decode_token(token).payload.model_copy(update={"loc": loc}))
+    return {"Authorization": f"Bearer {token}"}
 
 
 def _is_refused(answer):
@@ -154,6 +157,24 @@ def test_a_refused_crisis_message_gets_the_crisis_object_and_pages_once(edge, jw
     if path == CHAT and "session_id" in body:
         assert str(event.session_id) == body["session_id"]
     assert CRISIS_TEXT not in repr(logs) and CRISIS_TEXT not in answer.text
+
+
+@pytest.mark.parametrize("path, body", [(CHAT, {"message": CRISIS_TEXT}), (BATCH, [{"message": CRISIS_TEXT}] * 2)],
+                         ids=["chat", "batch"])
+@pytest.mark.parametrize("broken", [False, True], ids=["screened", "page_fails"])
+@pytest.mark.parametrize("loc, version", [("en-US", RESOURCES_VERSION), ("fr-FR", FALLBACK_RESOURCES_VERSION),
+                                          ("und", FALLBACK_RESOURCES_VERSION)])
+def test_d29_the_429_shows_the_resources_of_the_tokens_locale_in_both_places(edge, jwt_manager, path, body, broken, loc,
+                                                                             version):
+    """The static list of the limiter, and the crisis object of the screen."""
+    app = edge(Plane())
+    if broken:
+        app.state.graph_builder = None  # the edge answers alone
+    answer = TestClient(app).post(path, json=body, headers=_bearer(jwt_manager, loc=loc))
+    refused, crisis = answer.json(), answer.json()["crisis"]
+    assert answer.status_code == 429 and crisis["level"] == "CRITICAL"
+    assert refused["crisis_resources"] == crisis["resources"] == crisis_resources(loc)
+    assert refused["resources_version"] == crisis["resources_version"] == version
 
 
 def test_the_31st_chat_message_of_a_minute_is_refused_and_still_pages(edge, jwt_manager):
@@ -568,7 +589,7 @@ async def test_a_screen_that_fails_later_is_logged_loudly(edge, jwt_manager, mon
     async def turn(pace, size):
         await fail_now.wait()
 
-    async def broken_later(*args):
+    async def broken_later(*args, **kwargs):
         await fail_now.wait()
         raise RuntimeError(CRISIS_TEXT)
 

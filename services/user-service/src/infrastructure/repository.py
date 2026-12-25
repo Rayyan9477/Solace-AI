@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
@@ -25,6 +26,8 @@ from ..domain.value_objects import ClinicianContact, ConsentRecord, ConsentType,
 
 if TYPE_CHECKING:
     import asyncpg
+
+    from .oauth_account_repository import OAuthAccountRepository
 
 logger = structlog.get_logger(__name__)
 
@@ -104,6 +107,14 @@ class ConcurrencyError(RepositoryError):
 # --- Abstract Repositories ---
 
 
+@dataclass(frozen=True)
+class ExternalIdentity:
+    """An account at another provider that signs in to one of ours. ``subject`` names a person: it is not printed."""
+
+    provider: str
+    subject: str = field(repr=False)
+
+
 class UserRepository(ABC):
     """
     Abstract repository for user persistence.
@@ -136,9 +147,11 @@ class UserRepository(ABC):
         preferences: UserPreferences,
         *,
         preferences_repository: UserPreferencesRepository,
+        external_identity: ExternalIdentity | None = None,
+        oauth_account_repository: OAuthAccountRepository | None = None,
     ) -> User:
         """
-        Save a new user and their preferences: both are stored, or neither (MVP-106).
+        Save a new user, their preferences and their link to an external identity: all are stored, or nothing (MVP-106).
 
         Call it inside ``acting_as_user(user.user_id)``: preferences are under per-user RLS.
 
@@ -147,12 +160,15 @@ class UserRepository(ABC):
             preferences: The new user's preferences
             preferences_repository: Where an in-memory implementation stores the preferences.
                 SQL implementations write both rows in one transaction and ignore it.
+            external_identity: The identity that signs in to the new account, if there is one
+            oauth_account_repository: Stores that link; needed with ``external_identity``
 
         Returns:
             Saved user
 
         Raises:
             DuplicateEntityError: If email already exists
+            OAuthSubjectAlreadyLinked: If the external identity has an account
         """
         pass
 
@@ -269,6 +285,23 @@ class UserRepository(ABC):
 
         Returns:
             True if the row exists
+        """
+        pass
+
+    @abstractmethod
+    async def anonymize_with_links(
+        self, user_id: UUID, *, oauth_account_repository: OAuthAccountRepository,
+    ) -> int | None:
+        """
+        ``anonymize``, and then delete the user's links to external accounts: both or neither.
+
+        For an erasure without a request; ``ErasureRequestRepository.finalize`` does the same for one with a request.
+
+        Returns:
+            Number of links deleted, or None if the row does not exist
+
+        Raises:
+            RepositoryError: The database refused a statement. The text quotes nothing.
         """
         pass
 
@@ -682,26 +715,30 @@ class ErasureRequestRepository(ABC):
         *,
         request_id: UUID,
         reason: str,
-        local_stores: Mapping[str, int],
+        local_stores: dict[str, int],
         expected_services: Sequence[str],
         publish: Callable[[Any], Awaitable[None]],
         user_repository: UserRepository,
+        oauth_account_repository: OAuthAccountRepository | None = None,
     ) -> bool:
         """
-        The last step of an erasure: anonymise the user, store the request and publish ``user.deleted``, all or none.
+        The last step of an erasure: anonymise the user, delete the links to external accounts, store the request and
+        publish ``user.deleted``, all or none.
 
         A database implementation locks the account first, and erases once more what a request that was still running
-        stored after the store erase; ``local_stores`` then counts those rows too. Without expected services the
-        request is complete at once.
+        stored after the store erase. Without expected services the request is complete at once.
 
         Args:
             user_id: The user
             request_id: Id of the new request
             reason: A reason code of at most 32 characters
-            local_stores: Rows that this service erased, per store
+            local_stores: Rows that this service erased, per store. The rows that are erased here are added to it, so
+                it is right only after a success
             expected_services: The services that must report
             publish: Captures the event on the connection it gets; its error undoes everything
             user_repository: Store of the account
+            oauth_account_repository: When given, ``local_stores`` gets ``oauth_accounts``, also for 0 links. An
+                in-memory implementation deletes the links there; SQL implementations delete the rows themselves
 
         Returns:
             False if the user does not exist or is deleted; nothing is written or published then

@@ -24,6 +24,7 @@ from services.orchestrator_service.src.langgraph.checkpointer import (
     OwnerBoundPostgresSaver,
     PHICodecCipher,
     build_conninfo,
+    checkpoint_config,
     create_checkpointer,
 )
 from services.orchestrator_service.src.langgraph.graph_builder import (
@@ -289,6 +290,11 @@ async def test_mvp_066_messages_are_returned_to_their_user_only(monkeypatch):
         assert [m["content"] for m in await b.get_thread_messages("t-066", limit=2)] == ["second", found[-1]["content"]]
         assert await b.get_thread_messages("t-066", limit=0) == []
         assert await b.get_thread_messages("another thread") == []
+    # Stored under the other user's key, where only an error or an attack can put it: still not theirs.
+    storage, blobs = b.get_checkpointer().storage, b.get_checkpointer().blobs
+    mine, theirs = b._key(USER, "t-066"), b._key(OTHER, "t-066")
+    storage[theirs] = storage[mine]
+    blobs.update({(theirs, *place[1:]): value for place, value in list(blobs.items()) if place[0] == mine})
     for caller in (OTHER, None):
         with acting_as_user(caller), pytest.raises(CheckpointAccessError):
             await b.get_thread_messages("t-066")
@@ -299,7 +305,7 @@ async def test_mvp_066_messages_are_returned_to_their_user_only(monkeypatch):
 @pytest.mark.asyncio
 async def test_mvp_066_messages_without_an_owner_belong_to_nobody(monkeypatch):
     b = _builder(monkeypatch)
-    config = {"configurable": {"thread_id": "t-066"}}
+    config = checkpoint_config(b._key(USER, "t-066"))
     await b.get_compiled_graph().aupdate_state(config, {"messages": [{"role": "user", "content": "x"}]}, as_node="safety_postcheck")
     with acting_as_user(USER), pytest.raises(CheckpointAccessError):
         await b.get_thread_messages("t-066")
@@ -314,7 +320,7 @@ async def test_mvp_066_without_a_checkpointer_there_are_no_messages_and_nothing_
         await b.invoke(create_initial_state(USER, "s1", "hello"), "t-066")
     with acting_as_user(USER):
         assert await b.get_thread_messages("t-066") == []
-    assert await b.delete_threads(["t-066"]) == 0
+    assert await b.delete_threads(["t-066"], user_id=USER) == 0
 
 
 # --- one checkpoint for a turn, and deletion --------------------------------------------------------------------------
@@ -323,7 +329,7 @@ async def test_mvp_066_without_a_checkpointer_there_are_no_messages_and_nothing_
 @pytest.mark.asyncio
 async def test_mvp_066_a_run_writes_one_checkpoint(monkeypatch):
     b = _builder(monkeypatch)
-    config = {"configurable": {"thread_id": "t-066"}}
+    config = checkpoint_config(b._key(USER, "t-066"))
     await _turn(b)
     assert len([c async for c in b.get_checkpointer().alist(config)]) == 1
     await b.invoke(create_initial_state(USER, "s1", "hello"), "t-066")
@@ -335,12 +341,12 @@ async def test_mvp_066_delete_threads_counts_the_threads_that_existed(monkeypatc
     b = _builder(monkeypatch)
     for thread in ("a", "b", "kept"):
         await _turn(b, thread=thread)
-    assert await b.delete_threads(["a", "b", "a", "missing"]) == 2
-    assert await b.delete_threads(["a"]) == 0 and b._thread_locks == {}
+    assert await b.delete_threads(["a", "b", "a", "missing"], user_id=USER) == 2
+    assert await b.delete_threads(["a"], user_id=USER) == 0 and b._thread_locks == {}
     with acting_as_user(USER):
         assert await b.get_thread_messages("a") == [] and len(await b.get_thread_messages("kept")) == 2
     with pytest.raises(TypeError):  # each character would be a thread that does not exist: nothing deleted, no error
-        await b.delete_threads("kept")
+        await b.delete_threads("kept", user_id=USER)
 
 
 @pytest.mark.asyncio
@@ -355,21 +361,21 @@ async def test_mvp_066_delete_waits_for_the_running_turn_and_leaves_nothing_of_i
     b = _builder(monkeypatch, chat=chat)
     turn = asyncio.create_task(_turn(b))
     await started.wait()
-    deletion = asyncio.create_task(b.delete_threads(["t-066"]))
+    deletion = asyncio.create_task(b.delete_threads(["t-066"], user_id=USER))
     await asyncio.sleep(0.05)
     assert not deletion.done()
     go_on.set()
     await turn
     assert await deletion == 1
-    assert b.get_checkpointer().storage.get("t-066") in (None, {})
+    assert b.get_checkpointer().storage.get(b._key(USER, "t-066")) in (None, {})
 
 
 @pytest.mark.asyncio
 async def test_mvp_066_a_deleted_thread_does_not_come_back_with_an_unsaved_watch(monkeypatch):
     b = _builder(monkeypatch)
     await _turn(b)
-    b._unsaved_watches["t-066"] = {"started_at": "x"}
-    assert await b.delete_threads(["t-066"]) == 1
+    b._unsaved_watches[b._key(USER, "t-066")] = {"started_at": "x"}
+    assert await b.delete_threads(["t-066"], user_id=USER) == 1
     assert b._unsaved_watches == {}
 
 
@@ -377,15 +383,15 @@ async def test_mvp_066_a_deleted_thread_does_not_come_back_with_an_unsaved_watch
 async def test_mvp_066_a_deletion_that_fails_is_raised_and_keeps_the_watch(monkeypatch):
     b = _builder(monkeypatch)
     await _turn(b)
-    b._unsaved_watches["t-066"] = watch = {"started_at": "x"}
+    b._unsaved_watches[b._key(USER, "t-066")] = watch = {"started_at": "x"}
 
     async def broken(thread_id):
         raise RuntimeError("synthetic")
 
     monkeypatch.setattr(b.get_checkpointer(), "adelete_thread", broken)
     with pytest.raises(RuntimeError, match="synthetic"):
-        await b.delete_threads(["t-066"])
-    assert b._unsaved_watches == {"t-066": watch} and b._thread_locks == {}
+        await b.delete_threads(["t-066"], user_id=USER)
+    assert b._unsaved_watches == {b._key(USER, "t-066"): watch} and b._thread_locks == {}
 
 
 # --- from_runtime -----------------------------------------------------------------------------------------------------

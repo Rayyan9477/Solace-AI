@@ -219,7 +219,7 @@ class DevilsAdvocate:
         adjustment = self._calculate_confidence_adjustment(hypothesis, counter_evidence, symptoms)
         result.confidence_adjustment = Decimal(str(round(adjustment, 2)))
         result.counter_questions = self._generate_counter_questions(hypothesis, symptoms)
-        logger.debug("hypothesis_challenged", hypothesis=hypothesis.name,
+        logger.debug("hypothesis_challenged", hypothesis_id=str(hypothesis.hypothesis_id),
                     challenges=len(result.challenges), adjustment=float(result.confidence_adjustment))
         return result
 

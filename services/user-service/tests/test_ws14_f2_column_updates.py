@@ -55,7 +55,7 @@ class _Sessions:
     def __init__(self) -> None:
         self.created: list[object] = []
 
-    async def create_session(self, *, user, ip_address, user_agent) -> SimpleNamespace:
+    async def create_session(self, *, user, ip_address, user_agent, displaced) -> SimpleNamespace:
         self.created.append(user.user_id)
         return SimpleNamespace(session_id=uuid4())
 

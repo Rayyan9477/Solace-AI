@@ -322,6 +322,44 @@ class TestRateLimiting:
         # a different identifier has its own bucket
         assert (await b.check_request_async("s", None, "user2")).allowed is True
 
+    @pytest.mark.asyncio
+    async def test_redis_backed_answers_name_the_end_of_the_window(self):
+        """WS-05.F4: X-RateLimit-Reset of every answer is the end of the window, not the time of the answer, so a
+        client that waits for it does not come back too early."""
+
+        class _Redis:
+            count, left = 0, 60
+
+            async def eval(self, *_):
+                self.count += 1
+                return self.count
+
+            async def ttl(self, _key):
+                return self.left
+
+        async def ask():
+            before = time.time()
+            answer = await limiter.check_request_async("s", None, "user1")
+            return before, answer, int(answer.to_headers()["X-RateLimit-Reset"]), time.time()
+
+        redis = _Redis()
+        limiter = RateLimiter(redis_client=redis)
+        limiter.add_policy(RateLimitPolicy(name="svc", limit=2, window=RateLimitWindow.MINUTE, service_name="s"))
+        for left, allowed in ((60, True), (13, True), (12, False)):
+            redis.left = left
+            before, answer, reset, after = await ask()
+            assert answer.allowed is allowed
+            assert before + left <= reset <= after + left + 1
+        for gone in (0, -2):            # the window ended between the two calls: the next request opens a new one
+            redis.left = gone
+            before, answer, reset, after = await ask()
+            assert before <= reset <= after + 2
+
+    def test_the_reset_header_is_never_before_the_end_of_the_window(self):
+        reset_at = datetime.fromtimestamp(1_700_000_000.4, tz=timezone.utc)
+        result = RateLimitResult(allowed=True, remaining=1, limit=2, reset_at=reset_at)
+        assert result.to_headers()["X-RateLimit-Reset"] == "1700000001"
+
 
 class TestJWTAuth:
     def test_jwt_config_defaults(self):

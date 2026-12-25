@@ -16,6 +16,7 @@ from structlog.testing import capture_logs
 from services.orchestrator_service.src.events import session_uuid
 from services.orchestrator_service.src.langgraph import crisis_screen as cs
 from services.orchestrator_service.src.langgraph import graph_builder as gb
+from services.orchestrator_service.src.langgraph.checkpointer import checkpoint_config
 from services.orchestrator_service.src.langgraph.graph_builder import (
     GraphBuilderSettings,
     OrchestratorGraphBuilder,
@@ -750,7 +751,7 @@ async def test_mvp_079_the_page_does_not_wait_for_the_thread(monkeypatch):
     # Another turn holds the thread: the crisis is paged and answered within its budget all the same.
     plane = FakePlane()
     b = _builder(monkeypatch, plane=plane, budget=0.5)
-    async with b._thread_lock("t-busy"):
+    async with b._thread_lock(b._key(USER, "t-busy")):
         task = asyncio.create_task(_run(b, CRISIS_TEXT, thread="t-busy"))
         await asyncio.sleep(0.1)
         assert len(plane.events) == 1 and not task.done()
@@ -818,7 +819,7 @@ async def test_d29_the_graph_state_carries_the_resolved_locale(monkeypatch):
     b = _builder(monkeypatch)
     r = await b.run_turn(user_id=USER, thread_id="t-loc", session_id="s1", message=CRISIS_TEXT, turn_id=TURN,
                          channel="rest", locale="fr_fr")
-    snapshot = await b.get_compiled_graph().aget_state({"configurable": {"thread_id": "t-loc"}})
+    snapshot = await b.get_compiled_graph().aget_state(checkpoint_config(b._key(USER, "t-loc")))
     assert snapshot.values["locale"] == "fr-FR"
     assert r.degraded == [] and "988" not in r.response_text                           # the crisis handler's own copy
     assert all(res["contact"] in r.response_text for res in crisis_resources("fr-FR"))

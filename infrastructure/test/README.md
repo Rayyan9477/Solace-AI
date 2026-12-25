@@ -32,4 +32,5 @@ Stand-in for Google sign-in (OpenID Connect). Build context: repository root. Po
 - Settings, all required: `STUB_OIDC_ISSUER`, `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET(_FILE)`,
   `STUB_OIDC_REDIRECT_URIS` (the registered callbacks, separated by spaces).
 
-user-service ignores the `GOOGLE_OAUTH_*_URL` variables until WS-08.9, so a full sign-in does not run yet.
+A full sign-in runs against it: user-service reads the `GOOGLE_OAUTH_*_URL` variables of `docker-compose.test.yml`, and
+`google_sign_in` in `src/solace_testing/e2e.py` goes the browser's way (`tests/e2e/test_w3_consent_oauth.py`).

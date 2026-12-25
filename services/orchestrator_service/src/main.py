@@ -18,6 +18,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from functools import partial
 from typing import Any
+from uuid import UUID
 
 import httpx
 import structlog
@@ -26,15 +27,24 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from services.shared.infrastructure.llm_client import LLMClientSettings, UnifiedLLMClient
+from solace_infrastructure.gdpr.consumer import (
+    erasure_group_id,
+    register_user_erasure_consumer,
+    watch_late_consumer,
+)
 from solace_infrastructure.runtime import (
     ServiceRuntime,
     ServiceRuntimeSpec,
+    StartupDependencyError,
     create_service_app,
     service_runtime,
 )
+from solace_infrastructure.runtime.http import spec_is_strict
 from solace_security.middleware import _bearer_scheme, get_current_user
+from solace_security.production_guards import is_strict_environment
 from solace_security.rate_limit import RefusedBodyReader, set_refused_message_hook
 
+from .agents import configure_agent_runtime
 from .agents.chat_agent import configure_chat_agent_llm
 from .api import (
     CRISIS_ANSWER_SECONDS,
@@ -44,15 +54,23 @@ from .api import (
     _crisis_of_refused,
     _in_background,
     _sent_messages,
+    finish_memory_writes,
     router,
 )
 from .config import ServiceEndpoints
 from .events import get_event_bus
-from .infrastructure.clients import assert_peer_endpoints
+from .infrastructure.clients import ServiceClientFactory, assert_peer_endpoints
 from .infrastructure.event_bridge import initialize_event_bridge
-from .infrastructure.thread_registry import create_thread_registry
+from .infrastructure.thread_registry import (
+    CloseSockets,
+    build_orchestrator_erasure,
+    close_user_sockets,
+    create_thread_registry,
+)
 from .langgraph import OrchestratorGraphBuilder
+from .langgraph.memory_node import MemoryTurnWriter
 from .langgraph.supervisor import configure_supervisor_llm
+from .websocket import WS_TOKEN_EXPIRED, WsLimiter
 
 logger = structlog.get_logger(__name__)
 
@@ -94,9 +112,12 @@ class OrchestratorAppSettings(BaseSettings):
     enable_tracing: bool = Field(default=True)
     # REV-23: server-side replay of the outbound WS message tail on reconnect.
     # OFF by default (feature is inert unless a replay buffer is wired). In-memory
-    # store only for now — durable replay is infra-gated.
+    # store only, so it is refused in staging and production (MVP-294): a client reads the history instead.
     enable_ws_replay: bool = Field(default=False)
     ws_replay_buffer_size: int = Field(default=100, ge=1)
+    ws_max_per_user: int = Field(default=3, ge=1)
+    ws_max_frame_bytes: int = Field(default=8192, ge=1)
+    ws_messages_per_minute: int = Field(default=30, ge=1)
     model_config = SettingsConfigDict(env_prefix="ORCHESTRATOR_", env_file=".env", extra="ignore")
 
 
@@ -124,6 +145,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     async with service_runtime(app, SPEC) as runtime:
         assert_peer_endpoints(SPEC.environment)
         settings = OrchestratorAppSettings()
+        assert_replay_allowed(environment=settings.environment, enable_ws_replay=settings.enable_ws_replay)
 
         # Missing provider keys disable the LLM outside strict; in strict, initialize raises.
         llm_client = UnifiedLLMClient(LLMClientSettings(service_environment=settings.environment))
@@ -132,11 +154,25 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         configure_chat_agent_llm(llm_client)
         configure_supervisor_llm(llm_client)
 
+        app.state.thread_registry = await create_thread_registry(runtime)
+        app.state.ws_limiter = create_ws_limiter(runtime, settings)
+        # Before every closer that still pages at shutdown, so before the graph, which it gets when that is built.
+        graph_built: asyncio.Future[OrchestratorGraphBuilder] = asyncio.get_running_loop().create_future()
+        _register_erasure(runtime, app, graph_built,
+                          close_sockets=partial(app.state.ws_limiter.close_user, code=WS_TOKEN_EXPIRED))
+        # Before the graph, so that it closes after the graph's own closers.
+        agent_clients = ServiceClientFactory()
+        runtime.register_shutdown("agent_clients", agent_clients.close_all)
+        configure_agent_runtime(clients=agent_clients, threads=app.state.thread_registry)
+        app.state.memory_writer = MemoryTurnWriter(agent_clients.agent_client("memory-service"))
+        # Registered after agent_clients, so it runs before the clients close.
+        runtime.register_shutdown("memory_writes", finish_memory_writes)
+
         # After the LLM is configured: the graph keeps the supervisor's client that it is built with.
         graph_builder = await OrchestratorGraphBuilder.from_runtime(runtime)
+        graph_built.set_result(graph_builder)
         # Closers run in reverse order: this one before the graph sends its last pages.
         runtime.register_shutdown("refused_screens", _finish_refused_screens)
-        app.state.thread_registry = await create_thread_registry(runtime)
         app.state.graph_builder = graph_builder
         app.state.compiled_graph = graph_builder.get_compiled_graph()
         app.state.llm_client = llm_client
@@ -168,6 +204,45 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             ws_replay=app.state.replay_buffer is not None,
         )
         yield
+
+
+def _register_erasure(
+    runtime: ServiceRuntime,
+    app: FastAPI,
+    graph_built: asyncio.Future[OrchestratorGraphBuilder],
+    *,
+    close_sockets: CloseSockets | None,
+) -> None:
+    """Erase the threads of every user whose account is deleted (IF-16, MVP-071).
+
+    ``watch_late_consumer`` registers a stop of the whole event plane, and closers run in reverse
+    order. Registered after the graph it would run before the last crisis pages, which would be lost.
+    """
+    if runtime.event_plane is None:  # strict does not start without it
+        logger.warning("user_erasure_unavailable", hint="no event plane; development and test only")
+        return
+    register_user_erasure_consumer(
+        runtime.event_plane,
+        service_name=SERVICE_NAME,
+        erasure=build_orchestrator_erasure(
+            registry=app.state.thread_registry, graph_builder=graph_built, close_sockets=close_sockets
+        ),
+        purge_caches=partial(_purge_user, app, close_sockets),
+    )
+    watch_late_consumer(runtime, erasure_group_id(SERVICE_NAME))
+
+
+async def _purge_user(app: FastAPI, close_sockets: CloseSockets | None, user_id: UUID) -> None:
+    """The last step of an erasure: close the sockets that were opened during it, then forget their replies.
+
+    A crisis page of the user that still waits for the event plane stays: it must reach a clinician.
+    """
+    try:
+        await close_user_sockets(close_sockets, str(user_id))
+    finally:
+        replay_buffer = getattr(app.state, "replay_buffer", None)
+        if replay_buffer is not None:
+            replay_buffer.drop_user(str(user_id))
 
 
 def register_orchestrator_readiness(
@@ -220,6 +295,41 @@ def _peer_check(http: httpx.AsyncClient, url: str) -> Callable[[], Awaitable[tup
         return (True, "ok") if answer.status_code == 200 else (False, f"HTTP {answer.status_code}")
 
     return check
+
+
+def create_ws_limiter(runtime: ServiceRuntime, settings: OrchestratorAppSettings) -> WsLimiter:
+    """The limits of the WebSocket (MVP-158), with their counts in Redis when the runtime has one.
+
+    Raises:
+        StartupDependencyError: There is no Redis, in staging or production.
+    """
+    if runtime.redis is None and spec_is_strict(runtime.spec):
+        raise StartupDependencyError("ws_limiter", "the limits of the WebSocket need Redis")
+    limiter = WsLimiter(
+        runtime.redis,
+        max_per_user=settings.ws_max_per_user,
+        max_frame_bytes=settings.ws_max_frame_bytes,
+        messages_per_minute=settings.ws_messages_per_minute,
+    )
+    if runtime.redis is None:
+        logger.warning("ws_limiter_in_memory", reason="no Redis; each process counts for itself")
+    else:
+        runtime.register_background_task("ws_limiter", asyncio.create_task(limiter.run(), name="ws_limiter"))
+    return limiter
+
+
+def assert_replay_allowed(*, environment: str, enable_ws_replay: bool) -> None:
+    """Refuse the in-memory replay buffer in staging and production (MVP-294).
+
+    It is lost at a restart, which is why most sockets drop. A client that comes back reads the history instead.
+
+    Raises:
+        StartupDependencyError: The buffer is on in a strict environment.
+    """
+    if enable_ws_replay and (is_strict_environment(environment) or is_strict_environment()):
+        raise StartupDependencyError(
+            "ws_replay", "ORCHESTRATOR_ENABLE_WS_REPLAY keeps messages in memory and is not allowed in this environment"
+        )
 
 
 def _replay_buffer(settings: OrchestratorAppSettings):
@@ -318,7 +428,7 @@ async def _screen_rate_limited_message(
         graph_builder = getattr(request.app.state, "graph_builder", None)
         screen = _in_background(
             _screen_refused_body(
-                None if give_back else small, pace, graph_builder, user.user_id, body, answer_by
+                None if give_back else small, pace, graph_builder, user.user_id, body, answer_by, locale=user.locale
             )
         )
         if give_back:
@@ -347,6 +457,7 @@ async def _screen_refused_body(
     user_id: str,
     body: bytes | None,
     answer_by: float,
+    locale: str | None,
 ) -> dict[str, Any]:
     """Screen the messages of a refused body, and page. Returns what the 429 gets when it is in time.
 
@@ -367,7 +478,7 @@ async def _screen_refused_body(
             _log_no_place()
             return {}
     try:
-        crisis = await _crisis_of_refused(graph_builder, user_id, messages, answer_by)
+        crisis = await _crisis_of_refused(graph_builder, user_id, messages, answer_by, locale=locale)
     finally:
         if give_back:
             give_back()

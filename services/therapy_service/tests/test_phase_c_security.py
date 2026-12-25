@@ -213,6 +213,12 @@ class _ForcedConflictStore:
     async def get_session(self, session_id):
         return None
 
+    async def is_removed(self, session_id):
+        return False
+
+    async def erased_until(self, user_id):
+        return None
+
     async def save_session_cas_merge(self, session, max_retries: int = 5) -> None:
         self.attempts += 1
         raise SessionPersistConflict(session.session_id)

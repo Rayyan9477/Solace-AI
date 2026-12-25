@@ -7,11 +7,13 @@ and permission matrix that govern inter-service communication.
 from __future__ import annotations
 
 import asyncio
+import httpx
 import pytest
 from datetime import datetime, timezone, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
+from solace_security import service_auth
 from solace_security.auth import AuthSettings, JWTManager, TokenType
 from solace_security.service_auth import (
     ServiceTokenManager,
@@ -30,11 +32,7 @@ from services.orchestrator_service.src.infrastructure.clients import (
     CircuitState,
     ServiceClientFactory,
     ServiceResponse,
-    SafetyServiceClient,
-    TherapyServiceClient,
-    MemoryServiceClient,
-    DiagnosisServiceClient,
-    PersonalityServiceClient,
+    AgentHttpClient,
 )
 from services.orchestrator_service.src.config import ServiceEndpoints
 
@@ -252,45 +250,53 @@ class TestServiceClientFactory:
     """Tests for ServiceClientFactory creating properly configured clients."""
 
     def test_factory_creates_all_client_types(self, endpoints):
-        """Factory creates clients for all services."""
+        """Factory creates one client for each service, with that service's URL."""
         factory = ServiceClientFactory(endpoints=endpoints)
-        assert isinstance(factory.safety(), SafetyServiceClient)
-        assert isinstance(factory.therapy(), TherapyServiceClient)
-        assert isinstance(factory.memory(), MemoryServiceClient)
-        assert isinstance(factory.diagnosis(), DiagnosisServiceClient)
-        assert isinstance(factory.personality(), PersonalityServiceClient)
+        for service, port in (("safety-service", 18002), ("therapy-service", 18006), ("memory-service", 18005),
+                              ("diagnosis-service", 18004), ("personality-service", 18007)):
+            client = factory.agent_client(service)
+            assert isinstance(client, AgentHttpClient)
+            assert client.get_health()["base_url"] == f"http://localhost:{port}"
 
     def test_factory_reuses_clients(self, endpoints):
         """Factory returns same client instance on repeated calls."""
         factory = ServiceClientFactory(endpoints=endpoints)
-        client1 = factory.safety()
-        client2 = factory.safety()
+        client1 = factory.agent_client("safety-service")
+        client2 = factory.agent_client("safety-service")
         assert client1 is client2
 
-    def test_factory_with_token_manager(self, endpoints, token_manager):
-        """Factory passes token manager to clients."""
-        factory = ServiceClientFactory(endpoints=endpoints, token_manager=token_manager)
-        safety_client = factory.safety()
-        assert safety_client._token_manager is token_manager
+    @pytest.mark.asyncio
+    async def test_clients_use_the_token_manager_of_the_process(self, endpoints, token_manager, monkeypatch):
+        """A call carries a token of the process's service identity for its user."""
+        monkeypatch.setattr(service_auth, "_service_token_manager", token_manager)
+        seen = []
+
+        def answer(request):
+            seen.append(request)
+            return httpx.Response(200, json={})
+        factory = ServiceClientFactory(httpx.MockTransport(answer), endpoints=endpoints)
+        await factory.agent_client("safety-service").post_json("/api/v1/safety/check", {}, user_id=str(uuid4()))
+        result = token_manager.validate_service_token(seen[0].headers["Authorization"].removeprefix("Bearer "))
+        assert result.authenticated is True and result.service_name == "orchestrator-service"
 
     @pytest.mark.asyncio
     async def test_factory_close_all(self, endpoints):
         """Factory closes all client connections."""
         factory = ServiceClientFactory(endpoints=endpoints)
-        factory.safety()
-        factory.therapy()
+        factory.agent_client("safety-service")
+        factory.agent_client("therapy-service")
         await factory.close_all()
         assert len(factory._clients) == 0
 
     def test_factory_health_report(self, endpoints):
         """Factory produces health report for created clients."""
         factory = ServiceClientFactory(endpoints=endpoints)
-        factory.safety()
-        factory.memory()
+        factory.agent_client("safety-service")
+        factory.agent_client("memory-service")
         health = factory.get_health()
-        assert "safety" in health
-        assert "memory" in health
-        assert health["safety"]["circuit_state"] == "closed"
+        assert "safety-service" in health
+        assert "memory-service" in health
+        assert health["safety-service"]["circuit_state"] == "closed"
 
 
 # ---------------------------------------------------------------------------

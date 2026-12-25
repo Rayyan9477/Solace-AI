@@ -3,14 +3,6 @@
 # while it fails at its expected_failing_hop; any other failure, or an early pass, fails.
 version: 1
 # W1 is complete (WS-05.F2): no entry and no shortcut of wave 1 comes back. A crisis test that fails is a finding for
-# the workstream that owns the cause, never a reason for an entry.
+# the workstream that owns the cause, never a reason for an entry. The same holds for the W2 chat journey (WS-05.F4).
 # An entry pins the hop and the cause, so another failure inside the hop is not hidden (WS-05.F1, CR-3).
-entries:
-  # The cause is a 200 whose degraded list names only the LLM, in both profiles: strict has the LLM off, and in dev the
-  # supervisor cannot read the plain sentence that fake-llm answers. An empty list hides that outage: not expected.
-  - test_id: "tests/e2e/test_w1_crisis_faults.py::test_agents_down_are_reported_on_a_normal_turn"
-    expected_failing_hop: agents_reported
-    cause: '^AssertionError: \[''llm_unavailable''\]\nassert ''memory_unavailable'' in \['
-    target_wave: 2
-    profiles: [dev, strict]
-    reason: "MVP-039: a normal turn with the agents down answers 200 but does not say which agents are missing. Owner: WS-11.13 (the <agent>_unavailable codes), which removes this entry"
+entries: []

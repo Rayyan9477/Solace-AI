@@ -46,7 +46,7 @@ from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 
-from solace_clinical import crisis_resource_set
+from solace_clinical import crisis_resource_set, resolve_locale
 from solace_security.production_guards import is_strict_environment
 
 if TYPE_CHECKING:
@@ -290,7 +290,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
     async def _refuse(self, request: Request, headers: Mapping[str, str]) -> Response:
         """The 429. The hook for a refused chat message may add to its body, but never change or stop it."""
-        body = _over_limit_body(request.url.path)
+        body = _over_limit_body(request.url.path, getattr(request.state, _LOCALE_STATE, None))
         app = request.scope.get("app")
         registered = getattr(app.state, _REFUSED_HOOK_STATE, None) if app is not None else None
         if registered is not None and request.method == "POST" and _carries_messages(request.url.path):
@@ -346,6 +346,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
 
 _REFUSED_HOOK_STATE = "refused_message_hook"
+# On the state of a request: the ``loc`` claim of the token that the limiter has verified for it.
+_LOCALE_STATE = "rate_limit_locale"
 
 
 def set_refused_message_hook(app: FastAPI, hook: RefusedMessageHook, *, max_body_bytes: int) -> None:
@@ -396,17 +398,18 @@ def _carries_messages(path: str) -> bool:
     return path.rstrip("/") in _MESSAGE_PATHS
 
 
-def _over_limit_body(path: str) -> dict[str, Any]:
+def _over_limit_body(path: str, locale: str | None = None) -> dict[str, Any]:
     """The 429 body, with the crisis resources on a route that carries chat messages.
 
-    They are there whatever the message says. The IF-06 ``crisis`` object, with the level, comes
-    from the hook (``set_refused_message_hook``).
+    They are there whatever the message says, and follow ``locale``, the raw ``loc`` claim of the
+    caller's token (D-29); without one they are the en-US ones. The IF-06 ``crisis`` object, with
+    the level, comes from the hook (``set_refused_message_hook``).
     """
     body: dict[str, Any] = {
         "error": {"code": "RATE_LIMIT_EXCEEDED", "message": "Too many requests. Please retry later."}
     }
     if _carries_messages(path):
-        served = crisis_resource_set()
+        served = crisis_resource_set(resolve_locale(locale))
         body["crisis_resources"] = list(served.resources)
         body["resources_version"] = served.version
     return body
@@ -553,7 +556,8 @@ def _user_or_ip(trusted_proxy_hops: int) -> PrincipalResolver:
 
     An auth route that does not authenticate the bearer is always keyed on the address. This only
     picks a bucket: the route still authenticates, with its revocation check. A forged or expired
-    token falls back to the address, so it cannot spend another user's budget.
+    token falls back to the address, so it cannot spend another user's budget. The locale of a good
+    token is kept for the 429 (D-29), so that nobody has to verify the token again.
     """
 
     def resolve(request: Request) -> str:
@@ -566,6 +570,7 @@ def _user_or_ip(trusted_proxy_hops: int) -> PrincipalResolver:
 
                 result = _get_jwt_manager().validate_access_token(token.strip())
                 if result.success and result.user_id:
+                    setattr(request.state, _LOCALE_STATE, getattr(getattr(result, "payload", None), "loc", None))
                     return f"user:{result.user_id}"
             except Exception as exc:
                 logger.debug("rate_limit_bearer_unusable", error_type=type(exc).__name__)

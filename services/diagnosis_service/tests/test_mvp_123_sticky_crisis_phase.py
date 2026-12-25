@@ -20,7 +20,11 @@ from structlog.testing import capture_logs
 
 from services.diagnosis_service.src.domain import service as service_module
 from services.diagnosis_service.src.domain.differential import DifferentialGenerator, DifferentialSettings
-from services.diagnosis_service.src.domain.models import SessionState
+from services.diagnosis_service.src.domain.models import (
+    DiagnosisSessionForbidden,
+    DiagnosisSessionNotFound,
+    SessionState,
+)
 from services.diagnosis_service.src.domain.service import (
     CRISIS_SAFETY_QUESTION,
     DiagnosisService,
@@ -282,9 +286,11 @@ async def test_mvp_123_the_phase_of_the_request_is_ignored(claimed) -> None:
     assert (await _turn(svc, uid, sid, CALM, phase=claimed)).phase is RAPPORT
     svc._active_sessions[sid].phase = HISTORY
     assert (await _turn(svc, uid, sid, CALM, phase=claimed)).phase is HISTORY
-    assert (await _turn(svc, uid, uuid4(), CALM, phase=claimed)).phase is RAPPORT  # an unknown session
-    foreign = await _turn(svc, uuid4(), sid, CALM, phase=claimed)
-    assert foreign.phase is RAPPORT and foreign.safety_flags == ["unauthorized_session"]
+    with pytest.raises(DiagnosisSessionNotFound):
+        await _turn(svc, uid, uuid4(), CALM, phase=claimed)
+    with pytest.raises(DiagnosisSessionForbidden):
+        await _turn(svc, uuid4(), sid, CALM, phase=claimed)
+    assert svc._active_sessions[sid].phase is HISTORY
 
 
 @pytest.mark.asyncio
@@ -428,10 +434,10 @@ async def test_mvp_123_a_crisis_that_was_not_stored_survives_the_turn_of_another
     class _Failing(DiagnosisSessionStore):
         down = False
 
-        async def save_session_cas_merge(self, session, max_retries: int = 5):
+        async def save_session_cas_merge(self, session, max_retries: int = 5, **parts):
             if self.down:
                 raise redis.exceptions.ConnectionError("synthetic")
-            await super().save_session_cas_merge(session, max_retries)
+            await super().save_session_cas_merge(session, max_retries, **parts)
 
     one, two = _stores(2)
     store = _Failing(client=one._client)
@@ -622,17 +628,25 @@ async def test_mvp_123_an_unread_crisis_of_another_user_neither_enters_the_sessi
 
 @pytest.mark.asyncio
 async def test_mvp_123_an_unread_crisis_is_forgotten_with_its_user_and_with_its_session() -> None:
-    svc, store, _, uid, sid = await _stored_elsewhere()
+    svc, store, two, uid, sid = await _stored_elsewhere()
+    stored = await two.get_session(sid)
     await _crisis_in_the_outage(svc, store, uid, sid)
-    await svc.delete_user_data(uid)  # without a repository the stored copy stays
+    await svc.delete_user_data(uid)
+    # The marks of the erasure have expired, and there is such a session again (WS-16.13).
+    await store._client.delete(store._erased_key(uid), store._erasure_time_key(uid), store._ended_key(sid))
+    svc._erased_users.clear()
+    stored.version, stored.write_id = 0, ""
+    await two.save_session_cas_merge(stored)
     assert not svc._unread_crises and (await _turn(svc, uid, sid, CALM)).phase is HISTORY
     svc._active_sessions.clear()
     await _crisis_in_the_outage(svc, store, uid, sid)
     ended = await svc.end_session(uid, sid, True)
     assert "Consider safety planning" in ended.recommendations and not svc._unread_crises
     await _crisis_in_the_outage(svc, store, uid, sid)
-    assert (await _turn(svc, uid, sid, CALM)).phase is RAPPORT and not svc._unread_crises  # there is no such session
-    assert (await _turn(svc, uid, sid, CRISIS_TEXT)).degraded == [] and not svc._unread_crises  # the store has said so
+    for message in (CALM, CRISIS_TEXT):  # there is no such session, and the store has said so
+        with pytest.raises(DiagnosisSessionNotFound):
+            await _turn(svc, uid, sid, message)
+        assert not svc._unread_crises
 
 
 @pytest.mark.asyncio

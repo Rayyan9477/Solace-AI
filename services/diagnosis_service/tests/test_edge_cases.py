@@ -13,11 +13,14 @@ from services.diagnosis_service.src.schemas import (
 from services.diagnosis_service.src.domain.service import (
     DiagnosisService, DiagnosisServiceSettings,
 )
-from services.diagnosis_service.src.domain.models import SessionState, AssessmentResult
+from services.diagnosis_service.src.domain.models import (
+    AssessmentResult, DiagnosisSessionNotFound, SessionState,
+)
 from services.diagnosis_service.src.domain.risk import screen_diagnosis_message
 from services.diagnosis_service.src.domain.symptom_extractor import (
     SymptomExtractor, SymptomExtractorSettings,
 )
+from services.diagnosis_service.tests.fixtures import InMemoryDiagnosisRepository
 from services.diagnosis_service.src.domain.differential import (
     DifferentialGenerator, DifferentialSettings,
 )
@@ -161,9 +164,9 @@ class TestDifferentialGeneratorEdgeCases:
 
     @pytest.mark.asyncio
     async def test_empty_symptoms(self) -> None:
-        """Test differential generation with no symptoms returns fallback."""
+        """Test differential generation with no symptoms returns no hypothesis (MVP-125)."""
         result = await self.generator.generate([], {})
-        # With no symptoms, generator returns low-confidence fallback (Adjustment Disorder)
+        # The exact result is pinned in test_mvp_124_working_set_differential.py
         assert len(result.hypotheses) <= 1
         if result.hypotheses:
             assert result.hypotheses[0].confidence <= Decimal("0.7")
@@ -386,9 +389,10 @@ class TestDiagnosisServiceEdgeCases:
     async def test_phase_transition_threshold(self) -> None:
         """Test phase transition based on confidence threshold."""
         await self.service.initialize()
-        session = await self.service.start_session(uuid4(), "assessment", {}, None)
+        owner = uuid4()
+        session = await self.service.start_session(owner, "assessment", {}, None)
         result = await self.service.assess(
-            session.session_id, session.session_id,
+            owner, session.session_id,
             "I feel extremely sad, hopeless, can't sleep, no energy, can't eat, can't concentrate, feel guilty",
             [], [], DiagnosisPhase.RAPPORT, None, {}
         )
@@ -398,20 +402,20 @@ class TestDiagnosisServiceEdgeCases:
     async def test_end_nonexistent_session(self) -> None:
         """Test ending a session that doesn't exist."""
         await self.service.initialize()
-        result = await self.service.end_session(uuid4(), uuid4(), True)
-        assert result.duration_minutes == 0
-        assert result.messages_exchanged == 0
+        with pytest.raises(DiagnosisSessionNotFound):
+            await self.service.end_session(uuid4(), uuid4(), True)
         await self.service.shutdown()
 
     @pytest.mark.asyncio
     async def test_user_data_deletion_with_active_session(self) -> None:
         """Test GDPR deletion with active session."""
+        self.service._repository = InMemoryDiagnosisRepository()  # WS-16.13: without a store it would be an error
         await self.service.initialize()
         user_id = uuid4()
         session = await self.service.start_session(user_id, "assessment", {}, None)
         await self.service.delete_user_data(user_id)
-        state = await self.service.get_session_state(session.session_id)
-        assert state is None
+        with pytest.raises(DiagnosisSessionNotFound):
+            await self.service.get_session_state(session.session_id)
         await self.service.shutdown()
 
     @pytest.mark.asyncio

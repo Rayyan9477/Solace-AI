@@ -29,8 +29,10 @@ Stores:
     reason.
   - ``event_tables``, when ``erase_events`` is given: this service's outbox and dead-letter
     rows about the user (``solace_events.erase_user_events``).
-  - ``oauth_accounts``, when its repository is given: HARD delete of the links to external
-    accounts (migration 004), explicit for the same reason.
+
+The links to external accounts (``oauth_accounts``) are deleted with the users row, in one transaction, and not as a
+store: for a user who signed up with Google the link is the only way in, so it must stay while the account is live
+(WS-14.F4). The report of the erasure still counts them.
 
 This service's own erasure is the first half. The seven services in
 ``EXPECTED_ERASURE_SERVICES`` erase their data on ``user.deleted`` and each answers with
@@ -143,7 +145,6 @@ def build_user_data_erasure(
     *,
     account_token_repository: AccountTokenRepository | None = None,
     erase_events: Callable[[UUID], Awaitable[int]] | None = None,
-    oauth_account_repository: Any = None,
 ) -> UserDataErasure:
     """Build a :class:`UserDataErasure` with the user-service PHI stores registered.
 
@@ -152,7 +153,6 @@ def build_user_data_erasure(
         preferences_repository: Repository owning the ``user_preferences`` table.
         account_token_repository: Repository owning the ``account_tokens`` table.
         erase_events: Deletes this service's event rows about the user.
-        oauth_account_repository: Repository owning the ``oauth_accounts`` table (WS-08.12).
 
     Returns:
         A configured orchestrator; drive it via ``erase(user_id)`` inside ``acting_as_user(user_id)``.
@@ -167,8 +167,6 @@ def build_user_data_erasure(
     erasure.register("clinician_assignments", _by_uuid(user_repository.delete_assignments_for_user))
     if account_token_repository is not None:
         erasure.register("account_tokens", _by_uuid(account_token_repository.delete_for_user))
-    if oauth_account_repository is not None:
-        erasure.register("oauth_accounts", _by_uuid(oauth_account_repository.delete_for_user))
     if erase_events is not None:
         erasure.register("event_tables", _by_uuid(erase_events))
     return erasure

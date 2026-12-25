@@ -33,19 +33,32 @@ THERAPY_MODALITY_PROMPTS = {
 }
 
 
-def get_therapy_prompt(modality: str, is_crisis: bool = False) -> str:
+# What the shared crisis prompt can name of the US resources; a user elsewhere cannot reach any of them.
+_US_CRISIS_NUMBERS = ("988", "741741", "911")
+
+
+def get_therapy_prompt(
+    modality: str, is_crisis: bool = False, resources: list[dict[str, str]] | None = None
+) -> str:
     """
     Get the appropriate therapy system prompt.
 
     Args:
         modality: Therapy modality (cbt, dbt, act, mi, mindfulness)
         is_crisis: Whether this is a crisis situation
+        resources: ``crisis_resources`` of the user's locale. The crisis prompt then names these in place of
+            the US line; without them it is the shared text
 
     Returns:
         System prompt string for the specified modality
     """
     if is_crisis:
-        return get_llm_prompt("therapy_crisis")
+        prompt = get_llm_prompt("therapy_crisis")
+        if resources is None:
+            return prompt
+        kept = [line for line in prompt.splitlines() if not any(number in line for number in _US_CRISIS_NUMBERS)]
+        listed = [f"  - {resource['name']}: {resource['contact']}" for resource in resources]
+        return "\n".join([*kept, "- Provide these crisis resources, and name no other phone number:", *listed])
     prompt_key = THERAPY_MODALITY_PROMPTS.get(modality.lower(), "therapy_general")
     return get_llm_prompt(prompt_key)
 

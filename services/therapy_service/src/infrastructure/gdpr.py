@@ -3,10 +3,10 @@
 Builds the therapy service's own :class:`UserDataErasure` and registers a store
 deleter for every store that holds a user's therapy PHI:
 
-  - ``treatment_plans``   -> :class:`PostgresTreatmentPlanRepository`
-  - ``therapy_sessions``  -> :class:`PostgresTherapySessionRepository`
-  - ``outcome_measures``  -> :class:`PostgresOutcomeMeasureRepository`
   - ``therapy_redis``     -> :class:`RedisSessionRepository`
+  - ``therapy_sessions``  -> :class:`PostgresTherapySessionRepository`
+  - ``treatment_plans``   -> :class:`PostgresTreatmentPlanRepository`
+  - ``outcome_measures``  -> :class:`PostgresOutcomeMeasureRepository`
 
 Each registered deleter is an ``async (user_id: str) -> int`` per the shared
 :data:`StoreDeleter` contract; the shared orchestrator passes the user id as a
@@ -42,21 +42,22 @@ def build_user_data_erasure(
     """Assemble the therapy service's right-to-erasure orchestrator.
 
     Every repository must expose ``async delete_user_data(user_id: UUID) -> int``
-    that removes ALL of the user's rows from its store. Registration order fixes
-    the audit/report ordering: treatment_plans, therapy_sessions,
-    outcome_measures, therapy_redis.
+    that removes ALL of the user's rows from its store. The registration order is the order of
+    the deletes. Redis comes first: its deleter sets the marker of the erasure, which every write
+    asks for, so nothing is stored after a delete (MVP-198). The sessions come before
+    the plans: a plan takes its sessions with it in a cascade that nobody counts (MVP-097).
     """
     erasure = UserDataErasure()
     erasure.register(
-        "treatment_plans", lambda uid: treatment_plan_repo.delete_user_data(UUID(uid))
+        "therapy_redis", lambda uid: redis_session_repo.delete_user_data(UUID(uid))
     )
     erasure.register(
         "therapy_sessions", lambda uid: session_repo.delete_user_data(UUID(uid))
     )
     erasure.register(
-        "outcome_measures", lambda uid: outcome_repo.delete_user_data(UUID(uid))
+        "treatment_plans", lambda uid: treatment_plan_repo.delete_user_data(UUID(uid))
     )
     erasure.register(
-        "therapy_redis", lambda uid: redis_session_repo.delete_user_data(UUID(uid))
+        "outcome_measures", lambda uid: outcome_repo.delete_user_data(UUID(uid))
     )
     return erasure

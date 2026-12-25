@@ -1,7 +1,7 @@
 """Supports MVP-091: memory PHI reads and writes are audited (WS-17.14)."""
 from __future__ import annotations
 
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -25,12 +25,14 @@ from solace_clinical import LEXICON_VERSION, ScreenResult
 from solace_common.enums import CrisisLevel
 from solace_security import middleware as mw
 from solace_security.audit import AuditEventType, AuditOutcome
+from solace_security.audit_runtime import AuditKeyring, AuditWriter
 from solace_security.auth import AuthSettings, InMemoryTokenBlacklist, JWTManager
 from solace_security.service_auth import ServiceAuthSettings, ServiceTokenManager
 
 SECRET = "test-secret-key-32-bytes-long!!!"
 BASE = "/api/v1/memory"
 EVENTS = {"GET": AuditEventType.PHI_READ, "POST": AuditEventType.PHI_WRITE, "DELETE": AuditEventType.PHI_DELETE}
+READS_BY_POST = {f"{BASE}/context", f"{BASE}/retrieve"}  # WS-09.F4
 
 
 def test_supports_mvp_091_context_read_writes_one_audit_row(memory_api, monkeypatch) -> None:
@@ -136,7 +138,7 @@ def test_supports_mvp_091_every_route_with_a_subject_writes_one_row(memory_api, 
     method, path, _body = route
     template = path("{user_id}")
     [(event, kwargs)] = rows
-    assert event == EVENTS[method]
+    assert event == (AuditEventType.PHI_READ if template in READS_BY_POST else EVENTS[method])
     assert kwargs == {
         "actor_id": user_id, "actor_type": "user", "action": f"{method} {template}",
         "outcome": AuditOutcome.SUCCESS, "resource_type": "memory", "subject_user_id": user_id,
@@ -293,3 +295,30 @@ def test_supports_mvp_091_no_row_holds_the_text_of_a_request(memory_api, rows, p
     assert FREE_TEXT not in repr(rows)
     if "session_id" in extra:
         assert extra["session_id"] not in repr(rows)
+
+
+# --- WS-09.F4 ------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("path", sorted(READS_BY_POST))
+def test_ws09_f4_a_refused_and_an_invalid_read_by_post_are_reads(memory_api, roster, rows, path) -> None:
+    caller, patient = str(uuid4()), str(uuid4())
+    client = memory_api(caller)
+    assert client.post(path, json={"user_id": patient, "current_message": "synthetic"}).status_code == 403
+    assert client.post(path, json={"user_id": FREE_TEXT}).status_code == 422
+    assert [(event, kwargs["outcome"]) for event, kwargs in rows] == [
+        (AuditEventType.PHI_READ, AuditOutcome.DENIED), (AuditEventType.PHI_READ, AuditOutcome.FAILURE)]
+    assert FREE_TEXT not in repr(rows)
+
+
+@pytest.mark.parametrize("not_an_id", ["{%s", "uuid:%s", "%s}"], ids=["one-brace", "prefix", "tail"])
+def test_ws09_f4_a_path_the_route_refuses_names_nobody(memory_api, rows, not_an_id) -> None:
+    """``UUID()`` reads a person into such a text; the route's parser does not."""
+    caller, patient = str(uuid4()), uuid4()
+    text = not_an_id % patient
+    assert UUID(text) == patient  # else the case would pass with UUID() as the reader too
+    assert memory_api(caller).get(f"{BASE}/profile/{text}").status_code == 422
+    [(_event, kwargs)] = rows
+    writer = AuditWriter("memory-service", None, AuditKeyring.from_keys("synthetic-key-" + "a" * 32))
+    stored = writer._prepare(_event, **kwargs)
+    assert stored["subject_user_id"] is None

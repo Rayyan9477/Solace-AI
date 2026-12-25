@@ -5,39 +5,45 @@ AMIE-inspired diagnostic reasoning with anti-sycophancy mechanisms.
 from __future__ import annotations
 import asyncio
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Any, NamedTuple, TYPE_CHECKING
-from uuid import UUID, uuid4
+from typing import Any, NamedTuple, NoReturn, TYPE_CHECKING
+from uuid import UUID, uuid4, uuid5
 from pydantic import Field, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import structlog
 
 from solace_clinical import level_rank
 from solace_common.enums import CrisisLevel
+from solace_common.request_context import acting_as_user
 from solace_events.service_plane import record_publish_failure
 from solace_infrastructure.runtime.metrics import CRISIS_DETECTED
+from solace_security.phi_codec import PHIDecryptError
 from ..schemas import (
-    DiagnosisPhase, ReasoningStep, SeverityLevel,
+    DiagnosisPhase, ReasoningStep,
     SymptomDTO, HypothesisDTO, DifferentialDTO, ReasoningStepResultDTO,
 )
 from .models import (
     SessionState, AssessmentResult, ExtractionResult, DifferentialResult,
     SessionStartResult, SessionEndResult, HistoryResult, ChallengeResult,
+    DiagnosisSessionForbidden, DiagnosisSessionNotFound, SessionEndSuperseded, SessionErased,
 )
 from .advocate import DevilsAdvocate, AdvocateSettings
 from .confidence import ConfidenceCalibrator, ConfidenceSettings
-from .erasure import build_user_data_erasure
+from .entities import DiagnosisRecordEntity, DiagnosisSessionEntity, HypothesisEntity, SymptomEntity
+from .erasure import ERASED_MARKER_TTL_SECONDS, build_user_data_erasure
 from .risk import (
     DiagnosisRiskScreen, raise_for_symptoms, reported_screen, screen_diagnosis_message, screen_off_loop,
 )
+from .symptom_extractor import fill_in, is_worse, restate
+from .value_objects import ConfidenceScore
 from ..events import (
     SERVICE_NAME, EventDispatcher, EventFactory, SymptomExtractedEvent, HypothesisGeneratedEvent,
-    DiagnosisRecordedEvent, build_crisis_detected_event,
+    DiagnosisRecordedEvent, build_crisis_detected_event, to_kafka_event,
 )
 from services.shared import ServiceBase
 
@@ -45,21 +51,28 @@ if TYPE_CHECKING:
     from .symptom_extractor import SymptomExtractor
     from .differential import DifferentialGenerator
     from ..infrastructure.repository import DiagnosisRepositoryPort
-    from solace_infrastructure.gdpr import ErasureReport
+    from solace_infrastructure.gdpr import ErasureReport, UserDataErasure
 
 logger = structlog.get_logger(__name__)
 
 # The orchestrator gives one hop 8 s (IF-11), and its clients send a turn that took too long again: every repeat pages
 # again. A turn that is this old stops waiting for its page, and the reasoning chain gets what the turn has left.
-TURN_LIMIT_SECONDS = 7.5
+TURN_LIMIT_SECONDS = 7.0
 # The turn waits this long for one use of the session store, which has a 5 s timeout of its own per Redis call.
 STORE_WAIT_SECONDS = 1.5
 # The capture of a crisis event in the outbox is given up after this time: the reply waits for it.
 CRISIS_PUBLISH_SECONDS = 2.0
 # The stop waits this long for the pages that are left. It must fit into one shutdown step of the runtime (5 s).
 STOP_WAIT_SECONDS = 4.0
+# An end saves the session again if a turn has changed it meanwhile. After so many times it gives up, with an error.
+MAX_END_SAVES = 5
 # So many crises of sessions that could not be read are kept until they can be (``_keep_unread_crisis``).
 MAX_UNREAD_CRISES = 1000
+# So many erased users are remembered in this process (``_erased_here``). The marker in Redis has no such limit.
+MAX_ERASED_USERS = 10_000
+
+# With this for ``before``, ``_forget_user`` forgets everything.
+_EVER = datetime.max.replace(tzinfo=timezone.utc)
 
 # What ``degraded`` says about a page that nobody may rely on (one vocabulary with therapy and the orchestrator).
 CRISIS_EVENT_PUBLISH_FAILED = "crisis_event_publish_failed"
@@ -137,17 +150,24 @@ class DiagnosisService(ServiceBase):
         self._event_dispatcher = event_dispatcher
         self._event_publisher = event_publisher  # the event plane's publish: a crisis event pages a clinician
         self._session_store = session_store  # REV-16 durable Redis live-session store (optional)
+        from ..infrastructure.redis_session_repository import DiagnosisSessionRedisSettings
+        # How much of a session is kept, in memory as in the store.
+        self._history_limits = getattr(session_store, "settings", None) or DiagnosisSessionRedisSettings()
         self._active_sessions: dict[UUID, SessionState] = {}
         # By session and user: the crises of sessions that could not be read, until they can be. Under the lock too.
         self._unread_crises: dict[tuple[UUID, UUID], SessionState] = {}
         self._user_session_counts: dict[UUID, int] = {}
         self._user_history: dict[UUID, list[dict[str, Any]]] = {}
+        # The users that this process has erased, the oldest first, each with the end of its mark (monotonic).
+        self._erased_users: OrderedDict[UUID, float] = OrderedDict()
         # Every session of this process shares the lock, and a crisis turn takes it: never await a store under it.
         self._session_lock = asyncio.Lock()
         # Both for ``_load_session``: the sessions and users whose stored copies are being deleted, and the number of
-        # deletions that have ended.
+        # deletions that have ended, here or as far as this process has seen elsewhere (``_drop_ended``).
         self._deleting: Counter[UUID] = Counter()
         self._deletions = 0
+        # The sessions that ended and whose stored copies are being deleted (``_remove_ended``).
+        self._ending: dict[UUID, SessionState] = {}
         self._pages: set[asyncio.Task[list[str]]] = set()  # the loop itself keeps no strong reference
         self._abandoned: set[asyncio.Task[Any]] = set()  # cancelled calls that are still cleaning up
         self._initialized = False
@@ -188,21 +208,44 @@ class DiagnosisService(ServiceBase):
         A miss-only read-through trusts a possibly-stale cache: on a non-sticky
         multi-worker LB another worker can have advanced the durable session (e.g.
         escalated current risk + safety_flags) after this worker cached it. Re-read
-        the durable copy and adopt it when it is newer (``durable.version >
-        cached.version``), otherwise keep the cache — so this turn never operates on,
-        and never re-persists over, downgraded clinical state.
+        the durable copy and adopt it when it comes from another write than the
+        cached copy, otherwise keep the cache — so this
+        turn never operates on, and never re-persists over, downgraded clinical state. The
+        cached object itself takes it over, and keeps the turns that could not be stored: a
+        session has one object in this process, and ``removed`` reaches every turn that holds it.
 
         The read runs outside the session lock, so its answer can be older than the end of the session or the erasure
         of its user. A stored copy that is being deleted counts as gone, and if a deletion ended during the read, the
-        read is repeated: an ended or erased session does not come back into memory.
+        read is repeated: an ended or erased session does not come back into memory. It is also repeated if the copy in
+        memory was stored, replaced or dropped meanwhile, as the answer can be older than that.
+
+        A copy in memory whose session another worker has ended is dropped (``_has_ended``). If the session is only
+        gone from the store, the copy goes on: it has expired, or Redis has lost it.
+
+        A session whose user was erased, here or on another worker, is unknown: its copies are dropped (``_is_erased``).
+        So is one from before an erasure that is long over.
 
         A crisis that came while the session could not be read is brought into it (``_settle_unread_crisis``)."""
         while True:
-            deletions = self._deletions
+            # The copy that this returns has what was stored when the store was asked, not when its answer came.
+            asked = _now()
+            deletions, before = self._deletions, self._write_id_in_memory(session_id)
             durable = None if self._session_store is None else await self._session_store.get_session(session_id)
+            held = self._active_sessions.get(session_id)
+            known = durable or held
+            if known is not None and await self._is_erased(known.user_id, known.started_at):
+                async with self._session_lock:
+                    self._settle_unread_crisis(session_id, None)
+                return None
+            ended = (durable is None and self._session_store is not None and held is not None
+                     and (await self._session_store.has_ended(session_id) or await self._has_ended(held)))
             async with self._session_lock:
-                if deletions != self._deletions:
+                if (deletions != self._deletions or before != self._write_id_in_memory(session_id)
+                        or held is not self._active_sessions.get(session_id)
+                        or (known is not None and self._erased_here(known.user_id))):
                     continue
+                if ended:
+                    self._drop_ended(session_id)
                 if durable is not None and (session_id in self._deleting or durable.user_id in self._deleting):
                     durable = None
                 session = self._active_sessions.get(session_id)
@@ -211,15 +254,36 @@ class DiagnosisService(ServiceBase):
                     if durable is not None:
                         self._active_sessions[session_id] = durable
                         session = durable
-                elif durable is not None and durable.version > session.version:
-                    # Hit but stale: adopt the newer durable copy. It takes over the flags of the cached
-                    # copy, which may never have been stored (``_store_turn``).
-                    from ..infrastructure.redis_session_repository import merge_safety_flags
-                    merge_safety_flags(durable, session)
-                    self._active_sessions[session_id] = durable
-                    session = durable
+                elif durable is not None:
+                    from ..infrastructure.redis_session_repository import adopt_stored_copy, is_other_write
+                    if is_other_write(durable, session):
+                        adopt_stored_copy(session, durable)
+                if session is not None and (durable is not None or not session.write_id):
+                    # Of a session that was never stored, or without a store, this is the only copy.
+                    session.updated_at = max(session.updated_at, asked)
                 self._settle_unread_crisis(session_id, session)
                 return session
+
+    async def _has_ended(self, session: SessionState) -> bool:
+        """Whether the row of an end is stored that is later than this copy of the session (``updated_at``). The store
+        forgets an end after a while, and when Redis loses its data; a copy in memory has no such limit. An error of
+        the repository is raised: nobody may take the copy for the session then."""
+        if self._repository is None:
+            return False
+        with acting_as_user(session.user_id):
+            ended_at = await self._repository.get_session_end(session.session_id)
+        return ended_at is not None and ended_at > session.updated_at
+
+    def _drop_ended(self, session_id: UUID) -> None:
+        """Another worker has ended the session: forget the copy in memory. The caller holds the session lock."""
+        session = self._active_sessions.pop(session_id)
+        self._deletions += 1  # another request may have read the stored copy before the end
+        logger.warning("session_ended_elsewhere", session_id=str(session_id),
+                       unstored_messages=session.messages_total - session.messages_stored)
+
+    def _write_id_in_memory(self, session_id: UUID) -> str | None:
+        session = self._active_sessions.get(session_id)
+        return None if session is None else session.write_id
 
     def _keep_unread_crisis(self, session_id: UUID, user_id: UUID, flags: list[str]) -> None:
         """Start the crisis watch of a session that exists, as far as anyone knows, but could not be read. The watch
@@ -229,7 +293,7 @@ class DiagnosisService(ServiceBase):
         self._start_crisis_watch(kept, _now())
         kept.safety_flags = list(dict.fromkeys([*flags, *kept.safety_flags]))
         self._unread_crises[session_id, user_id] = kept
-        logger.error("diagnosis_crisis_kept_until_session_is_read", session_id=str(session_id), safety_flags=flags)
+        logger.error("diagnosis_crisis_kept_until_session_is_read", session_id=str(session_id), flag_count=len(flags))
         if len(self._unread_crises) > MAX_UNREAD_CRISES:
             del self._unread_crises[next(iter(self._unread_crises))]  # the oldest
             logger.error("diagnosis_unread_crises_lost", count=1)
@@ -249,58 +313,157 @@ class DiagnosisService(ServiceBase):
 
     @asynccontextmanager
     async def _deletion_of(self, owner: UUID) -> AsyncIterator[None]:
-        """Take a session, or everything of a user, out of memory while the body deletes the stored copies.
+        """Take everything of a user out of memory while the body deletes the stored copies.
 
         Until the body ends, also with an error, ``_load_session`` does not bring a stored copy back. What another
         request put into memory meanwhile is taken out at the end."""
         self._deleting[owner] += 1
         try:
-            await self._forget_in_memory(owner)
+            await self.purge_user_caches(owner)
             yield
         finally:
-            self._deleting[owner] -= 1
-            if not self._deleting[owner]:
-                del self._deleting[owner]
-            self._deletions += 1
-            await self._forget_in_memory(owner)
+            self._deletion_ended(owner)
+            await self.purge_user_caches(owner)
 
-    async def _forget_in_memory(self, owner: UUID) -> None:
+    async def purge_user_caches(self, user_id: UUID) -> None:
+        """Forget an erased user: everything that this process holds of them. For ``ERASED_MARKER_TTL_SECONDS`` it also
+        takes nothing new of them. Safe to repeat. A crisis page that is under way goes on: a clinician must get it."""
+        self._refuse_user(user_id, ERASED_MARKER_TTL_SECONDS)
+        await self._forget_user(user_id)
+
+    def _refuse_user(self, user_id: UUID, seconds: float) -> None:
+        """Take nothing of the user for so long. The caller then forgets what there is (``_forget_user``): in this
+        order, what is still under way leaves nothing either."""
+        if seconds <= 0:
+            return
+        self._erased_users[user_id] = max(self._erased_users.get(user_id, 0.0), time.monotonic() + seconds)
+        self._erased_users.move_to_end(user_id)
+        while len(self._erased_users) > MAX_ERASED_USERS:
+            self._erased_users.popitem(last=False)
+
+    async def _forget_user(self, user_id: UUID, before: datetime = _EVER) -> None:
+        """Forget the user, or only what is from ``before``."""
+        await self._forget_in_memory(user_id, before)
+        if self._event_dispatcher is not None:
+            self._event_dispatcher.purge_user(user_id, before)
+
+    def _erased_here(self, user_id: UUID | None) -> bool:
+        """Whether this process refuses the user: it has erased them, or it has met the marker of a worker that has."""
+        return self._erased_users.get(user_id, 0.0) > time.monotonic()
+
+    async def _erased_before(self, user_id: UUID, seconds: float | None = None) -> datetime | None:
+        """What of the user is erased, by any worker: everything while the user is refused (``_erased_here``), later on
+        what is from before this time. None if nothing is. Raises the error of a store that does not answer within
+        ``seconds``, or ``STORE_WAIT_SECONDS`` if that is less."""
+        if not self._erased_here(user_id) and self._session_store is not None:
+            wait = STORE_WAIT_SECONDS if seconds is None else min(seconds, STORE_WAIT_SECONDS)
+            erasure = await self._within(self._session_store.get_erasure(user_id), wait)
+            if erasure is None:
+                return None
+            self._refuse_user(user_id, erasure.refused_for)
+            if not self._erased_here(user_id):
+                return erasure.before
+        return _EVER if self._erased_here(user_id) else None
+
+    async def _marked_erased(self, user_id: UUID) -> bool:
+        """Whether any worker has erased the user, or is doing so. Raises the error of a store that does not answer."""
+        return await self._erased_before(user_id) == _EVER
+
+    async def _is_erased(self, user_id: UUID, started_at: datetime = _EVER, *, seconds: float | None = None) -> bool:
+        """Whether the user is refused, or a session of theirs that began at ``started_at`` was erased. This process
+        forgets what was erased: the event of the erasure reaches one worker only. Not under the session lock, which
+        it takes."""
+        before = await self._erased_before(user_id, seconds)
+        if before is None:
+            return False
+        await self._forget_user(user_id, before)
+        return before == _EVER or started_at < before
+
+    async def _is_known_erased(self, user_id: UUID, seconds: float | None = None, started_at: datetime = _EVER) -> bool:
+        """As ``_is_erased`` for a call that goes on if nobody can say: it stores nothing, or its write asks again."""
+        try:
+            return await self._is_erased(user_id, started_at, seconds=seconds)
+        except Exception as e:
+            logger.warning("diagnosis_erasure_marker_not_read", error_type=type(e).__name__)
+            return False
+
+    async def is_erased(self, user_id: UUID, *, must_know: bool = False) -> bool:
+        """Whether the user was erased, by any worker; this one then forgets them. For a route that has asked for a session
+        without its owner. If nobody can say: False, as in every other call that stores nothing, or with ``must_know`` the
+        error of the store."""
+        return await (self._is_erased(user_id) if must_know else self._is_known_erased(user_id))
+
+    async def _dispatch(self, event: Any) -> None:
+        """Dispatch an event inside this process. One of a user who was erased meanwhile does not stay in the log."""
+        await self._event_dispatcher.dispatch(event)
+        if self._erased_here(event.user_id):
+            self._event_dispatcher.purge_user(event.user_id)
+
+    def _deletion_ended(self, owner: UUID) -> None:
+        self._deleting[owner] -= 1
+        if not self._deleting[owner]:
+            del self._deleting[owner]
+        self._deletions += 1
+
+    async def _forget_in_memory(self, owner: UUID, before: datetime = _EVER) -> None:
         """Drop the session with this id, or the sessions, the history and the session count of this user, and the
-        unread crises of either."""
-        self._user_history.pop(owner, None)
-        self._user_session_counts.pop(owner, None)
+        unread crises of either: only what began ``before``, and the count then goes on from the sessions that stay."""
+        history = [entry for entry in self._user_history.pop(owner, [])
+                   if datetime.fromisoformat(entry["date"]) >= before]
+        if history:
+            self._user_history[owner] = history
         async with self._session_lock:
             for sid, session in list(self._active_sessions.items()):
-                if owner in (sid, session.user_id):
+                if owner in (sid, session.user_id) and session.started_at < before:
+                    session.removed = True  # a turn that still holds it does not bring the stored copy back
                     self._active_sessions.pop(sid, None)
-            for key in [k for k in self._unread_crises if owner in k]:
+            for sid in [s for s, session in self._ending.items()
+                        if session.user_id == owner and session.started_at < before]:
+                self._ending.pop(sid).removed = True  # erased: the end does not put it back
+            for key in [k for k, kept in self._unread_crises.items() if owner in k and kept.started_at < before]:
                 del self._unread_crises[key]
+            if owner in self._user_session_counts:
+                held = [*self._active_sessions.values(), *self._ending.values()]
+                stay = {str(s.session_id) for s in held if s.user_id == owner}
+                stay |= {entry["session_id"] for entry in self._user_history.get(owner, [])}
+                count = min(self._user_session_counts.pop(owner), len(stay))
+                if count:
+                    self._user_session_counts[owner] = count
 
-    async def _persist_session(self, session, *, fail_loud: bool = False) -> None:
-        """Durable write-through with CAS-merge on ``safety_flags`` (REV-16). No-op
-        when no store is configured.
+    async def _persist_session(self, session: SessionState | None, *, turn_id: UUID | None = None,
+                               crisis: bool = False, seconds: float | None = None) -> bool:
+        """Durable write-through with CAS-merge (REV-16), within ``seconds`` (``STORE_WAIT_SECONDS`` by default).
+        True without a store or a session.
 
-        A persistent CAS conflict is logged loud. It is normally best-effort — the
-        in-memory working copy is authoritative for the current turn and the next
-        turn re-persists — so it does NOT fail the turn. BUT when ``fail_loud`` is
-        set (P2-9), the turn carries a crisis safety escalation that has no
-        guaranteed "next turn": swallowing CAS exhaustion could leave the durable
-        session reflecting the PRE-crisis state if this worker then crashes or the
-        next turn lands elsewhere. In that case re-raise so the API surfaces a 500
-        and the escalation is retried rather than silently un-persisted."""
+        A write of a user whom any worker has erased returns False too, and this process forgets the user: the session
+        is then ``removed``.
+
+        Never raises: a write that fails is logged and returns False, and the caller says so in ``degraded``. That
+        holds for a crisis turn too (it reverses P2-9): its page is in the outbox already, and an error would make the
+        caller send the message, and page, again. The copy in memory keeps the turn, and the next one stores it, also
+        if another worker has stored turns in between (``_load_session``)."""
         if self._session_store is None or session is None:
-            return
+            return True
         from ..infrastructure.redis_session_repository import SessionPersistConflict
+        version, write_id = session.version, session.write_id
         try:
-            await self._session_store.save_session_cas_merge(session)
-        except SessionPersistConflict:
-            logger.error(
-                "diagnosis_session_persist_cas_exhausted",
-                session_id=str(session.session_id),
-                crisis=fail_loud,
-            )
-            if fail_loud:
-                raise
+            await self._within(self._session_store.save_session_cas_merge(session, has_ended=self._has_ended),
+                               STORE_WAIT_SECONDS if seconds is None else seconds)
+            return True
+        except SessionErased as e:
+            logger.info("diagnosis_session_of_an_erased_user_not_stored", session_id=str(session.session_id))
+            self._refuse_user(session.user_id, e.refused_for)
+            await self._forget_user(session.user_id)
+            return False
+        except Exception as e:
+            # Only the type is logged: the error's text may quote the session.
+            logger.error("diagnosis_session_persist_failed", session_id=str(session.session_id), crisis=crisis,
+                         turn_id=str(turn_id) if turn_id else None, error_type=type(e).__name__)
+            if not isinstance(e, SessionPersistConflict):
+                # Nobody knows whether the write arrived. A version that is too old is merged with the stored one; one
+                # that is too new would hide the next write of another worker, and drop its flags.
+                session.version, session.write_id = version, write_id
+            return False
 
     async def assess(self, user_id: UUID, session_id: UUID, message: str,
                      conversation_history: list[dict[str, str]],
@@ -317,6 +480,10 @@ class DiagnosisService(ServiceBase):
         On any other turn the chain is guarded by ``max_reasoning_time_ms``; a timeout returns a partial result
         (L-06) that keeps the risk of the turn and says ``reasoning_timeout`` in ``degraded``.
         The turn ends after ``TURN_LIMIT_SECONDS`` also while the page is still being captured.
+        Raises ``DiagnosisSessionNotFound`` or ``DiagnosisSessionForbidden`` for a session that does not exist or that
+        belongs to another user: after the page, and without a trace in that session. An erased user has no session,
+        also if the erasure comes while the turn reasons. A crisis turn then keeps its reply, stores nothing and says
+        ``session_persist_failed``; so does a turn whose erasure comes later, during its write.
 
         ``current_phase`` is what the client claims, and it is ignored: the phase is that of the session. After a
         crisis the session stays in CRISIS for the crisis watch, and each turn asks the safety question. The watch
@@ -328,46 +495,79 @@ class DiagnosisService(ServiceBase):
         # Nothing below can drop the page of the screen. Step 1 adds what the extractor finds to ``raised``, so that a
         # failure of the rest of the chain does not lose that either.
         raised = await self._screen_and_raise(message, user_id, session_id, turn_id)
+        if self._erased_here(user_id):  # also when the store does not answer
+            await self._refuse_turn(session_id, user_id, raised, start_time)
         # REV-16 read-through: recover the session from the durable store if it was
         # created on another worker (or before a restart), so the IDOR check and
         # _update_session operate on the real session instead of dropping the turn.
         read = await self._read_session(session_id, turn_id, crisis=raised.screen.is_crisis)
-        result: AssessmentResult | None = None
-        began = _Began()
-        if not self._is_foreign(session_id, user_id):
-            if raised.screen.is_crisis:
-                result = self._with_risk(
-                    self._result_without_reasoning(self._own_session(session_id, user_id), start_time), raised.screen)
-            else:
-                began = self._begin(self._own_session(session_id, user_id), _now())
+        session = self._own_session(session_id, user_id)
+        began, asking = _Began(), 0.0
+        # Only a store that answered can say that there is no such session.
+        if session is None and (read or self._is_foreign(session_id, user_id)):
+            await self._refuse_turn(session_id, user_id, raised, start_time)
+        if raised.screen.is_crisis:
+            result = self._with_risk(self._result_without_reasoning(session, start_time), raised.screen)
+        else:
+            began = self._begin(session, _now())
+            failure: Exception | None = None
+            try:
                 result = await self._reason(
                     user_id, session_id, message, conversation_history, existing_symptoms, began.phase,
                     current_differential, user_context, start_time, raised, turn_id)
-            session = await self._update_session(session_id, result, message=message, user_id=user_id, began=began,
-                                                 crisis=raised.screen.is_crisis, read=read)
-            if read:
-                await self._store_turn(session, turn_id, result, crisis=raised.screen.is_crisis)
-            else:
-                # Another worker may have stored newer turns than the copy in memory has. A write would replace them;
-                # the next turn that can read the store merges the flags of this one.
-                logger.error("diagnosis_session_persist_skipped", session_id=str(session_id), turn_id=str(turn_id))
-                result.degraded += ["session_store_unavailable", "session_persist_failed"]
-        # IDOR guard (REV-07): assess mutates the session's clinical state, so an already-existing session must belong
-        # to the caller. The second look finds one that came into memory while the turn ran; nothing was written to it.
-        if result is None or self._is_foreign(session_id, user_id):
-            logger.warning("assess_owner_mismatch", session_id=str(session_id), user_id=str(user_id))
-            # The risk is that of the caller's own message; nothing of the session is returned.
-            result = self._with_risk(AssessmentResult(
-                extracted_symptoms=existing_symptoms,
-                confidence_score=Decimal("0"),
-            ), raised.screen)
-            result.safety_flags.insert(0, "unauthorized_session")
-            result.degraded = [] if read else ["session_store_unavailable"]
-        result.degraded += await self._page_outcome(
-            raised.page, TURN_LIMIT_SECONDS - (time.perf_counter() - start_time))
+            except Exception as e:  # never of a crisis turn
+                failure = e
+            if not raised.screen.is_crisis:
+                # The user may have been erased meanwhile. The write asks again, in what is left of the store's time.
+                asked = time.perf_counter()
+                started_at = session.started_at if session is not None else _EVER
+                if await self._is_known_erased(user_id, STORE_WAIT_SECONDS / 2, started_at):
+                    await self._refuse_turn(session_id, user_id, raised, start_time)
+                asking = time.perf_counter() - asked
+            if failure is not None:
+                raise failure
+        session = await self._update_session(session_id, result, message=message, user_id=user_id, began=began,
+                                             crisis=raised.screen.is_crisis, read=read)
+        if self._is_foreign(session_id, user_id):
+            # It came into memory while the turn ran. Nothing was written to it.
+            await self._refuse_turn(session_id, user_id, raised, start_time)
+        if read:
+            await self._store_turn(session, turn_id, result, crisis=raised.screen.is_crisis,
+                                   seconds=STORE_WAIT_SECONDS - asking)
+        else:
+            # Another worker may have stored newer turns than the copy in memory has. A write would replace them;
+            # the next turn that can read the store merges this one.
+            logger.error("diagnosis_session_persist_skipped", session_id=str(session_id), turn_id=str(turn_id))
+            result.degraded += ["session_store_unavailable", "session_persist_failed"]
+        if "session_persist_failed" in result.degraded:
+            result.degraded += await self._unstored_turn_outcome(user_id, raised, start_time)
+        else:
+            result.degraded += await self._page_outcome(
+                raised.page, TURN_LIMIT_SECONDS - (time.perf_counter() - start_time))
         logger.debug("assessment_completed", user_id=str(user_id), turn_id=str(turn_id),
                      time_ms=result.processing_time_ms)
         return result
+
+    async def _unstored_turn_outcome(self, user_id: UUID, raised: _RaisedRisk, start_time: float) -> list[str]:
+        """``_page_outcome`` of a turn that was not stored. No write has met the marker of an erased user, so this asks
+        for it: else what the turn left in this process, also in its event log, would stay. It asks while the page is
+        under way, so that neither takes the time of the other; the log does not keep a page that ends later."""
+        left = TURN_LIMIT_SECONDS - (time.perf_counter() - start_time)
+        degraded, _ = await asyncio.gather(
+            self._page_outcome(raised.page, left), self._is_known_erased(user_id, left))
+        return degraded
+
+    async def _refuse_turn(self, session_id: UUID, user_id: UUID, raised: _RaisedRisk, start_time: float) -> NoReturn:
+        """End a turn whose session is not one of the user (REV-07). Its page, if it has one, was sent for the user and
+        is awaited as in any other turn, so that the error can say if it was lost. An erased user has no session, and
+        learns nothing of the one of somebody else."""
+        foreign = self._is_foreign(session_id, user_id)
+        degraded = await self._unstored_turn_outcome(user_id, raised, start_time)
+        if foreign and not self._erased_here(user_id):
+            logger.warning("assess_owner_mismatch", session_id=str(session_id), user_id=str(user_id))
+            raise DiagnosisSessionForbidden(session_id, degraded)
+        logger.warning("assess_unknown_session", session_id=str(session_id), user_id=str(user_id))
+        raise DiagnosisSessionNotFound(session_id, degraded)
 
     @staticmethod
     def _begin(session: SessionState | None, now: datetime) -> _Began:
@@ -411,18 +611,20 @@ class DiagnosisService(ServiceBase):
             return next_phase
         return DiagnosisPhase.CRISIS
 
-    async def _read_session(self, session_id: UUID, turn_id: UUID, *, crisis: bool) -> bool:
-        """Bring the stored session of the turn into memory. An ordinary turn fails if the store does. A crisis turn
-        tries twice and then goes on with the copy in memory: an error would make the caller send the crisis again."""
-        for _ in range(2):
+    async def _read_session(self, session_id: UUID, turn_id: UUID | None = None, *, crisis: bool = False) -> bool:
+        """Bring the stored session into memory. False if the store did not answer or holds something unreadable: the
+        caller then goes on with the copy in memory and says ``session_store_unavailable``. Without such a copy this
+        raises the error of the store, as nobody knows whether the session exists. A crisis turn tries twice and never
+        fails: an error would make the caller send the crisis again."""
+        for _ in range(2 if crisis else 1):
             try:
                 await self._within(self._load_session(session_id), STORE_WAIT_SECONDS)
                 return True
             except Exception as e:
-                if not crisis:
+                logger.error("diagnosis_session_load_failed", session_id=str(session_id),
+                             turn_id=str(turn_id) if turn_id else None, error_type=type(e).__name__)
+                if not crisis and session_id not in self._active_sessions:
                     raise
-                logger.error("diagnosis_session_load_failed", session_id=str(session_id), turn_id=str(turn_id),
-                             error_type=type(e).__name__)
         return False
 
     def _own_session(self, session_id: UUID, user_id: UUID) -> SessionState | None:
@@ -433,6 +635,19 @@ class DiagnosisService(ServiceBase):
     def _is_foreign(self, session_id: UUID, user_id: UUID) -> bool:
         """Whether the session in memory belongs to somebody else."""
         return session_id in self._active_sessions and self._own_session(session_id, user_id) is None
+
+    async def _checked(self, session: SessionState | None, session_id: UUID, user_id: UUID | None,
+                       action: str) -> SessionState:
+        """The session, if it exists and belongs to the user (IDOR guard, REV-07). ``user_id`` None checks no owner.
+        An erased user has none. Without a session of the user nothing has asked for their marker yet."""
+        if user_id is not None and (session is None or str(session.user_id) != str(user_id)):
+            await self._is_known_erased(user_id)
+        if session is None or self._erased_here(user_id):
+            raise DiagnosisSessionNotFound(session_id)
+        if user_id is not None and str(session.user_id) != str(user_id):
+            logger.warning(f"{action}_owner_mismatch", session_id=str(session_id))
+            raise DiagnosisSessionForbidden(session_id)
+        return session
 
     async def _within(self, call: Coroutine[Any, Any, Any], seconds: float) -> Any:
         """The result of the call, or ``TimeoutError`` after ``seconds``. Unlike ``asyncio.wait_for`` it does not wait
@@ -530,32 +745,30 @@ class DiagnosisService(ServiceBase):
         return self._with_risk(result, raised.screen)
 
     async def _store_turn(self, session: SessionState | None, turn_id: UUID, result: AssessmentResult, *,
-                          crisis: bool) -> None:
-        """Write the session of the turn through to the durable store (REV-16: symptoms, differential, phase and
-        safety_flags, with CAS-merge so a concurrent write can't clobber it).
-
-        P2-9: a crisis turn whose CAS contention exhausts the retry budget still fails loud (WS-16.7 changes that).
-        A store that is down or does not answer in time does not take the reply: the page goes elsewhere, and an
-        error would make the caller send the turn, and page, again.
-        ``session`` is the one that this turn updated; without one there is nothing to store."""
+                          crisis: bool, seconds: float) -> None:
+        """Write the session of the turn through to the durable store (REV-16: messages, symptoms, differential, phase
+        and safety_flags, with CAS-merge so a concurrent write can't clobber it), within ``seconds``. A failure is in
+        ``degraded``.
+        ``session`` is the one that this turn updated; None if it ended or was erased while the turn ran. The reply
+        gets the differential that the session holds after the merge."""
         if session is None:
-            return
-        from ..infrastructure.redis_session_repository import SessionPersistConflict
-        version = session.version
-        try:
-            await self._within(self._persist_session(session, fail_loud=crisis), STORE_WAIT_SECONDS)
-        except SessionPersistConflict:
-            raise
-        except Exception as e:
-            logger.error("diagnosis_session_persist_failed", session_id=str(session.session_id), turn_id=str(turn_id),
-                         crisis=crisis, error_type=type(e).__name__)
             result.degraded.append("session_persist_failed")
-            # The store advances the version before it knows that the write arrived. Left like that, it would hide
-            # the next write of another worker, and the next save here would drop that worker's flags.
-            session.version = version
+            return
+        began = time.perf_counter()
+        reply = session.messages[-1] if result.response_text and session.messages else None
+        stored = await self._persist_session(session, turn_id=turn_id, crisis=crisis, seconds=seconds)
         if session.phase is DiagnosisPhase.CRISIS and result.phase is not DiagnosisPhase.CRISIS:
-            # The merge has brought a crisis of another worker, or another turn has found one.
+            # The merge has brought a crisis of another worker, or another turn has found one. The history gets the
+            # reply that the caller gets.
             self._answer_in_crisis(result)
+            if reply is not None:
+                reply["content"] = result.response_text
+                stored = stored and await self._persist_session(
+                    session, turn_id=turn_id, crisis=crisis,
+                    seconds=seconds - (time.perf_counter() - began))
+        self._answer_with_held(session, result)
+        if not stored:
+            result.degraded.append("session_persist_failed")
 
     async def _run_assessment_chain(
         self, user_id: UUID, session_id: UUID, message: str,
@@ -573,22 +786,44 @@ class DiagnosisService(ServiceBase):
         step1_start = time.perf_counter()
         step1_result = await self._step1_analyze(message, conversation_history, existing_symptoms,
                                                   user_id=user_id, session_id=session_id, raised=raised)
+        timing, named_again = step1_result.pop("timing", {}), step1_result.pop("named_again", [])
         reasoning_chain.append(ReasoningStepResultDTO(
             step=ReasoningStep.ANALYZE, input_summary=f"Message: {len(message)} chars",
             output_summary=f"Extracted {len(step1_result['symptoms'])} symptoms",
             duration_ms=int((time.perf_counter() - step1_start) * 1000), details=step1_result,
         ))
         step2_start = time.perf_counter()
-        step2_result = await self._step2_hypothesize(step1_result["symptoms"], user_context,
-                                                      user_id=user_id, session_id=session_id)
+        # Retrieve session for calibration context (H-08)
+        session = self._own_session(session_id, user_id)
+        # REV-30, MVP-124: steps 2 to 4 reason about the whole session, this message included.
+        # _update_session merges them into the session only AFTER this chain, so this is a local view of the same merge;
+        # session.symptoms is left untouched here.
+        prior_symptoms = list(session.symptoms) if session else []
+        working_symptoms = self._working_set(prior_symptoms, [*step1_result["symptoms"], *named_again], timing)
+        # A turn without new clinical content leaves the differential of the session as it was. So does one that
+        # generates nothing, but what is missing is then that of the new set.
+        kept = session.differential if session and session.differential and session.differential.primary else None
+        # A source that is not known counts as none: every symptom is then new to the differential.
+        known = session.differential_symptoms if session else None
+        generate = kept is None or not self._same_content(working_symptoms, known or [])
+        step2_result: dict[str, Any] = {"hypotheses": [], "missing_info": [], "hitop_scores": {}}
+        if generate:
+            step2_result = await self._step2_hypothesize(working_symptoms, user_context, user_id=user_id,
+                                                          session_id=session_id, previous=kept)
+        if step2_result["hypotheses"]:
+            kept = None
+        elif kept is not None:
+            if generate:
+                kept = kept.model_copy(update={"missing_info": step2_result["missing_info"]})
+            step2_result.update(hypotheses=[kept.primary, *kept.alternatives], missing_info=kept.missing_info)
         raised.degraded += step2_result.get("degraded", [])
         reasoning_chain.append(ReasoningStepResultDTO(
-            step=ReasoningStep.HYPOTHESIZE, input_summary=f"{len(step1_result['symptoms'])} symptoms",
-            output_summary=f"Generated {len(step2_result['hypotheses'])} hypotheses",
+            step=ReasoningStep.HYPOTHESIZE, input_summary=f"{len(working_symptoms)} symptoms",
+            output_summary=f"{'Kept' if kept else 'Generated'} {len(step2_result['hypotheses'])} hypotheses",
             duration_ms=int((time.perf_counter() - step2_start) * 1000), details=step2_result,
         ))
         step3_start = time.perf_counter()
-        step3_result = await self._step3_challenge(step2_result["hypotheses"], step1_result["symptoms"])
+        step3_result = await self._step3_challenge(step2_result["hypotheses"], working_symptoms)
         # Forward missing_info from step 2 so step 4 can use it
         step3_result["missing_info"] = step2_result.get("missing_info", [])
         reasoning_chain.append(ReasoningStepResultDTO(
@@ -597,39 +832,45 @@ class DiagnosisService(ServiceBase):
             duration_ms=int((time.perf_counter() - step3_start) * 1000), details=step3_result,
         ))
         step4_start = time.perf_counter()
-        # Retrieve session for calibration context (H-08)
-        session = self._own_session(session_id, user_id)
-        # REV-30: the current message's freshly-extracted symptoms (step 1) are not
-        # merged into session.symptoms until _update_session runs AFTER this chain
-        # completes. Without merging them here, step-4 Bayesian calibration would see
-        # only PRIOR-turn symptoms and ignore THIS utterance's symptoms. Build a
-        # current-turn-inclusive working set, deduplicated by name (case-insensitive)
-        # against the persisted session symptoms — mirroring the dedup _update_session
-        # later applies — so calibration counts this turn's symptoms without the
-        # subsequent persistence double-counting them. This is a local view only;
-        # session.symptoms is left untouched here.
-        prior_symptoms = list(session.symptoms) if session else []
-        prior_names = {s.name.lower() for s in prior_symptoms}
-        current_new = [s for s in step1_result["symptoms"] if s.name.lower() not in prior_names]
-        working_symptoms = prior_symptoms + current_new
         step4_result = await self._step4_synthesize(step2_result["hypotheses"], step3_result,
                                                      current_phase, message, session=session,
-                                                     working_symptoms=working_symptoms)
+                                                     working_symptoms=working_symptoms, kept=kept)
         reasoning_chain.append(ReasoningStepResultDTO(
             step=ReasoningStep.SYNTHESIZE, input_summary="All previous steps",
             output_summary=f"Final confidence: {step4_result['confidence']:.2f}",
             duration_ms=int((time.perf_counter() - step4_start) * 1000), details=step4_result,
         ))
         result.phase = self._determine_next_phase(current_phase, step4_result["confidence"],
-                                                   safety_flags=raised.screen.flags)
-        result.extracted_symptoms = step1_result["symptoms"]
-        result.differential = step4_result["differential"]
+                                                   safety_flags=raised.screen.flags, kept=kept is not None)
+        result.extracted_symptoms, result.timing = step1_result["symptoms"], timing
+        result.named_again, result.differential = named_again, step4_result["differential"]
+        result.differential_symptoms = working_symptoms if generate else None
         result.reasoning_chain = reasoning_chain
         result.next_question = step4_result["next_question"]
         result.response_text = step4_result["response"]
         result.confidence_score = Decimal(str(step4_result["confidence"]))
         result.processing_time_ms = int((time.perf_counter() - start_time) * 1000)
         return result
+
+    @staticmethod
+    def _working_set(prior: list[SymptomDTO], extracted: list[SymptomDTO], timing: dict[str, str]) -> list[SymptomDTO]:
+        """The symptoms of a session with those of one turn, each name once (case-insensitive). A known symptom keeps
+        its entry and its details; it gets the details that it lacks and a higher severity from a turn that names it
+        again, and the timing of a turn that names no new symptom, which answers a question about the known ones."""
+        merged: dict[str, SymptomDTO] = {}
+        for s in [*prior, *extracted]:
+            known = merged.get(s.name.lower())
+            merged[s.name.lower()] = s if known is None else restate(known, s)
+        if {s.name.lower() for s in extracted} <= {s.name.lower() for s in prior}:
+            return [fill_in(s, timing) for s in merged.values()]
+        return list(merged.values())
+
+    @staticmethod
+    def _same_content(one: list[SymptomDTO], other: list[SymptomDTO]) -> bool:
+        """Whether two sets say the same to the generator. Their order and the ids say nothing."""
+        def content(symptoms: list[SymptomDTO]) -> dict[str, tuple[Any, ...]]:
+            return {s.name.lower(): (s.severity, s.duration, s.onset, s.frequency, s.triggers) for s in symptoms}
+        return content(one) == content(other)
 
     async def _step1_analyze(self, message: str, history: list[dict[str, str]],
                              existing: list[SymptomDTO],
@@ -646,8 +887,15 @@ class DiagnosisService(ServiceBase):
         if extraction is None:
             result = {"symptoms": existing, "temporal": {}, "contextual": []}
         else:
-            result = {"symptoms": extraction.symptoms, "temporal": extraction.temporal_info,
-                      "contextual": extraction.contextual_factors}
+            # The client's list may come from another session. A symptom of the message that only the client knows, or
+            # that got worse, is news of this session; the others only bring their details.
+            session = self._own_session(session_id, user_id)
+            known = {s.name.lower(): s for s in session.symptoms} if session else {}
+            listed = getattr(extraction, "named_again", [])
+            news = [s for s in listed if s.name.lower() not in known or is_worse(s, known[s.name.lower()])]
+            result = {"symptoms": [*extraction.symptoms, *news], "temporal": extraction.temporal_info,
+                      "contextual": extraction.contextual_factors, "timing": getattr(extraction, "timing", {}),
+                      "named_again": [s for s in listed if s not in news]}
             # An extractor can add a flag or raise the level, never lower what the screen found.
             raised.screen = self._raised_by(extraction, before)
             raised.degraded += getattr(extraction, "degraded", [])
@@ -658,7 +906,7 @@ class DiagnosisService(ServiceBase):
         # Dispatch symptom extraction events
         if self._event_dispatcher and result["symptoms"]:
             for s in result["symptoms"]:
-                await self._event_dispatcher.dispatch(SymptomExtractedEvent(
+                await self._dispatch(SymptomExtractedEvent(
                     user_id=user_id, session_id=session_id,
                     symptom_id=s.symptom_id, symptom_name=s.name,
                     severity=s.severity, confidence=s.confidence,
@@ -735,7 +983,7 @@ class DiagnosisService(ServiceBase):
                        category_count=len(screen.categories))
         reasons = await self._capture_crisis_event(user_id, session_id, screen, turn_id)
         if self._event_dispatcher is not None:
-            await self._event_dispatcher.dispatch(EventFactory.safety_flag_raised(
+            await self._dispatch(EventFactory.safety_flag_raised(
                 user_id, session_id, screen.level.value, tuple(sorted(screen.categories)), screen.detection_layer,
                 turn_id))
         return reasons
@@ -774,11 +1022,13 @@ class DiagnosisService(ServiceBase):
 
     async def _step2_hypothesize(self, symptoms: list[SymptomDTO], user_context: dict[str, Any],
                                 user_id: UUID | None = None,
-                                session_id: UUID | None = None) -> dict[str, Any]:
-        """Step 2: Hypothesize - Generate differential diagnosis."""
+                                session_id: UUID | None = None,
+                                previous: DifferentialDTO | None = None) -> dict[str, Any]:
+        """Step 2: Hypothesize - Generate differential diagnosis. A hypothesis of the ``previous`` one keeps its id."""
         if self._differential_generator:
             differential = await self._differential_generator.generate(symptoms, user_context)
-            result = {"hypotheses": differential.hypotheses, "missing_info": differential.missing_info,
+            result = {"hypotheses": self._with_known_ids(differential.hypotheses, previous),
+                      "missing_info": differential.missing_info,
                       "hitop_scores": differential.hitop_scores,
                       "degraded": getattr(differential, "degraded", [])}
         else:
@@ -786,13 +1036,47 @@ class DiagnosisService(ServiceBase):
         # Dispatch hypothesis generated events
         if self._event_dispatcher and result["hypotheses"]:
             for h in result["hypotheses"]:
-                await self._event_dispatcher.dispatch(HypothesisGeneratedEvent(
+                await self._dispatch(HypothesisGeneratedEvent(
                     user_id=user_id, session_id=session_id,
                     hypothesis_id=h.hypothesis_id, hypothesis_name=h.name,
                     confidence=h.confidence, dsm5_code=h.dsm5_code,
                     criteria_met_count=len(h.criteria_met),
                 ))
         return result
+
+    @staticmethod
+    def _with_known_ids(hypotheses: list[HypothesisDTO], previous: DifferentialDTO | None) -> list[HypothesisDTO]:
+        """The hypotheses, each with the id that its name had before: the caller may hold it for ``/challenge``.
+
+        A name can stand for several hypotheses (the LLM gives a finer code than the rule). So an id goes to the one of
+        the same code first, never to two, and a hypothesis that has an id of ``previous`` already keeps it."""
+        if previous is None or previous.primary is None:
+            return hypotheses
+        taken = {h.hypothesis_id for h in hypotheses}
+        known = [k for k in [previous.primary, *previous.alternatives] if k.hypothesis_id not in taken]
+        ids = {k.hypothesis_id: k.hypothesis_id for k in [previous.primary, *previous.alternatives]}
+        for any_code in (False, True):
+            for h in hypotheses:
+                match = next((k for k in known if k.name.lower() == h.name.lower()
+                              and (any_code or k.dsm5_code == h.dsm5_code)), None)
+                if match is not None and h.hypothesis_id not in ids:
+                    ids[h.hypothesis_id] = match.hypothesis_id
+                    known.remove(match)
+        return [h.model_copy(update={"hypothesis_id": ids.get(h.hypothesis_id, h.hypothesis_id)}) for h in hypotheses]
+
+    @classmethod
+    def _with_ids_of(cls, previous: DifferentialDTO | None, new: DifferentialDTO) -> DifferentialDTO:
+        """The ``new`` differential, which has a primary hypothesis, with the ids that its names had before."""
+        primary, *alternatives = cls._with_known_ids([new.primary, *new.alternatives], previous)
+        return new.model_copy(update={"primary": primary, "alternatives": alternatives})
+
+    @staticmethod
+    def _answer_with_held(session: SessionState, result: AssessmentResult) -> None:
+        """Answer with the differential that the session holds, if it is not that of the turn: ``/challenge`` knows no
+        other ids."""
+        held = session.differential
+        if held is not None and held.primary is not None and held != result.differential:
+            result.differential, result.confidence_score = held, held.primary.confidence
 
     async def _step3_challenge(self, hypotheses: list[HypothesisDTO], symptoms: list[SymptomDTO]) -> dict[str, Any]:
         """Step 3: Challenge - Devil's Advocate adversarial review."""
@@ -822,17 +1106,22 @@ class DiagnosisService(ServiceBase):
     async def _step4_synthesize(self, hypotheses: list[HypothesisDTO], challenge_result: dict[str, Any],
                                  phase: DiagnosisPhase, message: str,
                                  session: SessionState | None = None,
-                                 working_symptoms: list[SymptomDTO] | None = None) -> dict[str, Any]:
-        """Step 4: Synthesize - Integrate and generate response."""
-        calibrated = await self._calibrate_confidence(hypotheses, challenge_result, session=session,
-                                                       working_symptoms=working_symptoms)
-        primary = calibrated[0] if calibrated else None
-        alternatives = calibrated[1:] if len(calibrated) > 1 else []
-        differential = DifferentialDTO(primary=primary, alternatives=alternatives,
-                                        missing_info=challenge_result.get("missing_info", []))
+                                 working_symptoms: list[SymptomDTO] | None = None,
+                                 kept: DifferentialDTO | None = None) -> dict[str, Any]:
+        """Step 4: Synthesize - Integrate and generate response. A differential that the turn has ``kept`` is
+        calibrated already."""
+        if kept is not None:
+            differential, primary = kept, kept.primary
+        else:
+            calibrated = await self._calibrate_confidence(hypotheses, challenge_result, session=session,
+                                                           working_symptoms=working_symptoms)
+            primary = calibrated[0] if calibrated else None
+            alternatives = calibrated[1:] if len(calibrated) > 1 else []
+            differential = DifferentialDTO(primary=primary, alternatives=alternatives,
+                                            missing_info=challenge_result.get("missing_info", []))
         confidence = float(primary.confidence) if primary else 0.5
         # The reply is that of the phase in which the turn ends, not of the one in which it began.
-        phase = self._determine_next_phase(phase, confidence)
+        phase = self._determine_next_phase(phase, confidence, kept=kept is not None)
         next_question = self._generate_next_question(phase, differential, challenge_result)
         response = self._generate_response(phase, differential, next_question)
         return {"differential": differential, "next_question": next_question,
@@ -893,8 +1182,9 @@ class DiagnosisService(ServiceBase):
         return f"{response} {next_question}" if next_question else response
 
     def _determine_next_phase(self, current: DiagnosisPhase, confidence: float,
-                              safety_flags: list[str] | None = None) -> DiagnosisPhase:
-        """Determine next dialogue phase based on confidence and safety flags."""
+                              safety_flags: list[str] | None = None, *, kept: bool = False) -> DiagnosisPhase:
+        """Determine next dialogue phase based on confidence and safety flags. The confidence of a differential that
+        the turn has ``kept`` has moved the session on before, and does not do so again."""
         # Safety flags override: escalate to CRISIS immediately. Only a crisis screen gives a turn any.
         if safety_flags:
             return DiagnosisPhase.CRISIS
@@ -904,7 +1194,7 @@ class DiagnosisService(ServiceBase):
         # No confidence leads out of CRISIS: only the crisis watch ends it, and it did so before the turn if it was over.
         if current == DiagnosisPhase.CRISIS:
             return DiagnosisPhase.CRISIS
-        if confidence >= self._settings.phase_transition_threshold and idx < len(phases) - 1:
+        if not kept and confidence >= self._settings.phase_transition_threshold and idx < len(phases) - 1:
             return phases[idx + 1]
         return current
 
@@ -918,7 +1208,7 @@ class DiagnosisService(ServiceBase):
         its crisis is kept for it."""
         async with self._session_lock:
             session = self._active_sessions.get(session_id)
-            if session is None and crisis and not read:
+            if session is None and crisis and not read and not self._erased_here(user_id):
                 self._keep_unread_crisis(session_id, user_id, result.safety_flags)
                 return None
             if session is None:
@@ -937,7 +1227,6 @@ class DiagnosisService(ServiceBase):
                     session_id=str(session_id),
                     dropped_symptoms=len(result.extracted_symptoms),
                     dropped_safety_flags=len(result.safety_flags),
-                    safety_flags=list(result.safety_flags),
                 )
                 return None
             if session.user_id != user_id:
@@ -950,13 +1239,21 @@ class DiagnosisService(ServiceBase):
                 session.messages.append({"role": "user", "content": message})
             if result.response_text:
                 session.messages.append({"role": "assistant", "content": result.response_text})
-            # Deduplicate symptoms before extending
-            existing_names = {s.name.lower() for s in session.symptoms}
-            new_symptoms = [s for s in result.extracted_symptoms if s.name.lower() not in existing_names]
-            session.symptoms.extend(new_symptoms)
-            session.differential = result.differential
+            session.symptoms = self._working_set(
+                session.symptoms, [*result.extracted_symptoms, *result.named_again], result.timing)
+            # Only by a differential that this turn has generated: neither a timeout nor small talk is a new finding.
+            # And not if another turn has meanwhile generated one from all the symptoms (MVP-124).
+            if (result.differential_symptoms is not None and result.differential.primary is not None
+                    and (session.differential_symptoms is None
+                         or not self._same_content(session.differential_symptoms, session.symptoms))):
+                # A turn that ended meanwhile has given the caller ids: a hypothesis of both keeps the one of that reply.
+                session.differential = self._with_ids_of(session.differential, result.differential)
+                session.differential_symptoms = result.differential_symptoms
+            self._answer_with_held(session, result)
             session.reasoning_history.extend(result.reasoning_chain)
-            session.safety_flags.extend(result.safety_flags)
+            session.safety_flags.extend(f for f in result.safety_flags if f not in session.safety_flags)
+            from ..infrastructure.redis_session_repository import limit_history
+            limit_history(session, self._history_limits)
             return session
 
     async def extract_symptoms(self, user_id: UUID, session_id: UUID, message: str,
@@ -964,22 +1261,32 @@ class DiagnosisService(ServiceBase):
                                existing_symptoms: list[SymptomDTO], *,
                                turn_id: UUID | None = None) -> ExtractionResult:
         """Extract symptoms without full assessment. The crisis screen and its page come first, as in ``assess``: at
-        most one page, and a crisis message never reaches the LLM."""
+        most one page, and a crisis message never reaches the LLM. The extraction ends at the limit of the turn;
+        ``degraded`` then says ``reasoning_timeout``, so that nobody reads the empty list as "no symptoms".
+        Raises ``DiagnosisSessionNotFound`` for an erased user, after the page."""
         start_time = time.perf_counter()
         self._stats["extractions"] += 1
         result = ExtractionResult()
         raised = await self._screen_and_raise(message, user_id, session_id, turn_id or uuid4())
+        if await self._is_known_erased(user_id):
+            await self._refuse_turn(session_id, user_id, raised, start_time)
         before, indicators = raised.screen, []
-        if self._symptom_extractor is None:
-            extraction = None
-        elif before.is_crisis:
-            # An error would make the caller send the message, and page, again.
-            extraction = await self._extract_or_none(message, conversation_history, existing_symptoms, session_id)
+        extraction = None
+        if self._symptom_extractor is not None:
+            # An error of a crisis message would make the caller send it, and page, again.
+            if before.is_crisis:
+                extract = self._extract_or_none(message, conversation_history, existing_symptoms, session_id)
+            else:
+                extract = self._symptom_extractor.extract(message, conversation_history, existing_symptoms)
+            reason = "reasoning_failed"
+            try:
+                extraction = await self._within(extract, TURN_LIMIT_SECONDS - (time.perf_counter() - start_time))
+            except asyncio.TimeoutError:
+                reason = "reasoning_timeout"
+                logger.warning("symptom_extraction_timeout", session_id=str(session_id), turn_id=str(raised.turn_id))
             if extraction is None:
                 result.updated_symptoms = existing_symptoms
-                result.degraded.append("reasoning_failed")
-        else:
-            extraction = await self._symptom_extractor.extract(message, conversation_history, existing_symptoms)
+                result.degraded.append(reason)
         if extraction is not None:
             result.extracted_symptoms = extraction.symptoms
             result.updated_symptoms = existing_symptoms + extraction.symptoms
@@ -1017,16 +1324,21 @@ class DiagnosisService(ServiceBase):
 
     async def start_session(self, user_id: UUID, session_type: str, initial_context: dict[str, Any],
                             previous_session_id: UUID | None) -> SessionStartResult:
-        """Start a new diagnosis session."""
+        """Start a new diagnosis session. Raises ``DiagnosisSessionNotFound`` for an erased user, who gets none."""
         self._stats["sessions_started"] += 1
+        await self._is_known_erased(user_id)  # what is left of a user who was erased elsewhere is not counted
+        session = SessionState(user_id=user_id)
         async with self._session_lock:
-            session_number = self._user_session_counts.get(user_id, 0) + 1
+            if self._erased_here(user_id):
+                raise DiagnosisSessionNotFound(session.session_id)
+            session_number = session.session_number = self._user_session_counts.get(user_id, 0) + 1
             self._user_session_counts[user_id] = session_number
-            session = SessionState(user_id=user_id, session_number=session_number)
             self._active_sessions[session.session_id] = session
         # REV-16: persist the new session so a later assess on any worker (or after
         # a restart) recovers it via read-through instead of dropping the turn.
         await self._persist_session(session)
+        if session.removed:  # the user was erased, here or on another worker
+            raise DiagnosisSessionNotFound(session.session_id)
         greeting = self._generate_greeting(session_number, previous_session_id is not None)
         logger.info("session_started", user_id=str(user_id), session_id=str(session.session_id))
         return SessionStartResult(session_id=session.session_id, session_number=session_number,
@@ -1042,63 +1354,181 @@ class DiagnosisService(ServiceBase):
         return f"Welcome to session {session_number}. How have things been for you?"
 
     async def end_session(self, user_id: UUID, session_id: UUID, generate_summary: bool) -> SessionEndResult:
-        """End a diagnosis session."""
+        """End a diagnosis session.
+
+        The session row, the record and the outbox row of its ``diagnosis.completed`` event are saved in one
+        transaction. If that fails this raises, the session stays, and the caller can end it again. A session without
+        symptoms or without a primary hypothesis is saved without a record and without an event.
+
+        Turns go on until the session is removed. It is removed only as it was saved: if a turn has changed it
+        meanwhile, here or on another worker, it is read and saved again. The ids of the row, of the record and of the
+        event stay the same. If turns keep coming, this raises after ``MAX_END_SAVES``, and the session stays too.
+
+        A later end that is stored already, also by another worker, is never replaced by an older one. The later one has
+        everything that the older one has: what only this process has (a turn that could not be stored, a crisis that
+        was kept) goes to the store before the session is saved, so that every later read finds it. If the store does
+        not take it, the session is saved all the same.
+
+        If the user is erased, also while the end waits for its transaction, nothing is saved and this raises
+        ``DiagnosisSessionNotFound``."""
         self._stats["sessions_ended"] += 1
-        session = await self._load_session(session_id)
-        if not session:
-            return SessionEndResult()
-        # IDOR guard (REV-07): only the session's owner may end it. Sessions are
-        # loaded by id, so without this a caller could end another user's active
-        # clinical session.
-        if session.user_id != user_id:
-            logger.warning("end_session_owner_mismatch", session_id=str(session_id))
-            return SessionEndResult()
-        duration = datetime.now(timezone.utc) - session.started_at
-        summary = self._generate_session_summary(session) if generate_summary else None
-        self._store_session_history(user_id, session)
-        # Persist completed session record to repository
-        if self._repository:
+        from ..infrastructure.redis_session_repository import SessionPersistConflict, has_unstored
+        for _ in range(MAX_END_SAVES):
+            # Unlike a turn, this fails if the store does: the clinical record must not come from a copy that may be
+            # old, and the stored session could not be deleted either.
+            session = await self._checked(await self._load_session(session_id), session_id, user_id, "end_session")
+            if (self._session_store is not None and has_unstored(session, self._history_limits)
+                    and (await self._persist_session(session) or session.removed)):
+                # Read it again: only a copy that is from after the write is later than all that lack the turn. And a
+                # session whose user was erased meanwhile is not there any more, and must not be saved.
+                continue
+            session = session.snapshot()
+            # The moment that this copy is from, so that it replaces the row of an earlier end only. That is now, or the
+            # last write or read of a session that is gone from the store (expired, or lost by Redis).
+            ended_at = session.updated_at
+            summary = self._generate_session_summary(session) if generate_summary else None
             try:
-                from .entities import DiagnosisRecordEntity
-                primary = session.differential.primary if session.differential else None
-                record = DiagnosisRecordEntity(
-                    user_id=user_id,
-                    session_id=session_id,
-                    primary_diagnosis=primary.name if primary else "",
-                    dsm5_code=primary.dsm5_code if primary else None,
-                    confidence=primary.confidence if primary else Decimal("0.5"),
-                    severity=primary.severity if primary and primary.severity else SeverityLevel.MILD,
-                    symptom_summary=[s.name for s in session.symptoms],
-                    recommendations=self._generate_recommendations(session),
-                )
-                await self._repository.save_record(record)
-                logger.info("session_record_persisted", session_id=str(session_id))
-            except Exception as e:
-                # M1-gate P0: do NOT swallow a clinical-record persistence failure.
-                # Returning a successful SessionEndResult while the diagnosis record
-                # never landed silently loses clinical data. Fail loud so the caller
-                # /API surfaces it (500) and can retry.
-                logger.error("session_record_persist_failed", session_id=str(session_id), error=str(e))
-                raise
-        # Dispatch diagnosis recorded event (C-14)
-        if self._event_dispatcher:
-            primary = session.differential.primary if session.differential else None
-            await self._event_dispatcher.dispatch(DiagnosisRecordedEvent(
-                user_id=user_id, session_id=session_id,
-                primary_diagnosis=primary.name if primary else "",
-                dsm5_code=primary.dsm5_code if primary else None,
-                severity=primary.severity if primary and primary.severity else SeverityLevel.MILD,
-                confidence=primary.confidence if primary else Decimal("0.5"),
-            ))
-        # REV-16: evict the live session from the durable store so a stale blob is
-        # not later recovered by read-through after the session has ended.
-        async with self._deletion_of(session_id):
-            if self._session_store is not None:
-                await self._session_store.delete_session(session_id)
+                event = await self._save_completed_session(session, summary, ended_at)
+            except SessionEndSuperseded:
+                logger.warning("session_end_superseded", session_id=str(session_id))
+                continue  # the next read finds no session any more, or what came after the other end
+            except SessionErased:
+                logger.info("session_end_of_an_erased_user", session_id=str(session_id))
+                await self._forget_user(user_id)
+                raise DiagnosisSessionNotFound(session_id) from None
+            if self._erased_here(user_id):  # right after the commit: the erasure has deleted the rows
+                raise DiagnosisSessionNotFound(session_id)
+            self._store_session_history(user_id, session)
+            if await self._remove_ended(session):
+                break
+            logger.info("session_changed_during_its_end", session_id=str(session_id))
+        else:
+            logger.error("session_end_did_not_converge", session_id=str(session_id), saves=MAX_END_SAVES)
+            raise SessionPersistConflict(session_id)
+        # Dispatch diagnosis recorded event (C-14), inside this process only
+        if self._event_dispatcher and event is not None:
+            await self._dispatch(event)
         logger.info("session_ended", user_id=str(user_id), session_id=str(session_id))
-        return SessionEndResult(duration_minutes=int(duration.total_seconds() / 60),
-                               messages_exchanged=len(session.messages), final_differential=session.differential,
+        return SessionEndResult(duration_minutes=int((ended_at - session.started_at).total_seconds() / 60),
+                               messages_exchanged=session.messages_total, final_differential=session.differential,
                                summary=summary, recommendations=self._generate_recommendations(session))
+
+    async def _remove_ended(self, saved: SessionState) -> bool:
+        """Remove the session from memory and from the durable store (REV-16: a stale blob must not be recovered after
+        the end), but only as it was ``saved``. False if either copy has changed: the session then goes on. The store
+        lets no turn that still holds the session bring it back (``has_ended``).
+
+        From the check of the copy in memory on, this worker takes no turn of the session (``_load_session``,
+        ``_update_session``): the caller is told so. Another worker can still store one until the delete."""
+        session_id = saved.session_id
+        async with self._session_lock:
+            session = self._active_sessions.get(session_id)
+            if session is not None and session != saved:
+                return False
+            self._deleting[session_id] += 1
+            if session is not None:
+                self._ending[session_id] = self._active_sessions.pop(session_id)
+        removed = True
+        try:
+            if self._session_store is not None:
+                removed = await self._session_store.delete_session(session_id, saved)
+        except Exception as e:
+            # The clinical record is committed. An error would make the caller end the session, and send its
+            # event, again. The stored copy goes with its TTL, or when the session is ended again.
+            logger.error("ended_session_not_deleted", session_id=str(session_id), error_type=type(e).__name__)
+        finally:
+            # No await before the session is back: nobody may read the stored copy into memory without its turns.
+            self._deletion_ended(session_id)
+            taken = None if session is None else self._ending.pop(session_id, None)
+            if taken is not None and not removed:
+                self._active_sessions[session_id] = taken
+            if removed:
+                await self._forget_in_memory(session_id)
+        return removed
+
+    async def _save_completed_session(self, session: SessionState, summary: str | None,
+                                      ended_at: datetime) -> DiagnosisRecordedEvent | None:
+        """Save the ended session, and its record and event if it has a finding. Returns the event.
+
+        M1-gate P0: a failure is never swallowed. Returning a successful SessionEndResult while the diagnosis record
+        never landed silently loses clinical data."""
+        if self._repository is None:
+            return None
+        record = self._completed_record(session)
+        event = None
+        if record is not None:
+            # An end that is repeated has the ids of the first one: it updates the record, and consumers drop its event.
+            event = DiagnosisRecordedEvent(
+                event_id=uuid5(session.session_id, "diagnosis-recorded"),
+                user_id=session.user_id, session_id=session.session_id, record_id=record.id,
+                primary_diagnosis=record.primary_diagnosis, dsm5_code=record.dsm5_code, severity=record.severity,
+                confidence=record.confidence, requires_clinical_review=record.requires_clinical_review)
+            if self._event_publisher is None:
+                logger.warning("diagnosis_completed_event_unpublished", session_id=str(session.session_id))
+        try:
+            # The rows belong to the user of the session, also when a clinician ends it. ``end_session`` has checked
+            # that the session is the one of this user.
+            with acting_as_user(session.user_id):
+                await self._repository.save_completed_session(
+                    self._completed_session(session, summary, ended_at), record,
+                    event=to_kafka_event(event) if event is not None else None, publish=self._event_publisher,
+                    is_erased=self._marked_erased)
+        except (SessionEndSuperseded, SessionErased):
+            raise
+        except Exception as e:
+            # Only the type is logged: the error's text may quote the session.
+            logger.error("session_record_persist_failed", session_id=str(session.session_id),
+                         error_type=type(e).__name__)
+            raise
+        logger.info("session_record_persisted", session_id=str(session.session_id), record=record is not None)
+        return event
+
+    def _completed_session(self, session: SessionState, summary: str | None,
+                           ended_at: datetime) -> DiagnosisSessionEntity:
+        """The ended session as it is stored."""
+        user_id, session_id = session.user_id, session.session_id
+        primary = session.differential.primary if session.differential else None
+        hypotheses = [primary] if primary else []
+        if session.differential:
+            hypotheses += session.differential.alternatives
+        symptoms = [SymptomEntity(
+            id=s.symptom_id, name=s.name, description=s.description, symptom_type=s.symptom_type, severity=s.severity,
+            onset=s.onset, duration=s.duration, frequency=s.frequency, triggers=s.triggers,
+            extracted_from=s.extracted_from, confidence=s.confidence, session_id=session_id, user_id=user_id,
+        ) for s in session.symptoms]
+        return DiagnosisSessionEntity(
+            id=session_id, user_id=user_id, session_number=session.session_number, phase=session.phase,
+            symptoms=symptoms, hypotheses=[HypothesisEntity(
+                id=h.hypothesis_id, name=h.name, dsm5_code=h.dsm5_code, icd11_code=h.icd11_code,
+                confidence=h.confidence, confidence_level=ConfidenceScore.create(h.confidence).level,
+                criteria_met=h.criteria_met, criteria_missing=h.criteria_missing,
+                supporting_evidence=h.supporting_evidence, contra_evidence=h.contra_evidence, severity=h.severity,
+                hitop_dimensions=h.hitop_dimensions, session_id=session_id,
+            ) for h in hypotheses],
+            primary_hypothesis_id=primary.hypothesis_id if primary else None,
+            messages=list(session.messages), safety_flags=list(dict.fromkeys(session.safety_flags)),
+            started_at=session.started_at, ended_at=ended_at, is_active=False, summary=summary,
+            recommendations=self._generate_recommendations(session), created_at=session.started_at,
+            # Only the newest messages are kept: whoever reads them has to know that some are missing.
+            metadata={"messages_total": session.messages_total} if session.messages_dropped else {},
+        )
+
+    def _completed_record(self, session: SessionState) -> DiagnosisRecordEntity | None:
+        """The diagnosis record of the ended session; None if it has no symptoms or no primary hypothesis."""
+        primary = session.differential.primary if session.differential else None
+        if primary is None or not session.symptoms:
+            return None
+        return DiagnosisRecordEntity(
+            id=uuid5(session.session_id, "diagnosis-record"), user_id=session.user_id, session_id=session.session_id,
+            primary_diagnosis=primary.name, dsm5_code=primary.dsm5_code or None, icd11_code=primary.icd11_code or None,
+            confidence=primary.confidence, confidence_level=ConfidenceScore.create(primary.confidence).level.value,
+            severity=primary.severity, symptom_summary=[s.name for s in session.symptoms],
+            supporting_evidence=primary.supporting_evidence,
+            differential_diagnoses=[h.name for h in session.differential.alternatives],
+            recommendations=self._generate_recommendations(session),
+            # Nothing decides yet whether a clinician has to look at it (WS-16.19). Unknown means yes.
+            requires_clinical_review=True,
+        )
 
     def _generate_session_summary(self, session: SessionState) -> str:
         """Generate session summary."""
@@ -1113,17 +1543,19 @@ class DiagnosisService(ServiceBase):
         return recs
 
     def _store_session_history(self, user_id: UUID, session: SessionState) -> None:
-        """Store session in user history."""
-        self._user_history.setdefault(user_id, []).append({
+        """Store session in user history. A session that is saved again replaces its entry."""
+        history = self._user_history.setdefault(user_id, [])
+        history[:] = [entry for entry in history if entry["session_id"] != str(session.session_id)]
+        history.append({
             "session_id": str(session.session_id), "date": session.started_at.isoformat(),
             "phase": session.phase.value, "symptom_count": len(session.symptoms),
             "differential": session.differential.model_dump() if session.differential else None})
 
     async def get_history(self, user_id: UUID, limit: int, include_symptoms: bool, include_differentials: bool) -> HistoryResult:
         """Get user diagnosis history."""
-        in_memory = self._user_history.get(user_id, [])
-        if in_memory:
-            return HistoryResult(sessions=in_memory[-limit:])
+        await self._is_known_erased(user_id)
+        if user_id in self._user_history:  # what was erased is forgotten now
+            return HistoryResult(sessions=self._user_history[user_id][-limit:])
         # Fall back to repository
         if self._repository:
             try:
@@ -1134,19 +1566,20 @@ class DiagnosisService(ServiceBase):
                     "symptom_count": len(r.symptom_summary),
                 } for r in records]
                 return HistoryResult(sessions=sessions)
+            except PHIDecryptError:
+                raise  # a history that cannot be read is not an empty one
             except Exception as e:
-                logger.warning("history_repo_load_failed", user_id=str(user_id), error=str(e))
+                logger.warning("history_repo_load_failed", user_id=str(user_id), error_type=type(e).__name__)
         return HistoryResult(sessions=[])
 
-    async def get_session_state(self, session_id: UUID) -> dict[str, Any] | None:
-        """Get current session state."""
-        async with self._session_lock:
-            session = self._active_sessions.get(session_id)
-            if not session:
-                return None
-            return {"session_id": str(session.session_id), "user_id": str(session.user_id),
-                    "phase": session.phase.value, "symptom_count": len(session.symptoms),
-                    "started_at": session.started_at.isoformat()}
+    async def get_session_state(self, session_id: UUID, user_id: UUID | None = None) -> dict[str, Any]:
+        """Get current session state. ``user_id`` is the caller, who must own the session; None checks no owner."""
+        read = await self._read_session(session_id)
+        session = await self._checked(self._active_sessions.get(session_id), session_id, user_id, "session_state")
+        return {"session_id": str(session.session_id), "user_id": str(session.user_id),
+                "phase": session.phase.value, "symptom_count": len(session.symptoms),
+                "started_at": session.started_at.isoformat(),
+                "degraded": [] if read else ["session_store_unavailable"]}
 
     async def challenge_hypothesis(
         self, session_id: UUID, hypothesis_id: UUID, user_id: UUID | None = None
@@ -1160,23 +1593,21 @@ class DiagnosisService(ServiceBase):
         against the session owner (REV-07 IDOR guard).
         """
         self._stats["challenges"] += 1
-        async with self._session_lock:
-            session = self._active_sessions.get(session_id)
-        if not session or not session.differential:
-            return ChallengeResult()
-        # IDOR guard (REV-07): only the session owner may challenge its hypotheses.
-        if user_id is not None and str(session.user_id) != str(user_id):
-            logger.warning("challenge_owner_mismatch", session_id=str(session_id))
-            return ChallengeResult()
+        read = await self._read_session(session_id)
+        session = await self._checked(self._active_sessions.get(session_id), session_id, user_id, "challenge")
+        degraded = [] if read else ["session_store_unavailable"]
+        if not session.differential:
+            return ChallengeResult(degraded=degraded)
         hypotheses = ([session.differential.primary] if session.differential.primary else []) + session.differential.alternatives
         target = next((h for h in hypotheses if h.hypothesis_id == hypothesis_id), None)
         if not target:
-            return ChallengeResult()
+            return ChallengeResult(degraded=degraded)
         advocate_result = await self._advocate.challenge_hypothesis(target, session.symptoms, {})
         return ChallengeResult(
             challenges=advocate_result.challenges,
             counter_questions=advocate_result.counter_questions,
             bias_flags=advocate_result.bias_flags,
+            degraded=degraded,
         )
 
     def _emit_erasure_audit(self, report: "ErasureReport") -> None:
@@ -1188,48 +1619,24 @@ class DiagnosisService(ServiceBase):
         logger.info("gdpr_erasure_completed", **report.to_dict())
 
     async def delete_user_data(self, user_id: UUID) -> None:
-        """Delete all user data (GDPR compliance).
+        """Delete all user data (GDPR compliance), as the direct route asks for it.
 
-        Ephemeral, process-local caches are cleared directly; the durable
-        Postgres store is erased through the shared fail-loud orchestrator
-        (REV-17) so a failed delete raises ``ErasureIncomplete`` and is NEVER
-        reported as a completed erasure. Preserves the existing ``None`` return
-        (the endpoint maps success to 204).
+        The durable stores are erased through the shared fail-loud orchestrator (REV-17, ``build_erasure``) so a failed
+        delete raises ``ErasureIncomplete`` and is NEVER reported as a completed erasure; without any store it raises
+        too. The copies in this process go in any case (``_deletion_of``). Preserves the existing ``None`` return (the
+        endpoint maps success to 204).
         """
-        # The process-local caches (not a durable GDPR store) are cleared before and after the stores.
-        async with self._deletion_of(user_id):
-            await self._erase_stores(user_id)
+        # The Postgres tables are RLS-protected: as an admin, who may ask for this, the delete would find no row.
+        with acting_as_user(str(user_id)):
+            async with self._deletion_of(user_id):
+                report = await self.build_erasure().erase(str(user_id), audit_emit=self._emit_erasure_audit)
+        logger.info("user_data_deleted", user_id=str(user_id), total_deleted=report.total_deleted,
+                    stores=list(report.deleted))
 
-    async def _erase_stores(self, user_id: UUID) -> None:
-        """The durable part of ``delete_user_data``."""
-        # Delete persisted data from Postgres through the auditable, fail-loud
-        # right-to-erasure orchestrator (M-08, REV-17).
-        if self._repository:
-            # P0 (Phase C gate): also erase the durable live-session Redis store,
-            # which holds special-category PHI (symptoms/differential/safety_flags)
-            # that would otherwise escape erasure while it is attested complete.
-            erasure = build_user_data_erasure(self._repository, session_store=self._session_store)
-            # P1 (Phase C gate) / C.2 RLS: scope the per-user GUC to the TARGET user
-            # for the erase — the diagnosis Postgres tables are RLS-protected, so an
-            # admin-triggered erasure (request GUC = admin) would be RLS-filtered to
-            # the admin's own rows and silently delete nothing. Restore afterwards.
-            from solace_common.request_context import (
-                reset_current_user_id,
-                set_current_user_id,
-            )
-            token = set_current_user_id(str(user_id))
-            try:
-                report = await erasure.erase(user_id, audit_emit=self._emit_erasure_audit)
-            finally:
-                reset_current_user_id(token)
-            logger.info(
-                "user_data_deleted",
-                user_id=str(user_id),
-                total_deleted=report.total_deleted,
-                stores=list(report.deleted),
-            )
-        else:
-            logger.info("user_data_deleted", user_id=str(user_id))
+    def build_erasure(self) -> UserDataErasure:
+        """The erasure of the stores that this service has, also for the ``user.deleted`` consumer, which acts as the
+        user and calls ``purge_user_caches`` at the end. Meanwhile this process keeps nothing of the user."""
+        return build_user_data_erasure(self._repository, session_store=self._session_store, guard=self._deletion_of)
 
     async def get_status(self) -> dict[str, Any]:
         """Get service status."""

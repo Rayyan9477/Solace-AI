@@ -11,9 +11,6 @@ source. These tests prevent silent regressions in a future refactor:
          LLM+LIWC signal. Phase-B B-4 dropped RoBERTa to 0.0 until a real
          checkpoint ships (LLM=0.6, LIWC=0.4). See REV-15/B-4.
   - H-25 Personality agent calls the ``/api/v1/personality/...`` prefix.
-  - H-43 Orchestrator safety check payload uses the lowercase
-         ``full_assessment`` value so the safety service's API
-         validator accepts it.
 """
 from __future__ import annotations
 
@@ -87,25 +84,4 @@ class TestH25PersonalityAgentUrlPrefix:
         )
         assert "/api/v1/personality/style" in src, (
             "H-25: personality agent must POST to /api/v1/personality/style"
-        )
-
-
-class TestH43SafetyCheckCasing:
-    """H-43: safety check payload uses lowercase ``full_assessment`` so the
-    safety service's request validator accepts it. The old uppercase
-    ``FULL_ASSESSMENT`` was producing 422 on every orchestrator safety call.
-    """
-
-    def test_safety_client_uses_lowercase_full_assessment(self) -> None:
-        from services.orchestrator_service.src.infrastructure import clients
-
-        src = inspect.getsource(clients)
-        # The default check_type parameter must be lowercase
-        assert 'check_type: str = "full_assessment"' in src, (
-            "H-43: safety client default check_type must be lowercase "
-            "'full_assessment' to match the safety service validator"
-        )
-        # And the uppercase legacy value must not be the active default
-        assert 'check_type: str = "FULL_ASSESSMENT"' not in src, (
-            "H-43: uppercase FULL_ASSESSMENT default must be gone"
         )

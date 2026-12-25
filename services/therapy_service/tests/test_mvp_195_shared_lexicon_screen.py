@@ -5,7 +5,6 @@ Crisis cases are parametrized by index, so no crisis text reaches a test id or a
 from __future__ import annotations
 
 import asyncio
-from types import SimpleNamespace
 from uuid import uuid4
 
 import fakeredis.aioredis
@@ -23,6 +22,7 @@ from services.therapy_service.src.domain.service import (
 )
 from services.therapy_service.src.domain.session_manager import SessionManager
 from services.therapy_service.src.domain.technique_selector import TechniqueSelector
+from services.therapy_service.src.infrastructure.context_assembler import MemoryContext
 from services.therapy_service.src.infrastructure.redis_session_repository import RedisSessionRepository
 from services.therapy_service.src.schemas import SessionPhase
 from services.therapy_service.tests.runtime_fakes import CapturingPublisher, fake_runtime
@@ -71,37 +71,36 @@ class _SlowAssembler:
         self.calls += 1
         await asyncio.sleep(30)
 
-    async def enrich_conversation_history(self, **kwargs):
-        return kwargs["conversation_history"]
-
 
 class _Assembler:
-    """Assembles at once; ``enrich_error`` and ``enrich_delay`` make the second half fail."""
+    """Assembles at once; ``error`` and ``delay`` make it fail."""
 
-    def __init__(self, enrich_error: Exception | None = None, enrich_delay: float = 0.0) -> None:
+    def __init__(self, error: Exception | None = None, delay: float = 0.0) -> None:
         self.calls = 0
-        self._enrich_error = enrich_error
-        self._enrich_delay = enrich_delay
+        self._error = error
+        self._delay = delay
 
     async def assemble(self, **kwargs):
         self.calls += 1
-        return SimpleNamespace(total_tokens=3, assembly_time_ms=1)
+        await asyncio.sleep(self._delay)
+        if self._error:
+            raise self._error
+        return MemoryContext(assembled_context="memory")
 
-    async def enrich_conversation_history(self, **kwargs):
-        await asyncio.sleep(self._enrich_delay)
-        if self._enrich_error:
-            raise self._enrich_error
-        return [{"role": "system", "content": "memory"}, *kwargs["conversation_history"]]
+    def pinned_context(self, context):
+        return [{"role": "system", "content": context.assembled_context}]
 
 
 class _LLM:
+    """Keeps the memory context and the history of each prompt, in the order in which the client sends them."""
+
     is_available = True
 
     def __init__(self) -> None:
         self.histories: list = []
 
     async def generate(self, **kwargs):
-        self.histories.append(kwargs["conversation_history"])
+        self.histories.append([*kwargs["pinned_context"], *kwargs["conversation_history"]])
         return "a reply"
 
 
@@ -204,12 +203,15 @@ def _store() -> RedisSessionRepository:
 
 @pytest.mark.parametrize("message", [ELEVATED_TEXT, NORMAL], ids=["elevated", "normal"])
 async def test_mvp_195_a_turn_without_a_treatment_plan_is_still_stored(message: str) -> None:
-    """Plans live in memory only, so after a restart every recovered session takes this return."""
+    """The plan can be missing after a restart. Only a turn without risk ends in a failure then (WS-15.9)."""
     store, screen = _store(), screen_text(message)
     orch, uid, start = await _started(session_store=store)
     orch._treatment_plans.clear()
     result = await orch.process_message(start.session_id, uid, message, [])
-    assert result.error_code == "TREATMENT_PLAN_NOT_FOUND"
+    if message == NORMAL:
+        assert result.error_code == "TREATMENT_PLAN_NOT_FOUND"
+    else:
+        assert result.success is True and "treatment_plan_unavailable" in result.degraded
     stored = await store.get_session(start.session_id)
     assert (stored.current_risk, stored.safety_flags) == (screen.level, sorted(screen.categories))
     assert len(stored.messages) == 1
@@ -250,8 +252,8 @@ async def test_mvp_195_failure_results_carry_the_screened_risk() -> None:
     # another user's message leaves no trace on the session
     assert _session(orch, start).current_risk == CrisisLevel.NONE and _session(orch, start).safety_flags == []
     orch._treatment_plans.clear()
-    no_plan = await orch.process_message(start.session_id, uid, ELEVATED_TEXT, [])
-    assert (no_plan.error_code, no_plan.risk_level) == ("TREATMENT_PLAN_NOT_FOUND", CrisisLevel.ELEVATED)
+    no_plan = await orch.process_message(start.session_id, uid, ELEVATED_TEXT, [])  # answered since WS-15.9
+    assert (no_plan.success, no_plan.risk_level) == (True, CrisisLevel.ELEVATED)
     assert no_plan.risk_categories == sorted(screen_text(ELEVATED_TEXT).categories)
 
 
@@ -274,7 +276,7 @@ async def test_mvp_321_memory_io_is_bounded_on_normal_turns() -> None:
     assert "memory_context_unavailable" in result.degraded
 
 
-@pytest.mark.parametrize("assembler", [_Assembler(enrich_delay=30), _Assembler(enrich_error=RuntimeError("PHI-MARK"))],
+@pytest.mark.parametrize("assembler", [_Assembler(delay=30), _Assembler(error=RuntimeError("PHI-MARK"))],
                          ids=["enrich_times_out", "enrich_fails"])
 async def test_mvp_321_a_failed_enrich_falls_back_to_the_callers_history(assembler) -> None:
     llm, history = _LLM(), [{"role": "user", "content": "hello"}]

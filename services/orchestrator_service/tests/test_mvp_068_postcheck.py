@@ -1,6 +1,7 @@
 """MVP-068: postcheck leaves protective text alone and blocks method instructions as a whole."""
 from __future__ import annotations
 
+from unittest.mock import ANY
 from uuid import uuid4
 
 import pytest
@@ -9,6 +10,7 @@ from structlog.testing import capture_logs
 from services.orchestrator_service.src.langgraph import crisis_screen as cs
 from services.orchestrator_service.src.langgraph import graph_builder as gb
 from services.orchestrator_service.src.langgraph.aggregator import AggregatorSettings
+from services.orchestrator_service.src.langgraph.checkpointer import checkpoint_config
 from services.orchestrator_service.src.langgraph.graph_builder import (
     GraphBuilderSettings,
     OrchestratorGraphBuilder,
@@ -868,7 +870,8 @@ def test_mvp_068_the_services_own_copy_passes_the_screen(locale):
 # --- the node ------------------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("flags", [{"safety_resources_shown": True}, {"crisis_detected": True, "risk_level": "HIGH"},
+@pytest.mark.parametrize("flags", [{"safety_resources_shown": True},
+                                   {"crisis_detected": True, "risk_level": "HIGH", "safety_resources_shown": True},
                                    {"watch_active": True}, {"risk_level": "ELEVATED"}])
 def test_mvp_068_only_the_crisis_handler_is_not_screened(flags):
     out = _post(HARMFUL, **flags)
@@ -932,7 +935,7 @@ class Chat:
                                      turn_id=uuid4(), channel="rest", locale=locale)
 
     async def history(self):
-        snapshot = await self.b.get_compiled_graph().aget_state({"configurable": {"thread_id": "t-068"}})
+        snapshot = await self.b.get_compiled_graph().aget_state(checkpoint_config(self.b._key(USER, "t-068")))
         return snapshot.values["messages"]
 
 
@@ -943,7 +946,7 @@ async def test_mvp_068_a_replaced_reply_is_in_no_history_and_no_later_context(mo
     assert shown == HARMFUL_REPLY_REPLACEMENT
     stored = await chat.history()
     assert [(m["role"], m["content"]) for m in stored] == [("user", CALM_TEXT), ("assistant", shown)]
-    assert stored[-1]["metadata"] == {"filtered": True}
+    assert stored[-1]["metadata"] == {"turn_id": ANY, "is_crisis_response": False, "filtered": True}
     await chat.turn(reply="Tell me more.")
     assert chat.histories[-1] == [CALM_TEXT, HARMFUL_REPLY_REPLACEMENT, CALM_TEXT]
 
@@ -962,7 +965,8 @@ async def test_mvp_068_the_history_holds_the_reply_as_it_was_shown(monkeypatch):
     replies = [m for m in await chat.history() if m["role"] == "assistant"]
     # One message for each turn, the crisis handler's own among them.
     assert [m["content"] for m in replies] == [calm, crisis, watched]
-    assert replies[0]["metadata"] == {"aggregated": True, "primary_source": "chat", "contributing_agents": ["chat"]}
+    assert replies[0]["metadata"] == {"turn_id": ANY, "is_crisis_response": False,
+                                      "aggregated": True, "primary_source": "chat", "contributing_agents": ["chat"]}
     assert replies[1]["metadata"]["is_crisis_response"] is True
 
 

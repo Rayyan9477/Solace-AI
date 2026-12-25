@@ -850,6 +850,12 @@ TRACEBACK_KEYS = frozenset(
 SENSITIVE_KEY_TOKENS = frozenset(
     {"ssn", "social", "phone", "email", "address", "dob", "birth", "birthdate", "mrn"}
 )
+# The short reference of a crisis alert: the first eight characters of its random UUID, which a page
+# shows and the person on call looks for in the log. One in seventy reads like a licence number
+# ("b6907068"), so this value stays, as a whole UUID does (WS-09.F5). Only as a field of the event
+# itself, under exactly this key: no user or provider may ever choose what is logged there.
+_ALERT_REF_KEY = "alert_ref"
+_ALERT_REF = re.compile(r"[0-9a-f]{8}")
 # Text of this many words or more under a key without a rule is prose.
 PROSE_MIN_WORDS = 4
 # A list or a mapping nested deeper than this is not rendered.
@@ -961,6 +967,10 @@ def _is_sensitive_name(tokens: list[str]) -> bool:
             return True
     name = "_".join(("", *tokens, ""))
     return any(f"_{phrase}_" in name for phrase in _SENSITIVE_PHRASES)
+
+
+def _is_alert_ref(value: Any) -> bool:
+    return isinstance(value, str) and _ALERT_REF.fullmatch(value) is not None
 
 
 def _cut_quoting_text(text: str) -> str:
@@ -1177,6 +1187,9 @@ class LogEventSanitizer:
                 # Only the event's own fields are known to be written by code.
                 rule = _Rule.OTHER
             name = _free_name(key, result, next_suffix)
+            if not depth and key == _ALERT_REF_KEY and _is_alert_ref(value):
+                result[name] = value
+                continue
             below = strict or key == _DETAIL_KEY
             try:
                 result[name] = self._value(value, rule, depth + 1, strict=below)

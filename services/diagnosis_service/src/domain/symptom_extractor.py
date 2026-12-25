@@ -68,6 +68,24 @@ _ONSET_TIME = (
 )
 
 
+def fill_in(symptom: SymptomDTO, stated: dict[str, Any]) -> SymptomDTO:
+    """The symptom with the stated details (timing, triggers) that it lacks. What it already has stays."""
+    missing = {name: value for name, value in stated.items() if value and not getattr(symptom, name)}
+    return symptom.model_copy(update=missing) if missing else symptom
+
+
+def is_worse(said: SymptomDTO, known: SymptomDTO) -> bool:
+    """Whether a symptom is said to be more severe than it is known to be."""
+    order = list(SeverityLevel)  # ascending
+    return order.index(said.severity) > order.index(known.severity)
+
+
+def restate(known: SymptomDTO, said: SymptomDTO) -> SymptomDTO:
+    """A known symptom that is named again: it gets the details that it lacks and the higher severity of the two."""
+    known = fill_in(known, {name: getattr(said, name) for name in ("duration", "onset", "frequency", "triggers")})
+    return known.model_copy(update={"severity": said.severity}) if is_worse(said, known) else known
+
+
 def _risks_of(item: object) -> list[str]:
     """The risk names of one item of an answer: a symptom with a name, or the name alone."""
     names = [item.get(key) for key in _NAME_KEYS] if isinstance(item, dict) else [item]
@@ -101,6 +119,8 @@ class ExtractionResult:
     detection_layer: int = 1
     llm_symptom_names: list[str] = field(default_factory=list)  # the risk symptoms that the LLM reported, fixed names
     degraded: list[str] = field(default_factory=list)  # what the extraction had to do without
+    timing: dict[str, str] = field(default_factory=dict)  # of this message alone: duration, onset, frequency
+    named_again: list[SymptomDTO] = field(default_factory=list)  # in this message, but listed by the caller already
 
 
 class SymptomExtractor:
@@ -388,9 +408,9 @@ class SymptomExtractor:
         return [
             (r"for\s+([0-9]{1,4})\s+(day|week|month|year)s?", "duration"),
             (rf"\b(?:since|started)\s+(?:(?:in|on|about|around|the)\s+){{0,2}}{_ONSET_TIME}\b", "onset"),
-            (r"(always|sometimes|often|rarely|never)", "frequency"),
+            (r"\b(always|sometimes|often|rarely|never)", "frequency"),
             (r"(morning|evening|night|afternoon)", "time_of_day"),
-            (r"(every\s+day|daily|weekly|constantly)", "frequency"),
+            (r"\b(every\s+day|daily|weekly|constantly)", "frequency"),
             (r"(getting\s+worse|getting\s+better|same)", "progression"),
             (r"(suddenly|gradually|slowly)", "onset_type"),
         ]
@@ -431,6 +451,9 @@ class SymptomExtractor:
         result.risk_indicators = self._detect_risk_indicators(message, screen)
         combined_text = self._build_context(message, conversation_history)
         result.symptoms = self._extract_symptoms(message, existing_symptoms, screen)
+        if existing_symptoms:
+            listed = {s.name for s in existing_symptoms}
+            result.named_again = [s for s in self._extract_symptoms(message, [], screen) if s.name in listed]
 
         # Enhance with LLM when regex finds few symptoms. A crisis message never leaves the service.
         if (
@@ -446,6 +469,11 @@ class SymptomExtractor:
         if self._settings.enable_temporal_extraction:
             result.temporal_info = self._extract_temporal_info(combined_text)
         result.contextual_factors = self._extract_contextual_factors(combined_text)
+        # The context holds older messages, whose words are not about the symptoms of this one.
+        result.timing = self._stated_timing(message)
+        stated = {**result.timing, "triggers": self._extract_contextual_factors(message)}
+        result.symptoms = [fill_in(s, stated) for s in result.symptoms]
+        result.named_again = [fill_in(s, stated) for s in result.named_again]
         self._stats["symptoms_found"] += len(result.symptoms)
         self._stats["risks_detected"] += len(result.risk_indicators)
         logger.debug("extraction_completed", symptoms=len(result.symptoms),
@@ -456,8 +484,8 @@ class SymptomExtractor:
     async def _llm_extract_symptoms(
         self, message: str, existing_symptoms: list[SymptomDTO], result: ExtractionResult,
     ) -> list[SymptomDTO]:
-        """Use LLM to extract symptoms when regex finds few. The risk that it reports, and its failure, go to
-        ``result``."""
+        """Use LLM to extract symptoms when regex finds few. The risk that it reports, its failure, and the symptoms
+        that the caller knows already, go to ``result``."""
         response = ""
         try:
             response = await self._llm_client.generate(
@@ -475,20 +503,19 @@ class SymptomExtractor:
             result.llm_symptom_names = list(dict.fromkeys(risk for found in risks for risk in found))
             existing_names = {s.name for s in existing_symptoms}
             symptoms: list[SymptomDTO] = []
+            named_again: list[SymptomDTO] = []
             unusable = False
             for item, found in zip(items, risks, strict=True):
                 name = item.get("name")
                 if not isinstance(name, str) or not _SYMPTOM_NAME.fullmatch(name):
                     unusable = unusable or not found
                     continue
-                if name in existing_names:
-                    continue
                 sym_type = _SYMPTOM_TYPE_MAP.get(item.get("type", ""), SymptomType.EMOTIONAL)
                 severity = _SEVERITY_MAP.get(item.get("severity", ""), SeverityLevel.MODERATE)
                 confidence = float(item.get("confidence", 0.6))
                 if confidence < self._settings.min_symptom_confidence:
                     continue
-                symptoms.append(SymptomDTO(
+                (named_again if name in existing_names else symptoms).append(SymptomDTO(
                     symptom_id=uuid4(),
                     name=name,
                     description=f"LLM-extracted: {name}",
@@ -498,6 +525,7 @@ class SymptomExtractor:
                 ))
             if unusable:  # what the item said is lost
                 result.degraded.append("llm_unavailable")
+            result.named_again = self.merge_symptoms(result.named_again, named_again)
             logger.info("llm_symptom_extraction", count=len(symptoms))
             return symptoms
         except (json.JSONDecodeError, KeyError, ValueError) as e:
@@ -585,6 +613,16 @@ class SymptomExtractor:
                 temporal[info_type] = " ".join(match.group(0).lower().split())
         return temporal
 
+    def _stated_timing(self, message: str) -> dict[str, str]:
+        """The timing that the message states, under the names that a symptom has for it. "never" is left out: it is
+        not how often a symptom comes that the user has."""
+        if not self._settings.enable_temporal_extraction:
+            return {}
+        info = self._extract_temporal_info(message)
+        timing = {"duration": info.get("duration"), "onset": info.get("onset") or info.get("onset_type"),
+                  "frequency": info.get("frequency")}
+        return {name: value for name, value in timing.items() if value and value != "never"}
+
     def _extract_contextual_factors(self, text: str) -> list[str]:
         """Extract contextual factors from text."""
         factors: list[str] = []
@@ -619,13 +657,9 @@ class SymptomExtractor:
     def merge_symptoms(self, existing: list[SymptomDTO], new_symptoms: list[SymptomDTO]) -> list[SymptomDTO]:
         """Merge new symptoms with existing, updating severity if needed."""
         merged: dict[str, SymptomDTO] = {s.name: s for s in existing}
-        severity_order = [SeverityLevel.MINIMAL, SeverityLevel.MILD, SeverityLevel.MODERATE,
-                         SeverityLevel.MODERATELY_SEVERE, SeverityLevel.SEVERE]
         for symptom in new_symptoms:
             if symptom.name in merged:
-                existing_idx = severity_order.index(merged[symptom.name].severity)
-                new_idx = severity_order.index(symptom.severity)
-                if new_idx > existing_idx:
+                if is_worse(symptom, merged[symptom.name]):
                     merged[symptom.name] = symptom
             else:
                 merged[symptom.name] = symptom

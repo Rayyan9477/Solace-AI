@@ -7,7 +7,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from solace_testing.e2e_manifest import HopFailure
+from solace_testing.e2e_manifest import (
+    DEFAULT_MANIFEST_DIR,
+    MANIFEST_NAME,
+    HopFailure,
+    load_manifest,
+)
 from tests.e2e import test_w1_crisis_faults as suite
 
 LLM_CASES = {"error": (suite.test_llm_failure_still_gives_resources_and_a_page, "error"),
@@ -99,3 +104,9 @@ async def test_the_agent_outage_is_judged_on_a_turn_that_reaches_the_agents(degr
     stack = _stack(degraded=degraded, agents=agents)
     assert await _failed_hop((suite.test_agents_down_are_reported_on_a_normal_turn,), stack) == hop
     assert stack.sent_with == ("ok", set(suite.AGENTS))
+
+
+def test_no_entry_excuses_a_fault_case():
+    """WS-05.F4: the codes of the agents came with WS-11.13, the last thing that this suite waited for."""
+    entries, _ = load_manifest(DEFAULT_MANIFEST_DIR / MANIFEST_NAME)
+    assert [entry.test_id for entry in entries if "test_w1_" in entry.test_id] == []

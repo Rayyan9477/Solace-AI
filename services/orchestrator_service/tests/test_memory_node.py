@@ -1,24 +1,26 @@
 """
 Tests for Memory Retrieval Node integration.
 """
+import httpx
 import pytest
 from uuid import uuid4
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, patch
 
 from services.orchestrator_service.src.events import session_uuid
 from services.orchestrator_service.src.langgraph.memory_node import MemoryRetrievalNode, MemoryNodeSettings, memory_retrieval_node
 from services.orchestrator_service.src.langgraph.state_schema import create_initial_state, OrchestratorState, ProcessingPhase
 
 
+def _response(status, body):
+    return httpx.Response(status, json=body, request=httpx.Request("POST", "http://memory-service:8005/api/v1/memory/context"))
+
+
 @pytest.fixture
 def mock_memory_client():
-    """Mock Memory Service Client, and the service token that the node asks for."""
-    with patch("services.orchestrator_service.src.langgraph.memory_node.MemoryServiceClient") as mock, \
-            patch("services.orchestrator_service.src.langgraph.memory_node.service_auth_headers",
-                  AsyncMock(return_value={"Authorization": "Bearer obo-test"})):
-        client_instance = AsyncMock()
-        mock.return_value = client_instance
-        yield client_instance
+    """The client of the Memory Service; ``post_json`` is what the node calls."""
+    client = AsyncMock()
+    with patch("services.orchestrator_service.src.langgraph.memory_node.agent_client", return_value=client):
+        yield client
 
 
 @pytest.fixture
@@ -61,14 +63,7 @@ class TestMemoryRetrievalNode:
         self, mock_memory_client, sample_state, sample_memory_response
     ):
         """Test successful memory retrieval."""
-        # Setup mock response - assemble_context is what the code calls
-        mock_response = Mock(
-            success=True,
-            data=sample_memory_response,
-            status_code=200,
-            response_time_ms=45.0,
-        )
-        mock_memory_client.assemble_context.return_value = mock_response
+        mock_memory_client.post_json.return_value = _response(200, sample_memory_response)
 
         # Create node and process
         settings = MemoryNodeSettings(enable_retrieval=True)
@@ -119,16 +114,9 @@ class TestMemoryRetrievalNode:
         self, mock_memory_client, sample_state
     ):
         """Test memory retrieval with service error and fallback enabled."""
-        # Setup mock to return error
-        mock_response = Mock(
-            success=False,
-            data=None,
-            error="Service unavailable",
-            status_code=503,
-        )
-        mock_memory_client.assemble_context.return_value = mock_response
+        mock_memory_client.post_json.return_value = _response(503, {"detail": "Service unavailable"})
 
-        settings = MemoryNodeSettings(enable_retrieval=True, fallback_on_error=True)
+        settings = MemoryNodeSettings(enable_retrieval=True)
         node = MemoryRetrievalNode(settings=settings)
 
         result = await node.process(sample_state)
@@ -140,37 +128,24 @@ class TestMemoryRetrievalNode:
         assert result["agent_results"][0]["success"] is False
 
     @pytest.mark.asyncio
-    async def test_memory_retrieval_service_error_without_fallback(
+    async def test_memory_retrieval_service_error_is_raised_to_the_node(
         self, mock_memory_client, sample_state
     ):
-        """Test memory retrieval with service error and fallback disabled."""
-        # Setup mock to return error
-        mock_response = Mock(
-            success=False,
-            data=None,
-            error="Service unavailable",
-            status_code=503,
-        )
-        mock_memory_client.assemble_context.return_value = mock_response
+        """The retrieval itself raises for an error status; ``process`` turns that into the empty context."""
+        mock_memory_client.post_json.return_value = _response(503, {"detail": "Service unavailable"})
 
-        settings = MemoryNodeSettings(enable_retrieval=True, fallback_on_error=False)
+        settings = MemoryNodeSettings(enable_retrieval=True)
         node = MemoryRetrievalNode(settings=settings)
 
         # Verify exception is raised
-        with pytest.raises(RuntimeError, match="Memory service request failed"):
-            await node.process(sample_state)
+        with pytest.raises(httpx.HTTPStatusError, match="503"):
+            await node._retrieve_context(sample_state["user_id"], sample_state["session_id"], "Test message")
+        assert (await node.process(sample_state))["degraded"] == ["memory_unavailable"]
 
-    @pytest.mark.xfail(reason="Pre-existing flake (order-dependent), quarantined Sprint 0.1; fixed in Sprint 0.2 (see docs/EXECUTION-PLAN.md)", strict=False)
     @pytest.mark.asyncio
     async def test_memory_node_function(self, mock_memory_client, sample_state, sample_memory_response):
         """Test the standalone memory_retrieval_node function."""
-        # Setup mock response
-        mock_response = Mock(
-            success=True,
-            data=sample_memory_response,
-            status_code=200,
-        )
-        mock_memory_client.assemble_context.return_value = mock_response
+        mock_memory_client.post_json.return_value = _response(200, sample_memory_response)
 
         result = await memory_retrieval_node(sample_state)
 
@@ -200,7 +175,7 @@ class TestMemoryRetrievalNode:
             current_message="Test message",
         )
 
-        settings = MemoryNodeSettings(enable_retrieval=True, fallback_on_error=True)
+        settings = MemoryNodeSettings(enable_retrieval=True)
         node = MemoryRetrievalNode(settings=settings)
 
         result = await node.process(invalid_state)
@@ -212,12 +187,12 @@ class TestMemoryRetrievalNode:
     @pytest.mark.asyncio
     async def test_client_session_id_is_mapped(self, mock_memory_client, sample_state, sample_memory_response):
         """A session id that is no UUID maps through session_uuid; only the user id must be one."""
-        mock_memory_client.assemble_context.return_value = Mock(success=True, data=sample_memory_response)
+        mock_memory_client.post_json.return_value = _response(200, sample_memory_response)
         node = MemoryRetrievalNode(settings=MemoryNodeSettings(enable_retrieval=True))
 
         result = await node.process({**sample_state, "session_id": "also-invalid"})
 
         assert result["assembled_context"] == sample_memory_response["assembled_context"]
-        sent = mock_memory_client.assemble_context.await_args.kwargs
-        assert sent["session_id"] == session_uuid("also-invalid")
-        assert sent["headers"] == {"Authorization": "Bearer obo-test"}
+        sent = mock_memory_client.post_json.await_args
+        assert sent.args[1]["session_id"] == str(session_uuid("also-invalid"))
+        assert sent.kwargs["user_id"] == sample_state["user_id"]

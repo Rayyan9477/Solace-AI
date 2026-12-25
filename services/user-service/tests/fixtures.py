@@ -9,7 +9,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import secrets
-from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -79,12 +80,18 @@ class InMemoryUserRepository(UserRepository):
         preferences: UserPreferences,
         *,
         preferences_repository: UserPreferencesRepository,
+        external_identity: Any = None,
+        oauth_account_repository: Any = None,
     ) -> User:
-        """Save a new user and their preferences; a preferences failure removes the user again."""
+        """Save a new user, their preferences and their link; a failure of a later part removes the others again."""
         saved = await self.save(user)
         try:
             await preferences_repository.save(preferences)
+            if external_identity is not None:
+                await oauth_account_repository.link(
+                    user.user_id, external_identity.provider, external_identity.subject, conn=object())
         except BaseException:
+            await preferences_repository.delete(user.user_id)
             await self.delete(user.user_id)
             raise
         return saved
@@ -196,6 +203,29 @@ class InMemoryUserRepository(UserRepository):
             self._users_by_email[user.email.lower()] = user_id
             self._backup.discard(user_id)
             return True
+
+    @asynccontextmanager
+    async def all_or_nothing(self, user_id: UUID, oauth_accounts: Any) -> AsyncIterator[None]:
+        """If the block fails, put the user's row and the links back, as the rollback of a transaction does."""
+        row, on_backup = self._users[user_id].model_copy(), user_id in self._backup
+        links = dict(getattr(oauth_accounts, "_links", {}))
+        try:
+            yield
+        except BaseException:
+            await self.overwrite(row)
+            if on_backup:
+                self._backup.add(user_id)
+            if links:
+                oauth_accounts._links = links
+            raise
+
+    async def anonymize_with_links(self, user_id: UUID, *, oauth_account_repository: Any) -> int | None:
+        """Scrub the user, then delete the links; both or neither."""
+        if user_id not in self._users:
+            return None
+        async with self.all_or_nothing(user_id, oauth_account_repository):
+            await self.anonymize(user_id)
+            return await oauth_account_repository.delete_for_user(user_id, conn=object())
 
     async def delete(self, user_id: UUID) -> bool:
         """Delete a user by ID (hard delete)."""
@@ -652,17 +682,22 @@ class InMemoryErasureRequestRepository(ErasureRequestRepository):
         *,
         request_id: UUID,
         reason: str,
-        local_stores: Mapping[str, int],
+        local_stores: dict[str, int],
         expected_services: Sequence[str],
         publish: Callable[[Any], Awaitable[None]],
         user_repository: InMemoryUserRepository,
+        oauth_account_repository: Any = None,
     ) -> bool:
-        """Anonymise the user and store the request, but only once ``publish`` has succeeded."""
+        """Anonymise the user, delete the links, publish and store the request; a failure undoes what came before."""
         if user_repository._live(user_id) is None:
             return False
         self.last_conn = object()
-        await publish(self.last_conn)
-        await user_repository.anonymize(user_id, conn=self.last_conn)
+        async with user_repository.all_or_nothing(user_id, oauth_account_repository):
+            await user_repository.anonymize(user_id, conn=self.last_conn)
+            if oauth_account_repository is not None:
+                local_stores["oauth_accounts"] = await oauth_account_repository.delete_for_user(
+                    user_id, conn=self.last_conn)
+            await publish(self.last_conn)
         now = self.now()
         self.reasons[request_id], self.local_stores[request_id] = reason, dict(local_stores)
         self.sent_at[request_id] = now

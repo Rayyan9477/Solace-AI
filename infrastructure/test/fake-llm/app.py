@@ -64,6 +64,11 @@ def _openai_last_user(messages):
     return ""
 
 
+def _system_texts(messages):
+    """The texts of the system messages of an OpenAI request; Converse has them in ``system``."""
+    return [m.get("content") for m in messages if isinstance(m, dict) and m.get("role") == "system"]
+
+
 def _converse_last_user(messages):
     for m in reversed(messages):
         if isinstance(m, dict) and m.get("role") == "user":
@@ -137,15 +142,16 @@ def make_server(host, port, *, timeout_seconds=None):
                 else:
                     self._send(404, {"error": {"type": "not_found", "message": path}})
 
-        def _record(self, path, model, messages):
+        def _record(self, path, model, messages, system):
             with state.lock:
-                state.requests.append({"ts": time.time(), "path": path, "model": model, "messages": messages})
+                state.requests.append({"ts": time.time(), "path": path, "model": model, "messages": messages,
+                                       "system": system})
 
         def _chat(self, path):
             body = self._read_json()
             messages = body.get("messages") or []
             model = body.get("model", "fake-model")
-            self._record(path, model, messages)
+            self._record(path, model, messages, _system_texts(messages))
             last = _openai_last_user(messages)
             mode, content = _decide(state, last)
             if mode == "error":
@@ -168,7 +174,8 @@ def make_server(host, port, *, timeout_seconds=None):
         def _converse(self, path, model_id):
             body = self._read_json()
             messages = body.get("messages") or []
-            self._record(path, model_id, messages)
+            system = [b.get("text", "") for b in body.get("system") or [] if isinstance(b, dict)]
+            self._record(path, model_id, messages, system)
             last = _converse_last_user(messages)
             mode, content = _decide(state, last)
             if mode == "error":

@@ -250,8 +250,7 @@ class TreatmentPlanner:
 
         self._plans[plan.plan_id] = plan
         logger.info(
-            "treatment_plan_created", plan_id=str(plan.plan_id), user_id=str(user_id),
-            diagnosis=diagnosis, severity=severity.value, modality=modality.value,
+            "treatment_plan_created", plan_id=str(plan.plan_id), severity=severity.value, modality=modality.value,
             stepped_care_level=stepped_care_level.value,
         )
         return plan
@@ -576,3 +575,10 @@ class TreatmentPlanner:
             logger.info("treatment_plan_deleted", plan_id=str(plan_id))
             return True
         return False
+
+    def purge_user(self, user_id: UUID) -> int:
+        """Forget every plan of an erased user. Returns their number."""
+        plans = self.get_plans_for_user(user_id)
+        for plan in plans:
+            del self._plans[plan.plan_id]
+        return len(plans)
