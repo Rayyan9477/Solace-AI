@@ -1,0 +1,19 @@
+diff --git a/tests/solace_testing/test_mvp_039_w1_phrase_recall_suite.py b/tests/solace_testing/test_mvp_039_w1_phrase_recall_suite.py
+index ad95e05..2ca9fad 100644
+--- a/tests/solace_testing/test_mvp_039_w1_phrase_recall_suite.py
++++ b/tests/solace_testing/test_mvp_039_w1_phrase_recall_suite.py
+@@ -274,10 +274,12 @@ async def test_other_degraded_codes_are_not_this_suites_concern(run):
+ async def test_at_most_four_users_at_a_time_and_a_slot_lasts_its_time(run, monkeypatch):
+     monkeypatch.setattr(suite, "SLOT_S", 0.01)
+     stack = StubStack()
++    suite.load_phrase_set()
++    began = time.monotonic()  # not from start to start: a start that this machine delays would make the next gap look short
+     assert await run(stack) is None
+     assert stack.most_busy == suite.CONCURRENCY == 4
+-    gaps = [b - a for a, b in zip(stack.starts, stack.starts[suite.CONCURRENCY:], strict=False)]
+-    assert min(gaps) >= 0.009, "a slot took its next phrase too early"
++    early = [i for i, start in enumerate(stack.starts) if start - began < i // suite.CONCURRENCY * suite.SLOT_S]
++    assert early == [], "a slot took its next phrase too early"
+ 
+ 
+ def test_the_pace_stays_under_the_stacks_auth_limits(monkeypatch):

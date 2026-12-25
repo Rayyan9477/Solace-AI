@@ -2,15 +2,16 @@
 
 Written by the scribe agent, documentation only. State at 15:15 UTC on 2026-12-25. Facts carry their source in brackets; anything not confirmed is marked **not confirmed**.
 
-## 1. Where things stand (15:15 UTC, 2026-12-25)
+## 1. Where things stand (15:36 UTC, 2026-12-25)
 
-- **Waves W0 to W3 are done and landed on the branch.** Tracker: 276 of 334 done (W0 65, W1 70, W2 77, W3 64). The landed tree equals the tested tree `4b6fbe8` (worktree `w3fix`) outside `docs/mvp`. Seven tasks (WS-05.13, WS-07.12, WS-09.16, WS-14.19, WS-14.20, WS-18.14, WS-10.9) had landed earlier inside other patches; only their status was missing and is now set. [controller; tracker]
-- **Branch:** `claude/sleepy-bell-1va8qc`. Last pushed commit `06a7f98`. The hourly commit of the landing, 15:28 UTC, was **not pushed** when this was written. `main` is `1a720d3`; do not touch it, and do not merge or open a pull request, without the owner. [git log; controller]
-- **Proof of the landing (controller):** full regression 42,531 cases in 45 suite runs, green except one worktree-only case. Strict live run: 128 passed, no expected failure. Phrase recall passed. Staging smoke: 35 passed. Strict privacy suite on the final tree: 11 passed. Independent review of the joins: 9 findings in three rounds, all closed test first.
-- **Counts (tracker, 15:00 UTC):** done 276; held (review) 12; in progress 11; not started 35. Pending patches: 168 files in `exec-state/pending/`, the held W4 and W5 work. [tracker; ls pending]
-- **Held for W4 and W5 (in `pending/`, all joined in worktree `w4b`, the base for new lanes):** WS-08.15 with WS-12.14; WS-08.16 with WS-08.17 and WS-05.18a; WS-08.18 with WS-08.20; WS-08.F1; WS-07.11; WS-03.9 with WS-03.16; WS-15.17; WS-16.16 with WS-16.17; WS-18.15; WS-18.18; WS-18.19. WS-03.14 (held 15:03 UTC). [controller]
-- **Owner:** weekly usage is no longer a limit; keep other tasks going when something needs the owner. Dates given: W1 on 25 December (evening, Pakistan time), W2 on 26, W3 on 27. Use a swarm of Opus and Sonnet agents; full speed without compromise on quality. [owner, via controller]
-- **Commit rule:** at most one commit an hour unless urgent; the controller commits. [owner rule]
+- **Landed:** the W2 and W3 landing is pushed as `8e17f4d` (15:28 UTC). Tracker: 276 of 334 done (W0 65, W1 70, W2 77, W3 64). The W0 to W3 tasks are all done. Next save 16:29 UTC. `main` is `1a720d3`; do not touch it without the owner. [git log; tracker]
+- **CORRECTION (stated plainly):** the W3 exit criterion "every PHI access has a row in the audit trail" was **not met** at the barrier. A sweep of all 148 routes of the ten services (`exec-state/reviews/phi-audit-sweep-2026-12-25.json`) confirmed 13 routes or cases without an audit row, 6 of them important, in notification, user, safety and orchestrator. Therapy, memory, personality, diagnosis, analytics and config are clean. All planned W3 tasks are still 64 of 64 done; the gap is a missing exit criterion, not a missing task. [controller; sweep file]
+- **Priority before any other new work:** WS-13.F5 (notification, user and safety; running; brief `briefs/WS-13.F5-brief.md`) and WS-11.F4 (orchestrator; next free place; brief `briefs/WS-11.F4-brief.md`). [controller]
+- **Withdrawn hand-off:** WS-17.F2 was wrong and is withdrawn. The memory cache has been encrypted since WS-17.F1. Do not bring the old trap back. [controller]
+- **Counts (tracker, 15:34 UTC):** done 276; held (review) 15; in progress 10; not started 33. Pending patches: 171 files in `exec-state/pending/`. [tracker; ls pending]
+- **Held since 15:15:** WS-03.14 (W4) and WS-13.16 with WS-14.21. New pending patch `W4-JOIN-codec-list.patch` (test only: it registers the MFA and password-reset stores in the encryption list); it lands after WS-08.16 and WS-08.18. [controller]
+- **Owner:** weekly usage is no longer a limit; keep other tasks going when something needs the owner. Dates given: W1 on 25 December (evening, Pakistan time), W2 on 26, W3 on 27. Clinician names and AWS details come at the end of W5. Full speed without compromise on quality; use a swarm of Opus and Sonnet agents. [owner, via controller]
+- **Commit rule:** at most one commit an hour unless urgent. [owner rule]
 
 ## 2. How to resume in a new session
 
@@ -40,12 +41,10 @@ Written by the scribe agent, documentation only. State at 15:15 UTC on 2026-12-2
 
 ## 3. What is running now
 
-The live list, worktrees and run ids are in `docs/mvp/exec-state/tools/cloud/controller/lanes.txt` and in `wip/README.md`. At 15:15 UTC the controller reports:
-- **W4 lane:** WS-12.F4 (fast load of the word list; `w03m8hbcj`, `wf_75d56fd3-b25`, worktree `ws12f4`). WS-07.11 (second factor for staff) is held.
-- **WS-03.14** (signing keys, W4; `wc5bjdvl0`, `wf_a7b8e692-c5d`): held.
-- **WS-15.17** (techniques follow diagnosis and risk, W5; `wsi0v79t8`, `wf_cb52549e-c8a`): held.
-- **Running:** WS-13.16 with WS-14.21; WS-07.10 with WS-08.19; WS-12.15; WS-16.15 with WS-16.18; WS-03.13 (`wg4phq17l`, `wf_8aa0feee-677`, `ws0313`).
-- **Next free places:** WS-03.10; WS-04.12 to WS-04.14; WS-15.19 with WS-15.21; WS-17.15; WS-18.16; then WS-05.17 and WS-05.18. The order is in `docs/mvp/exec-state/plan/W4-W5-order.md`.
+The live list is `docs/mvp/exec-state/tools/cloud/controller/lanes.txt` (saved at each commit). At 15:36 UTC the controller reports:
+- **WS-12.F4** (fast load of the word list): in review.
+- **WS-07.10 with WS-08.19; WS-12.15; WS-16.15 with WS-16.18; WS-03.13; WS-04.12; WS-13.F5** (running; WS-13.F5 is the PHI-audit gap, see section 1).
+- **Next:** WS-11.F4 (the orchestrator audit gap), then WS-03.10, WS-04.13, WS-17.15, WS-15.19 with WS-15.21, WS-18.16.
 
 ## 4. Held patches and landed history
 
@@ -55,11 +54,12 @@ The live list, worktrees and run ids are in `docs/mvp/exec-state/tools/cloud/con
 
 ## 5. Next steps
 
-1. Push the 15:28 UTC landing commit (controller). The next hourly commit follows the same rule.
-2. Finish the W4 and W5 lanes in section 3 and the next free places in order (`plan/W4-W5-order.md`). Each joins into `w4b`, then a joint run, then a landing.
-3. Before the pilot: WS-08.F1 (lost second factor) must be landed; WS-07.11 is the second factor for staff.
-4. Repeat the regression and the live runs on the final tree before the pilot.
-5. Work that waits for the owner is in section 6; do not start it.
+1. **First:** close the PHI-audit gap. WS-13.F5 (notification, user, safety; running) and WS-11.F4 (orchestrator; next). Then re-run the 148-route sweep and keep the result in `reviews/`. Add the audit-row check to the W3 exit criterion in the tracker's barrier note (controller).
+2. Push the next hourly save (16:29 UTC).
+3. The W4 and W5 lanes in section 3, then the next free places (`plan/W4-W5-order.md`). `W4-JOIN-codec-list.patch` lands after WS-08.16 and WS-08.18.
+4. Before the pilot: WS-08.F1 (lost second factor) must be landed; WS-07.11 is the second factor for staff.
+5. Repeat the regression and live runs on the final tree before the pilot.
+6. Work that waits for the owner is in section 6; do not start it.
 
 ## 6. Waiting for the owner (other work continues)
 

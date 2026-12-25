@@ -1,0 +1,1162 @@
+diff --git a/docker-compose.observability.yml b/docker-compose.observability.yml
+index 4317e9c..7cc3780 100644
+--- a/docker-compose.observability.yml
++++ b/docker-compose.observability.yml
+@@ -1,7 +1,8 @@
+-# Solace-AI alerting (MVP-036, WS-04.7): Alertmanager for the rules in infrastructure/prometheus/rules/solace.yml.
++# Solace-AI alerting (MVP-036, WS-04.7): Alertmanager for the rules in infrastructure/prometheus/rules/solace.yml, and
++# node-exporter for the disks of the host, the backups and the nightly audit check (MVP-044, WS-04.12).
+ #
+ # Add it after the base files, for example:
+-#   docker compose --env-file /etc/solace/production.env -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.observability.yml up -d
++#   docker compose --env-file /etc/solace/production.env -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.observability.yml -f docker-compose.backup.yml up -d
+ # Without this file Prometheus still evaluates the rules, but nobody is mailed.
+ #
+ # It adds services only and redefines no base service. The recipient and the relay have no default, so an alert
+@@ -46,5 +47,42 @@ services:
+         max-size: "10m"
+         max-file: "3"
+ 
++  node-exporter:
++    image: prom/node-exporter:v1.8.2
++    # The proc and sys of the host, or it would list the mounts of its own container.
++    command:
++      - --path.rootfs=/host
++      - --path.procfs=/host/proc
++      - --path.sysfs=/host/sys
++      - --collector.textfile.directory=/textfile
++    # /host shows it every file of the host, so it runs as a user that owns none and is in no group. Not as the 65534 of
++    # its image: that uid reads the relay password (SECRET_READER_UIDS in deploy/env/registry.py).
++    user: "65533:65533"
++    read_only: true
++    cap_drop: [ALL]
++    security_opt: ["no-new-privileges:true"]
++    volumes:
++      # Docker mounts "/" as rslave by itself, so a volume that is mounted later shows up too. Do not write rslave here:
++      # Docker then refuses to start on a host whose root mount is private, instead of falling back.
++      - /:/host:ro
++      # solace_backup.prom (docker-compose.backup.yml) and solace_audit.prom; every writer has its own file
++      - solace_textfile_metrics:/textfile:ro
++    networks:
++      - monitoring
++    healthcheck:
++      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9100/"]
++      interval: 30s
++      timeout: 5s
++      retries: 3
++      start_period: 10s
++    restart: unless-stopped
++    logging:
++      driver: json-file
++      options:
++        max-size: "10m"
++        max-file: "3"
++
+ volumes:
+   alertmanager_data:
++  # the same volume as in docker-compose.backup.yml, whose agent writes it (IF-18)
++  solace_textfile_metrics:
+diff --git a/docs/mvp/exec-state/reports/WS-04.12-report.md b/docs/mvp/exec-state/reports/WS-04.12-report.md
+new file mode 100644
+index 0000000..2d8eead
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-04.12-report.md
+@@ -0,0 +1,87 @@
++# WS-04.12 report: host, disk, backup and audit alerts with node-exporter
++
++Base tree `206555657c6c011b3aebdc92b4ff3043a090d0ed`. No git writes.
++
++## What was built
++
++- `docker-compose.observability.yml`: service `node-exporter` (v1.8.2, uid 65533, read-only, no capability, no port, health
++  check) and the volume `solace_textfile_metrics`. `prometheus.yml`: job `node`.
++- `rules/solace.yml`: `HostDiskUsage`, `NodeExporterDown`, `BackupStale`, `WalArchiveStale`, `AuditWriteFailures` (with its
++  `failing="now"` twin), `AuditChainVerifyFailed`, `AuditVerifyTextfileStale`, `CrisisResourcesLocaleFallback` (warning, with twin).
++- `tests/solace_rules_test.yml`: firing and silent cases for each. `docs/runbooks/alerting.md`: a section for each, the fourth
++  compose file (handoffs 1427), the database-down steps (915).
++- Tests: new `tests/bootstrap/test_mvp_044_host_backup_alerts.py` (33). Adapted `test_mvp_036_alert_rules.py`: two counter alerts,
++  two annotation labels (`mountpoint`, `reason`), the fourth compose file, and one test renamed (it said "all three"). No assertion removed.
++
++## RED
++
++    test_mvp_044 (Docker on)       31 failed, 1 passed, 1 error
++      KeyError: 'HostDiskUsage' ..., KeyError: 'node-exporter', KeyError: 'node'
++      promtool: FAILED for every new alert (exp: [...] got: [])
++      live test: "no such service: node-exporter" (its first RED lacked two ALERTMANAGER_ test settings; fixed, then this)
++    test_mvp_036 (unit)            8 failed, 23 passed
++
++The one that passed: no rule reads `solace_audit_chain_tip_seq` (it guards handoffs 588). The 26-hour case
++(`test_a_day_without_a_good_audit_check...`) was split out of the promtool file after the rules existed, so its RED is by
++mutation: `absent(...)`, no `service` selector, and 24h instead of 26h each fail it.
++
++## GREEN
++
++    tests/bootstrap, whole suite, Docker on, final files      701 passed (3 min 58 s)
++      with promtool on all rules, the 26-hour case, and the live test: the real Prometheus and node-exporter of the compose
++      files, up{job="node"} 1, the host's "/" measured, both text files read, every rule loaded without an error
++
++Mutations of the rules on a copy, 9 of 9 found by promtool: plain gauge instead of `min_over_time`, no 1 h hold on the audit
++rule, plain stamp instead of `last_over_time`, `absent_over_time` without `max()`, no absent arm for WAL, plain mtime, mtime of any
++file, no hold on the disk rule, squashfs counted.
++
++Read by hand as uid 65533 through `/host`: 0400 of uid 65534, 0640 of gid 1000, 0600 of root, `/proc/1/environ`,
++`docker.sock` and `/var/lib/docker` are all refused; a write is refused; a 0644 file is readable. The image's own uid 65534 does
++read the 0400 file. So `/host/run` is not excluded.
++
++## Regression
++
++    tests/deploy (Docker tests skipped)                       794 passed, 68 skipped
++    test_mvp_038_lint_gate.py + test_import_roots.py          18 passed
++    tests/solace_events/test_mvp_353_event_metrics.py         41 passed
++    test_mvp_039_w1_alerting_suite.py + e2e_helpers.py        195 passed
++
++An earlier unit run of `tests/bootstrap` had 1 failure (`test_alertmanager_looks_at_a_group_while...`). I rewrapped a comment in the
++rules file 6 seconds into that run, so it probably read a half-written file; I did not keep its error text. The file alone
++(31 passed) and the whole suite above, with nothing edited meanwhile, are green.
++
++## Rulings (proposed)
++
++1. `/:/host:ro` without `rslave` - Docker sets rslave itself for a parent of its data root, but refuses an explicit one where the
++   root mount is private (this VM: "path / is mounted on / but it is not a shared or slave mount"; source: moby
++   `daemon/oci_linux.go`, PR 36055) - cost if wrong: a backup volume mounted after the start is not measured until a restart.
++2. `--path.procfs=/host/proc` and `--path.sysfs=/host/sys` added - without them one full disk was four alerts (`/`, `/etc/hosts`,
++   `/etc/hostname`, `/etc/resolv.conf`) - cost if wrong: two flags.
++3. `WalArchiveStale` also fires when no WAL stamp exists - the brief compares only, and nobody would hear that WAL was never
++   archived - cost if wrong: one more mail beside `BackupStale`.
++4. Both backup rules use the last stamp for 30 minutes (`last_over_time`) and `max()` round both arms - otherwise a firing alert
++   mails RESOLVED when the stamps disappear - cost if wrong: none seen, the thresholds are the same.
++5. `AuditChainVerifyFailed` reads `min_over_time(...[1h])` and is held for 1 h - a cut tail is reported once, and a restart of
++   user-service within the 30 minutes would hide it - cost if wrong: the alert ends up to 2 hours late.
++6. `AuditVerifyTextfileStale` looks back 2 days - a deleted or unreadable file must not silence it - cost if wrong: about
++   22 hours of alert after the job is removed on purpose.
++7. `AuditWriteFailures` uses the pinned 5-minute counter pattern instead of `[10m]` (the readiness section asks for it).
++8. The 26-hour promtool case runs in the pytest file on a 5-minute clock - on the 15 s clock the file did not finish in 2 minutes.
++
++## Hand-offs
++
++- WS-03.13: `node-exporter` has no CPU, memory or pid limit yet; the `/textfile` mount of user-service is still open (585).
++- WS-03.11: the nightly job writes `/textfile/solace_audit.prom`, by exactly that name, world-readable. `AuditVerifyTextfileStale` is
++  silent until the first run, so check the file once after the timer is installed.
++- WS-05.17, WS-05.18: `BackupStale` fires 5 minutes after the metric is aged. In dev it and `WalArchiveStale` always fire. On the
++  cloud VM `HostDiskUsage` can fire too (`/` at 79%, `/opt/claude-code` at 93%). Wait for an alert by name, never for "no alert".
++- Owner of `infrastructure/alertmanager/alertmanager.yml.tmpl`: its comment on the labels in a mail lacks `mountpoint` and `reason`.
++- To tick: 583 (as replaced by 588), 588, 915, 951, 1031, 1427. 1028 is WS-08's; nothing here depends on it.
++
++## Not verified; runs for the controller
++
++- The full stacks with node-exporter: `tests/e2e/test_w0_boot_smoke.py` in dev, then strict, then `tests/e2e/test_mvp_036_alert_delivery.py`
++  and `tests/e2e/test_w1_crisis_alerting.py` (more alerts now share the ops mailbox).
++- The real backup agent writing the stamps that Prometheus reads: only a synthetic file in the real volume was scraped. No mail of a
++  new alert was sent (WS-05.18).
++- A host with a shared root mount (rslave) and Docker Desktop on the owner's machine. The Docker tests of `tests/deploy`.
+diff --git a/docs/runbooks/alerting.md b/docs/runbooks/alerting.md
+index a8d7ec5..0c8b248 100644
+--- a/docs/runbooks/alerting.md
++++ b/docs/runbooks/alerting.md
+@@ -5,18 +5,18 @@ Prometheus evaluates `infrastructure/prometheus/rules/solace.yml` every 15 secon
+ - Subject: `[Solace ALERT FIRING] <alert name> <service>`, or `[Solace ALERT RESOLVED] ...`.
+ - Alerts with `path="crisis"` watch the way from a detected crisis to a clinician. While they fire, the mail repeats every hour. Every other alert repeats every four hours.
+ - `RESOLVED` means that the condition is gone from the metrics. It does not mean that a person was helped. It comes late on purpose: 1 hour after the last failure for the alerts that count failures, 5 minutes after the backlog, lag and dead-letter alerts clear, and about 2 minutes after an acknowledgement.
+-- The four alerts that count failures ([CrisisAlertDeliveryFailed](#crisisalertdeliveryfailed), [CrisisEventPublishFailures](#crisiseventpublishfailures), [RateLimitBackendErrors](#ratelimitbackenderrors), [TokenRevocationCheckErrors](#tokenrevocationcheckerrors)) come in two parts. **A `FIRING` mail alone does not mean that they still fail.** Read [Is it still happening](#is-it-still-happening).
+-- A mail holds service, consumer group, topic, channel and metric names only. Never paste user ids, addresses or message text into a reply, a ticket or a silence comment.
++- The six alerts that count failures ([CrisisAlertDeliveryFailed](#crisisalertdeliveryfailed), [CrisisEventPublishFailures](#crisiseventpublishfailures), [RateLimitBackendErrors](#ratelimitbackenderrors), [TokenRevocationCheckErrors](#tokenrevocationcheckerrors), [AuditWriteFailures](#auditwritefailures), [CrisisResourcesLocaleFallback](#crisisresourceslocalefallback)) come in two parts. **A `FIRING` mail alone does not mean that they still fail.** Read [Is it still happening](#is-it-still-happening).
++- A mail holds service, consumer group, topic, channel, mount point and metric names, and fixed reason codes, only. Never paste user ids, addresses or message text into a reply, a ticket or a silence comment.
+ 
+ **A crisis alert means that a person in danger may be waiting for a clinician who does not know.** Tell the on-call clinical lead first, then look for the cause.
+ 
+ ## Set up
+ 
+-Every `docker compose` command in this runbook needs the environment's settings file, which holds no secret (`/etc/solace/staging.env` on staging), and the same three compose files. Only root can read that file: open a root shell (`sudo -i`), go to the repository root (`/opt/solace` on the AWS host) and set both once in each shell (Compose 2.24 or later, as for `docker-compose.prod.yml`):
++Every `docker compose` command in this runbook needs the environment's settings file, which holds no secret (`/etc/solace/staging.env` on staging), and the same four compose files. Only root can read that file: open a root shell (`sudo -i`), go to the repository root (`/opt/solace` on the AWS host) and set both once in each shell (Compose 2.24 or later, as for `docker-compose.prod.yml`):
+ 
+ ```bash
+ export COMPOSE_ENV_FILES=/etc/solace/production.env
+-export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml
++export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:docker-compose.observability.yml:docker-compose.backup.yml
+ ```
+ 
+ If `docker compose` answers `no such service: alertmanager` or that a variable must be set, these two are missing in your shell.
+@@ -27,7 +27,7 @@ Start Alertmanager with the rest of the stack:
+ docker compose up -d
+ ```
+ 
+-Without `docker-compose.observability.yml` the rules still run, but nobody is mailed.
++Without `docker-compose.observability.yml` the rules still run, but nobody is mailed, and nothing measures the disks. Without `docker-compose.backup.yml` nothing is backed up ([backup runbook](backup-restore.md)), and [BackupStale](#backupstale) and [WalArchiveStale](#walarchivestale) fire.
+ 
+ | Variable | Meaning |
+ |---|---|
+@@ -84,6 +84,8 @@ To see when it failed, ask for the same expression over time: `docker compose ex
+ - **Alerting itself.** Nothing reports that Prometheus, Alertmanager or the mail relay is down. After every deploy and at every shift change, check that `docker compose ps alertmanager` shows `healthy` and send the test alert.
+ - **A mail outage of more than an hour.** Alertmanager gives up on a mail after 1 minute and tries again while the alert still fires. An alert that ends before its first mail got out is never mailed. A single failure keeps its alert firing for 1 hour, so a failure that is older than that when the relay or Alertmanager comes back leaves no mail. A restart of Prometheus also ends that hour early. After such an outage, read what fired: `docker compose exec prometheus promtool query range --start=<unix time> --end=<unix time> --step=1m http://localhost:9090 'ALERTS{alertstate="firing"}'`.
+ - **A gauge that no service exports.** Its rule never fires. [CrisisMetricMissing](#crisismetricmissing) watches four crisis gauges. After a deploy, run `count(solace_service_ready)` by hand: an empty answer means the rule is blind.
++- **A disk that node-exporter may not look at.** [HostDiskUsage](#hostdiskusage) watches only the file systems that it can measure. After a deploy, run `node_filesystem_device_error == 1`: each answer is a mount point that nobody watches. `node_filesystem_size_bytes` must list the root file system and the volume of `BACKUP_TARGET_DIR`.
++- **Whether a backup can be restored.** The backup alerts know its age only. The restore drill is in the [backup runbook](backup-restore.md).
+ - **A counter that no service exports.** An empty answer for a counter (its name ends in `_total`) can be normal: most have no series before the first failure. It does not tell you whether the rule works.
+ - **More failures soon after the last one.** A failure less than 7 minutes after the last one may send no mail of its own until the next repeat (1 hour on the crisis path, 4 hours otherwise): 5 minutes until `failing="now"` ends, plus the time until Prometheus and Alertmanager notice. Read the counter. A later failure is mailed, as long as mail works.
+ - **More failures during a mail outage, also a short one.** Alertmanager compares with the last mail that went out. If the first failure was mailed, a new one during the outage may show only in the next repeat, or not at all if the alert ends first. After every mail outage, read the counters and what fired, as above.
+@@ -205,6 +207,8 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
+ 2. Kafka: `docker compose ps kafka` and its log. If it is healthy, check the topics too: [A Kafka topic is missing](#a-kafka-topic-is-missing).
+ 3. The log of the service since the first failure: is the event still in the outbox, waiting for the next attempt, or was it dropped?
+ 4. Watch `CrisisOutboxBacklog`: a lasting broker outage raises that alert next.
++5. The database: `docker compose ps postgres`. The service must write the event to its outbox before Kafka can get it. **Do not stop, restart or redeploy orchestrator-service or safety-service while the database is down.** They hold the crisis events that they could not store in memory only, try again, and lose them when they stop. Bring the database back first.
++6. After a database outage, search the logs of both services for `safety_crisis_record_lost` and `orchestrator_crisis_publish_retry_abandoned`. Each line is a crisis that was not recorded or not sent, so perhaps nobody was paged for it. Tell the on-call clinical lead at once, by phone; the line has the turn and the user id.
+ 
+ **Escalate** to the on-call clinical lead if the service is safety-service or orchestrator-service, and step 1 still names it 10 minutes after the first mail or step 3 shows a dropped event. Tell the owner of the service otherwise.
+ 
+@@ -263,3 +267,123 @@ How a case is paged, paged again and acknowledged: [crisis-escalation.md](crisis
+ 3. Was a session revoked for a security reason (stolen device, password reset) before or during the failures? [Is it still happening](#is-it-still-happening) shows how to find when they were. List those accounts for the security owner.
+ 
+ **Escalate** to the security owner at once if step 3 finds a session, also when the failures have stopped. Otherwise tell the platform owner if step 1 still names a service 10 minutes after the first mail.
++
++## CrisisResourcesLocaleFallback
++
++**Meaning.** Within about the last hour, the service in the mail showed somebody on the crisis path the generic crisis resources (the local emergency number and an international directory), because their locale has no resources that a clinician verified. Only `en-US` has them today (D-29). It is a warning: the person was answered, and clinicians are paged as usual. The locale itself is not in the metric or the mail. Metric: `solace_crisis_resources_fallback_total`.
++
++| `reason` | Meaning |
++|---|---|
++| `unsupported_locale` | The profile names a locale without verified resources: a user from outside the pilot country reached the crisis path. |
++| `unknown_locale` | The locale is missing or malformed. Repeated, it is a defect. |
++
++**First checks**
++
++1. [Is it still happening](#is-it-still-happening)? Query `ALERTS{alertname="CrisisResourcesLocaleFallback",failing="now"}`: an empty answer means that nobody was shown them in the last 5 minutes.
++2. How often? `sum by (service, reason) (solace_crisis_resources_fallback_total)`.
++3. `unknown_locale`: search the log of the service for `crisis_resources_locale_fallback`, and look for a change in how the locale is passed on.
++
++**Escalate** `unsupported_locale` to the product owner and the clinical lead in working hours: they decide who may join the pilot (D-31) and whether the locale gets its own resources. Send `unknown_locale` to the owner of the service.
++
++## HostDiskUsage
++
++**Meaning.** For 10 minutes a file system of the host has been more than 80% full. The mail names its mount point, as the host sees it. When the disk of the database is full, Postgres stops, and no crisis can be recorded. Metrics: `node_filesystem_avail_bytes` and `node_filesystem_size_bytes`.
++
++**First checks**
++
++1. On the host: `df -h`. How much is left, and how fast does it go? Compare with `node_filesystem_avail_bytes` an hour ago.
++2. `docker system df -v`: images, container logs or a volume? `docker image prune` frees old images safely.
++3. The volume `pg_wal_spool` grows after a crash of the backup agent, and while its target is full: all WAL waits there until it is shipped. See [WalArchiveStale](#walarchivestale).
++4. The disk of `BACKUP_TARGET_DIR`: old backups go by themselves after `BACKUP_RETENTION_DAYS`. Make the volume larger instead of deleting files by hand.
++
++**Never** run `docker volume prune` or `docker compose down -v`, and never delete files of Postgres or in `pg_wal_spool`: that is the database, or the only copy of its last changes.
++
++**Escalate** to the platform owner, at once if less than 10% is left or the root disk will be full within a day.
++
++## NodeExporterDown
++
++**Meaning.** For 5 minutes Prometheus has not reached node-exporter, so nothing watches the disks, the age of the backups or the result of the nightly audit check. `BackupStale` and `WalArchiveStale` follow after about 35 minutes, also when the backups are fine. Metric: `up{job="node"}`.
++
++**First checks**
++
++1. `docker compose ps node-exporter` and its log.
++2. `docker compose up -d node-exporter`. If it does not start, the error names the cause.
++3. Until it is back, check by hand once a day: `df -h` and `docker compose run --rm backup status`.
++
++**Escalate** to the platform owner if it is not back within an hour.
++
++## BackupStale
++
++**Meaning.** The last base backup of Postgres is older than 26 hours (one is due every 24 hours), or nothing has reported its age for 30 minutes. Until there is a new one, a restore takes longer and depends on more WAL files. Metric: `solace_backup_last_success_timestamp_seconds{store="postgres_base"}`, which the backup agent writes into a text file for node-exporter.
++
++**In a development stack this alert and `WalArchiveStale` fire all the time**, because it has no backup agent, and that is correct: nothing is backed up there. Do not silence them in the rules. In staging and production they mean what they say.
++
++**First checks**
++
++1. Is [NodeExporterDown](#nodeexporterdown) firing? Then the age is unknown, and the backup may be fine. Work on that first.
++2. `docker compose run --rm backup status`: the last successes, and the reason if something is wrong.
++3. `docker compose ps pg-backup` and its log. If the container does not exist, `docker-compose.backup.yml` is missing in `COMPOSE_FILE`. If it does not start, the volume of `BACKUP_TARGET_DIR` is probably not mounted.
++4. Is the target full? See [HostDiskUsage](#hostdiskusage).
++5. When the cause is gone: `docker compose run --rm backup backup-now`.
++
++On the first start of a new environment the alert can fire until the first backup is finished.
++
++**Escalate** to the platform owner the same day, and at once if `WalArchiveStale` fires too: changes are then not saved anywhere else. Do not start a risky change (migration, upgrade) before a backup has succeeded.
++
++## WalArchiveStale
++
++**Meaning.** For more than 20 minutes no WAL, the running record of every change, has reached the backup target, or nothing has reported it for 30 minutes. If the database is lost now, more than the accepted 15 minutes of changes go with it (D-09). A quiet database does not raise it. Metric: `solace_backup_last_success_timestamp_seconds{store="postgres_wal"}`.
++
++**First checks**
++
++1. As for [BackupStale](#backupstale), steps 1 to 4. In a development stack the alert always fires, as described there.
++2. Is Postgres up and archiving? The log of `pg-backup` names an archive error.
++3. Watch the disk: after a crash of the agent, or with a full target, all WAL waits in `pg_wal_spool`, and it is the only copy. Bring the agent back with `docker compose up -d pg-backup`; do not remove the volume.
++
++**Escalate** to the platform owner at once if step 1 does not explain it within 15 minutes.
++
++## AuditWriteFailures
++
++**Meaning.** Within about the last hour, the service in the mail could not write at least one row of the audit trail. What the user did was carried out, so the trail (D-10) now has a gap that nothing fills later. Metric: `solace_audit_write_failures_total`. The service name `unconfigured` means that a service writes no rows at all, because its audit trail was not set up at the start.
++
++**First checks**
++
++1. [Is it still happening](#is-it-still-happening)? Query `ALERTS{alertname="AuditWriteFailures",failing="now"}`: an empty answer means no failure in the last 5 minutes. Do step 3 in both cases.
++2. `docker compose ps postgres` and its log: the rows go to the table `audit_events`.
++3. The log of the service: `audit_write_failed` has the kind of event and of error. Note the times and the number of rows for the security owner.
++4. `unconfigured`: search all service logs for `audit_unconfigured`, and check the last deploy.
++
++**Escalate** to the security owner the same day, and at once if step 1 still names a service 10 minutes after the first mail, or for `unconfigured`: access to health data is then not recorded.
++
++## AuditChainVerifyFailed
++
++**Meaning.** One of two things, and the first step tells which. Either a check found the audit chain broken: a row was changed, is missing or was cut off the end. Or no check in user-service has confirmed the chain for 26 hours. User-service checks the whole chain at every start and then once a day. Metric: `solace_audit_chain_verify_ok` (1 good, 0 not, `NaN` unknown; the other services always export `NaN`).
++
++**A `RESOLVED` mail does not mean that the trail is whole.** Rows that were cut off the end are reported once. After the next check, or a restart of user-service, the gauge says 1 again.
++
++**First checks**
++
++1. `docker compose logs --since 26h user-service`: look for `audit_chain_verify_failed` (broken; it has `reason` and `first_bad_seq`) and `audit_chain_verify_error` (the check could not run). Save the lines **before** you restart user-service: a restart forgets the last row that it had seen.
++2. Check it now. A plain `exec` has no secrets, so the entrypoint must come first:
++
++   ```bash
++   docker compose exec -T user-service /app/docker/entrypoint.sh python -m solace_security.audit_runtime verify
++   ```
++
++   Exit code 0 and `"ok": true` mean that the rows that are there fit together. The last line on stderr has the reason and `tip_seq`.
++3. `unknown_key`, or every row bad: was `AUDIT_HMAC_KEY` changed without keeping the old key as a retired one? See the [secrets runbook](secrets.md).
++4. If only a text file says 0 (`solace_audit_chain_verify_ok{job="node"}`), the nightly job found it or could not run: read the log of that job.
++
++**Escalate** to the security owner at once if anything says broken. Treat it as tampering until it is explained. Change and delete nothing in `audit_events`, and keep the backups of the last days: they show what was there.
++
++## AuditVerifyTextfileStale
++
++**Meaning.** The nightly job on the host, which checks the audit chain and writes the result to `solace_audit.prom`, has written nothing for 26 hours. User-service still checks once a day, but only the nightly job knows the last row of the night before, and so notices rows that were cut off the end while user-service was restarted. The alert stays silent on a host where the job has never run. Metric: `node_textfile_mtime_seconds`.
++
++**First checks**
++
++1. The timer and the log of the job on the host. Exit code 2 means a wrong command line: nothing was checked and no file was written.
++2. Is [NodeExporterDown](#nodeexporterdown) firing, or is `node_textfile_scrape_error` 1? Then the file may be fine and nobody can read it.
++3. Run the check by hand: step 2 of [AuditChainVerifyFailed](#auditchainverifyfailed).
++
++**Escalate** to the platform owner if the next night fails too, and to the security owner if the check by hand says broken.
+diff --git a/infrastructure/prometheus/prometheus.yml b/infrastructure/prometheus/prometheus.yml
+index 8e23290..1b4e49c 100644
+--- a/infrastructure/prometheus/prometheus.yml
++++ b/infrastructure/prometheus/prometheus.yml
+@@ -1,10 +1,13 @@
+ # Solace-AI Prometheus configuration (MVP-036).
+ #
+-# One job, solace-services, scrapes the nine MVP services on their real ports. Each target
++# The job solace-services scrapes the nine MVP services on their real ports. Each target
+ # carries a `service` label equal to the service_name of that service's ServiceRuntimeSpec,
+ # which is also the `service` label on its solace_* metrics. Alert rules (WS-04.7) select on
+ # job="solace-services" and `service`.
+ #
++# A second job, node, scrapes node-exporter (docker-compose.observability.yml) for the disks of the host and for the
++# text files of the backups and of the nightly audit check (WS-04.12).
++#
+ # Not scraped:
+ # - config-service is not an MVP service (decision D-19);
+ # - Postgres, Redis and Kafka expose no Prometheus endpoint, so they get a job only together
+@@ -54,3 +57,7 @@ scrape_configs:
+       - targets: ["analytics-service:8009"]
+         labels:
+           service: analytics-service
++
++  - job_name: node
++    static_configs:
++      - targets: ["node-exporter:9100"]
+diff --git a/infrastructure/prometheus/rules/solace.yml b/infrastructure/prometheus/rules/solace.yml
+index 0aa2ab5..a53b1b9 100644
+--- a/infrastructure/prometheus/rules/solace.yml
++++ b/infrastructure/prometheus/rules/solace.yml
+@@ -1,8 +1,10 @@
+ # Solace-AI alert rules (MVP-036, WS-04.7). Unit tests: ../tests/solace_rules_test.yml (promtool).
+ #
+-# Labels: severity "page" on every rule; path "crisis" on the rules that watch the way from a detected crisis to
+-# a clinician (Alertmanager repeats those every hour, the others every four hours).
+-# Annotations may template only service, group, topic and channel: never a user id, an address or message text.
++# Labels: severity "page" on every rule but CrisisResourcesLocaleFallback, which is a "warning"; path "crisis" on the
++# rules that watch the way from a detected crisis to a clinician (Alertmanager repeats those every hour, the others
++# every four hours).
++# Annotations may template only service, group, topic, channel, mountpoint and reason (a fixed code): never a user id, an
++# address or message text.
+ #
+ # keep_firing_for: 1h on the counter rules. One failure is over for increase() after 5 minutes, and Alertmanager
+ # never mails an alert that ended before it was first sent. The hour lets the alert outlive an outage of
+@@ -269,3 +271,154 @@ groups:
+         annotations:
+           summary: "{{ $labels.service }} could not check whether a token is revoked in the last 5 minutes"
+           runbook_url: docs/runbooks/alerting.md#tokenrevocationcheckerrors
++
++      # R-12-11, D-29: a user whose locale has no clinician-verified resources reached the crisis path and was shown the
++      # generic ones. Nobody waits for a clinician because of it, so it is a warning and not path "crisis".
++      - alert: CrisisResourcesLocaleFallback
++        expr: |
++          sum by (service, reason) (increase(solace_crisis_resources_fallback_total[5m])) > 0
++          or
++          sum by (service, reason) (
++            solace_crisis_resources_fallback_total
++            unless
++            solace_crisis_resources_fallback_total offset 5m
++          ) > 0
++        keep_firing_for: 1h
++        labels:
++          severity: warning
++        annotations:
++          summary: "{{ $labels.service }} showed the generic crisis resources to somebody ({{ $labels.reason }})"
++          runbook_url: docs/runbooks/alerting.md#crisisresourceslocalefallback
++
++      - alert: CrisisResourcesLocaleFallback
++        expr: |
++          sum by (service, reason) (increase(solace_crisis_resources_fallback_total[5m])) > 0
++          or
++          sum by (service, reason) (
++            solace_crisis_resources_fallback_total
++            unless
++            solace_crisis_resources_fallback_total offset 5m
++          ) > 0
++        labels:
++          severity: warning
++          failing: now
++        annotations:
++          summary: "{{ $labels.service }} showed the generic crisis resources to somebody in the last 5 minutes ({{ $labels.reason }})"
++          runbook_url: docs/runbooks/alerting.md#crisisresourceslocalefallback
++
++  # Host, backups and audit trail (MVP-036, MVP-044, WS-04.12)
++  - name: solace-host
++    rules:
++      - alert: HostDiskUsage
++        expr: |
++          max by (mountpoint) (
++            1 - node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs"}
++              / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs"}
++          ) > 0.80
++        for: 10m
++        keep_firing_for: 5m
++        labels:
++          severity: page
++        annotations:
++          summary: "The disk of the host behind {{ $labels.mountpoint }} is more than 80% full"
++          runbook_url: docs/runbooks/alerting.md#hostdiskusage
++
++      - alert: NodeExporterDown
++        expr: up{job="node"} == 0
++        for: 5m
++        labels:
++          severity: page
++        annotations:
++          summary: "node-exporter is down: nobody watches the disks, the backups and the nightly audit check"
++          runbook_url: docs/runbooks/alerting.md#nodeexporterdown
++
++  # The stamps come from the text file of the backup agent. While they are gone the last ones count, for 30 minutes; then
++  # the second arm takes over. max() gives both arms the same (no) labels, so one alert goes on: no RESOLVED in between.
++  - name: solace-backup
++    rules:
++      - alert: BackupStale
++        expr: |
++          time() - max(last_over_time(solace_backup_last_success_timestamp_seconds{store="postgres_base"}[30m])) > 93600
++          or
++          max(absent_over_time(solace_backup_last_success_timestamp_seconds{store="postgres_base"}[30m]))
++        for: 5m
++        labels:
++          severity: page
++        annotations:
++          summary: "The last base backup of Postgres is older than 26 hours, or its age is unknown"
++          runbook_url: docs/runbooks/alerting.md#backupstale
++
++      - alert: WalArchiveStale
++        expr: |
++          time() - max(last_over_time(solace_backup_last_success_timestamp_seconds{store="postgres_wal"}[30m])) > 1200
++          or
++          max(absent_over_time(solace_backup_last_success_timestamp_seconds{store="postgres_wal"}[30m]))
++        for: 5m
++        labels:
++          severity: page
++        annotations:
++          summary: "Postgres WAL has not reached the backup target for more than 20 minutes, or its age is unknown"
++          runbook_url: docs/runbooks/alerting.md#walarchivestale
++
++  - name: solace-audit
++    rules:
++      - alert: AuditWriteFailures
++        expr: |
++          sum by (service) (increase(solace_audit_write_failures_total[5m])) > 0
++          or
++          sum by (service) (
++            solace_audit_write_failures_total
++            unless
++            solace_audit_write_failures_total offset 5m
++          ) > 0
++        keep_firing_for: 1h
++        labels:
++          severity: page
++        annotations:
++          summary: "{{ $labels.service }} could not write an audit row, so the audit trail has a gap"
++          runbook_url: docs/runbooks/alerting.md#auditwritefailures
++
++      - alert: AuditWriteFailures
++        expr: |
++          sum by (service) (increase(solace_audit_write_failures_total[5m])) > 0
++          or
++          sum by (service) (
++            solace_audit_write_failures_total
++            unless
++            solace_audit_write_failures_total offset 5m
++          ) > 0
++        labels:
++          severity: page
++          failing: now
++        annotations:
++          summary: "{{ $labels.service }} could not write an audit row in the last 5 minutes"
++          runbook_url: docs/runbooks/alerting.md#auditwritefailures
++
++      # user-service checks the chain when it starts and once a day; the nightly job writes the same gauge to a text file.
++      # Every other audited service exports it as NaN, which is neither == 0 nor absent, so the second arm asks for the
++      # last good value of user-service. min_over_time (it skips NaN) keeps a 0 for an hour: a cut tail is reported once,
++      # and a restart within the 30 minutes would hide it.
++      - alert: AuditChainVerifyFailed
++        expr: |
++          min(min_over_time(solace_audit_chain_verify_ok[1h])) == 0
++          or
++          absent_over_time((solace_audit_chain_verify_ok{service="user-service"} == 1)[26h:5m])
++        for: 30m
++        keep_firing_for: 1h
++        labels:
++          severity: page
++        annotations:
++          summary: "The audit chain is broken, or no check has confirmed it for 26 hours"
++          runbook_url: docs/runbooks/alerting.md#auditchainverifyfailed
++
++      # Silent until the nightly job has written its file once. The 2 days let a file that was deleted or that
++      # node-exporter cannot read any more grow old like one that stays.
++      - alert: AuditVerifyTextfileStale
++        expr: |
++          time() - max(last_over_time(node_textfile_mtime_seconds{file=~".*solace_audit[.]prom"}[2d])) > 93600
++        for: 5m
++        labels:
++          severity: page
++        annotations:
++          summary: "The nightly check of the audit chain has written no result for 26 hours"
++          runbook_url: docs/runbooks/alerting.md#auditverifytextfilestale
+diff --git a/infrastructure/prometheus/tests/solace_rules_test.yml b/infrastructure/prometheus/tests/solace_rules_test.yml
+index bfae93e..55927bc 100644
+--- a/infrastructure/prometheus/tests/solace_rules_test.yml
++++ b/infrastructure/prometheus/tests/solace_rules_test.yml
+@@ -589,3 +589,340 @@ tests:
+       # a full hour after the last failure, not after the first
+       - {eval_time: 1h30m, alertname: TokenRevocationCheckErrors, exp_alerts: [*revocation_user_held]}
+       - {eval_time: 1h37m, alertname: TokenRevocationCheckErrors, exp_alerts: []}
++
++  # --- HostDiskUsage (WS-04.12) --------------------------------------------------------------------------------
++  - name: a disk at 81% fires after 10 minutes, once per mountpoint; exactly 80% does not
++    interval: 15s
++    input_series:
++      - series: 'node_filesystem_size_bytes{job="node",instance="node-exporter:9100",device="/dev/vda1",fstype="ext4",mountpoint="/"}'
++        values: '100x120'
++      - series: 'node_filesystem_avail_bytes{job="node",instance="node-exporter:9100",device="/dev/vda1",fstype="ext4",mountpoint="/"}'
++        values: '50x20 19x60 50x40'
++      - series: 'node_filesystem_size_bytes{job="node",instance="node-exporter:9100",device="/dev/vdb",fstype="xfs",mountpoint="/mnt/solace-backup"}'
++        values: '100x120'
++      - series: 'node_filesystem_avail_bytes{job="node",instance="node-exporter:9100",device="/dev/vdb",fstype="xfs",mountpoint="/mnt/solace-backup"}'
++        values: '20x120'
++    alert_rule_test:
++      - {eval_time: 15m, alertname: HostDiskUsage, exp_alerts: []}
++      - eval_time: 15m30s
++        alertname: HostDiskUsage
++        exp_alerts:
++          - &disk_root
++            exp_labels: {severity: page, mountpoint: /}
++            exp_annotations:
++              summary: "The disk of the host behind / is more than 80% full"
++              runbook_url: docs/runbooks/alerting.md#hostdiskusage
++      # freed at 20m15s
++      - {eval_time: 22m, alertname: HostDiskUsage, exp_alerts: [*disk_root]}
++      - {eval_time: 27m, alertname: HostDiskUsage, exp_alerts: []}
++
++  - name: a restart of node-exporter does not resolve a firing disk alert
++    interval: 15s
++    input_series:
++      - series: 'node_filesystem_size_bytes{job="node",device="/dev/vda1",fstype="ext4",mountpoint="/"}'
++        values: '100x60 stale _x3 100x60'
++      - series: 'node_filesystem_avail_bytes{job="node",device="/dev/vda1",fstype="ext4",mountpoint="/"}'
++        values: '5x60 stale _x3 5x60'
++    alert_rule_test:
++      - {eval_time: 15m45s, alertname: HostDiskUsage, exp_alerts: [*disk_root]}
++
++  - name: file systems that are full by nature stay silent
++    interval: 15s
++    input_series:
++      - series: 'node_filesystem_size_bytes{job="node",device="tmpfs",fstype="tmpfs",mountpoint="/run"}'
++        values: '100x80'
++      - series: 'node_filesystem_avail_bytes{job="node",device="tmpfs",fstype="tmpfs",mountpoint="/run"}'
++        values: '0x80'
++      - series: 'node_filesystem_size_bytes{job="node",device="overlay",fstype="overlay",mountpoint="/merged"}'
++        values: '100x80'
++      - series: 'node_filesystem_avail_bytes{job="node",device="overlay",fstype="overlay",mountpoint="/merged"}'
++        values: '0x80'
++      - series: 'node_filesystem_size_bytes{job="node",device="/dev/loop0",fstype="squashfs",mountpoint="/snap/core"}'
++        values: '100x80'
++      - series: 'node_filesystem_avail_bytes{job="node",device="/dev/loop0",fstype="squashfs",mountpoint="/snap/core"}'
++        values: '0x80'
++    alert_rule_test:
++      - {eval_time: 20m, alertname: HostDiskUsage, exp_alerts: []}
++
++  # --- NodeExporterDown ----------------------------------------------------------------------------------------
++  - name: a dead node-exporter fires after 5 minutes; a restart and another dead target do not
++    interval: 15s
++    input_series:
++      - series: 'up{job="node",instance="node-exporter:9100"}'
++        values: '1x20 0x8 1x20 0x40'
++      - series: 'up{job="solace-services",instance="user-service:8001",service="user-service"}'
++        values: '0x90'
++    alert_rule_test:
++      - {eval_time: 7m, alertname: NodeExporterDown, exp_alerts: []}
++      - {eval_time: 17m, alertname: NodeExporterDown, exp_alerts: []}
++      - eval_time: 18m
++        alertname: NodeExporterDown
++        exp_alerts:
++          - exp_labels: {severity: page, job: node, instance: "node-exporter:9100"}
++            exp_annotations:
++              summary: "node-exporter is down: nobody watches the disks, the backups and the nightly audit check"
++              runbook_url: docs/runbooks/alerting.md#nodeexporterdown
++
++  # --- BackupStale and WalArchiveStale -------------------------------------------------------------------------
++  # time() is 0 at the start of a test, so a negative stamp is a backup from before it.
++  - name: a base backup older than 26 hours fires 5 minutes later, and a new one ends it; fresh WAL changes nothing
++    interval: 15s
++    input_series:
++      # 26 hours old at 10m; a new backup at 25m
++      - series: 'solace_backup_last_success_timestamp_seconds{job="node",instance="node-exporter:9100",store="postgres_base"}'
++        values: '-93000x100 1500x40'
++      - series: 'solace_backup_last_success_timestamp_seconds{job="node",instance="node-exporter:9100",store="postgres_wal"}'
++        values: '0+15x140'
++    alert_rule_test:
++      - {eval_time: 15m, alertname: BackupStale, exp_alerts: []}
++      - eval_time: 15m30s
++        alertname: BackupStale
++        exp_alerts: &backup
++          - exp_labels: {severity: page}
++            exp_annotations:
++              summary: "The last base backup of Postgres is older than 26 hours, or its age is unknown"
++              runbook_url: docs/runbooks/alerting.md#backupstale
++      - {eval_time: 26m, alertname: BackupStale, exp_alerts: []}
++      - {eval_time: 30m, alertname: WalArchiveStale, exp_alerts: []}
++
++  - name: without a backup agent both alerts fire after 5 minutes
++    interval: 15s
++    input_series:
++      - series: 'up{job="node",instance="node-exporter:9100"}'
++        values: '1x40'
++    alert_rule_test:
++      - {eval_time: 4m30s, alertname: BackupStale, exp_alerts: []}
++      - {eval_time: 4m30s, alertname: WalArchiveStale, exp_alerts: []}
++      - {eval_time: 5m30s, alertname: BackupStale, exp_alerts: *backup}
++      - eval_time: 5m30s
++        alertname: WalArchiveStale
++        exp_alerts: &wal
++          - exp_labels: {severity: page}
++            exp_annotations:
++              summary: "Postgres WAL has not reached the backup target for more than 20 minutes, or its age is unknown"
++              runbook_url: docs/runbooks/alerting.md#walarchivestale
++
++  - name: a base stamp alone does not hide that no WAL was ever archived
++    interval: 15s
++    input_series:
++      - series: 'solace_backup_last_success_timestamp_seconds{job="node",store="postgres_base"}'
++        values: '0x40'
++    alert_rule_test:
++      - {eval_time: 6m, alertname: BackupStale, exp_alerts: []}
++      - {eval_time: 6m, alertname: WalArchiveStale, exp_alerts: *wal}
++
++  - name: stamps that disappear are the last known ones for 30 minutes, and then unknown
++    interval: 15s
++    input_series:
++      - series: 'solace_backup_last_success_timestamp_seconds{job="node",store="postgres_base"}'
++        values: '0x40 stale'
++    alert_rule_test:
++      - {eval_time: 44m, alertname: BackupStale, exp_alerts: []}
++      - {eval_time: 46m, alertname: BackupStale, exp_alerts: *backup}
++
++  - name: a firing backup alert does not resolve because its stamps disappear
++    interval: 15s
++    input_series:
++      - series: 'solace_backup_last_success_timestamp_seconds{job="node",store="postgres_base"}'
++        values: '-100000x40 stale'
++      - series: 'solace_backup_last_success_timestamp_seconds{job="node",store="postgres_wal"}'
++        values: '-100000x40 stale'
++    alert_rule_test:
++      - {eval_time: 6m, alertname: BackupStale, exp_alerts: *backup}
++      - {eval_time: 12m, alertname: BackupStale, exp_alerts: *backup}
++      - {eval_time: 39m30s, alertname: BackupStale, exp_alerts: *backup}
++      - {eval_time: 40m30s, alertname: BackupStale, exp_alerts: *backup}
++      - {eval_time: 1h, alertname: BackupStale, exp_alerts: *backup}
++      - {eval_time: 40m30s, alertname: WalArchiveStale, exp_alerts: *wal}
++
++  - name: WAL that is not shipped for 20 minutes fires 5 minutes later, and the next shipment ends it
++    interval: 15s
++    input_series:
++      # 20 minutes old at 10m; shipped again from 20m on
++      - series: 'solace_backup_last_success_timestamp_seconds{job="node",store="postgres_wal"}'
++        values: '-600x80 1200+15x40'
++      - series: 'solace_backup_last_success_timestamp_seconds{job="node",store="postgres_base"}'
++        values: '0x120'
++    alert_rule_test:
++      - {eval_time: 15m, alertname: WalArchiveStale, exp_alerts: []}
++      - {eval_time: 15m30s, alertname: WalArchiveStale, exp_alerts: *wal}
++      - {eval_time: 21m, alertname: WalArchiveStale, exp_alerts: []}
++      - {eval_time: 21m, alertname: BackupStale, exp_alerts: []}
++
++  # --- AuditWriteFailures --------------------------------------------------------------------------------------
++  - name: a lost audit row fires per service, on an existing counter and on one born at 1
++    interval: 15s
++    input_series:
++      - series: 'solace_audit_write_failures_total{service="user-service"}'
++        values: '0x40 1x300'
++      - series: 'solace_audit_write_failures_total{service="therapy-service"}'
++        values: '_x40 1x300'
++      - series: 'solace_audit_write_failures_total{service="memory-service"}'
++        values: '0x340'
++    alert_rule_test:
++      - {eval_time: 9m, alertname: AuditWriteFailures, exp_alerts: []}
++      - eval_time: 11m
++        alertname: AuditWriteFailures
++        exp_alerts:
++          - &audit_user_held
++            exp_labels: {severity: page, service: user-service}
++            exp_annotations:
++              summary: "user-service could not write an audit row, so the audit trail has a gap"
++              runbook_url: docs/runbooks/alerting.md#auditwritefailures
++          - &audit_user_now
++            exp_labels: {severity: page, service: user-service, failing: now}
++            exp_annotations:
++              summary: "user-service could not write an audit row in the last 5 minutes"
++              runbook_url: docs/runbooks/alerting.md#auditwritefailures
++          - &audit_therapy_held
++            exp_labels: {severity: page, service: therapy-service}
++            exp_annotations:
++              summary: "therapy-service could not write an audit row, so the audit trail has a gap"
++              runbook_url: docs/runbooks/alerting.md#auditwritefailures
++          - exp_labels: {severity: page, service: therapy-service, failing: now}
++            exp_annotations:
++              summary: "therapy-service could not write an audit row in the last 5 minutes"
++              runbook_url: docs/runbooks/alerting.md#auditwritefailures
++      - {eval_time: 1h10m, alertname: AuditWriteFailures, exp_alerts: [*audit_user_held, *audit_therapy_held]}
++      - {eval_time: 1h17m, alertname: AuditWriteFailures, exp_alerts: []}
++
++  # The held alert is already known to Alertmanager. Only the return of failing="now" makes it mail the second failure.
++  - name: AuditWriteFailures, a second failure while the first one is still held is visible as a new alert
++    interval: 15s
++    input_series:
++      - series: 'solace_audit_write_failures_total{service="user-service"}'
++        values: '0x40 1x79 2x20'
++    alert_rule_test:
++      - {eval_time: 29m, alertname: AuditWriteFailures, exp_alerts: [*audit_user_held]}
++      - {eval_time: 31m, alertname: AuditWriteFailures, exp_alerts: [*audit_user_held, *audit_user_now]}
++
++  # --- AuditChainVerifyFailed ----------------------------------------------------------------------------------
++  # Every audited service exports the gauge, and only user-service gives it a value; NaN is "unknown", not "broken".
++  # promtool cannot repeat a NaN (no NaNx20), so those cases have one sample per 4 minutes, which is no gap yet.
++  # The 26 hours without a good result: tests/bootstrap/test_mvp_044_host_backup_alerts.py, on a coarser clock (at 15 s
++  # a day of the whole rule file takes minutes).
++  - name: a broken audit chain fires after 30 minutes, although the other services export NaN
++    interval: 4m
++    input_series:
++      - series: 'solace_audit_chain_verify_ok{job="solace-services",service="user-service"}'
++        values: '1 0x20'
++      - series: 'solace_audit_chain_verify_ok{job="solace-services",service="memory-service"}'
++        values: 'NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN'
++    alert_rule_test:
++      - {eval_time: 33m, alertname: AuditChainVerifyFailed, exp_alerts: []}
++      - eval_time: 35m
++        alertname: AuditChainVerifyFailed
++        exp_alerts: &chain
++          - exp_labels: {severity: page}
++            exp_annotations:
++              summary: "The audit chain is broken, or no check has confirmed it for 26 hours"
++              runbook_url: docs/runbooks/alerting.md#auditchainverifyfailed
++
++  - name: a break that only the nightly check found, in its text file, fires too
++    interval: 15s
++    input_series:
++      - series: 'solace_audit_chain_verify_ok{job="solace-services",service="user-service"}'
++        values: '1x160'
++      - series: 'solace_audit_chain_verify_ok{job="node",instance="node-exporter:9100"}'
++        values: '0x160'
++    alert_rule_test:
++      - {eval_time: 31m, alertname: AuditChainVerifyFailed, exp_alerts: *chain}
++
++  # A cut tail (tip_regressed) is reported once: after a restart the verifier knows only the new tip and says 1.
++  - name: a restart of user-service does not hide the break that it had just found
++    interval: 15s
++    input_series:
++      - series: 'solace_audit_chain_verify_ok{job="solace-services",service="user-service"}'
++        values: '1x40 0x4 stale _x3 1x600'
++    alert_rule_test:
++      - {eval_time: 41m, alertname: AuditChainVerifyFailed, exp_alerts: *chain}
++      # an hour of mail outage does not lose it
++      - {eval_time: 1h40m, alertname: AuditChainVerifyFailed, exp_alerts: *chain}
++      - {eval_time: 2h20m, alertname: AuditChainVerifyFailed, exp_alerts: []}
++
++  - name: a chain that verifies stays silent, also over a restart and a check that could not run
++    interval: 4m
++    input_series:
++      # good from 8m to 32m, a restart at 36m, unknown from 40m to 1h16m, good again
++      - series: 'solace_audit_chain_verify_ok{job="solace-services",service="user-service"}'
++        values: 'NaN NaN 1x6 stale NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN 1x10'
++      - series: 'solace_audit_chain_verify_ok{job="solace-services",service="memory-service"}'
++        values: 'NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN'
++    alert_rule_test:
++      - {eval_time: 32m, alertname: AuditChainVerifyFailed, exp_alerts: []}
++      - {eval_time: 1h15m, alertname: AuditChainVerifyFailed, exp_alerts: []}
++      - {eval_time: 1h50m, alertname: AuditChainVerifyFailed, exp_alerts: []}
++
++  # --- AuditVerifyTextfileStale --------------------------------------------------------------------------------
++  - name: a nightly audit check that wrote nothing for 26 hours fires; the age of another text file does not count
++    interval: 15s
++    input_series:
++      # 26 hours old at 10m; written again at 20m
++      - series: 'node_textfile_mtime_seconds{job="node",instance="node-exporter:9100",file="/textfile/solace_audit.prom"}'
++        values: '-93000x80 1200x60'
++      - series: 'node_textfile_mtime_seconds{job="node",instance="node-exporter:9100",file="/textfile/solace_backup.prom"}'
++        values: '0+15x140'
++    alert_rule_test:
++      - {eval_time: 15m, alertname: AuditVerifyTextfileStale, exp_alerts: []}
++      - eval_time: 15m30s
++        alertname: AuditVerifyTextfileStale
++        exp_alerts: &audit_file
++          - exp_labels: {severity: page}
++            exp_annotations:
++              summary: "The nightly check of the audit chain has written no result for 26 hours"
++              runbook_url: docs/runbooks/alerting.md#auditverifytextfilestale
++      - {eval_time: 21m, alertname: AuditVerifyTextfileStale, exp_alerts: []}
++
++  - name: a result file that was deleted, or that node-exporter cannot read any more, ages like one that stays
++    interval: 15s
++    input_series:
++      # gone at 5m15s
++      - series: 'node_textfile_mtime_seconds{job="node",file="/textfile/solace_audit.prom"}'
++        values: '-93000x20 stale'
++    alert_rule_test:
++      - {eval_time: 15m, alertname: AuditVerifyTextfileStale, exp_alerts: []}
++      - {eval_time: 15m30s, alertname: AuditVerifyTextfileStale, exp_alerts: *audit_file}
++      - {eval_time: 1h, alertname: AuditVerifyTextfileStale, exp_alerts: *audit_file}
++
++  - name: without a nightly check there is no file, and the alert stays silent
++    interval: 15s
++    input_series:
++      - series: 'node_textfile_mtime_seconds{job="node",file="/textfile/solace_backup.prom"}'
++        values: '-200000x60'
++    alert_rule_test:
++      - {eval_time: 14m, alertname: AuditVerifyTextfileStale, exp_alerts: []}
++
++  # --- CrisisResourcesLocaleFallback (D-29, R-12-11) ------------------------------------------------------------
++  - name: the generic crisis resources warn on the first use, per service and reason
++    interval: 15s
++    input_series:
++      - series: 'solace_crisis_resources_fallback_total{service="orchestrator-service",reason="unsupported_locale"}'
++        values: '_x40 1x300'
++      - series: 'solace_crisis_resources_fallback_total{service="safety-service",reason="unknown_locale"}'
++        values: '0x340'
++    alert_rule_test:
++      - {eval_time: 9m, alertname: CrisisResourcesLocaleFallback, exp_alerts: []}
++      - eval_time: 11m
++        alertname: CrisisResourcesLocaleFallback
++        exp_alerts:
++          - &locale_held
++            exp_labels: {severity: warning, service: orchestrator-service, reason: unsupported_locale}
++            exp_annotations:
++              summary: "orchestrator-service showed the generic crisis resources to somebody (unsupported_locale)"
++              runbook_url: docs/runbooks/alerting.md#crisisresourceslocalefallback
++          - &locale_now
++            exp_labels: {severity: warning, service: orchestrator-service, reason: unsupported_locale, failing: now}
++            exp_annotations:
++              summary: "orchestrator-service showed the generic crisis resources to somebody in the last 5 minutes (unsupported_locale)"
++              runbook_url: docs/runbooks/alerting.md#crisisresourceslocalefallback
++      - {eval_time: 1h10m, alertname: CrisisResourcesLocaleFallback, exp_alerts: [*locale_held]}
++      - {eval_time: 1h17m, alertname: CrisisResourcesLocaleFallback, exp_alerts: []}
++
++  - name: CrisisResourcesLocaleFallback, a second use while the first one is still held is visible as a new alert
++    interval: 15s
++    input_series:
++      - series: 'solace_crisis_resources_fallback_total{service="orchestrator-service",reason="unsupported_locale"}'
++        values: '0x40 1x79 2x300'
++    alert_rule_test:
++      - {eval_time: 29m, alertname: CrisisResourcesLocaleFallback, exp_alerts: [*locale_held]}
++      - {eval_time: 31m, alertname: CrisisResourcesLocaleFallback, exp_alerts: [*locale_held, *locale_now]}
+diff --git a/tests/bootstrap/test_mvp_036_alert_rules.py b/tests/bootstrap/test_mvp_036_alert_rules.py
+index dd7ccc2..7771cd0 100644
+--- a/tests/bootstrap/test_mvp_036_alert_rules.py
++++ b/tests/bootstrap/test_mvp_036_alert_rules.py
+@@ -23,7 +23,8 @@ W1_ALERTS = {"CrisisAlertDeliveryFailed": "solace_crisis_alert_delivery_total",
+ CRISIS_PATH = {"CrisisAlertDeliveryFailed", "CrisisOutboxBacklog", "NotificationConsumerLag", "CrisisConsumerStalled", "DLQUnresolved",
+                "CrisisAlertsUnacknowledged", "CrisisEventPublishFailures", "CrisisMetricMissing"}
+ HEALTHCHECK = ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9093/-/healthy"]
+-COUNTER_ALERTS = ("CrisisAlertDeliveryFailed", "CrisisEventPublishFailures", "RateLimitBackendErrors", "TokenRevocationCheckErrors")
++COUNTER_ALERTS = ("CrisisAlertDeliveryFailed", "CrisisEventPublishFailures", "RateLimitBackendErrors", "TokenRevocationCheckErrors",
++                  "AuditWriteFailures", "CrisisResourcesLocaleFallback")   # the last two: WS-04.12
+ 
+ def _all_rules():
+     return [r for g in yaml.safe_load(RULES.read_text(encoding="utf-8"))["groups"] for r in g["rules"]]
+@@ -108,7 +109,8 @@ def test_annotations_never_template_user_data():
+ def test_annotations_template_only_infrastructure_labels():
+     for rule in _all_rules():
+         used = set(re.findall(r"\$labels\.(\w+)", yaml.safe_dump(rule["annotations"], width=10_000)))
+-        assert used <= {"service", "group", "topic", "channel"}, rule["alert"]
++        # reason: a fixed code of the counter (unsupported_locale, unknown_locale), never the locale itself
++        assert used <= {"service", "group", "topic", "channel", "mountpoint", "reason"}, rule["alert"]
+ 
+ def test_every_alert_has_a_runbook_section():
+     doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8").lower()
+@@ -152,9 +154,9 @@ def test_the_runbook_gives_the_whole_time_in_which_a_new_failure_can_go_unmailed
+     # a failure during a mail outage has no such bound
+     assert "mail outage" in texts["Work on an alert"] and "mail outage" in texts["CrisisAlertDeliveryFailed"]
+ 
+-STRICT_FILES = ["docker-compose.yml", "docker-compose.prod.yml", "docker-compose.observability.yml"]
++STRICT_FILES = ["docker-compose.yml", "docker-compose.prod.yml", "docker-compose.observability.yml", "docker-compose.backup.yml"]
+ 
+-def test_runbook_commands_use_the_production_env_file_and_all_three_compose_files():
++def test_runbook_commands_use_the_production_env_file_and_every_strict_compose_file():
+     # without them `up` interpolates another .env and `docker compose ps alertmanager` answers "no such service"
+     doc = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
+     exports = dict(re.findall(r"^export (COMPOSE_\w+)=(\S+)$", doc, flags=re.M))
+diff --git a/tests/bootstrap/test_mvp_044_host_backup_alerts.py b/tests/bootstrap/test_mvp_044_host_backup_alerts.py
+new file mode 100644
+index 0000000..9ec7f31
+--- /dev/null
++++ b/tests/bootstrap/test_mvp_044_host_backup_alerts.py
+@@ -0,0 +1,246 @@
++# tests/bootstrap/test_mvp_044_host_backup_alerts.py
++"""MVP-036/MVP-044: host disk, backup freshness and audit integrity page the operator (WS-04.12).
++
++The behaviour of each rule is in infrastructure/prometheus/tests/solace_rules_test.yml (promtool). Here: that the rules
++exist and read metrics that somebody writes, that node-exporter sees the host but no secret, and one live scrape."""
++import json, re, secrets, subprocess, time
++from pathlib import Path
++import pytest, yaml
++
++REPO = Path(__file__).resolve().parents[2]
++RUNBOOK = (REPO / "docs/runbooks/alerting.md").read_text(encoding="utf-8")
++EXPORTER_IMAGE = "prom/node-exporter:v1.8.2"
++TEXTFILES = "solace_textfile_metrics"
++AUDIT_FILE = "solace_audit.prom"      # the name that the nightly `verify --textfile` job writes (WS-03.11)
++
++def _all_rules():
++    doc = yaml.safe_load((REPO / "infrastructure/prometheus/rules/solace.yml").read_text(encoding="utf-8"))
++    return [r for g in doc["groups"] for r in g["rules"]]
++
++def _rules():
++    return {r["alert"]: r for r in _all_rules() if "failing" not in r["labels"]}
++
++def _fragment():
++    return yaml.safe_load((REPO / "docker-compose.observability.yml").read_text(encoding="utf-8"))
++
++def _section(title):
++    return RUNBOOK.split(f"\n## {title}\n", 1)[1].split("\n## ", 1)[0]
++
++# --- the rules ------------------------------------------------------------------------------------------------------
++
++@pytest.mark.parametrize("alert,needle", [("HostDiskUsage", "node_filesystem_avail_bytes"),
++    ("BackupStale", 'store="postgres_base"'), ("WalArchiveStale", 'store="postgres_wal"'),
++    ("AuditWriteFailures", "solace_audit_write_failures_total"), ("AuditChainVerifyFailed", "solace_audit_chain_verify_ok"),
++    ("AuditVerifyTextfileStale", "node_textfile_mtime_seconds"), ("NodeExporterDown", 'up{job="node"}')])
++def test_w4_alert_exists(alert, needle):
++    rule = _rules()[alert]
++    assert needle in rule["expr"] and rule["labels"]["severity"] == "page"
++
++def test_backup_stale_threshold_is_26_hours():
++    assert "93600" in _rules()["BackupStale"]["expr"]
++
++@pytest.mark.parametrize("alert,threshold,wait", [
++    ("HostDiskUsage", "> 0.80", "10m"), ("NodeExporterDown", "== 0", "5m"), ("BackupStale", "> 93600", "5m"),
++    ("WalArchiveStale", "> 1200", "5m"), ("AuditChainVerifyFailed", "== 0", "30m"),
++    ("AuditVerifyTextfileStale", "> 93600", "5m")])
++def test_thresholds_and_waiting_times(alert, threshold, wait):
++    rule = _rules()[alert]
++    assert threshold in rule["expr"] and rule["for"] == wait
++
++@pytest.mark.parametrize("alert,store", [("BackupStale", "postgres_base"), ("WalArchiveStale", "postgres_wal")])
++def test_a_backup_metric_that_nobody_writes_also_fires(alert, store):
++    # without the agent there is no stamp at all, and a comparison with nothing is never true
++    selector = f'solace_backup_last_success_timestamp_seconds{{store="{store}"}}[30m]'
++    expr = _rules()[alert]["expr"]
++    assert f"absent_over_time({selector})" in expr and f"last_over_time({selector})" in expr
++
++def test_the_audit_rule_does_not_take_a_nan_for_a_result():
++    # every audited service exports the gauge, as NaN: absent() is never true, only "no 1 from user-service" says so
++    expr = _rules()["AuditChainVerifyFailed"]["expr"]
++    assert 'absent_over_time((solace_audit_chain_verify_ok{service="user-service"} == 1)[26h:5m])' in expr
++    assert "absent(" not in expr
++
++def test_no_rule_reads_the_tip_number():
++    # handoffs 588: after a cut the next row lifts the number again, so it proves nothing; --expect-tip does
++    assert all("solace_audit_chain_tip_seq" not in r["expr"] for r in _all_rules())
++
++def test_generic_crisis_resources_are_a_warning_off_the_crisis_route():
++    # R-12-11: the fallback text was shown, so nobody waits; the operator learns who reaches the crisis path (D-31)
++    rule = _rules()["CrisisResourcesLocaleFallback"]
++    assert "solace_crisis_resources_fallback_total" in rule["expr"] and "sum by (service, reason)" in rule["expr"]
++    assert rule["labels"] == {"severity": "warning"}
++
++def test_only_that_rule_is_not_a_page():
++    assert {r["alert"] for r in _all_rules() if r["labels"]["severity"] != "page"} == {"CrisisResourcesLocaleFallback"}
++
++def test_the_rules_use_the_names_and_labels_that_the_code_exports():
++    from solace_clinical.resources import CRISIS_RESOURCES_FALLBACK
++    from solace_infrastructure.runtime.metrics import AUDIT_WRITE_FAILURES
++    from solace_security import audit_runtime
++    for counter, alert, own in ((CRISIS_RESOURCES_FALLBACK, "CrisisResourcesLocaleFallback", {"reason"}),
++                                (AUDIT_WRITE_FAILURES, "AuditWriteFailures", {"service"})):
++        (family,) = counter.describe()
++        assert f"{family.name}_total" in _rules()[alert]["expr"] and set(counter._labelnames) == own, alert
++    (family,) = audit_runtime.AUDIT_CHAIN_VERIFY_OK.describe()
++    assert family.name in _rules()["AuditChainVerifyFailed"]["expr"]
++    agent = (REPO / "deploy/backup/solace-backup.sh").read_text(encoding="utf-8")
++    metric = re.search(r"^METRIC=(\w+)$", agent, flags=re.M).group(1)
++    for alert in ("BackupStale", "WalArchiveStale"):
++        assert set(re.findall(r"solace_\w+", _rules()[alert]["expr"])) == {metric}, alert
++
++# --- node-exporter --------------------------------------------------------------------------------------------------
++
++def test_node_exporter_reads_the_textfile_volume():
++    frag = _fragment()
++    ne = frag["services"]["node-exporter"]
++    assert "--collector.textfile.directory=/textfile" in ne["command"]
++    assert "solace_textfile_metrics:/textfile:ro" in ne["volumes"] and "ports" not in ne
++    assert "solace_textfile_metrics" in frag["volumes"]
++
++def test_node_exporter_sees_the_disks_of_the_host_and_not_its_own():
++    ne = _fragment()["services"]["node-exporter"]
++    assert ne["image"] == EXPORTER_IMAGE and ne["networks"] == ["monitoring"]
++    # with its own /proc it lists the mounts of its container: one full disk would then be four alerts
++    assert {"--path.rootfs=/host", "--path.procfs=/host/proc", "--path.sysfs=/host/sys"} <= set(ne["command"])
++    # no explicit rslave: Docker uses it for "/" by itself where the host allows it, and refuses an explicit one where not
++    assert "/:/host:ro" in ne["volumes"]
++
++def test_node_exporter_cannot_read_a_secret_of_the_host():
++    # /host shows it every file, so it must be nobody's reader: 65534, its default, owns the relay password
++    from deploy.env.registry import SECRET_READER_UIDS
++    ne = _fragment()["services"]["node-exporter"]
++    uid, gid = ne["user"].split(":")
++    assert int(uid) not in {0, *SECRET_READER_UIDS.values()} and uid == gid == "65533"
++    assert "group_add" not in ne and "configs" not in ne and "secrets" not in ne
++    assert ne["read_only"] is True and ne["cap_drop"] == ["ALL"] and ne["security_opt"] == ["no-new-privileges:true"]
++    assert "cap_add" not in ne and "privileged" not in ne and "pid" not in ne
++
++def test_node_exporter_restarts_and_shows_when_it_hangs():
++    ne = _fragment()["services"]["node-exporter"]
++    assert ne["restart"] == "unless-stopped"
++    assert ne["healthcheck"]["test"] == ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9100/"]
++
++def test_the_backup_agent_writes_into_the_volume_that_node_exporter_reads():
++    backup = yaml.safe_load((REPO / "docker-compose.backup.yml").read_text(encoding="utf-8"))
++    assert f"{TEXTFILES}:/textfile" in backup["services"]["pg-backup"]["volumes"]
++    # one volume only if both files declare it alike
++    assert backup["volumes"][TEXTFILES] == _fragment()["volumes"][TEXTFILES]
++
++def test_prometheus_scrapes_node_exporter():
++    cfg = yaml.safe_load((REPO / "infrastructure/prometheus/prometheus.yml").read_text(encoding="utf-8"))
++    node = {j["job_name"]: j for j in cfg["scrape_configs"]}["node"]
++    assert node["static_configs"][0]["targets"] == ["node-exporter:9100"]
++
++# --- the runbook ----------------------------------------------------------------------------------------------------
++
++def test_the_runbook_says_that_dev_has_no_backup_agent():
++    # W4-W5-order.md, 13: both alerts stay on in every dev stack; nobody may silence them there and then in production
++    text = " ".join(_section("BackupStale").split())
++    assert "development stack" in text and "no backup agent" in text and "Do not silence" in text
++    assert "(#backupstale)" in _section("WalArchiveStale")
++
++def test_the_audit_runbook_checks_the_chain_with_the_secrets_loaded():
++    # a plain exec has no AUDIT_HMAC_KEY (WS-03.7), and the check would fail for that reason alone
++    text = _section("AuditChainVerifyFailed")
++    assert "docker compose exec -T user-service /app/docker/entrypoint.sh python -m solace_security.audit_runtime verify" in text
++    assert "exec -T user-service python" not in RUNBOOK
++
++def test_the_runbook_keeps_the_crisis_services_up_while_the_database_is_down():
++    # handoffs 915: what they could not store yet is in their memory only
++    text = " ".join(_section("CrisisEventPublishFailures").split())
++    assert "Do not stop, restart or redeploy orchestrator-service or safety-service while the database is down" in text
++    from_code = {"safety_crisis_record_lost": "services/safety_service/src/domain/service.py",
++                 "orchestrator_crisis_publish_retry_abandoned": "services/orchestrator_service/src/events.py"}
++    for line, module in from_code.items():
++        assert f"`{line}`" in text and f'"{line}"' in (REPO / module).read_text(encoding="utf-8"), line
++
++# --- real infrastructure --------------------------------------------------------------------------------------------
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_promtool_rule_unit_tests_pass():
++    out = subprocess.run(["docker", "run", "--rm", "-v", f"{REPO / 'infrastructure' / 'prometheus'}:/etc/prometheus:ro",
++                          "--entrypoint", "promtool", "prom/prometheus:v2.47.0", "test", "rules", "/etc/prometheus/tests/solace_rules_test.yml"],
++                         capture_output=True, text=True, timeout=180)
++    assert out.returncode == 0, out.stdout + out.stderr
++
++CHAIN_ALERT = [{"exp_labels": {"severity": "page"}, "exp_annotations": {
++    "summary": "The audit chain is broken, or no check has confirmed it for 26 hours",
++    "runbook_url": "docs/runbooks/alerting.md#auditchainverifyfailed"}}]
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_a_day_without_a_good_audit_check_fires_whatever_else_is_exported(tmp_path):
++    # Here and not in solace_rules_test.yml: 28 hours of the whole rule file every 15 s take minutes. promtool knows no
++    # NaNx20, so user-service is silent from 1h on and exports NaN again, as after a check that cannot run, from 26h on.
++    gauge = "solace_audit_chain_verify_ok"
++    case = {"rule_files": ["/etc/prometheus/rules/solace.yml"], "evaluation_interval": "5m", "tests": [{
++        "interval": "5m",
++        "input_series": [
++            {"series": f'{gauge}{{job="solace-services",service="user-service"}}', "values": "1x12 _x299 " + "NaN " * 30},
++            {"series": f'{gauge}{{job="solace-services",service="memory-service"}}', "values": "NaN " * 340},
++            {"series": f'{gauge}{{job="node",instance="node-exporter:9100"}}', "values": "1x340"}],   # the text file
++        "alert_rule_test": [{"eval_time": at, "alertname": "AuditChainVerifyFailed", "exp_alerts": alerts}
++                            for at, alerts in (("26h", []), ("27h", []), ("28h", CHAIN_ALERT))]}]}
++    (tmp_path / "day.yml").write_text(yaml.safe_dump(case, width=100_000), encoding="utf-8")
++    tmp_path.chmod(0o755)
++    out = subprocess.run(["docker", "run", "--rm", "--user", "0", "-v", f"{REPO / 'infrastructure' / 'prometheus'}:/etc/prometheus:ro",
++                          "-v", f"{tmp_path}:/day:ro", "--entrypoint", "promtool", "prom/prometheus:v2.47.0", "test", "rules", "/day/day.yml"],
++                         capture_output=True, text=True, timeout=180)
++    assert out.returncode == 0, out.stdout + out.stderr
++
++@pytest.fixture
++def stack(tmp_path):
++    """Prometheus and node-exporter of the real compose files, without a published port."""
++    from deploy.env.registry import write_synthetic_env
++    from tests.deploy.conftest import ComposeProject
++    env_file, no_ports = tmp_path / "compose.env", tmp_path / "no-ports.yml"
++    write_synthetic_env(env_file, profile="dev", environment="development")
++    with env_file.open("a", encoding="utf-8") as handle:   # compose resolves alertmanager too, which this test never starts
++        handle.write("ALERTMANAGER_EMAIL_TO='ops@example.test'\nALERTMANAGER_SMTP_SMARTHOST='mailpit:1025'\n")
++    no_ports.write_text("services:\n  prometheus:\n    ports: !reset []\n", encoding="utf-8")
++    project = ComposeProject(f"solace-ws0412-{secrets.token_hex(4)}", env_file,
++                             files=["docker-compose.yml", "docker-compose.observability.yml", str(no_ports)])
++    try:
++        yield project
++    finally:
++        project.down()
++
++def _query(project, expr):
++    # promtool prints one `{labels} => value @[time]` line per series
++    out = project.call("prometheus", "promtool", "query", "instant", "http://localhost:9090", expr)
++    return dict(re.match(r"(.*) => (\S+) @\[", line).groups() for line in out.splitlines() if " => " in line)
++
++def _wait_for(project, expr, *, timeout=90):
++    deadline = time.monotonic() + timeout
++    while not (found := _query(project, expr)) and time.monotonic() < deadline:
++        time.sleep(3)
++    return found
++
++@pytest.mark.integration
++@pytest.mark.realinfra
++def test_prometheus_sees_the_host_disk_and_the_textfiles(stack):
++    stack.up(["prometheus", "node-exporter"])
++    now = int(time.time())
++    # the writers replace their file as root and leave it world-readable
++    files = {"solace_backup.prom": f'solace_backup_last_success_timestamp_seconds{{store="postgres_base"}} {now - 100000}\n'
++                                   f'solace_backup_last_success_timestamp_seconds{{store="postgres_wal"}} {now}\n',
++             AUDIT_FILE: "solace_audit_chain_verify_ok 1\n"}
++    for name, text in files.items():
++        subprocess.run(["docker", "run", "--rm", "-i", "--user", "0", "--network", "none", "--entrypoint", "/bin/sh", "-v",
++                        f"{stack.name}_{TEXTFILES}:/textfile", EXPORTER_IMAGE, "-c", f"cat >/textfile/{name}"],
++                       input=text, text=True, check=True, capture_output=True, timeout=120)
++    assert _wait_for(stack, 'solace_backup_last_success_timestamp_seconds{job="node"}')
++    assert list(_query(stack, 'up{job="node"}').values()) == ["1"]
++    # the real metric names and labels satisfy the rules' own expressions, up to the threshold
++    rules = _rules()
++    usage = _query(stack, rules["HostDiskUsage"]["expr"].replace("> 0.80", ">= 0"))
++    mounts = {re.search(r'mountpoint="([^"]*)"', labels).group(1) for labels in usage}
++    assert "/" in mounts and not mounts & {"/textfile", "/etc/hosts", "/etc/hostname", "/etc/resolv.conf"}, mounts
++    assert _query(stack, rules["BackupStale"]["expr"]) and not _query(stack, rules["WalArchiveStale"]["expr"])
++    assert _query(stack, rules["AuditVerifyTextfileStale"]["expr"].replace("> 93600", "< 600"))
++    loaded = json.loads(stack.call("prometheus", "wget", "-qO-", "http://localhost:9090/api/v1/rules"))["data"]["groups"]
++    health = {r["name"]: (r["health"], r.get("lastError")) for g in loaded for r in g["rules"]}
++    assert set(rules) <= set(health) and {h for h, _ in health.values()} <= {"ok", "unknown"}, health
++    # it runs as the uid that owns nothing, also in the container
++    assert stack.call("node-exporter", "id", "-u").strip() == "65533"

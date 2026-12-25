@@ -500,6 +500,110 @@ index 0000000..b785562
 +done
 +unset names name path
 +exec "$@"
+diff --git a/docs/mvp/exec-state/reports/WS-03.13-report.md b/docs/mvp/exec-state/reports/WS-03.13-report.md
+new file mode 100644
+index 0000000..6396ded
+--- /dev/null
++++ b/docs/mvp/exec-state/reports/WS-03.13-report.md
+@@ -0,0 +1,98 @@
++# WS-03.13: container confinement and autoheal labels (MVP-354)
++
++Base tree `206555657c6c011b3aebdc92b4ff3043a090d0ed`. Head: checkpoint "WS-03.13:head". No git writes.
++
++## What changed
++
++- `docker-compose.yml`: `x-hardening` (`cap_drop: [ALL]`, `no-new-privileges:true`, 256 processes) on every service, `mailhog` and `kafka-ui`
++  included. `cap_add`: postgres and redis CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID; weaviate DAC_OVERRIDE; caddy NET_BIND_SERVICE; nobody
++  else. `/tmp` as a tmpfs on the nine app services, migrate, caddy and redis. Label `solace.autoheal: "true"` on the nine app services only.
++- `docker-compose.prod.yml`: `read_only: true` on the nine app services, migrate and caddy; CPU limits everywhere (apps and kafka 1.0,
++  postgres 2.0, the rest 0.5); memory limits on every service that had none (512M; prometheus 1G); `solace_textfile_metrics:/textfile` in
++  user-service (the compose half of CR-13); the `strict-*` configs are files now.
++- `docker/strict/` (new, beyond the brief): `require-secrets.sh` (the script as it was, moved out of the overlay), `environment-staging`,
++  `environment-production`, `email-starttls`, `email-tls`.
++- `docker-compose.backup.yml`: `pids_limit: 200` beside the same `deploy` value. It was confined already.
++- `tests/deploy/test_mvp_354_confinement.py` (new). Setup only, every assertion kept: `tests/deploy/conftest.py` (the render directory gets
++  `docker/`), `test_mvp_004_environment_derivation.py` and `test_mvp_349_dev_secrets.py` (they read the file instead of `content`),
++  `test_mvp_348_secrets_store.py` (the `strict-*` files are no secrets).
++
++## Two things in the brief that Compose v5.8.1 does not accept
++
++1. **A read-only service cannot have a config with inline `content`.** `docker compose config` accepts it, so every render test would have been
++   green, and no strict app service, migrate or caddy would have started:
++   `cannot create config "..._strict-environment-production" in read-only service caddy: 'file' is the sole supported option`.
++   Hence `docker/strict/`, and hence no `read_only` in the dev file, whose secrets are all inline.
++2. **`pids_limit` beside any `deploy.resources.limits` that does not repeat it is refused** ("can't set distinct values on 'pids_limit' and
++   'deploy.resources.limits.pids'"), also when `pids` is absent there. So both are set, to the same number.
++
++## RED
++
++    11 failed, 1 passed, 1 skipped      first run, no compose change: no cap_drop, read_only, label, limits, /textfile or tmpfs
++    1 failed, 11 passed, 1 skipped      with read_only but inline configs: ('analytics-service', 'strict-environment-production')
++    strict caddy, real container        the Compose error quoted above, exit 1
++
++The Docker case was written before the change but first run after it; the caddy run is its RED.
++
++## GREEN
++
++    test_mvp_354_confinement.py, unit          12 passed, 1 skipped (the Docker case)
++    the Docker case                            1 passed (62 s): strict postgres, migrate, redis, zookeeper, kafka, pg-backup and user-service,
++                                               secrets 0400 with the owners of a strict host; /ready 200, no capability, NoNewPrivs 1,
++                                               read-only root; `audit_runtime verify --textfile` wrote the metric and node-exporter's uid read it
++
++Real containers besides the tests:
++
++- All ten infrastructure services with the strict files, `mailhog` and `kafka-ui` included: running or healthy, no restart, no "denied" line
++  in a log, and postgres, redis, weaviate and grafana again after `restart`. redis needs neither SETPCAP nor anything else beyond the list.
++  Bounding sets: postgres and redis `cb`, weaviate `2`, the rest 0. Most processes: kafka, 73 of 256.
++- Strict caddy alone: CapEff `400` (NET_BIND_SERVICE), listens on 80 and 443, writes only to its two volumes.
++- Dev user-service with its dependencies: `/ready` 200.
++- The nine app images: importing the service writes nothing to the container (`docker diff` is empty), and works read-only.
++
++## Regression
++
++    tests/deploy with SOLACE_REQUIRE_REALINFRA=1        874 passed, 1 failed (50 min). The failure was mine (test_mvp_348, set-up above).
++                                                        After the fix, without Docker: 348 + 354 105 passed, 5 skipped (Docker cases, green above)
++    tests/scripts                                       294 passed, 27 skipped
++    tests/solace_testing                                1171 passed
++    test_mvp_038_lint_gate.py, test_import_roots.py     18 passed
++    tests/bootstrap, tests/security                     698 passed, 33 skipped
++
++## Proposed rulings
++
++- `read_only` is in the strict overlay only; dev has the other three - Compose cannot start a read-only container with inline secrets, and plain
++  `docker compose up` must keep working - a service that writes a file is found first in a strict run, not in dev.
++- The strict checks are files in `docker/strict/` instead of inline `content` - the only form a read-only container can mount - a checkout
++  without the directory does not start (fails closed); the archive of DEPLOY.md contains it.
++- `pids_limit` and `deploy.resources.limits.pids` are both set and equal, against the trap in W4-W5-readiness - Compose refuses the file
++  otherwise - none; a mismatch fails the render.
++- redis gets a tmpfs `/tmp` - its generated config holds the password and is on the container's disk today; with `fs.protected_regular=1` or 2
++  (systemd's default) root may also not reopen the redis user's file in a sticky `/tmp`, so redis would not come back from a restart or a host
++  reboot - none, the file is rebuilt at every start.
++- Memory limit for migrate too (512M; not in the brief) - it was the only service left without one - a very large migration could be killed; the
++  apps then do not start, and the limit is one line.
++
++## Hand-offs
++
++- 783 and 946: done.
++- WS-04.13: `alertmanager` has no confinement yet and the strict stack runs it. When it becomes `read_only`, its configs must be files; they are in
++  strict, not in dev. `pids_limit` needs the same `deploy...pids` as soon as the service has another `deploy` limit. Add its name to `ALLOWED_CAPS`.
++- WS-04.12, WS-04.14: the same for node-exporter, loki and alloy.
++- WS-03.11: user-service can write `/textfile` only after the backup agent has started once (it makes the volume 1777).
++- Whoever adds a strict service with `read_only`: no `content` config; `test_a_read_only_container_mounts_no_inline_config` checks it.
++
++## Not verified: the controller's runs
++
++No full stack was started here. Needed at the W4 barrier, with `docs/mvp/exec-state/tools/cloud/images/activate.sh` sourced and
++`SOLACE_REQUIRE_REALINFRA=1`:
++
++1. `SOLACE_E2E_PROFILE=dev`: `tests/e2e/test_w0_boot_smoke.py` and `tests/e2e/test_w2_chat_journey.py`.
++2. `SOLACE_E2E_PROFILE=strict`: `tests/e2e/test_w0_boot_smoke.py` (every `/ready` 200 with a read-only root), one full chat turn with
++   `tests/e2e/test_w2_chat_journey.py`, and one crisis turn with a page with `tests/e2e/test_w1_crisis_alerting.py`. Only user-service was booted
++   strict here; the other eight were only imported read-only. After each run, look for `Read-only file system` in
++   `docker compose logs`; a hit gets a tmpfs for that path, never a writable root.
++3. Strict `tests/e2e/test_w1_crisis_faults.py` and `tests/e2e/test_w3_secrets_injection.py` (stop and start under confinement).
++
++Also open: turn latency under the CPU limits (1.0 for each app, 2.0 for postgres) is unmeasured, as is `fs.protected_regular` on a real host (it is 0
++on this VM; the claim above is the kernel's documented rule).
 diff --git a/tests/deploy/conftest.py b/tests/deploy/conftest.py
 index bbb54c1..e89ba15 100644
 --- a/tests/deploy/conftest.py
@@ -531,6 +635,20 @@ index 04e89a2..34f6983 100644
 +    assert Path(r.config["configs"][name]["file"]).read_text(encoding="utf-8").strip() == environment
      for service in STRICT_GATED:
          assert name in {c["source"] for c in r.services[service].get("configs", [])}, service
+ 
+diff --git a/tests/deploy/test_mvp_348_secrets_store.py b/tests/deploy/test_mvp_348_secrets_store.py
+index 6d1ceea..64a6a2d 100644
+--- a/tests/deploy/test_mvp_348_secrets_store.py
++++ b/tests/deploy/test_mvp_348_secrets_store.py
+@@ -240,7 +240,8 @@ def test_render_mounts_everything_the_strict_stack_needs(tmp_path, render):
+     # the compose file and the renderer read the same registry; the TLS files come from gen_certs
+     config = render("strict", fragments=("docker-compose.observability.yml", "docker-compose.backup.yml"), overrides={
+         "ALERTMANAGER_EMAIL_TO": "ops@solace.example.invalid", "ALERTMANAGER_SMTP_SMARTHOST": "relay.invalid:587"}).config
+-    mounted = {Path(d["file"]).name for kind in ("configs", "secrets") for d in config[kind].values() if "file" in d}
++    mounted = {Path(d["file"]).name for kind in ("configs", "secrets") for name, d in config[kind].items()
++               if "file" in d and not name.startswith("strict-")}   # those are checks of the repository, no secrets
+     _render("production", tmp_path / "s", _store())
+     assert mounted == {p.name for p in (tmp_path / "s").iterdir()} | set(TLS_FILES)
  
 diff --git a/tests/deploy/test_mvp_349_dev_secrets.py b/tests/deploy/test_mvp_349_dev_secrets.py
 index b134c06..a38ca48 100644

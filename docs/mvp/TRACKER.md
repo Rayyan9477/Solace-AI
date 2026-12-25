@@ -13,7 +13,7 @@ The register's statuses are derived from this file at each barrier (`fixed` when
 
 | Status | todo | in-progress | review | fixing | done | blocked | deferred | total |
 |---|---|---|---|---|---|---|---|---|
-| Tasks | 33 | 12 | 13 | 0 | 276 | 0 | 0 | 334 |
+| Tasks | 33 | 10 | 15 | 0 | 276 | 0 | 0 | 334 |
 
 | Wave | Phase A done / total | Phase B done / total | Active | Blocked |
 |---|---|---|---|---|
@@ -60,7 +60,7 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | W0 | | | | | | |
 | W1 | 2026-12-25 | 393abf6 (step 2; step 1 dc80962) | no (the branch is on GitHub) | every suite that uses the crisis screen green (clinical 10,483; safety 2,121; orchestrator 7,604; diagnosis 3,108; therapy 788; memory 2,562; notification 1,050; integration 429); dev live run 87 passed, 1 expected failure (closed by W2); phrase recall passed | MVP register: derived at `refresh` | the strict live run was made on the joined W1 to W3 tree; clinician sign-off X-15 after the launch |
 | W2 | 2026-12-25 | 4b6fbe8 (with W3; step 1 250c5e9) | no (the branch is on GitHub) | see W3 | derived | landed together with W3 step 2 |
-| W3 | 2026-12-25 | 4b6fbe8 | no (the branch is on GitHub) | full regression of the joined tree: 42,531 cases in 45 suite runs, and 5,820 of the property file on the same word list; all real-infra folders, deploy and migrations: green, but for one case that fails only in worktrees; strict live run 128 passed with no expected failure, phrase recall passed, staging smoke 35 passed, strict privacy run again on the final tree 11 passed | derived | independent review of the joins: 9 findings in three rounds, all closed test first |
+| W3 | 2026-12-25 | 4b6fbe8 | no (the branch is on GitHub) | full regression of the joined tree: 42,531 cases in 45 suite runs, and 5,820 of the property file on the same word list; all real-infra folders, deploy and migrations: green, but for one case that fails only in worktrees; strict live run 128 passed with no expected failure, phrase recall passed, staging smoke 35 passed, strict privacy run again on the final tree 11 passed | derived | independent review of the joins: 9 findings in three rounds, all closed test first. **Correction, 2026-12-25 15:40 UTC: the exit criterion "every PHI access has a row" was not met.** A sweep found 13 routes or cases without an audit row (6 important) in notification, user, safety and orchestrator; WS-13.F5 and WS-11.F4 close them before W4 lands |
 | W4 | | | | | | |
 | W5 | | | | | | |
 
@@ -433,8 +433,8 @@ Filled at each wave barrier (master plan, section 5.5). Each barrier is a commit
 | [WS-08.18](../superpowers/plans/2026-10-18-mvp-remediation/WS-08-identity-auth-mfa.md#task-ws-0818-forgot-and-reset-password-with-a-30-minute-single-use-hashed-token-that-revokes-every-session) | Forgot and reset password with a 30-minute, single-use, hashed token that revokes every session | high | security-critical | Opus | yes | WS-08.17 | MVP-099 | `review` | built and reviewed clean, tree 4684e5f; held patch until the W3 barrier (W4; with 08.20, after 08.16) |
 | [WS-08.19](../superpowers/plans/2026-10-18-mvp-remediation/WS-08-identity-auth-mfa.md#task-ws-0819-the-user-token-issuer-is-rs256-only-in-strict-environments-and-fails-startup-on-partial-key-material) | The user-token issuer is RS256-only in strict environments and fails startup on partial key material | medium | security-critical | Opus | no | WS-08.18 | MVP-209 | `in-progress` | early lane 2026-12-25 |
 | [WS-08.20](../superpowers/plans/2026-10-18-mvp-remediation/WS-08-identity-auth-mfa.md#task-ws-0820-password-change-verifies-the-current-password-before-hashing-and-ends-the-session-after-repeated-failures) | Password change verifies the current password before hashing and ends the session after repeated failures | medium | security-critical | Opus | no | WS-08.18, WS-08.19 | MVP-226 | `review` | held with WS-08.18 until the W3 barrier |
-| [WS-13.16](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-1316-mfa-on-the-clinician-acknowledge-resolve-and-list-routes-the-link-stays-login-free) | MFA on the clinician acknowledge, resolve and list routes; the link stays login-free | blocker | security-critical | Opus | no | - | MVP-344 | `in-progress` | early lane 2026-12-25 |
-| [WS-14.21](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-1421-admin-roster-and-erasure-endpoints-require-an-mfa-verified-admin) | Admin roster and erasure endpoints require an MFA-verified admin | high | security-critical | Opus | no | - | MVP-103 | `in-progress` | early lane 2026-12-25 |
+| [WS-13.16](../superpowers/plans/2026-10-18-mvp-remediation/WS-13-notification-alert-delivery.md#task-ws-1316-mfa-on-the-clinician-acknowledge-resolve-and-list-routes-the-link-stays-login-free) | MFA on the clinician acknowledge, resolve and list routes; the link stays login-free | blocker | security-critical | Opus | no | - | MVP-344 | `review` | built and reviewed clean, tree 272b0ef; held patch until the W4 barrier (with WS-14.21, after 08.16 and 07.11) |
+| [WS-14.21](../superpowers/plans/2026-10-18-mvp-remediation/WS-14-accounts-roster-consent-erasure.md#task-ws-1421-admin-roster-and-erasure-endpoints-require-an-mfa-verified-admin) | Admin roster and erasure endpoints require an MFA-verified admin | high | security-critical | Opus | no | - | MVP-103 | `review` | held in pending/WS-13.16.patch until the W4 barrier; reviewed clean |
 
 ## W5: Residual defects and release gate
 

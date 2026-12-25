@@ -1507,7 +1507,7 @@ index 54a121e..fe30398 100644
 +            raise ValueError(f"{self._service_name} may sign only its own service tokens")
 +        return jwt.encode(claims, self._private_key, algorithm="RS256", headers={"kid": self._service_name})
 diff --git a/src/solace_security/service_auth.py b/src/solace_security/service_auth.py
-index 94114d8..fbf21d4 100644
+index 94114d8..0cc744a 100644
 --- a/src/solace_security/service_auth.py
 +++ b/src/solace_security/service_auth.py
 @@ -21,6 +21,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -1587,13 +1587,12 @@ index 94114d8..fbf21d4 100644
          jwt_manager = self._get_jwt_manager()
  
          # Get base permissions for the service
-@@ -385,7 +408,8 @@ class ServiceTokenManager:
+@@ -385,7 +408,7 @@ class ServiceTokenManager:
          service_name: str,
          target_service: str | None = None,
      ) -> ServiceCredentials:
 -        """Get cached token or create a new one."""
 +        """Get cached token or create a new one. Raises as ``create_service_token`` does."""
-+        self._require_own_identity(service_name)
          cached = self.get_cached_token(service_name, target_service)
          if cached:
              return cached
@@ -1806,10 +1805,10 @@ index 66f761e..d2ac2a3 100644
          mw._get_jwt_manager()
 diff --git a/tests/solace_security/test_mvp_209_rs256_and_service_keys.py b/tests/solace_security/test_mvp_209_rs256_and_service_keys.py
 new file mode 100644
-index 0000000..422d7f3
+index 0000000..e7b933a
 --- /dev/null
 +++ b/tests/solace_security/test_mvp_209_rs256_and_service_keys.py
-@@ -0,0 +1,424 @@
+@@ -0,0 +1,427 @@
 +"""MVP-209: user tokens RS256-only in strict envs; service tokens signed with per-service keys (kid = service name)."""
 +from __future__ import annotations
 +
@@ -2126,7 +2125,10 @@ index 0000000..422d7f3
 +    private, public, _ = generate_rsa_keypair(SAFETY, key_size=1024)
 +    monkeypatch.setenv(PRIVATE, private)
 +    monkeypatch.setenv(PUBLIC, _keyset(keys, **{SAFETY: public}))
-+    with pytest.raises(TokenKeyConfigError, match="2048"):
++    with pytest.raises(TokenKeyConfigError, match=f"{PUBLIC}.*2048"):
++        _manager(SAFETY)
++    monkeypatch.setenv(PUBLIC, _keyset(keys))
++    with pytest.raises(TokenKeyConfigError, match=f"{PRIVATE}.*2048"):
 +        _manager(SAFETY)
 +
 +

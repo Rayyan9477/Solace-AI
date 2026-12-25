@@ -1450,3 +1450,8 @@ The hunter and skeptic outputs of 2026-11-03 were not saved. The ledger kept onl
 - [ ] (from WS-03.14) WS-03.15: AUTH_ALGORITHM and AUTH_ACCEPT_LEGACY_HS256 are dev-only settings now.
 - [ ] (from WS-03.14) Developers with older generated files: run python -m deploy.env.generate_dev_env --rotate, then docker compose down -v.
 - [ ] (controller) WS-13.F5, before W4 lands: audit rows for the staff reads of crisis alerts (list, and a repeated acknowledge that names the patient), plus the real findings of the sweep wf_4001fd7c-831.
+- [ ] (from WS-13.16) Closed: 397 (patient of a page without consent), 824 (MFA on the erasure-request route), 1440 (import of require_mfa_for_roles).
+- [ ] (from WS-13.16) Still open: 382 (level with acknowledge-by-id), for WS-13.F4.
+- [ ] (from WS-13.16) Owner of docs/runbooks/crisis-escalation.md: say that acknowledge, resolve and list need a second factor (403 MFA_REQUIRED without it; the link always works), and that a clinician who acknowledges by id gets the patient's user_id in the answer. After the link they still get it by phone.
+- [ ] (from WS-13.16) Owner of docs/API-HANDOFF.md: the clinician and admin rows of the staff table can say 'with a second factor'.
+- [ ] (from WS-13.16) WS-07.9: notification GET /channels checks the role in its handler, so it carries __solace_mfa_roles__ but not __solace_roles__.

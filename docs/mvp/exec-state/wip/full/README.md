@@ -1,15 +1,17 @@
-# Self-contained patches, saved 2026-12-25 15:28 UTC
+# Self-contained patches, saved 2026-12-25 16:29 UTC
 
 Restore: `git worktree add --detach <dir> <base>`, then `git apply --index --binary <patch>` in it. No other patch is needed.
 
 | Worktree | Base (on the pushed branch) | Lines |
 |---|---|---|
-| w4b | 06a7f98b0 | 79547 |
-| ws12f4 | 06a7f98b0 | 67588 |
-| ws0710 | 06a7f98b0 | 81723 |
-| ws1215 | 06a7f98b0 | 81506 |
-| ws1615 | 06a7f98b0 | 80692 |
-| ws0314 | 06a7f98b0 | 72815 |
-| ws0313 | 06a7f98b0 | 80208 |
-| ws1316 | 06a7f98b0 | 80094 |
-| ws1316 | 06a7f98b0 | 80094 |
+| w4b | 8e17f4d0a | 23742 |
+| ws12f4 | 8e17f4d0a | 13286 |
+| ws0710 | 8e17f4d0a | 25295 |
+| ws1215 | 8e17f4d0a | 25095 |
+| ws1615 | 8e17f4d0a | 24572 |
+| ws0314 | 8e17f4d0a | 18258 |
+| ws0313 | 8e17f4d0a | 23774 |
+| ws1316 | 8e17f4d0a | 23656 |
+| ws0412 | 8e17f4d0a | 24178 |
+| ws13f5 | 8e17f4d0a | 25897 |
+| ws11f4 | 8e17f4d0a | 23723 |

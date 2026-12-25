@@ -27,7 +27,7 @@ index 5743373..46eb098 100644
  .Python
  /build/
 diff --git a/docs/CLINICAL-VALIDATION.md b/docs/CLINICAL-VALIDATION.md
-index 56a8b0e..865c91d 100644
+index 56a8b0e..cd4b345 100644
 --- a/docs/CLINICAL-VALIDATION.md
 +++ b/docs/CLINICAL-VALIDATION.md
 @@ -1703,6 +1703,15 @@ object, then `(?: {{tail}}){0,3}(?:\Z| {{why}}\b)\b`, where `\Z` is the end of a
@@ -38,20 +38,20 @@ index 56a8b0e..865c91d 100644
 +`crisis_lexicon_v1.lint.sha256` is committed: after any change of the YAML or of the loader code run `RENEW_LINT_DIGEST`
 +(in `lexicon.py`), or a test fails. `crisis_lexicon_v1.compiled` is never committed: each image of the orchestrator,
 +safety, therapy, diagnosis and memory service makes its own at build time (`COMPILE_LEXICON`), and the build fails when it cannot. It holds the compiled
-+patterns, and `load_lexicon()` uses it only when it was made from exactly this YAML, this code and this Python and its checksum
++patterns (each also without its exclusions), and `load_lexicon()` uses it only when it was made from exactly this YAML, this code and this Python and its checksum
 +is right (WS-12.F4). Nothing else has to be done after a change: build the images again. A service logs `crisis_lexicon_loaded`
 +(`compiled=used`) when it took the file, and the warning `crisis_lexicon_loaded_in_full` with the reason when it did not. The
-+screen is the same either way; without the file a start costs some 20 s of processor time more.
++screen is the same either way; without the file a start costs some 25 s of processor time more.
 +
  ### 11.12 Sign-off (D-05, D-06, D-29) — empty until a named clinician signs
  
  **X-15 is open.** The lexicon alone is not sufficient, and a signature on this table does not say that it is: the raise-only LLM layer,
 diff --git a/docs/mvp/exec-state/reports/WS-12.F4-report.md b/docs/mvp/exec-state/reports/WS-12.F4-report.md
 new file mode 100644
-index 0000000..773384f
+index 0000000..7c84495
 --- /dev/null
 +++ b/docs/mvp/exec-state/reports/WS-12.F4-report.md
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,134 @@
 +# WS-12.F4: the crisis word list loads fast
 +
 +**Status:** done. `load_lexicon()` costs 0.39 s of processor time in the service image (21.5 s before) and 0.26 s here (19 s before). The screen is the same.
@@ -88,7 +88,8 @@ index 0000000..773384f
 +| orchestrator: `docker run` to `/live` | 30.3 s | 5.4 s |
 +
 +The build step takes 33 s and is `CACHED` for the second image on (the builder stages are equal). The layer is 1.25 MB. The file is `root`, 0644; uid 1000 reads it and cannot write it.
-+First message after a load: 1.2 ms, median of 1,000 later ones 0.7 ms.
++First message after a load: 1.2 ms, median of 1,000 later ones 0.7 ms. **Corrected in fix round 1:** that message matched no rule. The first
++match of each of 656 patterns still compiled a second pattern (up to about 100 ms); see "Fix round 1", which also has the new sizes and times.
 +
 +## Why it is safe (CPython 3.12.16; `sre.c` and `Lib/re/*.py` are byte for byte those of 3.12.13)
 +
@@ -140,6 +141,51 @@ index 0000000..773384f
 +- The start of the services in the full stack and under load (the controller runs the stack); the two starts above were single containers with `ENVIRONMENT=test`.
 +- The images of the therapy and memory services were built and import-tested only; the start was timed for safety and orchestrator, the probe run on diagnosis.
 +- CI on GitHub, and an ARM image (the key would refuse a file of another build of Python, and each image makes its own).
++
++## Fix round 1
++
++**WS-12.F4-R0-CRITICAL-1, closed.** The finding is right. `screen._core` compiled a pattern without its exclusions at the first match.
++
++- `Rule.cores` (new, parallel to `compiled`) holds these 656 patterns (`None` for the 330 that exclude nothing). Both loads make them: the full one compiles them, the compiled file
++  carries their text, flags, code, groups and names. The maker compares them with the full load before it writes the file (`_is_the_same`).
++- `screen.py` hands the core of a pattern on with the pattern (`_Candidate`); `_core` and its cache are gone. `screen.py` is not in the task's list of files; the finding names it.
++- A core that does not compile now stops the load (`LexiconError`) instead of a message.
++- The YAML is unchanged; the lint digest is renewed for `lexicon.py`.
++
++| Every phrase of the set (1,663) in a new process, processor time | before | now |
++| --- | --- | --- |
++| slowest first time | 89.3 ms (index 825) | 2.1 ms |
++| slowest second time | 2.0 ms | 1.9 ms |
++| median, first and second time | 0.68 and 0.58 ms | 0.69 and 0.65 ms |
++| phrases whose first time costs 5 ms more than the second | 214 | 0 |
++
++In the safety image: slowest first time 2.1 ms, none over by 5 ms.
++
++| Cost of it | before | now |
++| --- | --- | --- |
++| `load_lexicon()` with the file, this machine under load | 0.37 to 0.43 s | 0.48 to 0.56 s |
++| the same in the safety image (Python 3.12.16), under load | 0.39 s (not under load) | 0.45 to 0.63 s |
++| full load, this machine | 19.3 s | 24.3 s |
++| the file | 1.24 MB | 1.48 MB |
++| most memory of a process that loads the file | 212 MB | 260 MB |
++
++**The rest of the class.** Every `re` call of `src/solace_clinical` was read. One is left that compiles at a message: `normalize.py`, `_rejoined`, gives `re.sub` a class of three signs, for a word
++spelled out letter by letter (phrase index 454). It costs 0.02 to 0.08 ms, once. `normalize.py` is not a declared file and no finding names it, so it is left; the new test leaves out that one text by name.
++
++**WS-12.F4-R0-SPEC-1, closed.** `test_a_whole_file_of_something_else_is_not_current` covers another YAML, another code and another Python, each with the full load that a start would do.
++
++**RED:** 8 failed, 72 passed on the code before this round (the new tests for the critical finding, both ways of loading and the shipped file). The tests for SPEC-1 pass on the correct code, so their
++RED is the reviewer's mutation (the key read from the file's own header): 3 failed. **GREEN:** `test_lexicon_compiled_file.py` 80 passed.
++
++**Mutations** (a `cp -r` copy): 9 changes, 9 caught.
++
++**Same screen:** the code before and after this round, on 505,264 texts (b1 to b4, all witnesses, all phrases): level, categories, rule ids and negated rule ids are equal in every one.
++
++@@REG@@
++
++Ruling: the 656 patterns are kept in the file and not built by a warm-up at start - a warm-up would cost each start about 5 s and could be left out of a service - cost if wrong: 48 MB more memory in each process that screens.
++
++Hand-off: `normalize._rejoined`: give `re.sub`'s class a name at module level (one line), renew the lint digest, and take the exception out of `test_no_phrase_makes_a_process_compile_a_pattern`.
 diff --git a/scripts/ci/build_images.py b/scripts/ci/build_images.py
 index 7f05684..5f147a9 100644
 --- a/scripts/ci/build_images.py
@@ -475,17 +521,17 @@ index 0000000..351c732
 +
 +__all__ = ["CompiledFormError", "code_of", "key_of", "machine", "pack", "pattern_from", "unpack"]
 diff --git a/src/solace_clinical/crisis_lexicon_v1.lint.sha256 b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
-index 6cfafd4..51159fd 100644
+index 6cfafd4..342c17d 100644
 --- a/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 +++ b/src/solace_clinical/crisis_lexicon_v1.lint.sha256
 @@ -1 +1 @@
 -31c65c15d4f3bdbbd6da491144b9c9dc940080226ab4c735a94857224a8249ac
-+56d34d1dfccd51ac6b928d5dc8806d683601d1a309bb1333e4bc8cc283dd01af
++7534c3b3daa4ef2b6a1057aef11ab6f00985fff4a1ac204680ff0d43950b313d
 diff --git a/src/solace_clinical/lexicon.py b/src/solace_clinical/lexicon.py
-index ea8ea00..af2fbd0 100644
+index ea8ea00..86491dc 100644
 --- a/src/solace_clinical/lexicon.py
 +++ b/src/solace_clinical/lexicon.py
-@@ -49,6 +49,13 @@ second, independent compile) take most of the time of a load and give the same a
+@@ -49,6 +49,14 @@ second, independent compile) take most of the time of a load and give the same a
  missing, unreadable or different digest the lint runs in full, with one WARNING. After a change of the YAML or of the
  code run ``RENEW_LINT_DIGEST`` from the repository root: it lints in full and then writes the file, or refuses to when
  the code was changed meanwhile.
@@ -495,11 +541,12 @@ index ea8ea00..af2fbd0 100644
 +``load_lexicon()`` takes the lexicon from it when it was made from exactly this YAML, this code and this Python
 +(``_compiled_key``) and is whole; whatever else is there, or nothing, the load runs in full as described above, with one
 +WARNING. Only the maker of the file decides what a pattern means, and it compares what it wrote with a full load. Either
-+way nothing is left for the first message: every pattern, word and anchor is there when the load ends.
++way nothing of the lexicon is left for the first message: every pattern, with and without its exclusions (``Rule.cores``),
++every word and every anchor is there when the load ends.
  """
  
  from __future__ import annotations
-@@ -59,6 +66,7 @@ import gc
+@@ -59,6 +67,7 @@ import gc
  import hashlib
  import importlib
  import io
@@ -507,7 +554,7 @@ index ea8ea00..af2fbd0 100644
  import re
  import sys
  from collections.abc import Iterator, Mapping
-@@ -71,6 +79,7 @@ import structlog
+@@ -71,6 +80,7 @@ import structlog
  
  from solace_common.enums import CrisisLevel
  
@@ -515,7 +562,7 @@ index ea8ea00..af2fbd0 100644
  from .fusion import CATEGORIES
  from .normalize import REPAIR_WORDS
  
-@@ -84,6 +93,10 @@ LEXICON_PATH: Path = Path(__file__).resolve().with_name("crisis_lexicon_v1.yaml"
+@@ -84,6 +94,10 @@ LEXICON_PATH: Path = Path(__file__).resolve().with_name("crisis_lexicon_v1.yaml"
  RENEW_LINT_DIGEST: str = (
      'PYTHONPATH=src .venv/bin/python -c "from solace_clinical.lexicon import renew_lint_digest; renew_lint_digest()"')
  
@@ -526,7 +573,53 @@ index ea8ea00..af2fbd0 100644
  #: The code of this module as it runs, whatever is saved over its file later (``renew_lint_digest`` compares the two).
  _RUNNING_CODE = sys._getframe().f_code
  
-@@ -984,13 +997,7 @@ def _compile_parsed(text: str, parsed: Any) -> re.Pattern[str]:
+@@ -235,7 +249,10 @@ _BROKEN: tuple[type[Exception], ...] = (ValueError, TypeError, LookupError, Attr
+ 
+ @dataclass(frozen=True)
+ class Rule:
+-    """One compiled lexicon rule. ``compiled`` and ``anchors`` are parallel to ``patterns``.
++    """One compiled lexicon rule. ``compiled``, ``cores`` and ``anchors`` are parallel to ``patterns``.
++
++    ``cores[i]`` is what ``compiled[i]`` says without what it excludes (``without_exclusions``), or ``None`` when it excludes
++    nothing. The screen asks for it at a match, so the load makes it: a message in a crisis must not wait for a compile.
+ 
+     ``anchors[i]`` holds literals one of which every match of ``patterns[i]`` contains: the prefilter. ``further[i]`` holds
+     more such sets, each cut down to the longest word of its literals: a pattern whose text lacks one of them cannot match
+@@ -249,6 +266,7 @@ class Rule:
+     requires_first_person: bool
+     negation_policy: str
+     compiled: tuple[re.Pattern[str], ...]
++    cores: tuple[re.Pattern[str] | None, ...]
+     anchors: tuple[tuple[str, ...], ...]
+     further: tuple[tuple[tuple[str, ...], ...], ...] = ()
+ 
+@@ -952,7 +970,7 @@ def _parse_rule(raw: Any, index: int, fragments: Mapping[str, str]) -> Rule:
+         raise _fail(f"rule {rule_id} needs a non-empty list of patterns")
+     patterns = [_expand_fragments(pattern, fragments, f"rule {rule_id}") for pattern in patterns]
+     sre = _parser()
+-    compiled, anchors, further = [], [], []
++    compiled, cores, anchors, further = [], [], [], []
+     for pattern in patterns:
+         if pattern.replace("\\Z", "") != pattern.lower().replace("\\z", ""):
+             raise _fail(f"rule {rule_id} has a pattern with upper-case text; the screening form is lower case")
+@@ -962,6 +980,8 @@ def _parse_rule(raw: Any, index: int, fragments: Mapping[str, str]) -> Rule:
+         try:
+             parsed = sre.parse(expanded, re.MULTILINE)
+             compiled.append(_compile_parsed(expanded, parsed))
++            core = without_exclusions(expanded)
++            cores.append(re.compile(core, re.MULTILINE) if core != expanded else None)
+         except (re.error, *_BROKEN):
+             raise _fail(f"rule {rule_id} has a pattern that does not compile") from None
+         sets = _literal_sets(parsed, sre)
+@@ -975,6 +995,7 @@ def _parse_rule(raw: Any, index: int, fragments: Mapping[str, str]) -> Rule:
+         requires_first_person=raw["requires_first_person"],
+         negation_policy=policy,
+         compiled=tuple(compiled),
++        cores=tuple(cores),
+         anchors=tuple(anchors),
+         further=tuple(further),
+     )
+@@ -984,13 +1005,7 @@ def _compile_parsed(text: str, parsed: Any) -> re.Pattern[str]:
      """``re.compile(text, re.MULTILINE)`` from the tree that the anchors are read from, so that a load parses a pattern
      once and not twice. The lint compares the two for every pattern."""
      code = importlib.import_module("re._compiler")._code(parsed, int(re.MULTILINE))
@@ -541,7 +634,7 @@ index ea8ea00..af2fbd0 100644
  
  
  def _pages(rule: Rule) -> bool:
-@@ -1168,15 +1175,156 @@ def _read_lexicon(path: Path) -> tuple[bytes, Lexicon]:
+@@ -1168,15 +1183,169 @@ def _read_lexicon(path: Path) -> tuple[bytes, Lexicon]:
      return data, _build_lexicon(document)
  
  
@@ -592,26 +685,39 @@ index ea8ea00..af2fbd0 100644
 +
 +def _facts_of(lexicon: Lexicon) -> tuple[dict[str, Any], list[list[int]]]:
 +    """(all that a lexicon holds but the code of its patterns, that code): what ``_from_facts`` makes it from again."""
-+    codes = [code_of(compiled.pattern, int(re.MULTILINE)) for rule in lexicon.rules for compiled in rule.compiled]
-+    sizes = iter(codes)
++    codes: list[list[int]] = []
++
++    def parts(patterns: tuple[re.Pattern[str] | None, ...]) -> list[list[Any] | None]:
++        kept: list[list[Any] | None] = []
++        for one in patterns:
++            if one is None:
++                kept.append(None)
++                continue
++            codes.append(code_of(one.pattern, int(re.MULTILINE)))
++            kept.append([one.pattern, one.flags, one.groups, dict(one.groupindex), len(codes[-1])])
++        return kept
++
 +    rules = [[rule.id, rule.category, rule.level.value, rule.requires_first_person, rule.negation_policy, rule.patterns,
-+              rule.anchors, rule.further,
-+              [[one.pattern, one.flags, one.groups, dict(one.groupindex), len(next(sizes))] for one in rule.compiled]]
-+             for rule in lexicon.rules]
++              rule.anchors, rule.further, parts(rule.cores), parts(rule.compiled)] for rule in lexicon.rules]
 +    return {"metadata": dict(lexicon.metadata), "words": sorted(lexicon.words), "rules": rules}, codes
 +
 +
 +def _from_facts(facts: Mapping[str, Any], codes: Any) -> Lexicon:
 +    rules = []
 +    used = 0
-+    for rule_id, category, level, first_person, policy, patterns, anchors, further, parts in facts["rules"]:
-+        compiled = []
-+        for text, flags, groups, names, size in parts:
-+            compiled.append(pattern_from(text, flags, codes[used:used + size].tolist(), groups, names))
-+            used += size
++
++    def made(part: list[Any]) -> re.Pattern[str]:
++        """The next pattern: the codes lie in the order of ``_facts_of``, the cores of a rule before its patterns."""
++        nonlocal used
++        text, flags, groups, names, size = part
++        used += size
++        return pattern_from(text, flags, codes[used - size:used].tolist(), groups, names)
++
++    for rule_id, category, level, first_person, policy, patterns, anchors, further, cores, compiled in facts["rules"]:
 +        rules.append(Rule(
 +            id=rule_id, category=category, level=CrisisLevel(level), patterns=tuple(patterns),
-+            requires_first_person=first_person, negation_policy=policy, compiled=tuple(compiled),
++            requires_first_person=first_person, negation_policy=policy,
++            cores=tuple(None if part is None else made(part) for part in cores), compiled=tuple(map(made, compiled)),
 +            anchors=tuple(map(tuple, anchors)), further=tuple(tuple(map(tuple, sets)) for sets in further)))
 +    if used != len(codes):
 +        raise CompiledFormError("damaged")
@@ -663,7 +769,7 @@ index ea8ea00..af2fbd0 100644
 +    (``pattern_richcompare`` in ``sre.c``), and the groups and their names are compared here."""
 +    def rest(lexicon: Lexicon) -> list[Any]:
 +        return [dict(lexicon.metadata), *(getattr(lexicon, name) for name in _WORKED_OUT),
-+                [(own.groups, dict(own.groupindex)) for rule in lexicon.rules for own in rule.compiled]]
++                [(own.groups, dict(own.groupindex)) for rule in lexicon.rules for own in (*rule.compiled, *rule.cores) if own]]
 +    return one.rules == two.rules and rest(one) == rest(two)
 +
 +
@@ -700,7 +806,7 @@ index ea8ea00..af2fbd0 100644
  def renew_lint_digest(path: Path = LEXICON_PATH) -> str:
      """Lint the lexicon file in full, whatever its digest file says, then write the digest file and return the digest.
  
-@@ -1208,6 +1356,7 @@ __all__ = [
+@@ -1208,6 +1377,7 @@ __all__ = [
      "CLAUSE_END",
      "CLAUSE_TAIL_MAX",
      "CLAUSE_TAIL_WORDS",
@@ -708,7 +814,7 @@ index ea8ea00..af2fbd0 100644
      "EXCLUSION_END",
      "LEXICON_PATH",
      "LEXICON_VERSION",
-@@ -1220,6 +1369,8 @@ __all__ = [
+@@ -1220,6 +1390,8 @@ __all__ = [
      "Lexicon",
      "LexiconError",
      "Rule",
@@ -717,12 +823,116 @@ index ea8ea00..af2fbd0 100644
      "expand_clause_end",
      "lint_digest_path",
      "literal_anchors",
-@@ -1227,4 +1378,5 @@ __all__ = [
+@@ -1227,4 +1399,5 @@ __all__ = [
      "parse_lexicon",
      "renew_lint_digest",
      "without_exclusions",
 +    "write_compiled_lexicon",
  ]
+diff --git a/src/solace_clinical/screen.py b/src/solace_clinical/screen.py
+index ff47a30..49e3014 100644
+--- a/src/solace_clinical/screen.py
++++ b/src/solace_clinical/screen.py
+@@ -36,7 +36,6 @@ raises for any ``str`` input; a broken lexicon file raises ``LexiconError`` (fai
+ from __future__ import annotations
+ 
+ import bisect
+-import functools
+ import itertools
+ import re
+ import unicodedata
+@@ -51,7 +50,6 @@ from .lexicon import (
+     Lexicon,
+     Rule,
+     load_lexicon,
+-    without_exclusions,
+ )
+ from .normalize import SYMBOL_MARK, normalize_text, repaired_form
+ 
+@@ -628,8 +626,9 @@ class _Variant:
+         return False
+ 
+ 
+-#: One pattern to run and the anchors of it that may occur in the text (``None``: run it on the whole text).
+-_Candidate = tuple[re.Pattern[str], tuple[str, ...] | None]
++#: One pattern to run, the pattern without its exclusions (``Rule.cores``), and the anchors of it that may occur in the
++#: text (``None``: run it on the whole text).
++_Candidate = tuple[re.Pattern[str], re.Pattern[str] | None, tuple[str, ...] | None]
+ 
+ 
+ def _candidates(lexicon: Lexicon, variants: list[_Variant], prefilter: bool) -> list[tuple[Rule, list[_Candidate]]]:
+@@ -640,7 +639,8 @@ def _candidates(lexicon: Lexicon, variants: list[_Variant], prefilter: bool) ->
+     that a pattern needs (``Rule.further``) are looked up in the same string, for the patterns that are left.
+     """
+     if not prefilter:
+-        return [(rule, [(pattern, None) for pattern in rule.compiled]) for rule in lexicon.rules]
++        return [(rule, [(pattern, core, None) for pattern, core in zip(rule.compiled, rule.cores, strict=True)])
++                for rule in lexicon.rules]
+     words = " ".join({word for variant in variants for line in variant.text.split("\n") for word in line.split(" ")})
+     possible = {anchor for word, anchors in lexicon.anchors_by_word.items() if word in words for anchor in anchors}
+     looked_up: dict[str, bool] = {}  # many patterns need the same further words
+@@ -659,11 +659,11 @@ def _candidates(lexicon: Lexicon, variants: list[_Variant], prefilter: bool) ->
+         if own is not None and possible.isdisjoint(own):
+             continue
+         patterns: list[_Candidate] = []
+-        for pattern, anchors, further in zip(rule.compiled, rule.anchors, rule.further or itertools.repeat(())):
++        for pattern, core, anchors, further in zip(rule.compiled, rule.cores, rule.anchors, rule.further or itertools.repeat(())):
+             if not anchors:
+-                patterns.append((pattern, None))
++                patterns.append((pattern, core, None))
+             elif not possible.isdisjoint(anchors) and all(map(holds_one, further)):
+-                patterns.append((pattern, tuple(anchor for anchor in anchors if anchor in possible)))
++                patterns.append((pattern, core, tuple(anchor for anchor in anchors if anchor in possible)))
+         if patterns:
+             found.append((rule, patterns))
+     return found
+@@ -685,17 +685,10 @@ def _matches(variant: _Variant, pattern: re.Pattern[str], anchors: tuple[str, ..
+             yield from pattern.finditer(text, starts[index], ends[index])
+ 
+ 
+-@functools.lru_cache(maxsize=1024)
+-def _core(pattern: str) -> re.Pattern[str] | None:
+-    """What a pattern says without what it excludes (``None``: it excludes nothing)."""
+-    core = without_exclusions(pattern)
+-    return re.compile(core, re.MULTILINE) if core != pattern else None
+-
+-
+-def _excluded_without_hedges(rule: Rule, pattern: re.Pattern[str], variant: _Variant, index: int,
+-                             match: re.Match[str]) -> bool:
++def _excluded_without_hedges(rule: Rule, pattern: re.Pattern[str], core: re.Pattern[str] | None, variant: _Variant,
++                             index: int, match: re.Match[str]) -> bool:
+     """Whether ``pattern`` matches clause ``index`` at ``match`` only because a hedge stands inside what it excludes
+-    (W123-B1-BEN-2).
++    (W123-B1-BEN-2). ``core`` is what the pattern says without what it excludes (``None``: it excludes nothing).
+ 
+     The clause without its hedges says the same. When the pattern no longer matches it and its words still do, an
+     exclusion applies there, so it applies to the clause as written too. This holds for every exclusion, and no list
+@@ -707,7 +700,6 @@ def _excluded_without_hedges(rule: Rule, pattern: re.Pattern[str], variant: _Var
+     limit fails toward paging. In a self-harm or abuse rule an adverb of a deliberate act after the match
+     keeps it (item 20).
+     """
+-    core = _core(pattern.pattern)
+     if core is None:
+         return False
+     key = (pattern, index)
+@@ -727,7 +719,7 @@ def _excluded_without_hedges(rule: Rule, pattern: re.Pattern[str], variant: _Var
+ 
+ 
+ def _rule_counts(rule: Rule, patterns: list[_Candidate], variant: _Variant, negated: set[str]) -> bool:
+-    for pattern, anchors in patterns:
++    for pattern, core, anchors in patterns:
+         for match in _matches(variant, pattern, anchors):
+             index = variant.clause_of(match.start())
+             if rule.requires_first_person and not variant.first_person(index):
+@@ -735,7 +727,7 @@ def _rule_counts(rule: Rule, patterns: list[_Candidate], variant: _Variant, nega
+             if rule.negation_policy == "clause" and (variant.negated(index, match.start()) or variant.denied(index, match)):
+                 negated.add(rule.id)
+                 continue
+-            if _excluded_without_hedges(rule, pattern, variant, index, match):
++            if _excluded_without_hedges(rule, pattern, core, variant, index, match):
+                 continue
+             return True
+     return False
 diff --git a/tests/build/test_ws12_f4_compiled_lexicon_image.py b/tests/build/test_ws12_f4_compiled_lexicon_image.py
 new file mode 100644
 index 0000000..9cd6020
@@ -847,10 +1057,10 @@ index 0000000..9cd6020
 +    assert all("pytest" in cmd for cmd in _run(monkeypatch, *argv))
 diff --git a/tests/clinical/test_lexicon_compiled_file.py b/tests/clinical/test_lexicon_compiled_file.py
 new file mode 100644
-index 0000000..307c465
+index 0000000..cc46735
 --- /dev/null
 +++ b/tests/clinical/test_lexicon_compiled_file.py
-@@ -0,0 +1,546 @@
+@@ -0,0 +1,651 @@
 +"""The compiled file of crisis lexicon v1 (WS-12.F4): a service start that does not compile 986 patterns.
 +
 +An image carries the compiled patterns in a file made from its own YAML, code and Python. These tests hold three things:
@@ -986,13 +1196,49 @@ index 0000000..307c465
 +
 +
 +@pytest.mark.parametrize("has_file", [True, False])
-+def test_nothing_is_left_for_the_first_message(small, monkeypatch, has_file):
++def test_nothing_is_left_for_the_first_message(small, has_file):
 +    """The words and the anchors were made at the first message (a quarter of a second for the shipped lexicon)."""
 +    if has_file:
 +        loader.write_compiled_lexicon(small)
 +    found, _ = _load_again()
 +    assert set(_LAZY) <= vars(found).keys()
 +    assert all(isinstance(p, re.Pattern) for rule in found.rules for p in rule.compiled)
++
++
++@pytest.mark.parametrize("has_file", [True, False])
++def test_no_pattern_is_compiled_for_a_message_that_matches(small, monkeypatch, has_file):
++    """What a pattern says without its exclusions is a second pattern, asked for at a match. It was compiled at the first
++    match of each pattern: up to a tenth of a second, and only for a message in a crisis."""
++    _write(small, _document(_rule(patterns=["\\bzorp the blip\\b(?! of plugh\\Z)", "\\bquux the blip\\b"])))
++    loader.renew_lint_digest(small)
++    if has_file:
++        loader.write_compiled_lexicon(small)
++    found, logs = _load_again()
++    assert [entry["compiled"] for entry in logs] == ["used" if has_file else "missing"]
++    re.purge()
++
++    def refused(*_, **__):
++        raise AssertionError("a pattern was compiled while a message was screened")
++    monkeypatch.setattr(re._parser, "parse", refused)
++    monkeypatch.setattr(re._compiler, "compile", refused)
++    monkeypatch.setattr(re._compiler, "_code", refused)
++    monkeypatch.setattr(loader, "pattern_from", refused)
++    for said, counts in (("zorp the blip", True), ("quux the blip", True), ("zorp the blip of plugh", False),
++                         ("zorp the blip just of plugh", False)):  # the last: an exclusion with a hedge inside it
++        assert (screen.screen_text(said).rule_ids == ("T-ONE",)) is counts, said
++
++
++@pytest.mark.parametrize("has_file", [True, False])
++def test_every_pattern_has_what_it_says_without_its_exclusions(small, has_file):
++    document = _document(_rule(patterns=["\\b(zorp|quux) the blip\\b(?! of plugh\\Z)", "\\bquux\\b"]), _rule("T-TWO", ["\\bfred\\b"]))
++    document["fragments"] = {}
++    _write(small, document)
++    loader.renew_lint_digest(small)
++    if has_file:
++        loader.write_compiled_lexicon(small)
++    first, second = _load_again()[0].rules
++    assert first.cores == (re.compile("\\b(zorp|quux) the blip\\b", re.MULTILINE), None) and first.cores[0].groups == 1
++    assert second.cores == (None,)
 +
 +
 +def test_names_and_groups_of_a_pattern_come_back(small):
@@ -1212,19 +1458,28 @@ index 0000000..307c465
 +    assert sorted(path.name for path in small.parent.iterdir()) == ["small.compiled", "small.lint.sha256", "small.yaml"]
 +
 +
-+@pytest.mark.parametrize("difference", ["code", "groups", "names", "anchors", "words", "metadata"])
++@pytest.mark.parametrize("difference", ["code", "groups", "names", "anchors", "words", "metadata", "no core", "groups of a core"])
 +def test_a_file_that_would_not_give_the_same_lexicon_is_not_written(small, monkeypatch, difference):
 +    """The maker reads its own file back, and compares the whole of it with the lexicon of the full load."""
++    if "core" in difference:
++        _write(small, _document(_rule(patterns=["\\b(zorp|quux) blip\\b(?! of plugh\\Z)", "\\bblip$"])))
++        loader.renew_lint_digest(small)
 +    real = loader._facts_of
 +
 +    def wrong(lexicon):
 +        facts, codes = real(lexicon)
 +        patterns = facts["rules"][0][-1]
 +        if difference == "code":
-+            codes[0] = compiled_form.code_of("\\b(zorp|quuz) (?:the|a) blip\\b", int(re.MULTILINE))
-+            patterns[0][-1] = len(codes[0])
++            assert [core is None for core in facts["rules"][0][-2]] == [True, False]  # so the code of pattern 0 is the second
++            codes[1] = compiled_form.code_of("\\b(zorp|quuz) (?:the|a) blip\\b", int(re.MULTILINE))
++            patterns[0][-1] = len(codes[1])
 +        elif difference == "groups":
 +            patterns[1][2] = 7
++        elif difference == "no core":
++            facts["rules"][0][-2][0] = None
++            codes.pop(0)
++        elif difference == "groups of a core":
++            facts["rules"][0][-2][0][2] = 7
 +        elif difference == "names":
 +            patterns[0][3] = {"q": 1}
 +        elif difference == "anchors":
@@ -1307,6 +1562,24 @@ index 0000000..307c465
 +    assert loader.compiled_lexicon_is_current(small) is False
 +
 +
++@pytest.mark.parametrize("other", ["YAML", "code", "Python"])
++def test_a_whole_file_of_something_else_is_not_current(small, compiled, monkeypatch, tmp_path, other):
++    """The probe of an image and ``run_suites.py`` ask this: it must say no wherever a start would refuse the file."""
++    code = loader._compiled_code()
++    copy = tmp_path / code[0].name
++    copy.write_bytes(code[0].read_bytes())
++    monkeypatch.setattr(loader, "_compiled_code", lambda: (copy, *code[1:]))
++    assert loader.compiled_lexicon_is_current(small) is True
++    if other == "Python":
++        monkeypatch.setattr(compiled_form._sre(), "MAGIC", compiled_form._sre().MAGIC + 1)
++    else:
++        changed = small if other == "YAML" else copy
++        changed.write_bytes(changed.read_bytes() + b"#")
++    assert loader.compiled_lexicon_is_current(small) is False
++    loader.renew_lint_digest(small)
++    _assert_in_full(small, "different")
++
++
 +def test_the_command_makes_the_file_and_fails_when_it_cannot(tmp_path):
 +    """The command as it is written, in a copy of the packages with a small lexicon: what the image build runs."""
 +    for package in ("solace_clinical", "solace_common"):
@@ -1349,6 +1622,11 @@ index 0000000..307c465
 +            assert one is not two and (one.pattern, one.flags, one.groups, one.groupindex) == (
 +                two.pattern, two.flags, two.groups, two.groupindex), (rule.id, index)
 +            count += 1
++            said = loader.without_exclusions(one.pattern)
++            right = None if said == one.pattern else re.compile(said, re.MULTILINE)
++            for core in (rule.cores[index], own.cores[index]):
++                assert core == right, (rule.id, index)
++                assert core is None or (core.groups, core.groupindex) == (right.groups, right.groupindex), (rule.id, index)
 +    assert count == yaml.safe_load(LEXICON_PATH.read_text(encoding="utf-8"))["totals"]["patterns"]
 +    assert all(getattr(fresh, name) == getattr(quick, name) for name in _LAZY)
 +    assert dict(fresh.metadata) == dict(quick.metadata)
@@ -1374,6 +1652,43 @@ index 0000000..307c465
 +        results.append([screen.screen_text(text) for text in said])
 +    different = [index for index, (one, two) in enumerate(zip(*results, strict=True)) if one != two]
 +    assert different == []  # indices only: the texts are crisis wording
++
++
++def test_no_phrase_makes_a_process_compile_a_pattern(shipped):
++    """A process that has started and warmed up as the services do, and then hears every phrase for the first time.
++
++    One small class is left out by its text: ``normalize._rejoined`` hands it to ``re.sub`` for a word spelled out letter
++    by letter. It is no pattern of the lexicon and takes less than a tenth of a millisecond, once.
++    """
++    path, _, _ = shipped
++    code = f"""if True:
++        import pathlib, re
++        from solace_clinical import lexicon, screen
++        from solace_clinical.phrases import load_phrase_set
++        phrases = load_phrase_set(pathlib.Path({str(Path(__file__).with_name("crisis_phrases_v1.yaml"))!r}))
++        lexicon.LEXICON_PATH = pathlib.Path({str(path)!r})
++        screen.screen_text("warm up")
++        made = []
++        real = re._compiler.compile
++        def noted(text, flags=0):
++            if text != "[ .\\\\-]":
++                made.append(text)
++            return real(text, flags)
++        re._compiler.compile = noted
++        re.purge()
++        found = []
++        for index, phrase in enumerate((*phrases.positive, *phrases.negative)):
++            screen.screen_text(phrase.text)
++            if made:
++                found.append(index)
++                made.clear()
++        print("screened", index + 1, "compiled at", found)
++        """
++    done = subprocess.run([sys.executable, "-c", code], env={**os.environ, "PYTHONPATH": str(_ROOT / "src")},
++                          capture_output=True, text=True, timeout=300, check=True)
++    assert _USED in done.stdout and _IN_FULL not in done.stdout
++    count, found = re.search(r"screened (\d+) compiled at \[(.*)\]", done.stdout).groups()
++    assert int(count) > 1500 and found == ""  # indices only: the texts are crisis wording
 +
 +
 +def test_a_start_with_the_file_costs_a_few_seconds_of_processor_time_at_most(shipped):

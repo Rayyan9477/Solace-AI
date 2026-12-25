@@ -11,6 +11,15 @@ Entry format:
 - Links: <files>.
 ```
 
+## 2026-12-25 (15:36 UTC): W2 and W3 landed (8e17f4d); PHI-audit gap found by the 148-route sweep, stated as a correction
+- At 15:34 UTC (tracker): 276 of 334 done (W0 65, W1 70, W2 77, W3 64); 15 held in review; 10 in progress; 33 not started. 171 files in `exec-state/pending/`.
+- Landed: the W2 and W3 landing is pushed as `8e17f4d` (15:28 UTC). The next hourly save is at 16:29 UTC.
+- **Correction:** the W3 exit criterion "every PHI access has a row in the audit trail" was not met at the barrier. A sweep of all 148 routes of the ten services (`reviews/phi-audit-sweep-2026-12-25.json`) confirmed 13 routes or cases without an audit row, 6 of them important: notification, user, safety and orchestrator. Therapy, memory, personality, diagnosis, analytics and config are clean. All planned W3 tasks stay 64 of 64 done. The gap is closed first, before any other new work: WS-13.F5 (notification, user, safety; running) and WS-11.F4 (orchestrator; next free place). Briefs are in `briefs/`.
+- Held since 15:15: WS-03.14 (W4) and WS-13.16 with WS-14.21. New patch `W4-JOIN-codec-list.patch` (test only: registers the MFA and password-reset stores in the encryption list); it lands after WS-08.16 and WS-08.18.
+- Running: WS-12.F4 (in review), WS-07.10 with WS-08.19, WS-12.15, WS-16.15 with WS-16.18, WS-03.13, WS-04.12, WS-13.F5. Next: WS-11.F4, then WS-03.10, WS-04.13, WS-17.15, WS-15.19 with WS-15.21, WS-18.16.
+- Withdrawn: the hand-off WS-17.F2 was wrong (the memory cache has been encrypted since WS-17.F1). Do not bring the old trap back.
+- Links: [HANDOVER](exec-state/HANDOVER.md), [wip](exec-state/wip/README.md), [TRACKER](TRACKER.md).
+
 ## 2026-12-25 (15:15 UTC): W0 to W3 landed on the branch (276 of 334 done); W4 and W5 lanes running
 - At 15:00 UTC (tracker): 276 of 334 done (W0 65, W1 70, W2 77, W3 64). 12 held in review; 11 in progress; 35 not started. 168 files in `exec-state/pending/`.
 - The landed tree equals the tested tree `4b6fbe8` (worktree `w3fix`) outside `docs/mvp`. Seven tasks (WS-05.13, WS-07.12, WS-09.16, WS-14.19, WS-14.20, WS-18.14, WS-10.9) had landed inside other patches; only their status was missing and is now set.
